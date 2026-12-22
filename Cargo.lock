@@ -4144,6 +4144,7 @@ dependencies = [
  "teisync-foundation",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -53,6 +53,8 @@ pub struct Metrics {
     bus_publish_errors: Counter,
     storage_seconds: Timings<L1>,
     storage_errors: Family<L2, Counter>,
+    storage_retries: Family<L1, Counter>,
+    storage_retries_exhausted: Family<L1, Counter>,
     storage_database_bytes: Gauge,
     storage_table_rows: Family<L1, Gauge>,
     storage_table_bytes: Family<L1, Gauge>,
@@ -111,6 +113,17 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Storage retries count into `teisync_storage_retries_total` and `teisync_storage_retries_exhausted_total`.
+impl teisync_storage::RetryObserver for Metrics {
+    fn retried(&self, op: &'static str) {
+        self.storage_retried(op);
+    }
+
+    fn exhausted(&self, op: &'static str) {
+        self.storage_retries_exhausted(op);
+    }
+}
+
 /// Whether a result went through.
 const fn outcome(ok: bool) -> &'static str {
     if ok { "ok" } else { "error" }
@@ -134,6 +147,8 @@ impl Metrics {
             bus_publish_errors: Counter::default(),
             storage_seconds: Family::new_with_constructor(latency),
             storage_errors: Family::default(),
+            storage_retries: Family::default(),
+            storage_retries_exhausted: Family::default(),
             storage_database_bytes: Gauge::default(),
             storage_table_rows: Family::default(),
             storage_table_bytes: Family::default(),
@@ -191,6 +206,18 @@ impl Metrics {
         r.register("bus_publish_errors", "Bus publishes that failed", m.bus_publish_errors.clone());
         r.register_with_unit("storage", "Storage call latency, by operation", Unit::Seconds, m.storage_seconds.clone());
         r.register("storage_errors", "Storage calls that failed, by operation and kind", m.storage_errors.clone());
+        r.register(
+            "storage_retries",
+            "Storage transactions run again after losing a lock conflict (deadlock, lock wait timeout, serialisation \
+             failure), by operation",
+            m.storage_retries.clone(),
+        );
+        r.register(
+            "storage_retries_exhausted",
+            "Storage transactions that lost a lock conflict on their last attempt and were answered with retry, by \
+             operation",
+            m.storage_retries_exhausted.clone(),
+        );
         r.register_with_unit(
             "storage_database",
             "The database's size on disk, as last sampled",
@@ -439,6 +466,16 @@ impl Metrics {
         }
     }
 
+    /// A storage transaction lost a lock conflict and runs again.
+    pub fn storage_retried(&self, op: &'static str) {
+        self.storage_retries.get_or_create(&[("op", op)]).inc();
+    }
+
+    /// A storage transaction lost a lock conflict on its last attempt.
+    pub fn storage_retries_exhausted(&self, op: &'static str) {
+        self.storage_retries_exhausted.get_or_create(&[("op", op)]).inc();
+    }
+
     /// The database's size, as just sampled.
     pub fn storage_size(&self, size: &StorageSize) {
         let g = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
@@ -677,6 +714,8 @@ mod tests {
             armed: 6,
             timer_overdue_secs: 1,
         });
+        m.storage_retried("session_create");
+        m.storage_retries_exhausted("session_create");
         m.forget_feed("gone");
         let text = m.encode();
         assert!(!text.contains("feed=\"gone\""), "{text}");
@@ -687,6 +726,8 @@ mod tests {
             "teisync_requests_total{op=\"push\",outcome=\"ok\"}",
             "teisync_request_seconds_bucket{le=",
             "teisync_storage_errors_total{op=\"begin_write\",kind=\"retry\"}",
+            "teisync_storage_retries_total{op=\"session_create\"} 1",
+            "teisync_storage_retries_exhausted_total{op=\"session_create\"} 1",
             "teisync_errors_total{kind=\"quota\"}",
             "teisync_http_requests_total{route=\"/v1/devices/{device}\",method=\"DELETE\",status=\"204\"}",
             "teisync_events_pending{feed=\"hooks\"} 3",

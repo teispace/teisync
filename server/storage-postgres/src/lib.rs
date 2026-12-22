@@ -153,6 +153,24 @@ impl<T> Pg<T> for Result<T, tokio_postgres::Error> {
     }
 }
 
+/// Whether `e` is a lost lock conflict: a serialisation failure (`40001`) or a deadlock (`40P01`). Postgres
+/// aborted the transaction, so nothing was written and it can run again.
+fn lock_conflict(e: &StoreError) -> bool {
+    matches!(e, StoreError::Backend { source, .. }
+    if source.downcast_ref::<tokio_postgres::Error>().and_then(tokio_postgres::Error::code).is_some_and(|c| {
+        *c == SqlState::T_R_SERIALIZATION_FAILURE || *c == SqlState::T_R_DEADLOCK_DETECTED
+    }))
+}
+
+/// Runs `run`, one whole transaction or one statement, again when it loses a lock conflict
+/// ([`teisync_storage::retry`]).
+async fn retried<T, Fut>(op: &'static str, run: impl FnMut() -> Fut) -> Result<T, StoreError>
+where
+    Fut: Future<Output = Result<T, StoreError>>,
+{
+    teisync_storage::retry_conflicts(op, lock_conflict, run).await
+}
+
 /// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
@@ -679,61 +697,64 @@ impl SyncStore for PgStore {
         space: NewSpace,
         events: Vec<NewOutboxEvent>,
     ) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let parent = space.parent.as_ref().map(|p| &p.as_bytes()[..]);
-        let account = match (space.account, space.parent) {
-            (Some(a), _) => Some(a),
-            (None, Some(p)) => read_space(&tx, t, p, false).await?.and_then(|i| i.account),
-            (None, None) => None,
-        };
-        let stmt = tx
-            .prepare_cached(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
-                 VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7, $8) ON CONFLICT DO NOTHING",
-            )
-            .await
-            .pg()?;
-        let n = tx
-            .execute(
-                &stmt,
-                &[
-                    &&t.as_bytes()[..],
-                    &&space.id.as_bytes()[..],
-                    &space.kind,
-                    &space.mode.code(),
-                    &SpaceStatus::Active.code(),
-                    &parent,
-                    &space.created_ms,
-                    &account.as_ref().map(|a| &a.as_bytes()[..]),
-                ],
-            )
-            .await
-            .pg()?;
-        if n == 0 {
-            return Err(StoreError::SpaceExists);
-        }
-        if let Some(p) = space.parent {
-            check_parent(&tx, t, space.id, p).await?;
-        }
-        if let Some(a) = account {
-            // After the space's lock (and its parent's), as every write to an account's totals.
-            lock_account(&tx, t, a).await?;
-            if space.capped
-                && let Some(cap) = read_account_limits(&tx, t, a).await?.spaces
-            {
-                let held = read_usage(&tx, t, a).await?.spaces;
-                if held >= cap {
-                    return Err(StoreError::LimitReached(format!(
-                        "limit_reached: the account holds {held} of {cap} spaces"
-                    )));
-                }
+        retried("create_space_with", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let parent = space.parent.as_ref().map(|p| &p.as_bytes()[..]);
+            let account = match (space.account, space.parent) {
+                (Some(a), _) => Some(a),
+                (None, Some(p)) => read_space(&tx, t, p, false).await?.and_then(|i| i.account),
+                (None, None) => None,
+            };
+            let stmt = tx
+                .prepare_cached(
+                    "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
+                     VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7, $8) ON CONFLICT DO NOTHING",
+                )
+                .await
+                .pg()?;
+            let n = tx
+                .execute(
+                    &stmt,
+                    &[
+                        &&t.as_bytes()[..],
+                        &&space.id.as_bytes()[..],
+                        &space.kind,
+                        &space.mode.code(),
+                        &SpaceStatus::Active.code(),
+                        &parent,
+                        &space.created_ms,
+                        &account.as_ref().map(|a| &a.as_bytes()[..]),
+                    ],
+                )
+                .await
+                .pg()?;
+            if n == 0 {
+                return Err(StoreError::SpaceExists);
             }
-            add_usage(&tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)]).await?;
-        }
-        upsert_members(&tx, t, space.id, &space.members).await?;
-        insert_events(&tx, t, space.id, &events, |_| Seq::ZERO).await?;
-        tx.commit().await.pg()
+            if let Some(p) = space.parent {
+                check_parent(&tx, t, space.id, p).await?;
+            }
+            if let Some(a) = account {
+                // After the space's lock (and its parent's), as every write to an account's totals.
+                lock_account(&tx, t, a).await?;
+                if space.capped
+                    && let Some(cap) = read_account_limits(&tx, t, a).await?.spaces
+                {
+                    let held = read_usage(&tx, t, a).await?.spaces;
+                    if held >= cap {
+                        return Err(StoreError::LimitReached(format!(
+                            "limit_reached: the account holds {held} of {cap} spaces"
+                        )));
+                    }
+                }
+                add_usage(&tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)]).await?;
+            }
+            upsert_members(&tx, t, space.id, &space.members).await?;
+            insert_events(&tx, t, space.id, &events, |_| Seq::ZERO).await?;
+            tx.commit().await.pg()
+        })
+        .await
     }
 
     async fn space(&self, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
@@ -741,66 +762,69 @@ impl SyncStore for PgStore {
     }
 
     async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        if let Some(f) = &u.feed {
-            let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &f.source];
-            let last = tx
-                .query_opt(
-                    "SELECT seq FROM membership_feeds WHERE tenant_id = $1 AND space_id = $2 AND source = $3 FOR UPDATE",
-                    &key,
-                )
-                .await
-                .pg()?
-                .map(|r| get::<i64>(&r, 0))
-                .transpose()?;
-            let expected = last.map_or(1, |n| n as u64 + 1);
-            if f.seq != expected {
-                return Err(StoreError::FeedOrder { expected });
-            }
-            tx.execute(
-                "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES ($1, $2, $3, $4)
-                 ON CONFLICT (tenant_id, space_id, source) DO UPDATE SET seq = excluded.seq",
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &f.source, &row::sql_u64(f.seq)],
-            )
-            .await
-            .pg()?;
-        }
-        for e in &u.expect {
-            let found = tx
-                .query_opt(
-                    "SELECT account_id, role, state, expires_ms FROM members
-                     WHERE tenant_id = $1 AND space_id = $2 AND account_id = $3 FOR UPDATE",
-                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&e.account.as_bytes()[..]],
+        retried("update_space", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            if let Some(f) = &u.feed {
+                let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &f.source];
+                let last = tx
+                    .query_opt(
+                        "SELECT seq FROM membership_feeds WHERE tenant_id = $1 AND space_id = $2 AND source = $3 FOR UPDATE",
+                        &key,
+                    )
+                    .await
+                    .pg()?
+                    .map(|r| get::<i64>(&r, 0))
+                    .transpose()?;
+                let expected = last.map_or(1, |n| n as u64 + 1);
+                if f.seq != expected {
+                    return Err(StoreError::FeedOrder { expected });
+                }
+                tx.execute(
+                    "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (tenant_id, space_id, source) DO UPDATE SET seq = excluded.seq",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &f.source, &row::sql_u64(f.seq)],
                 )
                 .await
                 .pg()?;
-            let (member, at) = match &found {
-                Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
-                None => (None, None),
-            };
-            if !e.holds(member, at) {
-                return Err(StoreError::MemberChanged);
             }
-        }
-        if let Some(status) = u.status {
-            tx.execute(
-                "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
-            )
-            .await
-            .pg()?;
-        }
-        set_parent(&tx, t, s, u.parent).await?;
-        upsert_members(&tx, t, s, &u.members).await?;
-        for (a, at) in &u.expiries {
-            let sql = "UPDATE members SET expires_ms = $4 WHERE tenant_id = $1 AND space_id = $2 AND account_id = $3";
-            tx.execute(sql, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&a.as_bytes()[..], at]).await.pg()?;
-        }
-        insert_events(&tx, t, s, &u.events, |_| info.seq).await?;
-        tx.commit().await.pg()?;
-        Ok(info)
+            for e in &u.expect {
+                let found = tx
+                    .query_opt(
+                        "SELECT account_id, role, state, expires_ms FROM members
+                         WHERE tenant_id = $1 AND space_id = $2 AND account_id = $3 FOR UPDATE",
+                        &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&e.account.as_bytes()[..]],
+                    )
+                    .await
+                    .pg()?;
+                let (member, at) = match &found {
+                    Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
+                    None => (None, None),
+                };
+                if !e.holds(member, at) {
+                    return Err(StoreError::MemberChanged);
+                }
+            }
+            if let Some(status) = u.status {
+                tx.execute(
+                    "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
+                )
+                .await
+                .pg()?;
+            }
+            set_parent(&tx, t, s, u.parent).await?;
+            upsert_members(&tx, t, s, &u.members).await?;
+            for (a, at) in &u.expiries {
+                let sql = "UPDATE members SET expires_ms = $4 WHERE tenant_id = $1 AND space_id = $2 AND account_id = $3";
+                tx.execute(sql, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&a.as_bytes()[..], at]).await.pg()?;
+            }
+            insert_events(&tx, t, s, &u.events, |_| info.seq).await?;
+            tx.commit().await.pg()?;
+            Ok(info)
+        })
+        .await
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<PgWrite, StoreError> {
@@ -1075,32 +1099,35 @@ impl SyncStore for PgStore {
         now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        // Inserted, or a released hold taken again: one row back. Already held: none.
-        let stmt = tx
-            .prepare_cached(
-                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
-                 VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (tenant_id, blob_id, space_id) DO UPDATE
-                   SET released_ms = NULL, account_id = excluded.account_id
-                   WHERE blobs.released_ms IS NOT NULL
-                 RETURNING 1",
-            )
-            .await
-            .pg()?;
-        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
-        let added = !tx
-            .query(&stmt, &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..]])
-            .await
-            .pg()?
-            .is_empty();
-        if added {
-            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.pg()?;
-        Ok(added)
+        retried("blob_attach", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // Inserted, or a released hold taken again: one row back. Already held: none.
+            let stmt = tx
+                .prepare_cached(
+                    "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
+                     VALUES ($1, $2, $3, $4, $5, $6)
+                     ON CONFLICT (tenant_id, blob_id, space_id) DO UPDATE
+                       SET released_ms = NULL, account_id = excluded.account_id
+                       WHERE blobs.released_ms IS NOT NULL
+                     RETURNING 1",
+                )
+                .await
+                .pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            let added = !tx
+                .query(&stmt, &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..]])
+                .await
+                .pg()?
+                .is_empty();
+            if added {
+                let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(added)
+        })
+        .await
     }
 
     async fn blob_release(
@@ -1112,24 +1139,27 @@ impl SyncStore for PgStore {
         gc_due_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
-        let stmt = tx
-            .prepare_cached(
-                "UPDATE blobs SET released_ms = $4
-                 WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3 AND released_ms IS NULL",
-            )
-            .await
-            .pg()?;
-        let released = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &now_ms]).await.pg()? > 0;
-        if released {
-            gc_schedule(&tx, t, blob, gc_due_ms).await?;
-            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.pg()?;
-        Ok(released)
+        retried("blob_release", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE blobs SET released_ms = $4
+                     WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3 AND released_ms IS NULL",
+                )
+                .await
+                .pg()?;
+            let released = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &now_ms]).await.pg()? > 0;
+            if released {
+                gc_schedule(&tx, t, blob, gc_due_ms).await?;
+                let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(released)
+        })
+        .await
     }
 
     async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
@@ -1164,63 +1194,72 @@ impl SyncStore for PgStore {
         released_before: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
-        let stmt = tx
-            .prepare_cached(
-                "DELETE FROM blobs WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3
-                 AND released_ms IS NOT NULL AND released_ms <= $4",
-            )
-            .await
-            .pg()?;
-        let purged = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &released_before]).await.pg()? > 0;
-        if purged {
-            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.pg()?;
-        Ok(purged)
+        retried("blob_purge", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            let stmt = tx
+                .prepare_cached(
+                    "DELETE FROM blobs WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3
+                     AND released_ms IS NOT NULL AND released_ms <= $4",
+                )
+                .await
+                .pg()?;
+            let purged = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &released_before]).await.pg()? > 0;
+            if purged {
+                let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(purged)
+        })
+        .await
     }
 
     async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
-        gc_schedule(&self.client().await?, t, blob, due_ms).await
+        retried("blob_gc_schedule", || async { gc_schedule(&self.client().await?, t, blob, due_ms).await }).await
     }
 
     async fn blob_gc_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<BlobGcDue>, StoreError> {
-        let until = now_ms.saturating_add(lease_ms);
-        let client = self.client().await?;
-        // SKIP LOCKED: nodes sweeping at once take different files.
-        let stmt = client
-            .prepare_cached(
-                "UPDATE blob_gc g SET due_ms = $2 FROM
-                   (SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= $1 ORDER BY due_ms LIMIT $3
-                    FOR UPDATE SKIP LOCKED) d
-                 WHERE g.tenant_id = d.tenant_id AND g.blob_id = d.blob_id
-                 RETURNING g.tenant_id, g.blob_id",
-            )
-            .await
-            .pg()?;
-        let rows = client.query(&stmt, &[&now_ms, &until, &i64::from(limit)]).await.pg()?;
-        rows.iter()
-            .map(|r| {
-                Ok(BlobGcDue {
-                    tenant: r.id(0, TenantId::from_slice, "tenant id")?,
-                    blob: get::<&[u8]>(r, 1)?.try_into().map_err(|_| corrupt("blob id"))?,
-                    leased_until_ms: until,
+        retried("blob_gc_lease", || async {
+            let until = now_ms.saturating_add(lease_ms);
+            let client = self.client().await?;
+            // SKIP LOCKED: nodes sweeping at once take different files.
+            let stmt = client
+                .prepare_cached(
+                    "UPDATE blob_gc g SET due_ms = $2 FROM
+                       (SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= $1 ORDER BY due_ms LIMIT $3
+                        FOR UPDATE SKIP LOCKED) d
+                     WHERE g.tenant_id = d.tenant_id AND g.blob_id = d.blob_id
+                     RETURNING g.tenant_id, g.blob_id",
+                )
+                .await
+                .pg()?;
+            let rows = client.query(&stmt, &[&now_ms, &until, &i64::from(limit)]).await.pg()?;
+            rows.iter()
+                .map(|r| {
+                    Ok(BlobGcDue {
+                        tenant: r.id(0, TenantId::from_slice, "tenant id")?,
+                        blob: get::<&[u8]>(r, 1)?.try_into().map_err(|_| corrupt("blob id"))?,
+                        leased_until_ms: until,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
+        .await
     }
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let stmt = client
-            .prepare_cached("DELETE FROM blob_gc WHERE tenant_id = $1 AND blob_id = $2 AND due_ms <= $3")
-            .await
-            .pg()?;
-        client.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &leased_until_ms]).await.pg()?;
-        Ok(())
+        retried("blob_gc_done", || async {
+            let client = self.client().await?;
+            let stmt = client
+                .prepare_cached("DELETE FROM blob_gc WHERE tenant_id = $1 AND blob_id = $2 AND due_ms <= $3")
+                .await
+                .pg()?;
+            client.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &leased_until_ms]).await.pg()?;
+            Ok(())
+        })
+        .await
     }
 
     async fn account_blob_bytes(&self, t: TenantId, a: AccountId) -> Result<u64, StoreError> {
@@ -1247,21 +1286,24 @@ impl SyncStore for PgStore {
     }
 
     async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
-        let sql = if bytes.is_some() {
-            "INSERT INTO account_quotas (tenant_id, account_id, file_bytes) VALUES ($1, $2, $3)
-             ON CONFLICT (tenant_id, account_id) DO UPDATE SET file_bytes = excluded.file_bytes"
-        } else {
-            "DELETE FROM account_quotas WHERE tenant_id = $1 AND account_id = $2"
-        };
-        let stmt = client.prepare_cached(sql).await.pg()?;
-        if let Some(n) = bytes {
-            client.execute(&stmt, &[&tb, &ab, &i64::try_from(n).unwrap_or(i64::MAX)]).await.pg()?;
-        } else {
-            client.execute(&stmt, &[&tb, &ab]).await.pg()?;
-        }
-        Ok(())
+        retried("set_account_file_quota", || async {
+            let client = self.client().await?;
+            let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+            let sql = if bytes.is_some() {
+                "INSERT INTO account_quotas (tenant_id, account_id, file_bytes) VALUES ($1, $2, $3)
+                 ON CONFLICT (tenant_id, account_id) DO UPDATE SET file_bytes = excluded.file_bytes"
+            } else {
+                "DELETE FROM account_quotas WHERE tenant_id = $1 AND account_id = $2"
+            };
+            let stmt = client.prepare_cached(sql).await.pg()?;
+            if let Some(n) = bytes {
+                client.execute(&stmt, &[&tb, &ab, &i64::try_from(n).unwrap_or(i64::MAX)]).await.pg()?;
+            } else {
+                client.execute(&stmt, &[&tb, &ab]).await.pg()?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
@@ -1269,20 +1311,23 @@ impl SyncStore for PgStore {
     }
 
     async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
-        tx.execute("DELETE FROM space_limits WHERE tenant_id = $1 AND space_id = $2", &key).await.pg()?;
-        let (items, caps): (Vec<i64>, Vec<i64>) = limits.to_rows().into_iter().unzip();
-        tx.execute(
-            "INSERT INTO space_limits (tenant_id, space_id, item, cap)
-             SELECT $1, $2, i, c FROM UNNEST($3::bigint[], $4::bigint[]) AS l(i, c)",
-            &[&&t.as_bytes()[..], &&s.as_bytes()[..], &items, &caps],
-        )
+        retried("set_space_limits", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
+            tx.execute("DELETE FROM space_limits WHERE tenant_id = $1 AND space_id = $2", &key).await.pg()?;
+            let (items, caps): (Vec<i64>, Vec<i64>) = limits.to_rows().into_iter().unzip();
+            tx.execute(
+                "INSERT INTO space_limits (tenant_id, space_id, item, cap)
+                 SELECT $1, $2, i, c FROM UNNEST($3::bigint[], $4::bigint[]) AS l(i, c)",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &items, &caps],
+            )
+            .await
+            .pg()?;
+            tx.commit().await.pg()
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()
     }
 
     async fn account_limits(&self, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
@@ -1290,19 +1335,22 @@ impl SyncStore for PgStore {
     }
 
     async fn set_account_limits(&self, t: TenantId, a: AccountId, limits: &AccountLimits) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
-        tx.execute("DELETE FROM account_limits WHERE tenant_id = $1 AND account_id = $2", &key).await.pg()?;
-        let (items, caps): (Vec<i64>, Vec<i64>) = limits.to_rows().into_iter().unzip();
-        tx.execute(
-            "INSERT INTO account_limits (tenant_id, account_id, item, cap)
-             SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bigint[])",
-            &[&&t.as_bytes()[..], &&a.as_bytes()[..], &items, &caps],
-        )
+        retried("set_account_limits", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
+            tx.execute("DELETE FROM account_limits WHERE tenant_id = $1 AND account_id = $2", &key).await.pg()?;
+            let (items, caps): (Vec<i64>, Vec<i64>) = limits.to_rows().into_iter().unzip();
+            tx.execute(
+                "INSERT INTO account_limits (tenant_id, account_id, item, cap)
+                 SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bigint[])",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &items, &caps],
+            )
+            .await
+            .pg()?;
+            tx.commit().await.pg()
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()
     }
 
     async fn account_usage(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
@@ -1310,12 +1358,15 @@ impl SyncStore for PgStore {
     }
 
     async fn account_usage_rebuild(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        rebuild_usage(&tx, t, a).await?;
-        let usage = read_usage(&tx, t, a).await?;
-        tx.commit().await.pg()?;
-        Ok(usage)
+        retried("account_usage_rebuild", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            rebuild_usage(&tx, t, a).await?;
+            let usage = read_usage(&tx, t, a).await?;
+            tx.commit().await.pg()?;
+            Ok(usage)
+        })
+        .await
     }
 
     async fn set_space_account(
@@ -1324,34 +1375,37 @@ impl SyncStore for PgStore {
         s: SpaceId,
         account: Option<AccountId>,
     ) -> Result<Option<AccountId>, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        if info.account == account {
-            return Ok(account);
-        }
-        let held = space_usage(&tx, t, s, info.bytes).await?;
-        // Both accounts' locks in id order, so two moves the other way round can't deadlock.
-        let mut both: Vec<AccountId> = info.account.into_iter().chain(account).collect();
-        both.sort_unstable();
-        for a in both {
-            lock_account(&tx, t, a).await?;
-        }
-        if let Some(a) = info.account {
-            let gone: Vec<(i64, i64)> = held.iter().map(|(item, n)| (*item, -n)).collect();
-            add_usage(&tx, t, a, &gone).await?;
-        }
-        if let Some(a) = account {
-            add_usage(&tx, t, a, &held).await?;
-        }
-        tx.execute(
-            "UPDATE spaces SET account_id = $3 WHERE tenant_id = $1 AND space_id = $2",
-            &[&&t.as_bytes()[..], &&s.as_bytes()[..], &account.as_ref().map(|a| &a.as_bytes()[..])],
-        )
+        retried("set_space_account", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            if info.account == account {
+                return Ok(account);
+            }
+            let held = space_usage(&tx, t, s, info.bytes).await?;
+            // Both accounts' locks in id order, so two moves the other way round can't deadlock.
+            let mut both: Vec<AccountId> = info.account.into_iter().chain(account).collect();
+            both.sort_unstable();
+            for a in both {
+                lock_account(&tx, t, a).await?;
+            }
+            if let Some(a) = info.account {
+                let gone: Vec<(i64, i64)> = held.iter().map(|(item, n)| (*item, -n)).collect();
+                add_usage(&tx, t, a, &gone).await?;
+            }
+            if let Some(a) = account {
+                add_usage(&tx, t, a, &held).await?;
+            }
+            tx.execute(
+                "UPDATE spaces SET account_id = $3 WHERE tenant_id = $1 AND space_id = $2",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &account.as_ref().map(|a| &a.as_bytes()[..])],
+            )
+            .await
+            .pg()?;
+            tx.commit().await.pg()?;
+            Ok(info.account)
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(info.account)
     }
     async fn device_register(
         &self,
@@ -1364,75 +1418,78 @@ impl SyncStore for PgStore {
         now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<DeviceRegistration, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab, db) = (&t.as_bytes()[..], &a.as_bytes()[..], &d.as_bytes()[..]);
-        tx.execute(
-            "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES ($1, $2, $3, $4)
-             ON CONFLICT DO NOTHING",
-            &[&tb, &ab, &&identity[..], &now_ms],
-        )
-        .await
-        .pg()?;
-        let pinned: Vec<u8> = tx
-            .query_one("SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
-            .await
-            .pg()?
-            .get(0);
-        if pinned != identity {
-            return Ok(DeviceRegistration::OtherIdentity);
-        }
-        let known = tx
-            .query_opt(
-                "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3
-                 FOR UPDATE",
-                &[&tb, &ab, &db],
+        retried("device_register", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab, db) = (&t.as_bytes()[..], &a.as_bytes()[..], &d.as_bytes()[..]);
+            tx.execute(
+                "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT DO NOTHING",
+                &[&tb, &ab, &&identity[..], &now_ms],
             )
             .await
-            .pg()?
-            .map(|r| (r.get::<_, Vec<u8>>(0), r.get::<_, Option<i64>>(1)));
-        let out = match known {
-            Some((_, Some(_))) => DeviceRegistration::Revoked,
-            Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
-            Some(_) => {
-                // The same device re-certified itself (with an ML-KEM key, say): keep the newest certificate.
-                tx.execute(
-                    "UPDATE devices SET cert = $4 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
-                    &[&tb, &ab, &db, &cert],
+            .pg()?;
+            let pinned: Vec<u8> = tx
+                .query_one("SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+                .await
+                .pg()?
+                .get(0);
+            if pinned != identity {
+                return Ok(DeviceRegistration::OtherIdentity);
+            }
+            let known = tx
+                .query_opt(
+                    "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3
+                     FOR UPDATE",
+                    &[&tb, &ab, &db],
                 )
                 .await
-                .pg()?;
-                DeviceRegistration::Registered
-            }
-            None => {
-                let n = tx
-                    .execute(
-                        "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
-                         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-                        &[&tb, &ab, &db, &&sign_key[..], &cert, &now_ms],
+                .pg()?
+                .map(|r| (r.get::<_, Vec<u8>>(0), r.get::<_, Option<i64>>(1)));
+            let out = match known {
+                Some((_, Some(_))) => DeviceRegistration::Revoked,
+                Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
+                Some(_) => {
+                    // The same device re-certified itself (with an ML-KEM key, say): keep the newest certificate.
+                    tx.execute(
+                        "UPDATE devices SET cert = $4 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                        &[&tb, &ab, &db, &cert],
                     )
                     .await
                     .pg()?;
-                // A concurrent registration of the same device won: compare against its row (read committed sees
-                // it now), so two keys can't both be told "registered".
-                let won = n == 1
-                    || tx
-                        .query_one(
-                            "SELECT sign_key FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
-                            &[&tb, &ab, &db],
+                    DeviceRegistration::Registered
+                }
+                None => {
+                    let n = tx
+                        .execute(
+                            "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
+                             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                            &[&tb, &ab, &db, &&sign_key[..], &cert, &now_ms],
                         )
                         .await
-                        .pg()?
-                        .get::<_, Vec<u8>>(0)
-                        == sign_key;
-                if n == 1 {
-                    insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+                        .pg()?;
+                    // A concurrent registration of the same device won: compare against its row (read committed sees
+                    // it now), so two keys can't both be told "registered".
+                    let won = n == 1
+                        || tx
+                            .query_one(
+                                "SELECT sign_key FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                                &[&tb, &ab, &db],
+                            )
+                            .await
+                            .pg()?
+                            .get::<_, Vec<u8>>(0)
+                            == sign_key;
+                    if n == 1 {
+                        insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+                    }
+                    if won { DeviceRegistration::Registered } else { DeviceRegistration::KeyChanged }
                 }
-                if won { DeviceRegistration::Registered } else { DeviceRegistration::KeyChanged }
-            }
-        };
-        tx.commit().await.pg()?;
-        Ok(out)
+            };
+            tx.commit().await.pg()?;
+            Ok(out)
+        })
+        .await
     }
 
     async fn recovery_set(
@@ -1443,58 +1500,64 @@ impl SyncStore for PgStore {
         method: &str,
         envelope: Vec<u8>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
-        let pinned: Option<Vec<u8>> = tx
-            .query_opt(
-                "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR SHARE",
-                &[&tb, &ab],
+        retried("recovery_set", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+            let pinned: Option<Vec<u8>> = tx
+                .query_opt(
+                    "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR SHARE",
+                    &[&tb, &ab],
+                )
+                .await
+                .pg()?
+                .map(|r| r.get(0));
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
+                &[&tb, &ab, &method, &envelope],
             )
             .await
-            .pg()?
-            .map(|r| r.get(0));
-        if pinned.as_deref() != Some(identity.as_slice()) {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
-            &[&tb, &ab, &method, &envelope],
-        )
+            .pg()?;
+            tx.commit().await.pg()?;
+            Ok(true)
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(true)
     }
 
     async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let tb = &t.as_bytes()[..];
-        client
-            .execute(
-                "DELETE FROM sessions WHERE tenant_id = $1 AND expires_ms <= $2",
-                &[&tb, &i64::try_from(now_ms).unwrap_or(i64::MAX)],
-            )
-            .await
-            .pg()?;
-        let device = s.device.map(|d| d.as_bytes().to_vec());
-        client
-            .execute(
-                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-                &[
-                    &tb,
-                    &&s.hash[..],
-                    &&s.family[..],
-                    &&s.account.as_bytes()[..],
-                    &device,
-                    &i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX),
-                ],
-            )
-            .await
-            .pg()?;
-        Ok(())
+        retried("session_create", || async {
+            let client = self.client().await?;
+            let tb = &t.as_bytes()[..];
+            client
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = $1 AND expires_ms <= $2",
+                    &[&tb, &i64::try_from(now_ms).unwrap_or(i64::MAX)],
+                )
+                .await
+                .pg()?;
+            let device = s.device.map(|d| d.as_bytes().to_vec());
+            client
+                .execute(
+                    "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    &[
+                        &tb,
+                        &&s.hash[..],
+                        &&s.family[..],
+                        &&s.account.as_bytes()[..],
+                        &device,
+                        &i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX),
+                    ],
+                )
+                .await
+                .pg()?;
+            Ok(())
+        })
+        .await
     }
 
     async fn session_rotate(
@@ -1506,83 +1569,89 @@ impl SyncStore for PgStore {
         now_ms: u64,
         grace_ms: u64,
     ) -> Result<SessionRotation, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let tb = &t.as_bytes()[..];
-        let Some(row) = tx
-            .query_opt(
-                "SELECT family, account_id, device_id, expires_ms, used FROM sessions
-                 WHERE tenant_id = $1 AND hash = $2 FOR UPDATE",
-                &[&tb, &&old[..]],
-            )
-            .await
-            .pg()?
-        else {
-            return Ok(SessionRotation::Unknown);
-        };
-        let (family, account, device, expires, used): SessionRow =
-            (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
-        if u64::try_from(expires).unwrap_or(0) <= now_ms {
-            return Ok(SessionRotation::Unknown);
-        }
-        if used {
-            // A retry within the grace window finds its successor unused and young enough.
-            let successor = tx
+        retried("session_rotate", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let tb = &t.as_bytes()[..];
+            let Some(row) = tx
                 .query_opt(
-                    "SELECT expires_ms FROM sessions
-                     WHERE tenant_id = $1 AND hash = $2 AND family = $3 AND NOT used AND expires_ms >= $4
-                       AND expires_ms > $5",
-                    &[
-                        &tb,
-                        &&next[..],
-                        &family,
-                        &i64::try_from(next_expires_at_ms.saturating_sub(grace_ms)).unwrap_or(i64::MAX),
-                        &i64::try_from(now_ms).unwrap_or(i64::MAX),
-                    ],
+                    "SELECT family, account_id, device_id, expires_ms, used FROM sessions
+                     WHERE tenant_id = $1 AND hash = $2 FOR UPDATE",
+                    &[&tb, &&old[..]],
                 )
                 .await
-                .pg()?;
-            if let Some(row) = successor {
-                let expires: i64 = row.get(0);
-                let (account, device) = session_owner(&account, device.as_deref())?;
-                return Ok(SessionRotation::Repeated {
-                    account,
-                    device,
-                    expires_at_ms: u64::try_from(expires).unwrap_or(0),
-                });
+                .pg()?
+            else {
+                return Ok(SessionRotation::Unknown);
+            };
+            let (family, account, device, expires, used): SessionRow =
+                (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
+            if u64::try_from(expires).unwrap_or(0) <= now_ms {
+                return Ok(SessionRotation::Unknown);
             }
-            tx.execute("DELETE FROM sessions WHERE tenant_id = $1 AND family = $2", &[&tb, &family]).await.pg()?;
-            tx.commit().await.pg()?;
-            return Ok(SessionRotation::Reused);
-        }
-        tx.execute("UPDATE sessions SET used = true WHERE tenant_id = $1 AND hash = $2", &[&tb, &&old[..]])
+            if used {
+                // A retry within the grace window finds its successor unused and young enough.
+                let successor = tx
+                    .query_opt(
+                        "SELECT expires_ms FROM sessions
+                         WHERE tenant_id = $1 AND hash = $2 AND family = $3 AND NOT used AND expires_ms >= $4
+                           AND expires_ms > $5",
+                        &[
+                            &tb,
+                            &&next[..],
+                            &family,
+                            &i64::try_from(next_expires_at_ms.saturating_sub(grace_ms)).unwrap_or(i64::MAX),
+                            &i64::try_from(now_ms).unwrap_or(i64::MAX),
+                        ],
+                    )
+                    .await
+                    .pg()?;
+                if let Some(row) = successor {
+                    let expires: i64 = row.get(0);
+                    let (account, device) = session_owner(&account, device.as_deref())?;
+                    return Ok(SessionRotation::Repeated {
+                        account,
+                        device,
+                        expires_at_ms: u64::try_from(expires).unwrap_or(0),
+                    });
+                }
+                tx.execute("DELETE FROM sessions WHERE tenant_id = $1 AND family = $2", &[&tb, &family]).await.pg()?;
+                tx.commit().await.pg()?;
+                return Ok(SessionRotation::Reused);
+            }
+            tx.execute("UPDATE sessions SET used = true WHERE tenant_id = $1 AND hash = $2", &[&tb, &&old[..]])
+                .await
+                .pg()?;
+            tx.execute(
+                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[&tb, &&next[..], &family, &account, &device, &i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX)],
+            )
             .await
             .pg()?;
-        tx.execute(
-            "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-            &[&tb, &&next[..], &family, &account, &device, &i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX)],
-        )
+            tx.commit().await.pg()?;
+            let (account, device) = session_owner(&account, device.as_deref())?;
+            Ok(SessionRotation::Rotated { account, device })
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        let (account, device) = session_owner(&account, device.as_deref())?;
-        Ok(SessionRotation::Rotated { account, device })
     }
 
     async fn session_end_device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
-            )
-            .await
-            .pg()
+        retried("session_end_device", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
+                )
+                .await
+                .pg()
+        })
+        .await
     }
 
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
-        insert_api_key(&self.client().await?, &k).await
+        retried("api_key_create", || async { insert_api_key(&self.client().await?, &k).await }).await
     }
 
     async fn api_key_rotate(
@@ -1593,33 +1662,36 @@ impl SyncStore for PgStore {
         old_ends_ms: i64,
         now_ms: i64,
     ) -> Result<Option<ApiKeyRow>, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let key: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&&t.as_bytes()[..], &&old[..]];
-        let row = tx
-            .query_opt(
-                &format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = $1 AND id = $2 FOR UPDATE"),
-                &key,
-            )
-            .await
-            .pg()?;
-        if !row.as_ref().map(row::api_key).transpose()?.is_some_and(|k| k.live_at(now_ms)) {
-            return Ok(None);
-        }
-        insert_api_key(&tx, &new).await?;
-        let row = tx
-            .query_one(
-                &format!(
-                    "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, $3), $3) WHERE tenant_id = $1 AND id = $2
-                     RETURNING {API_KEY_COLUMNS}"
-                ),
-                &[&&t.as_bytes()[..], &&old[..], &old_ends_ms],
-            )
-            .await
-            .pg()?;
-        let ended = row::api_key(&row)?;
-        tx.commit().await.pg()?;
-        Ok(Some(ended))
+        retried("api_key_rotate", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let key: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&&t.as_bytes()[..], &&old[..]];
+            let row = tx
+                .query_opt(
+                    &format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = $1 AND id = $2 FOR UPDATE"),
+                    &key,
+                )
+                .await
+                .pg()?;
+            if !row.as_ref().map(row::api_key).transpose()?.is_some_and(|k| k.live_at(now_ms)) {
+                return Ok(None);
+            }
+            insert_api_key(&tx, &new).await?;
+            let row = tx
+                .query_one(
+                    &format!(
+                        "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, $3), $3) WHERE tenant_id = $1 AND id = $2
+                         RETURNING {API_KEY_COLUMNS}"
+                    ),
+                    &[&&t.as_bytes()[..], &&old[..], &old_ends_ms],
+                )
+                .await
+                .pg()?;
+            let ended = row::api_key(&row)?;
+            tx.commit().await.pg()?;
+            Ok(Some(ended))
+        })
+        .await
     }
 
     async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {
@@ -1663,50 +1735,56 @@ impl SyncStore for PgStore {
     }
 
     async fn api_key_end(&self, t: TenantId, id: [u8; 16], at_ms: i64) -> Result<Option<ApiKeyRow>, StoreError> {
-        let client = self.client().await?;
-        let row = client
-            .query_opt(
-                &format!(
-                    "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, $3), $3) WHERE tenant_id = $1 AND id = $2
-                     RETURNING {API_KEY_COLUMNS}"
-                ),
-                &[&&t.as_bytes()[..], &&id[..], &at_ms],
-            )
-            .await
-            .pg()?;
-        row.as_ref().map(row::api_key).transpose()
+        retried("api_key_end", || async {
+            let client = self.client().await?;
+            let row = client
+                .query_opt(
+                    &format!(
+                        "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, $3), $3) WHERE tenant_id = $1 AND id = $2
+                         RETURNING {API_KEY_COLUMNS}"
+                    ),
+                    &[&&t.as_bytes()[..], &&id[..], &at_ms],
+                )
+                .await
+                .pg()?;
+            row.as_ref().map(row::api_key).transpose()
+        })
+        .await
     }
 
     async fn support_create(&self, r: SupportRequest) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                &format!(
-                    "INSERT INTO support_requests ({SUPPORT_COLUMNS})
+        retried("support_create", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    &format!(
+                        "INSERT INTO support_requests ({SUPPORT_COLUMNS})
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
-                ),
-                &[
-                    &&r.id[..],
-                    &&r.tenant.as_bytes()[..],
-                    &&r.account.as_bytes()[..],
-                    &&r.device.as_bytes()[..],
-                    &r.operator,
-                    &r.reason,
-                    &r.read_only,
-                    &r.ttl_ms,
-                    &r.created_ms,
-                    &r.expires_ms,
-                    &r.state.code(),
-                    &r.decided_ms,
-                    &r.ends_ms,
-                    &&r.request_hash[..],
-                    &r.token_hash.as_ref().map(|h| &h[..]),
-                    &r.used_ms,
-                ],
-            )
-            .await
-            .pg()?;
-        Ok(())
+                    ),
+                    &[
+                        &&r.id[..],
+                        &&r.tenant.as_bytes()[..],
+                        &&r.account.as_bytes()[..],
+                        &&r.device.as_bytes()[..],
+                        &r.operator,
+                        &r.reason,
+                        &r.read_only,
+                        &r.ttl_ms,
+                        &r.created_ms,
+                        &r.expires_ms,
+                        &r.state.code(),
+                        &r.decided_ms,
+                        &r.ends_ms,
+                        &&r.request_hash[..],
+                        &r.token_hash.as_ref().map(|h| &h[..]),
+                        &r.used_ms,
+                    ],
+                )
+                .await
+                .pg()?;
+            Ok(())
+        })
+        .await
     }
 
     async fn support_request(&self, id: [u8; 16]) -> Result<Option<SupportRequest>, StoreError> {
@@ -1747,49 +1825,57 @@ impl SyncStore for PgStore {
         change: SupportChange,
         now_ms: i64,
     ) -> Result<Option<SupportRequest>, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let row = tx
-            .query_opt(
-                &format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = $1 AND id = $2 FOR UPDATE"),
-                &[&&t.as_bytes()[..], &&id[..]],
+        retried("support_update", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let row = tx
+                .query_opt(
+                    &format!(
+                        "SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = $1 AND id = $2 FOR UPDATE"
+                    ),
+                    &[&&t.as_bytes()[..], &&id[..]],
+                )
+                .await
+                .pg()?;
+            let Some(next) = row.as_ref().map(row::support_request).transpose()?.and_then(|r| r.apply(&change, now_ms))
+            else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE support_requests SET state = $3, decided_ms = $4, ends_ms = $5, token_hash = $6, used_ms = $7
+             WHERE tenant_id = $1 AND id = $2",
+                &[
+                    &&t.as_bytes()[..],
+                    &&id[..],
+                    &next.state.code(),
+                    &next.decided_ms,
+                    &next.ends_ms,
+                    &next.token_hash.as_ref().map(|h| &h[..]),
+                    &next.used_ms,
+                ],
             )
             .await
             .pg()?;
-        let Some(next) = row.as_ref().map(row::support_request).transpose()?.and_then(|r| r.apply(&change, now_ms))
-        else {
-            return Ok(None);
-        };
-        tx.execute(
-            "UPDATE support_requests SET state = $3, decided_ms = $4, ends_ms = $5, token_hash = $6, used_ms = $7
-             WHERE tenant_id = $1 AND id = $2",
-            &[
-                &&t.as_bytes()[..],
-                &&id[..],
-                &next.state.code(),
-                &next.decided_ms,
-                &next.ends_ms,
-                &next.token_hash.as_ref().map(|h| &h[..]),
-                &next.used_ms,
-            ],
-        )
+            tx.commit().await.pg()?;
+            Ok(Some(next))
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(Some(next))
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM sessions WHERE tenant_id = $1 AND family =
-                   (SELECT family FROM sessions WHERE tenant_id = $1 AND hash = $2)",
-                &[&&t.as_bytes()[..], &&token[..]],
-            )
-            .await
-            .pg()?;
-        Ok(n > 0)
+        retried("session_revoke", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = $1 AND family =
+                       (SELECT family FROM sessions WHERE tenant_id = $1 AND hash = $2)",
+                    &[&&t.as_bytes()[..], &&token[..]],
+                )
+                .await
+                .pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn link_create(
@@ -1800,32 +1886,43 @@ impl SyncStore for PgStore {
         max_open: u32,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
-        tx.execute(
-            "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND expires_ms <= $3",
-            &[&tb, &ab, &now_ms],
-        )
-        .await
-        .pg()?;
-        let open: i64 = tx
-            .query_one("SELECT COUNT(*) FROM device_links WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+        retried("link_create", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+            tx.execute(
+                "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND expires_ms <= $3",
+                &[&tb, &ab, &now_ms],
+            )
             .await
-            .pg()?
-            .get(0);
-        if open >= i64::from(max_open) {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            &[&tb, &ab, &&link.id[..], &&link.public[..], &&link.commitment[..], &link.created_ms, &link.expires_ms],
-        )
+            .pg()?;
+            let open: i64 = tx
+                .query_one("SELECT COUNT(*) FROM device_links WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+                .await
+                .pg()?
+                .get(0);
+            if open >= i64::from(max_open) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &tb,
+                    &ab,
+                    &&link.id[..],
+                    &&link.public[..],
+                    &&link.commitment[..],
+                    &link.created_ms,
+                    &link.expires_ms,
+                ],
+            )
+            .await
+            .pg()?;
+            tx.commit().await.pg()?;
+            Ok(true)
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(true)
     }
 
     async fn links(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<DeviceLink>, StoreError> {
@@ -1875,77 +1972,89 @@ impl SyncStore for PgStore {
         value: Vec<u8>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let (col, after) = step.columns();
-        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                &format!(
-                    "UPDATE device_links SET {col} = $5
-                     WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3 AND expires_ms > $4 AND {col} IS NULL{after}"
-                ),
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..], &now_ms, &value],
-            )
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("link_step", || async {
+            let (col, after) = step.columns();
+            let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    &format!(
+                        "UPDATE device_links SET {col} = $5
+                         WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3 AND expires_ms > $4 AND {col} IS NULL{after}"
+                    ),
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..], &now_ms, &value],
+                )
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn link_delete(&self, t: TenantId, a: AccountId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..]],
-            )
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("link_delete", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM device_links WHERE tenant_id = $1 AND account_id = $2 AND link_id = $3",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&id[..]],
+                )
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ob) = (&t.as_bytes()[..], &ask.owner.as_bytes()[..]);
-        // The owner's row in account_identities orders concurrent asks of one account.
-        tx.execute("SELECT 1 FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE", &[&tb, &ob])
-            .await
-            .pg()?;
-        tx.execute(
-            "DELETE FROM contact_asks WHERE tenant_id = $1 AND account_id = $2 AND expires_ms <= $3",
-            &[&tb, &ob, &now_ms],
-        )
-        .await
-        .pg()?;
-        let open: i64 = tx
-            .query_one("SELECT COUNT(*) FROM contact_asks WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ob])
-            .await
-            .pg()?
-            .get(0);
-        if open >= i64::from(max_open) {
-            return Ok(false);
-        }
-        let l = &ask.link;
-        let n = tx
-            .execute(
-                "INSERT INTO contact_asks
-                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
-                &[
-                    &tb,
-                    &&l.id[..],
-                    &ob,
-                    &&ask.contact.as_bytes()[..],
-                    &&l.public[..],
-                    &&l.commitment[..],
-                    &l.created_ms,
-                    &l.expires_ms,
-                ],
+        retried("ask_create", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ob) = (&t.as_bytes()[..], &ask.owner.as_bytes()[..]);
+            // The owner's row in account_identities orders concurrent asks of one account.
+            tx.execute(
+                "SELECT 1 FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
+                &[&tb, &ob],
             )
             .await
             .pg()?;
-        tx.commit().await.pg()?;
-        Ok(n == 1)
+            tx.execute(
+                "DELETE FROM contact_asks WHERE tenant_id = $1 AND account_id = $2 AND expires_ms <= $3",
+                &[&tb, &ob, &now_ms],
+            )
+            .await
+            .pg()?;
+            let open: i64 = tx
+                .query_one("SELECT COUNT(*) FROM contact_asks WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ob])
+                .await
+                .pg()?
+                .get(0);
+            if open >= i64::from(max_open) {
+                return Ok(false);
+            }
+            let l = &ask.link;
+            let n = tx
+                .execute(
+                    "INSERT INTO contact_asks
+                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                    &[
+                        &tb,
+                        &&l.id[..],
+                        &ob,
+                        &&ask.contact.as_bytes()[..],
+                        &&l.public[..],
+                        &&l.commitment[..],
+                        &l.created_ms,
+                        &l.expires_ms,
+                    ],
+                )
+                .await
+                .pg()?;
+            tx.commit().await.pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
@@ -1988,72 +2097,86 @@ impl SyncStore for PgStore {
         value: Vec<u8>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let (col, after) = step.columns();
-        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                &format!(
-                    "UPDATE contact_asks SET {col} = $4
-                     WHERE tenant_id = $1 AND link_id = $2 AND expires_ms > $3 AND {col} IS NULL{after}"
-                ),
-                &[&&t.as_bytes()[..], &&id[..], &now_ms, &value],
-            )
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("ask_step", || async {
+            let (col, after) = step.columns();
+            let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    &format!(
+                        "UPDATE contact_asks SET {col} = $4
+                         WHERE tenant_id = $1 AND link_id = $2 AND expires_ms > $3 AND {col} IS NULL{after}"
+                    ),
+                    &[&&t.as_bytes()[..], &&id[..], &now_ms, &value],
+                )
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute("DELETE FROM contact_asks WHERE tenant_id = $1 AND link_id = $2", &[&&t.as_bytes()[..], &&id[..]])
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("ask_delete", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM contact_asks WHERE tenant_id = $1 AND link_id = $2",
+                    &[&&t.as_bytes()[..], &&id[..]],
+                )
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn invite_create(&self, t: TenantId, i: SpaceInvite, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, sb) = (&t.as_bytes()[..], &i.space.as_bytes()[..]);
-        // One creator at a time per space, so the count holds.
-        tx.execute("SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE", &[&tb, &sb]).await.pg()?;
-        tx.execute(
-            "DELETE FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND expires_ms <= $3",
-            &[&tb, &sb, &now_ms],
-        )
-        .await
-        .pg()?;
-        let open: i64 = tx
-            .query_one("SELECT COUNT(*) FROM space_invites WHERE tenant_id = $1 AND space_id = $2", &[&tb, &sb])
-            .await
-            .pg()?
-            .get(0);
-        if open >= i64::from(max_open) {
-            return Ok(false);
-        }
-        let n = tx
-            .execute(
-                "INSERT INTO space_invites
-                   (tenant_id, invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
-                &[
-                    &tb,
-                    &&i.id[..],
-                    &sb,
-                    &&i.created_by.as_bytes()[..],
-                    &i.created_ms,
-                    &i.expires_ms,
-                    &i64::from(i.epoch),
-                    &i.offer,
-                    &i.escrow,
-                ],
+        retried("invite_create", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &i.space.as_bytes()[..]);
+            // One creator at a time per space, so the count holds.
+            tx.execute("SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE", &[&tb, &sb])
+                .await
+                .pg()?;
+            tx.execute(
+                "DELETE FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND expires_ms <= $3",
+                &[&tb, &sb, &now_ms],
             )
             .await
             .pg()?;
-        tx.commit().await.pg()?;
-        Ok(n == 1)
+            let open: i64 = tx
+                .query_one("SELECT COUNT(*) FROM space_invites WHERE tenant_id = $1 AND space_id = $2", &[&tb, &sb])
+                .await
+                .pg()?
+                .get(0);
+            if open >= i64::from(max_open) {
+                return Ok(false);
+            }
+            let n = tx
+                .execute(
+                    "INSERT INTO space_invites
+                       (tenant_id, invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+                    &[
+                        &tb,
+                        &&i.id[..],
+                        &sb,
+                        &&i.created_by.as_bytes()[..],
+                        &i.created_ms,
+                        &i.expires_ms,
+                        &i64::from(i.epoch),
+                        &i.offer,
+                        &i.escrow,
+                    ],
+                )
+                .await
+                .pg()?;
+            tx.commit().await.pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn invite(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<SpaceInvite>, StoreError> {
@@ -2073,16 +2196,19 @@ impl SyncStore for PgStore {
     }
 
     async fn invite_claim(&self, t: TenantId, id: [u8; 16], a: AccountId, now_ms: i64) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "UPDATE space_invites SET claimed_by = $3
-                 WHERE tenant_id = $1 AND invite_id = $2 AND expires_ms > $4 AND (claimed_by IS NULL OR claimed_by = $3)",
-                &[&&t.as_bytes()[..], &&id[..], &&a.as_bytes()[..], &now_ms],
-            )
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("invite_claim", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "UPDATE space_invites SET claimed_by = $3
+                     WHERE tenant_id = $1 AND invite_id = $2 AND expires_ms > $4 AND (claimed_by IS NULL OR claimed_by = $3)",
+                    &[&&t.as_bytes()[..], &&id[..], &&a.as_bytes()[..], &now_ms],
+                )
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn invites(&self, t: TenantId, s: SpaceId, now_ms: i64) -> Result<Vec<SpaceInvite>, StoreError> {
@@ -2101,15 +2227,18 @@ impl SyncStore for PgStore {
     }
 
     async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND invite_id = $3",
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
-            )
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("invite_delete", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM space_invites WHERE tenant_id = $1 AND space_id = $2 AND invite_id = $3",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
+                )
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn share_create(
@@ -2120,52 +2249,57 @@ impl SyncStore for PgStore {
         max_live: u32,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, sb) = (&t.as_bytes()[..], &l.space.as_bytes()[..]);
-        // One creator at a time per space, so the count holds.
-        tx.execute("SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE", &[&tb, &sb]).await.pg()?;
-        tx.execute(
-            "DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND expires_ms <= $3",
-            &[&tb, &sb, &now_ms],
-        )
-        .await
-        .pg()?;
-        let live: i64 = tx
-            .query_one("SELECT COUNT(*) FROM share_links WHERE tenant_id = $1 AND space_id = $2", &[&tb, &sb])
-            .await
-            .pg()?
-            .get(0);
-        if live >= i64::from(max_live) {
-            return Ok(false);
-        }
-        let pin = l.pin_check.as_ref().map(|p| &p[..]);
-        let n = tx
-            .execute(
-                "INSERT INTO share_links
-                   (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                    pin_failures, body, live_channel, live_proof)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
-                &[
-                    &tb,
-                    &&l.id[..],
-                    &sb,
-                    &&l.created_by.as_bytes()[..],
-                    &l.created_ms,
-                    &l.expires_ms,
-                    &l.max_opens_column(),
-                    &i64::from(l.opens),
-                    &pin,
-                    &i64::from(l.pin_failures),
-                    &body,
-                    &l.live_channel_column(),
-                    &l.live_proof_column(),
-                ],
+        retried("share_create", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &l.space.as_bytes()[..]);
+            // One creator at a time per space, so the count holds.
+            tx.execute("SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE", &[&tb, &sb])
+                .await
+                .pg()?;
+            tx.execute(
+                "DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND expires_ms <= $3",
+                &[&tb, &sb, &now_ms],
             )
             .await
             .pg()?;
-        tx.commit().await.pg()?;
-        Ok(n == 1)
+            let live: i64 = tx
+                .query_one("SELECT COUNT(*) FROM share_links WHERE tenant_id = $1 AND space_id = $2", &[&tb, &sb])
+                .await
+                .pg()?
+                .get(0);
+            if live >= i64::from(max_live) {
+                return Ok(false);
+            }
+            let pin = l.pin_check.as_ref().map(|p| &p[..]);
+            let n = tx
+                .execute(
+                    "INSERT INTO share_links
+                       (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
+                        pin_failures, body, live_channel, live_proof)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
+                    &[
+                        &tb,
+                        &&l.id[..],
+                        &sb,
+                        &&l.created_by.as_bytes()[..],
+                        &l.created_ms,
+                        &l.expires_ms,
+                        &l.max_opens_column(),
+                        &i64::from(l.opens),
+                        &pin,
+                        &i64::from(l.pin_failures),
+                        &body,
+                        &l.live_channel_column(),
+                        &l.live_proof_column(),
+                    ],
+                )
+                .await
+                .pg()?;
+            tx.commit().await.pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn share(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ShareLink>, StoreError> {
@@ -2207,77 +2341,88 @@ impl SyncStore for PgStore {
         max_pin_failures: u32,
         now_ms: i64,
     ) -> Result<ShareOpen, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ib) = (&t.as_bytes()[..], &id[..]);
-        // The row stays locked until commit, so concurrent opens decide one after another.
-        let link = tx
-            .query_opt(
-                &format!("SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = $1 AND link_id = $2 FOR UPDATE"),
-                &[&tb, &ib],
-            )
-            .await
-            .pg()?
-            .as_ref()
-            .map(row::share_link)
-            .transpose()?;
-        let Some(link) = link else { return Ok(ShareOpen::Gone) };
-        let out = match link.gate(pin.as_ref(), max_pin_failures, now_ms) {
-            ShareGate::Gone => return Ok(ShareOpen::Gone),
-            ShareGate::NeedsPin => return Ok(ShareOpen::NeedsPin),
-            ShareGate::WrongPin => {
-                tx.execute(
-                    "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = $1 AND link_id = $2",
+        retried("share_open", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ib) = (&t.as_bytes()[..], &id[..]);
+            // The row stays locked until commit, so concurrent opens decide one after another.
+            let link = tx
+                .query_opt(
+                    &format!(
+                        "SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = $1 AND link_id = $2 FOR UPDATE"
+                    ),
                     &[&tb, &ib],
                 )
                 .await
-                .pg()?;
-                ShareOpen::WrongPin { left: max_pin_failures.saturating_sub(link.pin_failures.saturating_add(1)) }
-            }
-            ShareGate::Open => {
-                let body: Vec<u8> = tx
-                    .query_one("SELECT body FROM share_links WHERE tenant_id = $1 AND link_id = $2", &[&tb, &ib])
+                .pg()?
+                .as_ref()
+                .map(row::share_link)
+                .transpose()?;
+            let Some(link) = link else { return Ok(ShareOpen::Gone) };
+            let out = match link.gate(pin.as_ref(), max_pin_failures, now_ms) {
+                ShareGate::Gone => return Ok(ShareOpen::Gone),
+                ShareGate::NeedsPin => return Ok(ShareOpen::NeedsPin),
+                ShareGate::WrongPin => {
+                    tx.execute(
+                        "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = $1 AND link_id = $2",
+                        &[&tb, &ib],
+                    )
                     .await
-                    .pg()?
-                    .get(0);
-                let spent = link.max_opens.is_some_and(|max| link.opens.saturating_add(1) >= max);
-                let empty: &[u8] = &[];
-                tx.execute(
-                    "UPDATE share_links SET opens = opens + 1, body = CASE WHEN $3 THEN $4 ELSE body END
-                     WHERE tenant_id = $1 AND link_id = $2",
-                    &[&tb, &ib, &spent, &empty],
-                )
-                .await
-                .pg()?;
-                ShareOpen::Opened(body)
-            }
-        };
-        tx.commit().await.pg()?;
-        Ok(out)
+                    .pg()?;
+                    ShareOpen::WrongPin { left: max_pin_failures.saturating_sub(link.pin_failures.saturating_add(1)) }
+                }
+                ShareGate::Open => {
+                    let body: Vec<u8> = tx
+                        .query_one("SELECT body FROM share_links WHERE tenant_id = $1 AND link_id = $2", &[&tb, &ib])
+                        .await
+                        .pg()?
+                        .get(0);
+                    let spent = link.max_opens.is_some_and(|max| link.opens.saturating_add(1) >= max);
+                    let empty: &[u8] = &[];
+                    tx.execute(
+                        "UPDATE share_links SET opens = opens + 1, body = CASE WHEN $3 THEN $4 ELSE body END
+                         WHERE tenant_id = $1 AND link_id = $2",
+                        &[&tb, &ib, &spent, &empty],
+                    )
+                    .await
+                    .pg()?;
+                    ShareOpen::Opened(body)
+                }
+            };
+            tx.commit().await.pg()?;
+            Ok(out)
+        })
+        .await
     }
 
     async fn share_purge(&self, t: TenantId, now_ms: i64, limit: u32) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "DELETE FROM share_links WHERE tenant_id = $1 AND link_id IN
-                   (SELECT link_id FROM share_links WHERE tenant_id = $1 AND expires_ms <= $2 LIMIT $3)",
-                &[&&t.as_bytes()[..], &now_ms, &i64::from(limit)],
-            )
-            .await
-            .pg()
+        retried("share_purge", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "DELETE FROM share_links WHERE tenant_id = $1 AND link_id IN
+                       (SELECT link_id FROM share_links WHERE tenant_id = $1 AND expires_ms <= $2 LIMIT $3)",
+                    &[&&t.as_bytes()[..], &now_ms, &i64::from(limit)],
+                )
+                .await
+                .pg()
+        })
+        .await
     }
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND link_id = $3",
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
-            )
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("share_delete", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND link_id = $3",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
+                )
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn recovery_put_capped(
@@ -2290,128 +2435,136 @@ impl SyncStore for PgStore {
         prefix: &str,
         max: u32,
     ) -> Result<RecoveryPut, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
-        // FOR UPDATE: one capped write per account at a time, so the count below holds until the insert.
-        let pinned: Option<Vec<u8>> = tx
-            .query_opt(
-                "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
-                &[&tb, &ab],
-            )
-            .await
-            .pg()?
-            .map(|r| r.get(0));
-        if pinned.as_deref() != Some(identity.as_slice()) {
-            return Ok(RecoveryPut::NotPinned);
-        }
-        let like = format!("{prefix}%");
-        let row = tx
-            .query_one(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE method = $3) FROM account_recovery
-                 WHERE tenant_id = $1 AND account_id = $2 AND method LIKE $4",
-                &[&tb, &ab, &method, &like],
+        retried("recovery_put_capped", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+            // FOR UPDATE: one capped write per account at a time, so the count below holds until the insert.
+            let pinned: Option<Vec<u8>> = tx
+                .query_opt(
+                    "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
+                    &[&tb, &ab],
+                )
+                .await
+                .pg()?
+                .map(|r| r.get(0));
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(RecoveryPut::NotPinned);
+            }
+            let like = format!("{prefix}%");
+            let row = tx
+                .query_one(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE method = $3) FROM account_recovery
+                     WHERE tenant_id = $1 AND account_id = $2 AND method LIKE $4",
+                    &[&tb, &ab, &method, &like],
+                )
+                .await
+                .pg()?;
+            let (held, this): (i64, i64) = (row.get(0), row.get(1));
+            if this == 0 && held >= i64::from(max) {
+                return Ok(RecoveryPut::Full);
+            }
+            tx.execute(
+                "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
+                &[&tb, &ab, &method, &envelope],
             )
             .await
             .pg()?;
-        let (held, this): (i64, i64) = (row.get(0), row.get(1));
-        if this == 0 && held >= i64::from(max) {
-            return Ok(RecoveryPut::Full);
-        }
-        tx.execute(
-            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (tenant_id, account_id, method) DO UPDATE SET envelope = excluded.envelope",
-            &[&tb, &ab, &method, &envelope],
-        )
+            tx.commit().await.pg()?;
+            Ok(RecoveryPut::Stored)
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(RecoveryPut::Stored)
     }
 
     async fn identity_repin(&self, t: TenantId, a: AccountId, repin: NewIdentity) -> Result<IdentityRepin, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
-        // FOR UPDATE: one re-pin (or capped recovery write) per account at a time.
-        let pinned: Option<Vec<u8>> = tx
-            .query_opt(
-                "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
-                &[&tb, &ab],
-            )
-            .await
-            .pg()?
-            .map(|r| r.get(0));
-        if pinned.as_deref() != Some(repin.old.as_slice()) {
-            return Ok(IdentityRepin::NotPinned);
-        }
-        let new = &repin.new[..];
-        tx.execute(
-            "UPDATE account_identities SET identity = $3 WHERE tenant_id = $1 AND account_id = $2",
-            &[&tb, &ab, &new],
-        )
-        .await
-        .pg()?;
-        tx.execute(
-            "INSERT INTO account_cards (tenant_id, account_id, card) VALUES ($1, $2, $3)
-             ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
-            &[&tb, &ab, &repin.card],
-        )
-        .await
-        .pg()?;
-        tx.execute("DELETE FROM account_recovery WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab]).await.pg()?;
-        let rows = tx
-            .query(
-                "SELECT device_id FROM devices
-                 WHERE tenant_id = $1 AND account_id = $2 AND revoked_ms IS NULL ORDER BY device_id",
-                &[&tb, &ab],
-            )
-            .await
-            .pg()?;
-        let mut revoked = Vec::new();
-        for r in &rows {
-            let device =
-                DeviceId::from_bytes(<[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("device id"))?);
-            if repin.keep.contains(&device) {
-                continue;
+        retried("identity_repin", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+            // FOR UPDATE: one re-pin (or capped recovery write) per account at a time.
+            let pinned: Option<Vec<u8>> = tx
+                .query_opt(
+                    "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2 FOR UPDATE",
+                    &[&tb, &ab],
+                )
+                .await
+                .pg()?
+                .map(|r| r.get(0));
+            if pinned.as_deref() != Some(repin.old.as_slice()) {
+                return Ok(IdentityRepin::NotPinned);
             }
-            let db = &device.as_bytes()[..];
+            let new = &repin.new[..];
             tx.execute(
-                "UPDATE devices SET revoked_ms = $4 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
-                &[&tb, &ab, &db, &repin.now_ms],
+                "UPDATE account_identities SET identity = $3 WHERE tenant_id = $1 AND account_id = $2",
+                &[&tb, &ab, &new],
             )
             .await
             .pg()?;
             tx.execute(
-                "DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
-                &[&tb, &ab, &db],
+                "INSERT INTO account_cards (tenant_id, account_id, card) VALUES ($1, $2, $3)
+                 ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
+                &[&tb, &ab, &repin.card],
             )
             .await
             .pg()?;
-            if let Some((_, events)) = repin.events.iter().find(|(d, _)| *d == device) {
-                insert_events(&tx, t, SpaceId::nil(), events, |_| Seq::ZERO).await?;
+            tx.execute("DELETE FROM account_recovery WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+                .await
+                .pg()?;
+            let rows = tx
+                .query(
+                    "SELECT device_id FROM devices
+                     WHERE tenant_id = $1 AND account_id = $2 AND revoked_ms IS NULL ORDER BY device_id",
+                    &[&tb, &ab],
+                )
+                .await
+                .pg()?;
+            let mut revoked = Vec::new();
+            for r in &rows {
+                let device =
+                    DeviceId::from_bytes(<[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("device id"))?);
+                if repin.keep.contains(&device) {
+                    continue;
+                }
+                let db = &device.as_bytes()[..];
+                tx.execute(
+                    "UPDATE devices SET revoked_ms = $4 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                    &[&tb, &ab, &db, &repin.now_ms],
+                )
+                .await
+                .pg()?;
+                tx.execute(
+                    "DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                    &[&tb, &ab, &db],
+                )
+                .await
+                .pg()?;
+                if let Some((_, events)) = repin.events.iter().find(|(d, _)| *d == device) {
+                    insert_events(&tx, t, SpaceId::nil(), events, |_| Seq::ZERO).await?;
+                }
+                revoked.push(device);
             }
-            revoked.push(device);
-        }
-        let seq: i64 = tx
-            .query_one(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM identity_changes WHERE tenant_id = $1 AND account_id = $2",
-                &[&tb, &ab],
+            let seq: i64 = tx
+                .query_one(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM identity_changes WHERE tenant_id = $1 AND account_id = $2",
+                    &[&tb, &ab],
+                )
+                .await
+                .pg()?
+                .get(0);
+            let old = &repin.old[..];
+            tx.execute(
+                "INSERT INTO identity_changes
+                     (tenant_id, account_id, seq, old_identity, new_identity, statement, signed, created_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[&tb, &ab, &seq, &old, &new, &repin.statement, &repin.signed, &repin.now_ms],
             )
             .await
-            .pg()?
-            .get(0);
-        let old = &repin.old[..];
-        tx.execute(
-            "INSERT INTO identity_changes
-                 (tenant_id, account_id, seq, old_identity, new_identity, statement, signed, created_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[&tb, &ab, &seq, &old, &new, &repin.statement, &repin.signed, &repin.now_ms],
-        )
+            .pg()?;
+            tx.commit().await.pg()?;
+            Ok(IdentityRepin::Repinned { revoked })
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(IdentityRepin::Repinned { revoked })
     }
 
     async fn identity_changes(&self, t: TenantId, a: AccountId) -> Result<Vec<StoredIdentityChange>, StoreError> {
@@ -2458,15 +2611,18 @@ impl SyncStore for PgStore {
     }
 
     async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM account_recovery WHERE tenant_id = $1 AND account_id = $2 AND method = $3",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &method],
-            )
-            .await
-            .pg()?;
-        Ok(n > 0)
+        retried("recovery_delete", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM account_recovery WHERE tenant_id = $1 AND account_id = $2 AND method = $3",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &method],
+                )
+                .await
+                .pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
@@ -2488,26 +2644,32 @@ impl SyncStore for PgStore {
         identity: [u8; 32],
         card: Vec<u8>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
-        let pinned: Option<Vec<u8>> = tx
-            .query_opt("SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2", &[&tb, &ab])
+        retried("account_card_set", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab) = (&t.as_bytes()[..], &a.as_bytes()[..]);
+            let pinned: Option<Vec<u8>> = tx
+                .query_opt(
+                    "SELECT identity FROM account_identities WHERE tenant_id = $1 AND account_id = $2",
+                    &[&tb, &ab],
+                )
+                .await
+                .pg()?
+                .map(|r| r.get(0));
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO account_cards (tenant_id, account_id, card) VALUES ($1, $2, $3)
+                 ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
+                &[&tb, &ab, &card],
+            )
             .await
-            .pg()?
-            .map(|r| r.get(0));
-        if pinned.as_deref() != Some(identity.as_slice()) {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO account_cards (tenant_id, account_id, card) VALUES ($1, $2, $3)
-             ON CONFLICT (tenant_id, account_id) DO UPDATE SET card = excluded.card",
-            &[&tb, &ab, &card],
-        )
+            .pg()?;
+            tx.commit().await.pg()?;
+            Ok(true)
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(true)
     }
 
     async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
@@ -2575,70 +2737,73 @@ impl SyncStore for PgStore {
     }
 
     async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        // The space row's lock orders key appends like change commits.
-        let space_head = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
-        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
-        let indexes: Vec<i64> = batch.events.iter().filter_map(|e| e.member_index.map(|i| i as i64)).collect();
-        if !indexes.is_empty() {
-            let taken = tx
-                .query_opt(
-                    "SELECT 1 FROM key_events WHERE tenant_id = $1 AND space_id = $2 AND member_index = ANY($3)",
-                    &[&tb, &sb, &indexes],
+        retried("key_append", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // The space row's lock orders key appends like change commits.
+            let space_head = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            let indexes: Vec<i64> = batch.events.iter().filter_map(|e| e.member_index.map(|i| i as i64)).collect();
+            if !indexes.is_empty() {
+                let taken = tx
+                    .query_opt(
+                        "SELECT 1 FROM key_events WHERE tenant_id = $1 AND space_id = $2 AND member_index = ANY($3)",
+                        &[&tb, &sb, &indexes],
+                    )
+                    .await
+                    .pg()?;
+                if taken.is_some() {
+                    return Ok(KeyAppend::IndexTaken);
+                }
+            }
+            let head: i64 = get(
+                &tx.query_one(
+                    "SELECT coalesce(max(seq), 0)::bigint FROM key_events WHERE tenant_id = $1 AND space_id = $2",
+                    &[&tb, &sb],
+                )
+                .await
+                .pg()?,
+                0,
+            )?;
+            let stmt = tx
+                .prepare_cached(
+                    "INSERT INTO key_events
+                     (tenant_id, space_id, seq, kind, member_index, recipient, sender, epoch, payload, created_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
                 )
                 .await
                 .pg()?;
-            if taken.is_some() {
-                return Ok(KeyAppend::IndexTaken);
+            let mut seqs = Vec::with_capacity(batch.events.len());
+            for (n, e) in batch.events.iter().enumerate() {
+                let seq = head + 1 + n as i64;
+                let index = e.member_index.map(|i| i as i64);
+                let recipient = e.recipient.as_ref().map(|a| &a.as_bytes()[..]);
+                tx.execute(
+                    &stmt,
+                    &[
+                        &tb,
+                        &sb,
+                        &seq,
+                        &e.kind.code(),
+                        &index,
+                        &recipient,
+                        &&e.sender.as_bytes()[..],
+                        &i64::from(e.epoch),
+                        &e.payload,
+                        &e.created_ms,
+                    ],
+                )
+                .await
+                .pg()?;
+                seqs.push(Seq(seq as u64));
             }
-        }
-        let head: i64 = get(
-            &tx.query_one(
-                "SELECT coalesce(max(seq), 0)::bigint FROM key_events WHERE tenant_id = $1 AND space_id = $2",
-                &[&tb, &sb],
-            )
-            .await
-            .pg()?,
-            0,
-        )?;
-        let stmt = tx
-            .prepare_cached(
-                "INSERT INTO key_events
-                 (tenant_id, space_id, seq, kind, member_index, recipient, sender, epoch, payload, created_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-            )
-            .await
-            .pg()?;
-        let mut seqs = Vec::with_capacity(batch.events.len());
-        for (n, e) in batch.events.iter().enumerate() {
-            let seq = head + 1 + n as i64;
-            let index = e.member_index.map(|i| i as i64);
-            let recipient = e.recipient.as_ref().map(|a| &a.as_bytes()[..]);
-            tx.execute(
-                &stmt,
-                &[
-                    &tb,
-                    &sb,
-                    &seq,
-                    &e.kind.code(),
-                    &index,
-                    &recipient,
-                    &&e.sender.as_bytes()[..],
-                    &i64::from(e.epoch),
-                    &e.payload,
-                    &e.created_ms,
-                ],
-            )
-            .await
-            .pg()?;
-            seqs.push(Seq(seq as u64));
-        }
-        set_parent(&tx, t, s, batch.parent).await?;
-        upsert_members(&tx, t, s, &batch.members).await?;
-        insert_events(&tx, t, s, &batch.outbox, |_| space_head).await?;
-        tx.commit().await.pg()?;
-        Ok(KeyAppend::Appended(seqs))
+            set_parent(&tx, t, s, batch.parent).await?;
+            upsert_members(&tx, t, s, &batch.members).await?;
+            insert_events(&tx, t, s, &batch.outbox, |_| space_head).await?;
+            tx.commit().await.pg()?;
+            Ok(KeyAppend::Appended(seqs))
+        })
+        .await
     }
 
     async fn key_events_after(
@@ -2716,27 +2881,30 @@ impl SyncStore for PgStore {
         now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let n = tx
-            .execute(
-                "UPDATE devices SET revoked_ms = $4
-                 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND revoked_ms IS NULL",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &now_ms],
+        retried("device_revoke", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let n = tx
+                .execute(
+                    "UPDATE devices SET revoked_ms = $4
+                     WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND revoked_ms IS NULL",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &now_ms],
+                )
+                .await
+                .pg()?;
+            tx.execute(
+                "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
             )
             .await
             .pg()?;
-        tx.execute(
-            "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3",
-            &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..]],
-        )
+            if n > 0 {
+                insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(n > 0)
+        })
         .await
-        .pg()?;
-        if n > 0 {
-            insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
-        }
-        tx.commit().await.pg()?;
-        Ok(n > 0)
     }
 
     async fn account_erase(
@@ -2747,35 +2915,38 @@ impl SyncStore for PgStore {
         existed: bool,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let key: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
-        let mut n = u64::from(existed);
-        // Spaces first, then the account's totals: the order every write takes their locks in.
-        n += tx
-            .execute("UPDATE spaces SET account_id = NULL WHERE tenant_id = $1 AND account_id = $2", &key)
-            .await
-            .pg()?;
-        for table in ACCOUNT_TABLES {
+        retried("account_erase", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let key: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&&t.as_bytes()[..], &&a.as_bytes()[..]];
+            let mut n = u64::from(existed);
+            // Spaces first, then the account's totals: the order every write takes their locks in.
             n += tx
-                .execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND account_id = $2"), &key)
+                .execute("UPDATE spaces SET account_id = NULL WHERE tenant_id = $1 AND account_id = $2", &key)
                 .await
                 .pg()?;
-        }
-        n += tx
-            .execute("DELETE FROM windows WHERE tenant_id = $1 AND key = $2", &[&&t.as_bytes()[..], &window_key])
-            .await
-            .pg()?;
-        n += tx
-            .execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = $1 AND account_id = $2", &key)
-            .await
-            .pg()?;
-        n += tx.execute("DELETE FROM space_invites WHERE tenant_id = $1 AND claimed_by = $2", &key).await.pg()?;
-        if n > 0 {
-            insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
-        }
-        tx.commit().await.pg()?;
-        Ok(n > 0)
+            for table in ACCOUNT_TABLES {
+                n += tx
+                    .execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND account_id = $2"), &key)
+                    .await
+                    .pg()?;
+            }
+            n += tx
+                .execute("DELETE FROM windows WHERE tenant_id = $1 AND key = $2", &[&&t.as_bytes()[..], &window_key])
+                .await
+                .pg()?;
+            n += tx
+                .execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = $1 AND account_id = $2", &key)
+                .await
+                .pg()?;
+            n += tx.execute("DELETE FROM space_invites WHERE tenant_id = $1 AND claimed_by = $2", &key).await.pg()?;
+            if n > 0 {
+                insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn push_target_put(
@@ -2785,52 +2956,58 @@ impl SyncStore for PgStore {
         p: &PushTarget,
         max_per_device: u32,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab, db) = (&t.as_bytes()[..], &a.as_bytes()[..], &p.device.as_bytes()[..]);
-        // The device's row serialises puts to its targets, so two can't both pass the cap.
-        tx.execute(
-            "SELECT 1 FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 FOR UPDATE",
-            &[&tb, &ab, &db],
-        )
-        .await
-        .pg()?;
-        let others: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM push_targets
-                 WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id <> $4",
-                &[&tb, &ab, &db, &p.id],
-            )
-            .await
-            .pg()?
-            .get(0);
-        if others >= i64::from(max_per_device) {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
-                                       updated_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (tenant_id, account_id, device_id, target_id) DO UPDATE SET platform = EXCLUDED.platform,
-                 token = EXCLUDED.token, topic = EXCLUDED.topic, kind = EXCLUDED.kind, updated_ms = EXCLUDED.updated_ms",
-            &[&tb, &ab, &db, &p.id, &p.platform, &p.token, &p.topic, &p.kind, &p.updated_ms],
-        )
-        .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(true)
-    }
-
-    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id = $4",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &id],
+        retried("push_target_put", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab, db) = (&t.as_bytes()[..], &a.as_bytes()[..], &p.device.as_bytes()[..]);
+            // The device's row serialises puts to its targets, so two can't both pass the cap.
+            tx.execute(
+                "SELECT 1 FROM devices WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 FOR UPDATE",
+                &[&tb, &ab, &db],
             )
             .await
             .pg()?;
-        Ok(n > 0)
+            let others: i64 = tx
+                .query_one(
+                    "SELECT count(*) FROM push_targets
+                     WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id <> $4",
+                    &[&tb, &ab, &db, &p.id],
+                )
+                .await
+                .pg()?
+                .get(0);
+            if others >= i64::from(max_per_device) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
+                                           updated_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (tenant_id, account_id, device_id, target_id) DO UPDATE SET platform = EXCLUDED.platform,
+                     token = EXCLUDED.token, topic = EXCLUDED.topic, kind = EXCLUDED.kind, updated_ms = EXCLUDED.updated_ms",
+                &[&tb, &ab, &db, &p.id, &p.platform, &p.token, &p.topic, &p.kind, &p.updated_ms],
+            )
+            .await
+            .pg()?;
+            tx.commit().await.pg()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
+        retried("push_target_delete", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM push_targets WHERE tenant_id = $1 AND account_id = $2 AND device_id = $3 AND target_id = $4",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&d.as_bytes()[..], &id],
+                )
+                .await
+                .pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
@@ -2849,35 +3026,41 @@ impl SyncStore for PgStore {
     }
 
     async fn notify_enqueue(&self, t: TenantId, payload: Vec<u8>, now_ms: i64) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        let row = client
-            .query_one(
-                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES ($1, $2, $2, $3)
-                 RETURNING job_id",
-                &[&&t.as_bytes()[..], &now_ms, &payload],
-            )
-            .await
-            .pg()?;
-        Ok(get::<i64>(&row, 0)? as u64)
+        retried("notify_enqueue", || async {
+            let client = self.client().await?;
+            let row = client
+                .query_one(
+                    "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES ($1, $2, $2, $3)
+                     RETURNING job_id",
+                    &[&&t.as_bytes()[..], &now_ms, &payload],
+                )
+                .await
+                .pg()?;
+            Ok(get::<i64>(&row, 0)? as u64)
+        })
+        .await
     }
 
     async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
-        let client = self.client().await?;
-        let rows = client
-            .query(
-                &format!(
-                    "UPDATE notify_jobs SET due_ms = $2, attempts = attempts + 1
-                     WHERE job_id IN (SELECT job_id FROM notify_jobs WHERE due_ms <= $1 ORDER BY due_ms, job_id
-                                      LIMIT $3 FOR UPDATE SKIP LOCKED)
-                     RETURNING {NOTIFY_COLUMNS}"
-                ),
-                &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
-            )
-            .await
-            .pg()?;
-        let mut jobs = rows.iter().map(row::notify_job).collect::<Result<Vec<_>, _>>()?;
-        jobs.sort_by_key(|j| j.id);
-        Ok(jobs)
+        retried("notify_lease", || async {
+            let client = self.client().await?;
+            let rows = client
+                .query(
+                    &format!(
+                        "UPDATE notify_jobs SET due_ms = $2, attempts = attempts + 1
+                         WHERE job_id IN (SELECT job_id FROM notify_jobs WHERE due_ms <= $1 ORDER BY due_ms, job_id
+                                          LIMIT $3 FOR UPDATE SKIP LOCKED)
+                         RETURNING {NOTIFY_COLUMNS}"
+                    ),
+                    &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
+                )
+                .await
+                .pg()?;
+            let mut jobs = rows.iter().map(row::notify_job).collect::<Result<Vec<_>, _>>()?;
+            jobs.sort_by_key(|j| j.id);
+            Ok(jobs)
+        })
+        .await
     }
 
     async fn notify_finish(
@@ -2887,15 +3070,18 @@ impl SyncStore for PgStore {
         s: SpaceId,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let n = tx.execute("DELETE FROM notify_jobs WHERE job_id = $1", &[&sql_u64(id)]).await.pg()?;
-        if n > 0 && !events.is_empty() {
-            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.pg()?;
-        Ok(n > 0)
+        retried("notify_finish", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let n = tx.execute("DELETE FROM notify_jobs WHERE job_id = $1", &[&sql_u64(id)]).await.pg()?;
+            if n > 0 && !events.is_empty() {
+                let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn notify_retry(
@@ -2907,56 +3093,62 @@ impl SyncStore for PgStore {
         s: SpaceId,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let n = tx
-            .execute(
-                "UPDATE notify_jobs SET due_ms = $2, payload = $3 WHERE job_id = $1",
-                &[&sql_u64(id), &due_ms, &payload],
-            )
-            .await
-            .pg()?;
-        if n > 0 && !events.is_empty() {
-            let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.pg()?;
-        Ok(n > 0)
+        retried("notify_retry", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let n = tx
+                .execute(
+                    "UPDATE notify_jobs SET due_ms = $2, payload = $3 WHERE job_id = $1",
+                    &[&sql_u64(id), &due_ms, &payload],
+                )
+                .await
+                .pg()?;
+            if n > 0 && !events.is_empty() {
+                let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let (tb, ab, sb) = (&s.tenant.as_bytes()[..], &s.account.as_bytes()[..], &s.space.as_bytes()[..]);
-        // One put per account at a time (a lock for the transaction), so two can't both pass the cap.
-        tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&SCHEDULED_LOCK, &account_lock_key(s.account)])
-            .await
-            .pg()?;
-        let others: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name <> $3",
-                &[&tb, &ab, &s.name],
+        retried("scheduled_put", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, ab, sb) = (&s.tenant.as_bytes()[..], &s.account.as_bytes()[..], &s.space.as_bytes()[..]);
+            // One put per account at a time (a lock for the transaction), so two can't both pass the cap.
+            tx.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&SCHEDULED_LOCK, &account_lock_key(s.account)])
+                .await
+                .pg()?;
+            let others: i64 = tx
+                .query_one(
+                    "SELECT count(*) FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name <> $3",
+                    &[&tb, &ab, &s.name],
+                )
+                .await
+                .pg()?
+                .get(0);
+            if others >= i64::from(max_per_account) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
+                                               created_ms, payload, channel, heard_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9, $10)
+                 ON CONFLICT (tenant_id, account_id, name) DO UPDATE SET space_id = EXCLUDED.space_id,
+                     due_ms = EXCLUDED.due_ms, silence_ms = EXCLUDED.silence_ms,
+                     generation = scheduled_notify.generation + 1, payload = EXCLUDED.payload,
+                     channel = EXCLUDED.channel, heard_ms = EXCLUDED.heard_ms",
+                &[&tb, &ab, &s.name, &sb, &s.due_ms, &s.silence_ms, &s.created_ms, &s.payload, &s.channel, &s.heard_ms],
             )
             .await
-            .pg()?
-            .get(0);
-        if others >= i64::from(max_per_account) {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
-                                           created_ms, payload, channel, heard_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $8, $9, $10)
-             ON CONFLICT (tenant_id, account_id, name) DO UPDATE SET space_id = EXCLUDED.space_id,
-                 due_ms = EXCLUDED.due_ms, silence_ms = EXCLUDED.silence_ms,
-                 generation = scheduled_notify.generation + 1, payload = EXCLUDED.payload,
-                 channel = EXCLUDED.channel, heard_ms = EXCLUDED.heard_ms",
-            &[&tb, &ab, &s.name, &sb, &s.due_ms, &s.silence_ms, &s.created_ms, &s.payload, &s.channel, &s.heard_ms],
-        )
+            .pg()?;
+            tx.commit().await.pg()?;
+            Ok(true)
+        })
         .await
-        .pg()?;
-        tx.commit().await.pg()?;
-        Ok(true)
     }
 
     async fn scheduled_get(
@@ -3002,16 +3194,19 @@ impl SyncStore for PgStore {
         generation: i64,
         due_ms: i64,
     ) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "UPDATE scheduled_notify SET due_ms = $4, generation = generation + 1
-                 WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $5",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name, &due_ms, &generation],
-            )
-            .await
-            .pg()?;
-        Ok(n > 0)
+        retried("scheduled_extend", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "UPDATE scheduled_notify SET due_ms = $4, generation = generation + 1
+                     WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $5",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name, &due_ms, &generation],
+                )
+                .await
+                .pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn scheduled_heard(
@@ -3022,33 +3217,39 @@ impl SyncStore for PgStore {
         channel: &str,
         heard_ms: i64,
     ) -> Result<Option<i64>, StoreError> {
-        let client = self.client().await?;
-        // The select sees the rows as they were before the update, which changes nothing it reads.
-        let row = client
-            .query_one(
-                "WITH heard AS (
-                     UPDATE scheduled_notify SET heard_ms = $5
-                     WHERE tenant_id = $1 AND account_id = $2 AND space_id = $3 AND channel = $4 AND silence_ms > 0
-                       AND heard_ms < $5)
-                 SELECT min(silence_ms) FROM scheduled_notify
-                 WHERE tenant_id = $1 AND account_id = $2 AND space_id = $3 AND channel = $4 AND silence_ms > 0",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&space.as_bytes()[..], &channel, &heard_ms],
-            )
-            .await
-            .pg()?;
-        Ok(row.get(0))
+        retried("scheduled_heard", || async {
+            let client = self.client().await?;
+            // The select sees the rows as they were before the update, which changes nothing it reads.
+            let row = client
+                .query_one(
+                    "WITH heard AS (
+                         UPDATE scheduled_notify SET heard_ms = $5
+                         WHERE tenant_id = $1 AND account_id = $2 AND space_id = $3 AND channel = $4 AND silence_ms > 0
+                           AND heard_ms < $5)
+                     SELECT min(silence_ms) FROM scheduled_notify
+                     WHERE tenant_id = $1 AND account_id = $2 AND space_id = $3 AND channel = $4 AND silence_ms > 0",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&space.as_bytes()[..], &channel, &heard_ms],
+                )
+                .await
+                .pg()?;
+            Ok(row.get(0))
+        })
+        .await
     }
 
     async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        let n = client
-            .execute(
-                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3",
-                &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name],
-            )
-            .await
-            .pg()?;
-        Ok(n > 0)
+        retried("scheduled_cancel", || async {
+            let client = self.client().await?;
+            let n = client
+                .execute(
+                    "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &name],
+                )
+                .await
+                .pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn scheduled_lease(
@@ -3057,21 +3258,24 @@ impl SyncStore for PgStore {
         lease_ms: i64,
         limit: u32,
     ) -> Result<Vec<ScheduledNotify>, StoreError> {
-        let client = self.client().await?;
-        let rows = client
-            .query(
-                &format!(
-                    "UPDATE scheduled_notify SET due_ms = $2
-                     WHERE (tenant_id, account_id, name) IN (
-                         SELECT tenant_id, account_id, name FROM scheduled_notify WHERE due_ms <= $1 ORDER BY due_ms
-                         LIMIT $3 FOR UPDATE SKIP LOCKED)
-                     RETURNING {SCHEDULED_COLUMNS}"
-                ),
-                &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
-            )
-            .await
-            .pg()?;
-        rows.iter().map(row::scheduled).collect()
+        retried("scheduled_lease", || async {
+            let client = self.client().await?;
+            let rows = client
+                .query(
+                    &format!(
+                        "UPDATE scheduled_notify SET due_ms = $2
+                         WHERE (tenant_id, account_id, name) IN (
+                             SELECT tenant_id, account_id, name FROM scheduled_notify WHERE due_ms <= $1 ORDER BY due_ms
+                             LIMIT $3 FOR UPDATE SKIP LOCKED)
+                         RETURNING {SCHEDULED_COLUMNS}"
+                    ),
+                    &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
+                )
+                .await
+                .pg()?;
+            rows.iter().map(row::scheduled).collect()
+        })
+        .await
     }
 
     async fn scheduled_fire(
@@ -3083,30 +3287,34 @@ impl SyncStore for PgStore {
         notify: Option<Vec<u8>>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let tb = &t.as_bytes()[..];
-        let n = tx
-            .execute(
-                "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $4
-                   AND heard_ms + silence_ms <= $5",
-                &[&tb, &&a.as_bytes()[..], &name, &generation, &now_ms],
-            )
-            .await
-            .pg()?;
-        if n == 0 {
-            return Ok(false);
-        }
-        if let Some(payload) = notify {
-            tx.execute(
-                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES ($1, $2, $2, $3)",
-                &[&tb, &now_ms, &payload],
-            )
-            .await
-            .pg()?;
-        }
-        tx.commit().await.pg()?;
-        Ok(true)
+        retried("scheduled_fire", || async {
+            let notify = notify.clone();
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let tb = &t.as_bytes()[..];
+            let n = tx
+                .execute(
+                    "DELETE FROM scheduled_notify WHERE tenant_id = $1 AND account_id = $2 AND name = $3 AND generation = $4
+                       AND heard_ms + silence_ms <= $5",
+                    &[&tb, &&a.as_bytes()[..], &name, &generation, &now_ms],
+                )
+                .await
+                .pg()?;
+            if n == 0 {
+                return Ok(false);
+            }
+            if let Some(payload) = notify {
+                tx.execute(
+                    "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES ($1, $2, $2, $3)",
+                    &[&tb, &now_ms, &payload],
+                )
+                .await
+                .pg()?;
+            }
+            tx.commit().await.pg()?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
@@ -3170,21 +3378,24 @@ impl SyncStore for PgStore {
         ids: &[RecordKey],
         now_ms: i64,
     ) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        let list = teisync_storage::window_ids(ids);
-        let row = client
-            .query_one(
-                "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
-                 VALUES ($1, $2, $3, $4, 1, $5, $6)
-                 ON CONFLICT (tenant_id, stream, key) DO UPDATE
-                 SET space_id = excluded.space_id, version = windows.version + 1, ids = excluded.ids,
-                     updated_ms = excluded.updated_ms
-                 RETURNING version",
-                &[&&t.as_bytes()[..], &stream, &key, &&s.as_bytes()[..], &list, &now_ms],
-            )
-            .await
-            .pg()?;
-        Ok(row.get::<_, i64>(0) as u64)
+        retried("window_put", || async {
+            let client = self.client().await?;
+            let list = teisync_storage::window_ids(ids);
+            let row = client
+                .query_one(
+                    "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
+                     VALUES ($1, $2, $3, $4, 1, $5, $6)
+                     ON CONFLICT (tenant_id, stream, key) DO UPDATE
+                     SET space_id = excluded.space_id, version = windows.version + 1, ids = excluded.ids,
+                         updated_ms = excluded.updated_ms
+                     RETURNING version",
+                    &[&&t.as_bytes()[..], &stream, &key, &&s.as_bytes()[..], &list, &now_ms],
+                )
+                .await
+                .pg()?;
+            Ok(row.get::<_, i64>(0) as u64)
+        })
+        .await
     }
 
     async fn window_get(&self, t: TenantId, stream: &str, key: &str) -> Result<Option<StoredWindow>, StoreError> {
@@ -3304,66 +3515,75 @@ impl SyncStore for PgStore {
         s: SpaceId,
         events: Vec<NewOutboxEvent>,
     ) -> Result<Vec<[u8; 16]>, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        // The row lock waits for a commit in flight; writers that come after find no space.
-        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let head = info.seq;
-        let billed = match info.account {
-            Some(a) => Some((a, space_usage(&tx, t, s, info.bytes).await?)),
-            None => None,
-        };
-        let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
-        let orphans = tx
-            .query(
-                "SELECT b.blob_id FROM blobs b WHERE b.tenant_id = $1 AND b.space_id = $2 AND NOT EXISTS
-                   (SELECT 1 FROM blobs o WHERE o.tenant_id = $1 AND o.blob_id = b.blob_id AND o.space_id <> $2)",
-                &key,
-            )
-            .await
-            .pg()?
-            .iter()
-            .map(|r| <[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("blob id")))
-            .collect::<Result<Vec<_>, _>>()?;
-        for table in SPACE_TABLES {
-            tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
-        }
-        tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = $1 AND parent = $2", &key).await.pg()?;
-        // Last: the children's rows above are locked before the account's.
-        if let Some((a, held)) = billed {
-            let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
-            add_usage(&tx, t, a, &gone).await?;
-        }
-        insert_events(&tx, t, s, &events, |_| head).await?;
-        tx.commit().await.pg()?;
-        Ok(orphans)
+        retried("space_delete", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // The row lock waits for a commit in flight; writers that come after find no space.
+            let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let head = info.seq;
+            let billed = match info.account {
+                Some(a) => Some((a, space_usage(&tx, t, s, info.bytes).await?)),
+                None => None,
+            };
+            let key: [&(dyn ToSql + Sync); 2] = [&&t.as_bytes()[..], &&s.as_bytes()[..]];
+            let orphans = tx
+                .query(
+                    "SELECT b.blob_id FROM blobs b WHERE b.tenant_id = $1 AND b.space_id = $2 AND NOT EXISTS
+                       (SELECT 1 FROM blobs o WHERE o.tenant_id = $1 AND o.blob_id = b.blob_id AND o.space_id <> $2)",
+                    &key,
+                )
+                .await
+                .pg()?
+                .iter()
+                .map(|r| <[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("blob id")))
+                .collect::<Result<Vec<_>, _>>()?;
+            for table in SPACE_TABLES {
+                tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
+            }
+            tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = $1 AND parent = $2", &key).await.pg()?;
+            // Last: the children's rows above are locked before the account's.
+            if let Some((a, held)) = billed {
+                let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
+                add_usage(&tx, t, a, &gone).await?;
+            }
+            insert_events(&tx, t, s, &events, |_| head).await?;
+            tx.commit().await.pg()?;
+            Ok(orphans)
+        })
+        .await
     }
 
     async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "DELETE FROM records r WHERE r.tenant_id = $1 AND r.deleted AND EXISTS
-                   (SELECT 1 FROM changes c WHERE c.tenant_id = r.tenant_id AND c.space_id = r.space_id
-                      AND c.seq = r.seq AND c.hlc < $2)",
-                &[&&t.as_bytes()[..], &(before.as_u64() as i64)],
-            )
-            .await
-            .pg()
+        retried("purge_trash", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "DELETE FROM records r WHERE r.tenant_id = $1 AND r.deleted AND EXISTS
+                       (SELECT 1 FROM changes c WHERE c.tenant_id = r.tenant_id AND c.space_id = r.space_id
+                          AND c.seq = r.seq AND c.hlc < $2)",
+                    &[&&t.as_bytes()[..], &(before.as_u64() as i64)],
+                )
+                .await
+                .pg()
+        })
+        .await
     }
 
     async fn audit_append(&self, e: AuditEntry) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        let tenant: Option<&[u8]> = e.tenant.as_ref().map(|t| &t.as_bytes()[..]);
-        let row = client
-            .query_one(
-                "INSERT INTO admin_audit (at_ms, tenant_id, action, target, request_id, detail)
-                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-                &[&e.at_ms, &tenant, &e.action, &e.target, &e.request_id, &e.detail],
-            )
-            .await
-            .pg()?;
-        Ok(get::<i64>(&row, 0)? as u64)
+        retried("audit_append", || async {
+            let client = self.client().await?;
+            let tenant: Option<&[u8]> = e.tenant.as_ref().map(|t| &t.as_bytes()[..]);
+            let row = client
+                .query_one(
+                    "INSERT INTO admin_audit (at_ms, tenant_id, action, target, request_id, detail)
+                     VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                    &[&e.at_ms, &tenant, &e.action, &e.target, &e.request_id, &e.detail],
+                )
+                .await
+                .pg()?;
+            Ok(get::<i64>(&row, 0)? as u64)
+        })
+        .await
     }
 
     async fn audit_page(&self, t: Option<TenantId>, after: u64, limit: u32) -> Result<Vec<AuditRecord>, StoreError> {
@@ -3396,21 +3616,24 @@ impl SyncStore for PgStore {
     }
 
     async fn field_key_put(&self, name: FieldKeyName, wrapped: Vec<u8>, now_ms: i64) -> Result<bool, StoreError> {
-        let (kind, scope) = name.scope.to_parts();
-        let client = self.client().await?;
-        let stmt = client
-            .prepare_cached(
-                "INSERT INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-            )
-            .await
-            .pg()?;
-        let (kind, generation) = (i16::from(kind), i64::from(name.generation));
-        let n = client
-            .execute(&stmt, &[&&name.tenant.as_bytes()[..], &kind, &&scope[..], &generation, &wrapped, &now_ms])
-            .await
-            .pg()?;
-        Ok(n == 1)
+        retried("field_key_put", || async {
+            let (kind, scope) = name.scope.to_parts();
+            let client = self.client().await?;
+            let stmt = client
+                .prepare_cached(
+                    "INSERT INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                )
+                .await
+                .pg()?;
+            let (kind, generation) = (i16::from(kind), i64::from(name.generation));
+            let n = client
+                .execute(&stmt, &[&&name.tenant.as_bytes()[..], &kind, &&scope[..], &generation, &wrapped, &now_ms])
+                .await
+                .pg()?;
+            Ok(n == 1)
+        })
+        .await
     }
 
     async fn field_keys(&self, t: TenantId, scope: FieldKeyScope) -> Result<Vec<StoredFieldKey>, StoreError> {
@@ -3427,35 +3650,38 @@ impl SyncStore for PgStore {
     }
 
     async fn field_keys_shred(&self, t: TenantId, scope: FieldKeyScope, now_ms: i64) -> Result<Vec<u32>, StoreError> {
-        let (kind, scope) = scope.to_parts();
-        let (tb, kind, scope) = (&t.as_bytes()[..], i16::from(kind), &scope[..]);
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        // Waits for a server making the first key right now, so the update below sees it.
-        tx.execute(
-            "INSERT INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms, shredded_ms)
-             VALUES ($1, $2, $3, 1, ''::bytea, $4, $4) ON CONFLICT DO NOTHING",
-            &[&tb, &kind, &scope, &now_ms],
-        )
-        .await
-        .pg()?;
-        tx.execute(
-            "UPDATE field_keys SET wrapped = ''::bytea, shredded_ms = $4
-             WHERE tenant_id = $1 AND scope_kind = $2 AND scope_id = $3 AND shredded_ms = 0",
-            &[&tb, &kind, &scope, &now_ms],
-        )
-        .await
-        .pg()?;
-        let rows = tx
-            .query(
-                "SELECT generation FROM field_keys
-                 WHERE tenant_id = $1 AND scope_kind = $2 AND scope_id = $3 ORDER BY generation",
-                &[&tb, &kind, &scope],
+        retried("field_keys_shred", || async {
+            let (kind, scope) = scope.to_parts();
+            let (tb, kind, scope) = (&t.as_bytes()[..], i16::from(kind), &scope[..]);
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // Waits for a server making the first key right now, so the update below sees it.
+            tx.execute(
+                "INSERT INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms, shredded_ms)
+                 VALUES ($1, $2, $3, 1, ''::bytea, $4, $4) ON CONFLICT DO NOTHING",
+                &[&tb, &kind, &scope, &now_ms],
             )
             .await
             .pg()?;
-        tx.commit().await.pg()?;
-        rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
+            tx.execute(
+                "UPDATE field_keys SET wrapped = ''::bytea, shredded_ms = $4
+                 WHERE tenant_id = $1 AND scope_kind = $2 AND scope_id = $3 AND shredded_ms = 0",
+                &[&tb, &kind, &scope, &now_ms],
+            )
+            .await
+            .pg()?;
+            let rows = tx
+                .query(
+                    "SELECT generation FROM field_keys
+                     WHERE tenant_id = $1 AND scope_kind = $2 AND scope_id = $3 ORDER BY generation",
+                    &[&tb, &kind, &scope],
+                )
+                .await
+                .pg()?;
+            tx.commit().await.pg()?;
+            rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
+        })
+        .await
     }
 
     async fn field_keys_shredded(
@@ -3498,25 +3724,31 @@ impl SyncStore for PgStore {
     }
 
     async fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "INSERT INTO event_feeds (feed, spec, updated_ms) VALUES ($1, $2, $3)
-                 ON CONFLICT (feed) DO UPDATE SET spec = excluded.spec, updated_ms = excluded.updated_ms",
-                &[&feed.0, &spec, &now_ms],
-            )
-            .await
-            .pg()
-            .map(drop)
+        retried("feed_put", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "INSERT INTO event_feeds (feed, spec, updated_ms) VALUES ($1, $2, $3)
+                     ON CONFLICT (feed) DO UPDATE SET spec = excluded.spec, updated_ms = excluded.updated_ms",
+                    &[&feed.0, &spec, &now_ms],
+                )
+                .await
+                .pg()
+                .map(drop)
+        })
+        .await
     }
 
     async fn feed_delete(&self, feed: &FeedId) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let n = tx.execute("DELETE FROM event_feeds WHERE feed = $1", &[&feed.0]).await.pg()?;
-        tx.execute("DELETE FROM outbox WHERE feed = $1", &[&feed.0]).await.pg()?;
-        tx.commit().await.pg()?;
-        Ok(n > 0)
+        retried("feed_delete", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let n = tx.execute("DELETE FROM event_feeds WHERE feed = $1", &[&feed.0]).await.pg()?;
+            tx.execute("DELETE FROM outbox WHERE feed = $1", &[&feed.0]).await.pg()?;
+            tx.commit().await.pg()?;
+            Ok(n > 0)
+        })
+        .await
     }
 
     async fn feeds(&self) -> Result<Vec<StoredFeed>, StoreError> {
@@ -3550,22 +3782,25 @@ impl SyncStore for PgStore {
         lease_ms: i64,
         limit: u32,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        // The feed's row serialises leases: each one sees the leases before it.
-        if tx.query_opt("SELECT 1 FROM event_feeds WHERE feed = $1 FOR UPDATE", &[&feed.0]).await.pg()?.is_none() {
-            return Ok(Vec::new());
-        }
-        let sql = format!(
-            "UPDATE outbox SET next_ms = $4, attempts = attempts + 1 WHERE id IN ({LEASE_DUE}) RETURNING {OUTBOX_COLUMNS}"
-        );
-        let stmt = tx.prepare_cached(&sql).await.pg()?;
-        let until = now_ms.saturating_add(lease_ms);
-        let rows = tx.query(&stmt, &[&feed.0, &now_ms, &i64::from(limit), &until]).await.pg()?;
-        tx.commit().await.pg()?;
-        let mut out = rows.iter().map(row::outbox_event).collect::<Result<Vec<_>, _>>()?;
-        out.sort_unstable_by_key(|e| e.pos);
-        Ok(out)
+        retried("outbox_lease", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // The feed's row serialises leases: each one sees the leases before it.
+            if tx.query_opt("SELECT 1 FROM event_feeds WHERE feed = $1 FOR UPDATE", &[&feed.0]).await.pg()?.is_none() {
+                return Ok(Vec::new());
+            }
+            let sql = format!(
+                "UPDATE outbox SET next_ms = $4, attempts = attempts + 1 WHERE id IN ({LEASE_DUE}) RETURNING {OUTBOX_COLUMNS}"
+            );
+            let stmt = tx.prepare_cached(&sql).await.pg()?;
+            let until = now_ms.saturating_add(lease_ms);
+            let rows = tx.query(&stmt, &[&feed.0, &now_ms, &i64::from(limit), &until]).await.pg()?;
+            tx.commit().await.pg()?;
+            let mut out = rows.iter().map(row::outbox_event).collect::<Result<Vec<_>, _>>()?;
+            out.sort_unstable_by_key(|e| e.pos);
+            Ok(out)
+        })
+        .await
     }
 
     async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos], now_ms: i64) -> Result<u64, StoreError> {
@@ -3604,14 +3839,17 @@ impl SyncStore for PgStore {
     }
 
     async fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "UPDATE outbox SET state = 0, attempts = 0, next_ms = $2, done_ms = NULL WHERE feed = $1 AND state = 2",
-                &[&feed.0, &now_ms],
-            )
-            .await
-            .pg()
+        retried("outbox_requeue", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "UPDATE outbox SET state = 0, attempts = 0, next_ms = $2, done_ms = NULL WHERE feed = $1 AND state = 2",
+                    &[&feed.0, &now_ms],
+                )
+                .await
+                .pg()
+        })
+        .await
     }
 
     async fn outbox_purge(
@@ -3621,15 +3859,18 @@ impl SyncStore for PgStore {
         dead_before_ms: i64,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE feed = $1
-                   AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3)) ORDER BY id LIMIT $4)",
-                &[&feed.0, &delivered_before_ms, &dead_before_ms, &i64::from(limit)],
-            )
-            .await
-            .pg()
+        retried("outbox_purge", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE feed = $1
+                       AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3)) ORDER BY id LIMIT $4)",
+                    &[&feed.0, &delivered_before_ms, &dead_before_ms, &i64::from(limit)],
+                )
+                .await
+                .pg()
+        })
+        .await
     }
 
     async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
@@ -3763,7 +4004,7 @@ impl SyncStore for PgStore {
     }
 
     async fn bucket_index(&self, t: TenantId, s: SpaceId, rows: &[(BucketUpsert, Seq)]) -> Result<(), StoreError> {
-        upsert_bucket_rows(&self.client().await?, t, s, rows, true).await
+        retried("bucket_index", || async { upsert_bucket_rows(&self.client().await?, t, s, rows, true).await }).await
     }
 
     async fn records_scan(
@@ -3808,26 +4049,32 @@ impl SyncStore for PgStore {
     }
 
     async fn rule_built(&self, rule: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "INSERT INTO rules_built (rule, built_ms) VALUES ($1, $2)
-                 ON CONFLICT (rule) DO UPDATE SET built_ms = excluded.built_ms",
-                &[&&rule[..], &now_ms],
-            )
-            .await
-            .pg()?;
-        Ok(())
+        retried("rule_built", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "INSERT INTO rules_built (rule, built_ms) VALUES ($1, $2)
+                     ON CONFLICT (rule) DO UPDATE SET built_ms = excluded.built_ms",
+                    &[&&rule[..], &now_ms],
+                )
+                .await
+                .pg()?;
+            Ok(())
+        })
+        .await
     }
 
     async fn rules_retire(&self, keep: &[[u8; 16]]) -> Result<u64, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let keep: Vec<&[u8]> = keep.iter().map(|k| &k[..]).collect();
-        tx.execute("DELETE FROM rules_built WHERE NOT (rule = ANY($1))", &[&keep]).await.pg()?;
-        let n = tx.execute("DELETE FROM bucket_rows WHERE NOT (rule = ANY($1))", &[&keep]).await.pg()?;
-        tx.commit().await.pg()?;
-        Ok(n)
+        retried("rules_retire", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let keep: Vec<&[u8]> = keep.iter().map(|k| &k[..]).collect();
+            tx.execute("DELETE FROM rules_built WHERE NOT (rule = ANY($1))", &[&keep]).await.pg()?;
+            let n = tx.execute("DELETE FROM bucket_rows WHERE NOT (rule = ANY($1))", &[&keep]).await.pg()?;
+            tx.commit().await.pg()?;
+            Ok(n)
+        })
+        .await
     }
 
     async fn series_chunks(
@@ -3880,41 +4127,49 @@ impl SyncStore for PgStore {
     }
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let before = before.min(info.seq.next());
-        if before <= info.floor {
-            return Ok(0);
-        }
-        let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64)];
-        // The change each latest kv key keeps stays below the floor: snapshots send it.
-        let freed: i64 = tx
-            .query_one(
-                &format!("SELECT COALESCE(SUM(octet_length(body)), 0)::bigint FROM changes WHERE {PRUNED_CHANGES}"),
+        retried("prune", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let before = before.min(info.seq.next());
+            if before <= info.floor {
+                return Ok(0);
+            }
+            let key: [&(dyn ToSql + Sync); 3] = [&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64)];
+            // The change each latest kv key keeps stays below the floor: snapshots send it.
+            let freed: i64 = tx
+                .query_one(
+                    &format!("SELECT COALESCE(SUM(octet_length(body)), 0)::bigint FROM changes WHERE {PRUNED_CHANGES}"),
+                    &key,
+                )
+                .await
+                .pg()?
+                .get(0);
+            let n = tx.execute(&format!("DELETE FROM changes WHERE {PRUNED_CHANGES}"), &key).await.pg()?;
+            tx.execute("DELETE FROM dedupe WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
+            tx.execute(
+                "DELETE FROM bucket_rows WHERE tenant_id = $1 AND space_id = $2 AND NOT present AND seq < $3",
                 &key,
             )
             .await
-            .pg()?
-            .get(0);
-        let n = tx.execute(&format!("DELETE FROM changes WHERE {PRUNED_CHANGES}"), &key).await.pg()?;
-        tx.execute("DELETE FROM dedupe WHERE tenant_id = $1 AND space_id = $2 AND seq < $3", &key).await.pg()?;
-        tx.execute("DELETE FROM bucket_rows WHERE tenant_id = $1 AND space_id = $2 AND NOT present AND seq < $3", &key)
+            .pg()?;
+            tx.execute("DELETE FROM series WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
+                .await
+                .pg()?;
+            tx.execute("DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
+                .await
+                .pg()?;
+            tx.execute(
+                "UPDATE spaces SET floor = $3, bytes = GREATEST(bytes - $4, 0) WHERE tenant_id = $1 AND space_id = $2",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64), &freed],
+            )
             .await
             .pg()?;
-        tx.execute("DELETE FROM series WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key).await.pg()?;
-        tx.execute("DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
-            .await
-            .pg()?;
-        tx.execute(
-            "UPDATE spaces SET floor = $3, bytes = GREATEST(bytes - $4, 0) WHERE tenant_id = $1 AND space_id = $2",
-            &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(before.0 as i64), &freed],
-        )
+            follow_account(&tx, t, &info, &BTreeMap::new()).await?;
+            tx.commit().await.pg()?;
+            Ok(n)
+        })
         .await
-        .pg()?;
-        follow_account(&tx, t, &info, &BTreeMap::new()).await?;
-        tx.commit().await.pg()?;
-        Ok(n)
     }
 
     async fn trash_page(
@@ -3954,77 +4209,83 @@ impl SyncStore for PgStore {
     }
 
     async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let stmt = tx
-            .prepare_cached(
-                "DELETE FROM records
-                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec = $4 AND deleted AND seq = $5",
-            )
-            .await
-            .pg()?;
-        let mark = tx
-            .prepare_cached(
-                "INSERT INTO records_expired (tenant_id, space_id, coll, rec) VALUES ($1, $2, $3, $4)
-                 ON CONFLICT DO NOTHING",
-            )
-            .await
-            .pg()?;
-        let mut n = 0;
-        for (key, seq) in records {
-            let (tb, sb, coll, rec) =
-                (&t.as_bytes()[..], &s.as_bytes()[..], i64::from(key.coll.0), &key.rec.as_bytes()[..]);
-            if tx.execute(&stmt, &[&tb, &sb, &coll, &rec, &sql_u64(seq.0)]).await.pg()? > 0 {
-                tx.execute(&mark, &[&tb, &sb, &coll, &rec]).await.pg()?;
-                n += 1;
+        retried("trash_expire", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let stmt = tx
+                .prepare_cached(
+                    "DELETE FROM records
+                     WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec = $4 AND deleted AND seq = $5",
+                )
+                .await
+                .pg()?;
+            let mark = tx
+                .prepare_cached(
+                    "INSERT INTO records_expired (tenant_id, space_id, coll, rec) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT DO NOTHING",
+                )
+                .await
+                .pg()?;
+            let mut n = 0;
+            for (key, seq) in records {
+                let (tb, sb, coll, rec) =
+                    (&t.as_bytes()[..], &s.as_bytes()[..], i64::from(key.coll.0), &key.rec.as_bytes()[..]);
+                if tx.execute(&stmt, &[&tb, &sb, &coll, &rec, &sql_u64(seq.0)]).await.pg()? > 0 {
+                    tx.execute(&mark, &[&tb, &sb, &coll, &rec]).await.pg()?;
+                    n += 1;
+                }
             }
-        }
-        tx.commit().await.pg()?;
-        Ok(n)
+            tx.commit().await.pg()?;
+            Ok(n)
+        })
+        .await
     }
 
     async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let head = info.seq;
-        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
-                     WHERE tenant_id = $1 AND space_id = $2 AND lapses_ms > 0 AND lapses_ms <= $3 AND change_seq < $5
-                     ORDER BY lapses_ms LIMIT $4"
-                ),
-                &[&tb, &sb, &sql_u64(now_ms), &i64::from(limit), &(head.0 as i64)],
+        retried("kv_expire", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let info = read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let head = info.seq;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            let rows = tx
+                .query(
+                    &format!(
+                        "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
+                         WHERE tenant_id = $1 AND space_id = $2 AND lapses_ms > 0 AND lapses_ms <= $3 AND change_seq < $5
+                         ORDER BY lapses_ms LIMIT $4"
+                    ),
+                    &[&tb, &sb, &sql_u64(now_ms), &i64::from(limit), &(head.0 as i64)],
+                )
+                .await
+                .pg()?;
+            let lapsed: Vec<(KvKey, KvLatestRow)> = rows.iter().map(kv_latest).collect::<Result<_, _>>()?;
+            let gone = expired_plan(&lapsed, &read_stale(&tx, t, s, head).await?);
+            if gone.dropped.is_empty() {
+                return Ok(0);
+            }
+            let colls: Vec<i64> = lapsed.iter().map(|(k, _)| i64::from(k.coll.0)).collect();
+            let digests: Vec<&[u8]> = lapsed.iter().map(|(k, _)| &k.key[..]).collect();
+            tx.execute(
+                "DELETE FROM kv_latest WHERE tenant_id = $1 AND space_id = $2
+                   AND (coll, kv_key) IN (SELECT * FROM UNNEST($3::bigint[], $4::bytea[]))",
+                &[&tb, &sb, &colls, &digests],
             )
             .await
             .pg()?;
-        let lapsed: Vec<(KvKey, KvLatestRow)> = rows.iter().map(kv_latest).collect::<Result<_, _>>()?;
-        let gone = expired_plan(&lapsed, &read_stale(&tx, t, s, head).await?);
-        if gone.dropped.is_empty() {
-            return Ok(0);
-        }
-        let colls: Vec<i64> = lapsed.iter().map(|(k, _)| i64::from(k.coll.0)).collect();
-        let digests: Vec<&[u8]> = lapsed.iter().map(|(k, _)| &k.key[..]).collect();
-        tx.execute(
-            "DELETE FROM kv_latest WHERE tenant_id = $1 AND space_id = $2
-               AND (coll, kv_key) IN (SELECT * FROM UNNEST($3::bigint[], $4::bytea[]))",
-            &[&tb, &sb, &colls, &digests],
-        )
+            write_kv(&tx, t, s, &gone).await?;
+            tx.execute(
+                "UPDATE spaces SET bytes = GREATEST(bytes - $3, 0) WHERE tenant_id = $1 AND space_id = $2",
+                &[&tb, &sb, &i64::try_from(gone.freed).unwrap_or(i64::MAX)],
+            )
+            .await
+            .pg()?;
+            follow_account(&tx, t, &info, &BTreeMap::new()).await?;
+            tx.commit().await.pg()?;
+            Ok(gone.dropped.len() as u64)
+        })
         .await
-        .pg()?;
-        write_kv(&tx, t, s, &gone).await?;
-        tx.execute(
-            "UPDATE spaces SET bytes = GREATEST(bytes - $3, 0) WHERE tenant_id = $1 AND space_id = $2",
-            &[&tb, &sb, &i64::try_from(gone.freed).unwrap_or(i64::MAX)],
-        )
-        .await
-        .pg()?;
-        follow_account(&tx, t, &info, &BTreeMap::new()).await?;
-        tx.commit().await.pg()?;
-        Ok(gone.dropped.len() as u64)
     }
 
     async fn kv_page(
@@ -4091,29 +4352,32 @@ impl SyncStore for PgStore {
     }
 
     async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {
-        let mut client = self.client().await?;
-        let tx = client.transaction().await.pg()?;
-        read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let seqs: Vec<i64> = found.iter().map(|(_, r)| r.change.0 as i64).collect();
-        let rows = tx
-            .query(
-                "SELECT seq FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq = ANY($3)",
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &seqs],
-            )
-            .await
-            .pg()?;
-        let mut there = BTreeSet::new();
-        for r in &rows {
-            there.insert(r.seq(0)?);
-        }
-        let present: Vec<(KvKey, KvLatestRow)> =
-            found.iter().filter(|(_, r)| there.contains(&r.change)).copied().collect();
-        let keys: Vec<KvKey> = present.iter().map(|(k, _)| *k).collect();
-        let plan =
-            reindex_plan(&read_kv(&tx, t, s, &keys).await?, &present, &read_stale(&tx, t, s, Seq(u64::MAX)).await?);
-        write_kv(&tx, t, s, &plan).await?;
-        tx.commit().await.pg()?;
-        Ok(plan.rows.len() as u64)
+        retried("kv_reindex", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            read_space(&tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let seqs: Vec<i64> = found.iter().map(|(_, r)| r.change.0 as i64).collect();
+            let rows = tx
+                .query(
+                    "SELECT seq FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq = ANY($3)",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &seqs],
+                )
+                .await
+                .pg()?;
+            let mut there = BTreeSet::new();
+            for r in &rows {
+                there.insert(r.seq(0)?);
+            }
+            let present: Vec<(KvKey, KvLatestRow)> =
+                found.iter().filter(|(_, r)| there.contains(&r.change)).copied().collect();
+            let keys: Vec<KvKey> = present.iter().map(|(k, _)| *k).collect();
+            let plan =
+                reindex_plan(&read_kv(&tx, t, s, &keys).await?, &present, &read_stale(&tx, t, s, Seq(u64::MAX)).await?);
+            write_kv(&tx, t, s, &plan).await?;
+            tx.commit().await.pg()?;
+            Ok(plan.rows.len() as u64)
+        })
+        .await
     }
 }
 

@@ -1,8 +1,9 @@
 //! The conformance suite every backend runs (feature `conformance`).
 //!
 //! Each check makes its own tenant and spaces with random ids, so the checks can share one database and run
-//! again on a database that already holds data. Call [`run_all`] from a backend's tests, and
-//! [`backend_epoch_is_stable`] with two stores opened on the same database.
+//! again on a database that already holds data. Call [`run_all`] from a backend's tests,
+//! [`backend_epoch_is_stable`] with two stores opened on the same database, and, on a backend whose transactions
+//! can deadlock, [`deadlock_loser_runs_again`] with a [`LockHolder`] on its own connection.
 //!
 //! These are test functions: they panic on a failed check.
 #![allow(
@@ -121,6 +122,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     scheduled_notify_fires_once(&*store).await;
     scheduled_notify_hears_its_channel(&*store).await;
     scheduled_notify_cap_holds_under_races(store.clone()).await;
+    lock_conflicts_are_run_again(store.clone()).await;
     notify_stats_count_the_backlog(&*store).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
@@ -1359,6 +1361,125 @@ pub async fn scheduled_notify_cap_holds_under_races<S: SyncStore>(store: Arc<S>)
     let armed = store.scheduled_list(t, a).await.unwrap().len();
     assert_eq!(armed, stored);
     assert!(armed <= 3, "{armed} armed past a cap of 3");
+}
+
+/// Two writes racing for the same rows both commit: a backend runs the one that lost a deadlock again, instead of
+/// refusing it as a retry.
+///
+/// On MySQL, two timers put at once for an account with none yet lock the same gap and its insert position in
+/// opposite orders and deadlock, and two sign-ins in one tenant at once (each sweeping expired sessions, then
+/// adding its own) can too. Postgres serialises the first with a lock, and SQLite has one writer, so there they
+/// never conflict; the check still holds. [`deadlock_loser_runs_again`] provokes a deadlock for certain.
+pub async fn lock_conflicts_are_run_again<S: SyncStore>(store: Arc<S>) {
+    for round in 0..16u8 {
+        let (t, a) = (TenantId::new_random(), AccountId::new_random());
+        let space = new_space(SpaceMode::Readable, vec![]);
+        let s = space.id;
+        store.create_space(t, space).await.unwrap();
+        let put = |name: &str| {
+            let store = store.clone();
+            let timer = ScheduledNotify {
+                tenant: t,
+                account: a,
+                name: name.into(),
+                space: s,
+                due_ms: NOW_MS + 3_600_000,
+                silence_ms: 0,
+                generation: 0,
+                created_ms: NOW_MS,
+                payload: vec![round],
+                channel: None,
+                heard_ms: 0,
+            };
+            tokio::spawn(async move { store.scheduled_put(&timer, 10).await })
+        };
+        let (one, two) = (put("one"), put("two"));
+        assert!(one.await.unwrap().unwrap(), "round {round}");
+        assert!(two.await.unwrap().unwrap(), "round {round}");
+        assert_eq!(store.scheduled_list(t, a).await.unwrap().len(), 2, "round {round}");
+
+        let sign_in = |h: u8| {
+            let store = store.clone();
+            let session = NewSession {
+                hash: [h; 32],
+                family: [h; 16],
+                account: a,
+                device: None,
+                expires_at_ms: NOW_MS as u64 + 60_000,
+            };
+            tokio::spawn(async move { store.session_create(t, session, NOW_MS as u64).await })
+        };
+        let (one, two) = (sign_in(1), sign_in(2));
+        one.await.unwrap().unwrap();
+        two.await.unwrap().unwrap();
+    }
+}
+
+/// The other side of [`deadlock_loser_runs_again`]: one transaction on the backend's own connection, outside the
+/// store, that takes the locks a store write takes in the opposite order.
+pub trait LockHolder: Send {
+    /// Opens a transaction and takes the lock on account `a`'s totals that every write to them takes, then writes
+    /// enough else in it (rows of other accounts of `t`) that a backend choosing which side of a deadlock to roll
+    /// back by the work done picks the store's.
+    fn lock_account(&mut self, t: TenantId, a: AccountId) -> impl Future<Output = ()> + Send;
+
+    /// Whether another transaction waits for a lock this one holds.
+    fn blocks_another(&mut self) -> impl Future<Output = bool> + Send;
+
+    /// Locks space `s`'s row, waiting until the transaction holding it ends, then commits. An error if this
+    /// transaction was the one rolled back.
+    fn lock_space_and_commit(&mut self, t: TenantId, s: SpaceId) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// The store's re-runs, by operation, as [`deadlock_loser_runs_again`] sees them.
+struct Reruns(std::sync::Mutex<Vec<&'static str>>);
+
+impl crate::RetryObserver for Reruns {
+    fn retried(&self, op: &'static str) {
+        self.0.lock().unwrap().push(op);
+    }
+
+    fn exhausted(&self, _: &'static str) {}
+}
+
+impl Reruns {
+    fn of(&self, op: &str) -> usize {
+        self.0.lock().unwrap().iter().filter(|o| **o == op).count()
+    }
+}
+
+static RERUNS: Reruns = Reruns(std::sync::Mutex::new(Vec::new()));
+static WATCH: std::sync::Once = std::sync::Once::new();
+
+/// A real deadlock between a store write and another transaction on the same rows: the store's write, rolled back,
+/// runs again and commits, and so does the other.
+///
+/// Moving a space to an account locks the space's row, then the account's totals. `holder` locks the totals first;
+/// once the move waits for them, `holder` asks for the space's row, closing the circle. MySQL rolls back the side
+/// that did less work, Postgres the side that waited first (when its `deadlock_timeout` runs out): the store's
+/// either way. The test process must not install another [`RetryObserver`](crate::RetryObserver).
+///
+/// SQLite runs one write at a time, so its transactions never deadlock; it doesn't run this check.
+pub async fn deadlock_loser_runs_again<S: SyncStore + 'static, H: LockHolder>(store: Arc<S>, mut holder: H) {
+    WATCH.call_once(|| assert!(crate::set_retry_observer(&RERUNS), "the test process has another retry observer"));
+    let (t, s) = fresh(&*store).await;
+    let a = AccountId::new_random();
+    let before = RERUNS.of("set_space_account");
+    holder.lock_account(t, a).await;
+    let mover = {
+        let store = store.clone();
+        tokio::spawn(async move { store.set_space_account(t, s, Some(a)).await })
+    };
+    let mut polls = 0;
+    while !holder.blocks_another().await {
+        polls += 1;
+        assert!(polls < 1_000, "the move never waited for the account's totals");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    holder.lock_space_and_commit(t, s).await.expect("the store's write is the one rolled back");
+    assert_eq!(mover.await.unwrap().unwrap(), None, "the move commits after running again");
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().account, Some(a));
+    assert!(RERUNS.of("set_space_account") > before, "the move lost the deadlock and ran again");
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.

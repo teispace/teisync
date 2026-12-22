@@ -67,6 +67,8 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 |---|---|---|---|
 | `storage_seconds` | histogram | `op` | Latency of every storage call |
 | `storage_errors_total` | counter | `op`, `kind` | Storage calls that failed |
+| `storage_retries_total` | counter | `op` | Transactions run again after losing a deadlock (Postgres and MySQL) |
+| `storage_retries_exhausted_total` | counter | `op` | Transactions that lost a deadlock on their last attempt and were answered with `retry` |
 | `retention_pruned_changes_total` | counter | | Changes dropped from logs past the history window |
 | `retention_passes_total` | counter | `outcome` | Retention passes |
 | `retention_pass_seconds` | histogram | | How long a pass took |
@@ -142,6 +144,9 @@ sum(teisync_connections_open)
 sum(rate(teisync_requests_total{outcome="error"}[5m])) / sum(rate(teisync_requests_total[5m]))
 # Storage p95, by operation
 histogram_quantile(0.95, sum by (le, op) (rate(teisync_storage_seconds_bucket[5m])))
+# Deadlocks run again, and the ones that still lost (answered 503 retry), by operation
+sum by (op) (rate(teisync_storage_retries_total[5m]))
+sum by (op) (rate(teisync_storage_retries_exhausted_total[5m]))
 # Share of push attempts that failed or will be retried, by sender
 sum by (sender) (rate(teisync_notify_pushes_total{outcome=~"failed|retry"}[15m]))
   / sum by (sender) (rate(teisync_notify_pushes_total[15m]))
