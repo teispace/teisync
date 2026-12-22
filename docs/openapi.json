@@ -985,7 +985,7 @@
             }
           },
           "413": {
-            "description": "An object is too large (JSON), or the body is over the server's limit (text)",
+            "description": "An object, or the file, is larger than the field allows (JSON), or the body is over the server's limit (text)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1000,7 +1000,19 @@
             }
           },
           "415": {
-            "$ref": "#/components/responses/UnsupportedMediaType"
+            "description": "The file's media type isn't one the field takes (JSON), or the body isn't `application/json` (text)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
@@ -1078,10 +1090,34 @@
             }
           },
           "413": {
-            "$ref": "#/components/responses/TooLarge"
+            "description": "The file is larger than the field allows (JSON), or the body is over the server's limit (text)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "415": {
-            "$ref": "#/components/responses/UnsupportedMediaType"
+            "description": "The file's media type isn't one the field takes (JSON), or the body isn't `application/json` (text)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"
@@ -11261,6 +11297,24 @@
               "$ref": "#/components/schemas/FileObject"
             },
             "description": "1 to 1000 objects."
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The blob field the file is for (`collection.field`, uploads): its upload policy applies."
+          },
+          "media_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The file's media type (uploads): checked against the field's `types`, and a direct object's `Content-Type`."
+          },
+          "forms": {
+            "type": "boolean",
+            "description": "The device sends `POST` forms (S3 POST policies); without it, it gets `PUT` URLs."
           }
         },
         "additionalProperties": false
@@ -11319,6 +11373,20 @@
               "$ref": "#/components/schemas/FileObject"
             },
             "description": "Every object of the file (1 to 1000); each must be stored."
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "As in the upload request."
+          },
+          "media_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "As in the upload request."
           }
         },
         "additionalProperties": false
@@ -12822,7 +12890,7 @@
         "properties": {
           "method": {
             "type": "string",
-            "description": "`PUT` or `GET`."
+            "description": "`PUT`, `POST` or `GET`."
           },
           "url": {
             "type": "string",
@@ -12837,6 +12905,19 @@
               }
             },
             "description": "Headers to send with it, as `[name, value]` pairs."
+          },
+          "fields": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "`POST` only (`forms`): the form fields to send, in this order, as `[name, value]` pairs of a\n`multipart/form-data` body whose last part is the object's bytes, named `file` (an S3 POST policy upload)."
           },
           "expires_at_ms": {
             "type": "integer",

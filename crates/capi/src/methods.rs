@@ -962,19 +962,26 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
         }
         Ok(Method::Attach) => {
             let r: pb::AttachRequest = decode(req)?;
-            let mode = file_mode(r.mode());
-            let value = client.attach(convert::space(&r.space)?, &r.data, mode, &r.media_type, r.name).map_err(sdk)?;
-            pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
+            let (space, mode) = (convert::space(&r.space)?, file_mode(r.mode()));
+            let value = if r.collection.is_empty() && r.field.is_empty() {
+                client.attach(space, &r.data, mode, &r.media_type, r.name)
+            } else {
+                client.attach_field(space, &r.collection, &r.field, &r.data, &r.media_type, r.name)
+            };
+            pb::AttachReply { value: Some(value.map_err(sdk)?.into()) }.encode_to_vec()
         }
         Ok(Method::AttachPath) => {
             let r: pb::AttachPathRequest = decode(req)?;
             if r.path.is_empty() {
                 return Err(invalid("attach_path needs a path"));
             }
-            let (space, mode) = (convert::space(&r.space)?, file_mode(r.mode()));
-            let value =
-                client.attach_path(space, std::path::Path::new(&r.path), mode, &r.media_type, r.name).map_err(sdk)?;
-            pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
+            let (space, mode, path) = (convert::space(&r.space)?, file_mode(r.mode()), std::path::Path::new(&r.path));
+            let value = if r.collection.is_empty() && r.field.is_empty() {
+                client.attach_path(space, path, mode, &r.media_type, r.name)
+            } else {
+                client.attach_field_path(space, &r.collection, &r.field, path, &r.media_type, r.name)
+            };
+            pb::AttachReply { value: Some(value.map_err(sdk)?.into()) }.encode_to_vec()
         }
         Ok(Method::ReleaseFile) => {
             let r: pb::ReleaseFileRequest = decode(req)?;

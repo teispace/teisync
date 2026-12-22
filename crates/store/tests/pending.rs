@@ -190,7 +190,16 @@ fn queued_uploads_count_until_done() {
     let mut s = device();
     let space = SpaceId::new_v7(1);
     let blob = [7u8; 16];
-    s.queue_upload(&NewUpload { blob, space, size: 3, objects: vec![], staged: "up/07".into() }).unwrap();
+    s.queue_upload(&NewUpload {
+        blob,
+        space,
+        size: 3,
+        objects: vec![],
+        staged: "up/07".into(),
+        field: None,
+        media_type: None,
+    })
+    .unwrap();
     assert_eq!(s.pending_uploads().unwrap(), 1);
     s.upload_done(blob).unwrap();
     assert_eq!(s.pending_uploads().unwrap(), 0);

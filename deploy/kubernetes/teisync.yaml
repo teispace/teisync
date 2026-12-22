@@ -1,0 +1,274 @@
+# teisync-server for clusters without Helm, rendered from deploy/helm/teisync by deploy/kubernetes/render.sh with
+# deploy/kubernetes/values.yaml. Don't edit it here: copy it, or patch it with kustomize (kustomization.yaml).
+#   kubectl create namespace teisync
+#   kubectl -n teisync create secret generic teisync --from-env-file=teisync.env
+#   # edit the ConfigMap's teisync.toml (tenants, [files]) in your copy
+#   kubectl -n teisync apply -f teisync.yaml
+# docs/kubernetes.md walks through it.
+---
+# Source: teisync/templates/pdb.yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: teisync
+  namespace: teisync
+  labels:
+    helm.sh/chart: teisync-0.1.0
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: teisync
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: teisync
+      app.kubernetes.io/instance: teisync
+---
+# Source: teisync/templates/serviceaccount.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: teisync
+  namespace: teisync
+  labels:
+    helm.sh/chart: teisync-0.1.0
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: teisync
+automountServiceAccountToken: false
+---
+# Source: teisync/templates/configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: teisync
+  namespace: teisync
+  labels:
+    helm.sh/chart: teisync-0.1.0
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: teisync
+data:
+  # Rendered from the chart's `config` value (deploy/helm/teisync/values.yaml); secrets come from the environment.
+  teisync.toml: |
+    listen = "0.0.0.0:8080"
+    
+    [files]
+    bucket = "teisync-files"
+    store = "s3"
+    
+    [log]
+    format = "json"
+    level = "info"
+    
+    [metrics]
+    listen = "0.0.0.0:9464"
+    
+    [shutdown]
+    delay_secs = 10
+    drain_secs = 25
+    
+    [storage]
+    max_connections = 16
+    
+    [[tenants]]
+    audiences = ["teisync"]
+    id = "0193a1b2-0000-7000-8000-000000000001"
+    issuer = "https://auth.example.com"
+    jwks_url = "https://auth.example.com/.well-known/jwks.json"
+---
+# Source: teisync/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: teisync
+  namespace: teisync
+  labels:
+    helm.sh/chart: teisync-0.1.0
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: teisync
+spec:
+  type: ClusterIP
+  # No session affinity: a device that reconnects to another pod resumes from its cursor.
+  sessionAffinity: None
+  selector:
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+---
+# Source: teisync/templates/service.yaml
+# /metrics, /healthz and /readyz: for Prometheus, never for the internet.
+apiVersion: v1
+kind: Service
+metadata:
+  name: teisync-metrics
+  namespace: teisync
+  labels:
+    helm.sh/chart: teisync-0.1.0
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: teisync
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+  ports:
+    - name: metrics
+      port: 9464
+      targetPort: metrics
+      protocol: TCP
+---
+# Source: teisync/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: teisync
+  namespace: teisync
+  labels:
+    helm.sh/chart: teisync-0.1.0
+    app.kubernetes.io/name: teisync
+    app.kubernetes.io/instance: teisync
+    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/part-of: teisync
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  minReadySeconds: 10
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: teisync
+      app.kubernetes.io/instance: teisync
+  template:
+    metadata:
+      annotations:
+        # A changed configuration or schema rolls the pods.
+        checksum/config: f7f90f4e08324bce831d08b28b56a9a0d87d353873ff169d621fbbc4761044a4
+      labels:
+        helm.sh/chart: teisync-0.1.0
+        app.kubernetes.io/name: teisync
+        app.kubernetes.io/instance: teisync
+        app.kubernetes.io/version: "0.1.0"
+        app.kubernetes.io/managed-by: Helm
+        app.kubernetes.io/part-of: teisync
+    spec:
+      serviceAccountName: teisync
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # SIGTERM starts the server's own drain ([shutdown]): /readyz turns 503 for delay_secs while endpoints update
+      # (what a preStop sleep would do, without a shell in the image), then sync connections close with 1012 and
+      # requests in flight get drain_secs. Kubernetes waits for both, and a margin.
+      terminationGracePeriodSeconds: 40
+      enableServiceLinks: false
+      containers:
+        - name: teisync
+          image: "ghcr.io/teispace/teisync-server:0.1.0"
+          imagePullPolicy: IfNotPresent
+          args: ["/etc/teisync/teisync.toml"]
+          envFrom:
+            - secretRef:
+                name: teisync
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+          # The probes use the metrics listener: plain HTTP even when the main one has [tls].
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            failureThreshold: 60
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            failureThreshold: 3
+            periodSeconds: 10
+            timeoutSeconds: 3
+          # Storage and the bus answer, and the node isn't draining.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            failureThreshold: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            limits:
+              memory: 1Gi
+            requests:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/teisync
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/teisync
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: teisync
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+      topologySpreadConstraints:
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: teisync
+              app.kubernetes.io/name: teisync
+          maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: teisync
+              app.kubernetes.io/name: teisync
+          maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway

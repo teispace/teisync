@@ -185,6 +185,10 @@ struct RawField {
     #[serde(default)]
     variants: Vec<String>,
     #[serde(default)]
+    max_bytes: Option<u64>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default)]
     retired: bool,
     #[serde(default)]
     franking: bool,
@@ -868,6 +872,15 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         (_, None) => None,
         (_, Some(_)) => return Err(bad(format!("field `{at}`: only blob fields have `upload`"))),
     };
+    if (rf.max_bytes.is_some() || !rf.types.is_empty()) && ty != FieldType::Blob {
+        return Err(bad(format!("field `{at}`: only blob fields have `max_bytes` and `types`")));
+    }
+    if rf.max_bytes == Some(0) {
+        return Err(bad(format!("field `{at}`: `max_bytes` must be at least 1")));
+    }
+    if let Some(t) = rf.types.iter().find(|t| !crate::files::valid_media_pattern(t)) {
+        return Err(bad(format!("field `{at}`: `{t}` in `types` is not `type/subtype`, `type/*` or `*/*`")));
+    }
     if rf.franking && ty != FieldType::Bytes {
         return Err(bad(format!("field `{at}`: a franking field holds the 32-byte commitment: type `bytes`")));
     }
@@ -891,6 +904,8 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         exposed: rf.exposed.clone(),
         upload,
         variants: rf.variants.clone(),
+        max_bytes: rf.max_bytes,
+        types: rf.types.clone(),
         retired: rf.retired,
         franking: rf.franking,
         class: rf.class,

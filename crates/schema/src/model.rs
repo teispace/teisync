@@ -207,6 +207,10 @@ pub struct Field {
     pub upload: Option<UploadMode>,
     /// Blob fields: variants made from the file (`thumb_256`…).
     pub variants: Vec<String>,
+    /// Blob fields: the largest file in bytes (`max_bytes`), checked on the device and by the server (design §9).
+    pub max_bytes: Option<u64>,
+    /// Blob fields: the media types a file may have (`types = ["image/*", "application/pdf"]`); empty takes any.
+    pub types: Vec<String>,
     /// Retired: no longer written or shown; its tag stays taken.
     pub retired: bool,
     /// Bytes fields: holds the message franking commitment (design §7.6). In a private space, a change that

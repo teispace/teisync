@@ -107,7 +107,12 @@ const ENGINE_DDL: &[&str] = &[
 
 /// Columns added to engine tables after they first shipped: (table, column, type). A database made before gets
 /// them when it opens; rows it holds read NULL there.
-const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[("_ts_key_device", "account", "BLOB")];
+const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
+    ("_ts_key_device", "account", "BLOB"),
+    // The blob field a queued upload is for and its media type (design §9, upload policies).
+    ("_ts_blob", "field", "TEXT"),
+    ("_ts_blob", "media_type", "TEXT"),
+];
 
 /// The columns `table` has.
 fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
