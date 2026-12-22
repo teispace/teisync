@@ -118,7 +118,11 @@ impl Store {
     /// space syncs in full stays, and only its listing goes. Runs after every window; returns what went, so views
     /// showing one of them refresh.
     pub fn evict_windows(&mut self) -> Result<ChangeTags, StoreError> {
-        let cutoff = self.now_ms().saturating_sub(self.window_ttl_ms);
+        let now = self.now_ms();
+        // An own write acknowledged after the time it is now was acknowledged before the clock went back: its TTL
+        // counts from now, not from a time that may be far ahead.
+        self.conn.exec("UPDATE _ts_own SET at_ms = ?1 WHERE at_ms > ?1", [i64::try_from(now).unwrap_or(i64::MAX)])?;
+        let cutoff = now.saturating_sub(self.window_ttl_ms);
         let own = self.evict_own(cutoff)?;
         let tx = self.conn.transaction()?;
         let expired: Vec<(Vec<u8>, u32, Vec<u8>)> = {

@@ -1,10 +1,18 @@
 //! Runs the simulation over many seeds (design §13, phase H).
 //!
 //! - `TEISYNC_SIM_SEEDS`: how many seeds (default 24, for CI); seeds are `TEISYNC_SIM_FIRST` (default 1) onwards.
-//! - `TEISYNC_SIM_SEED`: run just this seed (to reproduce a failure).
-//! - Seeds run on all cores; a failure prints the seed, what broke and the last events before it.
+//! - `TEISYNC_SIM_SEED`: run just these seeds (one, or several separated by commas or spaces: to reproduce failures).
+//! - `TEISYNC_SIM_ALSO`: more seeds to run after the range, in the same form (seeds that failed before).
+//! - `TEISYNC_SIM_PROGRESS`: a file to append `start <seed>` and `end <seed>` to, so a run that hangs names the seeds
+//!   it was on.
+//! - Seeds run on all cores; a failure prints the seed, what broke and the last events before it. A seed that panics
+//!   fails as `seed <n>: panicked: …`.
+//!
+//! CI runs the default 24 seeds on every pull request; `.github/workflows/nightly.yml` runs seeds 1-1000 and 10,000
+//! new ones every night, sharded, and opens an issue with the failing seeds.
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
+use std::io::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,13 +20,37 @@ fn env(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
+/// Seeds separated by commas or whitespace; anything else is an error, so a typo doesn't run nothing.
+fn seed_list(name: &str) -> Vec<u64> {
+    std::env::var(name).map_or_else(
+        |_| Vec::new(),
+        |v| {
+            v.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().unwrap_or_else(|_| panic!("{name}: {s:?} is not a seed")))
+                .collect()
+        },
+    )
+}
+
 #[test]
 fn seeds_converge_without_losing_writes() {
-    let seeds: Vec<u64> = if let Some(s) = env("TEISYNC_SIM_SEED") {
-        vec![s]
-    } else {
+    let only = seed_list("TEISYNC_SIM_SEED");
+    let seeds: Vec<u64> = if only.is_empty() {
         let first = env("TEISYNC_SIM_FIRST").unwrap_or(1);
-        (first..first + env("TEISYNC_SIM_SEEDS").unwrap_or(24)).collect()
+        let mut seeds: Vec<u64> = (first..first + env("TEISYNC_SIM_SEEDS").unwrap_or(24)).collect();
+        seeds.extend(seed_list("TEISYNC_SIM_ALSO").into_iter().filter(|s| !seeds.contains(s)).collect::<Vec<_>>());
+        seeds
+    } else {
+        only
+    };
+    let progress = std::env::var("TEISYNC_SIM_PROGRESS")
+        .ok()
+        .map(|p| Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap()));
+    let note = |what: &str, seed: u64| {
+        if let Some(f) = &progress {
+            let _ = writeln!(f.lock().unwrap(), "{what} {seed}");
+        }
     };
     let next = AtomicU64::new(0);
     let failures = Mutex::new(Vec::new());
@@ -30,7 +62,18 @@ fn seeds_converge_without_losing_writes() {
                 loop {
                     let n = next.fetch_add(1, Ordering::Relaxed) as usize;
                     let Some(seed) = seeds.get(n) else { return };
-                    match teisync_sim::run_seed(*seed) {
+                    note("start", *seed);
+                    let run = std::panic::catch_unwind(|| teisync_sim::run_seed(*seed));
+                    note("end", *seed);
+                    let run = run.unwrap_or_else(|p| {
+                        let why = p
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| p.downcast_ref::<&str>().copied())
+                            .unwrap_or("a panic without a message");
+                        Err(teisync_sim::Failure { seed: *seed, what: format!("panicked: {why}"), trace: Vec::new() })
+                    });
+                    match run {
                         Ok(r) => {
                             let mut t = totals.lock().unwrap();
                             t.writes += r.writes;

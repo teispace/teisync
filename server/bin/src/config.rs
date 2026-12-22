@@ -1135,6 +1135,104 @@ pub(crate) struct NotifyConfig {
     /// Attempts at a notification before what is left of it is given up on.
     #[serde(default = "default_notify_attempts")]
     pub max_attempts: u32,
+    /// A tenant's own ways to send (`[[notify.tenant]]`), over the ones above.
+    #[serde(default)]
+    pub tenant: Vec<TenantNotify>,
+}
+
+/// `[[notify.tenant]]`: one tenant's own push credentials. Each platform it leaves out, and the relay when it gives
+/// none, are the server's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantNotify {
+    /// The tenant: one of `[[tenants]]`, listed here once.
+    pub id: String,
+    /// The tenant's own APNs key and team.
+    pub apns: Option<ApnsConfig>,
+    /// The tenant's own FCM project.
+    pub fcm: Option<FcmConfig>,
+    /// The tenant's own VAPID key.
+    pub webpush: Option<WebPushConfig>,
+    /// The tenant's own backend, for its targets no adapter takes.
+    pub relay: Option<RelayConfig>,
+    /// The tenant's own APNs alert text when nothing is disclosed, with its APNs key or the server's.
+    pub placeholder: Option<String>,
+}
+
+/// The ways to send of the server or of one tenant.
+#[derive(Clone, Copy)]
+struct Ways<'a> {
+    apns: Option<&'a ApnsConfig>,
+    fcm: Option<&'a FcmConfig>,
+    webpush: Option<&'a WebPushConfig>,
+    relay: Option<&'a RelayConfig>,
+}
+
+impl Ways<'_> {
+    const fn is_empty(self) -> bool {
+        self.apns.is_none() && self.fcm.is_none() && self.webpush.is_none() && self.relay.is_none()
+    }
+
+    /// Checks each way given; `at` names the table in errors (`notify`, or `notify.tenant <id>`).
+    fn check(self, at: &str) -> Result<(), ConfigError> {
+        let bad = |why: &str| Err(ConfigError::Invalid(format!("{at}: {why}")));
+        // The credentials' own errors name `notify.<sender>`; a tenant's say whose they are.
+        let whose = |e: ConfigError| match e {
+            ConfigError::Invalid(why) if at != "notify" => ConfigError::Invalid(format!("{at}: {why}")),
+            e => e,
+        };
+        let http = |u: &str| u.starts_with("https://") || u.starts_with("http://");
+        if let Some(relay) = self.relay {
+            relay.secret().map_err(whose)?;
+            if !http(&relay.url) {
+                return bad("relay.url must be an http(s) URL");
+            }
+        }
+        if let Some(apns) = self.apns {
+            apns.key().map_err(whose)?;
+            let id = |s: &str| s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric());
+            if !id(&apns.team_id) || !id(&apns.key_id) {
+                return bad("apns.team_id and apns.key_id are Apple's 10-character ids");
+            }
+            if !http(&apns.url) || !http(&apns.sandbox_url) {
+                return bad("apns.url and apns.sandbox_url must be http(s) URLs");
+            }
+        }
+        if let Some(w) = self.webpush {
+            w.key().map_err(whose)?;
+            let subject_ok = w.subject.len() <= 256
+                && (w.subject.strip_prefix("mailto:").is_some_and(|m| m.contains('@'))
+                    || w.subject.strip_prefix("https://").is_some_and(|h| !h.is_empty()));
+            if !subject_ok {
+                return bad(
+                    "webpush.subject is a mailto: address or an https: URL where the push service can reach you",
+                );
+            }
+        }
+        if let Some(fcm) = self.fcm {
+            fcm.credentials().map_err(whose)?;
+            if !http(&fcm.url) {
+                return bad("fcm.url must be an http(s) URL");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An APNs alert text is 1 to 256 bytes.
+fn placeholder_ok(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 256
+}
+
+impl TenantNotify {
+    const fn ways(&self) -> Ways<'_> {
+        Ways {
+            apns: self.apns.as_ref(),
+            fcm: self.fcm.as_ref(),
+            webpush: self.webpush.as_ref(),
+            relay: self.relay.as_ref(),
+        }
+    }
 }
 
 /// The relay: each push posted as JSON to `url`, signed like webhooks (`teisync-signature`) with the secret.
@@ -1248,46 +1346,22 @@ const fn default_notify_attempts() -> u32 {
 }
 
 impl NotifyConfig {
+    const fn ways(&self) -> Ways<'_> {
+        Ways {
+            apns: self.apns.as_ref(),
+            fcm: self.fcm.as_ref(),
+            webpush: self.webpush.as_ref(),
+            relay: self.relay.as_ref(),
+        }
+    }
+
     fn check(&self) -> Result<(), ConfigError> {
         let bad = |why: &str| Err(ConfigError::Invalid(format!("notify: {why}")));
-        if self.apns.is_none() && self.fcm.is_none() && self.webpush.is_none() && self.relay.is_none() {
+        if self.ways().is_empty() && self.tenant.iter().all(|t| t.ways().is_empty()) {
             return bad("give a way to send: [notify.apns], [notify.fcm], [notify.webpush] or [notify.relay]");
         }
-        let http = |u: &str| u.starts_with("https://") || u.starts_with("http://");
-        if let Some(relay) = &self.relay {
-            relay.secret()?;
-            if !http(&relay.url) {
-                return bad("relay.url must be an http(s) URL");
-            }
-        }
-        if let Some(apns) = &self.apns {
-            apns.key()?;
-            let id = |s: &str| s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric());
-            if !id(&apns.team_id) || !id(&apns.key_id) {
-                return bad("apns.team_id and apns.key_id are Apple's 10-character ids");
-            }
-            if !http(&apns.url) || !http(&apns.sandbox_url) {
-                return bad("apns.url and apns.sandbox_url must be http(s) URLs");
-            }
-        }
-        if let Some(w) = &self.webpush {
-            w.key()?;
-            let subject_ok = w.subject.len() <= 256
-                && (w.subject.strip_prefix("mailto:").is_some_and(|m| m.contains('@'))
-                    || w.subject.strip_prefix("https://").is_some_and(|h| !h.is_empty()));
-            if !subject_ok {
-                return bad(
-                    "webpush.subject is a mailto: address or an https: URL where the push service can reach you",
-                );
-            }
-        }
-        if let Some(fcm) = &self.fcm {
-            fcm.credentials()?;
-            if !http(&fcm.url) {
-                return bad("fcm.url must be an http(s) URL");
-            }
-        }
-        if self.placeholder.is_empty() || self.placeholder.len() > 256 {
+        self.ways().check("notify")?;
+        if !placeholder_ok(&self.placeholder) {
             return bad("placeholder: 1 to 256 bytes");
         }
         if !(50..=60_000).contains(&self.poll_ms) {
@@ -1299,7 +1373,48 @@ impl NotifyConfig {
         if !(1..=100).contains(&self.max_attempts) {
             return bad("max_attempts: 1 to 100");
         }
+        for t in &self.tenant {
+            let at = format!("notify.tenant {}", t.id);
+            if t.ways().is_empty() && t.placeholder.is_none() {
+                return Err(ConfigError::Invalid(format!(
+                    "{at}: give its own apns, fcm, webpush, relay or placeholder"
+                )));
+            }
+            t.ways().check(&at)?;
+            if t.placeholder.as_deref().is_some_and(|p| !placeholder_ok(p)) {
+                return Err(ConfigError::Invalid(format!("{at}: placeholder: 1 to 256 bytes")));
+            }
+        }
         Ok(())
+    }
+
+    /// The tenants with their own push credentials, each a configured tenant (`tenants`) listed once. Without a way to
+    /// send of the server's, every tenant needs its own.
+    pub(crate) fn tenants(&self, tenants: &[TenantId]) -> Result<Vec<(TenantId, &TenantNotify)>, ConfigError> {
+        let mut out: Vec<(TenantId, &TenantNotify)> = Vec::with_capacity(self.tenant.len());
+        for t in &self.tenant {
+            let id: TenantId =
+                t.id.parse()
+                    .map_err(|_| ConfigError::Invalid(format!("notify.tenant: {:?} is not a tenant id", t.id)))?;
+            if !tenants.contains(&id) {
+                return Err(ConfigError::Invalid(format!("notify.tenant: {id} is not one of [[tenants]]")));
+            }
+            if out.iter().any(|(o, _)| *o == id) {
+                return Err(ConfigError::Invalid(format!("notify.tenant: {id} is listed twice")));
+            }
+            out.push((id, t));
+        }
+        // Without a way of the server's, a tenant with none of its own would have its notifications taken, then lost.
+        if self.ways().is_empty() {
+            let has_own = |id: &TenantId| out.iter().any(|(o, t)| o == id && !t.ways().is_empty());
+            if let Some(id) = tenants.iter().find(|id| !has_own(id)) {
+                return Err(ConfigError::Invalid(format!(
+                    "notify: tenant {id} has no way to send; give the server's, or a [[notify.tenant]] entry with its \
+                     own apns, fcm, webpush or relay"
+                )));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1512,6 +1627,9 @@ impl Config {
             return Err(ConfigError::Invalid("at least one [[tenants]] entry is required".into()));
         }
         check_tenants(&c.tenants)?;
+        if let Some(n) = &c.notify {
+            n.tenants(&c.tenant_ids()?)?;
+        }
         if c.admin.token.as_ref().is_some_and(|t| t.len() < 32) {
             return Err(ConfigError::Invalid("the admin token must be at least 32 characters".into()));
         }
@@ -1698,6 +1816,7 @@ mod tests {
             ("otel", keys::<Otel>("")),
             ("notify", keys::<NotifyConfig>("")),
             ("notify.relay", keys::<RelayConfig>("")),
+            ("notify.tenant", keys::<TenantNotify>("")),
             ("limits", keys::<Limits>("")),
             ("limits.push", rates.clone()),
             ("limits.tenant", keys::<TenantLimits>("")),
@@ -1750,6 +1869,75 @@ mod tests {
         assert!(n("mailto:ops@example.com", "").is_err(), "no key");
         assert!(n("mailto:ops@example.com", "key_env = \"TEISYNC_TEST_NO_SUCH_VAR\"").is_err());
         let _ = std::fs::remove_file(key);
+    }
+
+    #[test]
+    fn tenants_may_have_their_own_push_credentials() {
+        let (a, b) = ("0193a1b2-0000-7000-8000-000000000001", "0193a1b2-0000-7000-8000-0000000000b2");
+        let ids: Vec<TenantId> = [a, b].iter().map(|t| t.parse().unwrap()).collect();
+        let apns = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/push/apns-test.p8");
+        let relay = |url: &str| format!("[notify.tenant.relay]\nurl = \"{url}\"\nsecret = \"a-tenant-relay-secret\"\n");
+        let n = |extra: &str| {
+            toml::from_str::<NotifyConfig>(&format!(
+                "[relay]\nurl = \"https://api.example.com/push\"\nsecret = \"the-servers-relay-secret\"\n{}",
+                extra.replace("[notify.", "[")
+            ))
+            .unwrap()
+        };
+        let own = n(&format!(
+            "[[notify.tenant]]\nid = \"{a}\"\n{}[notify.tenant.apns]\nteam_id = \"ABCDE12345\"\n\
+             key_id = \"KEY1234567\"\nkey_file = \"{apns}\"\n[[notify.tenant]]\nid = \"{b}\"\nplaceholder = \"Hi\"\n",
+            relay("https://a.example.com/push")
+        ));
+        assert!(own.check().is_ok());
+        let tenants = own.tenants(&ids).unwrap();
+        assert_eq!(tenants.len(), 2);
+        assert_eq!(tenants[0].0, ids[0]);
+        assert_eq!(tenants[0].1.relay.as_ref().unwrap().url, "https://a.example.com/push");
+        assert!(tenants[0].1.apns.is_some() && tenants[0].1.fcm.is_none(), "FCM stays the server's");
+        assert_eq!((tenants[1].1.placeholder.as_deref(), tenants[1].1.relay.is_none()), (Some("Hi"), true));
+        assert!(own.tenants(&ids[..1]).is_err(), "not a configured tenant");
+        // The server may leave every way to a tenant's own.
+        let only_tenant = toml::from_str::<NotifyConfig>(&format!(
+            "[[tenant]]\nid = \"{a}\"\n{}",
+            relay("https://a.example.com/push").replace("[notify.", "[")
+        ))
+        .unwrap();
+        assert!(only_tenant.check().is_ok());
+        assert!(only_tenant.tenants(&ids[..1]).is_ok());
+        assert!(only_tenant.tenants(&ids).is_err(), "B would have no way to send");
+        for bad in [
+            format!("[[notify.tenant]]\nid = \"{a}\""),
+            format!("[[notify.tenant]]\nid = \"{a}\"\nplaceholder = \"\""),
+            format!("[[notify.tenant]]\nid = \"{a}\"\n{}", relay("ftp://a.example.com")),
+            format!(
+                "[[notify.tenant]]\nid = \"{a}\"\n[notify.tenant.relay]\nurl = \"https://a.example.com\"\nsecret = \"short\""
+            ),
+            format!(
+                "[[notify.tenant]]\nid = \"{a}\"\n[notify.tenant.fcm]\ncredentials_env = \"TEISYNC_SURELY_UNSET_FOR_TESTS\""
+            ),
+            format!(
+                "[[notify.tenant]]\nid = \"{a}\"\n[notify.tenant.apns]\nteam_id = \"short\"\nkey_id = \"KEY1234567\"\nkey_file = \"{apns}\""
+            ),
+        ] {
+            assert!(n(&bad).check().is_err(), "{bad}");
+        }
+        let err = n(&format!("[[notify.tenant]]\nid = \"{a}\"\n{}", relay("https://a.example.com"))
+            .replace("a-tenant-relay-secret", "short"))
+        .check()
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(a), "names the tenant: {err}");
+        let twice = n(&format!(
+            "[[notify.tenant]]\nid = \"{a}\"\nplaceholder = \"A\"\n[[notify.tenant]]\nid = \"{a}\"\nplaceholder = \"B\"\n"
+        ));
+        assert!(twice.check().is_ok() && twice.tenants(&ids).is_err(), "listed twice");
+        let not_an_id = n("[[notify.tenant]]\nid = \"nope\"\nplaceholder = \"A\"\n");
+        assert!(not_an_id.tenants(&ids).is_err());
+        assert!(
+            toml::from_str::<NotifyConfig>(&format!("[[tenant]]\nid = \"{a}\"\npoll_ms = 5")).is_err(),
+            "server-wide only"
+        );
     }
 
     #[test]

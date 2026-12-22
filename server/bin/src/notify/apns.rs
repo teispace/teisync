@@ -13,7 +13,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{Map, Value, json};
 use teisync_server_core::NotifyClass;
 
-use super::{Outcome, Push, Pusher, by_status, client, retry_after, transport};
+use super::{Outcome, Push, Pusher, TenantId, by_status, client, retry_after, transport};
 use crate::BoxError;
 use crate::config::ApnsConfig;
 
@@ -179,7 +179,7 @@ impl Pusher for Apns {
         })
     }
 
-    fn sender(&self, _: &str) -> &'static str {
+    fn sender(&self, _: TenantId, _: &str) -> &'static str {
         "apns"
     }
 }

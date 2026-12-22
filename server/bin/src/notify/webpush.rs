@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use teisync_server_core::NotifyClass;
 
-use super::{Outcome, Push, Pusher, by_status, retry_after, transport};
+use super::{Outcome, Push, Pusher, TenantId, by_status, retry_after, transport};
 use crate::BoxError;
 use crate::config::WebPushConfig;
 
@@ -360,7 +360,7 @@ impl Pusher for WebPush {
         })
     }
 
-    fn sender(&self, _: &str) -> &'static str {
+    fn sender(&self, _: TenantId, _: &str) -> &'static str {
         "webpush"
     }
 }
