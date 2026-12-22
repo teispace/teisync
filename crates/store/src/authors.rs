@@ -8,7 +8,9 @@
 //!   device's in the space, as the server lists it (`GET /v1/spaces/{space}/authors`), kept in `_ts_author`. A record
 //!   written to this device's tables notes its stamps' devices there, unknown until [`Store::set_authors`] names
 //!   them; [`Store::unknown_authors`] says which spaces to ask about.
-//! - This device's own writes are the signed-in account's ([`Store::account`]) outside private spaces.
+//! - This device's own writes are the signed-in account's ([`Store::account`]) outside private spaces, unless the
+//!   server named another (a device id serves one account: signing out wipes the store and the next account gets a
+//!   new id).
 //!
 //! `updated_by` is the account of the record's newest stamp, whatever op it came from and whether or not that op won
 //! its field: the last writer.
@@ -19,12 +21,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{AccountId, DeviceId, SpaceId};
 use teisync_merge::Record;
 
-use teisync_schema::{CollectionKind, sqlite};
+use teisync_schema::sqlite;
 
 use crate::codec::dec;
 use crate::sql::Cached;
 use crate::store::{meta, set_meta};
-use crate::{Store, StoreError};
+use crate::{ChangeTags, Store, StoreError};
 
 /// The account behind a record's stamp.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -65,13 +67,19 @@ impl std::fmt::Display for Author {
     }
 }
 
-/// Notes the devices of a record's stamps in `_ts_author` (unknown until named), when the space isn't private.
+/// Notes the devices of a record's stamps in `_ts_author` (unknown until named). The newest stamp's device just
+/// wrote: one the server named no account for before is asked about again, since the server may know it now.
 pub(crate) fn note_authors(conn: &Connection, space: SpaceId, rec: &Record) -> Result<(), StoreError> {
-    let mut st = conn.prepare_cached("INSERT OR IGNORE INTO _ts_author (space, device) VALUES (?1, ?2)")?;
-    for s in rec.created.iter().chain([&rec.updated]) {
-        if s.device != DeviceId::nil() {
-            st.execute(params![space.as_bytes(), s.device.as_bytes()])?;
-        }
+    let mut note = conn.prepare_cached("INSERT OR IGNORE INTO _ts_author (space, device) VALUES (?1, ?2)")?;
+    if let Some(c) = rec.created.filter(|c| c.device != DeviceId::nil()) {
+        note.execute(params![space.as_bytes(), c.device.as_bytes()])?;
+    }
+    if rec.updated.device != DeviceId::nil() {
+        conn.prepare_cached(
+            "INSERT INTO _ts_author (space, device) VALUES (?1, ?2) \
+             ON CONFLICT (space, device) DO UPDATE SET author = NULL WHERE author = x''",
+        )?
+        .execute(params![space.as_bytes(), rec.updated.device.as_bytes()])?;
     }
     Ok(())
 }
@@ -111,8 +119,6 @@ impl<'s> Authors<'s> {
                 )
                 .optional()?;
             b.flatten().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).map(Author::Identity)
-        } else if device == self.store.device_id() {
-            self.account.map(Author::Account)
         } else {
             let b: Option<Option<Vec<u8>>> = conn
                 .row(
@@ -121,7 +127,9 @@ impl<'s> Authors<'s> {
                     |r| r.get(0),
                 )
                 .optional()?;
-            b.flatten().and_then(|b| AccountId::from_slice(&b)).map(Author::Account)
+            let named = b.flatten().and_then(|b| AccountId::from_slice(&b)).map(Author::Account);
+            // This device's own writes are the signed-in account's until the server names it otherwise.
+            named.or_else(|| (device == self.store.device_id()).then_some(self.account.map(Author::Account)).flatten())
         };
         self.known.insert((space, device), a);
         Ok(a)
@@ -152,9 +160,10 @@ impl Store {
     }
 
     /// Names the accounts devices write for in a readable or server space, as the server lists them (`GET
-    /// /v1/spaces/{space}/authors`). `asked` are the devices the caller asked about: those the list leaves out are
-    /// marked as having no account the server knows (the server wrote, an account was erased, or the change came
-    /// before the server kept authors), so they aren't asked about again.
+    /// /v1/spaces/{space}/authors`), and tells listeners about the records they wrote. `asked` are the devices the
+    /// caller asked about: those the list leaves out are marked as having no account the server knows (the server
+    /// wrote, an account was erased, or the device wrote before the server kept authors), and are asked about again
+    /// only after their next write.
     pub fn set_authors(
         &mut self,
         space: SpaceId,
@@ -179,7 +188,31 @@ impl Store {
             }
         }
         tx.commit()?;
+        // Views showing the records these devices wrote read them again.
+        if !named.is_empty() {
+            let devices: Vec<DeviceId> = named.iter().map(|(d, _)| *d).collect();
+            let tags = self.written_by(space, &devices)?;
+            self.notify(&tags);
+        }
         Ok(())
+    }
+
+    /// The records of `space` whose create or newest stamp `devices` made.
+    fn written_by(&self, space: SpaceId, devices: &[DeviceId]) -> Result<ChangeTags, StoreError> {
+        let mut tags = ChangeTags::default();
+        for c in self.schema.collections.values().filter(|c| !c.log_only()) {
+            let mut st =
+                self.conn.prepare_cached(&format!("SELECT _meta FROM {} WHERE _space = ?1", sqlite::table_name(c)))?;
+            let rows = st.query_map([space.as_bytes()], |r| r.get::<_, Option<Vec<u8>>>(0))?;
+            for meta in rows {
+                let Some(meta) = meta? else { continue };
+                let rec: Record = dec(&meta)?;
+                if rec.created.iter().chain([&rec.updated]).any(|s| devices.contains(&s.device)) {
+                    tags.record(space, c.id, rec.id);
+                }
+            }
+        }
+        Ok(tags)
     }
 
     /// The readable and server spaces holding records whose authors this device doesn't know yet, each with those
@@ -213,7 +246,8 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.unchecked_transaction()?;
-        for c in self.schema.collections.values().filter(|c| c.kind != CollectionKind::Kv) {
+        // Series collections have no table: their chunks live in the log.
+        for c in self.schema.collections.values().filter(|c| !c.log_only()) {
             let mut st = tx.prepare(&format!("SELECT _space, _meta FROM {}", sqlite::table_name(c)))?;
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {

@@ -74,6 +74,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
         timed("authors", self.0.authors(devices)).await
     }
 
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        timed("device_account", self.0.device_account(device)).await
+    }
+
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
         timed("series_deleted", self.0.series_deleted(series)).await
     }

@@ -357,8 +357,9 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
-    /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota, the windows published under `window_key`,
-    /// and which of its devices wrote in which space (records it wrote then name no author).
+    /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
+    /// Its devices' bindings to spaces name the nil account from then on (records it wrote name no author), and stay,
+    /// so no other account can take its device ids.
     /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
     /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
     /// any row here), and only then writes `events` (about no space, seq 0).
@@ -577,7 +578,7 @@ pub trait SyncStore: Send + Sync + 'static {
     fn notify_stats(&self) -> impl Future<Output = Result<NotifyStats, StoreError>> + Send;
 
     /// The accounts the devices that wrote in a space write for (design §14.1, G1), in device id order after
-    /// `after`, at most `limit`.
+    /// `after`, at most `limit`. Devices of erased accounts are left out.
     fn space_authors(
         &self,
         tenant: TenantId,
@@ -586,7 +587,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
 
-    /// The accounts of `devices` in a space (any order; devices that never wrote there are left out).
+    /// The accounts of `devices` in a space (any order; devices that never wrote there, and those of erased accounts,
+    /// are left out).
     fn space_authors_of(
         &self,
         tenant: TenantId,
@@ -1388,8 +1390,15 @@ pub trait SpaceWrite {
     ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceSeq)>, StoreError>> + Send;
 
     /// The accounts `devices` write for in the space, read under the lock (any order; devices that never wrote
-    /// there are left out).
+    /// there are left out). A device of an erased account names the nil account.
     fn authors(&mut self, devices: &[DeviceId]) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
+
+    /// The account `device` writes for in any space of the tenant (the nil account once that account was erased),
+    /// if it wrote in one since the server kept authors.
+    fn device_account(
+        &mut self,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Which of `series` the space has deleted (any order; others are left out). Chunks of a deleted series are
     /// refused.

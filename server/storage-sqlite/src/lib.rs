@@ -1248,6 +1248,13 @@ impl SyncStore for SqliteStore {
                 .db()?;
             n += tx.execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
             n += tx.execute("DELETE FROM space_invites WHERE tenant_id = ?1 AND claimed_by = ?2", key).db()?;
+            // Its devices stay bound, to no account, so no other account takes their ids.
+            n += tx
+                .execute(
+                    "UPDATE space_authors SET account_id = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
+                )
+                .db()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
             }
@@ -1644,11 +1651,13 @@ impl SyncStore for SqliteStore {
             let mut st = conn
                 .prepare_cached(
                     "SELECT device_id, account_id FROM space_authors
-                     WHERE tenant_id = ?1 AND space_id = ?2 AND device_id > ?3 ORDER BY device_id LIMIT ?4",
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND device_id > ?3 AND account_id <> ?5
+                     ORDER BY device_id LIMIT ?4",
                 )
                 .db()?;
+            let nil = AccountId::nil();
             let rows = st
-                .query_map(params![t.as_bytes(), s.as_bytes(), after, i64::from(limit)], |r| {
+                .query_map(params![t.as_bytes(), s.as_bytes(), after, i64::from(limit), nil.as_bytes()], |r| {
                     Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
                 })
                 .db()?;
@@ -1668,7 +1677,10 @@ impl SyncStore for SqliteStore {
         devices: &[DeviceId],
     ) -> Result<Vec<SpaceAuthor>, StoreError> {
         let devices = devices.to_vec();
-        call(&self.reader, move |conn| authors_of(conn, t, s, &devices)).await
+        call(&self.reader, move |conn| {
+            Ok(authors_of(conn, t, s, &devices)?.into_iter().filter(|a| a.account != AccountId::nil()).collect())
+        })
+        .await
     }
 
     async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
@@ -4052,6 +4064,17 @@ fn authors_of(
     Ok(out)
 }
 
+/// The account `device` writes for in any space of the tenant.
+fn device_account(conn: &Connection, t: TenantId, d: DeviceId) -> Result<Option<AccountId>, StoreError> {
+    let a: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT account_id FROM space_authors WHERE tenant_id = ?1 AND device_id = ?2 LIMIT 1")
+        .db()?
+        .query_row(params![t.as_bytes(), d.as_bytes()], |r| r.get(0))
+        .optional()
+        .db()?;
+    a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()
+}
+
 fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> Result<Option<DeviceSeq>, StoreError> {
     let v: Option<i64> = conn
         .prepare_cached("SELECT last_seq FROM device_seqs WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3")
@@ -4528,6 +4551,11 @@ impl SpaceWrite for SqliteWrite {
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
         let (t, s, devices) = (self.tenant, self.info.id, devices.to_vec());
         self.run(move |conn| authors_of(conn, t, s, &devices)).await
+    }
+
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        let t = self.tenant;
+        self.run(move |conn| device_account(conn, t, device)).await
     }
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {

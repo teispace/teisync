@@ -7,5 +7,7 @@ CREATE TABLE IF NOT EXISTS space_authors (
     account_id BLOB NOT NULL,
     PRIMARY KEY (tenant_id, space_id, device_id)
 ) WITHOUT ROWID;
--- Erasing an account forgets its devices' bindings.
+-- Erasing an account points its devices' bindings at the nil account.
 CREATE INDEX IF NOT EXISTS space_authors_by_account ON space_authors (tenant_id, account_id);
+-- A device writes for one account in every space of the tenant.
+CREATE INDEX IF NOT EXISTS space_authors_by_device ON space_authors (tenant_id, device_id);

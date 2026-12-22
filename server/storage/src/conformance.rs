@@ -157,7 +157,8 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
 }
 
 /// A device's account in a space is bound by the first commit that names it and kept after (design §14.1, G1);
-/// the binding reads under the lock and outside it, pages by device, goes with its space and with its account.
+/// the binding reads under the lock and outside it, pages by device, names no account once its account is erased
+/// (and stays taken), and goes with its space.
 pub async fn space_authors_bind_once<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
     let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
@@ -182,15 +183,26 @@ pub async fn space_authors_bind_once<S: SyncStore>(store: &S) {
     assert_eq!(some, vec![bind(d1, alice), bind(d3, bob)]);
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(w.authors(&[d2]).await.unwrap(), vec![bind(d2, alice)]);
+    // A device writes for one account in every space of the tenant.
+    assert_eq!(w.device_account(d3).await.unwrap(), Some(bob));
+    assert_eq!(w.device_account(DeviceId::new_random()).await.unwrap(), None);
     drop(w);
     // Another space and another tenant don't see them.
     let (t2, s2) = fresh(store).await;
     assert_eq!(store.space_authors(t2, s2, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
     assert_eq!(store.space_authors_of(t2, s, &[d1]).await.unwrap(), Vec::<SpaceAuthor>::new());
 
-    // Erasing bob forgets his device; deleting the space forgets the rest.
+    // Erasing bob leaves his device bound to no account: lists leave it out, and nobody else can take it.
     store.account_erase(t, bob, format!("authors-{bob}"), true, vec![]).await.unwrap();
     assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), all[..2]);
+    assert_eq!(store.space_authors_of(t, s, &[d3]).await.unwrap(), Vec::<SpaceAuthor>::new());
+    let batch = CommitBatch { authors: vec![bind(d3, alice)], ..accepts(&[change(d1, 3, vec![3])]) };
+    commit(store, t, s, batch).await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.authors(&[d3]).await.unwrap(), vec![bind(d3, AccountId::nil())]);
+    assert_eq!(w.device_account(d3).await.unwrap(), Some(AccountId::nil()));
+    drop(w);
+    // Deleting the space forgets them all.
     store.space_delete(t, s, vec![]).await.unwrap();
     assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
 }

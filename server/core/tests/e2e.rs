@@ -1523,3 +1523,77 @@ async fn records_name_their_authors_across_devices_and_accounts() {
     let page = w.server.read_records(w.tenant, space, Reader::Backend, query).await.unwrap();
     assert_eq!(page.records[0].record.get(teisync_foundation::FieldTag(1)), Some(Value::from("bob's")));
 }
+
+/// Pushes `changes` as `account` from `device`, and returns the outcome of the first.
+async fn push_as(
+    w: &World,
+    account: AccountId,
+    device: teisync_foundation::DeviceId,
+    space: SpaceId,
+    changes: Vec<teisync_merge::ChangeSet>,
+) -> PushOutcome {
+    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![] };
+    let (session, _) = w.server.hello(w.tenant, account, &hello).await.unwrap();
+    let pushed = w.server.push(&session, space, changes.into_iter().map(Envelope::Plain).collect()).await.unwrap();
+    let Incoming::PushResult { results, .. } = pushed.reply else { panic!("{:?}", pushed.reply) };
+    results[0].1.clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_id_stays_with_its_account() {
+    use teisync_foundation::{DeviceId, DeviceSeq};
+    use teisync_storage::{BatchEntry, CommitBatch, NewChange, SpaceWrite};
+
+    let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
+    let mut w = World::new(&[alice, bob]).await;
+    let both = || {
+        vec![
+            Member { account: alice, role: ROLE_WRITER, state: MemberState::Active },
+            Member { account: bob, role: ROLE_WRITER, state: MemberState::Active },
+        ]
+    };
+    let (one, two) = (w.space(SpaceMode::Readable, both()).await, w.space(SpaceMode::Readable, both()).await);
+    w.act(0, Event::Start).await;
+    let phone = w.devs[0].store.device_id();
+    w.devs[0].store.write(one, |x| x.create("note", [("body", "alice".into())])).unwrap();
+    w.act(0, Event::LocalWrite(one)).await;
+    let forbidden = |o: &PushOutcome| matches!(o, PushOutcome::Rejected { kind: ErrorKind::Forbidden, .. });
+
+    // Bob takes Alice's phone's id in a space it never wrote in: refused, it writes for Alice in another.
+    let (_, _) = w.devs[1].store.write(two, |x| x.create("note", [("body", "bob".into())])).unwrap();
+    let mut forged = w.devs[1].store.pending(two, 1).unwrap();
+    forged[0].device_id = phone;
+    forged[0].device_seq = DeviceSeq(1);
+    assert!(forbidden(&push_as(&w, bob, phone, two, forged.clone()).await));
+
+    // A device that wrote before the server kept authors has no binding: whoever uses its id isn't named by it, so
+    // nobody becomes the author of its records, and its changes still go through.
+    let old = DeviceId::new_random();
+    let mut cs = forged[0].clone();
+    cs.device_id = old;
+    cs.change_id = teisync_foundation::ChangeId::new_random();
+    let first = NewChange {
+        change_id: cs.change_id,
+        device_id: old,
+        device_seq: DeviceSeq(1),
+        hlc: cs.hlc,
+        body: postcard::to_stdvec(&cs).unwrap(),
+        series: None,
+        kv: None,
+    };
+    let wr = w.server.store().begin_write(w.tenant, two).await.unwrap();
+    wr.commit(CommitBatch { entries: vec![BatchEntry::Accept(first)], ..CommitBatch::default() }).await.unwrap();
+    let mut next = cs.clone();
+    next.change_id = teisync_foundation::ChangeId::new_random();
+    next.device_seq = DeviceSeq(2);
+    assert!(matches!(push_as(&w, bob, old, two, vec![next]).await, PushOutcome::Accepted(_)));
+    assert_eq!(w.server.read_authors(w.tenant, two, bob, None, 10).await.unwrap(), vec![]);
+
+    // An erased account's device stays taken: its id names no account, for good.
+    w.server.store().account_erase(w.tenant, alice, format!("account:{alice}"), true, vec![]).await.unwrap();
+    let mut again = forged;
+    again[0].space_id = one;
+    again[0].device_seq = DeviceSeq(2);
+    assert!(forbidden(&push_as(&w, bob, phone, one, again).await));
+    assert_eq!(w.server.read_authors(w.tenant, one, bob, None, 10).await.unwrap(), vec![]);
+}

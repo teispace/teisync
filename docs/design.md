@@ -1490,12 +1490,14 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
 - **Authors** (G1, §14.1; #156). A record's `created_by` and `updated_by` are the accounts of the devices of its
   `created` and `updated` stamps. `updated_by` is the account of the newest stamp of any op applied to the record,
   whether or not that op won its field: the last writer. Nothing new travels in a change or a record:
-  - **Readable and server spaces:** the server binds a device to the session's account in a space when it accepts
-    the device's first change there (`space_authors`), and refuses a change from a device bound to another account
-    there, or from the server's own device id. Members list the bindings at `GET /v1/spaces/{space}/authors`
-    (`{"authors": [{"device", "account"}], "next"}`); devices ask for those they lack after changes arrive and keep
-    them, and name their own writes at once. Erasing an account drops its bindings, so its records name no author.
-    Records written before the server kept bindings name none either.
+  - **Readable and server spaces:** the server binds a device to the session's account in a space when it first
+    logs a change of the device's there (`space_authors`). It refuses changes from a device bound to another account
+    in that space or any other of the tenant, and from the server's own device id. A device that wrote in a space
+    before the server kept bindings is bound there only when its registered certificate is the account's; otherwise
+    its records name no author. Erasing an account points its bindings at the nil account: its records name no
+    author, and its device ids stay taken. Members list the bindings at `GET /v1/spaces/{space}/authors`
+    (`{"authors": [{"device", "account"}], "next"}`); devices ask for those they lack after changes arrive, keep
+    them, ask again about a device the server didn't know once it writes again, and name their own writes at once.
   - **Private spaces:** the identity key whose device certificate the reader verified in the key log; the server's
     account ids aren't attested there. The sealed header names the device already, so the server learns nothing.
   - Devices show them on rows (C ABI `Row.created_by`, `Row.updated_by`: 16 bytes for an account, 32 for an
@@ -2655,4 +2657,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
-| 2026-12-22 | §6.3.2, §8.1: record authors (G1): `created_by` and `updated_by` derived from the stamps' devices, with no change to the change set, `RecordMsg` or the merge; readable and server spaces bind each device to its account per space on first acceptance (`space_authors`, all three backends) and refuse another account's change under a bound device id or the server's; `GET /v1/spaces/{space}/authors`; private spaces name the certifying identity from the key log; on rows (C ABI `Row` fields 7 and 8), the read API and both exports | "Who changed what", audit trails and leaving with one's own records (#156) |
+| 2026-12-22 | §6.3.2, §8.1: record authors (G1): `created_by` and `updated_by` derived from the stamps' devices, with no change to the change set, `RecordMsg` or the merge; readable and server spaces bind each device to its account per space when they first log its change (`space_authors`, all three backends) and refuse another account's change under a device id bound to someone else in the tenant, an erased account's or the server's; `GET /v1/spaces/{space}/authors`; private spaces name the certifying identity from the key log; on rows (C ABI `Row` fields 7 and 8), the read API and both exports | "Who changed what", audit trails and leaving with one's own records (#156) |
