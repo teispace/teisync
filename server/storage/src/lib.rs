@@ -16,12 +16,14 @@
 pub mod conformance;
 mod error;
 mod plan;
+pub mod retry;
 pub mod row;
 mod store;
 mod types;
 
 pub use error::StoreError;
 pub use plan::{CommitPlan, KvPlan, expired_plan, plan_commit, plan_kv, reindex_plan};
+pub use retry::{RetryObserver, retry_conflicts, set_retry_observer};
 pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]

@@ -164,6 +164,25 @@ impl<T> My<T> for Result<T, mysql_async::Error> {
     }
 }
 
+/// Whether `e` is a lost deadlock (1213): InnoDB rolled the whole transaction back, so nothing was written and it
+/// can run again. A lock wait timeout (1205) is not run again: it already waited `innodb_lock_wait_timeout` (50 s by
+/// default) behind a lock held that long, and waiting again would only hold the request up; it still goes up as a
+/// retry.
+fn lock_conflict(e: &StoreError) -> bool {
+    matches!(e, StoreError::Backend { source, .. }
+        if matches!(source.downcast_ref::<mysql_async::Error>(),
+            Some(mysql_async::Error::Server(s)) if s.code == ER_LOCK_DEADLOCK))
+}
+
+/// Runs `run`, one whole transaction or one statement, again when it loses a lock conflict
+/// ([`teisync_storage::retry`]).
+async fn retried<T, Fut>(op: &'static str, run: impl FnMut() -> Fut) -> Result<T, StoreError>
+where
+    Fut: Future<Output = Result<T, StoreError>>,
+{
+    teisync_storage::retry_conflicts(op, lock_conflict, run).await
+}
+
 /// A stored refresh token: family, account, device, expiry, used.
 /// A `blobs` row: space, size, account, released.
 type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
@@ -774,53 +793,56 @@ impl SyncStore for MyStore {
         space: NewSpace,
         events: Vec<NewOutboxEvent>,
     ) -> Result<(), StoreError> {
-        let mut tx = self.write_tx().await?;
-        let account = match (space.account, space.parent) {
-            (Some(a), _) => Some(a),
-            (None, Some(p)) => read_space(&mut tx, t, p, false).await?.and_then(|i| i.account),
-            (None, None) => None,
-        };
-        let r = tx
-            .exec_drop(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
-                 VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
-                vec![
-                    b(t.as_bytes()),
-                    b(space.id.as_bytes()),
-                    Value::from(space.kind.as_str()),
-                    int(space.mode.code()),
-                    int(SpaceStatus::Active.code()),
-                    opt_b(space.parent.as_ref().map(|p| &p.as_bytes()[..])),
-                    int(space.created_ms),
-                    opt_b(account.as_ref().map(|a| &a.as_bytes()[..])),
-                ],
-            )
-            .await;
-        match r {
-            Err(e) if is_dup(&e) => return Err(StoreError::SpaceExists),
-            r => r.my()?,
-        }
-        if let Some(p) = space.parent {
-            check_parent(&mut tx, t, space.id, p).await?;
-        }
-        if let Some(a) = account {
-            // After the space's lock (and its parent's), as every write to an account's totals.
-            lock_account(&mut tx, t, a).await?;
-            if space.capped
-                && let Some(cap) = read_account_limits(&mut tx, t, a).await?.spaces
-            {
-                let held = read_usage(&mut tx, t, a).await?.spaces;
-                if held >= cap {
-                    return Err(StoreError::LimitReached(format!(
-                        "limit_reached: the account holds {held} of {cap} spaces"
-                    )));
-                }
+        retried("create_space_with", || async {
+            let mut tx = self.write_tx().await?;
+            let account = match (space.account, space.parent) {
+                (Some(a), _) => Some(a),
+                (None, Some(p)) => read_space(&mut tx, t, p, false).await?.and_then(|i| i.account),
+                (None, None) => None,
+            };
+            let r = tx
+                .exec_drop(
+                    "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
+                     VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
+                    vec![
+                        b(t.as_bytes()),
+                        b(space.id.as_bytes()),
+                        Value::from(space.kind.as_str()),
+                        int(space.mode.code()),
+                        int(SpaceStatus::Active.code()),
+                        opt_b(space.parent.as_ref().map(|p| &p.as_bytes()[..])),
+                        int(space.created_ms),
+                        opt_b(account.as_ref().map(|a| &a.as_bytes()[..])),
+                    ],
+                )
+                .await;
+            match r {
+                Err(e) if is_dup(&e) => return Err(StoreError::SpaceExists),
+                r => r.my()?,
             }
-            add_usage(&mut tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)]).await?;
-        }
-        upsert_members(&mut tx, t, space.id, &space.members).await?;
-        insert_events(&mut tx, t, space.id, &events, |_| Seq::ZERO).await?;
-        tx.commit().await.my()
+            if let Some(p) = space.parent {
+                check_parent(&mut tx, t, space.id, p).await?;
+            }
+            if let Some(a) = account {
+                // After the space's lock (and its parent's), as every write to an account's totals.
+                lock_account(&mut tx, t, a).await?;
+                if space.capped
+                    && let Some(cap) = read_account_limits(&mut tx, t, a).await?.spaces
+                {
+                    let held = read_usage(&mut tx, t, a).await?.spaces;
+                    if held >= cap {
+                        return Err(StoreError::LimitReached(format!(
+                            "limit_reached: the account holds {held} of {cap} spaces"
+                        )));
+                    }
+                }
+                add_usage(&mut tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)]).await?;
+            }
+            upsert_members(&mut tx, t, space.id, &space.members).await?;
+            insert_events(&mut tx, t, space.id, &events, |_| Seq::ZERO).await?;
+            tx.commit().await.my()
+        })
+        .await
     }
 
     async fn space(&self, t: TenantId, s: SpaceId) -> Result<Option<SpaceInfo>, StoreError> {
@@ -828,64 +850,67 @@ impl SyncStore for MyStore {
     }
 
     async fn update_space(&self, t: TenantId, s: SpaceId, u: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
-        let mut tx = self.write_tx().await?;
-        // From here on, an error drops `tx`, which rolls back.
-        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        if let Some(f) = &u.feed {
-            let last: Option<i64> = tx
-                .exec_first(
-                    "SELECT seq FROM membership_feeds WHERE tenant_id = ? AND space_id = ? AND source = ? FOR UPDATE",
-                    (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str()),
+        retried("update_space", || async {
+            let mut tx = self.write_tx().await?;
+            // From here on, an error drops `tx`, which rolls back.
+            let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            if let Some(f) = &u.feed {
+                let last: Option<i64> = tx
+                    .exec_first(
+                        "SELECT seq FROM membership_feeds WHERE tenant_id = ? AND space_id = ? AND source = ? FOR UPDATE",
+                        (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str()),
+                    )
+                    .await
+                    .my()?;
+                let expected = last.map_or(1, |n| n as u64 + 1);
+                if f.seq != expected {
+                    return Err(StoreError::FeedOrder { expected });
+                }
+                tx.exec_drop(
+                    "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES (?, ?, ?, ?) AS new
+                     ON DUPLICATE KEY UPDATE seq = new.seq",
+                    (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str(), row::sql_u64(f.seq)),
                 )
                 .await
                 .my()?;
-            let expected = last.map_or(1, |n| n as u64 + 1);
-            if f.seq != expected {
-                return Err(StoreError::FeedOrder { expected });
             }
-            tx.exec_drop(
-                "INSERT INTO membership_feeds (tenant_id, space_id, source, seq) VALUES (?, ?, ?, ?) AS new
-                 ON DUPLICATE KEY UPDATE seq = new.seq",
-                (b(t.as_bytes()), b(s.as_bytes()), f.source.as_str(), row::sql_u64(f.seq)),
-            )
-            .await
-            .my()?;
-        }
-        for e in &u.expect {
-            let found: Option<Row> = tx
-                .exec_first(
-                    "SELECT account_id, role, state, expires_ms FROM members
-                     WHERE tenant_id = ? AND space_id = ? AND account_id = ? FOR UPDATE",
-                    (b(t.as_bytes()), b(s.as_bytes()), b(e.account.as_bytes())),
+            for e in &u.expect {
+                let found: Option<Row> = tx
+                    .exec_first(
+                        "SELECT account_id, role, state, expires_ms FROM members
+                         WHERE tenant_id = ? AND space_id = ? AND account_id = ? FOR UPDATE",
+                        (b(t.as_bytes()), b(s.as_bytes()), b(e.account.as_bytes())),
+                    )
+                    .await
+                    .my()?;
+                let (member, at) = match &found {
+                    Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
+                    None => (None, None),
+                };
+                if !e.holds(member, at) {
+                    return Err(StoreError::MemberChanged);
+                }
+            }
+            if let Some(status) = u.status {
+                tx.exec_drop(
+                    "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
+                    (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
                 )
                 .await
                 .my()?;
-            let (member, at) = match &found {
-                Some(f) => (Some(row::member_at(f, 0)?), get::<Option<i64>>(f, 3)?),
-                None => (None, None),
-            };
-            if !e.holds(member, at) {
-                return Err(StoreError::MemberChanged);
             }
-        }
-        if let Some(status) = u.status {
-            tx.exec_drop(
-                "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
-                (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
-            )
-            .await
-            .my()?;
-        }
-        set_parent(&mut tx, t, s, u.parent).await?;
-        upsert_members(&mut tx, t, s, &u.members).await?;
-        for (a, at) in &u.expiries {
-            let sql = "UPDATE members SET expires_ms = ? WHERE tenant_id = ? AND space_id = ? AND account_id = ?";
-            let at = at.map_or(Value::NULL, int);
-            tx.exec_drop(sql, (at, b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes()))).await.my()?;
-        }
-        insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
-        tx.commit().await.my()?;
-        Ok(info)
+            set_parent(&mut tx, t, s, u.parent).await?;
+            upsert_members(&mut tx, t, s, &u.members).await?;
+            for (a, at) in &u.expiries {
+                let sql = "UPDATE members SET expires_ms = ? WHERE tenant_id = ? AND space_id = ? AND account_id = ?";
+                let at = at.map_or(Value::NULL, int);
+                tx.exec_drop(sql, (at, b(t.as_bytes()), b(s.as_bytes()), b(a.as_bytes()))).await.my()?;
+            }
+            insert_events(&mut tx, t, s, &u.events, |_| info.seq).await?;
+            tx.commit().await.my()?;
+            Ok(info)
+        })
+        .await
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<MyWrite, StoreError> {
@@ -1117,45 +1142,48 @@ impl SyncStore for MyStore {
         now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
-        let prior: Option<Option<i64>> = tx
-            .exec_first(
-                "SELECT released_ms FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ? FOR UPDATE",
-                (tb.clone(), b(&blob), sb.clone()),
-            )
-            .await
-            .my()?;
-        let added = match prior {
-            Some(None) => false,
-            Some(Some(_)) => {
-                tx.exec_drop(
-                    "UPDATE blobs SET released_ms = NULL, account_id = ?
-                     WHERE tenant_id = ? AND blob_id = ? AND space_id = ?",
-                    (b(a.as_bytes()), tb, b(&blob), sb),
+        retried("blob_attach", || async {
+            let mut tx = self.write_tx().await?;
+            let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
+            let prior: Option<Option<i64>> = tx
+                .exec_first(
+                    "SELECT released_ms FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ? FOR UPDATE",
+                    (tb.clone(), b(&blob), sb.clone()),
                 )
                 .await
                 .my()?;
-                true
+            let added = match prior {
+                Some(None) => false,
+                Some(Some(_)) => {
+                    tx.exec_drop(
+                        "UPDATE blobs SET released_ms = NULL, account_id = ?
+                         WHERE tenant_id = ? AND blob_id = ? AND space_id = ?",
+                        (b(a.as_bytes()), tb, b(&blob), sb),
+                    )
+                    .await
+                    .my()?;
+                    true
+                }
+                None => {
+                    // A racing attach inserts the same row; then this one adds nothing.
+                    tx.exec_drop(
+                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
+                         VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
+                        (tb, b(&blob), sb, u(size), int(now_ms), b(a.as_bytes())),
+                    )
+                    .await
+                    .my()?;
+                    tx.affected_rows() == 1
+                }
+            };
+            if added {
+                let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&mut tx, t, s, &events, |_| head).await?;
             }
-            None => {
-                // A racing attach inserts the same row; then this one adds nothing.
-                tx.exec_drop(
-                    "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
-                     VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
-                    (tb, b(&blob), sb, u(size), int(now_ms), b(a.as_bytes())),
-                )
-                .await
-                .my()?;
-                tx.affected_rows() == 1
-            }
-        };
-        if added {
-            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&mut tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.my()?;
-        Ok(added)
+            tx.commit().await.my()?;
+            Ok(added)
+        })
+        .await
     }
 
     async fn blob_release(
@@ -1167,22 +1195,25 @@ impl SyncStore for MyStore {
         gc_due_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        tx.exec_drop(
-            "UPDATE blobs SET released_ms = ?
-             WHERE tenant_id = ? AND blob_id = ? AND space_id = ? AND released_ms IS NULL",
-            (int(now_ms), b(t.as_bytes()), b(&blob), b(s.as_bytes())),
-        )
+        retried("blob_release", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "UPDATE blobs SET released_ms = ?
+                 WHERE tenant_id = ? AND blob_id = ? AND space_id = ? AND released_ms IS NULL",
+                (int(now_ms), b(t.as_bytes()), b(&blob), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
+            let released = tx.affected_rows() > 0;
+            if released {
+                gc_schedule(&mut tx, t, blob, gc_due_ms).await?;
+                let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&mut tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(released)
+        })
         .await
-        .my()?;
-        let released = tx.affected_rows() > 0;
-        if released {
-            gc_schedule(&mut tx, t, blob, gc_due_ms).await?;
-            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&mut tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.my()?;
-        Ok(released)
     }
 
     async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
@@ -1216,66 +1247,75 @@ impl SyncStore for MyStore {
         released_before: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        tx.exec_drop(
-            "DELETE FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ?
-             AND released_ms IS NOT NULL AND released_ms <= ?",
-            (b(t.as_bytes()), b(&blob), b(s.as_bytes()), int(released_before)),
-        )
+        retried("blob_purge", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "DELETE FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ?
+                 AND released_ms IS NOT NULL AND released_ms <= ?",
+                (b(t.as_bytes()), b(&blob), b(s.as_bytes()), int(released_before)),
+            )
+            .await
+            .my()?;
+            let purged = tx.affected_rows() > 0;
+            if purged {
+                let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&mut tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(purged)
+        })
         .await
-        .my()?;
-        let purged = tx.affected_rows() > 0;
-        if purged {
-            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&mut tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.my()?;
-        Ok(purged)
     }
 
     async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
-        gc_schedule(&mut self.conn().await?, t, blob, due_ms).await
+        retried("blob_gc_schedule", || async { gc_schedule(&mut self.conn().await?, t, blob, due_ms).await }).await
     }
 
     async fn blob_gc_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<BlobGcDue>, StoreError> {
-        let until = now_ms.saturating_add(lease_ms);
-        let mut tx = self.write_tx().await?;
-        // SKIP LOCKED: nodes sweeping at once take different files.
-        let rows: Vec<(Vec<u8>, Vec<u8>)> = tx
-            .exec(
-                "SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= ? ORDER BY due_ms LIMIT ?
-                 FOR UPDATE SKIP LOCKED",
-                (int(now_ms), int(limit)),
-            )
-            .await
-            .my()?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (tenant, blob) in rows {
-            tx.exec_drop(
-                "UPDATE blob_gc SET due_ms = ? WHERE tenant_id = ? AND blob_id = ?",
-                (int(until), b(&tenant), b(&blob)),
-            )
-            .await
-            .my()?;
-            out.push(BlobGcDue {
-                tenant: TenantId::from_slice(&tenant).ok_or_else(|| corrupt("tenant id"))?,
-                blob: blob.as_slice().try_into().map_err(|_| corrupt("blob id"))?,
-                leased_until_ms: until,
-            });
-        }
-        tx.commit().await.my()?;
-        Ok(out)
+        retried("blob_gc_lease", || async {
+            let until = now_ms.saturating_add(lease_ms);
+            let mut tx = self.write_tx().await?;
+            // SKIP LOCKED: nodes sweeping at once take different files.
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = tx
+                .exec(
+                    "SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= ? ORDER BY due_ms LIMIT ?
+                     FOR UPDATE SKIP LOCKED",
+                    (int(now_ms), int(limit)),
+                )
+                .await
+                .my()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (tenant, blob) in rows {
+                tx.exec_drop(
+                    "UPDATE blob_gc SET due_ms = ? WHERE tenant_id = ? AND blob_id = ?",
+                    (int(until), b(&tenant), b(&blob)),
+                )
+                .await
+                .my()?;
+                out.push(BlobGcDue {
+                    tenant: TenantId::from_slice(&tenant).ok_or_else(|| corrupt("tenant id"))?,
+                    blob: blob.as_slice().try_into().map_err(|_| corrupt("blob id"))?,
+                    leased_until_ms: until,
+                });
+            }
+            tx.commit().await.my()?;
+            Ok(out)
+        })
+        .await
     }
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
-        self.conn()
-            .await?
-            .exec_drop(
-                "DELETE FROM blob_gc WHERE tenant_id = ? AND blob_id = ? AND due_ms <= ?",
-                (b(t.as_bytes()), b(&blob), int(leased_until_ms)),
-            )
-            .await
-            .my()
+        retried("blob_gc_done", || async {
+            self.conn()
+                .await?
+                .exec_drop(
+                    "DELETE FROM blob_gc WHERE tenant_id = ? AND blob_id = ? AND due_ms <= ?",
+                    (b(t.as_bytes()), b(&blob), int(leased_until_ms)),
+                )
+                .await
+                .my()
+        })
+        .await
     }
 
     async fn account_blob_bytes(&self, t: TenantId, a: AccountId) -> Result<u64, StoreError> {
@@ -1306,25 +1346,28 @@ impl SyncStore for MyStore {
     }
 
     async fn set_account_file_quota(&self, t: TenantId, a: AccountId, bytes: Option<u64>) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
-        match bytes {
-            Some(n) => {
-                c.exec_drop(
-                    "INSERT INTO account_quotas (tenant_id, account_id, file_bytes) VALUES (?, ?, ?) AS new
-                     ON DUPLICATE KEY UPDATE file_bytes = new.file_bytes",
-                    (b(t.as_bytes()), b(a.as_bytes()), int(i64::try_from(n).unwrap_or(i64::MAX))),
-                )
-                .await
+        retried("set_account_file_quota", || async {
+            let mut c = self.conn().await?;
+            match bytes {
+                Some(n) => {
+                    c.exec_drop(
+                        "INSERT INTO account_quotas (tenant_id, account_id, file_bytes) VALUES (?, ?, ?) AS new
+                         ON DUPLICATE KEY UPDATE file_bytes = new.file_bytes",
+                        (b(t.as_bytes()), b(a.as_bytes()), int(i64::try_from(n).unwrap_or(i64::MAX))),
+                    )
+                    .await
+                }
+                None => {
+                    c.exec_drop(
+                        "DELETE FROM account_quotas WHERE tenant_id = ? AND account_id = ?",
+                        (b(t.as_bytes()), b(a.as_bytes())),
+                    )
+                    .await
+                }
             }
-            None => {
-                c.exec_drop(
-                    "DELETE FROM account_quotas WHERE tenant_id = ? AND account_id = ?",
-                    (b(t.as_bytes()), b(a.as_bytes())),
-                )
-                .await
-            }
-        }
-        .my()
+            .my()
+        })
+        .await
     }
 
     async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
@@ -1332,25 +1375,30 @@ impl SyncStore for MyStore {
     }
 
     async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
-        let mut tx = self.write_tx().await?;
-        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        tx.exec_drop(
-            "DELETE FROM space_limits WHERE tenant_id = ? AND space_id = ?",
-            (b(t.as_bytes()), b(s.as_bytes())),
-        )
-        .await
-        .my()?;
-        let rows = limits.to_rows();
-        if !rows.is_empty() {
-            let sql =
-                format!("INSERT INTO space_limits (tenant_id, space_id, item, cap) VALUES {}", marks(rows.len(), 4));
-            let mut p = Vec::with_capacity(rows.len() * 4);
-            for (item, cap) in rows {
-                p.extend([b(t.as_bytes()), b(s.as_bytes()), int(item), int(cap)]);
+        retried("set_space_limits", || async {
+            let mut tx = self.write_tx().await?;
+            read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            tx.exec_drop(
+                "DELETE FROM space_limits WHERE tenant_id = ? AND space_id = ?",
+                (b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
+            let rows = limits.to_rows();
+            if !rows.is_empty() {
+                let sql = format!(
+                    "INSERT INTO space_limits (tenant_id, space_id, item, cap) VALUES {}",
+                    marks(rows.len(), 4)
+                );
+                let mut p = Vec::with_capacity(rows.len() * 4);
+                for (item, cap) in rows {
+                    p.extend([b(t.as_bytes()), b(s.as_bytes()), int(item), int(cap)]);
+                }
+                tx.exec_drop(sql, p).await.my()?;
             }
-            tx.exec_drop(sql, p).await.my()?;
-        }
-        tx.commit().await.my()
+            tx.commit().await.my()
+        })
+        .await
     }
 
     async fn account_limits(&self, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
@@ -1358,26 +1406,29 @@ impl SyncStore for MyStore {
     }
 
     async fn set_account_limits(&self, t: TenantId, a: AccountId, limits: &AccountLimits) -> Result<(), StoreError> {
-        let mut tx = self.write_tx().await?;
-        tx.exec_drop(
-            "DELETE FROM account_limits WHERE tenant_id = ? AND account_id = ?",
-            (b(t.as_bytes()), b(a.as_bytes())),
-        )
-        .await
-        .my()?;
-        let rows = limits.to_rows();
-        if !rows.is_empty() {
-            let sql = format!(
-                "INSERT INTO account_limits (tenant_id, account_id, item, cap) VALUES {}",
-                marks(rows.len(), 4)
-            );
-            let mut p = Vec::with_capacity(rows.len() * 4);
-            for (item, cap) in rows {
-                p.extend([b(t.as_bytes()), b(a.as_bytes()), int(item), int(cap)]);
+        retried("set_account_limits", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "DELETE FROM account_limits WHERE tenant_id = ? AND account_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            let rows = limits.to_rows();
+            if !rows.is_empty() {
+                let sql = format!(
+                    "INSERT INTO account_limits (tenant_id, account_id, item, cap) VALUES {}",
+                    marks(rows.len(), 4)
+                );
+                let mut p = Vec::with_capacity(rows.len() * 4);
+                for (item, cap) in rows {
+                    p.extend([b(t.as_bytes()), b(a.as_bytes()), int(item), int(cap)]);
+                }
+                tx.exec_drop(sql, p).await.my()?;
             }
-            tx.exec_drop(sql, p).await.my()?;
-        }
-        tx.commit().await.my()
+            tx.commit().await.my()
+        })
+        .await
     }
 
     async fn account_usage(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
@@ -1385,11 +1436,14 @@ impl SyncStore for MyStore {
     }
 
     async fn account_usage_rebuild(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
-        let mut tx = self.write_tx().await?;
-        rebuild_usage(&mut tx, t, a).await?;
-        let usage = read_usage(&mut tx, t, a).await?;
-        tx.commit().await.my()?;
-        Ok(usage)
+        retried("account_usage_rebuild", || async {
+            let mut tx = self.write_tx().await?;
+            rebuild_usage(&mut tx, t, a).await?;
+            let usage = read_usage(&mut tx, t, a).await?;
+            tx.commit().await.my()?;
+            Ok(usage)
+        })
+        .await
     }
 
     async fn set_space_account(
@@ -1398,33 +1452,36 @@ impl SyncStore for MyStore {
         s: SpaceId,
         account: Option<AccountId>,
     ) -> Result<Option<AccountId>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        if info.account == account {
-            return Ok(account);
-        }
-        let held = space_usage(&mut tx, t, s, info.bytes).await?;
-        // Both accounts' locks in id order, so two moves the other way round can't deadlock.
-        let mut both: Vec<AccountId> = info.account.into_iter().chain(account).collect();
-        both.sort_unstable();
-        for a in both {
-            lock_account(&mut tx, t, a).await?;
-        }
-        if let Some(a) = info.account {
-            let gone: Vec<(i64, i64)> = held.iter().map(|(item, n)| (*item, -n)).collect();
-            add_usage(&mut tx, t, a, &gone).await?;
-        }
-        if let Some(a) = account {
-            add_usage(&mut tx, t, a, &held).await?;
-        }
-        tx.exec_drop(
-            "UPDATE spaces SET account_id = ? WHERE tenant_id = ? AND space_id = ?",
-            (opt_b(account.as_ref().map(|a| &a.as_bytes()[..])), b(t.as_bytes()), b(s.as_bytes())),
-        )
+        retried("set_space_account", || async {
+            let mut tx = self.write_tx().await?;
+            let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            if info.account == account {
+                return Ok(account);
+            }
+            let held = space_usage(&mut tx, t, s, info.bytes).await?;
+            // Both accounts' locks in id order, so two moves the other way round can't deadlock.
+            let mut both: Vec<AccountId> = info.account.into_iter().chain(account).collect();
+            both.sort_unstable();
+            for a in both {
+                lock_account(&mut tx, t, a).await?;
+            }
+            if let Some(a) = info.account {
+                let gone: Vec<(i64, i64)> = held.iter().map(|(item, n)| (*item, -n)).collect();
+                add_usage(&mut tx, t, a, &gone).await?;
+            }
+            if let Some(a) = account {
+                add_usage(&mut tx, t, a, &held).await?;
+            }
+            tx.exec_drop(
+                "UPDATE spaces SET account_id = ? WHERE tenant_id = ? AND space_id = ?",
+                (opt_b(account.as_ref().map(|a| &a.as_bytes()[..])), b(t.as_bytes()), b(s.as_bytes())),
+            )
+            .await
+            .my()?;
+            tx.commit().await.my()?;
+            Ok(info.account)
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(info.account)
     }
     async fn device_register(
         &self,
@@ -1437,62 +1494,66 @@ impl SyncStore for MyStore {
         now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<DeviceRegistration, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ab, db) = (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes()));
-        tx.exec_drop(
-            "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES (?, ?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE identity = account_identities.identity",
-            (tb.clone(), ab.clone(), b(&identity), int(now_ms)),
-        )
-        .await
-        .my()?;
-        let pinned: Option<Vec<u8>> = tx
-            .exec_first(
-                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ?",
-                (tb.clone(), ab.clone()),
+        retried("device_register", || async {
+            let cert = cert.clone();
+            let mut tx = self.write_tx().await?;
+            let (tb, ab, db) = (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes()));
+            tx.exec_drop(
+                "INSERT INTO account_identities (tenant_id, account_id, identity, created_ms) VALUES (?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE identity = account_identities.identity",
+                (tb.clone(), ab.clone(), b(&identity), int(now_ms)),
             )
             .await
             .my()?;
-        if pinned.as_deref() != Some(identity.as_slice()) {
-            return Ok(DeviceRegistration::OtherIdentity);
-        }
-        let known: Option<(Vec<u8>, Option<i64>)> = tx
-            .exec_first(
-                "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = ? AND account_id = ? AND device_id = ?
-                 FOR UPDATE",
-                (tb.clone(), ab.clone(), db.clone()),
-            )
-            .await
-            .my()?;
-        let out = match known {
-            Some((_, Some(_))) => DeviceRegistration::Revoked,
-            Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
-            Some(_) => {
-                // The same device re-certified itself (with an ML-KEM key, say): keep the newest certificate.
-                tx.exec_drop(
-                    "UPDATE devices SET cert = ? WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
-                    (Value::Bytes(cert), tb, ab, db),
+            let pinned: Option<Vec<u8>> = tx
+                .exec_first(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ?",
+                    (tb.clone(), ab.clone()),
                 )
                 .await
                 .my()?;
-                DeviceRegistration::Registered
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(DeviceRegistration::OtherIdentity);
             }
-            None => {
-                tx.exec_drop(
-                    "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
-                     VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE sign_key = devices.sign_key",
-                    (tb, ab, db, b(&sign_key), Value::Bytes(cert), int(now_ms)),
+            let known: Option<(Vec<u8>, Option<i64>)> = tx
+                .exec_first(
+                    "SELECT sign_key, revoked_ms FROM devices WHERE tenant_id = ? AND account_id = ? AND device_id = ?
+                     FOR UPDATE",
+                    (tb.clone(), ab.clone(), db.clone()),
                 )
                 .await
                 .my()?;
-                if tx.affected_rows() == 1 {
-                    insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+            let out = match known {
+                Some((_, Some(_))) => DeviceRegistration::Revoked,
+                Some((key, None)) if key != sign_key => DeviceRegistration::KeyChanged,
+                Some(_) => {
+                    // The same device re-certified itself (with an ML-KEM key, say): keep the newest certificate.
+                    tx.exec_drop(
+                        "UPDATE devices SET cert = ? WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+                        (Value::Bytes(cert), tb, ab, db),
+                    )
+                    .await
+                    .my()?;
+                    DeviceRegistration::Registered
                 }
-                DeviceRegistration::Registered
-            }
-        };
-        tx.commit().await.my()?;
-        Ok(out)
+                None => {
+                    tx.exec_drop(
+                        "INSERT INTO devices (tenant_id, account_id, device_id, sign_key, cert, created_ms)
+                         VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE sign_key = devices.sign_key",
+                        (tb, ab, db, b(&sign_key), Value::Bytes(cert), int(now_ms)),
+                    )
+                    .await
+                    .my()?;
+                    if tx.affected_rows() == 1 {
+                        insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+                    }
+                    DeviceRegistration::Registered
+                }
+            };
+            tx.commit().await.my()?;
+            Ok(out)
+        })
+        .await
     }
 
     async fn recovery_set(
@@ -1503,50 +1564,57 @@ impl SyncStore for MyStore {
         method: &str,
         envelope: Vec<u8>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
-        let pinned: Option<Vec<u8>> = tx
-            .exec_first(
-                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? LOCK IN SHARE MODE",
-                (tb.clone(), ab.clone()),
+        retried("recovery_set", || async {
+            let envelope = envelope.clone();
+            let mut tx = self.write_tx().await?;
+            let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+            let pinned: Option<Vec<u8>> = tx
+                .exec_first(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? LOCK IN SHARE MODE",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(false);
+            }
+            tx.exec_drop(
+                "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE envelope = new.envelope",
+                (tb, ab, method, Value::Bytes(envelope)),
             )
             .await
             .my()?;
-        if pinned.as_deref() != Some(identity.as_slice()) {
-            return Ok(false);
-        }
-        tx.exec_drop(
-            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?, ?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE envelope = new.envelope",
-            (tb, ab, method, Value::Bytes(envelope)),
-        )
+            tx.commit().await.my()?;
+            Ok(true)
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(true)
     }
 
     async fn session_create(&self, t: TenantId, s: NewSession, now_ms: u64) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM sessions WHERE tenant_id = ? AND expires_ms <= ?",
-            (b(t.as_bytes()), i64::try_from(now_ms).unwrap_or(i64::MAX)),
-        )
+        retried("session_create", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM sessions WHERE tenant_id = ? AND expires_ms <= ?",
+                (b(t.as_bytes()), i64::try_from(now_ms).unwrap_or(i64::MAX)),
+            )
+            .await
+            .my()?;
+            c.exec_drop(
+                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    b(t.as_bytes()),
+                    b(&s.hash),
+                    b(&s.family),
+                    b(s.account.as_bytes()),
+                    s.device.map(|d| b(d.as_bytes())),
+                    i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX),
+                ),
+            )
+            .await
+            .my()
+        })
         .await
-        .my()?;
-        c.exec_drop(
-            "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                b(t.as_bytes()),
-                b(&s.hash),
-                b(&s.family),
-                b(s.account.as_bytes()),
-                s.device.map(|d| b(d.as_bytes())),
-                i64::try_from(s.expires_at_ms).unwrap_or(i64::MAX),
-            ),
-        )
-        .await
-        .my()
     }
 
     async fn session_rotate(
@@ -1558,85 +1626,95 @@ impl SyncStore for MyStore {
         now_ms: u64,
         grace_ms: u64,
     ) -> Result<SessionRotation, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let tb = b(t.as_bytes());
-        let row: Option<SessionRow> = tx
-            .exec_first(
-                "SELECT family, account_id, device_id, expires_ms, used FROM sessions
-                 WHERE tenant_id = ? AND hash = ? FOR UPDATE",
-                (tb.clone(), b(&old)),
-            )
-            .await
-            .my()?;
-        let Some((family, account, device, expires, used)) = row else { return Ok(SessionRotation::Unknown) };
-        if u64::try_from(expires).unwrap_or(0) <= now_ms {
-            return Ok(SessionRotation::Unknown);
-        }
-        if used {
-            // A retry within the grace window finds its successor unused and young enough.
-            let successor: Option<i64> = tx
+        retried("session_rotate", || async {
+            let mut tx = self.write_tx().await?;
+            let tb = b(t.as_bytes());
+            let row: Option<SessionRow> = tx
                 .exec_first(
-                    "SELECT expires_ms FROM sessions
-                     WHERE tenant_id = ? AND hash = ? AND family = ? AND NOT used AND expires_ms >= ? AND expires_ms > ?",
-                    (
-                        tb.clone(),
-                        b(&next),
-                        Value::Bytes(family.clone()),
-                        i64::try_from(next_expires_at_ms.saturating_sub(grace_ms)).unwrap_or(i64::MAX),
-                        i64::try_from(now_ms).unwrap_or(i64::MAX),
-                    ),
+                    "SELECT family, account_id, device_id, expires_ms, used FROM sessions
+                     WHERE tenant_id = ? AND hash = ? FOR UPDATE",
+                    (tb.clone(), b(&old)),
                 )
                 .await
                 .my()?;
-            if let Some(expires) = successor {
-                tx.commit().await.my()?;
-                let (account, device) = session_owner(&account, device.as_deref())?;
-                return Ok(SessionRotation::Repeated {
-                    account,
-                    device,
-                    expires_at_ms: u64::try_from(expires).unwrap_or(0),
-                });
+            let Some((family, account, device, expires, used)) = row else { return Ok(SessionRotation::Unknown) };
+            if u64::try_from(expires).unwrap_or(0) <= now_ms {
+                return Ok(SessionRotation::Unknown);
             }
-            tx.exec_drop("DELETE FROM sessions WHERE tenant_id = ? AND family = ?", (tb, Value::Bytes(family)))
+            if used {
+                // A retry within the grace window finds its successor unused and young enough.
+                let successor: Option<i64> = tx
+                    .exec_first(
+                        "SELECT expires_ms FROM sessions
+                         WHERE tenant_id = ? AND hash = ? AND family = ? AND NOT used AND expires_ms >= ? AND expires_ms > ?",
+                        (
+                            tb.clone(),
+                            b(&next),
+                            Value::Bytes(family.clone()),
+                            i64::try_from(next_expires_at_ms.saturating_sub(grace_ms)).unwrap_or(i64::MAX),
+                            i64::try_from(now_ms).unwrap_or(i64::MAX),
+                        ),
+                    )
+                    .await
+                    .my()?;
+                if let Some(expires) = successor {
+                    tx.commit().await.my()?;
+                    let (account, device) = session_owner(&account, device.as_deref())?;
+                    return Ok(SessionRotation::Repeated {
+                        account,
+                        device,
+                        expires_at_ms: u64::try_from(expires).unwrap_or(0),
+                    });
+                }
+                tx.exec_drop("DELETE FROM sessions WHERE tenant_id = ? AND family = ?", (tb, Value::Bytes(family)))
+                    .await
+                    .my()?;
+                tx.commit().await.my()?;
+                return Ok(SessionRotation::Reused);
+            }
+            tx.exec_drop("UPDATE sessions SET used = TRUE WHERE tenant_id = ? AND hash = ?", (tb.clone(), b(&old)))
                 .await
                 .my()?;
-            tx.commit().await.my()?;
-            return Ok(SessionRotation::Reused);
-        }
-        tx.exec_drop("UPDATE sessions SET used = TRUE WHERE tenant_id = ? AND hash = ?", (tb.clone(), b(&old)))
+            tx.exec_drop(
+                "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    tb,
+                    b(&next),
+                    Value::Bytes(family),
+                    Value::Bytes(account.clone()),
+                    device.clone().map(Value::Bytes),
+                    i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX),
+                ),
+            )
             .await
             .my()?;
-        tx.exec_drop(
-            "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                tb,
-                b(&next),
-                Value::Bytes(family),
-                Value::Bytes(account.clone()),
-                device.clone().map(Value::Bytes),
-                i64::try_from(next_expires_at_ms).unwrap_or(i64::MAX),
-            ),
-        )
+            tx.commit().await.my()?;
+            let (account, device) = session_owner(&account, device.as_deref())?;
+            Ok(SessionRotation::Rotated { account, device })
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        let (account, device) = session_owner(&account, device.as_deref())?;
-        Ok(SessionRotation::Rotated { account, device })
     }
 
     async fn session_end_device(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<u64, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
-            (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
-        )
+        retried("session_end_device", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows())
     }
 
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
-        insert_api_key(&mut self.conn().await?, k).await
+        retried("api_key_create", || async {
+            let k = k.clone();
+            insert_api_key(&mut self.conn().await?, k).await
+        })
+        .await
     }
 
     async fn api_key_rotate(
@@ -1647,23 +1725,28 @@ impl SyncStore for MyStore {
         old_ends_ms: i64,
         now_ms: i64,
     ) -> Result<Option<ApiKeyRow>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let select = format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND id = ?");
-        let row: Option<Row> = tx.exec_first(format!("{select} FOR UPDATE"), (b(t.as_bytes()), b(&old))).await.my()?;
-        if !row.as_ref().map(row::api_key).transpose()?.is_some_and(|k| k.live_at(now_ms)) {
-            return Ok(None);
-        }
-        insert_api_key(&mut tx, new).await?;
-        tx.exec_drop(
-            "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, ?), ?) WHERE tenant_id = ? AND id = ?",
-            (int(old_ends_ms), int(old_ends_ms), b(t.as_bytes()), b(&old)),
-        )
+        retried("api_key_rotate", || async {
+            let new = new.clone();
+            let mut tx = self.write_tx().await?;
+            let select = format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND id = ?");
+            let row: Option<Row> =
+                tx.exec_first(format!("{select} FOR UPDATE"), (b(t.as_bytes()), b(&old))).await.my()?;
+            if !row.as_ref().map(row::api_key).transpose()?.is_some_and(|k| k.live_at(now_ms)) {
+                return Ok(None);
+            }
+            insert_api_key(&mut tx, new).await?;
+            tx.exec_drop(
+                "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, ?), ?) WHERE tenant_id = ? AND id = ?",
+                (int(old_ends_ms), int(old_ends_ms), b(t.as_bytes()), b(&old)),
+            )
+            .await
+            .my()?;
+            let row: Option<Row> = tx.exec_first(select, (b(t.as_bytes()), b(&old))).await.my()?;
+            let ended = row.as_ref().map(row::api_key).transpose()?.ok_or_else(|| corrupt("API key"))?;
+            tx.commit().await.my()?;
+            Ok(Some(ended))
+        })
         .await
-        .my()?;
-        let row: Option<Row> = tx.exec_first(select, (b(t.as_bytes()), b(&old))).await.my()?;
-        let ended = row.as_ref().map(row::api_key).transpose()?.ok_or_else(|| corrupt("API key"))?;
-        tx.commit().await.my()?;
-        Ok(Some(ended))
     }
 
     async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {
@@ -1701,26 +1784,28 @@ impl SyncStore for MyStore {
     }
 
     async fn api_key_end(&self, t: TenantId, id: [u8; 16], at_ms: i64) -> Result<Option<ApiKeyRow>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        tx.exec_drop(
-            "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, ?), ?) WHERE tenant_id = ? AND id = ?",
-            (int(at_ms), int(at_ms), b(t.as_bytes()), b(&id)),
-        )
-        .await
-        .my()?;
-        let row: Option<Row> = tx
-            .exec_first(
-                format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND id = ?"),
-                (b(t.as_bytes()), b(&id)),
+        retried("api_key_end", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "UPDATE api_keys SET ended_ms = LEAST(COALESCE(ended_ms, ?), ?) WHERE tenant_id = ? AND id = ?",
+                (int(at_ms), int(at_ms), b(t.as_bytes()), b(&id)),
             )
             .await
             .my()?;
-        tx.commit().await.my()?;
-        row.as_ref().map(row::api_key).transpose()
+            let row: Option<Row> = tx
+                .exec_first(
+                    format!("SELECT {API_KEY_COLUMNS} FROM api_keys WHERE tenant_id = ? AND id = ?"),
+                    (b(t.as_bytes()), b(&id)),
+                )
+                .await
+                .my()?;
+            tx.commit().await.my()?;
+            row.as_ref().map(row::api_key).transpose()
+        })
+        .await
     }
 
     async fn support_create(&self, r: SupportRequest) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
         let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
         let params: Vec<Value> = vec![
             b(&r.id),
@@ -1740,14 +1825,17 @@ impl SyncStore for MyStore {
             r.token_hash.as_ref().map_or(Value::NULL, |h| b(h)),
             opt(r.used_ms),
         ];
-        c.exec_drop(
+        retried("support_create", || async {
+        self.conn().await?.exec_drop(
             format!(
                 "INSERT INTO support_requests ({SUPPORT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ),
-            params,
+            params.clone(),
         )
         .await
         .my()
+        })
+        .await
     }
 
     async fn support_request(&self, id: [u8; 16]) -> Result<Option<SupportRequest>, StoreError> {
@@ -1787,101 +1875,114 @@ impl SyncStore for MyStore {
         change: SupportChange,
         now_ms: i64,
     ) -> Result<Option<SupportRequest>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let row: Option<Row> = tx
-            .exec_first(
-                format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = ? AND id = ? FOR UPDATE"),
-                (b(t.as_bytes()), b(&id)),
+        retried("support_update", || async {
+            let mut tx = self.write_tx().await?;
+            let row: Option<Row> = tx
+                .exec_first(
+                    format!("SELECT {SUPPORT_COLUMNS} FROM support_requests WHERE tenant_id = ? AND id = ? FOR UPDATE"),
+                    (b(t.as_bytes()), b(&id)),
+                )
+                .await
+                .my()?;
+            let Some(next) = row.as_ref().map(row::support_request).transpose()?.and_then(|r| r.apply(&change, now_ms))
+            else {
+                return Ok(None);
+            };
+            let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
+            tx.exec_drop(
+                "UPDATE support_requests SET state = ?, decided_ms = ?, ends_ms = ?, token_hash = ?, used_ms = ?
+             WHERE tenant_id = ? AND id = ?",
+                (
+                    int(next.state.code()),
+                    opt(next.decided_ms),
+                    opt(next.ends_ms),
+                    next.token_hash.as_ref().map_or(Value::NULL, |h| b(h)),
+                    opt(next.used_ms),
+                    b(t.as_bytes()),
+                    b(&id),
+                ),
             )
             .await
             .my()?;
-        let Some(next) = row.as_ref().map(row::support_request).transpose()?.and_then(|r| r.apply(&change, now_ms))
-        else {
-            return Ok(None);
-        };
-        let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
-        tx.exec_drop(
-            "UPDATE support_requests SET state = ?, decided_ms = ?, ends_ms = ?, token_hash = ?, used_ms = ?
-             WHERE tenant_id = ? AND id = ?",
-            (
-                int(next.state.code()),
-                opt(next.decided_ms),
-                opt(next.ends_ms),
-                next.token_hash.as_ref().map_or(Value::NULL, |h| b(h)),
-                opt(next.used_ms),
-                b(t.as_bytes()),
-                b(&id),
-            ),
-        )
+            tx.commit().await.my()?;
+            Ok(Some(next))
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(Some(next))
     }
 
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let tb = b(t.as_bytes());
-        let family: Option<Vec<u8>> = tx
-            .exec_first(
-                "SELECT family FROM sessions WHERE tenant_id = ? AND hash = ? FOR UPDATE",
-                (tb.clone(), b(&token)),
-            )
-            .await
-            .my()?;
-        let Some(family) = family else { return Ok(false) };
-        tx.exec_drop("DELETE FROM sessions WHERE tenant_id = ? AND family = ?", (tb, Value::Bytes(family)))
-            .await
-            .my()?;
-        tx.commit().await.my()?;
-        Ok(true)
+        retried("session_revoke", || async {
+            let mut tx = self.write_tx().await?;
+            let tb = b(t.as_bytes());
+            let family: Option<Vec<u8>> = tx
+                .exec_first(
+                    "SELECT family FROM sessions WHERE tenant_id = ? AND hash = ? FOR UPDATE",
+                    (tb.clone(), b(&token)),
+                )
+                .await
+                .my()?;
+            let Some(family) = family else { return Ok(false) };
+            tx.exec_drop("DELETE FROM sessions WHERE tenant_id = ? AND family = ?", (tb, Value::Bytes(family)))
+                .await
+                .my()?;
+            tx.commit().await.my()?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn invite_create(&self, t: TenantId, i: SpaceInvite, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, sb) = (b(t.as_bytes()), b(i.space.as_bytes()));
-        // One creator at a time per space, so the count holds.
-        tx.exec_drop("SELECT 1 FROM spaces WHERE tenant_id = ? AND space_id = ? FOR UPDATE", (tb.clone(), sb.clone()))
-            .await
-            .my()?;
-        tx.exec_drop(
-            "DELETE FROM space_invites WHERE tenant_id = ? AND space_id = ? AND expires_ms <= ?",
-            (tb.clone(), sb.clone(), int(now_ms)),
-        )
-        .await
-        .my()?;
-        let open: Option<i64> = tx
-            .exec_first(
-                "SELECT COUNT(*) FROM space_invites WHERE tenant_id = ? AND space_id = ?",
+        retried("invite_create", || async {
+            let i = i.clone();
+            let mut tx = self.write_tx().await?;
+            let (tb, sb) = (b(t.as_bytes()), b(i.space.as_bytes()));
+            // One creator at a time per space, so the count holds.
+            tx.exec_drop(
+                "SELECT 1 FROM spaces WHERE tenant_id = ? AND space_id = ? FOR UPDATE",
                 (tb.clone(), sb.clone()),
             )
             .await
             .my()?;
-        if open.unwrap_or(0) >= i64::from(max_open) {
-            tx.rollback().await.my()?;
-            return Ok(false);
-        }
-        tx.exec_drop(
-            "INSERT IGNORE INTO space_invites
-               (tenant_id, invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                tb,
-                b(&i.id),
-                sb,
-                b(i.created_by.as_bytes()),
-                int(i.created_ms),
-                int(i.expires_ms),
-                i64::from(i.epoch),
-                i.offer,
-                i.escrow,
-            ),
-        )
+            tx.exec_drop(
+                "DELETE FROM space_invites WHERE tenant_id = ? AND space_id = ? AND expires_ms <= ?",
+                (tb.clone(), sb.clone(), int(now_ms)),
+            )
+            .await
+            .my()?;
+            let open: Option<i64> = tx
+                .exec_first(
+                    "SELECT COUNT(*) FROM space_invites WHERE tenant_id = ? AND space_id = ?",
+                    (tb.clone(), sb.clone()),
+                )
+                .await
+                .my()?;
+            if open.unwrap_or(0) >= i64::from(max_open) {
+                tx.rollback().await.my()?;
+                return Ok(false);
+            }
+            tx.exec_drop(
+                "INSERT IGNORE INTO space_invites
+                   (tenant_id, invite_id, space_id, account_id, created_ms, expires_ms, epoch, offer, escrow)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tb,
+                    b(&i.id),
+                    sb,
+                    b(i.created_by.as_bytes()),
+                    int(i.created_ms),
+                    int(i.expires_ms),
+                    i64::from(i.epoch),
+                    i.offer,
+                    i.escrow,
+                ),
+            )
+            .await
+            .my()?;
+            let n = tx.affected_rows();
+            tx.commit().await.my()?;
+            Ok(n == 1)
+        })
         .await
-        .my()?;
-        let n = tx.affected_rows();
-        tx.commit().await.my()?;
-        Ok(n == 1)
     }
 
     async fn invite(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<SpaceInvite>, StoreError> {
@@ -1899,23 +2000,26 @@ impl SyncStore for MyStore {
     }
 
     async fn invite_claim(&self, t: TenantId, id: [u8; 16], a: AccountId, now_ms: i64) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        // MySQL counts only rows it changed: the same claimant again matches but changes nothing, so it is read back.
-        c.exec_drop(
-            "UPDATE space_invites SET claimed_by = ?
-             WHERE tenant_id = ? AND invite_id = ? AND expires_ms > ? AND claimed_by IS NULL",
-            (b(a.as_bytes()), b(t.as_bytes()), b(&id), int(now_ms)),
-        )
-        .await
-        .my()?;
-        let owner: Option<Option<Vec<u8>>> = c
-            .exec_first(
-                "SELECT claimed_by FROM space_invites WHERE tenant_id = ? AND invite_id = ? AND expires_ms > ?",
-                (b(t.as_bytes()), b(&id), int(now_ms)),
+        retried("invite_claim", || async {
+            let mut c = self.conn().await?;
+            // MySQL counts only rows it changed: the same claimant again matches but changes nothing, so it is read back.
+            c.exec_drop(
+                "UPDATE space_invites SET claimed_by = ?
+                 WHERE tenant_id = ? AND invite_id = ? AND expires_ms > ? AND claimed_by IS NULL",
+                (b(a.as_bytes()), b(t.as_bytes()), b(&id), int(now_ms)),
             )
             .await
             .my()?;
-        Ok(owner.flatten().is_some_and(|o| o == a.as_bytes()))
+            let owner: Option<Option<Vec<u8>>> = c
+                .exec_first(
+                    "SELECT claimed_by FROM space_invites WHERE tenant_id = ? AND invite_id = ? AND expires_ms > ?",
+                    (b(t.as_bytes()), b(&id), int(now_ms)),
+                )
+                .await
+                .my()?;
+            Ok(owner.flatten().is_some_and(|o| o == a.as_bytes()))
+        })
+        .await
     }
 
     async fn invites(&self, t: TenantId, s: SpaceId, now_ms: i64) -> Result<Vec<SpaceInvite>, StoreError> {
@@ -1934,14 +2038,17 @@ impl SyncStore for MyStore {
     }
 
     async fn invite_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM space_invites WHERE tenant_id = ? AND space_id = ? AND invite_id = ?",
-            (b(t.as_bytes()), b(s.as_bytes()), b(&id)),
-        )
+        retried("invite_delete", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM space_invites WHERE tenant_id = ? AND space_id = ? AND invite_id = ?",
+                (b(t.as_bytes()), b(s.as_bytes()), b(&id)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() == 1)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() == 1)
     }
 
     async fn share_create(
@@ -1952,56 +2059,63 @@ impl SyncStore for MyStore {
         max_live: u32,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, sb) = (b(t.as_bytes()), b(l.space.as_bytes()));
-        // One creator at a time per space, so the count holds.
-        tx.exec_drop("SELECT 1 FROM spaces WHERE tenant_id = ? AND space_id = ? FOR UPDATE", (tb.clone(), sb.clone()))
-            .await
-            .my()?;
-        tx.exec_drop(
-            "DELETE FROM share_links WHERE tenant_id = ? AND space_id = ? AND expires_ms <= ?",
-            (tb.clone(), sb.clone(), int(now_ms)),
-        )
-        .await
-        .my()?;
-        let live: Option<i64> = tx
-            .exec_first(
-                "SELECT COUNT(*) FROM share_links WHERE tenant_id = ? AND space_id = ?",
+        retried("share_create", || async {
+            let body = body.clone();
+            let mut tx = self.write_tx().await?;
+            let (tb, sb) = (b(t.as_bytes()), b(l.space.as_bytes()));
+            // One creator at a time per space, so the count holds.
+            tx.exec_drop(
+                "SELECT 1 FROM spaces WHERE tenant_id = ? AND space_id = ? FOR UPDATE",
                 (tb.clone(), sb.clone()),
             )
             .await
             .my()?;
-        if live.unwrap_or(0) >= i64::from(max_live) {
-            tx.rollback().await.my()?;
-            return Ok(false);
-        }
-        let pin = l.pin_check.as_ref().map_or(Value::NULL, |p| b(p));
-        tx.exec_drop(
-            "INSERT IGNORE INTO share_links
-               (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                pin_failures, body, live_channel, live_proof)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            vec![
-                tb,
-                b(&l.id),
-                sb,
-                b(l.created_by.as_bytes()),
-                int(l.created_ms),
-                int(l.expires_ms),
-                int(l.max_opens_column()),
-                int(l.opens),
-                pin,
-                int(l.pin_failures),
-                Value::Bytes(body),
-                l.live_channel_column().map_or(Value::NULL, Value::from),
-                opt_b(l.live_proof_column()),
-            ],
-        )
+            tx.exec_drop(
+                "DELETE FROM share_links WHERE tenant_id = ? AND space_id = ? AND expires_ms <= ?",
+                (tb.clone(), sb.clone(), int(now_ms)),
+            )
+            .await
+            .my()?;
+            let live: Option<i64> = tx
+                .exec_first(
+                    "SELECT COUNT(*) FROM share_links WHERE tenant_id = ? AND space_id = ?",
+                    (tb.clone(), sb.clone()),
+                )
+                .await
+                .my()?;
+            if live.unwrap_or(0) >= i64::from(max_live) {
+                tx.rollback().await.my()?;
+                return Ok(false);
+            }
+            let pin = l.pin_check.as_ref().map_or(Value::NULL, |p| b(p));
+            tx.exec_drop(
+                "INSERT IGNORE INTO share_links
+                   (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
+                    pin_failures, body, live_channel, live_proof)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    tb,
+                    b(&l.id),
+                    sb,
+                    b(l.created_by.as_bytes()),
+                    int(l.created_ms),
+                    int(l.expires_ms),
+                    int(l.max_opens_column()),
+                    int(l.opens),
+                    pin,
+                    int(l.pin_failures),
+                    Value::Bytes(body),
+                    l.live_channel_column().map_or(Value::NULL, Value::from),
+                    opt_b(l.live_proof_column()),
+                ],
+            )
+            .await
+            .my()?;
+            let n = tx.affected_rows();
+            tx.commit().await.my()?;
+            Ok(n == 1)
+        })
         .await
-        .my()?;
-        let n = tx.affected_rows();
-        tx.commit().await.my()?;
-        Ok(n == 1)
     }
 
     async fn share(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ShareLink>, StoreError> {
@@ -2041,76 +2155,85 @@ impl SyncStore for MyStore {
         max_pin_failures: u32,
         now_ms: i64,
     ) -> Result<ShareOpen, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ib) = (b(t.as_bytes()), b(&id));
-        // The row stays locked until commit, so concurrent opens decide one after another.
-        let row: Option<Row> = tx
-            .exec_first(
-                format!("SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = ? AND link_id = ? FOR UPDATE"),
-                (tb.clone(), ib.clone()),
-            )
-            .await
-            .my()?;
-        let Some(link) = row.as_ref().map(row::share_link).transpose()? else {
-            tx.rollback().await.my()?;
-            return Ok(ShareOpen::Gone);
-        };
-        let out = match link.gate(pin.as_ref(), max_pin_failures, now_ms) {
-            gate @ (ShareGate::Gone | ShareGate::NeedsPin) => {
-                tx.rollback().await.my()?;
-                return Ok(if gate == ShareGate::Gone { ShareOpen::Gone } else { ShareOpen::NeedsPin });
-            }
-            ShareGate::WrongPin => {
-                tx.exec_drop(
-                    "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = ? AND link_id = ?",
-                    (tb, ib),
+        retried("share_open", || async {
+            let mut tx = self.write_tx().await?;
+            let (tb, ib) = (b(t.as_bytes()), b(&id));
+            // The row stays locked until commit, so concurrent opens decide one after another.
+            let row: Option<Row> = tx
+                .exec_first(
+                    format!("SELECT {SHARE_COLUMNS} FROM share_links WHERE tenant_id = ? AND link_id = ? FOR UPDATE"),
+                    (tb.clone(), ib.clone()),
                 )
                 .await
                 .my()?;
-                ShareOpen::WrongPin { left: max_pin_failures.saturating_sub(link.pin_failures.saturating_add(1)) }
-            }
-            ShareGate::Open => {
-                let body: Option<Vec<u8>> = tx
-                    .exec_first(
-                        "SELECT body FROM share_links WHERE tenant_id = ? AND link_id = ?",
-                        (tb.clone(), ib.clone()),
+            let Some(link) = row.as_ref().map(row::share_link).transpose()? else {
+                tx.rollback().await.my()?;
+                return Ok(ShareOpen::Gone);
+            };
+            let out = match link.gate(pin.as_ref(), max_pin_failures, now_ms) {
+                gate @ (ShareGate::Gone | ShareGate::NeedsPin) => {
+                    tx.rollback().await.my()?;
+                    return Ok(if gate == ShareGate::Gone { ShareOpen::Gone } else { ShareOpen::NeedsPin });
+                }
+                ShareGate::WrongPin => {
+                    tx.exec_drop(
+                        "UPDATE share_links SET pin_failures = pin_failures + 1 WHERE tenant_id = ? AND link_id = ?",
+                        (tb, ib),
                     )
                     .await
                     .my()?;
-                let spent = link.max_opens.is_some_and(|max| link.opens.saturating_add(1) >= max);
-                tx.exec_drop(
-                    "UPDATE share_links SET opens = opens + 1, body = IF(?, ?, body) WHERE tenant_id = ? AND link_id = ?",
-                    (spent, Value::Bytes(Vec::new()), tb, ib),
-                )
-                .await
-                .my()?;
-                ShareOpen::Opened(body.unwrap_or_default())
-            }
-        };
-        tx.commit().await.my()?;
-        Ok(out)
+                    ShareOpen::WrongPin { left: max_pin_failures.saturating_sub(link.pin_failures.saturating_add(1)) }
+                }
+                ShareGate::Open => {
+                    let body: Option<Vec<u8>> = tx
+                        .exec_first(
+                            "SELECT body FROM share_links WHERE tenant_id = ? AND link_id = ?",
+                            (tb.clone(), ib.clone()),
+                        )
+                        .await
+                        .my()?;
+                    let spent = link.max_opens.is_some_and(|max| link.opens.saturating_add(1) >= max);
+                    tx.exec_drop(
+                        "UPDATE share_links SET opens = opens + 1, body = IF(?, ?, body) WHERE tenant_id = ? AND link_id = ?",
+                        (spent, Value::Bytes(Vec::new()), tb, ib),
+                    )
+                    .await
+                    .my()?;
+                    ShareOpen::Opened(body.unwrap_or_default())
+                }
+            };
+            tx.commit().await.my()?;
+            Ok(out)
+        })
+        .await
     }
 
     async fn share_purge(&self, t: TenantId, now_ms: i64, limit: u32) -> Result<u64, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM share_links WHERE tenant_id = ? AND expires_ms <= ? LIMIT ?",
-            (b(t.as_bytes()), int(now_ms), int(limit)),
-        )
+        retried("share_purge", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM share_links WHERE tenant_id = ? AND expires_ms <= ? LIMIT ?",
+                (b(t.as_bytes()), int(now_ms), int(limit)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows())
     }
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM share_links WHERE tenant_id = ? AND space_id = ? AND link_id = ?",
-            (b(t.as_bytes()), b(s.as_bytes()), b(&id)),
-        )
+        retried("share_delete", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM share_links WHERE tenant_id = ? AND space_id = ? AND link_id = ?",
+                (b(t.as_bytes()), b(s.as_bytes()), b(&id)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() == 1)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() == 1)
     }
 
     async fn link_create(
@@ -2121,34 +2244,37 @@ impl SyncStore for MyStore {
         max_open: u32,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
-        tx.exec_drop(
-            "DELETE FROM device_links WHERE tenant_id = ? AND account_id = ? AND expires_ms <= ?",
-            (tb.clone(), ab.clone(), int(now_ms)),
-        )
-        .await
-        .my()?;
-        let open: Option<i64> = tx
-            .exec_first(
-                "SELECT COUNT(*) FROM device_links WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
-                (tb.clone(), ab.clone()),
+        retried("link_create", || async {
+            let mut tx = self.write_tx().await?;
+            let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+            tx.exec_drop(
+                "DELETE FROM device_links WHERE tenant_id = ? AND account_id = ? AND expires_ms <= ?",
+                (tb.clone(), ab.clone(), int(now_ms)),
             )
             .await
             .my()?;
-        if open.unwrap_or(0) >= i64::from(max_open) {
-            tx.rollback().await.my()?;
-            return Ok(false);
-        }
-        tx.exec_drop(
-            "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (tb, ab, b(&link.id), b(&link.public), b(&link.commitment), int(link.created_ms), int(link.expires_ms)),
-        )
+            let open: Option<i64> = tx
+                .exec_first(
+                    "SELECT COUNT(*) FROM device_links WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            if open.unwrap_or(0) >= i64::from(max_open) {
+                tx.rollback().await.my()?;
+                return Ok(false);
+            }
+            tx.exec_drop(
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tb, ab, b(&link.id), b(&link.public), b(&link.commitment), int(link.created_ms), int(link.expires_ms)),
+            )
+            .await
+            .my()?;
+            tx.commit().await.my()?;
+            Ok(true)
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(true)
     }
 
     async fn links(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<DeviceLink>, StoreError> {
@@ -2196,80 +2322,89 @@ impl SyncStore for MyStore {
         value: Vec<u8>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let (col, after) = step.columns();
-        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            format!(
-                "UPDATE device_links SET {col} = ?
-                 WHERE tenant_id = ? AND account_id = ? AND link_id = ? AND expires_ms > ? AND {col} IS NULL{after}"
-            ),
-            (b(&value), b(t.as_bytes()), b(a.as_bytes()), b(&id), int(now_ms)),
-        )
+        retried("link_step", || async {
+            let (col, after) = step.columns();
+            let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                format!(
+                    "UPDATE device_links SET {col} = ?
+                     WHERE tenant_id = ? AND account_id = ? AND link_id = ? AND expires_ms > ? AND {col} IS NULL{after}"
+                ),
+                (b(&value), b(t.as_bytes()), b(a.as_bytes()), b(&id), int(now_ms)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() == 1)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() == 1)
     }
 
     async fn link_delete(&self, t: TenantId, a: AccountId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM device_links WHERE tenant_id = ? AND account_id = ? AND link_id = ?",
-            (b(t.as_bytes()), b(a.as_bytes()), b(&id)),
-        )
+        retried("link_delete", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM device_links WHERE tenant_id = ? AND account_id = ? AND link_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), b(&id)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() == 1)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() == 1)
     }
 
     async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ob) = (b(t.as_bytes()), b(ask.owner.as_bytes()));
-        // The owner's row in account_identities orders concurrent asks of one account.
-        tx.exec_drop(
-            "SELECT 1 FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
-            (tb.clone(), ob.clone()),
-        )
-        .await
-        .my()?;
-        tx.exec_drop(
-            "DELETE FROM contact_asks WHERE tenant_id = ? AND account_id = ? AND expires_ms <= ?",
-            (tb.clone(), ob.clone(), int(now_ms)),
-        )
-        .await
-        .my()?;
-        let open: Option<i64> = tx
-            .exec_first(
-                "SELECT COUNT(*) FROM contact_asks WHERE tenant_id = ? AND account_id = ?",
+        retried("ask_create", || async {
+            let mut tx = self.write_tx().await?;
+            let (tb, ob) = (b(t.as_bytes()), b(ask.owner.as_bytes()));
+            // The owner's row in account_identities orders concurrent asks of one account.
+            tx.exec_drop(
+                "SELECT 1 FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
                 (tb.clone(), ob.clone()),
             )
             .await
             .my()?;
-        if open.unwrap_or(0) >= i64::from(max_open) {
-            tx.rollback().await.my()?;
-            return Ok(false);
-        }
-        let l = &ask.link;
-        tx.exec_drop(
-            "INSERT IGNORE INTO contact_asks
-             (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                tb,
-                b(&l.id),
-                ob,
-                b(ask.contact.as_bytes()),
-                b(&l.public),
-                b(&l.commitment),
-                int(l.created_ms),
-                int(l.expires_ms),
-            ),
-        )
+            tx.exec_drop(
+                "DELETE FROM contact_asks WHERE tenant_id = ? AND account_id = ? AND expires_ms <= ?",
+                (tb.clone(), ob.clone(), int(now_ms)),
+            )
+            .await
+            .my()?;
+            let open: Option<i64> = tx
+                .exec_first(
+                    "SELECT COUNT(*) FROM contact_asks WHERE tenant_id = ? AND account_id = ?",
+                    (tb.clone(), ob.clone()),
+                )
+                .await
+                .my()?;
+            if open.unwrap_or(0) >= i64::from(max_open) {
+                tx.rollback().await.my()?;
+                return Ok(false);
+            }
+            let l = &ask.link;
+            tx.exec_drop(
+                "INSERT IGNORE INTO contact_asks
+                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tb,
+                    b(&l.id),
+                    ob,
+                    b(ask.contact.as_bytes()),
+                    b(&l.public),
+                    b(&l.commitment),
+                    int(l.created_ms),
+                    int(l.expires_ms),
+                ),
+            )
+            .await
+            .my()?;
+            let n = tx.affected_rows();
+            tx.commit().await.my()?;
+            Ok(n == 1)
+        })
         .await
-        .my()?;
-        let n = tx.affected_rows();
-        tx.commit().await.my()?;
-        Ok(n == 1)
     }
 
     async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
@@ -2310,27 +2445,33 @@ impl SyncStore for MyStore {
         value: Vec<u8>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let (col, after) = step.columns();
-        let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            format!(
-                "UPDATE contact_asks SET {col} = ?
-                 WHERE tenant_id = ? AND link_id = ? AND expires_ms > ? AND {col} IS NULL{after}"
-            ),
-            (b(&value), b(t.as_bytes()), b(&id), int(now_ms)),
-        )
+        retried("ask_step", || async {
+            let (col, after) = step.columns();
+            let after = after.map_or_else(String::new, |c| format!(" AND {c} IS NOT NULL"));
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                format!(
+                    "UPDATE contact_asks SET {col} = ?
+                     WHERE tenant_id = ? AND link_id = ? AND expires_ms > ? AND {col} IS NULL{after}"
+                ),
+                (b(&value), b(t.as_bytes()), b(&id), int(now_ms)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() == 1)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() == 1)
     }
 
     async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop("DELETE FROM contact_asks WHERE tenant_id = ? AND link_id = ?", (b(t.as_bytes()), b(&id)))
-            .await
-            .my()?;
-        Ok(c.affected_rows() == 1)
+        retried("ask_delete", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop("DELETE FROM contact_asks WHERE tenant_id = ? AND link_id = ?", (b(t.as_bytes()), b(&id)))
+                .await
+                .my()?;
+            Ok(c.affected_rows() == 1)
+        })
+        .await
     }
 
     async fn recovery_put_capped(
@@ -2343,129 +2484,141 @@ impl SyncStore for MyStore {
         prefix: &str,
         max: u32,
     ) -> Result<RecoveryPut, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
-        // FOR UPDATE: one capped write per account at a time, so the count below holds until the insert.
-        let pinned: Option<Vec<u8>> = tx
-            .exec_first(
-                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
-                (tb.clone(), ab.clone()),
+        retried("recovery_put_capped", || async {
+            let envelope = envelope.clone();
+            let mut tx = self.write_tx().await?;
+            let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+            // FOR UPDATE: one capped write per account at a time, so the count below holds until the insert.
+            let pinned: Option<Vec<u8>> = tx
+                .exec_first(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(RecoveryPut::NotPinned);
+            }
+            let counts: Option<(i64, i64)> = tx
+                .exec_first(
+                    "SELECT COUNT(*), COALESCE(SUM(method = ?), 0) FROM account_recovery
+                     WHERE tenant_id = ? AND account_id = ? AND method LIKE ?",
+                    (method, tb.clone(), ab.clone(), format!("{prefix}%")),
+                )
+                .await
+                .my()?;
+            let (held, this) = counts.unwrap_or((0, 0));
+            if this == 0 && held >= i64::from(max) {
+                return Ok(RecoveryPut::Full);
+            }
+            tx.exec_drop(
+                "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE envelope = new.envelope",
+                (tb, ab, method, Value::Bytes(envelope)),
             )
             .await
             .my()?;
-        if pinned.as_deref() != Some(identity.as_slice()) {
-            return Ok(RecoveryPut::NotPinned);
-        }
-        let counts: Option<(i64, i64)> = tx
-            .exec_first(
-                "SELECT COUNT(*), COALESCE(SUM(method = ?), 0) FROM account_recovery
-                 WHERE tenant_id = ? AND account_id = ? AND method LIKE ?",
-                (method, tb.clone(), ab.clone(), format!("{prefix}%")),
-            )
-            .await
-            .my()?;
-        let (held, this) = counts.unwrap_or((0, 0));
-        if this == 0 && held >= i64::from(max) {
-            return Ok(RecoveryPut::Full);
-        }
-        tx.exec_drop(
-            "INSERT INTO account_recovery (tenant_id, account_id, method, envelope) VALUES (?, ?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE envelope = new.envelope",
-            (tb, ab, method, Value::Bytes(envelope)),
-        )
+            tx.commit().await.my()?;
+            Ok(RecoveryPut::Stored)
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(RecoveryPut::Stored)
     }
 
     async fn identity_repin(&self, t: TenantId, a: AccountId, repin: NewIdentity) -> Result<IdentityRepin, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
-        // FOR UPDATE: one re-pin (or capped recovery write) per account at a time.
-        let pinned: Option<Vec<u8>> = tx
-            .exec_first(
-                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
-                (tb.clone(), ab.clone()),
-            )
-            .await
-            .my()?;
-        if pinned.as_deref() != Some(repin.old.as_slice()) {
-            return Ok(IdentityRepin::NotPinned);
-        }
-        tx.exec_drop(
-            "UPDATE account_identities SET identity = ? WHERE tenant_id = ? AND account_id = ?",
-            (b(&repin.new), tb.clone(), ab.clone()),
-        )
-        .await
-        .my()?;
-        tx.exec_drop(
-            "INSERT INTO account_cards (tenant_id, account_id, card) VALUES (?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE card = new.card",
-            (tb.clone(), ab.clone(), Value::Bytes(repin.card)),
-        )
-        .await
-        .my()?;
-        tx.exec_drop("DELETE FROM account_recovery WHERE tenant_id = ? AND account_id = ?", (tb.clone(), ab.clone()))
-            .await
-            .my()?;
-        let active: Vec<Vec<u8>> = tx
-            .exec(
-                "SELECT device_id FROM devices
-                 WHERE tenant_id = ? AND account_id = ? AND revoked_ms IS NULL ORDER BY device_id FOR UPDATE",
-                (tb.clone(), ab.clone()),
-            )
-            .await
-            .my()?;
-        let mut revoked = Vec::new();
-        for d in active {
-            let device = DeviceId::from_bytes(<[u8; 16]>::try_from(d.as_slice()).map_err(|_| corrupt("device id"))?);
-            if repin.keep.contains(&device) {
-                continue;
+        retried("identity_repin", || async {
+            let repin = repin.clone();
+            let mut tx = self.write_tx().await?;
+            let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+            // FOR UPDATE: one re-pin (or capped recovery write) per account at a time.
+            let pinned: Option<Vec<u8>> = tx
+                .exec_first(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            if pinned.as_deref() != Some(repin.old.as_slice()) {
+                return Ok(IdentityRepin::NotPinned);
             }
             tx.exec_drop(
-                "UPDATE devices SET revoked_ms = ? WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
-                (repin.now_ms, tb.clone(), ab.clone(), b(device.as_bytes())),
+                "UPDATE account_identities SET identity = ? WHERE tenant_id = ? AND account_id = ?",
+                (b(&repin.new), tb.clone(), ab.clone()),
             )
             .await
             .my()?;
             tx.exec_drop(
-                "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
-                (tb.clone(), ab.clone(), b(device.as_bytes())),
+                "INSERT INTO account_cards (tenant_id, account_id, card) VALUES (?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE card = new.card",
+                (tb.clone(), ab.clone(), Value::Bytes(repin.card)),
             )
             .await
             .my()?;
-            if let Some((_, events)) = repin.events.iter().find(|(d, _)| *d == device) {
-                insert_events(&mut tx, t, SpaceId::nil(), events, |_| Seq::ZERO).await?;
-            }
-            revoked.push(device);
-        }
-        let seq: Option<i64> = tx
-            .exec_first(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM identity_changes WHERE tenant_id = ? AND account_id = ?",
+            tx.exec_drop(
+                "DELETE FROM account_recovery WHERE tenant_id = ? AND account_id = ?",
                 (tb.clone(), ab.clone()),
             )
             .await
             .my()?;
-        tx.exec_drop(
-            "INSERT INTO identity_changes
-                 (tenant_id, account_id, seq, old_identity, new_identity, statement, signed, created_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                tb,
-                ab,
-                seq.unwrap_or(1),
-                b(&repin.old),
-                b(&repin.new),
-                Value::Bytes(repin.statement),
-                repin.signed,
-                repin.now_ms,
-            ),
-        )
+            let active: Vec<Vec<u8>> = tx
+                .exec(
+                    "SELECT device_id FROM devices
+                     WHERE tenant_id = ? AND account_id = ? AND revoked_ms IS NULL ORDER BY device_id FOR UPDATE",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            let mut revoked = Vec::new();
+            for d in active {
+                let device =
+                    DeviceId::from_bytes(<[u8; 16]>::try_from(d.as_slice()).map_err(|_| corrupt("device id"))?);
+                if repin.keep.contains(&device) {
+                    continue;
+                }
+                tx.exec_drop(
+                    "UPDATE devices SET revoked_ms = ? WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+                    (repin.now_ms, tb.clone(), ab.clone(), b(device.as_bytes())),
+                )
+                .await
+                .my()?;
+                tx.exec_drop(
+                    "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+                    (tb.clone(), ab.clone(), b(device.as_bytes())),
+                )
+                .await
+                .my()?;
+                if let Some((_, events)) = repin.events.iter().find(|(d, _)| *d == device) {
+                    insert_events(&mut tx, t, SpaceId::nil(), events, |_| Seq::ZERO).await?;
+                }
+                revoked.push(device);
+            }
+            let seq: Option<i64> = tx
+                .exec_first(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM identity_changes WHERE tenant_id = ? AND account_id = ?",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            tx.exec_drop(
+                "INSERT INTO identity_changes
+                     (tenant_id, account_id, seq, old_identity, new_identity, statement, signed, created_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tb,
+                    ab,
+                    seq.unwrap_or(1),
+                    b(&repin.old),
+                    b(&repin.new),
+                    Value::Bytes(repin.statement),
+                    repin.signed,
+                    repin.now_ms,
+                ),
+            )
+            .await
+            .my()?;
+            tx.commit().await.my()?;
+            Ok(IdentityRepin::Repinned { revoked })
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(IdentityRepin::Repinned { revoked })
     }
 
     async fn identity_changes(&self, t: TenantId, a: AccountId) -> Result<Vec<StoredIdentityChange>, StoreError> {
@@ -2503,14 +2656,17 @@ impl SyncStore for MyStore {
     }
 
     async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM account_recovery WHERE tenant_id = ? AND account_id = ? AND method = ?",
-            (b(t.as_bytes()), b(a.as_bytes()), method),
-        )
+        retried("recovery_delete", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM account_recovery WHERE tenant_id = ? AND account_id = ? AND method = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), method),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() > 0)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() > 0)
     }
 
     async fn recovery(&self, t: TenantId, a: AccountId, method: &str) -> Result<Option<Vec<u8>>, StoreError> {
@@ -2530,27 +2686,31 @@ impl SyncStore for MyStore {
         identity: [u8; 32],
         card: Vec<u8>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
-        let pinned: Option<Vec<u8>> = tx
-            .exec_first(
-                "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ?",
-                (tb.clone(), ab.clone()),
+        retried("account_card_set", || async {
+            let card = card.clone();
+            let mut tx = self.write_tx().await?;
+            let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+            let pinned: Option<Vec<u8>> = tx
+                .exec_first(
+                    "SELECT identity FROM account_identities WHERE tenant_id = ? AND account_id = ?",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            if pinned.as_deref() != Some(identity.as_slice()) {
+                return Ok(false);
+            }
+            tx.exec_drop(
+                "INSERT INTO account_cards (tenant_id, account_id, card) VALUES (?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE card = new.card",
+                (tb, ab, Value::Bytes(card)),
             )
             .await
             .my()?;
-        if pinned.as_deref() != Some(identity.as_slice()) {
-            return Ok(false);
-        }
-        tx.exec_drop(
-            "INSERT INTO account_cards (tenant_id, account_id, card) VALUES (?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE card = new.card",
-            (tb, ab, Value::Bytes(card)),
-        )
+            tx.commit().await.my()?;
+            Ok(true)
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(true)
     }
 
     async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
@@ -2614,52 +2774,55 @@ impl SyncStore for MyStore {
     }
 
     async fn key_append(&self, t: TenantId, s: SpaceId, batch: KeyBatch) -> Result<KeyAppend, StoreError> {
-        let mut tx = self.write_tx().await?;
-        // The space row's lock orders key appends like change commits.
-        let space_head = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
-        let indexes: Vec<Value> = batch.events.iter().filter_map(|e| e.member_index.map(u)).collect();
-        if !indexes.is_empty() {
-            let sql = format!(
-                "SELECT 1 FROM key_events WHERE tenant_id = ? AND space_id = ? AND member_index IN ({}) LIMIT 1",
-                vec!["?"; indexes.len()].join(",")
-            );
-            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
-            p.extend(indexes);
-            if tx.exec_first::<i64, _, _>(sql, p).await.my()?.is_some() {
-                return Ok(KeyAppend::IndexTaken);
+        retried("key_append", || async {
+            let mut tx = self.write_tx().await?;
+            // The space row's lock orders key appends like change commits.
+            let space_head = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?.seq;
+            let indexes: Vec<Value> = batch.events.iter().filter_map(|e| e.member_index.map(u)).collect();
+            if !indexes.is_empty() {
+                let sql = format!(
+                    "SELECT 1 FROM key_events WHERE tenant_id = ? AND space_id = ? AND member_index IN ({}) LIMIT 1",
+                    vec!["?"; indexes.len()].join(",")
+                );
+                let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+                p.extend(indexes);
+                if tx.exec_first::<i64, _, _>(sql, p).await.my()?.is_some() {
+                    return Ok(KeyAppend::IndexTaken);
+                }
             }
-        }
-        let head = key_head(&mut tx, t, s).await?;
-        let mut seqs = Vec::with_capacity(batch.events.len());
-        for (n, e) in batch.events.iter().enumerate() {
-            let seq = head + 1 + i64::try_from(n).unwrap_or(i64::MAX);
-            tx.exec_drop(
-                "INSERT INTO key_events
-                 (tenant_id, space_id, seq, kind, member_index, recipient, sender, epoch, payload, created_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                vec![
-                    b(t.as_bytes()),
-                    b(s.as_bytes()),
-                    int(seq),
-                    int(e.kind.code()),
-                    e.member_index.map_or(Value::NULL, u),
-                    opt_b(e.recipient.as_ref().map(|a| &a.as_bytes()[..])),
-                    b(e.sender.as_bytes()),
-                    int(e.epoch),
-                    b(&e.payload),
-                    int(e.created_ms),
-                ],
-            )
-            .await
-            .my()?;
-            #[allow(clippy::cast_sign_loss)]
-            seqs.push(Seq(seq as u64));
-        }
-        set_parent(&mut tx, t, s, batch.parent).await?;
-        upsert_members(&mut tx, t, s, &batch.members).await?;
-        insert_events(&mut tx, t, s, &batch.outbox, |_| space_head).await?;
-        tx.commit().await.my()?;
-        Ok(KeyAppend::Appended(seqs))
+            let head = key_head(&mut tx, t, s).await?;
+            let mut seqs = Vec::with_capacity(batch.events.len());
+            for (n, e) in batch.events.iter().enumerate() {
+                let seq = head + 1 + i64::try_from(n).unwrap_or(i64::MAX);
+                tx.exec_drop(
+                    "INSERT INTO key_events
+                     (tenant_id, space_id, seq, kind, member_index, recipient, sender, epoch, payload, created_ms)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    vec![
+                        b(t.as_bytes()),
+                        b(s.as_bytes()),
+                        int(seq),
+                        int(e.kind.code()),
+                        e.member_index.map_or(Value::NULL, u),
+                        opt_b(e.recipient.as_ref().map(|a| &a.as_bytes()[..])),
+                        b(e.sender.as_bytes()),
+                        int(e.epoch),
+                        b(&e.payload),
+                        int(e.created_ms),
+                    ],
+                )
+                .await
+                .my()?;
+                #[allow(clippy::cast_sign_loss)]
+                seqs.push(Seq(seq as u64));
+            }
+            set_parent(&mut tx, t, s, batch.parent).await?;
+            upsert_members(&mut tx, t, s, &batch.members).await?;
+            insert_events(&mut tx, t, s, &batch.outbox, |_| space_head).await?;
+            tx.commit().await.my()?;
+            Ok(KeyAppend::Appended(seqs))
+        })
+        .await
     }
 
     async fn key_events_after(
@@ -2721,26 +2884,29 @@ impl SyncStore for MyStore {
         now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        tx.exec_drop(
-            "UPDATE devices SET revoked_ms = ?
-             WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND revoked_ms IS NULL",
-            (int(now_ms), b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
-        )
+        retried("device_revoke", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "UPDATE devices SET revoked_ms = ?
+                 WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND revoked_ms IS NULL",
+                (int(now_ms), b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+            )
+            .await
+            .my()?;
+            let revoked = tx.affected_rows() > 0;
+            tx.exec_drop(
+                "DELETE FROM push_targets WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
+            )
+            .await
+            .my()?;
+            if revoked {
+                insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(revoked)
+        })
         .await
-        .my()?;
-        let revoked = tx.affected_rows() > 0;
-        tx.exec_drop(
-            "DELETE FROM push_targets WHERE tenant_id = ? AND account_id = ? AND device_id = ?",
-            (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes())),
-        )
-        .await
-        .my()?;
-        if revoked {
-            insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
-        }
-        tx.commit().await.my()?;
-        Ok(revoked)
     }
 
     async fn account_erase(
@@ -2751,48 +2917,52 @@ impl SyncStore for MyStore {
         existed: bool,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let mut n = u64::from(existed);
-        // Spaces first, then the account's totals: the order every write takes their locks in.
-        tx.exec_drop(
-            "UPDATE spaces SET account_id = NULL WHERE tenant_id = ? AND account_id = ?",
-            (b(t.as_bytes()), b(a.as_bytes())),
-        )
-        .await
-        .my()?;
-        n += tx.affected_rows();
-        for table in ACCOUNT_TABLES {
+        retried("account_erase", || async {
+            let window_key = window_key.clone();
+            let mut tx = self.write_tx().await?;
+            let mut n = u64::from(existed);
+            // Spaces first, then the account's totals: the order every write takes their locks in.
             tx.exec_drop(
-                format!("DELETE FROM {table} WHERE tenant_id = ? AND account_id = ?"),
+                "UPDATE spaces SET account_id = NULL WHERE tenant_id = ? AND account_id = ?",
                 (b(t.as_bytes()), b(a.as_bytes())),
             )
             .await
             .my()?;
             n += tx.affected_rows();
-        }
-        tx.exec_drop("DELETE FROM windows WHERE tenant_id = ? AND `key` = ?", (b(t.as_bytes()), window_key))
+            for table in ACCOUNT_TABLES {
+                tx.exec_drop(
+                    format!("DELETE FROM {table} WHERE tenant_id = ? AND account_id = ?"),
+                    (b(t.as_bytes()), b(a.as_bytes())),
+                )
+                .await
+                .my()?;
+                n += tx.affected_rows();
+            }
+            tx.exec_drop("DELETE FROM windows WHERE tenant_id = ? AND `key` = ?", (b(t.as_bytes()), window_key))
+                .await
+                .my()?;
+            n += tx.affected_rows();
+            tx.exec_drop(
+                "UPDATE blobs SET account_id = NULL WHERE tenant_id = ? AND account_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
             .await
             .my()?;
-        n += tx.affected_rows();
-        tx.exec_drop(
-            "UPDATE blobs SET account_id = NULL WHERE tenant_id = ? AND account_id = ?",
-            (b(t.as_bytes()), b(a.as_bytes())),
-        )
+            n += tx.affected_rows();
+            tx.exec_drop(
+                "DELETE FROM space_invites WHERE tenant_id = ? AND claimed_by = ?",
+                (b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            n += tx.affected_rows();
+            if n > 0 {
+                insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(n > 0)
+        })
         .await
-        .my()?;
-        n += tx.affected_rows();
-        tx.exec_drop(
-            "DELETE FROM space_invites WHERE tenant_id = ? AND claimed_by = ?",
-            (b(t.as_bytes()), b(a.as_bytes())),
-        )
-        .await
-        .my()?;
-        n += tx.affected_rows();
-        if n > 0 {
-            insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
-        }
-        tx.commit().await.my()?;
-        Ok(n > 0)
     }
 
     async fn push_target_put(
@@ -2802,60 +2972,66 @@ impl SyncStore for MyStore {
         p: &PushTarget,
         max_per_device: u32,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let key = (b(t.as_bytes()), b(a.as_bytes()), b(p.device.as_bytes()));
-        // The device's row serialises puts to its targets, so two can't both pass the cap.
-        let _: Option<i64> = tx
-            .exec_first(
-                "SELECT 1 FROM devices WHERE tenant_id = ? AND account_id = ? AND device_id = ? FOR UPDATE",
-                key.clone(),
+        retried("push_target_put", || async {
+            let mut tx = self.write_tx().await?;
+            let key = (b(t.as_bytes()), b(a.as_bytes()), b(p.device.as_bytes()));
+            // The device's row serialises puts to its targets, so two can't both pass the cap.
+            let _: Option<i64> = tx
+                .exec_first(
+                    "SELECT 1 FROM devices WHERE tenant_id = ? AND account_id = ? AND device_id = ? FOR UPDATE",
+                    key.clone(),
+                )
+                .await
+                .my()?;
+            let others: Option<i64> = tx
+                .exec_first(
+                    "SELECT COUNT(*) FROM push_targets
+                     WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND target_id <> ?",
+                    (key.0.clone(), key.1.clone(), key.2.clone(), Value::from(p.id.as_str())),
+                )
+                .await
+                .my()?;
+            if others.unwrap_or(0) >= i64::from(max_per_device) {
+                return Ok(false);
+            }
+            tx.exec_drop(
+                "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
+                                           updated_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE platform = new.platform, token = new.token, topic = new.topic, kind = new.kind,
+                     updated_ms = new.updated_ms",
+                (
+                    key.0,
+                    key.1,
+                    key.2,
+                    Value::from(p.id.as_str()),
+                    Value::from(p.platform.as_str()),
+                    Value::from(p.token.as_str()),
+                    Value::from(p.topic.as_deref()),
+                    Value::from(p.kind.as_str()),
+                    int(p.updated_ms),
+                ),
             )
             .await
             .my()?;
-        let others: Option<i64> = tx
-            .exec_first(
-                "SELECT COUNT(*) FROM push_targets
-                 WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND target_id <> ?",
-                (key.0.clone(), key.1.clone(), key.2.clone(), Value::from(p.id.as_str())),
-            )
-            .await
-            .my()?;
-        if others.unwrap_or(0) >= i64::from(max_per_device) {
-            return Ok(false);
-        }
-        tx.exec_drop(
-            "INSERT INTO push_targets (tenant_id, account_id, device_id, target_id, platform, token, topic, kind,
-                                       updated_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE platform = new.platform, token = new.token, topic = new.topic, kind = new.kind,
-                 updated_ms = new.updated_ms",
-            (
-                key.0,
-                key.1,
-                key.2,
-                Value::from(p.id.as_str()),
-                Value::from(p.platform.as_str()),
-                Value::from(p.token.as_str()),
-                Value::from(p.topic.as_deref()),
-                Value::from(p.kind.as_str()),
-                int(p.updated_ms),
-            ),
-        )
+            tx.commit().await.my()?;
+            Ok(true)
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(true)
     }
 
     async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM push_targets WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND target_id = ?",
-            (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes()), Value::from(id)),
-        )
+        retried("push_target_delete", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM push_targets WHERE tenant_id = ? AND account_id = ? AND device_id = ? AND target_id = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), b(d.as_bytes()), Value::from(id)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() > 0)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() > 0)
     }
 
     async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
@@ -2874,43 +3050,49 @@ impl SyncStore for MyStore {
     }
 
     async fn notify_enqueue(&self, t: TenantId, payload: Vec<u8>, now_ms: i64) -> Result<u64, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?, ?, ?, ?)",
-            (b(t.as_bytes()), int(now_ms), int(now_ms), b(&payload)),
-        )
-        .await
-        .my()?;
-        c.last_insert_id().ok_or_else(|| corrupt("notify job id"))
-    }
-
-    async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let ids: Vec<i64> = tx
-            .exec(
-                "SELECT job_id FROM notify_jobs WHERE due_ms <= ? ORDER BY due_ms, job_id LIMIT ?
-                 FOR UPDATE SKIP LOCKED",
-                (int(now_ms), int(limit)),
+        retried("notify_enqueue", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?, ?, ?, ?)",
+                (b(t.as_bytes()), int(now_ms), int(now_ms), b(&payload)),
             )
             .await
             .my()?;
-        if ids.is_empty() {
-            tx.commit().await.my()?;
-            return Ok(Vec::new());
-        }
-        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-        tx.exec_drop(
-            format!("UPDATE notify_jobs SET due_ms = ?, attempts = attempts + 1 WHERE job_id IN ({list})"),
-            (int(now_ms.saturating_add(lease_ms)),),
-        )
+            c.last_insert_id().ok_or_else(|| corrupt("notify job id"))
+        })
         .await
-        .my()?;
-        let rows: Vec<Row> = tx
-            .query(format!("SELECT {NOTIFY_COLUMNS} FROM notify_jobs WHERE job_id IN ({list}) ORDER BY job_id"))
+    }
+
+    async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
+        retried("notify_lease", || async {
+            let mut tx = self.write_tx().await?;
+            let ids: Vec<i64> = tx
+                .exec(
+                    "SELECT job_id FROM notify_jobs WHERE due_ms <= ? ORDER BY due_ms, job_id LIMIT ?
+                     FOR UPDATE SKIP LOCKED",
+                    (int(now_ms), int(limit)),
+                )
+                .await
+                .my()?;
+            if ids.is_empty() {
+                tx.commit().await.my()?;
+                return Ok(Vec::new());
+            }
+            let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            tx.exec_drop(
+                format!("UPDATE notify_jobs SET due_ms = ?, attempts = attempts + 1 WHERE job_id IN ({list})"),
+                (int(now_ms.saturating_add(lease_ms)),),
+            )
             .await
             .my()?;
-        tx.commit().await.my()?;
-        rows.iter().map(row::notify_job).collect()
+            let rows: Vec<Row> = tx
+                .query(format!("SELECT {NOTIFY_COLUMNS} FROM notify_jobs WHERE job_id IN ({list}) ORDER BY job_id"))
+                .await
+                .my()?;
+            tx.commit().await.my()?;
+            rows.iter().map(row::notify_job).collect()
+        })
+        .await
     }
 
     async fn notify_finish(
@@ -2920,15 +3102,18 @@ impl SyncStore for MyStore {
         s: SpaceId,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.tx(TxOpts::default()).await?;
-        tx.exec_drop("DELETE FROM notify_jobs WHERE job_id = ?", (int(sql_u64(id)),)).await.my()?;
-        let gone = tx.affected_rows() > 0;
-        if gone && !events.is_empty() {
-            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&mut tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.my()?;
-        Ok(gone)
+        retried("notify_finish", || async {
+            let mut tx = self.tx(TxOpts::default()).await?;
+            tx.exec_drop("DELETE FROM notify_jobs WHERE job_id = ?", (int(sql_u64(id)),)).await.my()?;
+            let gone = tx.affected_rows() > 0;
+            if gone && !events.is_empty() {
+                let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&mut tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(gone)
+        })
+        .await
     }
 
     async fn notify_retry(
@@ -2940,71 +3125,77 @@ impl SyncStore for MyStore {
         s: SpaceId,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.tx(TxOpts::default()).await?;
-        tx.exec_drop(
-            "UPDATE notify_jobs SET due_ms = ?, payload = ? WHERE job_id = ?",
-            (int(due_ms), b(&payload), int(sql_u64(id))),
-        )
+        retried("notify_retry", || async {
+            let mut tx = self.tx(TxOpts::default()).await?;
+            tx.exec_drop(
+                "UPDATE notify_jobs SET due_ms = ?, payload = ? WHERE job_id = ?",
+                (int(due_ms), b(&payload), int(sql_u64(id))),
+            )
+            .await
+            .my()?;
+            let found = tx.affected_rows() > 0;
+            if found && !events.is_empty() {
+                let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&mut tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(found)
+        })
         .await
-        .my()?;
-        let found = tx.affected_rows() > 0;
-        if found && !events.is_empty() {
-            let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
-            insert_events(&mut tx, t, s, &events, |_| head).await?;
-        }
-        tx.commit().await.my()?;
-        Ok(found)
     }
 
     async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
-        // Repeatable read, not the usual read committed: only then does the locking read below take the gap where
-        // the account's rows go too (next-key locks), so two puts, even to an account with none yet, can't both
-        // pass the cap. Two at once may deadlock instead; the loser is refused as a retry.
-        let mut o = TxOpts::default();
-        o.with_isolation_level(IsolationLevel::RepeatableRead);
-        let mut tx = self.tx(o).await?;
-        let (tb, ab) = (b(s.tenant.as_bytes()), b(s.account.as_bytes()));
-        let _: Vec<String> = tx
-            .exec(
-                "SELECT name FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
-                (tb.clone(), ab.clone()),
+        retried("scheduled_put", || async {
+            // Repeatable read, not the usual read committed: only then does the locking read below take the gap where
+            // the account's rows go too (next-key locks), so two puts, even to an account with none yet, can't both
+            // pass the cap. Two at once may deadlock instead; the loser runs again (`retried`).
+            let mut o = TxOpts::default();
+            o.with_isolation_level(IsolationLevel::RepeatableRead);
+            let mut tx = self.tx(o).await?;
+            let (tb, ab) = (b(s.tenant.as_bytes()), b(s.account.as_bytes()));
+            let _: Vec<String> = tx
+                .exec(
+                    "SELECT name FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? FOR UPDATE",
+                    (tb.clone(), ab.clone()),
+                )
+                .await
+                .my()?;
+            let others: Option<i64> = tx
+                .exec_first(
+                    "SELECT COUNT(*) FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name <> ?",
+                    (tb.clone(), ab.clone(), Value::from(s.name.as_str())),
+                )
+                .await
+                .my()?;
+            if others.unwrap_or(0) >= i64::from(max_per_account) {
+                return Ok(false);
+            }
+            tx.exec_drop(
+                "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
+                                               created_ms, payload, channel, heard_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE space_id = new.space_id, due_ms = new.due_ms, silence_ms = new.silence_ms,
+                     generation = scheduled_notify.generation + 1, payload = new.payload, channel = new.channel,
+                     heard_ms = new.heard_ms",
+                (
+                    tb,
+                    ab,
+                    Value::from(s.name.as_str()),
+                    b(s.space.as_bytes()),
+                    int(s.due_ms),
+                    int(s.silence_ms),
+                    int(s.created_ms),
+                    b(&s.payload),
+                    s.channel.as_deref().map_or(Value::NULL, Value::from),
+                    int(s.heard_ms),
+                ),
             )
             .await
             .my()?;
-        let others: Option<i64> = tx
-            .exec_first(
-                "SELECT COUNT(*) FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name <> ?",
-                (tb.clone(), ab.clone(), Value::from(s.name.as_str())),
-            )
-            .await
-            .my()?;
-        if others.unwrap_or(0) >= i64::from(max_per_account) {
-            return Ok(false);
-        }
-        tx.exec_drop(
-            "INSERT INTO scheduled_notify (tenant_id, account_id, name, space_id, due_ms, silence_ms, generation,
-                                           created_ms, payload, channel, heard_ms)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE space_id = new.space_id, due_ms = new.due_ms, silence_ms = new.silence_ms,
-                 generation = scheduled_notify.generation + 1, payload = new.payload, channel = new.channel,
-                 heard_ms = new.heard_ms",
-            (
-                tb,
-                ab,
-                Value::from(s.name.as_str()),
-                b(s.space.as_bytes()),
-                int(s.due_ms),
-                int(s.silence_ms),
-                int(s.created_ms),
-                b(&s.payload),
-                s.channel.as_deref().map_or(Value::NULL, Value::from),
-                int(s.heard_ms),
-            ),
-        )
+            tx.commit().await.my()?;
+            Ok(true)
+        })
         .await
-        .my()?;
-        tx.commit().await.my()?;
-        Ok(true)
     }
 
     async fn scheduled_get(
@@ -3048,15 +3239,18 @@ impl SyncStore for MyStore {
         generation: i64,
         due_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "UPDATE scheduled_notify SET due_ms = ?, generation = generation + 1
-             WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?",
-            (int(due_ms), b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation)),
-        )
+        retried("scheduled_extend", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "UPDATE scheduled_notify SET due_ms = ?, generation = generation + 1
+                 WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?",
+                (int(due_ms), b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() > 0)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() > 0)
     }
 
     async fn scheduled_heard(
@@ -3067,36 +3261,42 @@ impl SyncStore for MyStore {
         channel: &str,
         heard_ms: i64,
     ) -> Result<Option<i64>, StoreError> {
-        let mut c = self.conn().await?;
-        let key = (b(t.as_bytes()), b(a.as_bytes()), b(space.as_bytes()), Value::from(channel));
-        c.exec_drop(
-            "UPDATE scheduled_notify SET heard_ms = ?
-             WHERE tenant_id = ? AND account_id = ? AND space_id = ? AND channel = ? AND silence_ms > 0
-               AND heard_ms < ?",
-            (int(heard_ms), key.0.clone(), key.1.clone(), key.2.clone(), key.3.clone(), int(heard_ms)),
-        )
-        .await
-        .my()?;
-        let shortest: Option<Option<i64>> = c
-            .exec_first(
-                "SELECT CAST(min(silence_ms) AS SIGNED) FROM scheduled_notify
-                 WHERE tenant_id = ? AND account_id = ? AND space_id = ? AND channel = ? AND silence_ms > 0",
-                key,
+        retried("scheduled_heard", || async {
+            let mut c = self.conn().await?;
+            let key = (b(t.as_bytes()), b(a.as_bytes()), b(space.as_bytes()), Value::from(channel));
+            c.exec_drop(
+                "UPDATE scheduled_notify SET heard_ms = ?
+                 WHERE tenant_id = ? AND account_id = ? AND space_id = ? AND channel = ? AND silence_ms > 0
+                   AND heard_ms < ?",
+                (int(heard_ms), key.0.clone(), key.1.clone(), key.2.clone(), key.3.clone(), int(heard_ms)),
             )
             .await
             .my()?;
-        Ok(shortest.flatten())
+            let shortest: Option<Option<i64>> = c
+                .exec_first(
+                    "SELECT CAST(min(silence_ms) AS SIGNED) FROM scheduled_notify
+                     WHERE tenant_id = ? AND account_id = ? AND space_id = ? AND channel = ? AND silence_ms > 0",
+                    key,
+                )
+                .await
+                .my()?;
+            Ok(shortest.flatten())
+        })
+        .await
     }
 
     async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ?",
-            (b(t.as_bytes()), b(a.as_bytes()), Value::from(name)),
-        )
+        retried("scheduled_cancel", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ?",
+                (b(t.as_bytes()), b(a.as_bytes()), Value::from(name)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() > 0)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() > 0)
     }
 
     async fn scheduled_lease(
@@ -3105,30 +3305,33 @@ impl SyncStore for MyStore {
         lease_ms: i64,
         limit: u32,
     ) -> Result<Vec<ScheduledNotify>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let rows: Vec<Row> = tx
-            .exec(
-                format!(
-                    "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE due_ms <= ? ORDER BY due_ms LIMIT ?
-                     FOR UPDATE SKIP LOCKED"
-                ),
-                (int(now_ms), int(limit)),
-            )
-            .await
-            .my()?;
-        let mut due = rows.iter().map(row::scheduled).collect::<Result<Vec<_>, _>>()?;
-        let until = now_ms.saturating_add(lease_ms);
-        for s in &mut due {
-            tx.exec_drop(
-                "UPDATE scheduled_notify SET due_ms = ? WHERE tenant_id = ? AND account_id = ? AND name = ?",
-                (int(until), b(s.tenant.as_bytes()), b(s.account.as_bytes()), Value::from(s.name.as_str())),
-            )
-            .await
-            .my()?;
-            s.due_ms = until;
-        }
-        tx.commit().await.my()?;
-        Ok(due)
+        retried("scheduled_lease", || async {
+            let mut tx = self.write_tx().await?;
+            let rows: Vec<Row> = tx
+                .exec(
+                    format!(
+                        "SELECT {SCHEDULED_COLUMNS} FROM scheduled_notify WHERE due_ms <= ? ORDER BY due_ms LIMIT ?
+                         FOR UPDATE SKIP LOCKED"
+                    ),
+                    (int(now_ms), int(limit)),
+                )
+                .await
+                .my()?;
+            let mut due = rows.iter().map(row::scheduled).collect::<Result<Vec<_>, _>>()?;
+            let until = now_ms.saturating_add(lease_ms);
+            for s in &mut due {
+                tx.exec_drop(
+                    "UPDATE scheduled_notify SET due_ms = ? WHERE tenant_id = ? AND account_id = ? AND name = ?",
+                    (int(until), b(s.tenant.as_bytes()), b(s.account.as_bytes()), Value::from(s.name.as_str())),
+                )
+                .await
+                .my()?;
+                s.due_ms = until;
+            }
+            tx.commit().await.my()?;
+            Ok(due)
+        })
+        .await
     }
 
     async fn scheduled_fire(
@@ -3140,27 +3343,31 @@ impl SyncStore for MyStore {
         notify: Option<Vec<u8>>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        tx.exec_drop(
-            "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?
-               AND heard_ms + silence_ms <= ?",
-            (b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation), int(now_ms)),
-        )
-        .await
-        .my()?;
-        if tx.affected_rows() == 0 {
-            return Ok(false);
-        }
-        if let Some(payload) = notify {
+        retried("scheduled_fire", || async {
+            let notify = notify.clone();
+            let mut tx = self.write_tx().await?;
             tx.exec_drop(
-                "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?, ?, ?, ?)",
-                (b(t.as_bytes()), int(now_ms), int(now_ms), b(&payload)),
+                "DELETE FROM scheduled_notify WHERE tenant_id = ? AND account_id = ? AND name = ? AND generation = ?
+                   AND heard_ms + silence_ms <= ?",
+                (b(t.as_bytes()), b(a.as_bytes()), Value::from(name), int(generation), int(now_ms)),
             )
             .await
             .my()?;
-        }
-        tx.commit().await.my()?;
-        Ok(true)
+            if tx.affected_rows() == 0 {
+                return Ok(false);
+            }
+            if let Some(payload) = notify {
+                tx.exec_drop(
+                    "INSERT INTO notify_jobs (tenant_id, created_ms, due_ms, payload) VALUES (?, ?, ?, ?)",
+                    (b(t.as_bytes()), int(now_ms), int(now_ms), b(&payload)),
+                )
+                .await
+                .my()?;
+            }
+            tx.commit().await.my()?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
@@ -3220,28 +3427,31 @@ impl SyncStore for MyStore {
         ids: &[RecordKey],
         now_ms: i64,
     ) -> Result<u64, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let list = teisync_storage::window_ids(ids);
-        tx.exec_drop(
-            "INSERT INTO windows (tenant_id, stream, `key`, space_id, version, ids, updated_ms)
-             VALUES (?, ?, ?, ?, 1, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE space_id = new.space_id, version = windows.version + 1, ids = new.ids,
-                 updated_ms = new.updated_ms",
-            (b(t.as_bytes()), stream, key, b(s.as_bytes()), Value::Bytes(list), int(now_ms)),
-        )
-        .await
-        .my()?;
-        let version: i64 = tx
-            .exec_first(
-                "SELECT version FROM windows WHERE tenant_id = ? AND stream = ? AND `key` = ?",
-                (b(t.as_bytes()), stream, key),
+        retried("window_put", || async {
+            let mut tx = self.write_tx().await?;
+            let list = teisync_storage::window_ids(ids);
+            tx.exec_drop(
+                "INSERT INTO windows (tenant_id, stream, `key`, space_id, version, ids, updated_ms)
+                 VALUES (?, ?, ?, ?, 1, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE space_id = new.space_id, version = windows.version + 1, ids = new.ids,
+                     updated_ms = new.updated_ms",
+                (b(t.as_bytes()), stream, key, b(s.as_bytes()), Value::Bytes(list), int(now_ms)),
             )
             .await
-            .my()?
-            .ok_or_else(|| corrupt("window"))?;
-        tx.commit().await.my()?;
-        #[allow(clippy::cast_sign_loss)]
-        Ok(version as u64)
+            .my()?;
+            let version: i64 = tx
+                .exec_first(
+                    "SELECT version FROM windows WHERE tenant_id = ? AND stream = ? AND `key` = ?",
+                    (b(t.as_bytes()), stream, key),
+                )
+                .await
+                .my()?
+                .ok_or_else(|| corrupt("window"))?;
+            tx.commit().await.my()?;
+            #[allow(clippy::cast_sign_loss)]
+            Ok(version as u64)
+        })
+        .await
     }
 
     async fn window_get(&self, t: TenantId, stream: &str, key: &str) -> Result<Option<StoredWindow>, StoreError> {
@@ -3310,16 +3520,19 @@ impl SyncStore for MyStore {
     }
 
     async fn field_key_put(&self, name: FieldKeyName, wrapped: Vec<u8>, now_ms: i64) -> Result<bool, StoreError> {
-        let (kind, scope) = name.scope.to_parts();
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "INSERT IGNORE INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            (b(name.tenant.as_bytes()), int(kind), b(&scope), int(name.generation), b(&wrapped), int(now_ms)),
-        )
+        retried("field_key_put", || async {
+            let (kind, scope) = name.scope.to_parts();
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "INSERT IGNORE INTO field_keys (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                (b(name.tenant.as_bytes()), int(kind), b(&scope), int(name.generation), b(&wrapped), int(now_ms)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows() == 1)
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows() == 1)
     }
 
     async fn field_keys(&self, t: TenantId, scope: FieldKeyScope) -> Result<Vec<StoredFieldKey>, StoreError> {
@@ -3334,35 +3547,38 @@ impl SyncStore for MyStore {
     }
 
     async fn field_keys_shred(&self, t: TenantId, scope: FieldKeyScope, now_ms: i64) -> Result<Vec<u32>, StoreError> {
-        let (kind, scope) = scope.to_parts();
-        let (tb, kind, scope) = (b(t.as_bytes()), int(kind), b(&scope));
-        let mut tx = self.write_tx().await?;
-        // Waits for a server making the first key right now, so the update below sees it.
-        tx.exec_drop(
-            "INSERT IGNORE INTO field_keys
-                 (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms, shredded_ms)
-             VALUES (?, ?, ?, 1, '', ?, ?)",
-            (tb.clone(), kind.clone(), scope.clone(), int(now_ms), int(now_ms)),
-        )
-        .await
-        .my()?;
-        tx.exec_drop(
-            "UPDATE field_keys SET wrapped = '', shredded_ms = ?
-             WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ? AND shredded_ms = 0",
-            (int(now_ms), tb.clone(), kind.clone(), scope.clone()),
-        )
-        .await
-        .my()?;
-        let rows: Vec<Row> = tx
-            .exec(
-                "SELECT generation FROM field_keys WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ?
-                 ORDER BY generation",
-                (tb, kind, scope),
+        retried("field_keys_shred", || async {
+            let (kind, scope) = scope.to_parts();
+            let (tb, kind, scope) = (b(t.as_bytes()), int(kind), b(&scope));
+            let mut tx = self.write_tx().await?;
+            // Waits for a server making the first key right now, so the update below sees it.
+            tx.exec_drop(
+                "INSERT IGNORE INTO field_keys
+                     (tenant_id, scope_kind, scope_id, generation, wrapped, created_ms, shredded_ms)
+                 VALUES (?, ?, ?, 1, '', ?, ?)",
+                (tb.clone(), kind.clone(), scope.clone(), int(now_ms), int(now_ms)),
             )
             .await
             .my()?;
-        tx.commit().await.my()?;
-        rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
+            tx.exec_drop(
+                "UPDATE field_keys SET wrapped = '', shredded_ms = ?
+                 WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ? AND shredded_ms = 0",
+                (int(now_ms), tb.clone(), kind.clone(), scope.clone()),
+            )
+            .await
+            .my()?;
+            let rows: Vec<Row> = tx
+                .exec(
+                    "SELECT generation FROM field_keys WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ?
+                     ORDER BY generation",
+                    (tb, kind, scope),
+                )
+                .await
+                .my()?;
+            tx.commit().await.my()?;
+            rows.iter().map(|r| Columns::int_as(r, 0, "field key generation")).collect()
+        })
+        .await
     }
 
     async fn field_keys_shredded(
@@ -3439,73 +3655,83 @@ impl SyncStore for MyStore {
         s: SpaceId,
         events: Vec<NewOutboxEvent>,
     ) -> Result<Vec<[u8; 16]>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        // The row lock waits for a commit in flight; writers that come after find no space.
-        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let head = info.seq;
-        let billed = match info.account {
-            Some(a) => Some((a, space_usage(&mut tx, t, s, info.bytes).await?)),
-            None => None,
-        };
-        let key = (b(t.as_bytes()), b(s.as_bytes()));
-        let orphans: Vec<Vec<u8>> = tx
-            .exec(
-                "SELECT x.blob_id FROM blobs x WHERE x.tenant_id = ? AND x.space_id = ? AND NOT EXISTS
-                   (SELECT 1 FROM blobs o WHERE o.tenant_id = x.tenant_id AND o.blob_id = x.blob_id
-                      AND o.space_id <> x.space_id)",
-                key.clone(),
-            )
-            .await
-            .my()?;
-        let orphans = orphans
-            .iter()
-            .map(|id| <[u8; 16]>::try_from(id.as_slice()).map_err(|_| corrupt("blob id")))
-            .collect::<Result<Vec<_>, _>>()?;
-        for table in SPACE_TABLES {
-            tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
+        retried("space_delete", || async {
+            let mut tx = self.write_tx().await?;
+            // The row lock waits for a commit in flight; writers that come after find no space.
+            let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let head = info.seq;
+            let billed = match info.account {
+                Some(a) => Some((a, space_usage(&mut tx, t, s, info.bytes).await?)),
+                None => None,
+            };
+            let key = (b(t.as_bytes()), b(s.as_bytes()));
+            let orphans: Vec<Vec<u8>> = tx
+                .exec(
+                    "SELECT x.blob_id FROM blobs x WHERE x.tenant_id = ? AND x.space_id = ? AND NOT EXISTS
+                       (SELECT 1 FROM blobs o WHERE o.tenant_id = x.tenant_id AND o.blob_id = x.blob_id
+                          AND o.space_id <> x.space_id)",
+                    key.clone(),
+                )
                 .await
                 .my()?;
-        }
-        tx.exec_drop("UPDATE spaces SET parent = NULL WHERE tenant_id = ? AND parent = ?", key).await.my()?;
-        // Last: the children's rows above are locked before the account's.
-        if let Some((a, held)) = billed {
-            let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
-            add_usage(&mut tx, t, a, &gone).await?;
-        }
-        insert_events(&mut tx, t, s, &events, |_| head).await?;
-        tx.commit().await.my()?;
-        Ok(orphans)
+            let orphans = orphans
+                .iter()
+                .map(|id| <[u8; 16]>::try_from(id.as_slice()).map_err(|_| corrupt("blob id")))
+                .collect::<Result<Vec<_>, _>>()?;
+            for table in SPACE_TABLES {
+                tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
+                    .await
+                    .my()?;
+            }
+            tx.exec_drop("UPDATE spaces SET parent = NULL WHERE tenant_id = ? AND parent = ?", key).await.my()?;
+            // Last: the children's rows above are locked before the account's.
+            if let Some((a, held)) = billed {
+                let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
+                add_usage(&mut tx, t, a, &gone).await?;
+            }
+            insert_events(&mut tx, t, s, &events, |_| head).await?;
+            tx.commit().await.my()?;
+            Ok(orphans)
+        })
+        .await
     }
 
     async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM records WHERE tenant_id = ? AND deleted AND EXISTS
-               (SELECT 1 FROM changes c WHERE c.tenant_id = records.tenant_id AND c.space_id = records.space_id
-                  AND c.seq = records.seq AND c.hlc < ?)",
-            (b(t.as_bytes()), u(before.as_u64())),
-        )
+        retried("purge_trash", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM records WHERE tenant_id = ? AND deleted AND EXISTS
+                   (SELECT 1 FROM changes c WHERE c.tenant_id = records.tenant_id AND c.space_id = records.space_id
+                      AND c.seq = records.seq AND c.hlc < ?)",
+                (b(t.as_bytes()), u(before.as_u64())),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows())
     }
 
     async fn audit_append(&self, e: AuditEntry) -> Result<u64, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "INSERT INTO admin_audit (at_ms, tenant_id, action, target, request_id, detail) VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                int(e.at_ms),
-                opt_b(e.tenant.as_ref().map(|t| &t.as_bytes()[..])),
-                e.action,
-                e.target,
-                e.request_id,
-                e.detail,
-            ),
-        )
+        retried("audit_append", || async {
+            let e = e.clone();
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "INSERT INTO admin_audit (at_ms, tenant_id, action, target, request_id, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    int(e.at_ms),
+                    opt_b(e.tenant.as_ref().map(|t| &t.as_bytes()[..])),
+                    e.action,
+                    e.target,
+                    e.request_id,
+                    e.detail,
+                ),
+            )
+            .await
+            .my()?;
+            c.last_insert_id().ok_or_else(|| corrupt("audit id"))
+        })
         .await
-        .my()?;
-        c.last_insert_id().ok_or_else(|| corrupt("audit id"))
     }
 
     async fn audit_page(&self, t: Option<TenantId>, after: u64, limit: u32) -> Result<Vec<AuditRecord>, StoreError> {
@@ -3539,23 +3765,29 @@ impl SyncStore for MyStore {
     }
 
     async fn feed_put(&self, feed: &FeedId, spec: &str, now_ms: i64) -> Result<(), StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "INSERT INTO event_feeds (feed, spec, updated_ms) VALUES (?, ?, ?) AS new
-             ON DUPLICATE KEY UPDATE spec = new.spec, updated_ms = new.updated_ms",
-            (feed.0.as_str(), spec, int(now_ms)),
-        )
+        retried("feed_put", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "INSERT INTO event_feeds (feed, spec, updated_ms) VALUES (?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE spec = new.spec, updated_ms = new.updated_ms",
+                (feed.0.as_str(), spec, int(now_ms)),
+            )
+            .await
+            .my()
+        })
         .await
-        .my()
     }
 
     async fn feed_delete(&self, feed: &FeedId) -> Result<bool, StoreError> {
-        let mut tx = self.write_tx().await?;
-        tx.exec_drop("DELETE FROM event_feeds WHERE feed = ?", (feed.0.as_str(),)).await.my()?;
-        let existed = tx.affected_rows() > 0;
-        tx.exec_drop("DELETE FROM outbox WHERE feed = ?", (feed.0.as_str(),)).await.my()?;
-        tx.commit().await.my()?;
-        Ok(existed)
+        retried("feed_delete", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop("DELETE FROM event_feeds WHERE feed = ?", (feed.0.as_str(),)).await.my()?;
+            let existed = tx.affected_rows() > 0;
+            tx.exec_drop("DELETE FROM outbox WHERE feed = ?", (feed.0.as_str(),)).await.my()?;
+            tx.commit().await.my()?;
+            Ok(existed)
+        })
+        .await
     }
 
     async fn feeds(&self) -> Result<Vec<StoredFeed>, StoreError> {
@@ -3587,33 +3819,37 @@ impl SyncStore for MyStore {
         lease_ms: i64,
         limit: u32,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
-        let mut tx = self.write_tx().await?;
-        // The feed's row serialises leases: each one sees the leases before it.
-        let known: Option<i64> =
-            tx.exec_first("SELECT 1 FROM event_feeds WHERE feed = ? FOR UPDATE", (feed.0.as_str(),)).await.my()?;
-        if known.is_none() {
-            return Ok(Vec::new());
-        }
-        let ids: Vec<i64> = tx.exec(LEASE_DUE, (feed.0.as_str(), int(now_ms), int(now_ms), int(limit))).await.my()?;
-        if ids.is_empty() {
+        retried("outbox_lease", || async {
+            let mut tx = self.write_tx().await?;
+            // The feed's row serialises leases: each one sees the leases before it.
+            let known: Option<i64> =
+                tx.exec_first("SELECT 1 FROM event_feeds WHERE feed = ? FOR UPDATE", (feed.0.as_str(),)).await.my()?;
+            if known.is_none() {
+                return Ok(Vec::new());
+            }
+            let ids: Vec<i64> =
+                tx.exec(LEASE_DUE, (feed.0.as_str(), int(now_ms), int(now_ms), int(limit))).await.my()?;
+            if ids.is_empty() {
+                tx.commit().await.my()?;
+                return Ok(Vec::new());
+            }
+            let marks = vec!["?"; ids.len()].join(",");
+            let mut p = vec![int(now_ms.saturating_add(lease_ms))];
+            p.extend(ids.iter().map(|i| int(*i)));
+            tx.exec_drop(format!("UPDATE outbox SET next_ms = ?, attempts = attempts + 1 WHERE id IN ({marks})"), p)
+                .await
+                .my()?;
+            let rows: Vec<Row> = tx
+                .exec(
+                    format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id IN ({marks}) ORDER BY id"),
+                    ids.iter().map(|i| int(*i)).collect::<Vec<_>>(),
+                )
+                .await
+                .my()?;
             tx.commit().await.my()?;
-            return Ok(Vec::new());
-        }
-        let marks = vec!["?"; ids.len()].join(",");
-        let mut p = vec![int(now_ms.saturating_add(lease_ms))];
-        p.extend(ids.iter().map(|i| int(*i)));
-        tx.exec_drop(format!("UPDATE outbox SET next_ms = ?, attempts = attempts + 1 WHERE id IN ({marks})"), p)
-            .await
-            .my()?;
-        let rows: Vec<Row> = tx
-            .exec(
-                format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id IN ({marks}) ORDER BY id"),
-                ids.iter().map(|i| int(*i)).collect::<Vec<_>>(),
-            )
-            .await
-            .my()?;
-        tx.commit().await.my()?;
-        rows.iter().map(row::outbox_event).collect()
+            rows.iter().map(row::outbox_event).collect()
+        })
+        .await
     }
 
     async fn outbox_ack(&self, feed: &FeedId, events: &[OutboxPos], now_ms: i64) -> Result<u64, StoreError> {
@@ -3639,14 +3875,17 @@ impl SyncStore for MyStore {
     }
 
     async fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> Result<u64, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?, done_ms = NULL WHERE feed = ? AND state = 2",
-            (int(now_ms), feed.0.as_str()),
-        )
+        retried("outbox_requeue", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?, done_ms = NULL WHERE feed = ? AND state = 2",
+                (int(now_ms), feed.0.as_str()),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows())
     }
 
     async fn outbox_purge(
@@ -3656,15 +3895,18 @@ impl SyncStore for MyStore {
         dead_before_ms: i64,
         limit: u32,
     ) -> Result<u64, StoreError> {
-        let mut c = self.conn().await?;
-        c.exec_drop(
-            "DELETE FROM outbox WHERE feed = ? AND ((state = 1 AND done_ms < ?) OR (state = 2 AND done_ms < ?))
-             ORDER BY id LIMIT ?",
-            (feed.0.as_str(), int(delivered_before_ms), int(dead_before_ms), int(limit)),
-        )
+        retried("outbox_purge", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM outbox WHERE feed = ? AND ((state = 1 AND done_ms < ?) OR (state = 2 AND done_ms < ?))
+                 ORDER BY id LIMIT ?",
+                (feed.0.as_str(), int(delivered_before_ms), int(dead_before_ms), int(limit)),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
+        })
         .await
-        .my()?;
-        Ok(c.affected_rows())
     }
 
     async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
@@ -3796,9 +4038,12 @@ impl SyncStore for MyStore {
     }
 
     async fn bucket_index(&self, t: TenantId, s: SpaceId, rows: &[(BucketUpsert, Seq)]) -> Result<(), StoreError> {
-        let mut tx = self.write_tx().await?;
-        upsert_bucket_rows(&mut tx, t, s, rows, true).await?;
-        tx.commit().await.my()
+        retried("bucket_index", || async {
+            let mut tx = self.write_tx().await?;
+            upsert_bucket_rows(&mut tx, t, s, rows, true).await?;
+            tx.commit().await.my()
+        })
+        .await
     }
 
     async fn records_scan(
@@ -3838,27 +4083,36 @@ impl SyncStore for MyStore {
     }
 
     async fn rule_built(&self, rule: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
-        let mut conn = self.conn().await?;
-        conn.exec_drop(
-            "INSERT INTO rules_built (rule, built_ms) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE built_ms = new.built_ms",
-            (b(&rule), int(now_ms)),
-        )
+        retried("rule_built", || async {
+            let mut conn = self.conn().await?;
+            conn.exec_drop(
+                "INSERT INTO rules_built (rule, built_ms) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE built_ms = new.built_ms",
+                (b(&rule), int(now_ms)),
+            )
+            .await
+            .my()
+        })
         .await
-        .my()
     }
 
     async fn rules_retire(&self, keep: &[[u8; 16]]) -> Result<u64, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let (cond, args): (String, Vec<Value>) = if keep.is_empty() {
-            (String::new(), Vec::new())
-        } else {
-            (format!(" WHERE rule NOT IN ({})", vec!["?"; keep.len()].join(",")), keep.iter().map(|k| b(k)).collect())
-        };
-        tx.exec_drop(format!("DELETE FROM rules_built{cond}"), args.clone()).await.my()?;
-        tx.exec_drop(format!("DELETE FROM bucket_rows{cond}"), args).await.my()?;
-        let n = tx.affected_rows();
-        tx.commit().await.my()?;
-        Ok(n)
+        retried("rules_retire", || async {
+            let mut tx = self.write_tx().await?;
+            let (cond, args): (String, Vec<Value>) = if keep.is_empty() {
+                (String::new(), Vec::new())
+            } else {
+                (
+                    format!(" WHERE rule NOT IN ({})", vec!["?"; keep.len()].join(",")),
+                    keep.iter().map(|k| b(k)).collect(),
+                )
+            };
+            tx.exec_drop(format!("DELETE FROM rules_built{cond}"), args.clone()).await.my()?;
+            tx.exec_drop(format!("DELETE FROM bucket_rows{cond}"), args).await.my()?;
+            let n = tx.affected_rows();
+            tx.commit().await.my()?;
+            Ok(n)
+        })
+        .await
     }
 
     async fn series_chunks(
@@ -3916,46 +4170,49 @@ impl SyncStore for MyStore {
     }
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let before = before.min(info.seq.next());
-        if before <= info.floor {
-            return Ok(0);
-        }
-        let key = (b(t.as_bytes()), b(s.as_bytes()), u(before.0));
-        // The change each latest kv key keeps stays below the floor: snapshots send it.
-        let freed: i64 = tx
-            .exec_first(
-                format!("SELECT CAST(COALESCE(SUM(LENGTH(body)), 0) AS SIGNED) FROM changes WHERE {PRUNED_CHANGES}"),
+        retried("prune", || async {
+            let mut tx = self.write_tx().await?;
+            let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let before = before.min(info.seq.next());
+            if before <= info.floor {
+                return Ok(0);
+            }
+            let key = (b(t.as_bytes()), b(s.as_bytes()), u(before.0));
+            // The change each latest kv key keeps stays below the floor: snapshots send it.
+            let freed: i64 = tx
+                .exec_first(
+                    format!("SELECT CAST(COALESCE(SUM(LENGTH(body)), 0) AS SIGNED) FROM changes WHERE {PRUNED_CHANGES}"),
+                    key.clone(),
+                )
+                .await
+                .my()?
+                .unwrap_or(0);
+            tx.exec_drop(format!("DELETE FROM changes WHERE {PRUNED_CHANGES}"), key.clone()).await.my()?;
+            let n = tx.affected_rows();
+            tx.exec_drop("DELETE FROM dedupe WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
+            tx.exec_drop(
+                "DELETE FROM bucket_rows WHERE tenant_id = ? AND space_id = ? AND NOT present AND seq < ?",
                 key.clone(),
             )
             .await
-            .my()?
-            .unwrap_or(0);
-        tx.exec_drop(format!("DELETE FROM changes WHERE {PRUNED_CHANGES}"), key.clone()).await.my()?;
-        let n = tx.affected_rows();
-        tx.exec_drop("DELETE FROM dedupe WHERE tenant_id = ? AND space_id = ? AND seq < ?", key.clone()).await.my()?;
-        tx.exec_drop(
-            "DELETE FROM bucket_rows WHERE tenant_id = ? AND space_id = ? AND NOT present AND seq < ?",
-            key.clone(),
-        )
-        .await
-        .my()?;
-        tx.exec_drop("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+            .my()?;
+            tx.exec_drop("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+                .await
+                .my()?;
+            tx.exec_drop("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+                .await
+                .my()?;
+            tx.exec_drop(
+                "UPDATE spaces SET floor = ?, bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
+                (key.2, int(freed), key.0, key.1),
+            )
             .await
             .my()?;
-        tx.exec_drop("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
-            .await
-            .my()?;
-        tx.exec_drop(
-            "UPDATE spaces SET floor = ?, bytes = GREATEST(CAST(bytes AS SIGNED) - ?, 0) WHERE tenant_id = ? AND space_id = ?",
-            (key.2, int(freed), key.0, key.1),
-        )
+            follow_account(&mut tx, t, &info, &BTreeMap::new()).await?;
+            tx.commit().await.my()?;
+            Ok(n)
+        })
         .await
-        .my()?;
-        follow_account(&mut tx, t, &info, &BTreeMap::new()).await?;
-        tx.commit().await.my()?;
-        Ok(n)
     }
 
     async fn trash_page(
@@ -3982,69 +4239,75 @@ impl SyncStore for MyStore {
     }
 
     async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
-        let mut tx = self.write_tx().await?;
-        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let mut n = 0;
-        for (key, seq) in records {
-            let k = (b(t.as_bytes()), b(s.as_bytes()), int(key.coll.0), b(key.rec.as_bytes()));
-            tx.exec_drop(
-                "DELETE FROM records
-                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec = ? AND deleted AND seq = ?",
-                (k.0.clone(), k.1.clone(), k.2.clone(), k.3.clone(), u(seq.0)),
-            )
-            .await
-            .my()?;
-            if tx.affected_rows() > 0 {
+        retried("trash_expire", || async {
+            let mut tx = self.write_tx().await?;
+            read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let mut n = 0;
+            for (key, seq) in records {
+                let k = (b(t.as_bytes()), b(s.as_bytes()), int(key.coll.0), b(key.rec.as_bytes()));
                 tx.exec_drop(
-                    "INSERT INTO records_expired (tenant_id, space_id, coll, rec) VALUES (?, ?, ?, ?)
-                     ON DUPLICATE KEY UPDATE coll = records_expired.coll",
-                    k,
+                    "DELETE FROM records
+                     WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec = ? AND deleted AND seq = ?",
+                    (k.0.clone(), k.1.clone(), k.2.clone(), k.3.clone(), u(seq.0)),
                 )
                 .await
                 .my()?;
-                n += 1;
+                if tx.affected_rows() > 0 {
+                    tx.exec_drop(
+                        "INSERT INTO records_expired (tenant_id, space_id, coll, rec) VALUES (?, ?, ?, ?)
+                         ON DUPLICATE KEY UPDATE coll = records_expired.coll",
+                        k,
+                    )
+                    .await
+                    .my()?;
+                    n += 1;
+                }
             }
-        }
-        tx.commit().await.my()?;
-        Ok(n)
+            tx.commit().await.my()?;
+            Ok(n)
+        })
+        .await
     }
 
     async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
-        let mut tx = self.write_tx().await?;
-        let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let head = info.seq;
-        let rows: Vec<Row> = tx
-            .exec(
-                format!(
-                    "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
-                     WHERE tenant_id = ? AND space_id = ? AND lapses_ms > 0 AND lapses_ms <= ? AND change_seq < ?
-                     ORDER BY lapses_ms LIMIT ?"
-                ),
-                (b(t.as_bytes()), b(s.as_bytes()), int(sql_u64(now_ms)), u(head.0), int(limit)),
-            )
-            .await
-            .my()?;
-        let lapsed = rows.iter().map(kv_latest).collect::<Result<Vec<_>, _>>()?;
-        let gone = expired_plan(&lapsed, &read_stale(&mut tx, t, s, head).await?);
-        write_kv(&mut tx, t, s, &gone).await?;
-        for chunk in lapsed.chunks(CHUNK) {
-            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
-            for (k, _) in chunk {
-                p.extend([int(k.coll.0), b(&k.key)]);
+        retried("kv_expire", || async {
+            let mut tx = self.write_tx().await?;
+            let info = read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let head = info.seq;
+            let rows: Vec<Row> = tx
+                .exec(
+                    format!(
+                        "SELECT {KV_LATEST_COLUMNS} FROM kv_latest
+                         WHERE tenant_id = ? AND space_id = ? AND lapses_ms > 0 AND lapses_ms <= ? AND change_seq < ?
+                         ORDER BY lapses_ms LIMIT ?"
+                    ),
+                    (b(t.as_bytes()), b(s.as_bytes()), int(sql_u64(now_ms)), u(head.0), int(limit)),
+                )
+                .await
+                .my()?;
+            let lapsed = rows.iter().map(kv_latest).collect::<Result<Vec<_>, _>>()?;
+            let gone = expired_plan(&lapsed, &read_stale(&mut tx, t, s, head).await?);
+            write_kv(&mut tx, t, s, &gone).await?;
+            for chunk in lapsed.chunks(CHUNK) {
+                let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+                for (k, _) in chunk {
+                    p.extend([int(k.coll.0), b(&k.key)]);
+                }
+                tx.exec_drop(
+                    format!(
+                        "DELETE FROM kv_latest WHERE tenant_id = ? AND space_id = ? AND (coll, kv_key) IN ({})",
+                        marks(chunk.len(), 2)
+                    ),
+                    p,
+                )
+                .await
+                .my()?;
             }
-            tx.exec_drop(
-                format!(
-                    "DELETE FROM kv_latest WHERE tenant_id = ? AND space_id = ? AND (coll, kv_key) IN ({})",
-                    marks(chunk.len(), 2)
-                ),
-                p,
-            )
-            .await
-            .my()?;
-        }
-        follow_account(&mut tx, t, &info, &BTreeMap::new()).await?;
-        tx.commit().await.my()?;
-        Ok(gone.dropped.len() as u64)
+            follow_account(&mut tx, t, &info, &BTreeMap::new()).await?;
+            tx.commit().await.my()?;
+            Ok(gone.dropped.len() as u64)
+        })
+        .await
     }
 
     async fn kv_page(
@@ -4099,35 +4362,38 @@ impl SyncStore for MyStore {
     }
 
     async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {
-        let mut tx = self.write_tx().await?;
-        read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
-        let mut there = BTreeSet::new();
-        for chunk in found.chunks(CHUNK) {
-            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
-            p.extend(chunk.iter().map(|(_, r)| u(r.change.0)));
-            let rows: Vec<Row> = tx
-                .exec(
-                    format!(
-                        "SELECT seq FROM changes WHERE tenant_id = ? AND space_id = ? AND seq IN ({})",
-                        vec!["?"; chunk.len()].join(",")
-                    ),
-                    p,
-                )
-                .await
-                .my()?;
-            for r in &rows {
-                there.insert(Columns::seq(r, 0)?);
+        retried("kv_reindex", || async {
+            let mut tx = self.write_tx().await?;
+            read_space(&mut tx, t, s, true).await?.ok_or(StoreError::SpaceNotFound)?;
+            let mut there = BTreeSet::new();
+            for chunk in found.chunks(CHUNK) {
+                let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+                p.extend(chunk.iter().map(|(_, r)| u(r.change.0)));
+                let rows: Vec<Row> = tx
+                    .exec(
+                        format!(
+                            "SELECT seq FROM changes WHERE tenant_id = ? AND space_id = ? AND seq IN ({})",
+                            vec!["?"; chunk.len()].join(",")
+                        ),
+                        p,
+                    )
+                    .await
+                    .my()?;
+                for r in &rows {
+                    there.insert(Columns::seq(r, 0)?);
+                }
             }
-        }
-        let present: Vec<(KvKey, KvLatestRow)> =
-            found.iter().filter(|(_, r)| there.contains(&r.change)).copied().collect();
-        let keys: Vec<KvKey> = present.iter().map(|(k, _)| *k).collect();
-        let current = read_kv(&mut tx, t, s, &keys).await?;
-        let stale = read_stale(&mut tx, t, s, Seq(u64::MAX)).await?;
-        let plan = reindex_plan(&current, &present, &stale);
-        write_kv(&mut tx, t, s, &plan).await?;
-        tx.commit().await.my()?;
-        Ok(plan.rows.len() as u64)
+            let present: Vec<(KvKey, KvLatestRow)> =
+                found.iter().filter(|(_, r)| there.contains(&r.change)).copied().collect();
+            let keys: Vec<KvKey> = present.iter().map(|(k, _)| *k).collect();
+            let current = read_kv(&mut tx, t, s, &keys).await?;
+            let stale = read_stale(&mut tx, t, s, Seq(u64::MAX)).await?;
+            let plan = reindex_plan(&current, &present, &stale);
+            write_kv(&mut tx, t, s, &plan).await?;
+            tx.commit().await.my()?;
+            Ok(plan.rows.len() as u64)
+        })
+        .await
     }
 }
 

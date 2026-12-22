@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use teisync_foundation::{AccountId, SpaceId, TenantId};
+use teisync_storage::conformance::LockHolder;
 use teisync_storage::{SyncStore, conformance};
 use teisync_storage_postgres::PgStore;
 
@@ -42,4 +44,56 @@ async fn postgres_migrations_race_safely() {
     ra.unwrap();
     rb.unwrap();
     assert_eq!(a.backend_epoch().await.unwrap(), b.backend_epoch().await.unwrap());
+}
+
+/// A transaction on its own connection, for [`conformance::deadlock_loser_runs_again`].
+struct Holder(tokio_postgres::Client);
+
+#[allow(clippy::unwrap_used)] // test code: a failed step fails the check
+impl LockHolder for Holder {
+    async fn lock_account(&mut self, t: TenantId, a: AccountId) {
+        self.0.batch_execute("BEGIN").await.unwrap();
+        self.0
+            .execute(
+                "INSERT INTO account_usage (tenant_id, account_id, item, used) VALUES ($1, $2, -1, 0)
+                 ON CONFLICT (tenant_id, account_id, item) DO UPDATE SET used = account_usage.used",
+                &[&&t.as_bytes()[..], &&a.as_bytes()[..]],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn blocks_another(&mut self) -> bool {
+        self.0
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    async fn lock_space_and_commit(&mut self, t: TenantId, s: SpaceId) -> Result<(), String> {
+        // Postgres rolls back the side of a deadlock whose `deadlock_timeout` runs out first: the move, which waited
+        // first.
+        self.0
+            .execute(
+                "SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR UPDATE",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..]],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        self.0.batch_execute("COMMIT").await.map_err(|e| e.to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_runs_a_deadlock_loser_again() {
+    let Some(url) = url() else { return };
+    let store = PgStore::connect(&url, 2).unwrap();
+    store.migrate().await.unwrap();
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    conformance::deadlock_loser_runs_again(Arc::new(store), Holder(client)).await;
 }

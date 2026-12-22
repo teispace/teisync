@@ -1,4 +1,5 @@
-//! [`MeteredStore`]: any [`SyncStore`] with every call timed and every failure counted by kind.
+//! [`MeteredStore`]: any [`SyncStore`] with every call timed, every failure counted by kind, and its transaction
+//! retries counted.
 
 use std::future::Future;
 use std::time::Instant;
@@ -35,8 +36,10 @@ async fn timed<T>(op: &'static str, f: impl Future<Output = Result<T, StoreError
 pub struct MeteredStore<S>(S);
 
 impl<S> MeteredStore<S> {
-    /// Wraps `store`.
-    pub const fn new(store: S) -> Self {
+    /// Wraps `store`, and has the backend's transaction retries (`teisync_storage::retry`) counted in the
+    /// process's metrics.
+    pub fn new(store: S) -> Self {
+        teisync_storage::set_retry_observer(metrics());
         Self(store)
     }
 

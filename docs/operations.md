@@ -247,6 +247,12 @@ transfers retry, and the SDKs hand the wait to the app (`Error::retry_after`, `T
   metric and the dashboard. With `[notify]` on, the push alerts watch give-ups, failing senders, a stuck queue and
   scheduled alerts going out late ([metrics § Push notifications](metrics.md#push-notifications)). An OpenTelemetry collector takes the same metrics through its `prometheus` receiver,
   and traces over OTLP from a server built with `otel` ([metrics § OpenTelemetry](metrics.md#opentelemetry)).
+- On Postgres and MySQL, a write that loses a deadlock to another runs again, up to 3 attempts, before the client
+  gets a 503 `retry` ([design §8.2](design.md#82-storage-trait)). `teisync_storage_retries_total{op}` counts the
+  re-runs: a steady trickle is normal under concurrent writes. `teisync_storage_retries_exhausted_total{op}` counts
+  the writes that lost all 3 attempts; if it grows, look at what else writes those rows at once (one `op` usually
+  stands out) and at the database's deadlock log (`SHOW ENGINE INNODB STATUS`, Postgres's `log_lock_waits`). A MySQL
+  lock wait timeout (1205) is not run again and shows only in `teisync_storage_errors_total{kind="retry"}`.
 
 ## Shutdown and rolling restarts
 

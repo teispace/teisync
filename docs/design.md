@@ -1582,6 +1582,19 @@ pub trait SpaceWrite {
 | SQLite (`rusqlite`) | single writer | Small self-hosts, tests, the simulator |
 | **Ordered KV** (`OrderedKv` trait) | `seq` key read and written inside the transaction | One generic adapter maps tables to key ranges (`tenant/space/changes/seq` …). FoundationDB and TiKV for scale; fjall or RocksDB embedded. Needs serialisable transactions and range scans. Redis/Valkey and DynamoDB only with their limits documented |
 
+Lost lock conflicts. Two transactions that lock the same rows in different orders deadlock, and the database rolls
+one back (MySQL 1213, Postgres `40P01`; a Postgres serialisation failure, `40001`, is treated the same). The
+Postgres and MySQL backends run each of their own transactions through `teisync_storage::retry_conflicts`: up to 3
+attempts, waiting 10 to 20 ms before the second and 20 to 40 ms before the third (drawn at random, so the two sides
+don't collide again in step). Only a whole transaction the method opens and commits itself, or a single statement,
+is run again, and none of them does anything outside the database. A `SpaceWrite` is never run again: its caller
+holds it open and has read from it, so a lost conflict there goes up as before. Neither is a lock wait timeout
+(MySQL 1205): it has already waited `innodb_lock_wait_timeout` behind a lock held that long. `outbox_ack` and
+`outbox_fail` aren't either: they update in chunks outside a transaction, and running the chunks again would count
+rows twice. After the last attempt the error goes up as it came, `retry`, so the client backs off as before. SQLite
+runs one write at a time and never deadlocks. `teisync_storage_retries_total{op}` counts re-runs and
+`teisync_storage_retries_exhausted_total{op}` the ones that still lost.
+
 Series (§9b) add two tables: `series` (tenant, space, collection, parent, chunk number, change seq, bytes) indexes
 each change that holds chunks of one series, and `series_deleted` remembers deleted series. A commit's
 `NewChange.series` fills the first; `CommitBatch.series_deleted`, applied after the entries, deletes the indexed
@@ -2627,3 +2640,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §8.3: API keys for server devices (`/v1/admin/api-keys`: create, list, rotate with grace, revoke; `tsk_` keys, SHA-256 at rest, bound to a tenant, account and device, optionally read-only), `Principal::read_only` enforced on sync frames and HTTP routes (read routes opt in), a `Reauthenticate` account signal, `teisync_api_key_auth_total{result}`; `api_keys` table on all three backends | Servers sign in without a person's token (#191) |
 | 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
+| 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
