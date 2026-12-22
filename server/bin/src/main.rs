@@ -368,17 +368,24 @@ async fn build_rules<S: SyncStore>(server: &Server<S>) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Builds the search index of collections whose searchable fields changed since the last start (design §14.2 B6)
-/// and logs what it did.
-async fn build_search<S: SyncStore>(server: &Server<S>) -> Result<(), BoxError> {
-    let built = server.build_search().await?;
-    if built.collections > 0 || built.dropped > 0 {
-        info!(collections = built.collections, rows = built.rows, dropped = built.dropped, "search index built");
-    }
-    if built.skipped > 0 {
-        warn!(records = built.skipped, "search: stored records that don't decode were left out of the index");
-    }
-    Ok(())
+/// Builds the search index of collections whose searchable fields changed since the last start (design §14.2 B6),
+/// in the background, and logs what it did: a big collection takes a while, commits index their own writes
+/// meanwhile, and a node must not wait to serve. A build cut short runs again at the next start.
+fn build_search<S: SyncStore>(server: Arc<Server<S>>) {
+    tokio::spawn(async move {
+        match server.build_search().await {
+            Ok(built) => {
+                if built.collections > 0 || built.dropped > 0 {
+                    let (collections, rows, dropped) = (built.collections, built.rows, built.dropped);
+                    info!(collections, rows, dropped, "search index built");
+                }
+                if built.skipped > 0 {
+                    warn!(records = built.skipped, "search: stored records that don't decode were left out");
+                }
+            }
+            Err(e) => warn!(error = %e, "search index build failed; it runs again at the next start"),
+        }
+    });
 }
 
 async fn serve<S: SyncStore, B: Bus>(
@@ -415,8 +422,8 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
     build_rules(&server).await?;
-    // So do collections whose `fts` fields changed: their search index (design §14.2 B6).
-    build_search(&server).await?;
+    // So do collections whose `fts` fields changed: their search index (design §14.2 B6), in the background.
+    build_search(server.clone());
     retention::start(server.clone(), config.tenant_ids()?, clock.clone(), &config.retention);
     if config.metrics.listen.is_some() {
         storage_size::start(store.clone(), std::time::Duration::from_secs(config.metrics.storage_size_secs));

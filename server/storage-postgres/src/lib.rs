@@ -29,12 +29,12 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchMatch, SearchTerm,
-    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
-    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
-    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error,
-    plan_commit, plan_kv, reindex_plan, storage_size,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -4261,14 +4261,14 @@ impl SyncStore for PgStore {
         coll: CollectionId,
         terms: &[SearchTerm],
         limit: u32,
-    ) -> Result<Vec<SearchMatch>, StoreError> {
+    ) -> Result<Vec<RecordId>, StoreError> {
         let Some(query) = search_tsquery(terms) else { return Ok(Vec::new()) };
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT rec, ts_rank(terms_tsv, q) AS score FROM record_search, to_tsquery('simple', $4) AS q
-                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND terms_tsv @@ q
-                 ORDER BY score DESC, rec LIMIT $5",
+                "SELECT rec FROM record_search
+                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND terms_tsv @@ to_tsquery('simple', $4)
+                 ORDER BY rec LIMIT $5",
             )
             .await
             .pg()?;
@@ -4279,10 +4279,7 @@ impl SyncStore for PgStore {
             .await
             .pg()?
             .iter()
-            .map(|r| {
-                let rec = RecordId::from_slice(get::<&[u8]>(r, 0)?).ok_or_else(|| corrupt("record id"))?;
-                Ok(SearchMatch { rec, score: f64::from(get::<f32>(r, 1)?) })
-            })
+            .map(|r| RecordId::from_slice(get::<&[u8]>(r, 0)?).ok_or_else(|| corrupt("record id")))
             .collect()
     }
 

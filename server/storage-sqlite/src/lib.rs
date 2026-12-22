@@ -26,12 +26,12 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchMatch, SearchTerm,
-    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
-    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
-    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids,
-    plan_commit, plan_kv, reindex_plan, storage_size,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -3536,30 +3536,24 @@ impl SyncStore for SqliteStore {
         coll: CollectionId,
         terms: &[SearchTerm],
         limit: u32,
-    ) -> Result<Vec<SearchMatch>, StoreError> {
+    ) -> Result<Vec<RecordId>, StoreError> {
         let Some(query) = search_match(terms) else { return Ok(Vec::new()) };
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT r.rec, bm25(record_search_fts) AS rank FROM record_search_fts
-                     JOIN record_search r ON r.id = record_search_fts.rowid
+                    "SELECT r.rec FROM record_search_fts JOIN record_search r ON r.id = record_search_fts.rowid
                      WHERE record_search_fts MATCH ?4 AND r.tenant_id = ?1 AND r.space_id = ?2 AND r.coll = ?3
-                     ORDER BY rank, r.rec LIMIT ?5",
+                     ORDER BY r.rec LIMIT ?5",
                 )
                 .db()?;
             let rows = stmt
                 .query_map(params![t.as_bytes(), s.as_bytes(), coll.0, query, limit.clamp(1, 1000)], |r| {
-                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f64>(1)?))
+                    r.get::<_, Vec<u8>>(0)
                 })
                 .db()?
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .db()?;
-            rows.into_iter()
-                .map(|(rec, rank)| {
-                    let rec = RecordId::from_slice(&rec).ok_or_else(|| corrupt("record id"))?;
-                    Ok(SearchMatch { rec, score: -rank })
-                })
-                .collect()
+            rows.iter().map(|rec| RecordId::from_slice(rec).ok_or_else(|| corrupt("record id"))).collect()
         })
         .await
     }

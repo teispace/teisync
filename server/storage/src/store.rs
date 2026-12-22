@@ -17,11 +17,10 @@ use crate::types::{
     ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
     KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchMatch, SearchTerm,
-    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -1268,9 +1267,10 @@ pub trait SyncStore: Send + Sync + 'static {
         rows: &[(SearchUpsert, Seq)],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// The records of collection `coll` in `space` whose search terms match every one of `terms`, best first by the
-    /// backend's own ranking (records by id when they rank the same), at most `limit` (1 to 1000). Nothing when
-    /// `terms` is empty or a term isn't [clean](SearchTerm::is_clean).
+    /// The records of collection `coll` in `space` whose search terms match every one of `terms`, in record id order,
+    /// at most `limit` (1 to 1000). Unranked: a backend's ranking reads statistics of every tenant's rows, so the
+    /// caller ranks from each record's own terms. Nothing when `terms` is empty or a term isn't
+    /// [clean](SearchTerm::is_clean).
     fn search(
         &self,
         tenant: TenantId,
@@ -1278,7 +1278,7 @@ pub trait SyncStore: Send + Sync + 'static {
         coll: CollectionId,
         terms: &[SearchTerm],
         limit: u32,
-    ) -> impl Future<Output = Result<Vec<SearchMatch>, StoreError>> + Send;
+    ) -> impl Future<Output = Result<Vec<RecordId>, StoreError>> + Send;
 
     /// The collections whose search index is built, with the spec it was built from
     /// (`teisync_schema::search::server_spec`).

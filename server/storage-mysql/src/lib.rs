@@ -33,12 +33,12 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchMatch, SearchTerm,
-    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage,
-    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
-    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error,
-    outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids,
+    plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -4281,16 +4281,15 @@ impl SyncStore for MyStore {
         coll: CollectionId,
         terms: &[SearchTerm],
         limit: u32,
-    ) -> Result<Vec<SearchMatch>, StoreError> {
+    ) -> Result<Vec<RecordId>, StoreError> {
         let Some(against) = search_against(terms) else { return Ok(Vec::new()) };
         let mut conn = self.conn().await?;
-        let rows: Vec<(Vec<u8>, f64)> = conn
+        let rows: Vec<Vec<u8>> = conn
             .exec(
-                "SELECT rec, MATCH (terms) AGAINST (? IN BOOLEAN MODE) AS score FROM record_search
+                "SELECT rec FROM record_search
                  WHERE tenant_id = ? AND space_id = ? AND coll = ? AND MATCH (terms) AGAINST (? IN BOOLEAN MODE)
-                 ORDER BY score DESC, rec LIMIT ?",
+                 ORDER BY rec LIMIT ?",
                 (
-                    Value::from(against.as_str()),
                     b(t.as_bytes()),
                     b(s.as_bytes()),
                     int(coll.0),
@@ -4300,12 +4299,7 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
-        rows.into_iter()
-            .map(|(rec, score)| {
-                let rec = RecordId::from_slice(&rec).ok_or_else(|| corrupt("record id"))?;
-                Ok(SearchMatch { rec, score })
-            })
-            .collect()
+        rows.iter().map(|rec| RecordId::from_slice(rec).ok_or_else(|| corrupt("record id"))).collect()
     }
 
     async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {

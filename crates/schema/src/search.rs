@@ -377,28 +377,74 @@ fn is_independent(c: char) -> bool {
     ('\u{0904}'..='\u{0914}').contains(&c) || matches!(c, '\u{0960}' | '\u{0961}')
 }
 
+/// The most bytes of terms the server keeps for one record: words past it aren't searched on the server. Postgres
+/// refuses a `tsvector` over 1 MB, and a record that big would otherwise fail every commit.
+pub const MAX_SERVER_TERMS: usize = 256 * 1024;
+
 /// The terms the server's search index holds for a record's searchable texts, separated by spaces (design §14.2 B6).
 /// Plain ASCII words every backend's full-text index splits the same way (Postgres `simple`, MySQL InnoDB FULLTEXT,
-/// SQLite FTS5), at least three characters long (MySQL's shortest) and never a stopword: each word as written,
-/// `ww` and its folded form (lowercase, Latin diacritics folded, any other letter as `u` and its code point in hex),
-/// and its key, `kd` or `kl` and the key by the word's script.
+/// SQLite FTS5), at least three characters long (MySQL's shortest) and never one of MySQL's default stopwords (no
+/// stopword starts with `wr`, `kd` or `kl`): each word as written, `wr` and its folded form (lowercase, Latin
+/// diacritics folded, any other letter as `u` and its code point in hex), and its key, `kd` or `kl` and the key by
+/// the word's script. At most [`MAX_SERVER_TERMS`] bytes: the words of a longer text after that aren't kept.
 pub fn server_terms<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut push = |term: &str| {
+        if out.len() + term.len() + 1 > MAX_SERVER_TERMS {
+            return false;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(term);
+        true
+    };
     for text in texts {
         for word in words(text) {
             let written = written_term(word);
-            if written.len() > 2 {
-                out.push(written);
+            if written.len() > 2 && !push(&written) {
+                return out;
             }
             let tag = match script(word) {
                 Some(Script::Devanagari) => "kd",
                 Some(Script::Latin) => "kl",
                 None => continue,
             };
-            out.extend(word_keys(word, false).into_iter().map(|k| format!("{tag}{k}")));
+            for k in word_keys(word, false) {
+                if !push(&format!("{tag}{k}")) {
+                    return out;
+                }
+            }
         }
     }
-    out.join(" ")
+    out
+}
+
+/// How well a record's `terms` ([`server_terms`]) match `query` ([`server_query`]), from the record alone (no
+/// statistics of other records, which may be other tenants'): for each word, its occurrences (a key counts half),
+/// saturating and weighed by the record's length as BM25 does, without the inverse document frequency. Higher is
+/// better; 0 when nothing matches.
+pub fn server_score(terms: &str, query: &[ServerTerm]) -> f64 {
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    /// A typical record's terms, standing in for the average length BM25 would take from every record.
+    const TYPICAL: f64 = 50.0;
+    let tokens: Vec<&str> = terms.split(' ').filter(|t| !t.is_empty()).collect();
+    let norm = 1.0 - B + B * tokens.len() as f64 / TYPICAL;
+    let mut score = 0.0;
+    for word in query {
+        let mut f = 0.0;
+        for token in &tokens {
+            let hit = |alt: &String| if word.prefix { token.starts_with(alt.as_str()) } else { *token == alt.as_str() };
+            if word.any.first().is_some_and(hit) {
+                f += 1.0;
+            } else if word.any.iter().skip(1).any(hit) {
+                f += 0.5;
+            }
+        }
+        score += f * (K1 + 1.0) / (f + K1 * norm);
+    }
+    score
 }
 
 /// One word of a server search: a record matches it when its terms hold any of `any`, each as a prefix when
@@ -437,11 +483,11 @@ pub fn server_query(text: &str) -> Vec<ServerTerm> {
         .collect()
 }
 
-/// A word as written, as a server term: `ww`, then each character folded (ASCII letters and digits as they are,
+/// A word as written, as a server term: `wr`, then each character folded (ASCII letters and digits as they are,
 /// Latin letters without their accents, any other letter or digit as `u` and its code point in hex; marks inside a
 /// word with them, zero-width joiners left out). A prefix of a word gives a prefix of its term.
 fn written_term(word: &str) -> String {
-    let mut out = String::from("ww");
+    let mut out = String::from("wr");
     for c in word.chars().flat_map(char::to_lowercase) {
         if c.is_ascii_alphanumeric() {
             out.push(c);
@@ -573,21 +619,34 @@ mod tests {
 
     #[test]
     fn server_terms_are_ascii_words_both_scripts_meet_in() {
-        assert_eq!(server_terms(["Trip to Kathmandu!"]), "wwtrip kltrip wwto kltu wwkathmandu klktmdu");
+        assert_eq!(server_terms(["Trip to Kathmandu!"]), "wrtrip kltrip wrto kltu wrkathmandu klktmdu");
         assert_eq!(
             server_terms(["नमस्ते"]),
-            "wwu0928u092eu0938u094du0924u0947 kdnmsti",
+            "wru0928u092eu0938u094du0924u0947 kdnmsti",
             "Devanagari as code points, then its key"
         );
-        assert_eq!(server_terms(["Café a 2080"]), "wwcafe klkpi wwa ww2080", "no key for one letter or digits");
+        assert_eq!(server_terms(["Café a 2080"]), "wrcafe klkpi wra wr2080", "no key for one letter or digits");
+        assert_eq!(server_terms(["w"]), "wrw", "never MySQL's stopword www");
+        let long = "word ".repeat(100_000);
+        let capped = server_terms([long.as_str()]);
+        assert!(capped.len() <= MAX_SERVER_TERMS && capped.len() > MAX_SERVER_TERMS - 16, "{}", capped.len());
         let all = server_terms(["काठमाडौं हिन्दी zindagi Kāṭhmāḍauṃ"]);
         assert!(all.split(' ').all(|t| t.len() >= 3 && t.bytes().all(|b| b.is_ascii_alphanumeric())), "{all}");
 
         // A Latin word looks among the keys of Devanagari words; a Devanagari word among both.
         let q = server_query("kathmandu हिन्दी");
-        assert_eq!(q[0], ServerTerm { any: vec!["wwkathmandu".into(), "kdktmdu".into()], prefix: false });
+        assert_eq!(q[0], ServerTerm { any: vec!["wrkathmandu".into(), "kdktmdu".into()], prefix: false });
         assert_eq!(q[1].any[1..], ["kdhidi".to_owned(), "klhidi".to_owned()]);
-        assert!(q[1].prefix && q[1].any[0].starts_with("wwu0939"));
+        assert!(q[1].prefix && q[1].any[0].starts_with("wru0939"));
+
+        // Scores come from the record alone: more of a word ranks higher, a key counts less, a longer record less.
+        let kathmandu = server_query("kathmandu ");
+        let score = |terms: &str| server_score(terms, &kathmandu);
+        assert!(score("wrkathmandu wrkathmandu") > score("wrkathmandu"));
+        assert!(score("wrkathmandu") > score("kdktmdu"));
+        assert!(score("wrkathmandu") > score(&format!("wrkathmandu {}", "wrother ".repeat(200))));
+        assert!(score("kdktmdu") > 0.0 && score("wrother") == 0.0);
+        assert!(server_score("wrkathmandu", &server_query("kath")) > 0.0, "a prefix");
         assert!(server_query("kath ").iter().all(|t| !t.prefix));
         assert_eq!(server_query(" - "), Vec::<ServerTerm>::new());
         // A prefix of a word gives a prefix of its term, in either script.

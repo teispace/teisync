@@ -9969,7 +9969,7 @@
           "score": {
             "type": "number",
             "format": "double",
-            "description": "How well it matches, by the storage backend's ranking (higher is better; comparable within one search)."
+            "description": "How well it matches, from the record's own terms (higher is better; comparable within one search)."
           },
           "record": {
             "$ref": "#/components/schemas/AdminRecord",
@@ -14005,7 +14005,7 @@
           "score": {
             "type": "number",
             "format": "double",
-            "description": "How well it matches, by the storage backend's ranking (higher is better; comparable within one search)."
+            "description": "How well it matches, from the record's own terms (higher is better; comparable within one search)."
           },
           "record": {
             "$ref": "#/components/schemas/Record",

@@ -174,7 +174,7 @@ struct SearchPageOut {
 #[allow(dead_code)] // a description: `search_records` writes it with `json!`
 #[schema(as = AdminSearchHit)]
 struct SearchHitOut {
-    /// How well it matches, by the storage backend's ranking (higher is better; comparable within one search).
+    /// How well it matches, from the record's own terms (higher is better; comparable within one search).
     score: f64,
     /// The record.
     record: RecordOut,

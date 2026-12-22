@@ -227,7 +227,7 @@ struct SearchPage {
 #[allow(dead_code)] // a description: `SearchPage::json` writes it with `json!`
 #[schema(as = SearchHit)]
 struct SearchHitShown {
-    /// How well it matches, by the storage backend's ranking (higher is better; comparable within one search).
+    /// How well it matches, from the record's own terms (higher is better; comparable within one search).
     score: f64,
     /// The record.
     record: RecordShown,

@@ -30,8 +30,8 @@ pub const DEFAULT_SEARCH_LIMIT: u32 = 20;
 /// Records a build reads per page.
 const BUILD_PAGE: u32 = 500;
 
-/// How many more matches than asked for a search reads when an account's access rules may leave some out.
-const FILTER_SLACK: u32 = 4;
+/// The matches a search ranks: the first ones in record id order, when a collection has more.
+const CANDIDATES: u32 = MAX_READ_PAGE;
 
 /// What to search.
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +48,8 @@ pub struct SearchQuery<'a> {
 /// One record a search found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchHit {
-    /// How well it matches, by the storage backend's ranking (higher is better; comparable within one search).
+    /// How well it matches (higher is better; comparable within one search): from the record's own terms, never
+    /// from other records ([`teisync_schema::search::server_score`]).
     pub score: f64,
     /// The record, as the read API shows it.
     pub record: ReadRecord,
@@ -96,7 +97,8 @@ pub struct SearchBuilt {
 impl<S: SyncStore> Server<S> {
     /// Searches `space`'s records of one collection for `query.text`, for `reader` (see the module docs and
     /// [`Server::read_records`]): records holding every word as written or by its key, best first. An account sees
-    /// only the records it may read, as it reads them.
+    /// only the records it may read, as it reads them. The first 1000 matches in record id order are ranked, each by
+    /// its own terms: a ranking that read other records' statistics would tell one tenant about another's words.
     ///
     /// Refusals as [`Server::read_records`], and [`ErrorKind::Invalid`] for a collection the server searches
     /// nothing of (no `fts`, or only fields it doesn't index).
@@ -117,32 +119,38 @@ impl<S: SyncStore> Server<S> {
         }
         let (info, member) = self.read_gate(tenant, space, reader).await?;
         let limit = query.limit.clamp(1, MAX_READ_PAGE);
+        let words = search::server_query(query.text);
         let terms: Vec<SearchTerm> =
-            search::server_query(query.text).into_iter().map(|t| SearchTerm { any: t.any, prefix: t.prefix }).collect();
+            words.iter().map(|t| SearchTerm { any: t.any.clone(), prefix: t.prefix }).collect();
         let mut page = SearchPage { coll: coll.id, as_of: info.seq, hits: Vec::new() };
         if terms.is_empty() {
             return Ok(page);
         }
-        let read = if member.is_some() { limit.saturating_mul(FILTER_SLACK).min(MAX_READ_PAGE) } else { limit };
-        let matches = self.store.search(tenant, space, coll.id, &terms, read).await?;
-        let keys: Vec<RecordKey> = matches.iter().map(|m| RecordKey { coll: coll.id, rec: m.rec }).collect();
+        // The backend matches; ranking is ours, from each record alone (a backend's reads statistics of every
+        // tenant's rows). So it ranks the first [`CANDIDATES`] matches by id.
+        let matches = self.store.search(tenant, space, coll.id, &terms, CANDIDATES).await?;
+        let keys: Vec<RecordKey> = matches.iter().map(|rec| RecordKey { coll: coll.id, rec: *rec }).collect();
         let rows = self.store.records(tenant, space, &keys).await?;
-        let mut records = Vec::new();
-        let mut scores = Vec::new();
-        for (m, row) in matches.iter().zip(rows) {
+        let mut hits = Vec::new();
+        for (key, row) in keys.into_iter().zip(rows) {
             // Deleted since it was indexed, or gone: not a hit.
             let Some(row) = row.filter(|r| !r.deleted) else { continue };
             let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+            let terms = search_row(schema, key, &record).and_then(|r| r.terms).unwrap_or_default();
+            let score = search::server_score(&terms, &words);
             self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
             let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { continue };
-            records.push(ReadRecord { seq: row.seq, record, created_by: None, updated_by: None });
-            scores.push(m.score);
-            if records.len() >= limit as usize {
-                break;
-            }
+            hits.push(SearchHit {
+                score,
+                record: ReadRecord { seq: row.seq, record, created_by: None, updated_by: None },
+            });
         }
+        // Best first; the same score by record id, so the order is stable.
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.record.record.id.cmp(&b.record.record.id)));
+        hits.truncate(limit as usize);
+        let mut records: Vec<ReadRecord> = hits.iter().map(|h| h.record.clone()).collect();
         self.name_authors(tenant, space, &mut records).await?;
-        page.hits = records.into_iter().zip(scores).map(|(record, score)| SearchHit { score, record }).collect();
+        page.hits = hits.into_iter().zip(records).map(|(h, record)| SearchHit { score: h.score, record }).collect();
         Ok(page)
     }
 

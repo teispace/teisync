@@ -2673,15 +2673,18 @@ Frozen items are settled now. Additive ones land in the phase shown.
       `record_search` row of every record it touches in a collection with server-searchable `fts` fields
       (`Collection::server_fts`: never a `privacy = "private"` collection, a `server_encrypt` field, a field of
       class `c3` or `c4`, a field with its own visibility, or a `local` field), in the same transaction: plain ASCII
-      terms (`teisync_schema::search::server_terms`: each word as written, `ww` and its folded form, and its key,
+      terms (`teisync_schema::search::server_terms`: each word as written, `wr` and its folded form, and its key,
       `kd` or `kl` by script), so every backend's own full-text index splits them alike and Nepali and Hindi find
       both scripts as on devices. Postgres: a generated `tsvector` (`simple`) with a GIN index; MySQL: InnoDB
       FULLTEXT in boolean mode (terms are at least three characters and never stopwords); SQLite: FTS5 over the
       table. Private spaces are never indexed: the server can't read them, and their devices search on their own.
       An account finds only the records it may read (`Access::can_read_record`, visibility), as it reads them. At
       startup the server builds the index of collections whose searchable fields changed (`search_builds` holds
-      what each was built from) and drops the rows of those it searches no more (`Server::build_search`), like
-      sync rules' buckets. Scores are the backend's own (comparable within one search). tantivy and Meilisearch are
+      what each was built from) and drops the rows of those it searches no more (`Server::build_search`), in the
+      background once it serves (commits index their writes meanwhile). The backend matches (the first 1000 matches by record id); the server ranks them from each
+      record's own terms (`server_score`: BM25's saturation and length, without document frequencies), since a
+      backend's ranking reads statistics of every tenant's rows and its scores would tell one tenant about another's
+      words. A record keeps at most 256 KiB of terms (Postgres refuses a `tsvector` over 1 MB). tantivy and Meilisearch are
       deferred: they would run beside the database, fed from the event feed, and add a service to operate while
       each backend's own index covers self-hosts; they stay the options for corpora that outgrow it.
 - **B7 and H:**

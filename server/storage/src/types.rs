@@ -568,15 +568,6 @@ impl SearchTerm {
     }
 }
 
-/// A record a search found.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct SearchMatch {
-    /// The record.
-    pub rec: RecordId,
-    /// How well it matches, by the backend's own ranking (higher is better): comparable within one search only.
-    pub score: f64,
-}
-
 /// A record's membership of one bucket of a sync rule (design §6.3), written with a commit. The store stamps it
 /// with the commit's head, so a device reading the bucket from an older position gets it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
