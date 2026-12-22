@@ -129,11 +129,13 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with .Values.topologySpreadConstraints }}
+      {{- /* The pods' own labels unless a constraint names others. */}}
+      {{- $spread := list }}
+      {{- range . }}
+      {{- $spread = append $spread (merge (deepCopy .) (dict "labelSelector" (dict "matchLabels" (include "teisync.selectorLabels" $ | fromYaml)))) }}
+      {{- end }}
       topologySpreadConstraints:
-        {{- range . }}
-        {{- /* The pods' own labels unless the constraint names others. */}}
-        - {{- toYaml (merge (deepCopy .) (dict "labelSelector" (dict "matchLabels" (include "teisync.selectorLabels" $ | fromYaml)))) | nindent 10 }}
-        {{- end }}
+        {{- toYaml $spread | nindent 8 }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
