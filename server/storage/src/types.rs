@@ -819,6 +819,9 @@ pub struct CommitBatch {
     /// Series deleted by the accepted changes, applied after the entries: each series' indexed changes leave the
     /// log (and the space's byte count), and the series is remembered as deleted (design §9b).
     pub series_deleted: Vec<SeriesKey>,
+    /// Devices that wrote in the space for the first time, bound to the account they wrote for (design §14.1, G1).
+    /// A device already bound keeps its account.
+    pub authors: Vec<SpaceAuthor>,
 }
 
 impl CommitBatch {
@@ -1055,6 +1058,17 @@ pub struct ScheduledNotify {
     /// When the account was last heard on [`ScheduledNotify::channel`] (Unix milliseconds; 0 when not since it was
     /// armed): the timer doesn't fire before this plus its silence.
     pub heard_ms: i64,
+}
+
+/// The account a device writes for in a space (design §14.1, G1): bound when the space first takes a change of the
+/// device's, from the session's account. It gives a record's `created_by` and `updated_by` from the device of its
+/// stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpaceAuthor {
+    /// The device.
+    pub device: DeviceId,
+    /// Its account.
+    pub account: AccountId,
 }
 
 /// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the

@@ -95,7 +95,7 @@ use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
     AccountHold, BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange,
-    NewSpace, RecordKey, Rejection, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
+    NewSpace, RecordKey, Rejection, SpaceAuthor, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
 };
 
 /// Limits, sizes and per-account defaults.
@@ -762,6 +762,7 @@ impl<S: SyncStore> Server<S> {
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
         let mut verdicts =
             self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing);
+        let unbound = authored(&mut w, session, &mut verdicts).await?;
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
         let limits = w.limits().await?;
@@ -801,6 +802,9 @@ impl<S: SyncStore> Server<S> {
                 .collect();
             let streams = self.streams_for(&info);
             (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &accepted, &streams).await?;
+        }
+        if unbound && verdicts.iter().any(|v| matches!(v, Verdict::Accept(_))) {
+            batch.authors.push(SpaceAuthor { device: session.device, account: session.account });
         }
         let buckets = rules::touched(&batch.buckets);
         if !self.events.is_empty() {
@@ -1663,6 +1667,27 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
 /// The window key for one account's own list (a personal feed).
 pub fn account_key(account: AccountId) -> String {
     format!("account:{account}")
+}
+
+/// Checks that the session's device writes for the session's account in the space being written (design §14.1, G1):
+/// the account the space first took a change of the device's from. A record's authors come from its stamps'
+/// devices, so another account writing under the device's id would write as it; every change it would accept is
+/// refused instead, and so are changes from the server's own device id, which writes for no account. Returns whether
+/// the device has no account in the space yet (the commit binds it).
+async fn authored<W: SpaceWrite>(w: &mut W, session: &Session, verdicts: &mut [Verdict]) -> Result<bool, CoreError> {
+    let bound = w.authors(&[session.device]).await?.first().map(|a| a.account);
+    if session.device == server_device(session.tenant) || bound.is_some_and(|a| a != session.account) {
+        for v in verdicts.iter_mut() {
+            if matches!(v, Verdict::Accept(_)) {
+                *v = Verdict::Refuse(
+                    ErrorKind::Forbidden,
+                    "this device writes for another account in this space".into(),
+                );
+            }
+        }
+        return Ok(false);
+    }
+    Ok(bound.is_none())
 }
 
 /// The device id the server writes as in `tenant`: the first 16 bytes of

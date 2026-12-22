@@ -7,6 +7,7 @@ use teisync_foundation::{RecordId, SpaceId, Stamp, Value};
 use teisync_merge::{KvEntry, Record};
 use teisync_schema::{Collection, CollectionKind, sqlite};
 
+use crate::authors::{Author, Authors};
 use crate::codec::{dec, from_sql};
 use crate::sql::Cached;
 use crate::{Store, StoreError};
@@ -24,14 +25,29 @@ pub struct Row {
     pub created: Option<Stamp>,
     /// Its newest write (the last writer's device).
     pub updated: Stamp,
+    /// The account that created it (design §14.1, G1), when this device knows it: the account of the create stamp's
+    /// device.
+    pub created_by: Option<Author>,
+    /// The account of its newest write (the last writer), when this device knows it.
+    pub updated_by: Option<Author>,
     /// Live field values by name (absent when never written).
     pub fields: BTreeMap<String, Value>,
 }
 
 impl Row {
-    fn from_record(space: SpaceId, c: &Collection, r: &Record) -> Self {
+    fn from_record(space: SpaceId, c: &Collection, r: &Record, authors: &mut Authors<'_>) -> Result<Self, StoreError> {
         let fields = c.live_fields().into_iter().filter_map(|f| r.get(f.tag).map(|v| (f.name.clone(), v))).collect();
-        Self { space, id: r.id, deleted: r.is_deleted(), created: r.created, updated: r.updated, fields }
+        let (created_by, updated_by) = authors.of_record(space, r)?;
+        Ok(Self {
+            space,
+            id: r.id,
+            deleted: r.is_deleted(),
+            created: r.created,
+            updated: r.updated,
+            created_by,
+            updated_by,
+            fields,
+        })
     }
 
     /// A field's value, or `Null`.
@@ -59,7 +75,8 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        meta.flatten().map(|b| dec::<Record>(&b).map(|r| Row::from_record(space, c, &r))).transpose()
+        let mut authors = Authors::new(self)?;
+        meta.flatten().map(|b| Row::from_record(space, c, &dec::<Record>(&b)?, &mut authors)).transpose()
     }
 
     /// The records of a collection in a space, oldest first; `trash` lists deleted ones instead.
@@ -70,7 +87,8 @@ impl Store {
             sqlite::table_name(c)
         ))?;
         let rows = st.query_map(params![space.as_bytes(), i64::from(trash)], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|b| dec::<Record>(&b?).map(|r| Row::from_record(space, c, &r))).collect()
+        let mut authors = Authors::new(self)?;
+        rows.map(|b| Row::from_record(space, c, &dec::<Record>(&b?)?, &mut authors)).collect()
     }
 
     /// A kv entry's value (absent when deleted or expired, or older than its collection's `ttl_ms`).

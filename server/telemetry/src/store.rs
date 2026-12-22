@@ -15,9 +15,9 @@ use teisync_storage::{
     KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent,
     NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
     RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
-    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite,
-    StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
-    SupportChange, SupportRequest, SyncStore,
+    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredWindow, SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -68,6 +68,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
 
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
         timed("device_seqs", self.0.device_seqs(devices)).await
+    }
+
+    async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
+        timed("authors", self.0.authors(devices)).await
     }
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
@@ -722,6 +726,25 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn device_key(&self, t: TenantId, a: AccountId, d: DeviceId) -> Result<Option<[u8; 32]>, StoreError> {
         timed("device_key", self.0.device_key(t, a, d)).await
+    }
+
+    async fn space_authors(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        timed("space_authors", self.0.space_authors(t, s, after, limit)).await
+    }
+
+    async fn space_authors_of(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        devices: &[DeviceId],
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        timed("space_authors_of", self.0.space_authors_of(t, s, devices)).await
     }
 
     async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {

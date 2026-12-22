@@ -26,9 +26,9 @@ use crate::{
     CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange,
-    SupportRequest, SupportState, SyncStore,
+    Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
+    SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -96,6 +96,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     dedupes_by_change_and_device_seq(&*store).await;
     dropped_and_failed_writes_roll_back(&*store).await;
     changes_after_pages(&*store).await;
+    space_authors_bind_once(&*store).await;
     series_index_and_delete(&*store).await;
     kv_latest_keeps_the_newest_change(&*store).await;
     prune_keeps_the_latest_kv_changes(&*store).await;
@@ -153,6 +154,45 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     storage_size_names_every_sized_table(&*store).await;
     field_keys_are_made_once_and_stay_destroyed(&*store).await;
     field_keys_race_to_one_outcome(store.clone()).await;
+}
+
+/// A device's account in a space is bound by the first commit that names it and kept after (design §14.1, G1);
+/// the binding reads under the lock and outside it, pages by device, goes with its space and with its account.
+pub async fn space_authors_bind_once<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
+    let mut devices: Vec<DeviceId> = (0..3).map(|_| DeviceId::new_random()).collect();
+    devices.sort();
+    let (d1, d2, d3) = (devices[0], devices[1], devices[2]);
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+
+    let bind = |device, account| SpaceAuthor { device, account };
+    let batch = CommitBatch { authors: vec![bind(d1, alice), bind(d3, bob)], ..accepts(&[change(d1, 1, vec![1])]) };
+    commit(store, t, s, batch).await.unwrap();
+    // A second binding of d1 (to bob) changes nothing; d2 is new.
+    let batch = CommitBatch { authors: vec![bind(d1, bob), bind(d2, alice)], ..accepts(&[change(d1, 2, vec![2])]) };
+    commit(store, t, s, batch).await.unwrap();
+
+    let all = store.space_authors(t, s, None, 10).await.unwrap();
+    assert_eq!(all, vec![bind(d1, alice), bind(d2, alice), bind(d3, bob)]);
+    assert_eq!(store.space_authors(t, s, None, 2).await.unwrap(), all[..2]);
+    assert_eq!(store.space_authors(t, s, Some(d2), 10).await.unwrap(), all[2..]);
+    let mut some = store.space_authors_of(t, s, &[d3, DeviceId::new_random(), d1]).await.unwrap();
+    some.sort_by_key(|a| a.device);
+    assert_eq!(some, vec![bind(d1, alice), bind(d3, bob)]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.authors(&[d2]).await.unwrap(), vec![bind(d2, alice)]);
+    drop(w);
+    // Another space and another tenant don't see them.
+    let (t2, s2) = fresh(store).await;
+    assert_eq!(store.space_authors(t2, s2, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+    assert_eq!(store.space_authors_of(t2, s, &[d1]).await.unwrap(), Vec::<SpaceAuthor>::new());
+
+    // Erasing bob forgets his device; deleting the space forgets the rest.
+    store.account_erase(t, bob, format!("authors-{bob}"), true, vec![]).await.unwrap();
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), all[..2]);
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.

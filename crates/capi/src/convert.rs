@@ -160,6 +160,8 @@ pub(crate) fn row(r: Row) -> pb::Row {
         fields: r.fields.into_iter().map(|(k, v)| (k, v.into())).collect(),
         created_hlc: r.created.map_or(0, |s| s.hlc.as_u64()),
         updated_hlc: r.updated.hlc.as_u64(),
+        created_by: r.created_by.map(|a| a.to_bytes()).unwrap_or_default(),
+        updated_by: r.updated_by.map(|a| a.to_bytes()).unwrap_or_default(),
     }
 }
 

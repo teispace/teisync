@@ -621,8 +621,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   records have subjects. A subscriber's role and account name exactly one bucket per space, so its rows never
   overlap. Rows of a restricted collection, from any stream, are cut to the reader's fields when read
   (`Collection::view`), and windows list such records only to members who see them, cut the same way. The record's
-  header stays whole: its `created` and `updated` stamps (time and device) show that a record changed, even when
-  the change was to a field the reader can't see.
+  header stays whole: its `created` and `updated` stamps (time and device, and so the accounts behind them, §8.1)
+  show that a record changed, even when the change was to a field the reader can't see.
 - **Narrowing and widening** use the frames of §6.3.1, with no `Evict` frame: a record whose subject changes gets an
   "out" row in the old subject's bucket (the device drops it) and is sent whole to the new one; a role that loses
   the collection resolves to no bucket there, and `StreamStatus` drops what the device held; a role that moves to
@@ -1487,6 +1487,19 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     space opens to anyone by upgrading; set it again.
   - **Private spaces** get a parent from an admin's device (§7.3), never from the admin API: the server has no key to
     wrap theirs with. Their parent is private too.
+- **Authors** (G1, §14.1; #156). A record's `created_by` and `updated_by` are the accounts of the devices of its
+  `created` and `updated` stamps. `updated_by` is the account of the newest stamp of any op applied to the record,
+  whether or not that op won its field: the last writer. Nothing new travels in a change or a record:
+  - **Readable and server spaces:** the server binds a device to the session's account in a space when it accepts
+    the device's first change there (`space_authors`), and refuses a change from a device bound to another account
+    there, or from the server's own device id. Members list the bindings at `GET /v1/spaces/{space}/authors`
+    (`{"authors": [{"device", "account"}], "next"}`); devices ask for those they lack after changes arrive and keep
+    them, and name their own writes at once. Erasing an account drops its bindings, so its records name no author.
+    Records written before the server kept bindings name none either.
+  - **Private spaces:** the identity key whose device certificate the reader verified in the key log; the server's
+    account ids aren't attested there. The sealed header names the device already, so the server learns nothing.
+  - Devices show them on rows (C ABI `Row.created_by`, `Row.updated_by`: 16 bytes for an account, 32 for an
+    identity) and in export lines; the read API and the server's exports show account ids.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -1508,8 +1521,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     and series data live in the log (400). An unknown space or collection is 404.
   - **Pages:** pages are in record id order, 100 records by default and at most 1000. `next` is the cursor. A page
     may come back short while `next` is set, when records were left out. Tombstones come only with `deleted=true`.
-  - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "fields"}`, with fields by
-    name and values as the admin API writes them.
+  - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "created_by", "updated_by",
+    "fields"}`, with fields by name and values as the admin API writes them. `created_by` and `updated_by` are the
+    accounts behind the create stamp and the newest stamp (below), `null` when unknown.
   - **Refusals:** a private space is 409, since its records are sealed, and so is a collection the schema marks
     `privacy = "private"`. A space that syncs by rules is 403 for an account, because its streams decide what each
     member holds; the backend can still read it whole.
@@ -2641,3 +2655,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
+| 2026-12-22 | §6.3.2, §8.1: record authors (G1): `created_by` and `updated_by` derived from the stamps' devices, with no change to the change set, `RecordMsg` or the merge; readable and server spaces bind each device to its account per space on first acceptance (`space_authors`, all three backends) and refuse another account's change under a bound device id or the server's; `GET /v1/spaces/{space}/authors`; private spaces name the certifying identity from the key log; on rows (C ABI `Row` fields 7 and 8), the read API and both exports | "Who changed what", audit trails and leaving with one's own records (#156) |

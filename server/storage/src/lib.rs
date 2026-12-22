@@ -28,7 +28,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 17] = [
+pub const ACCOUNT_TABLES: [&str; 18] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -46,10 +46,11 @@ pub const ACCOUNT_TABLES: [&str; 17] = [
     "account_usage",
     "api_keys",
     "support_requests",
+    "space_authors",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 21] = [
+pub const SPACE_TABLES: [&str; 22] = [
     "changes",
     "series",
     "series_deleted",
@@ -70,6 +71,7 @@ pub const SPACE_TABLES: [&str; 21] = [
     "space_limits",
     "scheduled_notify",
     "membership_feeds",
+    "space_authors",
     "spaces",
 ];
 /// The tables that grow with use, which [`SyncStore::storage_size`] reports on: the change logs, the materialised
@@ -84,8 +86,8 @@ pub use types::{
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, ParentUpdate,
     PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, SUPPORT_USED_EVERY_MS, ScannedRecord,
     ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareLive, ShareOpen,
-    SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize,
-    StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SupportState, TableSize, feed_stats, outbox_error, storage_size,
-    window_ids, window_ids_from,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SupportState, TableSize, feed_stats, outbox_error,
+    storage_size, window_ids, window_ids_from,
 };

@@ -3,13 +3,15 @@
 //! One line per record, append chunk, kv entry and series chunk, collections in id order:
 //!
 //! ```text
-//! {"type":"record","collection":"note","id":"0193…","deleted":false,"fields":{"title":"Hi"}}
+//! {"type":"record","collection":"note","id":"0193…","deleted":false,"fields":{"title":"Hi"},"created_by":"0193…","updated_by":"0193…"}
 //! {"type":"items","collection":"log","id":"0193…","items":[…]}
 //! {"type":"kv","collection":"prefs","key":"theme","value":"dark"}        ("key_bytes":[…] when not UTF-8)
 //! {"type":"series","collection":"track","parent":"0193…","seq":1,"points":[[0,277,853],[1000,278,851]]}
 //! ```
 //!
-//! Field values follow [`teisync_schema::json`] (tagged where the schema gives no type); files go through the caller, which knows where their bytes are.
+//! `created_by` and `updated_by` name the accounts that created and last wrote a record (design §14.1, G1), when
+//! known: an account id in readable and server spaces, an identity key in hex in private ones. An import ignores
+//! them. Field values follow [`teisync_schema::json`] (tagged where the schema gives no type); files go through the caller, which knows where their bytes are.
 //! An import writes the lines as new changes of a local space: record ids stay, merge state doesn't (every field
 //! is a write of this device), and series chunks are numbered again in the same order. Lines of a type this
 //! version doesn't know, and collections or fields the schema doesn't have, are skipped and counted.
@@ -111,13 +113,18 @@ impl Store {
                                     Some((k.clone(), field_json(&f.ty, v, file)))
                                 })
                                 .collect();
-                            line(
-                                out,
-                                &json!({
-                                    "type": "record", "collection": c.name, "id": row.id.to_string(),
-                                    "deleted": row.deleted, "fields": fields,
-                                }),
-                            )?;
+                            let mut l = json!({
+                                "type": "record", "collection": c.name, "id": row.id.to_string(),
+                                "deleted": row.deleted, "fields": fields,
+                            });
+                            // Who created and last wrote it, when known (design §14.1, G1).
+                            if let Some(a) = row.created_by {
+                                l["created_by"] = a.to_string().into();
+                            }
+                            if let Some(a) = row.updated_by {
+                                l["updated_by"] = a.to_string().into();
+                            }
+                            line(out, &l)?;
                             n.records += 1;
                         }
                     }

@@ -957,7 +957,7 @@ pub(crate) fn flush_visible(
         ),
         rusqlite::params_from_iter(vals),
     )?;
-    Ok(())
+    crate::authors::note_authors(conn, space, rec)
 }
 
 /// Rebuilds the visible state of every record and kv entry `ops` touch: base plus the remaining pending ops.

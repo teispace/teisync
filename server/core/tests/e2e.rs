@@ -1426,3 +1426,100 @@ async fn the_server_refuses_local_fields() {
         );
     }
 }
+
+/// Asks the server about the devices device `i` doesn't know the account of, as the SDK does over HTTP.
+async fn name_authors(w: &mut World, i: usize) {
+    for (space, asked) in w.devs[i].store.unknown_authors().unwrap() {
+        let listed = w.server.read_authors(w.tenant, space, w.devs[i].account, None, 1000).await.unwrap();
+        let named: Vec<_> = listed.iter().map(|a| (a.device, a.account)).collect();
+        w.devs[i].store.set_authors(space, &named, &asked).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // one story: write, name, read, forge
+async fn records_name_their_authors_across_devices_and_accounts() {
+    use teisync_server_core::{CoreError, Reader, RecordsQuery, server_device};
+    use teisync_store::Author;
+
+    let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
+    let mut w = World::new(&[alice, alice, bob]).await;
+    let members = vec![
+        Member { account: alice, role: ROLE_WRITER, state: MemberState::Active },
+        Member { account: bob, role: ROLE_WRITER, state: MemberState::Active },
+    ];
+    let space = w.space(SpaceMode::Readable, members).await;
+    for i in 0..3 {
+        w.act(i, Event::Start).await;
+    }
+
+    // Alice's phone creates a note; Bob edits it.
+    let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+    w.devs[2].store.write(space, |x| x.set("note", note, "body", "bob's")).unwrap();
+    w.act(2, Event::LocalWrite(space)).await;
+    let row = |w: &World, i: usize| w.devs[i].store.get(space, "note", note).unwrap().unwrap();
+    let (phone, laptop, bobs) = (w.devs[0].store.device_id(), w.devs[1].store.device_id(), w.devs[2].store.device_id());
+
+    // A device names its own writes at once, and others' once the server has named their devices.
+    assert_eq!((row(&w, 2).created_by, row(&w, 2).updated_by), (None, Some(Author::Account(bob))));
+    let mut both = vec![phone, bobs];
+    both.sort();
+    assert_eq!(w.devs[1].store.unknown_authors().unwrap(), vec![(space, both)]);
+    for i in 0..3 {
+        name_authors(&mut w, i).await;
+        assert_eq!(w.devs[i].store.unknown_authors().unwrap(), vec![], "device {i}");
+        let r = row(&w, i);
+        assert_eq!((r.created_by, r.updated_by), (Some(Author::Account(alice)), Some(Author::Account(bob))), "{i}");
+    }
+
+    // The last writer is the newest stamp's account, whichever of the account's devices wrote it.
+    w.clock.store(20_000, Ordering::Relaxed);
+    w.devs[1].store.write(space, |x| x.add("note", note, "stars", 2)).unwrap();
+    w.act(1, Event::LocalWrite(space)).await;
+    assert_eq!(w.devs[2].store.unknown_authors().unwrap(), vec![(space, vec![laptop])]);
+    name_authors(&mut w, 2).await;
+    let r = row(&w, 2);
+    assert_eq!((r.created_by, r.updated_by), (Some(Author::Account(alice)), Some(Author::Account(alice))));
+    assert_eq!(r.get("body"), Value::from("bob's"), "the body Bob set still stands");
+
+    // The read API names them, as account ids.
+    let query = RecordsQuery { collection: "note", after: None, limit: 10, deleted: false };
+    let page = w.server.read_records(w.tenant, space, Reader::Backend, query).await.unwrap();
+    assert_eq!((page.records[0].created_by, page.records[0].updated_by), (Some(alice), Some(alice)));
+    let j = page.json(&Schema::from_toml(SCHEMA).unwrap());
+    assert_eq!(
+        (&j["records"][0]["created_by"], &j["records"][0]["updated_by"]),
+        (&alice.to_string().into(), &alice.to_string().into())
+    );
+    let listed = w.server.read_authors(w.tenant, space, bob, None, 2).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    let rest = w.server.read_authors(w.tenant, space, bob, Some(listed[1].device), 2).await.unwrap();
+    assert_eq!(rest.len(), 1);
+    assert!(matches!(
+        w.server.read_authors(w.tenant, space, AccountId::new_random(), None, 10).await,
+        Err(CoreError::Refused(ErrorKind::Forbidden, _))
+    ));
+
+    // Bob can't write under Alice's phone's id, nor as the server's own device: his changes would carry their names.
+    w.devs[0].store.write(space, |x| x.set("note", note, "body", "forged")).unwrap();
+    let forged: Vec<Envelope> = w.devs[0].store.pending(space, 10).unwrap().into_iter().map(Envelope::Plain).collect();
+    for device in [phone, server_device(w.tenant)] {
+        let hello = Outgoing::Hello { device, schema: 1, cursors: vec![] };
+        let (session, _) = w.server.hello(w.tenant, bob, &hello).await.unwrap();
+        let mut changes = forged.clone();
+        if device != phone {
+            let Envelope::Plain(cs) = &mut changes[0] else { unreachable!() };
+            cs.device_id = device;
+            cs.device_seq = teisync_foundation::DeviceSeq(1);
+        }
+        let pushed = w.server.push(&session, space, changes).await.unwrap();
+        let Incoming::PushResult { results, .. } = pushed.reply else { panic!("{:?}", pushed.reply) };
+        assert!(
+            matches!(&results[0].1, PushOutcome::Rejected { kind: ErrorKind::Forbidden, .. }),
+            "{device}: {results:?}"
+        );
+    }
+    let page = w.server.read_records(w.tenant, space, Reader::Backend, query).await.unwrap();
+    assert_eq!(page.records[0].record.get(teisync_foundation::FieldTag(1)), Some(Value::from("bob's")));
+}
