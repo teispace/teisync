@@ -105,17 +105,20 @@ pub(crate) struct TenantQuery {
     tenant: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct ExportQuery {
+    /// The tenant (UUID).
     tenant: String,
     /// `jsonl` (the default): the lossless backup of [`crate::export`]; `zip`: the person's readable copy, the
     /// export format of design §8b ([`crate::export_zip`]).
     format: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct EraseQuery {
     /// The tenant; without it, every tenant that trusts `issuer`.
     tenant: Option<String>,
@@ -123,9 +126,11 @@ pub(crate) struct EraseQuery {
     issuer: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct SeriesQuery {
+    /// The tenant (UUID).
     tenant: String,
     /// The lowest key (column 0) wanted.
     from: Option<i64>,
@@ -135,9 +140,11 @@ pub(crate) struct SeriesQuery {
     limit: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = SeriesAppend)]
 pub(crate) struct SeriesIn {
+    /// The tenant (UUID).
     tenant: String,
     /// Integers per point (1 to 64).
     columns: usize,
@@ -149,17 +156,21 @@ pub(crate) struct SeriesIn {
 const MAX_POINTS: u32 = 100_000;
 const DEFAULT_POINTS: u32 = 10_000;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = TrashPurge)]
 pub(crate) struct PurgeIn {
+    /// The tenant (UUID).
     tenant: String,
     /// Tombstones whose deleting change is older than this many days go.
     older_than_days: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = AccountQuotaSet)]
 pub(crate) struct QuotaIn {
+    /// The tenant (UUID).
     tenant: String,
     /// The account's file quota in bytes; `null` falls back to `[limits] max_account_file_bytes`.
     file_bytes: Option<u64>,
@@ -200,11 +211,15 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>
 #[serde(deny_unknown_fields)]
 #[schema(as = NewSpace)]
 pub(crate) struct SpaceIn {
+    /// The tenant (UUID).
     tenant: String,
+    /// The space's id (UUID); a new one without it.
     id: Option<String>,
+    /// The space's kind, from the app's schema.
     kind: String,
     /// `private`, `readable` or `server`.
     mode: String,
+    /// The parent space (UUID); readable and server spaces only.
     parent: Option<String>,
     #[serde(default)]
     members: Vec<MemberIn>,
@@ -213,24 +228,73 @@ pub(crate) struct SpaceIn {
     account: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = MembersSet)]
 pub(crate) struct MembersIn {
+    /// The tenant (UUID).
     tenant: String,
+    /// The members to add, change or remove, by subject.
     members: Vec<MemberIn>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ServerChanges)]
 pub(crate) struct ChangesIn {
+    /// The tenant (UUID).
     tenant: String,
-    /// Ops in the JSON form of `teisync_server_core::ops_from_json`.
+    /// Ops in the JSON form of `teisync_server_core::ops_from_json`, applied in order as one change.
+    #[schema(value_type = Vec<ServerOp>)]
     ops: serde_json::Value,
+}
+
+/// One op as the server writes it, naming collections and fields by the schema. Values follow the field's type:
+/// UUID text for ids and references, arrays of numbers for bytes, arrays for lists and sets.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `ops_from_json` reads it
+struct ServerOp {
+    /// `create`, `set`, `add` (a counter), `set_add`, `delete` or `restore`.
+    op: String,
+    /// The collection's name.
+    collection: String,
+    /// The record's id (UUID).
+    id: String,
+    /// With `create`: the record's first fields, by name.
+    #[schema(value_type = Option<Object>)]
+    fields: Option<serde_json::Value>,
+    /// With `set`, `add` and `set_add`: the field's name.
+    field: Option<String>,
+    /// With `set`: the new value; with `set_add`: the element to add.
+    value: Option<serde_json::Value>,
+    /// With `add`: how much to add to the counter.
+    delta: Option<i64>,
 }
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(create_space))]
+#[openapi(paths(
+    create_space,
+    list_spaces,
+    delete_space,
+    set_status,
+    set_parent,
+    set_members,
+    list_members,
+    write_changes,
+    export_space,
+    notify_space,
+    read_series,
+    append_series,
+    put_window,
+    purge_trash,
+    erase_account,
+    remove_device,
+    remove_devices,
+    set_quota,
+    get_quota,
+    audit_log,
+))]
 pub(crate) struct Doc;
 
 pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S, A, B>>) -> axum::Router {
@@ -266,10 +330,13 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .merge(crate::support::routes(admin))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = WindowPut)]
 pub(crate) struct WindowIn {
+    /// The tenant (UUID).
     tenant: String,
+    /// The space the window lists records of (UUID).
     space: String,
     /// One account's list, by the subject it signs in with.
     #[serde(default)]
@@ -284,14 +351,34 @@ pub(crate) struct WindowIn {
     ids: Vec<WindowIdIn>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = WindowRecord)]
 pub(crate) struct WindowIdIn {
+    /// The record's collection, by name.
     collection: String,
+    /// The record's id (UUID).
     id: String,
 }
 
+/// Publishes a window.
+///
 /// The app's backend publishes a window: a ranked feed, a post's comments, one account's list.
+#[utoipa::path(
+    put,
+    path = "/v1/admin/windows/{stream}",
+    operation_id = "putWindow",
+    tag = "admin-data",
+    params(
+        ("stream" = String, Path, description = "The window's stream name, as the app subscribes to it"),
+    ),
+    request_body = WindowIn,
+    responses(
+        (status = 200, description = "Published", body = WindowPublished),
+        (status = 404, description = "Unknown tenant", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(stream): Path<String>,
@@ -324,8 +411,34 @@ async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
     Ok((StatusCode::OK, Json(serde_json::json!({ "version": version }))).into_response())
 }
 
+/// A window published.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct WindowPublished {
+    /// The window's new version.
+    version: u64,
+}
+
+/// Writes changes into a space as the server.
+///
 /// The app's backend writes into a readable or server space as the server device; connected devices get the
 /// change live.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/spaces/{space}/changes",
+    operation_id = "writeChanges",
+    tag = "admin-data",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+    ),
+    request_body = ChangesIn,
+    responses(
+        (status = 201, description = "Written", body = ChangesWritten),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A limit is reached", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn write_changes<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -344,6 +457,14 @@ async fn write_changes<S: SyncStore, A: Authenticator, B: Bus>(
     // Never the values: the log says that something was written, and where.
     a.audit(rid, Some(tenant), "changes.write", space, serde_json::json!({ "seq": seq })).await;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "seq": seq }))).into_response())
+}
+
+/// Changes written as the server.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct ChangesWritten {
+    /// The space's log position after them.
+    seq: u64,
 }
 
 pub(crate) fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -801,16 +922,35 @@ struct SpaceCreated {
     id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = SpaceStatusSet)]
 pub(crate) struct StatusIn {
+    /// The tenant (UUID).
     tenant: String,
     /// `active`, `read_only`, `frozen`, `archived` or `deleting`.
     status: String,
 }
 
+/// Sets a space's status.
+///
 /// `PUT /v1/admin/spaces/{space}/status`: only an active space takes writes to its data. Members' open connections
 /// hear of it at once.
+#[utoipa::path(
+    put,
+    path = "/v1/admin/spaces/{space}/status",
+    operation_id = "setSpaceStatus",
+    tag = "admin-spaces",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+    ),
+    request_body = StatusIn,
+    responses(
+        (status = 204, description = "Set (or already so)"),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn set_status<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -848,12 +988,15 @@ async fn set_status<S: SyncStore, A: Authenticator, B: Bus>(
 /// Why the admin API gives no private space a parent: the server has no key to wrap the space's under the parent's.
 const PRIVATE_PARENT: &str = "a private space gets its parent from an admin's device, which wraps its key for it";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = SpaceParentSet)]
 pub(crate) struct ParentIn {
+    /// The tenant (UUID).
     tenant: String,
     /// The new parent; `null` for none. Left out is an error: it would take everyone in through the parent out.
     #[serde(deserialize_with = "nullable")]
+    #[schema(required = true)]
     parent: Option<String>,
 }
 
@@ -862,8 +1005,26 @@ fn nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D:
     Option::deserialize(d)
 }
 
+/// Sets or clears a space's parent.
+///
 /// `PUT /v1/admin/spaces/{space}/parent`: the parent's active members become members of the space, and those of the
 /// parent it had before leave it, unless they are in it themselves.
+#[utoipa::path(
+    put,
+    path = "/v1/admin/spaces/{space}/parent",
+    operation_id = "setSpaceParent",
+    tag = "admin-spaces",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+    ),
+    request_body = ParentIn,
+    responses(
+        (status = 204, description = "Set (or already so)"),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "The space's members come from the external feed", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn set_parent<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -882,6 +1043,23 @@ async fn set_parent<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Adds, changes or removes members of a space.
+#[utoipa::path(
+    put,
+    path = "/v1/admin/spaces/{space}/members",
+    operation_id = "setMembers",
+    tag = "admin-spaces",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+    ),
+    request_body = MembersIn,
+    responses(
+        (status = 204, description = "Written"),
+        (status = 404, description = "No such space, or unknown tenant", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "The space's members come from the external feed", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -956,7 +1134,24 @@ pub(crate) fn member_json(m: &Member) -> serde_json::Value {
     serde_json::json!({ "account": m.account.to_string(), "role": m.role, "state": state_name(m.state) })
 }
 
+/// Lists a tenant's spaces, a page at a time.
+///
 /// `GET /v1/admin/spaces?tenant=…&after=…&limit=…`: a tenant's spaces in id order; `next` continues.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces",
+    operation_id = "listSpaces",
+    tag = "admin-spaces",
+    params(
+        ("tenant" = String, Query, description = "The tenant (UUID)"),
+        ("after" = Option<String>, Query, description = "The last space id of the page before (its `next`)"),
+        ("limit" = Option<u32>, Query, description = "The most entries a page holds: 100 by default, at most 1000"),
+    ),
+    responses(
+        (status = 200, description = "A page of spaces, in id order", body = SpacePage),
+    ),
+    security(("admin" = [])),
+)]
 async fn list_spaces<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Query(q): Query<PageQuery>,
@@ -971,7 +1166,65 @@ async fn list_spaces<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(serde_json::json!({ "spaces": spaces, "next": next })).into_response())
 }
 
+/// A page of spaces.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct SpacePage {
+    /// The spaces, in id order.
+    spaces: Vec<SpaceOut>,
+    /// Pass as `after` for the next page; `null` on the last.
+    next: Option<String>,
+}
+
+/// A space, as the admin API shows it.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+#[schema(as = Space)]
+struct SpaceOut {
+    /// Its id.
+    id: String,
+    /// Its tenant.
+    tenant: String,
+    /// Its kind, from the app's schema.
+    kind: String,
+    /// `private`, `readable` or `server`.
+    mode: String,
+    /// `active`, `read_only`, `frozen`, `archived` or `deleting`.
+    status: String,
+    /// Its parent space, if any.
+    parent: Option<String>,
+    /// The position of its latest change.
+    head: u64,
+    /// The position below which its log was compacted.
+    floor: u64,
+    /// When it was made (Unix milliseconds).
+    created_ms: i64,
+    /// The bytes its data takes, as counted for limits.
+    bytes: u64,
+    /// The account it counts toward for account limits, if set.
+    account: Option<String>,
+}
+
+/// Lists a space's members, a page at a time.
+///
 /// `GET /v1/admin/spaces/{space}/members?tenant=…&after=…&limit=…`: members in account id order.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces/{space}/members",
+    operation_id = "listMembers",
+    tag = "admin-spaces",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("tenant" = String, Query, description = "The tenant (UUID)"),
+        ("after" = Option<String>, Query, description = "The last account id of the page before (its `next`)"),
+        ("limit" = Option<u32>, Query, description = "The most entries a page holds: 100 by default, at most 1000"),
+    ),
+    responses(
+        (status = 200, description = "A page of members, in account id order", body = MemberPage),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn list_members<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -1001,8 +1254,51 @@ async fn list_members<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(serde_json::json!({ "members": members, "next": next })).into_response())
 }
 
+/// A page of members.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct MemberPage {
+    /// The members, in account id order.
+    members: Vec<MemberOut>,
+    /// Pass as `after` for the next page; `null` on the last.
+    next: Option<String>,
+}
+
+/// A space's member.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+#[schema(as = Member)]
+struct MemberOut {
+    /// The account id.
+    account: String,
+    /// 1 admin, 2 writer, 3 reader, or a role the schema declares.
+    role: u16,
+    /// `invited`, `active`, `left`, `removed`, `requested` or `banned`.
+    state: String,
+    /// When the membership ends (Unix milliseconds); left out when it doesn't.
+    expires_ms: Option<i64>,
+}
+
+/// Deletes a space and everything in it.
+///
 /// `DELETE /v1/admin/spaces/{space}?tenant=…`: deletes the space and everything in it, then its files. Open
 /// connections leave it at once.
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/spaces/{space}",
+    operation_id = "deleteSpace",
+    tag = "admin-spaces",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("tenant" = String, Query, description = "The tenant (UUID)"),
+    ),
+    responses(
+        (status = 200, description = "Deleted: what went", body = SpaceDeleted),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A private space with children: their admins detach them first", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -1028,9 +1324,45 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(detail).into_response())
 }
 
+/// What a space's deletion took with it.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct SpaceDeleted {
+    /// Its members, now removed.
+    members: u64,
+    /// Files only it held.
+    files: u64,
+    /// Stored objects deleted.
+    objects: u64,
+    /// Files whose objects weren't deleted (collected later).
+    files_failed: Vec<String>,
+    /// Its field key is left: delete the space again to destroy it.
+    key_left: bool,
+}
+
+/// Pushes a notification to a space's members.
+///
 /// `POST /v1/admin/spaces/{space}/notify?tenant=…`: pushes a notification to members of the space from the app's
 /// backend, with the body members send (`teisync_gateway::NotifyIn`); `members` is every active member. 202
 /// `{"id", "recipients"}`. Not audited: it is delivery, like events.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/spaces/{space}/notify",
+    operation_id = "notifySpace",
+    tag = "admin-spaces",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("tenant" = String, Query, description = "The tenant (UUID)"),
+    ),
+    request_body = ServerOp,
+    responses(
+        (status = 202, description = "Queued", body = NotifyQueued),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+        (status = 403, description = "The notification isn't allowed (a class or recipient the rules refuse)", body = teisync_gateway::openapi::Error),
+        (status = 501, description = "The server has no push senders configured", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn notify_space<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,
@@ -1050,6 +1382,18 @@ async fn notify_space<S: SyncStore, A: Authenticator, B: Bus>(
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response())
 }
 
+/// A notification queued for delivery.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct NotifyQueued {
+    /// The notification's id (in `notify.sent` and `notify.failed` events).
+    id: String,
+    /// How many accounts it goes to.
+    recipients: u64,
+}
+
+/// Erases an account.
+///
 /// `DELETE /v1/admin/accounts/{subject}?issuer=…&tenant=…`: erases an account, as the app's backend asks once its
 /// own deletion is final. Spaces where nobody else is a member are deleted with everything in them (records, log,
 /// key log, files); in shared spaces the account's membership ends and what it wrote stays with the space. Then
@@ -1057,6 +1401,21 @@ async fn notify_space<S: SyncStore, A: Authenticator, B: Bus>(
 /// windows), its open connections close, and an `account.erased` event is written. 204 when it erased something,
 /// 404 when there was nothing (already erased, or never seen); both mean done. Safe to repeat after a failure: it
 /// picks up where it stopped.
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/accounts/{account}",
+    operation_id = "eraseAccount",
+    tag = "admin-accounts",
+    params(
+        ("account" = String, Path, description = "The subject (`sub`) the account signs in with"),
+        EraseQuery,
+    ),
+    responses(
+        (status = 204, description = "Erased"),
+        (status = 404, description = "Nothing to erase (already erased, or never seen), or no tenant trusts the issuer: both mean done", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn erase_account<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(subject): Path<String>,
@@ -1083,10 +1442,28 @@ async fn erase_account<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Signs one of an account's devices out.
+///
 /// `DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…`: signs one device of an account out, as
 /// the app's backend decided (the user revoked it, a session limit evicted it). The device's open connections close,
 /// its server sessions end and its tokens are refused from then on, even unexpired ones; the account's other
 /// devices are untouched. `204` when removed, `404` when the account or device is unknown or already gone.
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/accounts/{account}/devices/{device}",
+    operation_id = "removeAccountDevice",
+    tag = "admin-accounts",
+    params(
+        ("account" = String, Path, description = "The subject (`sub`) the account signs in with"),
+        ("device" = String, Path, description = "The device id (UUID)"),
+        EraseQuery,
+    ),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 404, description = "The account or device is unknown or already gone", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn remove_device<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path((subject, device)): Path<(String, String)>,
@@ -1107,8 +1484,9 @@ async fn remove_device<S: SyncStore, A: Authenticator, B: Bus>(
 /// The most devices one `POST /v1/admin/devices/remove` takes.
 const MAX_REMOVE_BATCH: usize = 1000;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = DevicesRemove)]
 pub(crate) struct RemoveDevicesIn {
     /// The tenant; without it, every tenant that trusts `issuer`.
     tenant: Option<String>,
@@ -1117,22 +1495,40 @@ pub(crate) struct RemoveDevicesIn {
     /// Report what would be removed, removing nothing.
     #[serde(default)]
     dry_run: bool,
+    /// The devices to sign out, at most 1000.
     devices: Vec<RemoveDeviceIn>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = DeviceRemove)]
 pub(crate) struct RemoveDeviceIn {
+    /// The subject (`sub`) the account signs in with.
     subject: String,
+    /// The device id (UUID).
     device: String,
 }
 
+/// Signs many devices out at once.
+///
 /// `POST /v1/admin/devices/remove` `{"issuer", "tenant"?, "dry_run"?, "devices": [{"subject", "device"}, …]}`: signs
 /// out up to 1000 devices, each as `DELETE /v1/admin/accounts/{subject}/devices/{device}` does; for a backfill of
 /// devices the app's backend already signed out. Answers `{"removed", "gone", "invalid", "results": [{"subject",
 /// "device", "result"}]}` in the order given, where `result` is `removed` (`would_remove` in a dry run), `gone`
 /// (unknown or already removed) or `invalid` (with an `error`). Safe to repeat: a second run finds every device
 /// gone. A storage failure stops the batch with its error; the devices before it are removed, so run it again.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/devices/remove",
+    operation_id = "removeDevices",
+    tag = "admin-accounts",
+    request_body = RemoveDevicesIn,
+    responses(
+        (status = 200, description = "Each device's result, in the order given", body = DevicesRemoved),
+        (status = 404, description = "No tenant trusts the issuer", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn remove_devices<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     rid: Option<Extension<RequestId>>,
@@ -1179,6 +1575,36 @@ async fn remove_devices<S: SyncStore, A: Authenticator, B: Bus>(
     let out = serde_json::json!({ "dry_run": body.dry_run, "removed": removed, "gone": gone, "invalid": invalid,
         "results": results });
     Ok(Json(out).into_response())
+}
+
+/// What a batch of device removals did.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct DevicesRemoved {
+    /// Whether nothing was removed (a dry run).
+    dry_run: bool,
+    /// Devices removed (or that would be).
+    removed: u32,
+    /// Devices unknown or already removed.
+    gone: u32,
+    /// Items that named no device.
+    invalid: u32,
+    /// Each item's result, in the order given.
+    results: Vec<DeviceRemoval>,
+}
+
+/// One device's result in a batch.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct DeviceRemoval {
+    /// The subject, as given.
+    subject: String,
+    /// The device, as given.
+    device: String,
+    /// `removed`, `would_remove` (in a dry run), `gone` or `invalid`.
+    result: String,
+    /// Why, when `invalid`.
+    error: Option<String>,
 }
 
 /// The message of an error response made by [`fail`].
@@ -1252,8 +1678,21 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
     }
 }
 
+/// Empties a tenant's Trash of old tombstones.
+///
 /// `POST /v1/admin/trash/purge`: deletes the tenant's tombstones whose deleting change is older than
 /// `older_than_days` and still in the log.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/trash/purge",
+    operation_id = "purgeTrash",
+    tag = "admin-data",
+    request_body = PurgeIn,
+    responses(
+        (status = 200, description = "Purged", body = TrashPurged),
+    ),
+    security(("admin" = [])),
+)]
 async fn purge_trash<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     rid: Option<Extension<RequestId>>,
@@ -1272,8 +1711,32 @@ async fn purge_trash<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(serde_json::json!({ "purged": n })).into_response())
 }
 
+/// Tombstones purged.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct TrashPurged {
+    /// How many.
+    purged: u64,
+}
+
+/// Sets an account's file quota.
+///
 /// `PUT /v1/admin/accounts/{account}/quota`: sets an account's own file quota (the plan the app's backend sold it);
 /// `file_bytes: null` falls back to the server's default. Files already stored stay; new commits past it wait.
+#[utoipa::path(
+    put,
+    path = "/v1/admin/accounts/{account}/quota",
+    operation_id = "setAccountQuota",
+    tag = "admin-accounts",
+    params(
+        ("account" = String, Path, description = "The account id (UUID)"),
+    ),
+    request_body = QuotaIn,
+    responses(
+        (status = 204, description = "Set"),
+    ),
+    security(("admin" = [])),
+)]
 async fn set_quota<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(account): Path<String>,
@@ -1289,7 +1752,23 @@ async fn set_quota<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Reads an account's file bytes and quota.
+///
 /// `GET /v1/admin/accounts/{account}/quota?tenant=…`: the account's file bytes and quota (its own, if set).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/accounts/{account}/quota",
+    operation_id = "getAccountQuota",
+    tag = "admin-accounts",
+    params(
+        ("account" = String, Path, description = "The account id (UUID)"),
+        ("tenant" = String, Query, description = "The tenant (UUID)"),
+    ),
+    responses(
+        (status = 200, description = "The account's file bytes and quota", body = AccountQuota),
+    ),
+    security(("admin" = [])),
+)]
 async fn get_quota<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(account): Path<String>,
@@ -1303,7 +1782,34 @@ async fn get_quota<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(serde_json::json!({ "file_bytes": bytes, "own_quota": own })).into_response())
 }
 
+/// An account's file bytes and quota.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct AccountQuota {
+    /// The bytes its files take.
+    file_bytes: u64,
+    /// Its own quota, if set; `null` falls back to the server's default.
+    own_quota: Option<u64>,
+}
+
+/// Reads the audit log, a page at a time.
+///
 /// `GET /v1/admin/audit?tenant=…&after=…&limit=…`: the audit log, oldest first; every tenant's without `tenant`.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/audit",
+    operation_id = "readAuditLog",
+    tag = "admin-ops",
+    params(
+        ("tenant" = Option<String>, Query, description = "The tenant (UUID); every tenant's entries without it"),
+        ("after" = Option<String>, Query, description = "The last entry id of the page before (its `next`)"),
+        ("limit" = Option<u32>, Query, description = "The most entries a page holds: 100 by default, at most 1000"),
+    ),
+    responses(
+        (status = 200, description = "A page of entries, oldest first", body = AuditPage),
+    ),
+    security(("admin" = [])),
+)]
 async fn audit_log<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Query(q): Query<PageQuery>,
@@ -1335,11 +1841,63 @@ async fn audit_log<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(serde_json::json!({ "entries": entries, "next": next })).into_response())
 }
 
+/// A page of the audit log.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct AuditPage {
+    /// The entries, oldest first.
+    entries: Vec<AuditOut>,
+    /// Pass as `after` for the next page; `null` on the last.
+    next: Option<String>,
+}
+
+/// An audit log entry.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+#[schema(as = AuditEntry)]
+struct AuditOut {
+    /// Its id, in order.
+    id: u64,
+    /// When (Unix milliseconds).
+    at_ms: i64,
+    /// The tenant, if one.
+    tenant: Option<String>,
+    /// What was done (`space.create`, `members.set`, …).
+    action: String,
+    /// What it was done to.
+    target: String,
+    /// The HTTP request's id.
+    request_id: Option<String>,
+    /// What else the action records (never a private value).
+    #[schema(value_type = Object)]
+    detail: serde_json::Value,
+}
+
+/// Reads a series' points.
+///
 /// `GET /v1/admin/spaces/{space}/series/{collection}/{parent}?tenant=…&from=…&to=…&limit=…`: a series' points
 /// (design §9b) whose key is in `[from, to)`, chunk by chunk in series order, at most `limit` points (10,000 by
 /// default, 100,000 at most). `collection` is the append collection's name in the server's schema, or its id.
 /// When `more` is set, `next_from` is where the next page starts. Readable and server spaces only (409 for a
 /// private one: its chunks are sealed); a deleted or unknown series reads empty.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces/{space}/series/{collection}/{parent}",
+    operation_id = "readSeries",
+    tag = "admin-data",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("collection" = String, Path, description = "The append collection, by name or id"),
+        ("parent" = String, Path, description = "The record the series belongs to (UUID)"),
+        SeriesQuery,
+    ),
+    responses(
+        (status = 200, description = "The points, chunk by chunk", body = SeriesPage),
+        (status = 404, description = "No such collection", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A private space (its chunks are sealed)", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path((space, collection, parent)): Path<(String, String, String)>,
@@ -1378,12 +1936,61 @@ async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(Json(serde_json::json!({ "parts": parts, "more": read.more, "next_from": next_from })).into_response())
 }
 
+/// A page of a series' points.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct SeriesPage {
+    /// The chunks, in series order.
+    parts: Vec<SeriesPartOut>,
+    /// Whether more points follow.
+    more: bool,
+    /// Where the next page starts (`from`), when `more`.
+    next_from: Option<i64>,
+}
+
+/// A chunk of a series.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+#[schema(as = SeriesPart)]
+struct SeriesPartOut {
+    /// The chunk's number.
+    seq: u64,
+    /// The chunk's record id.
+    id: String,
+    /// Its log position.
+    change: u64,
+    /// Integers per point.
+    columns: u64,
+    /// The points, row after row; column 0 is the key.
+    values: Vec<i64>,
+}
+
+/// Appends points to a series as the server.
+///
 /// `POST /v1/admin/spaces/{space}/series/{collection}/{parent}` with `{"tenant", "columns", "values"}`: appends the
 /// points (`values` row after row, `columns` per point, at most 65,536 values; column 0 must not go down) to a series
 /// as one chunk (design §9b), written as the server the way `changes` writes, so connected devices get it live.
 /// `collection` is as for [`read_series`]. Answers 201 with the chunk's number (`seq`), id and log position
 /// (`change`). Readable and server spaces only (409 for a private one: its members write its series). Under a schema
 /// the parent must be a live record (404 otherwise); a deleted series takes no more chunks (404).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/spaces/{space}/series/{collection}/{parent}",
+    operation_id = "appendSeries",
+    tag = "admin-data",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("collection" = String, Path, description = "The append collection, by name or id"),
+        ("parent" = String, Path, description = "The record the series belongs to (UUID)"),
+    ),
+    request_body = SeriesIn,
+    responses(
+        (status = 201, description = "Appended as one chunk", body = SeriesAppended),
+        (status = 404, description = "No such collection, parent or series", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A private space (its members write its series)", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn append_series<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path((space, collection, parent)): Path<(String, String, String)>,
@@ -1411,6 +2018,18 @@ async fn append_series<S: SyncStore, A: Authenticator, B: Bus>(
     a.audit(rid, Some(tenant), "series.append", space, detail).await;
     let out = serde_json::json!({ "seq": appended.seq, "id": appended.id.to_string(), "change": appended.change.0 });
     Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+/// A chunk appended to a series.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct SeriesAppended {
+    /// The chunk's number.
+    seq: u64,
+    /// The chunk's record id.
+    id: String,
+    /// Its log position.
+    change: u64,
 }
 
 /// A series refusal: an unknown space or a deleted series is 404, a private space 409 (its chunks are sealed).
@@ -1445,9 +2064,30 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
     }
 }
 
+/// Exports a space.
+///
 /// `GET /v1/admin/spaces/{space}/export?tenant=…[&format=jsonl|zip]`: the space as JSON lines (see
 /// [`crate::export`]), or with `format=zip` as the export format's zip (see [`crate::export_zip`]; 409 for a
 /// private space).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces/{space}/export",
+    operation_id = "exportSpace",
+    tag = "admin-data",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ExportQuery,
+    ),
+    responses(
+        (status = 200, description = "The space: JSON lines, or the export format's zip with `format=zip`", content(
+            (String = "application/x-ndjson"),
+            (Vec<u8> = "application/zip"),
+        )),
+        (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A private space as a zip (its data is sealed), or no schema", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(space): Path<String>,

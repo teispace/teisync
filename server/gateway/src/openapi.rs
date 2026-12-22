@@ -6,7 +6,7 @@ use utoipa::OpenApi;
 /// An error, as every route answers one: `{"error": "…"}`, with a `kind` on some, and `retry_after_ms` on a rate
 /// limit.
 #[derive(Debug, utoipa::ToSchema)]
-#[allow(dead_code)] // a description: the handlers write it with `json!`
+#[allow(dead_code, clippy::struct_field_names)] // a description: the handlers write it with `json!`
 pub struct Error {
     /// What went wrong, for a person (never a private value).
     error: String,

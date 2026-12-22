@@ -3,6 +3,7 @@
 //! admin API named `subject_is_account` accounts the way tokens do (see `repair.rs`), then exits.
 //! `teisync-server destroy-field-keys [config.toml]`: destroys again every field key the database marks destroyed, for
 //! when the key service (`[field_keys]`) was restored from a copy, then exits.
+//! `teisync-server openapi`: writes the OpenAPI description of the HTTP API (`docs/openapi.json`) to standard output.
 
 mod admin;
 mod admin_events;
@@ -63,6 +64,9 @@ async fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("probe") {
         let addr = std::env::args().nth(2).unwrap_or_else(|| "127.0.0.1:9464".to_owned());
         return probe(&addr).await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("openapi") {
+        return openapi::print();
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mode = if args.first().is_some_and(|a| a == "repair-members") {

@@ -69,6 +69,15 @@ pub(crate) fn spec() -> Spec {
     doc
 }
 
+/// `teisync-server openapi`: writes the description to standard output.
+pub(crate) fn print() -> std::process::ExitCode {
+    use std::io::Write;
+    match spec().to_pretty_json() {
+        Ok(json) if writeln!(std::io::stdout(), "{json}").is_ok() => std::process::ExitCode::SUCCESS,
+        _ => std::process::ExitCode::FAILURE,
+    }
+}
+
 /// The security schemes, and the answers any route may give, written once and referred to from each operation.
 fn common(doc: &mut Spec) {
     let components = doc.components.get_or_insert_with(Components::new);

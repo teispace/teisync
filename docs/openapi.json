@@ -11,6 +11,71 @@
   },
   "paths": {
     "/v1/admin/spaces": {
+      "get": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Lists a tenant's spaces, a page at a time.",
+        "description": "`GET /v1/admin/spaces?tenant=…&after=…&limit=…`: a tenant's spaces in id order; `next` continues.",
+        "operationId": "listSpaces",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The last space id of the page before (its `next`)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most entries a page holds: 100 by default, at most 1000",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of spaces, in id order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpacePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
       "post": {
         "tags": [
           "admin-spaces"
@@ -84,10 +149,1688 @@
           }
         ]
       }
+    },
+    "/v1/admin/spaces/{space}": {
+      "delete": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Deletes a space and everything in it.",
+        "description": "`DELETE /v1/admin/spaces/{space}?tenant=…`: deletes the space and everything in it, then its files. Open\nconnections leave it at once.",
+        "operationId": "deleteSpace",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted: what went",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceDeleted"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space with children: their admins detach them first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/status": {
+      "put": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Sets a space's status.",
+        "description": "`PUT /v1/admin/spaces/{space}/status`: only an active space takes writes to its data. Members' open connections\nhear of it at once.",
+        "operationId": "setSpaceStatus",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceStatusSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set (or already so)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/parent": {
+      "put": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Sets or clears a space's parent.",
+        "description": "`PUT /v1/admin/spaces/{space}/parent`: the parent's active members become members of the space, and those of the\nparent it had before leave it, unless they are in it themselves.",
+        "operationId": "setSpaceParent",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpaceParentSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set (or already so)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The space's members come from the external feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/members": {
+      "get": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Lists a space's members, a page at a time.",
+        "description": "`GET /v1/admin/spaces/{space}/members?tenant=…&after=…&limit=…`: members in account id order.",
+        "operationId": "listMembers",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The last account id of the page before (its `next`)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most entries a page holds: 100 by default, at most 1000",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of members, in account id order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Adds, changes or removes members of a space.",
+        "operationId": "setMembers",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MembersSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Written"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space, or unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The space's members come from the external feed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/changes": {
+      "post": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Writes changes into a space as the server.",
+        "description": "The app's backend writes into a readable or server space as the server device; connected devices get the\nchange live.",
+        "operationId": "writeChanges",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerChanges"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangesWritten"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A limit is reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/export": {
+      "get": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Exports a space.",
+        "description": "`GET /v1/admin/spaces/{space}/export?tenant=…[&format=jsonl|zip]`: the space as JSON lines (see\n[`crate::export`]), or with `format=zip` as the export format's zip (see [`crate::export_zip`]; 409 for a\nprivate space).",
+        "operationId": "exportSpace",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "description": "`jsonl` (the default): the lossless backup of [`crate::export`]; `zip`: the person's readable copy, the\nexport format of design §8b ([`crate::export_zip`]).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The space: JSON lines, or the export format's zip with `format=zip`",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/zip": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space as a zip (its data is sealed), or no schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/notify": {
+      "post": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Pushes a notification to a space's members.",
+        "description": "`POST /v1/admin/spaces/{space}/notify?tenant=…`: pushes a notification to members of the space from the app's\nbackend, with the body members send (`teisync_gateway::NotifyIn`); `members` is every active member. 202\n`{\"id\", \"recipients\"}`. Not audited: it is delivery, like events.",
+        "operationId": "notifySpace",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerOp"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyQueued"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The notification isn't allowed (a class or recipient the rules refuse)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "501": {
+            "description": "The server has no push senders configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/spaces/{space}/series/{collection}/{parent}": {
+      "get": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Reads a series' points.",
+        "description": "`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?tenant=…&from=…&to=…&limit=…`: a series' points\n(design §9b) whose key is in `[from, to)`, chunk by chunk in series order, at most `limit` points (10,000 by\ndefault, 100,000 at most). `collection` is the append collection's name in the server's schema, or its id.\nWhen `more` is set, `next_from` is where the next page starts. Readable and server spaces only (409 for a\nprivate one: its chunks are sealed); a deleted or unknown series reads empty.",
+        "operationId": "readSeries",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "collection",
+            "in": "path",
+            "description": "The append collection, by name or id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "parent",
+            "in": "path",
+            "description": "The record the series belongs to (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "The lowest key (column 0) wanted.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "The first key not wanted.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most points to return ([`DEFAULT_POINTS`] by default, at most [`MAX_POINTS`]).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The points, chunk by chunk",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeriesPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space (its chunks are sealed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Appends points to a series as the server.",
+        "description": "`POST /v1/admin/spaces/{space}/series/{collection}/{parent}` with `{\"tenant\", \"columns\", \"values\"}`: appends the\npoints (`values` row after row, `columns` per point, at most 65,536 values; column 0 must not go down) to a series\nas one chunk (design §9b), written as the server the way `changes` writes, so connected devices get it live.\n`collection` is as for [`read_series`]. Answers 201 with the chunk's number (`seq`), id and log position\n(`change`). Readable and server spaces only (409 for a private one: its members write its series). Under a schema\nthe parent must be a live record (404 otherwise); a deleted series takes no more chunks (404).",
+        "operationId": "appendSeries",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "collection",
+            "in": "path",
+            "description": "The append collection, by name or id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "parent",
+            "in": "path",
+            "description": "The record the series belongs to (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SeriesAppend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Appended as one chunk",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeriesAppended"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such collection, parent or series",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space (its members write its series)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/windows/{stream}": {
+      "put": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Publishes a window.",
+        "description": "The app's backend publishes a window: a ranked feed, a post's comments, one account's list.",
+        "operationId": "putWindow",
+        "parameters": [
+          {
+            "name": "stream",
+            "in": "path",
+            "description": "The window's stream name, as the app subscribes to it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WindowPut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Published",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WindowPublished"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/trash/purge": {
+      "post": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Empties a tenant's Trash of old tombstones.",
+        "description": "`POST /v1/admin/trash/purge`: deletes the tenant's tombstones whose deleting change is older than\n`older_than_days` and still in the log.",
+        "operationId": "purgeTrash",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrashPurge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Purged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashPurged"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/accounts/{account}": {
+      "delete": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Erases an account.",
+        "description": "`DELETE /v1/admin/accounts/{subject}?issuer=…&tenant=…`: erases an account, as the app's backend asks once its\nown deletion is final. Spaces where nobody else is a member are deleted with everything in them (records, log,\nkey log, files); in shared spaces the account's membership ends and what it wrote stays with the space. Then\neverything kept about the account itself goes (identity, devices, card, recovery, sessions, links, quota, its\nwindows), its open connections close, and an `account.erased` event is written. 204 when it erased something,\n404 when there was nothing (already erased, or never seen); both mean done. Safe to repeat after a failure: it\npicks up where it stopped.",
+        "operationId": "eraseAccount",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The subject (`sub`) the account signs in with",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant; without it, every tenant that trusts `issuer`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer the subject is from; needed without `tenant`, or when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Erased"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Nothing to erase (already erased, or never seen), or no tenant trusts the issuer: both mean done",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/accounts/{account}/devices/{device}": {
+      "delete": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Signs one of an account's devices out.",
+        "description": "`DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…`: signs one device of an account out, as\nthe app's backend decided (the user revoked it, a session limit evicted it). The device's open connections close,\nits server sessions end and its tokens are refused from then on, even unexpired ones; the account's other\ndevices are untouched. `204` when removed, `404` when the account or device is unknown or already gone.",
+        "operationId": "removeAccountDevice",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The subject (`sub`) the account signs in with",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "device",
+            "in": "path",
+            "description": "The device id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant; without it, every tenant that trusts `issuer`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer the subject is from; needed without `tenant`, or when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The account or device is unknown or already gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/devices/remove": {
+      "post": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Signs many devices out at once.",
+        "description": "`POST /v1/admin/devices/remove` `{\"issuer\", \"tenant\"?, \"dry_run\"?, \"devices\": [{\"subject\", \"device\"}, …]}`: signs\nout up to 1000 devices, each as `DELETE /v1/admin/accounts/{subject}/devices/{device}` does; for a backfill of\ndevices the app's backend already signed out. Answers `{\"removed\", \"gone\", \"invalid\", \"results\": [{\"subject\",\n\"device\", \"result\"}]}` in the order given, where `result` is `removed` (`would_remove` in a dry run), `gone`\n(unknown or already removed) or `invalid` (with an `error`). Safe to repeat: a second run finds every device\ngone. A storage failure stops the batch with its error; the devices before it are removed, so run it again.",
+        "operationId": "removeDevices",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DevicesRemove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Each device's result, in the order given",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevicesRemoved"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No tenant trusts the issuer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/accounts/{account}/quota": {
+      "get": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Reads an account's file bytes and quota.",
+        "description": "`GET /v1/admin/accounts/{account}/quota?tenant=…`: the account's file bytes and quota (its own, if set).",
+        "operationId": "getAccountQuota",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The account id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The account's file bytes and quota",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountQuota"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Sets an account's file quota.",
+        "description": "`PUT /v1/admin/accounts/{account}/quota`: sets an account's own file quota (the plan the app's backend sold it);\n`file_bytes: null` falls back to the server's default. Files already stored stay; new commits past it wait.",
+        "operationId": "setAccountQuota",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The account id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountQuotaSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Set"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/audit": {
+      "get": {
+        "tags": [
+          "admin-ops"
+        ],
+        "summary": "Reads the audit log, a page at a time.",
+        "description": "`GET /v1/admin/audit?tenant=…&after=…&limit=…`: the audit log, oldest first; every tenant's without `tenant`.",
+        "operationId": "readAuditLog",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID); every tenant's entries without it",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The last entry id of the page before (its `next`)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most entries a page holds: 100 by default, at most 1000",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of entries, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
     }
   },
   "components": {
     "schemas": {
+      "AccountQuota": {
+        "type": "object",
+        "description": "An account's file bytes and quota.",
+        "required": [
+          "file_bytes"
+        ],
+        "properties": {
+          "file_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The bytes its files take.",
+            "minimum": 0
+          },
+          "own_quota": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Its own quota, if set; `null` falls back to the server's default.",
+            "minimum": 0
+          }
+        }
+      },
+      "AccountQuotaSet": {
+        "type": "object",
+        "required": [
+          "tenant"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "file_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The account's file quota in bytes; `null` falls back to `[limits] max_account_file_bytes`.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "AuditEntry": {
+        "type": "object",
+        "description": "An audit log entry.",
+        "required": [
+          "id",
+          "at_ms",
+          "action",
+          "target",
+          "detail"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its id, in order.",
+            "minimum": 0
+          },
+          "at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When (Unix milliseconds)."
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tenant, if one."
+          },
+          "action": {
+            "type": "string",
+            "description": "What was done (`space.create`, `members.set`, …)."
+          },
+          "target": {
+            "type": "string",
+            "description": "What it was done to."
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The HTTP request's id."
+          },
+          "detail": {
+            "type": "object",
+            "description": "What else the action records (never a private value)."
+          }
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "description": "A page of the audit log.",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "description": "The entries, oldest first."
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `after` for the next page; `null` on the last."
+          }
+        }
+      },
+      "ChangesWritten": {
+        "type": "object",
+        "description": "Changes written as the server.",
+        "required": [
+          "seq"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The space's log position after them.",
+            "minimum": 0
+          }
+        }
+      },
+      "DeviceRemoval": {
+        "type": "object",
+        "description": "One device's result in a batch.",
+        "required": [
+          "subject",
+          "device",
+          "result"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "The subject, as given."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device, as given."
+          },
+          "result": {
+            "type": "string",
+            "description": "`removed`, `would_remove` (in a dry run), `gone` or `invalid`."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, when `invalid`."
+          }
+        }
+      },
+      "DeviceRemove": {
+        "type": "object",
+        "required": [
+          "subject",
+          "device"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "The subject (`sub`) the account signs in with."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device id (UUID)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DevicesRemove": {
+        "type": "object",
+        "required": [
+          "devices"
+        ],
+        "properties": {
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tenant; without it, every tenant that trusts `issuer`."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer the subjects are from."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Report what would be removed, removing nothing."
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeviceRemove"
+            },
+            "description": "The devices to sign out, at most 1000."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DevicesRemoved": {
+        "type": "object",
+        "description": "What a batch of device removals did.",
+        "required": [
+          "dry_run",
+          "removed",
+          "gone",
+          "invalid",
+          "results"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "description": "Whether nothing was removed (a dry run)."
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Devices removed (or that would be).",
+            "minimum": 0
+          },
+          "gone": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Devices unknown or already removed.",
+            "minimum": 0
+          },
+          "invalid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Items that named no device.",
+            "minimum": 0
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeviceRemoval"
+            },
+            "description": "Each item's result, in the order given."
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "description": "An error, as every route answers one: `{\"error\": \"…\"}`, with a `kind` on some, and `retry_after_ms` on a rate\nlimit.",
@@ -114,6 +1857,62 @@
             "format": "int64",
             "description": "With `429`: how long to wait before trying again, in milliseconds (`Retry-After` has it in whole seconds,\nrounded up).",
             "minimum": 0
+          }
+        }
+      },
+      "Member": {
+        "type": "object",
+        "description": "A space's member.",
+        "required": [
+          "account",
+          "role",
+          "state"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The account id."
+          },
+          "role": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 admin, 2 writer, 3 reader, or a role the schema declares.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`invited`, `active`, `left`, `removed`, `requested` or `banned`."
+          },
+          "expires_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the membership ends (Unix milliseconds); left out when it doesn't."
+          }
+        }
+      },
+      "MemberPage": {
+        "type": "object",
+        "description": "A page of members.",
+        "required": [
+          "members"
+        ],
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            },
+            "description": "The members, in account id order."
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `after` for the next page; `null` on the last."
           }
         }
       },
@@ -163,6 +1962,27 @@
         },
         "additionalProperties": false
       },
+      "MembersSet": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "members"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemberSet"
+            },
+            "description": "The members to add, change or remove, by subject."
+          }
+        },
+        "additionalProperties": false
+      },
       "NewSpace": {
         "type": "object",
         "description": "A new space.",
@@ -173,16 +1993,19 @@
         ],
         "properties": {
           "tenant": {
-            "type": "string"
+            "type": "string",
+            "description": "The tenant (UUID)."
           },
           "id": {
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The space's id (UUID); a new one without it."
           },
           "kind": {
-            "type": "string"
+            "type": "string",
+            "description": "The space's kind, from the app's schema."
           },
           "mode": {
             "type": "string",
@@ -192,7 +2015,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "The parent space (UUID); readable and server spaces only."
           },
           "members": {
             "type": "array",
@@ -210,6 +2034,296 @@
         },
         "additionalProperties": false
       },
+      "NotifyQueued": {
+        "type": "object",
+        "description": "A notification queued for delivery.",
+        "required": [
+          "id",
+          "recipients"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The notification's id (in `notify.sent` and `notify.failed` events)."
+          },
+          "recipients": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many accounts it goes to.",
+            "minimum": 0
+          }
+        }
+      },
+      "SeriesAppend": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "columns",
+          "values"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "columns": {
+            "type": "integer",
+            "description": "Integers per point (1 to 64).",
+            "minimum": 0
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The points, row after row; column 0 is the key and must not go down."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeriesAppended": {
+        "type": "object",
+        "description": "A chunk appended to a series.",
+        "required": [
+          "seq",
+          "id",
+          "change"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The chunk's number.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The chunk's record id."
+          },
+          "change": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its log position.",
+            "minimum": 0
+          }
+        }
+      },
+      "SeriesPage": {
+        "type": "object",
+        "description": "A page of a series' points.",
+        "required": [
+          "parts",
+          "more"
+        ],
+        "properties": {
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SeriesPart"
+            },
+            "description": "The chunks, in series order."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Whether more points follow."
+          },
+          "next_from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Where the next page starts (`from`), when `more`."
+          }
+        }
+      },
+      "SeriesPart": {
+        "type": "object",
+        "description": "A chunk of a series.",
+        "required": [
+          "seq",
+          "id",
+          "change",
+          "columns",
+          "values"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The chunk's number.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "The chunk's record id."
+          },
+          "change": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its log position.",
+            "minimum": 0
+          },
+          "columns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Integers per point.",
+            "minimum": 0
+          },
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The points, row after row; column 0 is the key."
+          }
+        }
+      },
+      "ServerChanges": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "ops"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerOp"
+            },
+            "description": "Ops in the JSON form of `teisync_server_core::ops_from_json`, applied in order as one change."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ServerOp": {
+        "type": "object",
+        "description": "One op as the server writes it, naming collections and fields by the schema. Values follow the field's type:\nUUID text for ids and references, arrays of numbers for bytes, arrays for lists and sets.",
+        "required": [
+          "op",
+          "collection",
+          "id"
+        ],
+        "properties": {
+          "op": {
+            "type": "string",
+            "description": "`create`, `set`, `add` (a counter), `set_add`, `delete` or `restore`."
+          },
+          "collection": {
+            "type": "string",
+            "description": "The collection's name."
+          },
+          "id": {
+            "type": "string",
+            "description": "The record's id (UUID)."
+          },
+          "fields": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "With `create`: the record's first fields, by name."
+          },
+          "field": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `set`, `add` and `set_add`: the field's name."
+          },
+          "value": {
+            "description": "With `set`: the new value; with `set_add`: the element to add."
+          },
+          "delta": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "With `add`: how much to add to the counter."
+          }
+        }
+      },
+      "Space": {
+        "type": "object",
+        "description": "A space, as the admin API shows it.",
+        "required": [
+          "id",
+          "tenant",
+          "kind",
+          "mode",
+          "status",
+          "head",
+          "floor",
+          "created_ms",
+          "bytes"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "Its tenant."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Its kind, from the app's schema."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`private`, `readable` or `server`."
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, `read_only`, `frozen`, `archived` or `deleting`."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its parent space, if any."
+          },
+          "head": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The position of its latest change.",
+            "minimum": 0
+          },
+          "floor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The position below which its log was compacted.",
+            "minimum": 0
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was made (Unix milliseconds)."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The bytes its data takes, as counted for limits.",
+            "minimum": 0
+          },
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account it counts toward for account limits, if set."
+          }
+        }
+      },
       "SpaceCreated": {
         "type": "object",
         "description": "A space just made.",
@@ -222,6 +2336,225 @@
             "description": "Its id."
           }
         }
+      },
+      "SpaceDeleted": {
+        "type": "object",
+        "description": "What a space's deletion took with it.",
+        "required": [
+          "members",
+          "files",
+          "objects",
+          "files_failed",
+          "key_left"
+        ],
+        "properties": {
+          "members": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its members, now removed.",
+            "minimum": 0
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files only it held.",
+            "minimum": 0
+          },
+          "objects": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Stored objects deleted.",
+            "minimum": 0
+          },
+          "files_failed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files whose objects weren't deleted (collected later)."
+          },
+          "key_left": {
+            "type": "boolean",
+            "description": "Its field key is left: delete the space again to destroy it."
+          }
+        }
+      },
+      "SpacePage": {
+        "type": "object",
+        "description": "A page of spaces.",
+        "required": [
+          "spaces"
+        ],
+        "properties": {
+          "spaces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Space"
+            },
+            "description": "The spaces, in id order."
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `after` for the next page; `null` on the last."
+          }
+        }
+      },
+      "SpaceParentSet": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "parent"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new parent; `null` for none. Left out is an error: it would take everyone in through the parent out."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SpaceStatusSet": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "status"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, `read_only`, `frozen`, `archived` or `deleting`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "TrashPurge": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "older_than_days"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "older_than_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tombstones whose deleting change is older than this many days go.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "TrashPurged": {
+        "type": "object",
+        "description": "Tombstones purged.",
+        "required": [
+          "purged"
+        ],
+        "properties": {
+          "purged": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many.",
+            "minimum": 0
+          }
+        }
+      },
+      "WindowPublished": {
+        "type": "object",
+        "description": "A window published.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The window's new version.",
+            "minimum": 0
+          }
+        }
+      },
+      "WindowPut": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "space",
+          "ids"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "space": {
+            "type": "string",
+            "description": "The space the window lists records of (UUID)."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One account's list, by the subject it signs in with."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer that subject is from; needed only when the tenant trusts several."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Any other key the app subscribes with (a post id for its comments); neither means everyone."
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WindowRecord"
+            },
+            "description": "The records in order: `{\"collection\": \"post\", \"id\": \"<uuid>\"}`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "WindowRecord": {
+        "type": "object",
+        "required": [
+          "collection",
+          "id"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "description": "The record's collection, by name."
+          },
+          "id": {
+            "type": "string",
+            "description": "The record's id (UUID)."
+          }
+        },
+        "additionalProperties": false
       }
     },
     "responses": {
