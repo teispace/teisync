@@ -25,10 +25,10 @@ use crate::{
     AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
     CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
-    NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange,
-    SupportRequest, SupportState, SyncStore,
+    NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
+    SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -107,6 +107,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     outbox_events_commit_with_writes(&*store).await;
     outbox_device_events(&*store).await;
     outbox_lease_ack_and_fail(&*store).await;
+    outbox_redo_and_discard(&*store).await;
     outbox_leases_are_exclusive(store.clone()).await;
     status_blocks_writes(&*store).await;
     updates_a_space_in_one_step(&*store).await;
@@ -2172,6 +2173,111 @@ pub async fn outbox_device_events<S: SyncStore>(store: &S) {
     let events = pending(store, &f).await;
     assert_eq!(payloads(&events), vec![1, 5]);
     assert!(events.iter().all(|e| e.tenant == t && e.space == SpaceId::nil() && e.seq == Seq::ZERO));
+}
+
+/// Finished events queue again by pick: dead letters (all, or listed ones), a replay of delivered ones after a
+/// position, up to one, from a time, a page at a time, never another feed's; a replayed event goes before the later
+/// pending ones of its space. Dead letters are discarded, listed or all.
+pub async fn outbox_redo_and_discard<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let (f, g) = (feed("redo"), feed("redo-other"));
+    store.feed_put(&f, "{}", NOW_MS).await.unwrap();
+    store.feed_put(&g, "{}", NOW_MS).await.unwrap();
+    let d = DeviceId::new_random();
+    let at = |p: u8, ms: i64| NewOutboxEvent { at_ms: ms, ..ev(&f, Some(0), p) };
+    for (space, n, e) in [
+        (s, 1, vec![at(1, NOW_MS), ev(&g, Some(0), 9)]),
+        (s2, 1, vec![at(2, NOW_MS)]),
+        (s, 2, vec![at(3, NOW_MS + 100)]),
+        (s2, 2, vec![at(4, NOW_MS + 100)]),
+    ] {
+        let b = CommitBatch {
+            entries: vec![BatchEntry::Accept(change(d, n, vec![]))],
+            outbox: e,
+            ..CommitBatch::default()
+        };
+        commit(store, t, space, b).await.unwrap();
+    }
+    let all = pending(store, &f).await;
+    let pos: Vec<OutboxPos> = all.iter().map(|e| e.pos).collect();
+    let theirs = pending(store, &g).await[0].pos;
+    // Deliver everything, then 4 goes dead.
+    let fr = &f;
+    let deliver = |n: usize| async move {
+        let leased = store.outbox_lease(fr, NOW_MS + 2000, 1000, 100).await.unwrap();
+        assert_eq!(leased.len(), n, "{leased:?}");
+        let p: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
+        store.outbox_ack(fr, &p, NOW_MS + 2000).await.unwrap();
+        payloads(&leased)
+    };
+    let leased = store.outbox_lease(&f, NOW_MS + 1000, 1000, 100).await.unwrap();
+    store.outbox_ack(&f, &pos[..3], NOW_MS + 1000).await.unwrap();
+    assert_eq!(store.outbox_fail(&f, &[leased[3].pos], None, "gone", NOW_MS + 1000).await.unwrap(), 1);
+    let redo = |p: OutboxPick| async move { store.outbox_redo(fr, &p, NOW_MS + 2000).await.unwrap() };
+
+    // Listed dead letters only: 1 is delivered, not dead; nothing listed, nothing queued.
+    let listed = OutboxPick { events: Some(vec![pos[3], pos[0]]), limit: 10, ..OutboxPick::default() };
+    assert_eq!(redo(listed).await, vec![pos[3]]);
+    assert_eq!(redo(OutboxPick { events: Some(vec![]), limit: 10, ..OutboxPick::default() }).await, vec![]);
+    let again = pending(store, &f).await;
+    assert_eq!((payloads(&again), again[0].attempts), (vec![4], 0));
+    assert_eq!(deliver(1).await, vec![4]);
+
+    // A replay up to a position, and from a time.
+    let replay = |after: OutboxPos, until, since_ms, limit| OutboxPick {
+        delivered: true,
+        after,
+        until,
+        since_ms,
+        limit,
+        ..OutboxPick::default()
+    };
+    assert_eq!(redo(replay(OutboxPos::ZERO, Some(pos[1]), None, 10)).await, vec![pos[0], pos[1]]);
+    assert_eq!(deliver(2).await, vec![1, 2]);
+    assert_eq!(redo(replay(OutboxPos::ZERO, None, Some(NOW_MS + 100), 10)).await, vec![pos[2], pos[3]]);
+    assert_eq!(deliver(2).await, vec![3, 4]);
+    // A page at a time, after a position; pending events aren't touched.
+    assert_eq!(redo(replay(pos[0], None, None, 1)).await, vec![pos[1]]);
+    assert_eq!(redo(replay(pos[0], None, None, 1)).await, vec![pos[2]]);
+    assert_eq!(redo(replay(pos[2], None, None, 0)).await, vec![]);
+    assert_eq!(deliver(2).await, vec![2, 3]);
+    // Another feed's events can't be queued through this one.
+    let mut cross = replay(OutboxPos::ZERO, None, None, 10);
+    cross.events = Some(vec![theirs]);
+    assert_eq!(redo(cross).await, vec![]);
+
+    // A replayed event goes before the later pending ones of its space.
+    let b = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 3, vec![]))],
+        outbox: vec![ev(&f, Some(0), 5)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, b).await.unwrap();
+    assert_eq!(redo(replay(OutboxPos::ZERO, Some(pos[0]), None, 10)).await, vec![pos[0]]);
+    assert_eq!(deliver(2).await, vec![1, 5]);
+
+    // Dead letters are discarded, listed or all; delivered ones and other feeds' are left alone.
+    let leased = {
+        redo(replay(OutboxPos::ZERO, Some(pos[1]), None, 10)).await;
+        store.outbox_lease(&f, NOW_MS + 3000, 1000, 100).await.unwrap()
+    };
+    let p: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
+    assert_eq!(store.outbox_fail(&f, &p, None, "gone", NOW_MS + 3000).await.unwrap(), 2);
+    store
+        .outbox_fail(&g, &[store.outbox_lease(&g, NOW_MS, 1000, 1).await.unwrap()[0].pos], None, "x", NOW_MS)
+        .await
+        .unwrap();
+    assert_eq!(store.outbox_discard(&f, Some(&[pos[0], pos[2], theirs])).await.unwrap(), 1);
+    assert_eq!(store.outbox_discard(&f, Some(&[])).await.unwrap(), 0);
+    assert_eq!(store.outbox_discard(&f, None).await.unwrap(), 1);
+    let st = store.outbox_stats().await.unwrap();
+    let mine = st.iter().find(|x| x.feed == f).unwrap();
+    assert_eq!((mine.pending, mine.delivered, mine.dead), (0, 3, 0));
+    assert_eq!(st.iter().find(|x| x.feed == g).unwrap().dead, 1, "another feed's dead letter stays");
+    assert!(store.feed_delete(&f).await.unwrap() && store.feed_delete(&g).await.unwrap());
 }
 
 /// Feeds register, list and go; leases hand out due events in order, one space's events to one holder at a time;

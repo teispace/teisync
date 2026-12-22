@@ -25,12 +25,12 @@ use teisync_storage::{
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
     LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -3572,6 +3572,52 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        if pick.limit == 0 || pick.events.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let (feed, pick) = (feed.0.clone(), pick.clone());
+        call(&self.writer, move |conn| {
+            let listed = pick.events.as_deref().map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+            let sql = format!(
+                "SELECT id FROM outbox WHERE feed = ?1 AND (state = 2 OR (?2 AND state = 1)) AND id > ?3
+                   AND (?4 IS NULL OR id <= ?4) AND (?5 IS NULL OR created_ms >= ?5){listed} ORDER BY id LIMIT ?6"
+            );
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let until = pick.until.map(|u| u.0 as i64);
+            let ids: Vec<i64> = tx
+                .prepare(&sql)
+                .db()?
+                .query_map(params![feed, pick.delivered, pick.after.0 as i64, until, pick.since_ms, pick.limit], |r| {
+                    r.get(0)
+                })
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            for id in &ids {
+                tx.prepare_cached(
+                    "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?2, done_ms = NULL WHERE id = ?1",
+                )
+                .db()?
+                .execute(params![id, now_ms])
+                .db()?;
+            }
+            tx.commit().db()?;
+            Ok(ids.into_iter().map(|i| OutboxPos(i as u64)).collect())
+        })
+        .await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        let feed = feed.0.clone();
+        let listed = events.map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+        call(&self.writer, move |conn| {
+            let sql = format!("DELETE FROM outbox WHERE feed = ?1 AND state = 2{listed}");
+            Ok(conn.execute(&sql, params![feed]).db()? as u64)
         })
         .await
     }

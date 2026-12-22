@@ -737,6 +737,32 @@ pub struct StoredFeed {
     pub updated_ms: i64,
 }
 
+/// Which finished events of a feed to queue again ([`SyncStore::outbox_redo`](crate::SyncStore::outbox_redo)):
+/// its dead letters, and with `delivered` its delivered events too (a replay), positioned after `after` and up to
+/// `until`, created at or after `since_ms`, and, when `events` is given, only those; at most `limit`, in position
+/// order.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct OutboxPick {
+    /// Delivered events as well as dead ones.
+    pub delivered: bool,
+    /// Only these positions.
+    pub events: Option<Vec<OutboxPos>>,
+    /// Positions after this one.
+    pub after: OutboxPos,
+    /// Positions up to this one, inclusive.
+    pub until: Option<OutboxPos>,
+    /// Events created at or after this time, in Unix milliseconds.
+    pub since_ms: Option<i64>,
+    /// The most events queued.
+    pub limit: u32,
+}
+
+/// Positions as SQL integer literals, comma-separated, for an `IN (…)` list (backends build their own SQL from it;
+/// numbers can't inject anything).
+pub fn outbox_ids(events: &[OutboxPos]) -> String {
+    events.iter().map(|p| p.0.to_string()).collect::<Vec<_>>().join(",")
+}
+
 /// How many events a feed holds in each state.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct FeedStats {

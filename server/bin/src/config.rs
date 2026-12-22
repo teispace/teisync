@@ -361,6 +361,9 @@ pub(crate) struct FeedConfig {
     pub kinds: Vec<String>,
     #[serde(default)]
     pub space_kinds: Vec<String>,
+    /// Only events about these spaces (ids); empty: all.
+    #[serde(default)]
+    pub spaces: Vec<String>,
     #[serde(default)]
     pub collections: Vec<String>,
     #[serde(default)]
@@ -395,6 +398,7 @@ impl FeedConfig {
             tenant: self.tenant.clone(),
             kinds: self.kinds.clone(),
             space_kinds: self.space_kinds.clone(),
+            spaces: self.spaces.clone(),
             collections: self.collections.clone(),
             values: self.values.clone(),
             max_pending: self.max_pending,
@@ -1843,6 +1847,7 @@ mod tests {
             "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nurl = \"https://x\"",
             "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"sixteen-bytes-or-more\"\nold_secret = \"short\"",
             "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nteisync_signature = false",
+            "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nspaces = [\"not-a-space-id\"]",
         ] {
             let c: EventsConfig = toml::from_str(bad).unwrap();
             assert!(c.check().is_err(), "{bad}");

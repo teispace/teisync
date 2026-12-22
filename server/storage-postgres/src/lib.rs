@@ -28,12 +28,12 @@ use teisync_storage::{
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
     LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -3845,6 +3845,48 @@ impl SyncStore for PgStore {
                 .execute(
                     "UPDATE outbox SET state = 0, attempts = 0, next_ms = $2, done_ms = NULL WHERE feed = $1 AND state = 2",
                     &[&feed.0, &now_ms],
+                )
+                .await
+                .pg()
+        })
+        .await
+    }
+
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        if pick.limit == 0 || pick.events.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let ids: Option<Vec<i64>> = pick.events.as_ref().map(|e| e.iter().map(|p| p.0 as i64).collect());
+        let (after, until) = (pick.after.0 as i64, pick.until.map(|u| u.0 as i64));
+        retried("outbox_redo", || async {
+            let client = self.client().await?;
+            let rows = client
+                .query(
+                    "UPDATE outbox SET state = 0, attempts = 0, next_ms = $2, done_ms = NULL WHERE id IN (
+                       SELECT id FROM outbox WHERE feed = $1 AND (state = 2 OR ($3 AND state = 1)) AND id > $4
+                         AND ($5::bigint IS NULL OR id <= $5) AND ($6::bigint IS NULL OR created_ms >= $6)
+                         AND ($7::bigint[] IS NULL OR id = ANY($7)) ORDER BY id LIMIT $8 FOR UPDATE)
+                     RETURNING id",
+                    &[&feed.0, &now_ms, &pick.delivered, &after, &until, &pick.since_ms, &ids, &i64::from(pick.limit)],
+                )
+                .await
+                .pg()?;
+            let mut out =
+                rows.iter().map(|r| get::<i64>(r, 0).map(|i| OutboxPos(i as u64))).collect::<Result<Vec<_>, _>>()?;
+            out.sort_unstable();
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        let ids: Option<Vec<i64>> = events.map(|e| e.iter().map(|p| p.0 as i64).collect());
+        retried("outbox_discard", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "DELETE FROM outbox WHERE feed = $1 AND state = 2 AND ($2::bigint[] IS NULL OR id = ANY($2))",
+                    &[&feed.0, &ids],
                 )
                 .await
                 .pg()

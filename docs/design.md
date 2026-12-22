@@ -1801,7 +1801,7 @@ from **events**, so it can notify, index, moderate, count and audit.
   nothing new.
 - **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
   storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
-  space kinds and collections. Each feed gets its own row per event it takes, with its own delivery state
+  space kinds, spaces (ids; up to 100) and collections. A space or space-kind filter leaves out events about no space. Each feed gets its own row per event it takes, with its own delivery state
   (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
 - **Content.** Each event is JSON: a unique `id` (UUIDv7, the same across feeds; consumers de-duplicate by it),
   `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
@@ -1833,7 +1833,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   `space.deleted`.
 - **Storage contract.** `create_space_with`, `device_register`, `device_revoke`, `space_delete`, `blob_attach`,
   `blob_release`, `blob_purge`, key appends and commits take the events to write. `outbox_lease`, `outbox_ack`, `outbox_fail` (retry at a time, or dead),
-  `outbox_requeue`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
+  `outbox_requeue`, `outbox_redo` (dead letters by position, or a replay of delivered ones too, by position range and
+  time, a page at a time), `outbox_discard`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
   `feeds` keep the registry. Every backend runs the same conformance cases, including concurrent leases.
 - **Webhooks.** Every node runs an event worker. For each webhook feed it leases up to `batch` due events, posts
   them as `{"events": [...]}` (each with its `seq`) and acknowledges them on a 2xx. The post carries
@@ -1883,9 +1884,19 @@ from **events**, so it can notify, index, moderate, count and audit.
     the same way the worker does (one space's in order, never to two consumers at once); events not acknowledged
     within the lease come again with `attempts` raised.
 
-  Either way delivery is at least once and `id` de-duplicates. `GET {name}?state=dead` (or `delivered`) lists a
-  feed's dead letters with their `last_error`, and `POST {name}/redeliver` makes them pending again. Feed changes
-  and redeliveries are in the audit log (without secrets); reads and acknowledgements are delivery and aren't.
+  Either way delivery is at least once and `id` de-duplicates. **Dead letters** (an API; there is no UI): `GET
+  {name}?state=dead` (or `delivered`) lists a feed's dead letters with their `pos` and `last_error`; `POST
+  {name}/redeliver` makes them all pending again, or with `{"events": [pos, …]}` the listed ones; `POST
+  {name}/discard {"events": [pos, …]}` (or `{"all": true}`) deletes them. **Replay** (webhook and pull feeds alike):
+  `POST {name}/replay {"after"?, "until"?, "since_ms"?, "limit"?}` makes the feed's delivered events and dead letters
+  positioned after `after`, up to `until` and created at or after `since_ms` (an event's `at_ms`) pending again, with
+  no attempts, in position order: at most `limit` (10,000) and never more than the feed's free room (`max_pending`
+  less what is pending; a full feed answers 409), so a replay can't drop new events or hold up writes; `next` says
+  where to go on. Only what retention still keeps can be replayed. A webhook receiver knows its events' `at_ms`;
+  positions show in the admin listing and the pull API (webhook posts leave them out: they count the whole server's
+  events). Each space's events are still delivered in position order, so a replayed one goes before that space's
+  later pending ones. Feed changes, redeliveries, discards and replays are in the audit log (without secrets); reads
+  and acknowledgements are delivery and aren't.
 - **Configuration.** `[events]` holds the worker's settings and `[[events.feeds]]` the feeds (the secret inline or
   from `secret_env`). At start the server writes them to storage marked `origin = "config"` and removes config
   feeds no longer listed, with their events.
@@ -2658,3 +2669,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
 | 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` (the deprecated `teisync-signature` keeps one, the current secret's); generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |
+| 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |

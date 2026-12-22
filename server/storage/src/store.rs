@@ -16,10 +16,10 @@ use crate::types::{
     BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
     ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage,
     KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
-    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
+    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
     SupportChange, SupportRequest,
 };
 
@@ -1161,6 +1161,23 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Queues every dead event of `feed` again, due at `now_ms` with no attempts; returns how many.
     fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Queues the finished events of `feed` that `pick` names again (dead letters, or a replay of delivered ones
+    /// too), due at `now_ms` with no attempts; returns their positions, in order. Each space's events are still
+    /// leased in position order, so a replayed event goes before the later pending ones of its space.
+    fn outbox_redo(
+        &self,
+        feed: &FeedId,
+        pick: &OutboxPick,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<OutboxPos>, StoreError>> + Send;
+
+    /// Deletes dead events of `feed`: the listed ones, or with `None` every one; returns how many went.
+    fn outbox_discard(
+        &self,
+        feed: &FeedId,
+        events: Option<&[OutboxPos]>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Deletes up to `limit` events of `feed` delivered before `delivered_before_ms` or given up on before
     /// `dead_before_ms`; returns how many went.

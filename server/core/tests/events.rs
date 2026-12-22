@@ -180,6 +180,11 @@ async fn readable_changes_emit_record_events_with_the_values_feeds_ask_for() {
         Member { account: bob, role: ROLE_READER, state: MemberState::Active },
     ];
     let space = w.space(SpaceMode::Readable, "team", members).await;
+    w.feeds(&[
+        ("this-space", spec(|s| s.spaces = vec![space.to_string()])),
+        ("another-space", spec(|s| s.spaces = vec![SpaceId::new_v7(NOW).to_string()])),
+    ])
+    .await;
     let mut dev = w.device();
     let session = w.hello(alice, &dev).await;
 
@@ -232,6 +237,8 @@ async fn readable_changes_emit_record_events_with_the_values_feeds_ask_for() {
     assert_eq!(kinds(&w.events_of("prefs").await), vec!["entry.changed"]);
     assert_eq!(w.events_of("chats").await, Vec::<Json>::new());
     assert_eq!(w.events_of("elsewhere").await, Vec::<Json>::new());
+    assert_eq!(w.events_of("this-space").await, all, "a feed of one space takes its events");
+    assert_eq!(w.events_of("another-space").await, Vec::<Json>::new());
 
     // A refused change and a retried one emit nothing; values too large for an event are left out.
     let mut reader = w.device();
@@ -404,6 +411,9 @@ fn feed_definitions_are_checked() {
     assert!(FeedSpec { kind: Pull, url: Some("https://x".into()), ..FeedSpec::default() }.validate().is_err());
     assert!(FeedSpec { kind: Pull, tenant: Some("nope".into()), ..FeedSpec::default() }.validate().is_err());
     assert!(FeedSpec { kind: Pull, kinds: vec![String::new()], ..FeedSpec::default() }.validate().is_err());
+    assert!(FeedSpec { kind: Pull, spaces: vec!["not-a-space".into()], ..FeedSpec::default() }.validate().is_err());
+    let one = FeedSpec { kind: Pull, spaces: vec![SpaceId::new_v7(NOW).to_string()], ..FeedSpec::default() };
+    assert!(one.validate().is_ok());
     assert!(teisync_server_core::events::valid_feed_name("search-index_1.v2"));
     for bad in ["", "has space", "slash/", &"x".repeat(65)] {
         assert!(!teisync_server_core::events::valid_feed_name(bad), "{bad}");

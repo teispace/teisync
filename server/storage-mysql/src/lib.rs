@@ -32,12 +32,12 @@ use teisync_storage::{
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
     LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -3883,6 +3883,63 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
+            Ok(c.affected_rows())
+        })
+        .await
+    }
+
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        if pick.limit == 0 || pick.events.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let listed = pick.events.as_deref().map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+        let select = format!(
+            "SELECT id FROM outbox WHERE feed = ? AND (state = 2 OR (? AND state = 1)) AND id > ?
+               AND (? IS NULL OR id <= ?) AND (? IS NULL OR created_ms >= ?){listed} ORDER BY id LIMIT ? FOR UPDATE"
+        );
+        let until = pick.until.map(|u| u.0 as i64);
+        retried("outbox_redo", || async {
+            let mut tx = self.write_tx().await?;
+            let p = vec![
+                Value::from(feed.0.as_str()),
+                Value::from(pick.delivered),
+                u(pick.after.0),
+                Value::from(until),
+                Value::from(until),
+                Value::from(pick.since_ms),
+                Value::from(pick.since_ms),
+                int(pick.limit),
+            ];
+            let ids: Vec<i64> = tx.exec(select.as_str(), p).await.my()?;
+            if !ids.is_empty() {
+                let marks = vec!["?"; ids.len()].join(",");
+                let mut p = vec![int(now_ms)];
+                p.extend(ids.iter().map(|i| int(*i)));
+                tx.exec_drop(
+                    format!(
+                        "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?, done_ms = NULL WHERE id IN ({marks})"
+                    ),
+                    p,
+                )
+                .await
+                .my()?;
+            }
+            tx.commit().await.my()?;
+            Ok(ids.into_iter().map(|i| OutboxPos(i as u64)).collect())
+        })
+        .await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        if events.is_some_and(<[OutboxPos]>::is_empty) {
+            return Ok(0);
+        }
+        let listed = events.map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+        retried("outbox_discard", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(format!("DELETE FROM outbox WHERE feed = ? AND state = 2{listed}"), (feed.0.as_str(),))
+                .await
+                .my()?;
             Ok(c.affected_rows())
         })
         .await
