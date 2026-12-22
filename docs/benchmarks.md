@@ -25,6 +25,11 @@ the table below is generated from that file.
 
 <!-- budgets:end -->
 
+Optional features stay out of the measured libraries. Image variants made on the device (`teisync-jni`'s and
+`teisync-capi`'s `variants`, design §9) add 688,000 bytes to `libteisync_jni.so` (arm64-v8a, `release-small`, SQLite3
+Multiple Ciphers: 7,255,640 → 7,943,640) and 358,555 bytes compressed (gzip -9: 3,976,799 → 4,335,354), past the 4 MB
+budget, so an app that turns them on spends that on its own size (measured 2026-12-22, NDK 30).
+
 A `teisync-bench` test fails when this table and `budgets.toml` disagree, so the table can't drift. The job summary
 of every `budgets` run shows what it measured against the baselines.
 

@@ -209,3 +209,117 @@ async fn upload_policies_refuse_on_the_device_and_name_the_field_to_the_server()
     drop((a, b));
     drop(server);
 }
+
+const VARIANTS_SCHEMA: &str = r#"
+version = 1
+[collections.post]
+id = 1
+[collections.post.fields]
+photo = { tag = 1, type = "blob", variants = { thumb = { max = 64, format = "webp" } } }
+cover = { tag = 2, type = "blob", upload = "direct", variants = { thumb = { max = 32 } } }
+"#;
+
+/// A `width` x `height` PNG.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba([x as u8, y as u8, 200, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_shows_thumbnails_without_downloading_the_originals() {
+    let server = common::start(VARIANTS_SCHEMA).await;
+    let (addr, dir) = (server.addr.clone(), server.dir.clone());
+    let user = format!("user-{}", uuid::Uuid::new_v4());
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"posts","mode":"readable","members":[{{"subject":"{user}","role":1}}]}}"#
+    );
+    let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{body}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let schema = Arc::new(Schema::from_toml(VARIANTS_SCHEMA).unwrap());
+    let url = format!("ws://{addr}/v1/sync");
+    let open = |name: &str| {
+        let files = FilesConfig { url: format!("http://{addr}"), dir: dir.join(name) };
+        Client::open(Config::new(schema.clone()).token(token(&user)).files(files), WsTransport::new(&url)).unwrap()
+    };
+    let (a, b) = (open("a-files"), open("b-files"));
+    for c in [&a, &b] {
+        c.start();
+        tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // The device makes each variant as its own file, in the original's mode: sealed for the photo, direct for the
+    // cover.
+    let photo = a.attach_field(space, "post", "photo", &png(300, 200), "image/png", Some("p.png".into())).unwrap();
+    let path = dir.join("cover.png");
+    std::fs::write(&path, png(100, 400)).unwrap();
+    let cover = a.attach_field_path(space, "post", "cover", &path, "image/png", None).unwrap();
+    let info = a.file_info(&photo).unwrap();
+    assert_eq!(
+        (info.dims, info.variants.clone(), info.mode),
+        (Some((300, 200)), vec!["thumb".into()], Some(FileMode::Sealed))
+    );
+    assert_eq!(a.file_info(&cover).unwrap().mode, Some(FileMode::Direct));
+    let refs = |v: &Value| {
+        let Value::Blob(b) = v else { panic!("not a file") };
+        teisync_blobs::BlobRef::from_bytes(b).unwrap()
+    };
+    let thumb_of = |v: &Value| Value::Blob(refs(v).variants["thumb"].to_bytes().unwrap());
+    let (photo_thumb, cover_thumb) = (thumb_of(&photo), thumb_of(&cover));
+    assert_eq!(refs(&cover).variants["thumb"].mode(), teisync_blobs::Mode::Direct);
+    let (rec, _) = a.write(space, |w| w.create("post", [("photo", photo.clone()), ("cover", cover.clone())])).unwrap();
+    until("the uploads", || {
+        [&photo, &photo_thumb, &cover, &cover_thumb]
+            .iter()
+            .all(|v| a.upload_state(v).unwrap() == Some(UploadState::Done))
+    })
+    .await;
+
+    // Another device lists the post and shows its thumbnails: only the thumbnails come down.
+    let mut row = None;
+    until("the post on b", || {
+        row = b.read(|s| s.get(space, "post", rec)).unwrap();
+        row.is_some()
+    })
+    .await;
+    let row = row.unwrap();
+    let (listed_photo, listed_cover) = (row.get("photo"), row.get("cover"));
+    let thumb = b.fetch_variant(&listed_photo, "thumb").await.unwrap().unwrap();
+    let img = image::load_from_memory(&thumb).unwrap();
+    assert_eq!((img.width(), img.height()), (64, 43));
+    let thumb = b.fetch_variant(&listed_cover, "thumb").await.unwrap().unwrap();
+    let img = image::load_from_memory_with_format(&thumb, image::ImageFormat::Jpeg).unwrap();
+    assert_eq!((img.width(), img.height()), (8, 32));
+    assert_eq!(b.fetch_variant(&listed_photo, "preview").await.unwrap(), None, "no such variant");
+    let cache = dir.join("b-files").join("cache");
+    let cached = |v: &Value| cache.join(refs(v).blob_id.to_hex()).exists();
+    assert!(cached(&photo_thumb) && cached(&cover_thumb), "the thumbnails are cached");
+    assert!(!cached(&photo) && !cached(&cover), "the originals never came down");
+    let dest = dir.join("thumb.webp");
+    assert!(b.fetch_variant_to_path(&listed_photo, "thumb", &dest).await.unwrap());
+    assert!(!b.fetch_variant_to_path(&listed_photo, "preview", &dir.join("none")).await.unwrap());
+
+    // Releasing the photo releases its thumbnail too: the account keeps only the cover and its thumbnail.
+    let held = |v: &Value| refs(v).size;
+    let left = held(&cover) + held(&cover_thumb);
+    a.write(space, |w| w.set("post", rec, "photo", Value::Null)).unwrap();
+    a.release_file(space, &photo).unwrap();
+    let mut freed = false;
+    for _ in 0..250 {
+        if a.file_usage(Some(space)).await.unwrap().account_bytes == left {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(freed, "the photo and its thumbnail were released");
+
+    drop((a, b));
+    drop(server);
+}

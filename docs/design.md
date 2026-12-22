@@ -232,7 +232,7 @@ tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
-file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"], max_bytes = 26214400, types = ["image/*", "application/pdf"] }  # upload policy (§9)
+file     = { tag = 7, type = "blob", upload = "sealed", variants = { thumb = { max = 256, format = "webp" } }, max_bytes = 26214400, types = ["image/*", "application/pdf"] }  # variants and upload policy (§9)
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
@@ -2230,8 +2230,24 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   sealed record puts a file in, so a device that names a looser field than the record's gets that field's limits,
   never more than the schema allows anywhere; and `types` bind the type a device declares, not the bytes. Tightening
   a policy needs care in schema evolution (`field_file_policy_tightened`).
-- **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
-  local decrypting source.
+- **Variants** (thumbnails, previews): a blob field names them, `variants = { thumb = { max = 256, format = "webp" } }`
+  (longest side 16–4096 pixels, never scaled up; `jpeg` (the default, quality 80), `png` or lossless `webp`); the
+  older `variants = ["thumb_256"]` names variants something else makes. When a file is attached for the field
+  (`attach_field`), the device decodes it if it is an image (at most 64 MiB, sides up to 16384 pixels, 256 MiB per
+  decode; anything else gets no variants and attaches as it is), makes each variant and attaches it as its own file
+  in the original's mode (a sealed original gets sealed variants, a direct one direct variants), under the field's
+  upload policy, and records them in the reference's `variants` map (with `dims`), so they sync with the record.
+  `file_info` reads a reference (size, type, name, pixel size, variant names, mode) without the network, and
+  `fetch_variant` / `fetch_variant_to_path` fetch one variant without the original: a list shows thumbnails
+  without downloading originals. Releasing a file releases its variants. Devices make variants for direct files
+  too: the sync server never decodes images, which keeps a large parser of untrusted input and its CPU off the
+  nodes, and an app that wants server-side transcodes gets `file.added` and does them in its backend. Making
+  variants needs the SDK's `variants` feature (the pure-Rust `image` crate, JPEG, PNG and WebP); it adds about
+  0.34 MiB compressed to the Android library, past the 4 MB budget, so the mobile libraries build without it and an
+  app turns it on (`teisync-capi`'s or `teisync-jni`'s `variants`) when it needs thumbnails made on the device;
+  without it the field's other files attach and read the same, with no variants. Video posters wait: decoding video
+  needs the platform's codecs (AVFoundation, MediaCodec), so they need a host API to hand the poster in. Sealed
+  video plays through a local decrypting source.
 - **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
   account that committed a file pays; the app's backend sets an account its own quota from its plan). A released
   file stops counting at once. Past a quota, an upload or commit gets `507` with kind `quota`; files already stored
@@ -2787,3 +2803,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §14.2 B7: the sync inspector: `GET /v1/admin/inspect` (an account's devices, connections on every node, spaces with head against each device's position, recent refusals, push results, limits, timers, API keys and support requests, and a checklist per device naming the cause) and a static page at `/v1/admin/inspector`; per-node memory merged over the bus; redacted by the classes of the security model §6.9 | Operators debugging "my phone doesn't sync" without private values (#194) |
 | 2026-12-22 | §5, §7.3: the rules policy of private spaces (#166 part 3): `KeyPayload::Policy` (new wire tag 6, admin-signed, per epoch: collections blinded under the epoch with the roles that may write them, a policy `version` and the minimum rules version `min_rules`), storage key kind 6, `key_event_last` and `KeyBatch::policy_after` (all three backends); the server refuses a sealed change whose header collection the epoch's policy keeps from the author's role, and holds back sealed changes from a session older than `min_rules` (`upgrade_required`, retryable); devices take a policy only from an admin, never lower, refuse to seal or open below `min_rules` (`PrivateState::NeedsUpdate`, client proto value 7) and refuse a header whose collection isn't the first op's; admins' devices sign policies on their own, and with their own rotations; schema `min_rules` per space kind. A non-admin's rotation leaves the new epoch on `write_roles` at the server until an admin's device signs its policy | The server enforces what it can see of the rules in private spaces, and the rules can't be downgraded (#166) |
 | 2026-12-22 | §5, §9: upload policies per blob field (#176 part 1): `max_bytes` and `types`, checked on the device (`attach_field`, `Error::File`) and by the files API (`field`, `media_type` and `forms` on upload requests, `field` and `media_type` on commits; `413`/`415`); upload URLs bind size and `Content-Type` (S3 POST policies for devices that send forms, `[files] upload = "put"` and R2 endpoints get PUTs; the `fs` store's signed `t`); the commit checks stored bytes and deletes those no field could take; requests without a known field get the schema's loosest policy; `_ts_blob.field`, `_ts_blob.media_type`; C ABI `AttachRequest`/`AttachPathRequest` `collection` (6) and `field` (7) | Direct uploads need size and type limits enforced by the store, not only the app |
+| 2026-12-22 | §5, §9: variants made on the device (#176 part 3): `variants = { name = { max, format } }` on blob fields (`Field::variant_specs`); attached for a field, an image gets each variant as its own file in the original's mode, recorded in `BlobRef.variants` with `dims`; `file_info`, `fetch_variant`, `fetch_variant_to_path` (C ABI 340–342, `FileMode` `EXTERNAL` = 4); releasing a file releases its variants; the SDK's `variants` feature (`image`: JPEG, PNG, WebP) is off in the mobile libraries (+0.34 MiB compressed on Android arm64); video posters deferred | Lists need thumbnails without downloading originals; the server never decodes images |

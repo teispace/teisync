@@ -70,6 +70,8 @@ mod support;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
 mod transport;
+#[cfg(feature = "files")]
+mod variants;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -80,7 +82,7 @@ pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 #[cfg(feature = "export")]
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
-pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
+pub use files::{FileInfo, FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
 pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
@@ -1847,6 +1849,37 @@ impl Client {
     pub async fn fetch_to_path(&self, value: &Value, dest: &std::path::Path) -> Result<(), Error> {
         let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
         self.files()?.fetch_to_path(b, dest).await
+    }
+
+    /// What a file reference (a `blob` field's value) says about its file: size, media type, name, pixel size, length,
+    /// the names of its variants and how it is stored. Read on this device; needs neither the network nor files on.
+    #[cfg(feature = "files")]
+    pub fn file_info(&self, value: &Value) -> Result<FileInfo, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        FileInfo::of(b)
+    }
+
+    /// The bytes of a file's variant `name` (a thumbnail, a preview), fetched on their own: a list shows thumbnails
+    /// without downloading the originals. From this device when staged or cached, else downloaded and checked;
+    /// `None` when the file has no such variant (made by an app without them, or an image this device couldn't
+    /// decode).
+    #[cfg(feature = "files")]
+    pub async fn fetch_variant(&self, value: &Value, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.fetch_variant(b, name).await
+    }
+
+    /// Writes a file's variant `name` to `dest` like [`Client::fetch_to_path`]; `false` (and nothing written) when the
+    /// file has no such variant.
+    #[cfg(feature = "files")]
+    pub async fn fetch_variant_to_path(
+        &self,
+        value: &Value,
+        name: &str,
+        dest: &std::path::Path,
+    ) -> Result<bool, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.fetch_variant_to_path(b, name, dest).await
     }
 
     /// Says that `space` no longer needs a file (a `blob` field's value): call it when a record holding the file is

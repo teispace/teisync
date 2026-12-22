@@ -23,6 +23,9 @@ import com.teispace.teisync.proto.client.v1.DevicesReply
 import com.teispace.teisync.proto.client.v1.DropLiveShareReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
+import com.teispace.teisync.proto.client.v1.FetchVariantReply
+import com.teispace.teisync.proto.client.v1.FetchVariantToPathReply
+import com.teispace.teisync.proto.client.v1.FileInfoReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
 import com.teispace.teisync.proto.client.v1.FrankingCommitmentReply
 import com.teispace.teisync.proto.client.v1.FrankingOpeningKeyReply
@@ -91,6 +94,9 @@ import com.teispace.teisync.proto.client.v1.dropLiveShareRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
+import com.teispace.teisync.proto.client.v1.fetchVariantRequest
+import com.teispace.teisync.proto.client.v1.fetchVariantToPathRequest
+import com.teispace.teisync.proto.client.v1.fileInfoRequest
 import com.teispace.teisync.proto.client.v1.fileUsageRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
 import com.teispace.teisync.proto.client.v1.frankingCommitmentRequest
@@ -1285,6 +1291,39 @@ public class TeisyncClient(
             if (name != null) this.name = name
         }
         return AttachReply.parseFrom(call(Method.METHOD_ATTACH_PATH, request)).value
+    }
+
+    /**
+     * What a file reference (a `blob` field's value) says about its file: size, media type, name, pixel size, length,
+     * the names of its variants and how it is stored. Local; needs no `files`.
+     */
+    public suspend fun fileInfo(value: Value): FileInfoReply =
+        FileInfoReply.parseFrom(call(Method.METHOD_FILE_INFO, fileInfoRequest { this.value = value }))
+
+    /**
+     * The bytes of a file's variant [name] (a thumbnail, a preview), fetched without the original: a list shows
+     * thumbnails without downloading originals. Null when the file has no such variant. Needs `files` at open.
+     */
+    public suspend fun fetchVariant(value: Value, name: String): ByteString? {
+        val request = fetchVariantRequest {
+            this.value = value
+            this.name = name
+        }
+        val reply = FetchVariantReply.parseFrom(call(Method.METHOD_FETCH_VARIANT, request))
+        return if (reply.hasData()) reply.data else null
+    }
+
+    /**
+     * Writes a file's variant [name] to [path] like [fetchToPath]; false (and nothing written) when the file has no
+     * such variant. Needs `files` at open.
+     */
+    public suspend fun fetchVariantToPath(value: Value, name: String, path: String): Boolean {
+        val request = fetchVariantToPathRequest {
+            this.value = value
+            this.name = name
+            this.path = path
+        }
+        return FetchVariantToPathReply.parseFrom(call(Method.METHOD_FETCH_VARIANT_TO_PATH, request)).found
     }
 
     /** A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked. */

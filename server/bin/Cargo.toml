@@ -68,7 +68,9 @@ teisync-client.workspace = true
 teisync-client-proto.workspace = true
 teisync-merge.workspace = true
 teisync-wire.workspace = true
-teisync.workspace = true
+# Variants made on the device (tests/files.rs), and images to make them from.
+teisync = { workspace = true, features = ["variants"] }
+image = { workspace = true, features = ["png", "jpeg", "webp"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process", "test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 uuid.workspace = true

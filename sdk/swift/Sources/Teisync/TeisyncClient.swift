@@ -15,6 +15,7 @@ public typealias ChangesItem = Teisync_Client_V1_ChangesItem
 public typealias Value = Teisync_Sync_V1_ValueMsg
 public typealias MutationCall = Teisync_Client_V1_MutationCall
 public typealias Window = Teisync_Client_V1_Window
+public typealias FileInfo = Teisync_Client_V1_FileInfoReply
 public typealias KvEntry = Teisync_Client_V1_KvEntry
 public typealias FileMode = Teisync_Client_V1_FileMode
 public typealias UploadState = Teisync_Client_V1_UploadState
@@ -717,6 +718,35 @@ public final class TeisyncClient: @unchecked Sendable {
         if let name { req.name = name }
         let reply: Teisync_Client_V1_AttachReply = try await call(.attach, req)
         return reply.value
+    }
+
+    /// What a file reference (a `blob` field's value) says about its file: size, media type, name, pixel size
+    /// (`hasWidth`), length, the names of its variants and how it is stored. Local; needs no `files`.
+    public func fileInfo(_ value: Value) async throws -> FileInfo {
+        var req = Teisync_Client_V1_FileInfoRequest()
+        req.value = value
+        return try await call(.fileInfo, req)
+    }
+
+    /// The bytes of a file's variant `name` (a thumbnail, a preview), fetched without the original: a list shows
+    /// thumbnails without downloading originals. nil when the file has no such variant. Needs `files` at open.
+    public func fetchVariant(_ value: Value, name: String) async throws -> Data? {
+        var req = Teisync_Client_V1_FetchVariantRequest()
+        req.value = value
+        req.name = name
+        let reply: Teisync_Client_V1_FetchVariantReply = try await call(.fetchVariant, req)
+        return reply.hasData ? reply.data : nil
+    }
+
+    /// Writes a file's variant `name` to `path` like `fetch(_:to:)`; false (and nothing written) when the file has
+    /// no such variant. Needs `files` at open.
+    public func fetchVariant(_ value: Value, name: String, to path: String) async throws -> Bool {
+        var req = Teisync_Client_V1_FetchVariantToPathRequest()
+        req.value = value
+        req.name = name
+        req.path = path
+        let reply: Teisync_Client_V1_FetchVariantToPathReply = try await call(.fetchVariantToPath, req)
+        return reply.found
     }
 
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.

@@ -31,7 +31,7 @@ pub mod visibility;
 pub use files::{FilePolicy, FileRefusal};
 pub use model::{
     Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
-    UploadMode,
+    UploadMode, VariantFormat, VariantSpec,
 };
 pub use parse::SchemaError;
 pub use permits::{Act, FieldGroup, KindRules, Permits, Rule};

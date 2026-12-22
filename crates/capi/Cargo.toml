@@ -12,6 +12,11 @@ repository.workspace = true
 # (a "megazord") can link it and export the tsync_* symbols from its own library.
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+## Variants of images (thumbnails) made on the device, as the schema's `variants` say: teisync's `variants`
+## feature, off by default for the mobile library's size budget (docs/benchmarks.md).
+variants = ["teisync/variants"]
+
 [dependencies]
 futures-util.workspace = true
 prost.workspace = true
@@ -29,6 +34,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+image = { workspace = true, features = ["png"] }
 jsonwebtoken.workspace = true
 serde_json.workspace = true
 teisync-auth.workspace = true
