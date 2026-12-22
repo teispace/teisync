@@ -44,6 +44,7 @@ issuer = "{ISSUER_B}"
 audiences = ["teisync"]
 hs256_dev_secret = "{SECRET_B}"
 subject_is_account = true
+residency = "eu"
 [sessions]
 issuer = "https://sync.test"
 key = "{SESSIONS_KEY}"
@@ -826,4 +827,43 @@ async fn support_token_with(addr: &str, admin: &str, request_token: &str) -> (u1
     let status = out[9..12].parse().unwrap();
     let (_, rest) = out.split_once("\r\n\r\n").unwrap();
     (status, json_of(rest))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tenants_residency_is_labelled_listed_exported_and_counted() {
+    let extra = format!("{}\n[[admin.tenant]]\nid = \"{TENANT_B}\"\ntoken = \"{ADMIN_B}\"\n", extra());
+    let server = common::start_with(SCHEMA, &common::Options { extra: &extra, ..Default::default() }).await;
+    let addr = server.addr.clone();
+
+    // The admin API lists the tenants with their labels; a tenant's own token sees only its own.
+    let (status, out) = http(&addr, "GET", "/v1/admin/tenants", ADMIN, "").await;
+    assert_eq!(status, 200, "{out}");
+    let all = json_of(&out);
+    assert_eq!(all["region"], Value::Null);
+    let find = |id: &str| all["tenants"].as_array().unwrap().iter().find(|t| t["id"] == id).cloned().unwrap();
+    assert_eq!((find(TENANT)["residency"].clone(), find(TENANT_B)["residency"].clone()), (Value::Null, "eu".into()));
+    assert_eq!(find(TENANT_B)["issuers"], json!([ISSUER_B]));
+    let (status, out) = http(&addr, "GET", "/v1/admin/tenants", ADMIN_B, "").await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(json_of(&out)["tenants"].as_array().unwrap().len(), 1, "{out}");
+    assert!(!out.contains(TENANT), "{out}");
+
+    // Exports carry the label of a labelled tenant, and none for the other.
+    for (tenant, want) in [(TENANT_B, Some("eu")), (TENANT, None)] {
+        let s = admin_space(&addr, tenant, "readable", None, &[]).await;
+        let (status, out) =
+            http(&addr, "GET", &format!("/v1/admin/spaces/{s}/export?tenant={tenant}"), ADMIN, "").await;
+        assert_eq!(status, 200, "{out}");
+        // The body is chunked: its JSON lines sit between the chunk sizes.
+        let space = json_of(out.lines().find(|l| l.contains(r#""type":"space""#)).unwrap());
+        assert_eq!((space["type"].as_str(), space["residency"].as_str()), (Some("space"), want), "{space}");
+    }
+
+    // The metrics count tenants by label, never by id.
+    let (status, out) = public(&server.metrics, "GET", "/metrics", "").await;
+    assert_eq!(status, 200);
+    assert!(out.contains("teisync_tenants{residency=\"eu\"} 1"), "{out}");
+    assert!(out.contains("teisync_tenants{residency=\"none\"} 1"), "{out}");
+    assert!(!out.contains(TENANT_B), "no tenant ids in labels");
+    drop(server);
 }

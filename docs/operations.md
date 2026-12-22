@@ -247,6 +247,23 @@ transfers retry, and the SDKs hand the wait to the app (`Error::retry_after`, `T
   client. The load test in [benchmarks](benchmarks.md#rate-limits-under-a-flood-serverbintestsload_limitsrs) shows a flooding account held to
   its rate while the others keep their latency.
 
+## Data residency
+
+Each tenant may carry a residency label (`residency = "eu"` on its `[[tenants]]` entries), and the server a region
+(`region = "eu"` at the top of `teisync.toml`). The label shows where a tenant's data is meant to live. What it does:
+- **At startup:** a server that names its region refuses to start with a tenant labelled for another region. An EU
+  app can't be served by a US deployment by mistake.
+- **In the admin API:** `GET /v1/admin/tenants` lists each tenant's label, issuers and the server's region (a
+  tenant's own admin token sees only its tenant).
+- **In exports:** the label is carried on the `space` line of a JSON-lines export, and in `export.json` of a zip.
+- **In metrics:** `teisync_tenants{residency}` counts the configured tenants per label (`none` when unlabelled), never
+  by tenant id.
+
+What it doesn't do: move or place data. The database, the bus, the file bucket, backups, logs and traces live where
+you run them, and one deployment serves every tenant it is configured with. To keep tenants' data in different
+regions, run one deployment per region (its own database, bucket, bus and backups), each with its `region` and only
+the tenants labelled for it, and route each app's devices to its region's URL.
+
 ## Health, metrics and alerts
 
 - `/healthz`: the process is up. `/readyz`: storage answers and the node isn't draining. Point the load balancer at

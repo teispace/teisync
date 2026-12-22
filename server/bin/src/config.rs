@@ -79,6 +79,9 @@ pub(crate) struct Config {
     /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
+    /// The region this server and its storage run in (a label such as `eu`). When set, every tenant labelled with a
+    /// `residency` must be labelled with this one, or the server doesn't start.
+    pub region: Option<String>,
 }
 
 /// Message franking: the server tags franked messages in private spaces of these kinds with a secret it shares with
@@ -1449,6 +1452,9 @@ pub(crate) struct Tenant {
     pub audience_claim: Option<String>,
     /// Where roles are: a claim name or a JSON pointer (`/realm_access/roles`).
     pub roles_claim: Option<String>,
+    /// Where the tenant's data is meant to live (a label such as `eu`): shown by `GET /v1/admin/tenants`, carried
+    /// in exports and counted in metrics. It moves no data; see `region`. Entries of one tenant must agree.
+    pub residency: Option<String>,
 }
 
 /// `[tls]`: the main listener speaks TLS 1.3 itself (design §7.5).
@@ -1561,6 +1567,7 @@ impl Config {
             return Err(ConfigError::Invalid("the admin token must be at least 32 characters".into()));
         }
         c.admin.tenant_tokens(&c.tenant_ids()?)?;
+        c.residency()?;
         Ok(c)
     }
 }
@@ -1579,7 +1586,43 @@ fn check_tenants(tenants: &[Tenant]) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Whether `label` is a residency or region label: 1 to 32 lowercase letters, digits and `-`.
+fn region_label(label: &str) -> bool {
+    (1..=32).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 impl Config {
+    /// The server's region and each labelled tenant's residency, checked: well-formed labels, one per tenant, and
+    /// each the server's region when it names one.
+    pub(crate) fn residency(&self) -> Result<crate::admin::Residency, ConfigError> {
+        let bad = |why: String| ConfigError::Invalid(why);
+        if let Some(r) = &self.region
+            && !region_label(r)
+        {
+            return Err(bad(format!("region {r:?}: 1 to 32 lowercase letters, digits and -")));
+        }
+        let mut tenants = std::collections::HashMap::new();
+        for t in &self.tenants {
+            let Some(label) = &t.residency else { continue };
+            if !region_label(label) {
+                return Err(bad(format!(
+                    "tenant {}: residency {label:?}: 1 to 32 lowercase letters, digits and -",
+                    t.id
+                )));
+            }
+            if let Some(region) = self.region.as_ref().filter(|r| *r != label) {
+                return Err(bad(format!(
+                    "tenant {}: its data is to live in {label:?}, and this server runs in {region:?}",
+                    t.id
+                )));
+            }
+            if let Some(other) = tenants.insert(t.tenant_id()?, label.clone()).filter(|o| o != label) {
+                return Err(bad(format!("tenant {}: residency {other:?} and {label:?} on two entries", t.id)));
+            }
+        }
+        Ok(crate::admin::Residency { region: self.region.clone(), tenants })
+    }
+
     /// The configured tenants, each once.
     pub(crate) fn tenant_ids(&self) -> Result<Vec<TenantId>, ConfigError> {
         let mut ids = self.tenants.iter().map(Tenant::tenant_id).collect::<Result<Vec<_>, _>>()?;
@@ -1840,6 +1883,33 @@ mod tests {
         other.issuer = "https://b.example".into();
         assert!(check_tenants(&[tenant("subject_is_account = true")]).is_ok());
         assert!(check_tenants(&[tenant("subject_is_account = true"), other]).is_err());
+    }
+
+    #[test]
+    fn residency_labels_are_checked() {
+        let (a, b) = ("0193a1b2-0000-7000-8000-000000000001", "0193a1b2-0000-7000-8000-000000000002");
+        let entry = |id: &str, iss: &str, residency: Option<&str>| {
+            let label = residency.map_or_else(String::new, |r| format!("residency = \"{r}\"\n"));
+            format!("[[tenants]]\nid = \"{id}\"\nissuer = \"{iss}\"\naudiences = [\"x\"]\n{label}")
+        };
+        let config = |region: Option<&str>, tenants: &[String]| {
+            let region = region.map_or_else(String::new, |r| format!("region = \"{r}\"\n"));
+            toml::from_str::<Config>(&format!("{region}[storage]\nurl = \"sqlite::memory:\"\n{}", tenants.concat()))
+                .unwrap()
+                .residency()
+        };
+        let both = [entry(a, "https://a", Some("eu")), entry(a, "https://a2", None), entry(b, "https://b", None)];
+        let r = config(None, &both).unwrap();
+        assert_eq!((r.region, r.tenants.len()), (None, 1));
+        assert_eq!(r.tenants[&a.parse::<TenantId>().unwrap()], "eu");
+        assert!(config(Some("eu"), &both).is_ok(), "an unlabelled tenant is served anywhere");
+        assert!(config(Some("us-east"), &both).is_err(), "an EU tenant on a US server");
+        assert!(config(Some("EU"), &[]).is_err());
+        let disagree = [entry(a, "https://a", Some("eu")), entry(a, "https://a2", Some("us"))];
+        assert!(config(None, &disagree).is_err());
+        for bad in ["", "Eu", "eu west", &"x".repeat(33)] {
+            assert!(config(None, &[entry(a, "https://a", Some(bad))]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
