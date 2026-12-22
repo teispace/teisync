@@ -76,6 +76,10 @@ class TeisyncClientTest {
             val id = reply.getCreated(0)
 
             assertEquals("hi from Kotlin", client.get(space, "note", id)?.fieldsMap?.get("body")?.textValue)
+            // Who wrote it (design §14.1, G1): unknown until a server has named this device's account.
+            val row = client.get(space, "note", id)!!
+            assertTrue(row.createdBy.isEmpty() && row.updatedBy.isEmpty())
+            assertTrue(row.createdHlc > 0 && row.updatedHlc >= row.createdHlc)
             assertEquals(1, client.list(space, "note").size)
             val rows = client.query("SELECT body, ?1 FROM c_note", listOf(Values.int(7)))
             assertEquals(1, rows.size)

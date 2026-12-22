@@ -251,6 +251,11 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         alice.ok::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: Some(kind) }).id
     };
     let (alice_account, bob_account) = (account_of("alice"), account_of("bob"));
+    // Authorship (design §14.1, G1): Bob's device names the account that created Alice's note, and wrote it last.
+    eventually("bob names the note's author", || {
+        let row = bob.ok::<pb::GetReply>(Method::Get, &get).row.unwrap();
+        row.created_by == alice_account && row.updated_by == alice_account
+    });
     let space = alice
         .ok::<pb::CreatePrivateSpaceReply>(
             Method::CreatePrivateSpace,

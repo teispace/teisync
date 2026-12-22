@@ -242,6 +242,58 @@ public object RowKt {
     public fun clearUpdatedHlc() {
       _builder.clearUpdatedHlc()
     }
+
+    /**
+     * ```
+     * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+     * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+     * ```
+     *
+     * `bytes created_by = 7;`
+     */
+    public var createdBy: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getCreatedBy")
+        get() = _builder.createdBy
+      @kotlin.jvm.JvmName("setCreatedBy")
+        set(value) {
+        _builder.createdBy = value
+      }
+    /**
+     * ```
+     * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+     * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+     * ```
+     *
+     * `bytes created_by = 7;`
+     */
+    public fun clearCreatedBy() {
+      _builder.clearCreatedBy()
+    }
+
+    /**
+     * ```
+     * The account of its newest write (the last writer), the same way.
+     * ```
+     *
+     * `bytes updated_by = 8;`
+     */
+    public var updatedBy: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getUpdatedBy")
+        get() = _builder.updatedBy
+      @kotlin.jvm.JvmName("setUpdatedBy")
+        set(value) {
+        _builder.updatedBy = value
+      }
+    /**
+     * ```
+     * The account of its newest write (the last writer), the same way.
+     * ```
+     *
+     * `bytes updated_by = 8;`
+     */
+    public fun clearUpdatedBy() {
+      _builder.clearUpdatedBy()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.Row.copy(block: `com.teispace.teisync.proto.client.v1`.RowKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.Row =

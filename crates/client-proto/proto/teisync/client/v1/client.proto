@@ -609,6 +609,11 @@ message Row {
   uint64 created_hlc = 5;
   // Its newest write's hybrid clock reading.
   uint64 updated_hlc = 6;
+  // The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+  // and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+  bytes created_by = 7;
+  // The account of its newest write (the last writer), the same way.
+  bytes updated_by = 8;
 }
 
 // Reads one record (also when in Trash).
