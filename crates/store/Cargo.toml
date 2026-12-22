@@ -14,7 +14,8 @@ bundled = ["rusqlite/bundled"]
 
 [dependencies]
 postcard.workspace = true
-rusqlite.workspace = true
+# `functions`: the search keys function the FTS5 triggers call (#185).
+rusqlite = { workspace = true, features = ["functions"] }
 serde.workspace = true
 serde_json.workspace = true
 teisync-foundation.workspace = true

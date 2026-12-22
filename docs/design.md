@@ -2652,6 +2652,15 @@ Frozen items are settled now. Additive ones land in the phase shown.
       text, limit)` (and `search_snippets`) returns record ids best first (BM25): every word must match, the last as a
       prefix while typing; FTS5 syntax in the text is taken as words. It never asks the server, so it works offline and
       in private spaces. C ABI 350 (350 to 359 are search's);
+    - Nepali and Hindi (#185 part 2): next to the fields the index holds each word's search key
+      (`teisync_schema::search`, filled by the SQL function `teisync_search_keys` the store registers; safe Rust, no
+      custom FTS5 tokenizer, so any linked SQLite works and the server can make the same keys): a loose phonetic
+      spelling in ASCII made the same way from Devanagari and Latin letters (aspirates, retroflex and dental,
+      sibilants, v/w/b, nukta letters folded; anusvara, chandrabindu and a nasal before a consonant dropped; the
+      vowel a left out and the others folded to `i` and `u`, so vowel length and matras don't matter; doubled letters
+      once). "काठमाडौं" and "kathmandu" key to `ktmdu`, "नमस्ते" and "namaste" to `nmsti`, "हिन्दी" and "hindi" to
+      `hidi`. A search matches each word as written or by its key; BM25 weighs the keys half, so the script typed
+      ranks first. Keys are versioned: a device rebuilds its index when they change;
     - server: Postgres full-text search by default, with tantivy for self-hosts and Meilisearch as an option.
 - **B7 and H:**
   - **Operations:**
@@ -2799,3 +2808,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1: the HTTP API (admin and device routes) is described in OpenAPI 3.1, generated from the handlers (`docs/openapi.json`, `teisync-server openapi`); tests fail when a route has no description, when the committed file is stale, or when a running server answers outside it | Backends in any language call the admin API (#196) |
 | 2026-12-22 | §8.1: clients for the HTTP API are generated from `docs/openapi.json` in CI with pinned generators (TypeScript: `openapi-typescript` and `openapi-fetch`; Python: `openapi-python-client`), smoke-tested against a running server and uploaded as artefacts, not committed (`clients/`). Connect/gRPC from `teisync.admin.v1` protos is deferred: JSON over HTTP reaches every language and the description gives generators the shapes; revisit when a backend needs a server stream or gRPC interop | Generated clients for backends, without a second API surface to keep equal (#196) |
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
+| 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), a key column in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by its key | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |

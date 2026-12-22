@@ -269,3 +269,47 @@ fn renamed_columns_keep_their_index() {
     drop(s);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn nepali_and_hindi_find_devanagari_and_romanised_forms() {
+    let mut s = device();
+    let space = s.create_local_space("notes").unwrap();
+    let valley = note(&mut s, space, "काठमाडौं उपत्यका");
+    let trip = note(&mut s, space, "Trip to Kathmandu");
+    let greet = note(&mut s, space, "नमस्ते दुनिया");
+    let hello = note(&mut s, space, "Namaste from Pokhara");
+    let lang = note(&mut s, space, "हिन्दी भाषा");
+    let film = note(&mut s, space, "ज़िन्दगी ना मिलेगी दोबारा");
+    let set = |v: Vec<RecordId>| {
+        let mut v = v;
+        v.sort();
+        v
+    };
+
+    // Either script finds both; the one written as typed ranks first.
+    assert_eq!(find(&s, None, "kathmandu "), vec![trip, valley]);
+    assert_eq!(find(&s, None, "काठमाडौं "), vec![valley, trip]);
+    assert_eq!(set(find(&s, None, "namaste ")), set(vec![greet, hello]));
+    assert_eq!(find(&s, None, "नमस्ते ")[0], greet);
+    assert_eq!(find(&s, None, "namaste ")[0], hello);
+    assert_eq!(find(&s, None, "hindi "), vec![lang]);
+    assert_eq!(find(&s, None, "हिंदी "), vec![lang], "anusvara or a half n");
+    assert_eq!(find(&s, None, "pokhara "), vec![hello]);
+    assert_eq!(find(&s, None, "पोखरा "), vec![hello]);
+    // Typing: the last word is a prefix in either script.
+    assert_eq!(set(find(&s, None, "kath")), set(vec![trip, valley]));
+    assert_eq!(set(find(&s, None, "काठ")), set(vec![trip, valley]));
+    // Nukta and vowel length don't matter; neither do the spellings a word is typed with.
+    assert_eq!(find(&s, None, "जिंदगी "), vec![film], "no nukta");
+    assert_eq!(find(&s, None, "zindagi "), vec![film]);
+    assert_eq!(find(&s, None, "zindagee "), vec![film]);
+    assert_eq!(find(&s, None, "zindagi milegi "), vec![film], "every word");
+    assert_eq!(find(&s, None, "zindagi kathmandu "), NONE);
+    assert_eq!(find(&s, None, "Kāṭhmāḍauṃ ").len(), 2, "IAST");
+
+    // A field matched by its key alone still gives an excerpt, unmarked.
+    let marks = Snippet { open: "<".into(), close: ">".into(), ellipsis: String::new(), tokens: 0 };
+    let hits = s.search(None, "note", "kathmandu ", 0, Some(&marks)).unwrap();
+    assert_eq!(hits[0].snippet.as_deref(), Some("Trip to <Kathmandu>"));
+    assert_eq!(hits[1].snippet.as_deref(), Some("काठमाडौं उपत्यका"));
+}
