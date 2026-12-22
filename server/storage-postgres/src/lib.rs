@@ -28,12 +28,12 @@ use teisync_storage::{
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
     LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest,
+    SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -77,6 +77,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0034_share_live.sql"),
     include_str!("migrations/0035_api_keys.sql"),
     include_str!("migrations/0036_support_requests.sql"),
+    include_str!("migrations/0037_space_authors.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -2940,6 +2941,14 @@ impl SyncStore for PgStore {
                 .await
                 .pg()?;
             n += tx.execute("DELETE FROM space_invites WHERE tenant_id = $1 AND claimed_by = $2", &key).await.pg()?;
+            // Its devices stay bound, to no account, so no other account takes their ids.
+            n += tx
+                .execute(
+                    "UPDATE space_authors SET account_id = $3 WHERE tenant_id = $1 AND account_id = $2",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&AccountId::nil().as_bytes()[..]],
+                )
+                .await
+                .pg()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
             }
@@ -3332,6 +3341,46 @@ impl SyncStore for PgStore {
             <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into()))
         })
         .transpose()
+    }
+
+    async fn space_authors(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let client = self.client().await?;
+        let after = after.map_or_else(Vec::new, |d| d.as_bytes().to_vec());
+        let rows = client
+            .query(
+                "SELECT device_id, account_id FROM space_authors
+                 WHERE tenant_id = $1 AND space_id = $2 AND device_id > $3 AND account_id <> $5
+                 ORDER BY device_id LIMIT $4",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &after, &i64::from(limit), &&AccountId::nil().as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(space_author).collect()
+    }
+
+    async fn space_authors_of(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        devices: &[DeviceId],
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let client = self.client().await?;
+        let ids: Vec<&[u8]> = devices.iter().map(|d| &d.as_bytes()[..]).collect();
+        let rows = client
+            .query(
+                "SELECT device_id, account_id FROM space_authors
+                 WHERE tenant_id = $1 AND space_id = $2 AND device_id = ANY($3) AND account_id <> $4",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids, &&AccountId::nil().as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        rows.iter().map(space_author).collect()
     }
 
     async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
@@ -3845,6 +3894,52 @@ impl SyncStore for PgStore {
                 .execute(
                     "UPDATE outbox SET state = 0, attempts = 0, next_ms = $2, done_ms = NULL WHERE feed = $1 AND state = 2",
                     &[&feed.0, &now_ms],
+                )
+                .await
+                .pg()
+        })
+        .await
+    }
+
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        if pick.limit == 0 || pick.events.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let ids: Option<Vec<i64>> = pick.events.as_ref().map(|e| e.iter().map(|p| p.0 as i64).collect());
+        let (after, until) = (pick.after.0 as i64, pick.until.map(|u| u.0 as i64));
+        retried("outbox_redo", || async {
+            let client = self.client().await?;
+            let rows = client
+                .query(
+                    // Not due while a later event of its space is out (leased, or waiting for a retry): one space's
+                    // events never go to two consumers at once.
+                    "UPDATE outbox o SET state = 0, attempts = 0, done_ms = NULL, next_ms = GREATEST($2, (
+                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = o.feed AND p.tenant_id = o.tenant_id
+                         AND p.space_id = o.space_id AND p.state = 0)) WHERE id IN (
+                       SELECT id FROM outbox WHERE feed = $1 AND (state = 2 OR ($3 AND state = 1)) AND id > $4
+                         AND ($5::bigint IS NULL OR id <= $5) AND ($6::bigint IS NULL OR created_ms >= $6)
+                         AND ($7::bigint[] IS NULL OR id = ANY($7)) ORDER BY id LIMIT $8 FOR UPDATE)
+                     RETURNING id",
+                    &[&feed.0, &now_ms, &pick.delivered, &after, &until, &pick.since_ms, &ids, &i64::from(pick.limit)],
+                )
+                .await
+                .pg()?;
+            let mut out =
+                rows.iter().map(|r| get::<i64>(r, 0).map(|i| OutboxPos(i as u64))).collect::<Result<Vec<_>, _>>()?;
+            out.sort_unstable();
+            Ok(out)
+        })
+        .await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        let ids: Option<Vec<i64>> = events.map(|e| e.iter().map(|p| p.0 as i64).collect());
+        retried("outbox_discard", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "DELETE FROM outbox WHERE feed = $1 AND state = 2 AND ($2::bigint[] IS NULL OR id = ANY($2))",
+                    &[&feed.0, &ids],
                 )
                 .await
                 .pg()
@@ -4565,6 +4660,19 @@ impl PgWrite {
                 .pg()?;
             c.execute(&stmt, &[&tb, &sb, &d_id, &d_seq]).await.pg()?;
         }
+        if !batch.authors.is_empty() {
+            let a_dev: Vec<&[u8]> = batch.authors.iter().map(|a| &a.device.as_bytes()[..]).collect();
+            let a_acc: Vec<&[u8]> = batch.authors.iter().map(|a| &a.account.as_bytes()[..]).collect();
+            let stmt = c
+                .prepare_cached(
+                    "INSERT INTO space_authors (tenant_id, space_id, device_id, account_id)
+                     SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bytea[])
+                     ON CONFLICT (tenant_id, space_id, device_id) DO NOTHING",
+                )
+                .await
+                .pg()?;
+            c.execute(&stmt, &[&tb, &sb, &a_dev, &a_acc]).await.pg()?;
+        }
         if !batch.records.is_empty() {
             // The last upsert per key wins (one statement can't touch a row twice).
             let recs: BTreeMap<RecordKey, _> = batch.records.iter().map(|r| (r.key, r)).collect();
@@ -4746,6 +4854,14 @@ async fn delete_series(c: &Object, t: TenantId, s: SpaceId, series: &[SeriesKey]
     Ok(())
 }
 
+/// A [`SpaceAuthor`] from a `(device_id, account_id)` row.
+fn space_author(r: &Row) -> Result<SpaceAuthor, StoreError> {
+    Ok(SpaceAuthor {
+        device: r.id(0, DeviceId::from_slice, "device id")?,
+        account: r.id(1, AccountId::from_slice, "account id")?,
+    })
+}
+
 impl SpaceWrite for PgWrite {
     fn head(&self) -> Seq {
         self.info.seq
@@ -4774,6 +4890,32 @@ impl SpaceWrite for PgWrite {
         rows.iter()
             .map(|r| Ok((r.id(0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(r, 1)? as u64))))
             .collect()
+    }
+
+    async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let ids: Vec<&[u8]> = devices.iter().map(|d| &d.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT device_id, account_id FROM space_authors
+                 WHERE tenant_id = $1 AND space_id = $2 AND device_id = ANY($3)",
+            )
+            .await
+            .pg()?;
+        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &ids]).await.pg()?;
+        rows.iter().map(space_author).collect()
+    }
+
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, _) = self.key();
+        let stmt = c
+            .prepare_cached("SELECT account_id FROM space_authors WHERE tenant_id = $1 AND device_id = $2 LIMIT 1")
+            .await
+            .pg()?;
+        let row = c.query_opt(&stmt, &[&&t.as_bytes()[..], &&device.as_bytes()[..]]).await.pg()?;
+        row.map(|r| r.id(0, AccountId::from_slice, "account id")).transpose()
     }
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {

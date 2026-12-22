@@ -76,6 +76,10 @@ class TeisyncClientTest {
             val id = reply.getCreated(0)
 
             assertEquals("hi from Kotlin", client.get(space, "note", id)?.fieldsMap?.get("body")?.textValue)
+            // Who wrote it (design §14.1, G1): unknown until a server has named this device's account.
+            val row = client.get(space, "note", id)!!
+            assertTrue(row.createdBy.isEmpty() && row.updatedBy.isEmpty())
+            assertTrue(row.createdHlc > 0 && row.updatedHlc >= row.createdHlc)
             assertEquals(1, client.list(space, "note").size)
             val rows = client.query("SELECT body, ?1 FROM c_note", listOf(Values.int(7)))
             assertEquals(1, rows.size)
@@ -555,6 +559,10 @@ class TeisyncClientTest {
             assertEquals(16, personal.size())
             assertFalse(personal == account)
             assertEquals(16, client.recordId(space, "card", ByteString.copyFromUtf8("settings")).size())
+            // Leaving with one's records (#156) needs another space, and an account the server has named.
+            assertInvalid { client.leaveWith(space, space, 0) }
+            assertInvalid { client.leaveWith(space, newSpace(), 0) }
+            assertInvalid { client.leaveWith(space, newSpace(), -1) }
         }
     }
 

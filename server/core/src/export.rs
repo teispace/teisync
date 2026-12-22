@@ -24,7 +24,8 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 use teisync_foundation::{
-    BlobRefBytes, CollectionId, ErrorKind, FieldTag, RecordId, Seq, SeriesKey, Stamp, TenantId, Value,
+    AccountId, BlobRefBytes, CollectionId, DeviceId, ErrorKind, FieldTag, RecordId, Seq, SeriesKey, Stamp, TenantId,
+    Value,
 };
 use teisync_merge::{ChangeSet, KvEntry, Op, Record};
 use teisync_schema::json::{field_json, untyped_json};
@@ -311,9 +312,24 @@ impl<S: SyncStore> ExportLines<'_, S> {
     ) -> Result<Option<RecordId>, CoreError> {
         let page = self.server.store.snapshot_page(self.tenant, self.space.id, c.id, after, PAGE).await?;
         let fields: Vec<_> = c.live_fields().into_iter().filter(|f| f.may_export()).collect();
+        let mut recs = Vec::with_capacity(page.records.len());
         for row in &page.records {
             let mut rec: Record = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
             self.server.open_records(self.tenant, self.space.id, std::slice::from_mut(&mut rec)).await?;
+            recs.push(rec);
+        }
+        let devices: BTreeSet<DeviceId> =
+            recs.iter().flat_map(|r| r.created.iter().chain([&r.updated]).map(|s| s.device)).collect();
+        let devices: Vec<DeviceId> = devices.into_iter().collect();
+        let authors: BTreeMap<DeviceId, AccountId> = self
+            .server
+            .store
+            .space_authors_of(self.tenant, self.space.id, &devices)
+            .await?
+            .into_iter()
+            .map(|a| (a.device, a.account))
+            .collect();
+        for rec in recs {
             if c.kind == CollectionKind::Append {
                 let items = match rec.get(FieldTag(0)) {
                     Some(Value::List(items)) => items,
@@ -328,13 +344,20 @@ impl<S: SyncStore> ExportLines<'_, S> {
                 .iter()
                 .filter_map(|f| rec.get(f.tag).map(|v| (f.name.clone(), field_json(&f.ty, &v, &mut *file))))
                 .collect();
-            line(
-                out,
-                &json!({
-                    "type": "record", "collection": c.name, "id": rec.id.to_string(),
-                    "deleted": rec.is_deleted(), "fields": values,
-                }),
-            );
+            let mut l = json!({
+                "type": "record", "collection": c.name, "id": rec.id.to_string(),
+                "deleted": rec.is_deleted(), "fields": values,
+            });
+            // The accounts that created and last wrote it, when known (design §14.1, G1), as a device writes them.
+            if let Some(o) = l.as_object_mut() {
+                if let Some(a) = rec.created.and_then(|s| authors.get(&s.device)) {
+                    o.insert("created_by".into(), a.to_string().into());
+                }
+                if let Some(a) = authors.get(&rec.updated.device) {
+                    o.insert("updated_by".into(), a.to_string().into());
+                }
+            }
+            line(out, &l);
             self.counts.records += 1;
         }
         Ok(page.next)

@@ -621,8 +621,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   records have subjects. A subscriber's role and account name exactly one bucket per space, so its rows never
   overlap. Rows of a restricted collection, from any stream, are cut to the reader's fields when read
   (`Collection::view`), and windows list such records only to members who see them, cut the same way. The record's
-  header stays whole: its `created` and `updated` stamps (time and device) show that a record changed, even when
-  the change was to a field the reader can't see.
+  header stays whole: its `created` and `updated` stamps (time and device, and so the accounts behind them, §8.1)
+  show that a record changed, even when the change was to a field the reader can't see.
 - **Narrowing and widening** use the frames of §6.3.1, with no `Evict` frame: a record whose subject changes gets an
   "out" row in the old subject's bucket (the device drops it) and is sent whole to the new one; a role that loses
   the collection resolves to no bucket there, and `StreamStatus` drops what the device held; a role that moves to
@@ -1487,6 +1487,33 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     space opens to anyone by upgrading; set it again.
   - **Private spaces** get a parent from an admin's device (§7.3), never from the admin API: the server has no key to
     wrap theirs with. Their parent is private too.
+- **Authors** (G1, §14.1; #156). A record's `created_by` and `updated_by` are the accounts of the devices of its
+  `created` and `updated` stamps. `updated_by` is the account of the newest stamp of any op applied to the record,
+  whether or not that op won its field: the last writer. Nothing new travels in a change or a record:
+  - **Readable and server spaces:** the server binds a device to the session's account in a space when it first
+    logs a change of the device's there (`space_authors`). It refuses changes from a device bound to another account
+    in that space or any other of the tenant, and from the server's own device id. A device that wrote in a space
+    before the server kept bindings is bound there only when its registered certificate is the account's; otherwise
+    its records name no author. Erasing an account points its bindings at the nil account: its records name no
+    author, and its device ids stay taken. Members list the bindings at `GET /v1/spaces/{space}/authors`
+    (`{"authors": [{"device", "account"}], "next"}`); devices ask for those they lack after changes arrive, keep
+    them, ask again about a device the server didn't know once it writes again, and name their own writes at once.
+  - **Private spaces:** the identity key whose device certificate the reader verified in the key log; the server's
+    account ids aren't attested there. The sealed header names the device already, so the server learns nothing.
+  - Devices show them on rows (C ABI `Row.created_by`, `Row.updated_by`: 16 bytes for an account, 32 for an
+    identity) and in export lines; the read API and the server's exports show account ids.
+  - **Leaving with one's records** (`Client::leave_with`, C ABI 330). A device operation, not a wire op:
+    - It moves the live records of `from` whose `created_by` is this account to `to`, at most 200 records per
+      change. Each becomes a create with the same id and its values as merged (other members' edits included), and a
+      `Move` tombstone in `from` names `to` (§4.6).
+    - Records others created stay, and so do kv entries and series chunks. Only records the device holds move.
+    - A record `to` already has gets only the values it lacks and comes out of Trash, so a call cut short finishes
+      on the next one without writing anything twice.
+    - The copies go first, and the server takes them, before the tombstones; a refused copy (the leaver may not
+      write `to`) stops it with the records still in `from`. It then leaves `from` when it is private and nothing
+      was refused. A readable space's membership belongs to the app's backend.
+    - Files attached to moved records stay held by `from` alone: once out of it, the leaver can't download them until
+      `to` holds them, which nothing does yet.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
   callers that aren't syncing devices. Two routes:
   - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
@@ -1508,8 +1535,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     and series data live in the log (400). An unknown space or collection is 404.
   - **Pages:** pages are in record id order, 100 records by default and at most 1000. `next` is the cursor. A page
     may come back short while `next` is set, when records were left out. Tombstones come only with `deleted=true`.
-  - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "fields"}`, with fields by
-    name and values as the admin API writes them.
+  - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "created_by", "updated_by",
+    "fields"}`, with fields by name and values as the admin API writes them. `created_by` and `updated_by` are the
+    accounts behind the create stamp and the newest stamp (below), `null` when unknown.
   - **Refusals:** a private space is 409, since its records are sealed, and so is a collection the schema marks
     `privacy = "private"`. A space that syncs by rules is 403 for an account, because its streams decide what each
     member holds; the backend can still read it whole.
@@ -1801,7 +1829,9 @@ from **events**, so it can notify, index, moderate, count and audit.
   nothing new.
 - **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
   storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
-  space kinds and collections. Each feed gets its own row per event it takes, with its own delivery state
+  space kinds, spaces (ids; up to 100) and collections. A space or space-kind filter leaves out events about no space.
+  A definition with a newer field doesn't parse on an older server, which skips that feed: upgrade every node before
+  using one. Each feed gets its own row per event it takes, with its own delivery state
   (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
 - **Content.** Each event is JSON: a unique `id` (UUIDv7, the same across feeds; consumers de-duplicate by it),
   `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
@@ -1833,7 +1863,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   `space.deleted`.
 - **Storage contract.** `create_space_with`, `device_register`, `device_revoke`, `space_delete`, `blob_attach`,
   `blob_release`, `blob_purge`, key appends and commits take the events to write. `outbox_lease`, `outbox_ack`, `outbox_fail` (retry at a time, or dead),
-  `outbox_requeue`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
+  `outbox_requeue`, `outbox_redo` (dead letters by position, or a replay of delivered ones too, by position range and
+  time, a page at a time), `outbox_discard`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
   `feeds` keep the registry. Every backend runs the same conformance cases, including concurrent leases.
 - **Webhooks.** Every node runs an event worker. For each webhook feed it leases up to `batch` due events, posts
   them as `{"events": [...]}` (each with its `seq`) and acknowledges them on a 2xx. The post carries
@@ -1859,8 +1890,13 @@ from **events**, so it can notify, index, moderate, count and audit.
   delivery is **at least once**, and receivers de-duplicate by `id`. A feed with `format = "cloudevents"` posts a
   [CloudEvents 1.0](https://cloudevents.io) batch instead (`application/cloudevents-batch+json`, an array): each
   element has `specversion` `1.0`, the event's `id`, `type` `teisync.<kind>`, `source` `/teisync/tenants/<tenant>`,
-  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. The
-  headers and signatures are the same.
+  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. For
+  receivers that don't take batches (Knative, Eventarc), `format = "cloudevents_structured"` posts one such event
+  per request (`application/cloudevents+json`) and `"cloudevents_binary"` one per request in binary mode: the
+  attributes as `ce-specversion`, `ce-id`, `ce-source`, `ce-type`, `ce-subject` and `ce-time` headers and the
+  teisync event as the `application/json` body. The signatures cover the body, which holds every value the `ce-*`
+  headers repeat: verify, then read the body. The headers and signatures are the same. Each lease's events go out
+  up to 16 posts at once, one space's at a time and in order, none started too late to end within the lease.
 - **Retention and alerts.** The worker reloads the feeds and counts their backlogs every `poll_ms` (at least 200 ms,
   at most 5 s), deletes delivered events after `retain_delivered_secs` and dead letters after `retain_dead_secs`,
   and warns when a feed fills, misses events, gains dead letters or holds an event older than `alert_after_secs`.
@@ -1883,9 +1919,20 @@ from **events**, so it can notify, index, moderate, count and audit.
     the same way the worker does (one space's in order, never to two consumers at once); events not acknowledged
     within the lease come again with `attempts` raised.
 
-  Either way delivery is at least once and `id` de-duplicates. `GET {name}?state=dead` (or `delivered`) lists a
-  feed's dead letters with their `last_error`, and `POST {name}/redeliver` makes them pending again. Feed changes
-  and redeliveries are in the audit log (without secrets); reads and acknowledgements are delivery and aren't.
+  Either way delivery is at least once and `id` de-duplicates. **Dead letters** (an API; there is no UI): `GET
+  {name}?state=dead` (or `delivered`) lists a feed's dead letters with their `pos` and `last_error`; `POST
+  {name}/redeliver` makes them all pending again, or with `{"events": [pos, …]}` the listed ones; `POST
+  {name}/discard {"events": [pos, …]}` (or `{"all": true}`) deletes them. **Replay** (webhook and pull feeds alike):
+  `POST {name}/replay {"after"?, "until"?, "since_ms"?, "limit"?}` makes the feed's delivered events and dead letters
+  positioned after `after`, up to `until` and created at or after `since_ms` (an event's `at_ms`) pending again, with
+  no attempts, in position order: at most `limit` (10,000) and no more than the feed's free room (`max_pending`
+  less what is pending, as last counted; a full feed answers 409), so a replay doesn't drop new events or hold up
+  writes; `next` says where to go on. A replayed event isn't due while a later event of its space is out (leased, or
+  waiting for a retry), so one space's events still never go to two consumers at once. Only what retention still keeps can be replayed. A webhook receiver knows its events' `at_ms`;
+  positions show in the admin listing and the pull API (webhook posts leave them out: they count the whole server's
+  events). Each space's events are still delivered in position order, so a replayed one goes before that space's
+  later pending ones. Feed changes, redeliveries, discards and replays are in the audit log (without secrets); reads
+  and acknowledgements are delivery and aren't.
 - **Configuration.** `[events]` holds the worker's settings and `[[events.feeds]]` the feeds (the secret inline or
   from `secret_env`). At start the server writes them to storage marked `origin = "config"` and removes config
   feeds no longer listed, with their events.
@@ -2658,3 +2705,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
 | 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` (the deprecated `teisync-signature` keeps one, the current secret's); generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |
+| 2026-12-22 | §6.3.2, §8.1: record authors (G1): `created_by` and `updated_by` derived from the stamps' devices, with no change to the change set, `RecordMsg` or the merge; readable and server spaces bind each device to its account per space when they first log its change (`space_authors`, all three backends) and refuse another account's change under a device id bound to someone else in the tenant, an erased account's or the server's; `GET /v1/spaces/{space}/authors`; private spaces name the certifying identity from the key log; on rows (C ABI `Row` fields 7 and 8), the read API and both exports | "Who changed what", audit trails and leaving with one's own records (#156) |
+| 2026-12-22 | §8.1: leaving a space with one's records (`Client::leave_with`, C ABI method 330, Swift `leaveWith`, Kotlin `leaveWith`): the records this account created move to another space in chunks of 200 (creates with the same ids and merged values, `Move` tombstones naming the target), others' records, kv entries and series stay; copies first, tombstones only once the server took them; idempotent; a private space is left once the server has every move and refused none; files stay held by the source. A device operation, no wire op | A member leaving with their own records (#156) |
+| 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
+| 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |

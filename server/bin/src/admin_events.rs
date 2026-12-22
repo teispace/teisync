@@ -10,9 +10,15 @@
 //! - `GET /v1/admin/events/{feed}?state=&after=&limit=`: events in position order, a page at a time.
 //! - `POST /v1/admin/events/{feed}/lease`: a pull feed's due events, held for this consumer for `lease_secs`.
 //! - `POST /v1/admin/events/{feed}/ack`: a pull feed's events, handled.
-//! - `POST /v1/admin/events/{feed}/redeliver`: a feed's dead letters, pending again.
+//! - `POST /v1/admin/events/{feed}/redeliver`: a feed's dead letters (all, or `{"events": [pos, …]}`), pending
+//!   again.
+//! - `POST /v1/admin/events/{feed}/discard`: a feed's dead letters (`{"events": [pos, …]}`, or `{"all": true}`),
+//!   deleted.
+//! - `POST /v1/admin/events/{feed}/replay`: a feed's delivered events and dead letters from a cursor (`after` a
+//!   position, `until` one, `since_ms` a time), pending again, at most `limit` and the feed's free room.
 //!
-//! Feed changes and redeliveries go to the audit log; pulls and acknowledgements, which are delivery, don't.
+//! Feed changes, redeliveries, discards and replays go to the audit log; pulls and acknowledgements, which are
+//! delivery, don't.
 
 use std::sync::Arc;
 
@@ -28,7 +34,7 @@ use teisync_bus::Bus;
 use teisync_gateway::RequestId;
 use teisync_server_core::events::{MAX_OLD_SECRETS, Origin, WHSEC, render, valid_feed_name};
 use teisync_server_core::{FeedKind, FeedSpec, Format, OldSecret, OnFull};
-use teisync_storage::{FeedId, OutboxEvent, OutboxPos, OutboxState, SyncStore};
+use teisync_storage::{FeedId, OutboxEvent, OutboxPick, OutboxPos, OutboxState, SyncStore};
 use teisync_telemetry::metrics;
 
 use crate::admin::{Admin, fail, now_ms, store_fail};
@@ -36,6 +42,8 @@ use crate::admin::{Admin, fail, now_ms, store_fail};
 /// The most events one read or lease returns, and the default.
 const MAX_EVENTS: u32 = 1000;
 const DEFAULT_EVENTS: u32 = 100;
+/// The most events one replay queues, and the default.
+const MAX_REPLAY: u32 = 10_000;
 /// The longest a pull lease lasts.
 const MAX_LEASE_SECS: u64 = 3600;
 /// Serialises this node's feed changes, so a rotation retried while the first is still running doesn't lose one of
@@ -56,6 +64,8 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/events/{feed}/lease", post(lease_events::<S, A, B>))
         .route("/v1/admin/events/{feed}/ack", post(ack_events::<S, A, B>))
         .route("/v1/admin/events/{feed}/redeliver", post(redeliver::<S, A, B>))
+        .route("/v1/admin/events/{feed}/discard", post(discard::<S, A, B>))
+        .route("/v1/admin/events/{feed}/replay", post(replay::<S, A, B>))
         .with_state(admin)
 }
 
@@ -73,13 +83,15 @@ pub(crate) struct FeedIn {
     #[serde(default)]
     space_kinds: Vec<String>,
     #[serde(default)]
+    spaces: Vec<String>,
+    #[serde(default)]
     collections: Vec<String>,
     #[serde(default)]
     values: Vec<String>,
     max_pending: Option<u64>,
     #[serde(default)]
     on_full: OnFull,
-    /// Webhooks: `teisync` (default) or `cloudevents`.
+    /// Webhooks: `teisync` (default), `cloudevents`, `cloudevents_structured` or `cloudevents_binary`.
     #[serde(default)]
     format: Format,
     /// Webhooks: whether posts also carry the deprecated `teisync-signature` header (default true).
@@ -119,6 +131,53 @@ pub(crate) struct LeaseIn {
 pub(crate) struct AckIn {
     /// The events' positions (`pos`).
     events: Vec<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PickIn {
+    /// The events' positions (`pos`).
+    events: Option<Vec<u64>>,
+    /// Discard: every dead letter.
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReplayIn {
+    /// Events positioned after this one (default: from the start of what is kept).
+    after: Option<u64>,
+    /// Events positioned up to this one, inclusive.
+    until: Option<u64>,
+    /// Events created at or after this time, in Unix milliseconds (an event's `at_ms`).
+    since_ms: Option<i64>,
+    /// The most events queued (default and at most 10,000).
+    limit: Option<u32>,
+}
+
+/// A JSON body, or the defaults when it is empty.
+fn body_or_default<T: serde::de::DeserializeOwned + Default>(body: &[u8]) -> Result<T, Response> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// A position from a request: storage keeps them as signed 64-bit integers.
+fn position(p: u64) -> Result<OutboxPos, Response> {
+    if i64::try_from(p).is_err() {
+        return Err(fail(StatusCode::BAD_REQUEST, "no such position"));
+    }
+    Ok(OutboxPos(p))
+}
+
+/// Positions from a request, at most [`MAX_EVENTS`].
+fn positions(events: &[u64]) -> Result<Vec<OutboxPos>, Response> {
+    if events.len() > MAX_EVENTS as usize {
+        return Err(fail(StatusCode::BAD_REQUEST, "at most 1000 events per request"));
+    }
+    events.iter().map(|p| position(*p)).collect()
 }
 
 /// A Standard Webhooks secret: `whsec_` and 32 random bytes in base64, which any of that standard's libraries takes
@@ -284,6 +343,7 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
             tenant: body.tenant,
             kinds: body.kinds,
             space_kinds: body.space_kinds,
+            spaces: body.spaces,
             collections: body.collections,
             values: body.values,
             max_pending: body.max_pending,
@@ -324,12 +384,7 @@ async fn rotate_secret<S: SyncStore, A: Authenticator, B: Bus>(
 ) -> Response {
     let result = async {
         a.guard(&headers)?;
-        // An empty body takes the defaults.
-        let body: RotateIn = if body.is_empty() {
-            RotateIn::default()
-        } else {
-            serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?
-        };
+        let body: RotateIn = body_or_default(&body)?;
         let _change = FEED_CHANGES.lock().await;
         let (id, mut spec) = a.feed_of(&name, false).await?;
         if spec.origin == Origin::Config {
@@ -477,13 +532,96 @@ async fn redeliver<S: SyncStore, A: Authenticator, B: Bus>(
     Path(name): Path<String>,
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let result = async {
         a.guard(&headers)?;
+        let body: PickIn = body_or_default(&body)?;
+        if body.all {
+            return Err(fail(StatusCode::BAD_REQUEST, "redeliver takes events, or nothing for every dead letter"));
+        }
         let (id, _) = a.feed_of(&name, false).await?;
-        let n = a.store.outbox_requeue(&id, now_ms() as i64).await.map_err(|e| store_fail(&e))?;
-        a.audit(rid, None, "event_feed.redeliver", &id.0, json!({ "events": n })).await;
+        let now = now_ms() as i64;
+        let n = match &body.events {
+            None => a.store.outbox_requeue(&id, now).await.map_err(|e| store_fail(&e))?,
+            Some(events) => {
+                let events = positions(events)?;
+                let pick = OutboxPick { limit: events.len() as u32, events: Some(events), ..OutboxPick::default() };
+                a.store.outbox_redo(&id, &pick, now).await.map_err(|e| store_fail(&e))?.len() as u64
+            }
+        };
+        a.audit(rid, None, "event_feed.redeliver", &id.0, json!({ "events": n, "listed": body.events.is_some() }))
+            .await;
         Ok(Json(json!({ "requeued": n })).into_response())
+    };
+    result.await.unwrap_or_else(|r| r)
+}
+
+async fn discard<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(name): Path<String>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let result = async {
+        a.guard(&headers)?;
+        let body: PickIn = body_or_default(&body)?;
+        // Deleting is for good: the caller names the events, or says all.
+        let events = match (&body.events, body.all) {
+            (Some(e), false) => Some(positions(e)?),
+            (None, true) => None,
+            _ => return Err(fail(StatusCode::BAD_REQUEST, "discard takes events, or all: true")),
+        };
+        let (id, _) = a.feed_of(&name, false).await?;
+        let n = a.store.outbox_discard(&id, events.as_deref()).await.map_err(|e| store_fail(&e))?;
+        a.audit(rid, None, "event_feed.discard", &id.0, json!({ "events": n, "all": body.all })).await;
+        Ok(Json(json!({ "discarded": n })).into_response())
+    };
+    result.await.unwrap_or_else(|r| r)
+}
+
+async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(name): Path<String>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let result = async {
+        a.guard(&headers)?;
+        let body: ReplayIn = body_or_default(&body)?;
+        let after = position(body.after.unwrap_or(0))?;
+        let until = body.until.map(position).transpose()?;
+        if until.is_some_and(|u| u <= after) {
+            return Err(fail(StatusCode::BAD_REQUEST, "until must come after after"));
+        }
+        // One replay at a time on this node, so two don't both take the same room.
+        let _change = FEED_CHANGES.lock().await;
+        let (id, spec) = a.feed_of(&name, false).await?;
+        // Never past the feed's room: a replay mustn't fill a feed, which would drop new events or block writes.
+        // (Writes meanwhile, or a replay on another node, can still go over it, as the backlog count itself lags.)
+        let stats = a.store.outbox_stats().await.map_err(|e| store_fail(&e))?;
+        let pending = stats.iter().find(|s| s.feed == id).map_or(0, |s| s.pending);
+        let max = spec.max_pending.unwrap_or(a.gw.server.events().limits().max_pending);
+        let room = max.saturating_sub(pending);
+        if room == 0 {
+            return Err(fail(StatusCode::CONFLICT, "the feed is full: let it drain first"));
+        }
+        let asked = body.limit.unwrap_or(MAX_REPLAY).clamp(1, MAX_REPLAY);
+        let limit = u32::try_from(room).unwrap_or(u32::MAX).min(asked);
+        let pick = OutboxPick { delivered: true, events: None, after, until, since_ms: body.since_ms, limit };
+        let queued = a.store.outbox_redo(&id, &pick, now_ms() as i64).await.map_err(|e| store_fail(&e))?;
+        // More may follow: replay again from `next` (none once the page reached `until`).
+        let next = queued
+            .last()
+            .filter(|last| queued.len() == limit as usize && until.is_none_or(|u| **last < u))
+            .map(|p| p.0);
+        let detail = json!({
+            "after": body.after, "until": body.until, "since_ms": body.since_ms, "events": queued.len(), "next": next,
+        });
+        a.audit(rid, None, "event_feed.replay", &id.0, detail).await;
+        Ok(Json(json!({ "requeued": queued.len(), "next": next })).into_response())
     };
     result.await.unwrap_or_else(|r| r)
 }

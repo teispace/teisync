@@ -32,12 +32,12 @@ use teisync_storage::{
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
     LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest,
+    SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -74,6 +74,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0030_share_live.sql"),
     include_str!("migrations/0031_api_keys.sql"),
     include_str!("migrations/0032_support_requests.sql"),
+    include_str!("migrations/0033_space_authors.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -693,6 +694,36 @@ async fn device_seqs<Q: Queryable>(
         }
     }
     Ok(out)
+}
+
+/// The accounts of `devices` in a space; devices that never wrote there are left out.
+async fn authors_of<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    s: SpaceId,
+    devices: &[DeviceId],
+) -> Result<Vec<SpaceAuthor>, StoreError> {
+    let mut out = Vec::with_capacity(devices.len());
+    for chunk in devices.chunks(CHUNK) {
+        let sql = format!(
+            "SELECT device_id, account_id FROM space_authors WHERE tenant_id = ? AND space_id = ? AND device_id IN ({})",
+            vec!["?"; chunk.len()].join(",")
+        );
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+        p.extend(chunk.iter().map(|d| b(d.as_bytes())));
+        for r in q.exec::<Row, _, _>(sql, p).await.my()? {
+            out.push(space_author(&r)?);
+        }
+    }
+    Ok(out)
+}
+
+/// A [`SpaceAuthor`] from a `(device_id, account_id)` row.
+fn space_author(r: &Row) -> Result<SpaceAuthor, StoreError> {
+    Ok(SpaceAuthor {
+        device: Columns::id(r, 0, DeviceId::from_slice, "device id")?,
+        account: Columns::id(r, 1, AccountId::from_slice, "account id")?,
+    })
 }
 
 async fn key_head<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId) -> Result<i64, StoreError> {
@@ -2956,6 +2987,14 @@ impl SyncStore for MyStore {
             .await
             .my()?;
             n += tx.affected_rows();
+            // Its devices stay bound, to no account, so no other account takes their ids.
+            tx.exec_drop(
+                "UPDATE space_authors SET account_id = ? WHERE tenant_id = ? AND account_id = ?",
+                (b(AccountId::nil().as_bytes()), b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            n += tx.affected_rows();
             if n > 0 {
                 insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
             }
@@ -3381,6 +3420,36 @@ impl SyncStore for MyStore {
             .await
             .my()?;
         key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| corrupt("device key"))).transpose()
+    }
+
+    async fn space_authors(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let mut c = self.conn().await?;
+        let after = after.map_or_else(Vec::new, |d| d.as_bytes().to_vec());
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT device_id, account_id FROM space_authors
+                 WHERE tenant_id = ? AND space_id = ? AND device_id > ? AND account_id <> ? ORDER BY device_id LIMIT ?",
+                (b(t.as_bytes()), b(s.as_bytes()), after, b(AccountId::nil().as_bytes()), limit),
+            )
+            .await
+            .my()?;
+        rows.iter().map(space_author).collect()
+    }
+
+    async fn space_authors_of(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        devices: &[DeviceId],
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let mut c = self.conn().await?;
+        Ok(authors_of(&mut c, t, s, devices).await?.into_iter().filter(|a| a.account != AccountId::nil()).collect())
     }
 
     async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
@@ -3883,6 +3952,79 @@ impl SyncStore for MyStore {
             )
             .await
             .my()?;
+            Ok(c.affected_rows())
+        })
+        .await
+    }
+
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        if pick.limit == 0 || pick.events.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let listed = pick.events.as_deref().map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+        let select = format!(
+            "SELECT id, tenant_id, space_id FROM outbox WHERE feed = ? AND (state = 2 OR (? AND state = 1)) AND id > ?
+               AND (? IS NULL OR id <= ?) AND (? IS NULL OR created_ms >= ?){listed} ORDER BY id LIMIT ? FOR UPDATE"
+        );
+        let until = pick.until.map(|u| u.0 as i64);
+        retried("outbox_redo", || async {
+            let mut tx = self.write_tx().await?;
+            let p = vec![
+                Value::from(feed.0.as_str()),
+                Value::from(pick.delivered),
+                u(pick.after.0),
+                Value::from(until),
+                Value::from(until),
+                Value::from(pick.since_ms),
+                Value::from(pick.since_ms),
+                int(pick.limit),
+            ];
+            let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = tx.exec(select.as_str(), p).await.my()?;
+            // Per space: not due while a later event of it is out (leased, or waiting for a retry), so one space's
+            // events never go to two consumers at once.
+            let mut by_space: std::collections::BTreeMap<(Vec<u8>, Vec<u8>), Vec<i64>> = std::collections::BTreeMap::new();
+            for (id, t, s) in &rows {
+                by_space.entry((t.clone(), s.clone())).or_default().push(*id);
+            }
+            for ((t, s), ids) in by_space {
+                let held: Option<Option<i64>> = tx
+                    .exec_first(
+                        "SELECT MAX(next_ms) FROM outbox WHERE feed = ? AND tenant_id = ? AND space_id = ? AND state = 0",
+                        (feed.0.as_str(), t, s),
+                    )
+                    .await
+                    .my()?;
+                let due = held.flatten().map_or(now_ms, |h| h.max(now_ms));
+                for chunk in ids.chunks(CHUNK) {
+                    let marks = vec!["?"; chunk.len()].join(",");
+                    let mut p = vec![int(due)];
+                    p.extend(chunk.iter().map(|i| int(*i)));
+                    tx.exec_drop(
+                        format!(
+                            "UPDATE outbox SET state = 0, attempts = 0, next_ms = ?, done_ms = NULL WHERE id IN ({marks})"
+                        ),
+                        p,
+                    )
+                    .await
+                    .my()?;
+                }
+            }
+            tx.commit().await.my()?;
+            Ok(rows.into_iter().map(|(i, _, _)| OutboxPos(i as u64)).collect())
+        })
+        .await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        if events.is_some_and(<[OutboxPos]>::is_empty) {
+            return Ok(0);
+        }
+        let listed = events.map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+        retried("outbox_discard", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(format!("DELETE FROM outbox WHERE feed = ? AND state = 2{listed}"), (feed.0.as_str(),))
+                .await
+                .my()?;
             Ok(c.affected_rows())
         })
         .await
@@ -4544,6 +4686,19 @@ impl MyWrite {
             device_rows,
         )
         .await?;
+        let author_rows: Vec<[Value; 4]> = batch
+            .authors
+            .iter()
+            .map(|a| [tb.clone(), sb.clone(), b(a.device.as_bytes()), b(a.account.as_bytes())])
+            .collect();
+        // A device already bound keeps its account.
+        insert_rows(
+            tx,
+            "INSERT INTO space_authors (tenant_id, space_id, device_id, account_id) VALUES",
+            "AS new ON DUPLICATE KEY UPDATE account_id = space_authors.account_id",
+            author_rows,
+        )
+        .await?;
         // The last upsert per key wins.
         let recs: BTreeMap<RecordKey, _> = batch.records.iter().map(|r| (r.key, r)).collect();
         let record_rows: Vec<[Value; 7]> = recs
@@ -4831,6 +4986,24 @@ impl SpaceWrite for MyWrite {
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
         Ok(device_seqs(self.tx()?, t, s, devices).await?.into_iter().collect())
+    }
+
+    async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        authors_of(self.tx()?, t, s, devices).await
+    }
+
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        let t = self.tenant;
+        let row = self
+            .tx()?
+            .exec_first::<Row, _, _>(
+                "SELECT account_id FROM space_authors WHERE tenant_id = ? AND device_id = ? LIMIT 1",
+                (b(t.as_bytes()), b(device.as_bytes())),
+            )
+            .await
+            .my()?;
+        row.map(|r| Columns::id(&r, 0, AccountId::from_slice, "account id")).transpose()
     }
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {

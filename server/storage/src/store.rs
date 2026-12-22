@@ -16,11 +16,11 @@ use crate::types::{
     BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
     ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage,
     KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
-    ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow,
-    SupportChange, SupportRequest,
+    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredWindow, SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -358,6 +358,8 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
     /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
+    /// Its devices' bindings to spaces name the nil account from then on (records it wrote name no author), and stay,
+    /// so no other account can take its device ids.
     /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
     /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
     /// any row here), and only then writes `events` (about no space, seq 0).
@@ -574,6 +576,25 @@ pub trait SyncStore: Send + Sync + 'static {
     /// the earliest is due, how many scheduled notifications are armed and when the earliest is due. For the metrics, every few seconds:
     /// both tables are small next to the change logs, and the earliest due time comes from an index.
     fn notify_stats(&self) -> impl Future<Output = Result<NotifyStats, StoreError>> + Send;
+
+    /// The accounts the devices that wrote in a space write for (design §14.1, G1), in device id order after
+    /// `after`, at most `limit`. Devices of erased accounts are left out.
+    fn space_authors(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
+
+    /// The accounts of `devices` in a space (any order; devices that never wrote there, and those of erased accounts,
+    /// are left out).
+    fn space_authors_of(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        devices: &[DeviceId],
+    ) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
 
     /// An account's devices, active and revoked, oldest first.
     fn account_devices(
@@ -1162,6 +1183,23 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Queues every dead event of `feed` again, due at `now_ms` with no attempts; returns how many.
     fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// Queues the finished events of `feed` that `pick` names again (dead letters, or a replay of delivered ones
+    /// too), due at `now_ms` with no attempts; returns their positions, in order. Each space's events are still
+    /// leased in position order, so a replayed event goes before the later pending ones of its space.
+    fn outbox_redo(
+        &self,
+        feed: &FeedId,
+        pick: &OutboxPick,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<OutboxPos>, StoreError>> + Send;
+
+    /// Deletes dead events of `feed`: the listed ones, or with `None` every one; returns how many went.
+    fn outbox_discard(
+        &self,
+        feed: &FeedId,
+        events: Option<&[OutboxPos]>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Deletes up to `limit` events of `feed` delivered before `delivered_before_ms` or given up on before
     /// `dead_before_ms`; returns how many went.
     fn outbox_purge(
@@ -1367,6 +1405,17 @@ pub trait SpaceWrite {
         &mut self,
         devices: &[DeviceId],
     ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceSeq)>, StoreError>> + Send;
+
+    /// The accounts `devices` write for in the space, read under the lock (any order; devices that never wrote
+    /// there are left out). A device of an erased account names the nil account.
+    fn authors(&mut self, devices: &[DeviceId]) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
+
+    /// The account `device` writes for in any space of the tenant (the nil account once that account was erased),
+    /// if it wrote in one since the server kept authors.
+    fn device_account(
+        &mut self,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Which of `series` the space has deleted (any order; others are left out). Chunks of a deleted series are
     /// refused.

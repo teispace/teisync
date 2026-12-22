@@ -115,4 +115,25 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue);
    * @return The updatedHlc.
    */
   long getUpdatedHlc();
+
+  /**
+   * <pre>
+   * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+   * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+   * </pre>
+   *
+   * <code>bytes created_by = 7;</code>
+   * @return The createdBy.
+   */
+  com.google.protobuf.ByteString getCreatedBy();
+
+  /**
+   * <pre>
+   * The account of its newest write (the last writer), the same way.
+   * </pre>
+   *
+   * <code>bytes updated_by = 8;</code>
+   * @return The updatedBy.
+   */
+  com.google.protobuf.ByteString getUpdatedBy();
 }

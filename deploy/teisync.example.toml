@@ -156,8 +156,8 @@ listen = "0.0.0.0:9464"
 # teisync_signature = false once your receiver uses the Standard Webhooks headers. A 2xx takes the whole post; anything
 # else is retried with backoff (Retry-After is honoured), one space's events always in order.
 # member.changed carries the acting account as `by` beside `member`; space.deleted carries `cause` (admin, member or
-# account.erased) and `by`. Feeds can also be defined, pulled, acknowledged and redelivered through
-# /v1/admin/events (design §8.5).
+# account.erased) and `by`. Feeds can also be defined, pulled, acknowledged, replayed from a cursor, and their dead
+# letters redelivered or discarded through /v1/admin/events (design §8.5).
 # max_pending = 1000000          # undelivered events a feed holds before its on_full applies
 # max_values_bytes = 65536       # field values per event; larger ones carry "fields_omitted": true
 # poll_ms = 500                  # how often each node looks for events to post
@@ -180,11 +180,13 @@ listen = "0.0.0.0:9464"
 # tenant = "0193a1b2-0000-7000-8000-000000000001"   # only this tenant's events
 # kinds = ["record.*", "member.changed", "space.*", "device.*"]   # empty: every kind
 # space_kinds = ["team"]                   # empty: every space kind
+# spaces = ["0193a1b2-0000-7000-8000-0000000000aa"]   # only these spaces' events; empty: every space
 # collections = ["task"]                   # record and entry events of these only; empty: all
 # values = ["task"]                        # collections whose field values the events carry ("*": all), readable spaces only
 # max_pending = 100000
 # on_full = "drop"                         # or "block": writes that would emit to it wait (retry) until it drains
-# format = "teisync"                       # or "cloudevents": each post a CloudEvents 1.0 batch
+# format = "teisync"                       # or "cloudevents": each post a CloudEvents 1.0 batch; or one event
+#                                          # per post: "cloudevents_structured" or "cloudevents_binary" (ce-* headers)
 
 # Push notifications (design §14.2 B6). Members ask the server to notify a space (POST /v1/spaces/{space}/notify);
 # the app's backend may too (POST /v1/admin/spaces/{space}/notify). Payloads are sealed on the device and opened by

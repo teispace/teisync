@@ -25,12 +25,12 @@ use teisync_storage::{
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
     IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
     LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest,
+    SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -72,6 +72,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0034_share_live.sql"),
     include_str!("0035_api_keys.sql"),
     include_str!("0036_support_requests.sql"),
+    include_str!("0037_space_authors.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -1247,6 +1248,13 @@ impl SyncStore for SqliteStore {
                 .db()?;
             n += tx.execute("UPDATE blobs SET account_id = NULL WHERE tenant_id = ?1 AND account_id = ?2", key).db()?;
             n += tx.execute("DELETE FROM space_invites WHERE tenant_id = ?1 AND claimed_by = ?2", key).db()?;
+            // Its devices stay bound, to no account, so no other account takes their ids.
+            n += tx
+                .execute(
+                    "UPDATE space_authors SET account_id = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
+                )
+                .db()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
             }
@@ -1627,6 +1635,50 @@ impl SyncStore for SqliteStore {
                 .db()?;
             key.map(|k| <[u8; 32]>::try_from(k.as_slice()).map_err(|_| StoreError::Corrupt("device key".into())))
                 .transpose()
+        })
+        .await
+    }
+
+    async fn space_authors(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        call(&self.reader, move |conn| {
+            let after = after.map_or_else(Vec::new, |d| d.as_bytes().to_vec());
+            let mut st = conn
+                .prepare_cached(
+                    "SELECT device_id, account_id FROM space_authors
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND device_id > ?3 AND account_id <> ?5
+                     ORDER BY device_id LIMIT ?4",
+                )
+                .db()?;
+            let nil = AccountId::nil();
+            let rows = st
+                .query_map(params![t.as_bytes(), s.as_bytes(), after, i64::from(limit), nil.as_bytes()], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .db()?;
+            rows.map(|r| {
+                let (d, a) = r.db()?;
+                space_author(&d, &a)
+            })
+            .collect()
+        })
+        .await
+    }
+
+    async fn space_authors_of(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        devices: &[DeviceId],
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let devices = devices.to_vec();
+        call(&self.reader, move |conn| {
+            Ok(authors_of(conn, t, s, &devices)?.into_iter().filter(|a| a.account != AccountId::nil()).collect())
         })
         .await
     }
@@ -3576,6 +3628,56 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        if pick.limit == 0 || pick.events.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        let (feed, pick) = (feed.0.clone(), pick.clone());
+        call(&self.writer, move |conn| {
+            let listed = pick.events.as_deref().map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+            let sql = format!(
+                "SELECT id FROM outbox WHERE feed = ?1 AND (state = 2 OR (?2 AND state = 1)) AND id > ?3
+                   AND (?4 IS NULL OR id <= ?4) AND (?5 IS NULL OR created_ms >= ?5){listed} ORDER BY id LIMIT ?6"
+            );
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let until = pick.until.map(|u| u.0 as i64);
+            let ids: Vec<i64> = tx
+                .prepare(&sql)
+                .db()?
+                .query_map(params![feed, pick.delivered, pick.after.0 as i64, until, pick.since_ms, pick.limit], |r| {
+                    r.get(0)
+                })
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            for id in &ids {
+                // Not due while a later event of its space is out (leased, or waiting for a retry): one space's
+                // events never go to two consumers at once.
+                tx.prepare_cached(
+                    "UPDATE outbox SET state = 0, attempts = 0, done_ms = NULL, next_ms = max(?2, coalesce((
+                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = outbox.feed AND p.tenant_id = outbox.tenant_id
+                         AND p.space_id = outbox.space_id AND p.state = 0), ?2)) WHERE id = ?1",
+                )
+                .db()?
+                .execute(params![id, now_ms])
+                .db()?;
+            }
+            tx.commit().db()?;
+            Ok(ids.into_iter().map(|i| OutboxPos(i as u64)).collect())
+        })
+        .await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        let feed = feed.0.clone();
+        let listed = events.map_or(String::new(), |e| format!(" AND id IN ({})", outbox_ids(e)));
+        call(&self.writer, move |conn| {
+            let sql = format!("DELETE FROM outbox WHERE feed = ?1 AND state = 2{listed}");
+            Ok(conn.execute(&sql, params![feed]).db()? as u64)
+        })
+        .await
+    }
+
     async fn outbox_purge(
         &self,
         feed: &FeedId,
@@ -3982,6 +4084,47 @@ fn known(conn: &Connection, t: TenantId, s: SpaceId, c: ChangeId) -> Result<Opti
     }))
 }
 
+/// A [`SpaceAuthor`] from its columns.
+fn space_author(device: &[u8], account: &[u8]) -> Result<SpaceAuthor, StoreError> {
+    let device = DeviceId::from_bytes(<[u8; 16]>::try_from(device).map_err(|_| corrupt("device id"))?);
+    let account = AccountId::from_bytes(<[u8; 16]>::try_from(account).map_err(|_| corrupt("account id"))?);
+    Ok(SpaceAuthor { device, account })
+}
+
+/// The accounts of `devices` in a space; devices that never wrote there are left out.
+fn authors_of(
+    conn: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    devices: &[DeviceId],
+) -> Result<Vec<SpaceAuthor>, StoreError> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT account_id FROM space_authors WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3",
+        )
+        .db()?;
+    let mut out = Vec::new();
+    for d in devices {
+        let a: Option<Vec<u8>> =
+            st.query_row(params![t.as_bytes(), s.as_bytes(), d.as_bytes()], |r| r.get(0)).optional().db()?;
+        if let Some(a) = a {
+            out.push(space_author(d.as_bytes(), &a)?);
+        }
+    }
+    Ok(out)
+}
+
+/// The account `device` writes for in any space of the tenant.
+fn device_account(conn: &Connection, t: TenantId, d: DeviceId) -> Result<Option<AccountId>, StoreError> {
+    let a: Option<Vec<u8>> = conn
+        .prepare_cached("SELECT account_id FROM space_authors WHERE tenant_id = ?1 AND device_id = ?2 LIMIT 1")
+        .db()?
+        .query_row(params![t.as_bytes(), d.as_bytes()], |r| r.get(0))
+        .optional()
+        .db()?;
+    a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()
+}
+
 fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> Result<Option<DeviceSeq>, StoreError> {
     let v: Option<i64> = conn
         .prepare_cached("SELECT last_seq FROM device_seqs WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3")
@@ -4108,6 +4251,15 @@ fn commit_batch(
         )
         .db()?
         .execute(params![tb, sb, d.as_bytes(), n.0 as i64])
+        .db()?;
+    }
+    for a in &batch.authors {
+        tx.prepare_cached(
+            "INSERT INTO space_authors (tenant_id, space_id, device_id, account_id) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (tenant_id, space_id, device_id) DO NOTHING",
+        )
+        .db()?
+        .execute(params![tb, sb, a.device.as_bytes(), a.account.as_bytes()])
         .db()?;
     }
     let live = if before.account.is_some() && !batch.records.is_empty() {
@@ -4444,6 +4596,16 @@ impl SpaceWrite for SqliteWrite {
             Ok(out)
         })
         .await
+    }
+
+    async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
+        let (t, s, devices) = (self.tenant, self.info.id, devices.to_vec());
+        self.run(move |conn| authors_of(conn, t, s, &devices)).await
+    }
+
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        let t = self.tenant;
+        self.run(move |conn| device_account(conn, t, device)).await
     }
 
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {

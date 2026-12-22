@@ -25,10 +25,10 @@ use crate::{
     AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
     CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
-    NewSession, NewSpace, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut,
-    Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange,
-    SupportRequest, SupportState, SyncStore,
+    NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
+    SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -96,6 +96,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     dedupes_by_change_and_device_seq(&*store).await;
     dropped_and_failed_writes_roll_back(&*store).await;
     changes_after_pages(&*store).await;
+    space_authors_bind_once(&*store).await;
     series_index_and_delete(&*store).await;
     kv_latest_keeps_the_newest_change(&*store).await;
     prune_keeps_the_latest_kv_changes(&*store).await;
@@ -107,6 +108,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     outbox_events_commit_with_writes(&*store).await;
     outbox_device_events(&*store).await;
     outbox_lease_ack_and_fail(&*store).await;
+    outbox_redo_and_discard(&*store).await;
     outbox_leases_are_exclusive(store.clone()).await;
     status_blocks_writes(&*store).await;
     updates_a_space_in_one_step(&*store).await;
@@ -153,6 +155,57 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     storage_size_names_every_sized_table(&*store).await;
     field_keys_are_made_once_and_stay_destroyed(&*store).await;
     field_keys_race_to_one_outcome(store.clone()).await;
+}
+
+/// A device's account in a space is bound by the first commit that names it and kept after (design §14.1, G1);
+/// the binding reads under the lock and outside it, pages by device, names no account once its account is erased
+/// (and stays taken), and goes with its space.
+pub async fn space_authors_bind_once<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
+    let mut devices: Vec<DeviceId> = (0..3).map(|_| DeviceId::new_random()).collect();
+    devices.sort();
+    let (d1, d2, d3) = (devices[0], devices[1], devices[2]);
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+
+    let bind = |device, account| SpaceAuthor { device, account };
+    let batch = CommitBatch { authors: vec![bind(d1, alice), bind(d3, bob)], ..accepts(&[change(d1, 1, vec![1])]) };
+    commit(store, t, s, batch).await.unwrap();
+    // A second binding of d1 (to bob) changes nothing; d2 is new.
+    let batch = CommitBatch { authors: vec![bind(d1, bob), bind(d2, alice)], ..accepts(&[change(d1, 2, vec![2])]) };
+    commit(store, t, s, batch).await.unwrap();
+
+    let all = store.space_authors(t, s, None, 10).await.unwrap();
+    assert_eq!(all, vec![bind(d1, alice), bind(d2, alice), bind(d3, bob)]);
+    assert_eq!(store.space_authors(t, s, None, 2).await.unwrap(), all[..2]);
+    assert_eq!(store.space_authors(t, s, Some(d2), 10).await.unwrap(), all[2..]);
+    let mut some = store.space_authors_of(t, s, &[d3, DeviceId::new_random(), d1]).await.unwrap();
+    some.sort_by_key(|a| a.device);
+    assert_eq!(some, vec![bind(d1, alice), bind(d3, bob)]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.authors(&[d2]).await.unwrap(), vec![bind(d2, alice)]);
+    // A device writes for one account in every space of the tenant.
+    assert_eq!(w.device_account(d3).await.unwrap(), Some(bob));
+    assert_eq!(w.device_account(DeviceId::new_random()).await.unwrap(), None);
+    drop(w);
+    // Another space and another tenant don't see them.
+    let (t2, s2) = fresh(store).await;
+    assert_eq!(store.space_authors(t2, s2, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+    assert_eq!(store.space_authors_of(t2, s, &[d1]).await.unwrap(), Vec::<SpaceAuthor>::new());
+
+    // Erasing bob leaves his device bound to no account: lists leave it out, and nobody else can take it.
+    store.account_erase(t, bob, format!("authors-{bob}"), true, vec![]).await.unwrap();
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), all[..2]);
+    assert_eq!(store.space_authors_of(t, s, &[d3]).await.unwrap(), Vec::<SpaceAuthor>::new());
+    let batch = CommitBatch { authors: vec![bind(d3, alice)], ..accepts(&[change(d1, 3, vec![3])]) };
+    commit(store, t, s, batch).await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.authors(&[d3]).await.unwrap(), vec![bind(d3, AccountId::nil())]);
+    assert_eq!(w.device_account(d3).await.unwrap(), Some(AccountId::nil()));
+    drop(w);
+    // Deleting the space forgets them all.
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -2172,6 +2225,117 @@ pub async fn outbox_device_events<S: SyncStore>(store: &S) {
     let events = pending(store, &f).await;
     assert_eq!(payloads(&events), vec![1, 5]);
     assert!(events.iter().all(|e| e.tenant == t && e.space == SpaceId::nil() && e.seq == Seq::ZERO));
+}
+
+/// Finished events queue again by pick: dead letters (all, or listed ones), a replay of delivered ones after a
+/// position, up to one, from a time, a page at a time, never another feed's; a replayed event goes before the later
+/// pending ones of its space. Dead letters are discarded, listed or all.
+pub async fn outbox_redo_and_discard<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let (f, g) = (feed("redo"), feed("redo-other"));
+    store.feed_put(&f, "{}", NOW_MS).await.unwrap();
+    store.feed_put(&g, "{}", NOW_MS).await.unwrap();
+    let d = DeviceId::new_random();
+    let at = |p: u8, ms: i64| NewOutboxEvent { at_ms: ms, ..ev(&f, Some(0), p) };
+    for (space, n, e) in [
+        (s, 1, vec![at(1, NOW_MS), ev(&g, Some(0), 9)]),
+        (s2, 1, vec![at(2, NOW_MS)]),
+        (s, 2, vec![at(3, NOW_MS + 100)]),
+        (s2, 2, vec![at(4, NOW_MS + 100)]),
+    ] {
+        let b = CommitBatch {
+            entries: vec![BatchEntry::Accept(change(d, n, vec![]))],
+            outbox: e,
+            ..CommitBatch::default()
+        };
+        commit(store, t, space, b).await.unwrap();
+    }
+    let all = pending(store, &f).await;
+    let pos: Vec<OutboxPos> = all.iter().map(|e| e.pos).collect();
+    let theirs = pending(store, &g).await[0].pos;
+    // Deliver everything, then 4 goes dead.
+    let fr = &f;
+    let deliver = |n: usize| async move {
+        let leased = store.outbox_lease(fr, NOW_MS + 2000, 1000, 100).await.unwrap();
+        assert_eq!(leased.len(), n, "{leased:?}");
+        let p: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
+        store.outbox_ack(fr, &p, NOW_MS + 2000).await.unwrap();
+        payloads(&leased)
+    };
+    let leased = store.outbox_lease(&f, NOW_MS + 1000, 1000, 100).await.unwrap();
+    store.outbox_ack(&f, &pos[..3], NOW_MS + 1000).await.unwrap();
+    assert_eq!(store.outbox_fail(&f, &[leased[3].pos], None, "gone", NOW_MS + 1000).await.unwrap(), 1);
+    let redo = |p: OutboxPick| async move { store.outbox_redo(fr, &p, NOW_MS + 2000).await.unwrap() };
+
+    // Listed dead letters only: 1 is delivered, not dead; nothing listed, nothing queued.
+    let listed = OutboxPick { events: Some(vec![pos[3], pos[0]]), limit: 10, ..OutboxPick::default() };
+    assert_eq!(redo(listed).await, vec![pos[3]]);
+    assert_eq!(redo(OutboxPick { events: Some(vec![]), limit: 10, ..OutboxPick::default() }).await, vec![]);
+    let again = pending(store, &f).await;
+    assert_eq!((payloads(&again), again[0].attempts), (vec![4], 0));
+    assert_eq!(deliver(1).await, vec![4]);
+
+    // A replay up to a position, and from a time.
+    let replay = |after: OutboxPos, until, since_ms, limit| OutboxPick {
+        delivered: true,
+        after,
+        until,
+        since_ms,
+        limit,
+        ..OutboxPick::default()
+    };
+    assert_eq!(redo(replay(OutboxPos::ZERO, Some(pos[1]), None, 10)).await, vec![pos[0], pos[1]]);
+    assert_eq!(deliver(2).await, vec![1, 2]);
+    assert_eq!(redo(replay(OutboxPos::ZERO, None, Some(NOW_MS + 100), 10)).await, vec![pos[2], pos[3]]);
+    assert_eq!(deliver(2).await, vec![3, 4]);
+    // A page at a time, after a position; pending events aren't touched.
+    assert_eq!(redo(replay(pos[0], None, None, 1)).await, vec![pos[1]]);
+    assert_eq!(redo(replay(pos[0], None, None, 1)).await, vec![pos[2]]);
+    assert_eq!(redo(replay(pos[2], None, None, 0)).await, vec![]);
+    assert_eq!(deliver(2).await, vec![2, 3]);
+    // Another feed's events can't be queued through this one.
+    let mut cross = replay(OutboxPos::ZERO, None, None, 10);
+    cross.events = Some(vec![theirs]);
+    assert_eq!(redo(cross).await, vec![]);
+
+    // A replayed event waits while a later event of its space is out (never two of one space at once), then goes
+    // first.
+    let b = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 3, vec![]))],
+        outbox: vec![ev(&f, Some(0), 5)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, b).await.unwrap();
+    assert_eq!(payloads(&store.outbox_lease(&f, NOW_MS + 2000, 1000, 100).await.unwrap()), vec![5]);
+    assert_eq!(redo(replay(OutboxPos::ZERO, Some(pos[0]), None, 10)).await, vec![pos[0]]);
+    assert_eq!(store.outbox_lease(&f, NOW_MS + 2999, 1000, 100).await.unwrap(), vec![], "5 is still out");
+    let both = store.outbox_lease(&f, NOW_MS + 3000, 1000, 100).await.unwrap();
+    assert_eq!(payloads(&both), vec![1, 5]);
+    let p: Vec<OutboxPos> = both.iter().map(|e| e.pos).collect();
+    assert_eq!(store.outbox_ack(&f, &p, NOW_MS + 3000).await.unwrap(), 2);
+
+    // Dead letters are discarded, listed or all; delivered ones and other feeds' are left alone.
+    let leased = {
+        redo(replay(OutboxPos::ZERO, Some(pos[1]), None, 10)).await;
+        store.outbox_lease(&f, NOW_MS + 3000, 1000, 100).await.unwrap()
+    };
+    let p: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
+    assert_eq!(store.outbox_fail(&f, &p, None, "gone", NOW_MS + 3000).await.unwrap(), 2);
+    store
+        .outbox_fail(&g, &[store.outbox_lease(&g, NOW_MS, 1000, 1).await.unwrap()[0].pos], None, "x", NOW_MS)
+        .await
+        .unwrap();
+    assert_eq!(store.outbox_discard(&f, Some(&[pos[0], pos[2], theirs])).await.unwrap(), 1);
+    assert_eq!(store.outbox_discard(&f, Some(&[])).await.unwrap(), 0);
+    assert_eq!(store.outbox_discard(&f, None).await.unwrap(), 1);
+    let st = store.outbox_stats().await.unwrap();
+    let mine = st.iter().find(|x| x.feed == f).unwrap();
+    assert_eq!((mine.pending, mine.delivered, mine.dead), (0, 3, 0));
+    assert_eq!(st.iter().find(|x| x.feed == g).unwrap().dead, 1, "another feed's dead letter stays");
+    assert!(store.feed_delete(&f).await.unwrap() && store.feed_delete(&g).await.unwrap());
 }
 
 /// Feeds register, list and go; leases hand out due events in order, one space's events to one holder at a time;

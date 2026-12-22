@@ -206,7 +206,7 @@ impl Store {
 
 /// The ops that bring the target's record (if any) up to date with ours: a create (or append) when it has none;
 /// otherwise the fields we wrote later than it did.
-fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
+pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
     let (coll, rec) = (c.id, mine.id);
     let Some(theirs) = theirs else {
         if c.kind == CollectionKind::Append {

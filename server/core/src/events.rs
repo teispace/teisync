@@ -78,9 +78,20 @@ pub enum Format {
     /// A [CloudEvents 1.0](https://cloudevents.io) batch, `application/cloudevents-batch+json`: an array of events
     /// whose `data` is the teisync event (see [`cloud_event`]).
     Cloudevents,
+    /// One CloudEvent per post in structured mode, `application/cloudevents+json`: the event of [`cloud_event`], for
+    /// receivers that don't take batches.
+    CloudeventsStructured,
+    /// One CloudEvent per post in binary mode: its attributes in `ce-*` headers and the teisync event as the
+    /// `application/json` body.
+    CloudeventsBinary,
 }
 
 impl Format {
+    /// Whether each post carries one event.
+    pub const fn one_per_post(self) -> bool {
+        matches!(self, Self::CloudeventsStructured | Self::CloudeventsBinary)
+    }
+
     #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
     fn is_default(&self) -> bool {
         *self == Self::Teisync
@@ -120,6 +131,9 @@ pub struct FeedSpec {
     /// Only events about spaces of these kinds; empty: all (and events about no space, such as devices').
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub space_kinds: Vec<String>,
+    /// Only events about these spaces (UUID text); empty: all (and events about no space).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<String>,
     /// Only record and entry events of these collections (other kinds pass); empty: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
@@ -158,6 +172,7 @@ impl Default for FeedSpec {
             tenant: None,
             kinds: Vec::new(),
             space_kinds: Vec::new(),
+            spaces: Vec::new(),
             collections: Vec::new(),
             values: Vec::new(),
             max_pending: None,
@@ -238,7 +253,10 @@ impl FeedSpec {
         if let Some(t) = &self.tenant {
             t.parse::<TenantId>().map_err(|_| "tenant is not a valid id".to_owned())?;
         }
-        let lists = [&self.kinds, &self.space_kinds, &self.collections, &self.values];
+        if self.spaces.iter().any(|s| s.parse::<SpaceId>().is_err()) {
+            return Err("spaces holds space ids".into());
+        }
+        let lists = [&self.kinds, &self.space_kinds, &self.spaces, &self.collections, &self.values];
         if lists.iter().any(|l| l.len() > 100 || l.iter().any(|x| x.is_empty() || x.len() > 128)) {
             return Err("filters hold at most 100 names of 1 to 128 bytes".into());
         }
@@ -287,6 +305,7 @@ pub struct Feed {
     /// Its definition.
     pub spec: FeedSpec,
     tenant: Option<TenantId>,
+    spaces: HashSet<SpaceId>,
     full: AtomicBool,
     dropped: AtomicU64,
 }
@@ -311,6 +330,9 @@ impl Feed {
             return false;
         }
         if !s.space_kinds.is_empty() && !ev.space.is_some_and(|sp| s.space_kinds.contains(&sp.kind)) {
+            return false;
+        }
+        if !s.spaces.is_empty() && !ev.space.is_some_and(|sp| self.spaces.contains(&sp.id)) {
             return false;
         }
         match ev.collection.as_deref() {
@@ -472,6 +494,7 @@ impl Events {
             next.push(Arc::new(Feed {
                 id: f.feed.clone(),
                 tenant: spec.tenant.as_deref().and_then(|t| t.parse().ok()),
+                spaces: spec.spaces.iter().filter_map(|s| s.parse().ok()).collect(),
                 spec,
                 full: AtomicBool::new(prev.is_some_and(|p| p.is_full())),
                 dropped: AtomicU64::new(prev.map_or(0, |p| p.dropped())),
@@ -1108,6 +1131,20 @@ mod cloud_tests {
         assert_eq!(c["datacontenttype"], "application/json");
         assert_eq!(c["data"]["seq"], 3);
         assert_eq!(c["data"]["kind"], "record.changed");
+    }
+
+    #[test]
+    fn cloudevents_modes_are_named_and_post_one_event() {
+        for (name, format, one) in [
+            ("teisync", Format::Teisync, false),
+            ("cloudevents", Format::Cloudevents, false),
+            ("cloudevents_structured", Format::CloudeventsStructured, true),
+            ("cloudevents_binary", Format::CloudeventsBinary, true),
+        ] {
+            let spec: FeedSpec = serde_json::from_str(&format!(r#"{{"format":"{name}"}}"#)).unwrap();
+            assert_eq!((spec.format, spec.format.one_per_post()), (format, one), "{name}");
+        }
+        assert!(serde_json::from_str::<FeedSpec>(r#"{"format":"cloudevents-binary"}"#).is_err());
     }
 
     #[test]

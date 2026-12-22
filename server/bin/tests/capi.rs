@@ -251,6 +251,11 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         alice.ok::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: Some(kind) }).id
     };
     let (alice_account, bob_account) = (account_of("alice"), account_of("bob"));
+    // Authorship (design §14.1, G1): Bob's device names the account that created Alice's note, and wrote it last.
+    eventually("bob names the note's author", || {
+        let row = bob.ok::<pb::GetReply>(Method::Get, &get).row.unwrap();
+        row.created_by == alice_account && row.updated_by == alice_account
+    });
     let space = alice
         .ok::<pb::CreatePrivateSpaceReply>(
             Method::CreatePrivateSpace,
@@ -543,6 +548,29 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     };
     assert!(has("alice"), "alice's devices registered her card");
     assert!(!has("nobody-yet"), "an account no device registered has no keys");
+
+    // Leaving with her own records (#156): Alice's note moves from the shared space to a private space of hers; a
+    // readable space's membership is the backend's, so she stays a member.
+    let hers = alice
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "notes".into() },
+        )
+        .space;
+    eventually("alice holds her new key", || {
+        alice.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: hers.clone() }).has_key
+    });
+    let leave_with = pb::LeaveWithRequest { from: get.space.clone(), to: hers.clone(), timeout_ms: 10_000 };
+    let out = alice.ok::<pb::LeaveWithReply>(Method::LeaveWith, &leave_with);
+    assert_eq!((out.moved, out.pending, out.left), (1, 0, false));
+    let moved = pb::GetRequest { space: hers.clone(), collection: "note".into(), id: get.id.clone() };
+    assert_eq!(
+        text(alice.ok::<pb::GetReply>(Method::Get, &moved).row.unwrap().fields.get("body")),
+        Value::from("with a photo")
+    );
+    eventually("bob sees it moved out", || bob.ok::<pb::GetReply>(Method::Get, &get).row.is_some_and(|r| r.deleted));
+    let same = pb::LeaveWithRequest { from: get.space.clone(), to: get.space.clone(), timeout_ms: 0 };
+    assert_eq!(alice.call::<pb::LeaveWithReply>(Method::LeaveWith, &same).unwrap_err().code(), ErrorCode::Invalid);
 
     // Everything synced: the outbox drains and nothing was refused or quarantined.
     eventually("alice's outbox drains", || {

@@ -38,6 +38,8 @@
 //! the protocol's 16 MiB are refused; [`Client::changes`] and [`Client::ephemeral`] keep at most
 //! [`EVENT_BUFFER`] events for a receiver that doesn't read (it then sees `Lagged`), and none without receivers.
 
+#[cfg(feature = "http")]
+mod authors;
 #[cfg(feature = "private")]
 mod contacts;
 mod driver;
@@ -48,6 +50,7 @@ mod export;
 mod files;
 #[cfg(feature = "http")]
 mod http;
+mod leave_with;
 #[cfg(feature = "private")]
 mod link;
 mod mailbox;
@@ -78,6 +81,7 @@ pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
 pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
+pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
@@ -104,9 +108,9 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
-    PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window,
-    Writer,
+    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
+    PendingTarget, PendingTouch, RecordRef, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState,
+    Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -484,6 +488,21 @@ pub struct Client {
     live: Arc<share_live::LiveLinks>,
 }
 
+/// The server's HTTP API, when the config names a server, and the task that names authors through it.
+#[cfg(feature = "http")]
+fn open_http(
+    server: Option<&str>,
+    token: &str,
+    rt: &tokio::runtime::Handle,
+    store: &Arc<Mutex<Store>>,
+    changes: &broadcast::Sender<ChangeTags>,
+) -> Result<Option<Arc<ephemeral::Http>>, Error> {
+    let Some(url) = server else { return Ok(None) };
+    let http = Arc::new(ephemeral::Http::new(url, token)?);
+    authors::spawn(rt, http.clone(), store, changes.subscribe());
+    Ok(Some(http))
+}
+
 impl Client {
     /// Opens the database and starts the background task (stopped until [`Client::start`]).
     // Without files nothing keeps the config; the signature stays the same in every build.
@@ -561,10 +580,7 @@ impl Client {
             None => None,
         };
         #[cfg(feature = "http")]
-        let http = match &config.server {
-            Some(url) => Some(Arc::new(ephemeral::Http::new(url, &config.token)?)),
-            None => None,
-        };
+        let http = open_http(config.server.as_deref(), &config.token, &rt, &store, &changes)?;
         let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
@@ -757,6 +773,17 @@ impl Client {
     /// The signed-in account, once the server has told it (after the first connection).
     pub fn account(&self) -> Result<Option<AccountId>, Error> {
         self.read(Store::account)
+    }
+
+    /// Asks the server now which accounts wrote the records of readable and server spaces whose authors this device
+    /// doesn't know yet (design §14.1, G1; [`Row::created_by`], [`Row::updated_by`]), and returns how many devices
+    /// it named. A background task does the same after changes arrive; this is for an app that wants the names
+    /// before it shows a list. Private spaces need no asking: their authors come from the device certificates.
+    /// Needs the network.
+    #[cfg(feature = "http")]
+    pub async fn refresh_authors(&self) -> Result<usize, Error> {
+        let http = self.http.clone().ok_or(Error::NotConfigured("naming authors needs Config::server"))?;
+        authors::refresh(&http, &Arc::downgrade(&self.store)).await
     }
 
     /// Subscribes to a server stream, such as a ranked feed or a post's comments (design §6.4). The window is kept

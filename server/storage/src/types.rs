@@ -737,6 +737,32 @@ pub struct StoredFeed {
     pub updated_ms: i64,
 }
 
+/// Which finished events of a feed to queue again ([`SyncStore::outbox_redo`](crate::SyncStore::outbox_redo)):
+/// its dead letters, and with `delivered` its delivered events too (a replay), positioned after `after` and up to
+/// `until`, created at or after `since_ms`, and, when `events` is given, only those; at most `limit`, in position
+/// order.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct OutboxPick {
+    /// Delivered events as well as dead ones.
+    pub delivered: bool,
+    /// Only these positions.
+    pub events: Option<Vec<OutboxPos>>,
+    /// Positions after this one.
+    pub after: OutboxPos,
+    /// Positions up to this one, inclusive.
+    pub until: Option<OutboxPos>,
+    /// Events created at or after this time, in Unix milliseconds.
+    pub since_ms: Option<i64>,
+    /// The most events queued.
+    pub limit: u32,
+}
+
+/// Positions as SQL integer literals, comma-separated, for an `IN (…)` list (backends build their own SQL from it;
+/// numbers can't inject anything).
+pub fn outbox_ids(events: &[OutboxPos]) -> String {
+    events.iter().map(|p| p.0.to_string()).collect::<Vec<_>>().join(",")
+}
+
 /// How many events a feed holds in each state.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct FeedStats {
@@ -819,6 +845,9 @@ pub struct CommitBatch {
     /// Series deleted by the accepted changes, applied after the entries: each series' indexed changes leave the
     /// log (and the space's byte count), and the series is remembered as deleted (design §9b).
     pub series_deleted: Vec<SeriesKey>,
+    /// Devices that wrote in the space for the first time, bound to the account they wrote for (design §14.1, G1).
+    /// A device already bound keeps its account.
+    pub authors: Vec<SpaceAuthor>,
 }
 
 impl CommitBatch {
@@ -1055,6 +1084,17 @@ pub struct ScheduledNotify {
     /// When the account was last heard on [`ScheduledNotify::channel`] (Unix milliseconds; 0 when not since it was
     /// armed): the timer doesn't fire before this plus its silence.
     pub heard_ms: i64,
+}
+
+/// The account a device writes for in a space (design §14.1, G1): bound when the space first takes a change of the
+/// device's, from the session's account. It gives a record's `created_by` and `updated_by` from the device of its
+/// stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpaceAuthor {
+    /// The device.
+    pub device: DeviceId,
+    /// Its account.
+    pub account: AccountId,
 }
 
 /// One of an account's devices, as registered (design §7.3: the account lists them to hand its box key to the
