@@ -36,20 +36,27 @@ use crate::Gateway;
 use crate::rest::{Allow, fail, principal_for};
 
 /// The query of a records read.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 struct ReadQuery {
+    /// The previous page's `next` (a record id).
     after: Option<String>,
+    /// The most records a page holds: 100 by default, at most 1000.
     limit: Option<u32>,
+    /// Include deleted records (Trash).
     #[serde(default)]
     deleted: bool,
 }
 
 /// The query of an authors read.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 struct AuthorsQuery {
+    /// The previous page's `next` (a device id).
     after: Option<String>,
+    /// The most authors a page holds: 1000 by default, at most 1000.
     limit: Option<u32>,
 }
 
@@ -74,6 +81,33 @@ pub fn read_refusal(e: &CoreError) -> Response {
     }
 }
 
+/// Reads a page of a space's records.
+///
+/// `GET /v1/spaces/{space}/records/{collection}`: one page of a readable or server space's records of `collection`
+/// (its name in the server's schema, or its id), in record id order. `after` is the previous page's `next`, and a
+/// page with `next` set may have more after it, even when short. Deleted records (Trash) come only with
+/// `deleted=true`. The caller must be allowed to read the space (an active member by default), and sees only the
+/// records it may read. 400 for a key-value or series collection, whose data lives in the change log. Read-only
+/// credentials and support access may read.
+#[utoipa::path(
+    get,
+    path = "/v1/spaces/{space}/records/{collection}",
+    operation_id = "readRecords",
+    tag = "spaces",
+    params(
+        ("space" = String, Path, description = "The space's id"),
+        ("collection" = String, Path, description = "The collection's name in the server's schema, or its id"),
+        ReadQuery,
+    ),
+    responses(
+        (status = 200, description = "One page of records", body = RecordsPage),
+        (status = 403, description = "Not allowed to read the space, or it syncs by rules", body = crate::openapi::Error),
+        (status = 404, description = "No such space or collection, or the server has no schema", body = crate::openapi::Error),
+        (status = 409, description = "A private space or a private collection: its records are sealed", body = crate::openapi::Error),
+        (status = 500, description = "A stored record is damaged", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn read<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((space, collection)): Path<(String, String)>,
@@ -105,6 +139,63 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// A page of records, as `teisync_server_core::RecordsPage::json` writes it.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `RecordsPage::json` writes it with `json!`
+struct RecordsPage {
+    /// The collection's name (its id when the schema doesn't name it).
+    collection: String,
+    /// The space's log position the page was read at.
+    as_of: u64,
+    /// Where the next page starts (`after`), or `null` when there is no more.
+    next: Option<String>,
+    /// The records, in id order.
+    records: Vec<RecordShown>,
+}
+
+/// A record as the read API shows it.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `RecordsPage::json` writes it with `json!`
+#[schema(as = Record)]
+struct RecordShown {
+    /// Its id.
+    id: String,
+    /// The log position of its last change.
+    seq: u64,
+    /// Whether it is deleted (in Trash).
+    deleted: bool,
+    /// When it was created (Unix milliseconds), `null` when unknown.
+    created_ms: Option<u64>,
+    /// When it was last written (Unix milliseconds).
+    updated_ms: u64,
+    /// The account that created it, `null` when unknown.
+    created_by: Option<String>,
+    /// The account that last wrote it, `null` when unknown.
+    updated_by: Option<String>,
+    /// Its fields by name, as the schema types them.
+    #[schema(value_type = Object)]
+    fields: serde_json::Value,
+}
+
+/// Reads which account each device that wrote in a space writes for.
+///
+/// `GET /v1/spaces/{space}/authors`: which account each device that wrote in the space writes for, in device id
+/// order. Devices name the authors of records (`created_by`, `updated_by`) with it. `after` is the previous page's
+/// `next` (a device id), set when the page is full. Private spaces too: their devices name authors from the device
+/// certificates instead. Read-only credentials and support access may read.
+#[utoipa::path(
+    get,
+    path = "/v1/spaces/{space}/authors",
+    operation_id = "readAuthors",
+    tag = "spaces",
+    params(("space" = String, Path, description = "The space's id"), AuthorsQuery),
+    responses(
+        (status = 200, description = "One page of authors", body = AuthorsPage),
+        (status = 403, description = "Not allowed to read the space", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn authors<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
@@ -134,3 +225,28 @@ async fn authors<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => read_refusal(&e),
     }
 }
+
+/// A page of authors.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `authors` writes it with `json!`
+struct AuthorsPage {
+    /// In device id order.
+    authors: Vec<Author>,
+    /// Where the next page starts (`after`), or `null` when there is no more.
+    next: Option<String>,
+}
+
+/// A device and the account it writes for.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `authors` writes it with `json!`
+struct Author {
+    /// The device.
+    device: String,
+    /// The account.
+    account: String,
+}
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(read, authors))]
+pub(crate) struct Doc;
