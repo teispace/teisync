@@ -1,0 +1,11 @@
+# cargo-release: used only to bump the one workspace version (docs/releasing.md).
+#
+# `scripts/release.sh prepare <version>` runs `cargo release version <version> --execute`, which sets
+# [workspace.package] version and every teisync-* requirement in [workspace.dependencies]. Committing, tagging and
+# publishing are not cargo-release's: the bump lands through a pull request like any change (main is protected), and
+# pushing the v<version> tag starts .github/workflows/release.yml, which publishes with trusted publishing.
+allow-branch = ["release/*"]
+publish = false
+push = false
+tag = false
+consolidate-commits = true
