@@ -3,6 +3,8 @@
 
 use utoipa::OpenApi;
 
+pub use crate::push::NotifyQueued;
+
 /// An error, as every route answers one: `{"error": "…"}`, with a `kind` on some, and `retry_after_ms` on a rate
 /// limit.
 #[derive(Debug, utoipa::ToSchema)]
@@ -17,27 +19,29 @@ pub struct Error {
     retry_after_ms: Option<u64>,
 }
 
-/// The description of every route this crate serves (besides the WebSocket and the probes).
+/// The description of every route this crate serves (besides the WebSocket and the probes), one part per module;
+/// the server merges them (a schema name in two parts must describe the same thing).
 #[must_use]
-pub fn doc() -> utoipa::openapi::OpenApi {
+pub fn parts() -> Vec<utoipa::openapi::OpenApi> {
     #[derive(OpenApi)]
     #[openapi(components(schemas(Error)))]
     struct Shared;
-    let mut doc = Shared::openapi();
-    doc.merge(<crate::contacts::Doc as OpenApi>::openapi());
-    doc.merge(<crate::devices::Doc as OpenApi>::openapi());
-    doc.merge(<crate::ephemeral_http::Doc as OpenApi>::openapi());
-    doc.merge(<crate::files::Doc as OpenApi>::openapi());
-    doc.merge(<crate::invites::Doc as OpenApi>::openapi());
-    doc.merge(<crate::keys::Doc as OpenApi>::openapi());
-    doc.merge(<crate::links::Doc as OpenApi>::openapi());
-    doc.merge(<crate::members::Doc as OpenApi>::openapi());
-    doc.merge(<crate::push::Doc as OpenApi>::openapi());
-    doc.merge(<crate::records::Doc as OpenApi>::openapi());
-    doc.merge(<crate::scheduled::Doc as OpenApi>::openapi());
-    doc.merge(<crate::sessions::Doc as OpenApi>::openapi());
-    doc.merge(<crate::share_live::Doc as OpenApi>::openapi());
-    doc.merge(<crate::shares::Doc as OpenApi>::openapi());
-    doc.merge(<crate::support::Doc as OpenApi>::openapi());
-    doc
+    vec![
+        Shared::openapi(),
+        <crate::contacts::Doc as OpenApi>::openapi(),
+        <crate::devices::Doc as OpenApi>::openapi(),
+        <crate::ephemeral_http::Doc as OpenApi>::openapi(),
+        <crate::files::Doc as OpenApi>::openapi(),
+        <crate::invites::Doc as OpenApi>::openapi(),
+        <crate::keys::Doc as OpenApi>::openapi(),
+        <crate::links::Doc as OpenApi>::openapi(),
+        <crate::members::Doc as OpenApi>::openapi(),
+        <crate::push::Doc as OpenApi>::openapi(),
+        <crate::records::Doc as OpenApi>::openapi(),
+        <crate::scheduled::Doc as OpenApi>::openapi(),
+        <crate::sessions::Doc as OpenApi>::openapi(),
+        <crate::share_live::Doc as OpenApi>::openapi(),
+        <crate::shares::Doc as OpenApi>::openapi(),
+        <crate::support::Doc as OpenApi>::openapi(),
+    ]
 }

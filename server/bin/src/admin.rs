@@ -1348,15 +1348,15 @@ struct SpaceDeleted {
 #[utoipa::path(
     post,
     path = "/v1/admin/spaces/{space}/notify",
-    operation_id = "notifySpace",
+    operation_id = "adminNotifySpace",
     tag = "admin-spaces",
     params(
         ("space" = String, Path, description = "The space id (UUID)"),
         ("tenant" = String, Query, description = "The tenant (UUID)"),
     ),
-    request_body = ServerOp,
+    request_body = teisync_gateway::NotifyIn,
     responses(
-        (status = 202, description = "Queued", body = NotifyQueued),
+        (status = 202, description = "Queued", body = teisync_gateway::openapi::NotifyQueued),
         (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
         (status = 403, description = "The notification isn't allowed (a class or recipient the rules refuse)", body = teisync_gateway::openapi::Error),
         (status = 501, description = "The server has no push senders configured", body = teisync_gateway::openapi::Error),
@@ -1380,16 +1380,6 @@ async fn notify_space<S: SyncStore, A: Authenticator, B: Bus>(
         teisync_telemetry::metrics().notify_queued("backend", class);
     }
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "id": id, "recipients": n }))).into_response())
-}
-
-/// A notification queued for delivery.
-#[derive(Debug, utoipa::ToSchema)]
-#[allow(dead_code)] // a description: the handler writes it with `json!`
-struct NotifyQueued {
-    /// The notification's id (in `notify.sent` and `notify.failed` events).
-    id: String,
-    /// How many accounts it goes to.
-    recipients: u64,
 }
 
 /// Erases an account.

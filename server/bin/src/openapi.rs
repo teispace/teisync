@@ -51,20 +51,28 @@ use utoipa::openapi::{
 )]
 struct Base;
 
+/// The descriptions the whole one is merged from: the gateway's, and the admin API's, a module at a time.
+fn parts() -> Vec<Spec> {
+    let mut parts = teisync_gateway::openapi::parts();
+    parts.push(crate::admin::Doc::openapi());
+    parts.push(crate::admin_events::Doc::openapi());
+    parts.push(crate::admin_feed::Doc::openapi());
+    parts.push(crate::admin_inspect::Doc::openapi());
+    parts.push(crate::admin_limits::Doc::openapi());
+    parts.push(crate::admin_records::Doc::openapi());
+    parts.push(crate::admin_shares::Doc::openapi());
+    parts.push(crate::admin_subjects::Doc::openapi());
+    parts.push(crate::api_keys::Doc::openapi());
+    parts.push(crate::support::Doc::openapi());
+    parts
+}
+
 /// The whole description.
 pub(crate) fn spec() -> Spec {
     let mut doc = Base::openapi();
-    doc.merge(teisync_gateway::openapi::doc());
-    doc.merge(crate::admin::Doc::openapi());
-    doc.merge(crate::admin_events::Doc::openapi());
-    doc.merge(crate::admin_feed::Doc::openapi());
-    doc.merge(crate::admin_inspect::Doc::openapi());
-    doc.merge(crate::admin_limits::Doc::openapi());
-    doc.merge(crate::admin_records::Doc::openapi());
-    doc.merge(crate::admin_shares::Doc::openapi());
-    doc.merge(crate::admin_subjects::Doc::openapi());
-    doc.merge(crate::api_keys::Doc::openapi());
-    doc.merge(crate::support::Doc::openapi());
+    for part in parts() {
+        doc.merge(part);
+    }
     common(&mut doc);
     doc
 }
@@ -321,6 +329,20 @@ mod tests {
             "routes without a #[utoipa::path]: {missing:?}\ndescriptions without a route: {stray:?}\n\
              UNDESCRIBED entries without a route: {stale_skips:?}"
         );
+    }
+
+    /// Merging keeps one schema of a name: two modules that name different shapes alike would lose one.
+    #[test]
+    fn a_schema_name_means_one_shape() {
+        let mut seen = std::collections::BTreeMap::new();
+        for part in parts() {
+            for (name, schema) in part.components.map(|c| c.schemas).unwrap_or_default() {
+                let json = serde_json::to_string(&schema).unwrap();
+                if let Some(before) = seen.insert(name.clone(), json.clone()) {
+                    assert_eq!(before, json, "two schemas are named {name}");
+                }
+            }
+        }
     }
 
     #[test]

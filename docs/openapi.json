@@ -831,6 +831,728 @@
         ]
       }
     },
+    "/v1/ephemeral": {
+      "post": {
+        "tags": [
+          "ephemeral"
+        ],
+        "summary": "Sends a batch of ephemeral messages.",
+        "description": "`POST /v1/ephemeral`: for a device the system keeps in the background, where it can't hold a socket open (live\nlocation from a phone in a pocket): sends a batch of at most 64 messages to the members connected to each space,\nas `Ephemeral` frames stamped with the token's device and account. One result per message, in the order sent;\n`watchers` (on `sent` and `dropped`) is how many other devices watch the channel now, so a phone can post less\noften while nobody does. `status` is `sent` (handed to the space's connections), `superseded` (a newer message\nin the batch on the same space and channel went instead), `dropped` (over the channel's rate) or `refused` (the\nmessage is wrong: `kind` and `error` say how). The token must be bound to a device (server-issued sessions are);\na token without one gets 403.",
+        "operationId": "sendEphemeral",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EphemeralBatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "One result per message, in the order sent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EphemeralResults"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The token isn't bound to a device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "More than 64 messages (JSON), or the body is over the server's limit (text)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/files/batch": {
+      "post": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Gets URLs to upload or download a file's objects.",
+        "description": "`POST /v1/files/batch`: devices ask for presigned URLs and move the bytes themselves (design §9). An upload needs\nwrite access to the space; objects already stored get no URL (chunks are content-addressed, so a retry or a\nresumed upload sends only what is missing). It schedules the file for collection, so bytes nobody commits don't\nstay. A download needs membership of any space that holds the file. Read-only credentials may download, support\naccess may do both. 503 (`kind: retry`) when the space takes no writes now.",
+        "operationId": "fileUrls",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileBatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A URL per object",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileUrls"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "No write access to the space, or a read-only credential uploading",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such file (download)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "An object is too large (JSON), or the body is over the server's limit (text)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "description": "A files quota (`kind: quota`) is used up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/files/commit": {
+      "post": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Commits an uploaded file to a space.",
+        "description": "`POST /v1/files/commit`: checks the quotas and that every object is stored, then records that the space holds\nthe file (`file.added`). The account that commits it pays for it. Support access may commit.",
+        "operationId": "commitFile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileCommit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Committed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "No write access to the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "An object isn't uploaded yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "description": "A files quota (`kind: quota`) is used up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/files/release": {
+      "post": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Releases a file from a space.",
+        "description": "`POST /v1/files/release`: says a space no longer needs the file (`file.released`): it stops counting for quotas\nat once, stays readable through the release grace period, and then goes (`file.removed`; the objects are\ndeleted when no space holds it). Committing it again before then takes it back. Idempotent: releasing a file the\nspace doesn't hold answers the same. Support access may release.",
+        "operationId": "releaseFile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileRelease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Released (or not held)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "No write access to the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/files/usage": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Reads the file bytes the account (and a space) hold, and their quotas.",
+        "description": "`GET /v1/files/usage`: how many file bytes the account holds and its quota (its own, set by the app's backend, or\nthe server's default), and with `space` the same for that space (the caller must be an active member). Released\nfiles don't count. Read-only credentials and support access may read.",
+        "operationId": "fileUsage",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "query",
+            "description": "A space to report too (hex or uuid, as elsewhere).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bytes and quotas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileUsage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No such space, or the caller isn't an active member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/invites": {
+      "get": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Lists a space's open invitations.",
+        "description": "`GET /v1/spaces/{space}/invites`: the open ones, oldest first (admins only; who claimed one isn't shown). A\nread-only credential may list them.",
+        "operationId": "listInvites",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The private space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The open invitations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not an admin of the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Files an invitation to a private space.",
+        "description": "`POST /v1/spaces/{space}/invites`: an admin files an invitation: the offer sealed under the invite key, the\ninvite key sealed under the epoch key of `epoch`, open for `ttl_ms` (a minute to 7 days). The invite code never\nreaches the server: devices send the id derived from it, sealed parts, and a MAC. 201 with when it lapses; 403\nwhen not an admin; 409 when the id is taken; 403 `kind: quota` when the space has 20 open.",
+        "operationId": "createInvite",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The private space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewInvite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Filed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not an admin of the space, or (`kind: quota`) the space has 20 open invitations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The id is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The offer or escrow is too large (JSON), or the body is over the server's limit (text)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/invites/{id}": {
+      "delete": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Revokes an invitation.",
+        "description": "`DELETE /v1/spaces/{space}/invites/{id}`: revokes one (204; 404 when there is none). A claim already in the key\nlog still reaches admin devices.",
+        "operationId": "revokeInvite",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The private space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The invitation's id: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not an admin of the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such invitation or space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/invites/{id}/claim": {
+      "post": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Claims an invitation.",
+        "description": "`POST /v1/invites/{id}/claim`: claims an invitation with the caller's own card (as registered) and the MAC\nunder the invite key over the id and the card. 200 with the space and the sealed offer: the device opens the\noffer with the code; the claim goes to the space's key log, an admin device invites the card with a signed\n`Invite` entry, and the caller then accepts as for any invitation. 404 when no open invitation has the id\n(lapsed, revoked or never made); 409 when another account claimed it, or the caller is in the space already.\nRepeating a claim is safe. Claims have their own rate limit (`[limits.invite]`, on top of the HTTP one), so codes\ncan't be guessed in bulk.",
+        "operationId": "claimInvite",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The id derived from the invite code: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteClaim"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Claimed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteClaimed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "No open invitation has the id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another account claimed it, or the caller is in the space already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
     "/v1/spaces": {
       "post": {
         "tags": [
@@ -2451,6 +3173,870 @@
         ]
       }
     },
+    "/v1/spaces/{space}/notify": {
+      "post": {
+        "tags": [
+          "push"
+        ],
+        "summary": "Pushes a notification to members of a space.",
+        "description": "`POST /v1/spaces/{space}/notify`: pushes a notification to members of the space (202 with its id and how many\naccounts it goes to); see `teisync_server_core::notify`. The caller must be an active member, and so must each\nrecipient; `members` is every active member but the caller. Limited per account (`limits.notify`). 501 when the\nserver sends no notifications.",
+        "operationId": "notifySpace",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Notify"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotifyQueued"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The caller or a recipient isn't an active member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "501": {
+            "description": "The server sends no notifications",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/push/targets": {
+      "get": {
+        "tags": [
+          "push"
+        ],
+        "summary": "Lists a device's push targets.",
+        "description": "`GET /v1/push/targets`: the device's targets, without their tokens. The device is the token's own when it is\nbound to one; otherwise the query names it.",
+        "operationId": "listPushTargets",
+        "parameters": [
+          {
+            "name": "device",
+            "in": "query",
+            "description": "The device; only when the token isn't bound to one (it must then be an active device of the account).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The device's targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PushTargetList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The token is for another device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The device isn't registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/push/targets/{id}": {
+      "put": {
+        "tags": [
+          "push"
+        ],
+        "summary": "Registers or replaces a push target of a device.",
+        "description": "`PUT /v1/push/targets/{id}`: registers or replaces one target of a device (204): where notifications reach it\n(design §14.2 B6). `id` names the target on its device (1 to 64 letters, digits, `-`, `_`, `.`). A device holds\nat most 8 targets (409 past it). The device is the token's own when it is bound to one; otherwise the body names\nit. Removing the device or erasing the account removes its targets.",
+        "operationId": "putPushTarget",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The target's name on its device: 1 to 64 letters, digits, `-`, `_`, `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PushTargetSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Registered"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The token is for another device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The device isn't registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The device has 8 push targets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "push"
+        ],
+        "summary": "Removes a push target.",
+        "description": "`DELETE /v1/push/targets/{id}`: removes it (204, or 404 when it wasn't there). The device is the token's own\nwhen it is bound to one; otherwise the query names it.",
+        "operationId": "deletePushTarget",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The target's name on its device",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "device",
+            "in": "query",
+            "description": "The device; only when the token isn't bound to one (it must then be an active device of the account).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The token is for another device",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such push target, or the device isn't registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/records/{collection}": {
+      "get": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Reads a page of a space's records.",
+        "description": "`GET /v1/spaces/{space}/records/{collection}`: one page of a readable or server space's records of `collection`\n(its name in the server's schema, or its id), in record id order. `after` is the previous page's `next`, and a\npage with `next` set may have more after it, even when short. Deleted records (Trash) come only with\n`deleted=true`. The caller must be allowed to read the space (an active member by default), and sees only the\nrecords it may read. 400 for a key-value or series collection, whose data lives in the change log. Read-only\ncredentials and support access may read.",
+        "operationId": "readRecords",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "collection",
+            "in": "path",
+            "description": "The collection's name in the server's schema, or its id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The previous page's `next` (a record id).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most records a page holds: 100 by default, at most 1000.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "deleted",
+            "in": "query",
+            "description": "Include deleted records (Trash).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not allowed to read the space, or it syncs by rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space or collection, or the server has no schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space or a private collection: its records are sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "description": "A stored record is damaged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/authors": {
+      "get": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Reads which account each device that wrote in a space writes for.",
+        "description": "`GET /v1/spaces/{space}/authors`: which account each device that wrote in the space writes for, in device id\norder. Devices name the authors of records (`created_by`, `updated_by`) with it. `after` is the previous page's\n`next` (a device id), set when the page is full. Private spaces too: their devices name authors from the device\ncertificates instead. Read-only credentials and support access may read.",
+        "operationId": "readAuthors",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The previous page's `next` (a device id).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most authors a page holds: 1000 by default, at most 1000.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of authors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthorsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not allowed to read the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/scheduled": {
+      "get": {
+        "tags": [
+          "scheduled"
+        ],
+        "summary": "Lists the account's armed timers.",
+        "description": "`GET /v1/scheduled`: the account's armed timers, without what they send. `silence_ms` is null for a set time;\n`extend_on` is null without a channel. `due_ms` counts the messages on the channel written so far.",
+        "operationId": "listScheduled",
+        "responses": {
+          "200": {
+            "description": "The armed timers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduledList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "501": {
+            "description": "The server sends no notifications",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/scheduled/{name}": {
+      "put": {
+        "tags": [
+          "scheduled"
+        ],
+        "summary": "Arms or re-arms a scheduled notification.",
+        "description": "`PUT /v1/scheduled/{name}`: arms or re-arms one of the account's timers (design §14.2 B6, dead-man alerts). The\nnotification is the body of `POST /v1/spaces/{space}/notify`, checked the same way, plus when it fires: at\n`fire_at_ms` (Unix milliseconds, at most 30 days ahead), or after `silence_ms` (5 s to 7 days) without an extend.\nWith a silence, `extend_on` names an ephemeral channel declared in the schema (404 when it isn't): the account's\nmessages on it in the space, from any of its devices, over a socket or `POST /v1/ephemeral`, count as extends.\nLimited per account (`limits.notify`); at most 16 per account (409 past it). 501 when the server sends no\nnotifications. Names are per account, so any of the account's devices extends or cancels a timer another one\narmed.",
+        "operationId": "armScheduled",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The timer's name: 1 to 64 letters, digits, `-`, `_`, `.`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduledSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Armed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduledArmed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The caller or a recipient isn't an active member",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space, or the channel isn't declared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The account has 16 timers armed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "501": {
+            "description": "The server sends no notifications",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "scheduled"
+        ],
+        "summary": "Cancels a scheduled notification.",
+        "description": "`DELETE /v1/scheduled/{name}`: cancels it (204, or 404 when it isn't armed).",
+        "operationId": "cancelScheduled",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The timer's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Cancelled"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "It isn't armed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "501": {
+            "description": "The server sends no notifications",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/scheduled/{name}/extend": {
+      "post": {
+        "tags": [
+          "scheduled"
+        ],
+        "summary": "Extends a scheduled notification: the heartbeat.",
+        "description": "`POST /v1/scheduled/{name}/extend`, with `{\"fire_at_ms\"?}` or no body: a silence timer is due `silence_ms` from\nnow, or at `fire_at_ms` when given. 404 once it fired or was cancelled.",
+        "operationId": "extendScheduled",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The timer's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Optional: no body, `{}`, or a new time",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ScheduledExtend"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Extended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduledDue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "It fired or was cancelled, or was never armed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "501": {
+            "description": "The server sends no notifications",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
     "/v1/auth/exchange": {
       "post": {
         "tags": [
@@ -2681,6 +4267,676 @@
         },
         "security": [
           {}
+        ]
+      }
+    },
+    "/v1/shares/{tenant}/{id}/live": {
+      "post": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Follows a share link's live part, as server-sent events.",
+        "description": "`POST /v1/shares/{tenant}/{id}/live`: its holders follow an ephemeral channel of the link's space without an\naccount, for as long as the link stands. The answer is a stream of server-sent events (`text/event-stream`),\nread with `fetch`: `live` `{\"channel\", \"expires_ms\"}` first; `message` `{\"device\": \"<hex16>\", \"account\":\n\"<hex16>\", \"seq\": \"<decimal>\", \"ttl_ms\": n, \"payload\": \"<base64>\"}` for each copy, sealed as the sender sealed it;\n`end` `{\"reason\"}` last: `revoked`, `expired`, `gone` or `restart` (this node is shutting down; follow again). A\ncomment every 15 s keeps proxies from closing a quiet stream. 404 as for an open, 403 for a wrong proof, 429\npast the link's rate or past 32 streams of one link or 10,000 on the node. Anyone holding the link may call it,\nwithout an account; answers are `Cache-Control: no-store` and allow any origin.",
+        "operationId": "followShare",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "The tenant, from the link",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The link's id: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShareFollow"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Server-sent events: `live`, then `message`s, then `end`",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "description": "A wrong proof",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such share link, or it has no live part",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "description": "Over the link's or the tenant's rate, or too many follow the link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v1/spaces/{space}/shares": {
+      "get": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Lists a space's live share links.",
+        "description": "`GET /v1/spaces/{space}/shares`: the live links, oldest first (never the PIN check).",
+        "operationId": "listShares",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The live links",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not an admin of the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Stores a share link to a space.",
+        "description": "`POST /v1/spaces/{space}/shares`: a space admin stores a link (#173, design §14.2 B4). The link key never\nreaches the server: it lives in the URL's fragment, and devices post the snapshot already sealed. The link lasts\n`ttl_ms` (a minute to 30 days) and opens at most `max_opens` times. With `pin_check` set, an open must send the\nsame check. 201 with when it lapses and the tenant (which goes in the link). With `live`, its holders also follow\nthat ephemeral channel of the space; 400 when the schema declares no such channel.",
+        "operationId": "createShare",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewShare"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not an admin of the space, or (`kind: quota`) the space has 32 live links",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The id is taken",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is over 1 MiB (JSON), or the request over the server's limit (text)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/shares/{id}": {
+      "delete": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Revokes a share link.",
+        "description": "`DELETE /v1/spaces/{space}/shares/{id}`: the link and its body are deleted, and the next open is a 404; streams\nfollowing its live part end at once. 204, or 404 when there is none.",
+        "operationId": "revokeShare",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The link's id: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not an admin of the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such share link or space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/shares/{tenant}/{id}": {
+      "get": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Reads a share link's status.",
+        "description": "`GET /v1/shares/{tenant}/{id}`: whether it needs a PIN, when it lapses, how many opens it has left, and whether\nit has a live part. Counts nothing. A link with a live part answers while it stands, with `opens_left` 0 once its\nopens are spent (its holders still follow it). anyone holding the link may call it, without an account. Answers are `Cache-Control: no-store` and allow any origin. It has its own rate limit (`[limits.share]`): per link, and per tenant for links that exist. A link that lapsed, ran out of opens, was revoked, is locked by wrong PINs, whose maker is no longer an admin, or that never existed is 404 alike.",
+        "operationId": "shareStatus",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "The tenant, from the link",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The link's id: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The link's status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShareStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "description": "No such share link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the link's or the tenant's rate",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v1/shares/{tenant}/{id}/open": {
+      "post": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Opens a share link: counts one open and returns the sealed body.",
+        "description": "`POST /v1/shares/{tenant}/{id}/open`, with no body or `{\"pin_check\": \"<hex32>\"}` (as JSON under any content\ntype): counts one open and returns the sealed body (`application/octet-stream`). It is a POST so link previews\nin chat apps don't spend an open. 401 when the link needs its PIN check and none came; 403 for a wrong one\n(counted: 5 and the link stops opening). anyone holding the link may call it, without an account. Answers are `Cache-Control: no-store` and allow any origin. It has its own rate limit (`[limits.share]`): per link, and per tenant for links that exist. A link that lapsed, ran out of opens, was revoked, is locked by wrong PINs, whose maker is no longer an admin, or that never existed is 404 alike.",
+        "operationId": "openShare",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "The tenant, from the link",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The link's id: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Optional: the PIN check, for a link that has a PIN",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ShareOpen"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The sealed body",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SealedBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "The link needs its PIN check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A wrong PIN check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such share link",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "description": "Over the link's or the tenant's rate",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v1/support/requests": {
+      "get": {
+        "tags": [
+          "support"
+        ],
+        "summary": "Lists the support requests for this account.",
+        "description": "`GET /v1/support/requests`: this account's requests of support operators to act for it, newest first (at most\n200). `status` is `pending`, `lapsed`, `active`, `ended`, `denied` or `revoked`; `used_ms` is when the access last\nsigned in. Only the person's own sign-in may call it: not an API key, not support access, not a read-only\ncredential.",
+        "operationId": "listSupportRequests",
+        "responses": {
+          "200": {
+            "description": "The account's requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SupportRequestList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not the person's own sign-in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/support/requests/{id}/{decision}": {
+      "post": {
+        "tags": [
+          "support"
+        ],
+        "summary": "Approves, denies or revokes a support request.",
+        "description": "`POST /v1/support/requests/{id}/approve`, `…/deny`: decides a pending request (204; 404 when this account has no\nsuch request, 409 when it was decided already or lapsed). `POST /v1/support/requests/{id}/revoke`: ends a pending\nor active one: its access token is refused and its connections close. Only the person's own sign-in may decide:\nnot an API key, not support access, not a read-only credential. Each decision goes to the audit log\n(`support.approve`, `support.deny`, `support.revoke`).",
+        "operationId": "decideSupportRequest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's id: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "decision",
+            "in": "path",
+            "description": "`approve`, `deny` or `revoke`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Decided"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not the person's own sign-in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This account has no such request, or the decision isn't one of the three",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It was decided already, lapsed or has ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
         ]
       }
     },
@@ -3398,7 +5654,7 @@
         ],
         "summary": "Pushes a notification to a space's members.",
         "description": "`POST /v1/admin/spaces/{space}/notify?tenant=…`: pushes a notification to members of the space from the app's\nbackend, with the body members send (`teisync_gateway::NotifyIn`); `members` is every active member. 202\n`{\"id\", \"recipients\"}`. Not audited: it is delivery, like events.",
-        "operationId": "notifySpace",
+        "operationId": "adminNotifySpace",
         "parameters": [
           {
             "name": "space",
@@ -3423,7 +5679,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ServerOp"
+                "$ref": "#/components/schemas/Notify"
               }
             }
           },
@@ -5879,6 +8135,47 @@
           }
         }
       },
+      "Author": {
+        "type": "object",
+        "description": "A device and the account it writes for.",
+        "required": [
+          "device",
+          "account"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "The device."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account."
+          }
+        }
+      },
+      "AuthorsPage": {
+        "type": "object",
+        "description": "A page of authors.",
+        "required": [
+          "authors"
+        ],
+        "properties": {
+          "authors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Author"
+            },
+            "description": "In device id order."
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the next page starts (`after`), or `null` when there is no more."
+          }
+        }
+      },
       "ChangesWritten": {
         "type": "object",
         "description": "Changes written as the server.",
@@ -6103,6 +8400,136 @@
           }
         }
       },
+      "EphemeralBatch": {
+        "type": "object",
+        "description": "A batch of ephemeral messages.",
+        "required": [
+          "messages"
+        ],
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EphemeralMessage"
+            },
+            "description": "At most 64."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EphemeralLinkCopy": {
+        "type": "object",
+        "description": "A copy of the message sealed for a share link that follows the channel.",
+        "required": [
+          "id",
+          "payload"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The share link's id: 16 bytes, hex."
+          },
+          "payload": {
+            "type": "string",
+            "description": "The copy, sealed for the link, hex."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EphemeralMessage": {
+        "type": "object",
+        "description": "One ephemeral message.",
+        "required": [
+          "space",
+          "channel"
+        ],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "The space whose connected members get it."
+          },
+          "channel": {
+            "type": "string",
+            "description": "A channel the schema declares."
+          },
+          "payload": {
+            "type": "string",
+            "description": "The payload, hex (sealed by the device in a private space)."
+          },
+          "ttl_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How long it holds (milliseconds).",
+            "minimum": 0
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sender's sequence number: of messages on the same space and channel, only the newest goes.",
+            "minimum": 0
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EphemeralLinkCopy"
+            },
+            "description": "Copies sealed for the share links that follow the channel."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EphemeralResult": {
+        "type": "object",
+        "description": "What became of one message.",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`sent`, `superseded`, `dropped` or `refused`."
+          },
+          "watchers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "With `sent` and `dropped`, when the bus can say: how many other devices watch the channel now.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `refused`: the error's kind."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `refused`: why."
+          }
+        }
+      },
+      "EphemeralResults": {
+        "type": "object",
+        "description": "What became of each message of a batch.",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EphemeralResult"
+            },
+            "description": "One per message, in the order sent."
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "description": "An error, as every route answers one: `{\"error\": \"…\"}`, with a `kind` on some, and `retry_after_ms` on a rate\nlimit.",
@@ -6129,6 +8556,202 @@
             "format": "int64",
             "description": "With `429`: how long to wait before trying again, in milliseconds (`Retry-After` has it in whole seconds,\nrounded up).",
             "minimum": 0
+          }
+        }
+      },
+      "FileBatch": {
+        "type": "object",
+        "description": "A request for the URLs of a file's objects.",
+        "required": [
+          "operation",
+          "blob",
+          "objects"
+        ],
+        "properties": {
+          "operation": {
+            "type": "string",
+            "description": "`upload` or `download`."
+          },
+          "space": {
+            "type": "string",
+            "description": "The space (uploads)."
+          },
+          "blob": {
+            "type": "string",
+            "description": "The file's id (32 hex)."
+          },
+          "objects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileObject"
+            },
+            "description": "1 to 1000 objects."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FileBytes": {
+        "type": "object",
+        "description": "File bytes held somewhere, and the quota there.",
+        "required": [
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes held (released files don't count).",
+            "minimum": 0
+          },
+          "quota": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The quota in bytes; `null` for none.",
+            "minimum": 0
+          }
+        }
+      },
+      "FileCommit": {
+        "type": "object",
+        "description": "A commit of an uploaded file to a space.",
+        "required": [
+          "space",
+          "blob",
+          "size",
+          "objects"
+        ],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "The space that holds the file."
+          },
+          "blob": {
+            "type": "string",
+            "description": "The file's id (32 hex)."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The file's size, for quotas.",
+            "minimum": 0
+          },
+          "objects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileObject"
+            },
+            "description": "Every object of the file (1 to 1000); each must be stored."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FileObject": {
+        "type": "object",
+        "description": "One object of a file.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`c` chunk, `m` manifest, `d` direct bytes, `v` variant."
+          },
+          "name": {
+            "type": "string",
+            "description": "The chunk or manifest address (64 hex), or the variant name; empty for `d`."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes (uploads).",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "FileObjectUrl": {
+        "type": "object",
+        "description": "An object's key, and what to do to move its bytes.",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The object's key in the store."
+          },
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PresignedRequest",
+                "description": "What to do; `null` when the object is already stored (upload)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "FileRelease": {
+        "type": "object",
+        "description": "A space letting go of a file.",
+        "required": [
+          "space",
+          "blob"
+        ],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "The space that no longer needs the file."
+          },
+          "blob": {
+            "type": "string",
+            "description": "The file's id (32 hex)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FileUrls": {
+        "type": "object",
+        "description": "The URLs of a file's objects.",
+        "required": [
+          "objects"
+        ],
+        "properties": {
+          "objects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileObjectUrl"
+            },
+            "description": "In the order asked."
+          }
+        }
+      },
+      "FileUsage": {
+        "type": "object",
+        "description": "File bytes held, and their quotas.",
+        "required": [
+          "account"
+        ],
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/FileBytes",
+            "description": "The account's."
+          },
+          "space": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FileBytes",
+                "description": "The space's, when the query names one."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -6168,6 +8791,103 @@
           }
         },
         "additionalProperties": false
+      },
+      "Invite": {
+        "type": "object",
+        "description": "An open invitation.",
+        "required": [
+          "id",
+          "created_ms",
+          "expires_ms",
+          "claimed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id: 16 bytes, hex."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was filed (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "claimed": {
+            "type": "boolean",
+            "description": "Whether someone claimed it."
+          }
+        }
+      },
+      "InviteClaim": {
+        "type": "object",
+        "description": "A claim of an invitation.",
+        "required": [
+          "card",
+          "mac"
+        ],
+        "properties": {
+          "card": {
+            "type": "string",
+            "description": "The caller's own account card, as registered, hex."
+          },
+          "mac": {
+            "type": "string",
+            "description": "The MAC under the invite key over the id and the card: 16 bytes, hex."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InviteClaimed": {
+        "type": "object",
+        "description": "A claimed invitation.",
+        "required": [
+          "space",
+          "offer"
+        ],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "The space it invites to."
+          },
+          "offer": {
+            "type": "string",
+            "description": "The offer sealed under the invite key, hex: the device opens it with the code."
+          }
+        }
+      },
+      "InviteCreated": {
+        "type": "object",
+        "description": "An invitation just filed.",
+        "required": [
+          "expires_ms"
+        ],
+        "properties": {
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          }
+        }
+      },
+      "InviteList": {
+        "type": "object",
+        "description": "A space's open invitations.",
+        "required": [
+          "invites"
+        ],
+        "properties": {
+          "invites": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Invite"
+            },
+            "description": "Oldest first."
+          }
+        }
       },
       "KeyEvents": {
         "type": "object",
@@ -6550,6 +9270,44 @@
         },
         "additionalProperties": false
       },
+      "NewInvite": {
+        "type": "object",
+        "description": "An invitation to a private space, as an admin files it.",
+        "required": [
+          "id",
+          "offer",
+          "escrow",
+          "epoch",
+          "ttl_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The id derived from the invite code: 16 bytes, hex."
+          },
+          "offer": {
+            "type": "string",
+            "description": "The offer sealed under the invite key, hex."
+          },
+          "escrow": {
+            "type": "string",
+            "description": "The invite key sealed under the epoch key of `epoch`, hex."
+          },
+          "epoch": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The key epoch `escrow` is sealed under.",
+            "minimum": 0
+          },
+          "ttl_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the invitation stays open: a minute to 7 days, in milliseconds.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "NewPrivateSpace": {
         "type": "object",
         "description": "A new private space.",
@@ -6565,6 +9323,55 @@
           "kind": {
             "type": "string",
             "description": "The space's kind, from the schema."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewShare": {
+        "type": "object",
+        "description": "A share link, as a space admin stores it.",
+        "required": [
+          "id",
+          "body",
+          "ttl_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The link's id: 16 bytes, hex."
+          },
+          "body": {
+            "type": "string",
+            "description": "The sealed snapshot, base64; 1 MiB at most."
+          },
+          "ttl_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the link lasts: a minute to 30 days, in milliseconds.",
+            "minimum": 0
+          },
+          "max_opens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many times it opens; left out, no cap.",
+            "minimum": 0
+          },
+          "pin_check": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A PIN check (32 bytes, hex) an open must send."
+          },
+          "live": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An ephemeral channel of the space the link's holders also follow."
           }
         },
         "additionalProperties": false
@@ -6679,9 +9486,56 @@
         },
         "additionalProperties": false
       },
+      "Notify": {
+        "type": "object",
+        "description": "A notification request's body, as members and the admin API send it.",
+        "required": [
+          "to",
+          "class"
+        ],
+        "properties": {
+          "to": {
+            "$ref": "#/components/schemas/NotifyTo",
+            "description": "`\"members\"`, or a list of account ids."
+          },
+          "class": {
+            "$ref": "#/components/schemas/NotifyClass",
+            "description": "How urgent."
+          },
+          "collapse_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Replaces earlier notifications with the same key on the device."
+          },
+          "sealed": {
+            "type": "string",
+            "description": "The sealed payload, hex (empty for a background notification)."
+          },
+          "disclosed": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Plaintext fields the push shows as they are."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NotifyClass": {
+        "type": "string",
+        "description": "How urgent a notification is (`teisync_server_core::NotifyClass`).",
+        "enum": [
+          "critical",
+          "time_sensitive",
+          "normal",
+          "background"
+        ]
+      },
       "NotifyQueued": {
         "type": "object",
-        "description": "A notification queued for delivery.",
+        "description": "A notification queued.",
         "required": [
           "id",
           "recipients"
@@ -6689,7 +9543,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "The notification's id (in `notify.sent` and `notify.failed` events)."
+            "description": "The notification's id."
           },
           "recipients": {
             "type": "integer",
@@ -6698,6 +9552,22 @@
             "minimum": 0
           }
         }
+      },
+      "NotifyTo": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "`\"members\"`."
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Account ids."
+          }
+        ],
+        "description": "Who a notification goes to, as JSON."
       },
       "OAuthError": {
         "type": "object",
@@ -6760,6 +9630,42 @@
         },
         "additionalProperties": false
       },
+      "PresignedRequest": {
+        "type": "object",
+        "description": "A request the device makes itself, to the object store (`teisync_blobstore::Presigned`).",
+        "required": [
+          "method",
+          "url",
+          "headers",
+          "expires_at_ms"
+        ],
+        "properties": {
+          "method": {
+            "type": "string",
+            "description": "`PUT` or `GET`."
+          },
+          "url": {
+            "type": "string",
+            "description": "Where."
+          },
+          "headers": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Headers to send with it, as `[name, value]` pairs."
+          },
+          "expires_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the URL stops working (Unix milliseconds).",
+            "minimum": 0
+          }
+        }
+      },
       "PrivateSpaceDelete": {
         "type": "object",
         "description": "An admin's signed `Delete` entry.",
@@ -6786,6 +9692,193 @@
             "format": "int64",
             "description": "How many members it had.",
             "minimum": 0
+          }
+        }
+      },
+      "PushTarget": {
+        "type": "object",
+        "description": "A push target, without its token.",
+        "required": [
+          "id",
+          "platform",
+          "kind",
+          "updated_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its name on the device."
+          },
+          "platform": {
+            "type": "string",
+            "description": "`apns`, `apns_sandbox`, `fcm` or `webpush`."
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The APNs topic, `null` for other platforms."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`device` or `live_activity`."
+          },
+          "updated_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was last registered (Unix milliseconds)."
+          }
+        }
+      },
+      "PushTargetList": {
+        "type": "object",
+        "description": "A device's push targets.",
+        "required": [
+          "targets"
+        ],
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PushTarget"
+            },
+            "description": "Without their tokens."
+          }
+        }
+      },
+      "PushTargetSet": {
+        "type": "object",
+        "description": "A push target of a device.",
+        "required": [
+          "platform",
+          "token"
+        ],
+        "properties": {
+          "device": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device; only when the token isn't bound to one (it must then be an active device of the account)."
+          },
+          "platform": {
+            "type": "string",
+            "description": "`apns`, `apns_sandbox`, `fcm` or `webpush`."
+          },
+          "token": {
+            "type": "string",
+            "description": "The APNs device token (hex), the FCM registration token, or the Web Push subscription as JSON\n(`{\"endpoint\", \"keys\": {\"p256dh\", \"auth\"}}`); 1 to 4096 bytes. Never logged or returned."
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The APNs topic (the app's bundle id), for APNs only."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`device` (the default) or `live_activity` (APNs only)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Record": {
+        "type": "object",
+        "description": "A record as the read API shows it.",
+        "required": [
+          "id",
+          "seq",
+          "deleted",
+          "updated_ms",
+          "fields"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The log position of its last change.",
+            "minimum": 0
+          },
+          "deleted": {
+            "type": "boolean",
+            "description": "Whether it is deleted (in Trash)."
+          },
+          "created_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was created (Unix milliseconds), `null` when unknown.",
+            "minimum": 0
+          },
+          "updated_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was last written (Unix milliseconds).",
+            "minimum": 0
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account that created it, `null` when unknown."
+          },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account that last wrote it, `null` when unknown."
+          },
+          "fields": {
+            "type": "object",
+            "description": "Its fields by name, as the schema types them."
+          }
+        }
+      },
+      "RecordsPage": {
+        "type": "object",
+        "description": "A page of records, as `teisync_server_core::RecordsPage::json` writes it.",
+        "required": [
+          "collection",
+          "as_of",
+          "records"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "description": "The collection's name (its id when the schema doesn't name it)."
+          },
+          "as_of": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The space's log position the page was read at.",
+            "minimum": 0
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the next page starts (`after`), or `null` when there is no more."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "description": "The records, in id order."
           }
         }
       },
@@ -7052,6 +10145,228 @@
           }
         },
         "additionalProperties": false
+      },
+      "Scheduled": {
+        "type": "object",
+        "description": "An armed timer, without what it sends.",
+        "required": [
+          "name",
+          "space",
+          "due_ms",
+          "created_ms"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "space": {
+            "type": "string",
+            "description": "The space whose members it goes to."
+          },
+          "due_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it is due (Unix milliseconds).",
+            "minimum": 0
+          },
+          "silence_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The silence that fires it, in milliseconds; `null` for a set time.",
+            "minimum": 0
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was armed (Unix milliseconds).",
+            "minimum": 0
+          },
+          "extend_on": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScheduledChannel",
+                "description": "The channel whose messages extend it; `null` without one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ScheduledArmed": {
+        "type": "object",
+        "description": "A timer just armed.",
+        "required": [
+          "name",
+          "due_ms"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "due_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it is due (Unix milliseconds).",
+            "minimum": 0
+          }
+        }
+      },
+      "ScheduledChannel": {
+        "type": "object",
+        "description": "The channel whose messages extend a timer.",
+        "required": [
+          "channel"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "The ephemeral channel."
+          }
+        }
+      },
+      "ScheduledDue": {
+        "type": "object",
+        "description": "When a timer is now due.",
+        "required": [
+          "due_ms"
+        ],
+        "properties": {
+          "due_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix milliseconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "ScheduledExtend": {
+        "type": "object",
+        "description": "An extend: no body, `{}`, or a new time.",
+        "properties": {
+          "fire_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it now fires (Unix milliseconds); without it, `silence_ms` from now.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "ScheduledExtendOn": {
+        "type": "object",
+        "description": "The ephemeral channel whose messages extend a silence timer.",
+        "required": [
+          "channel"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "A channel declared in the schema."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ScheduledList": {
+        "type": "object",
+        "description": "The account's armed timers.",
+        "required": [
+          "scheduled"
+        ],
+        "properties": {
+          "scheduled": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Scheduled"
+            },
+            "description": "Without what they send."
+          }
+        }
+      },
+      "ScheduledSet": {
+        "type": "object",
+        "description": "A scheduled notification: the body of `POST /v1/spaces/{space}/notify`, plus the space and when it fires\n(`fire_at_ms` or `silence_ms`, not both).",
+        "required": [
+          "space",
+          "to",
+          "class"
+        ],
+        "properties": {
+          "space": {
+            "type": "string",
+            "description": "The space whose members it goes to."
+          },
+          "to": {
+            "$ref": "#/components/schemas/NotifyTo",
+            "description": "`\"members\"`, or a list of account ids."
+          },
+          "class": {
+            "$ref": "#/components/schemas/NotifyClass",
+            "description": "How urgent."
+          },
+          "collapse_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Replaces earlier notifications with the same key on the device."
+          },
+          "sealed": {
+            "type": "string",
+            "description": "The sealed payload, hex (empty for a background notification). Never logged or returned."
+          },
+          "disclosed": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Plaintext fields the push shows as they are."
+          },
+          "fire_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it fires (Unix milliseconds, at most 30 days ahead).",
+            "minimum": 0
+          },
+          "silence_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "It fires after this long without an extend (5 s to 7 days), in milliseconds.",
+            "minimum": 0
+          },
+          "extend_on": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScheduledExtendOn",
+                "description": "With `silence_ms`: an ephemeral channel whose messages from the account in the space count as extends."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "SealedBody": {
+        "type": "string",
+        "format": "binary",
+        "description": "A share link's sealed body: bytes only its holders open."
       },
       "SeriesAppend": {
         "type": "object",
@@ -7321,6 +10636,158 @@
           }
         }
       },
+      "ShareCreated": {
+        "type": "object",
+        "description": "A share link just stored.",
+        "required": [
+          "expires_ms",
+          "tenant"
+        ],
+        "properties": {
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "tenant": {
+            "type": "string",
+            "description": "The tenant, which goes in the link."
+          }
+        }
+      },
+      "ShareFollow": {
+        "type": "object",
+        "description": "A request to follow a share link's live part.",
+        "required": [
+          "proof"
+        ],
+        "properties": {
+          "proof": {
+            "type": "string",
+            "description": "`SHA-256(\"teisync/v1/link/live\" ‖ id ‖ sealed body)`, 32 bytes, hex: only someone who opened the link\ncomputes it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ShareLink": {
+        "type": "object",
+        "description": "A share link as the member and admin APIs list it ([`shares_json`]): never the PIN check.",
+        "required": [
+          "id",
+          "created_by",
+          "created_ms",
+          "expires_ms",
+          "opens",
+          "pin",
+          "locked"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id: 16 bytes, hex."
+          },
+          "created_by": {
+            "type": "string",
+            "description": "The account that made it."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was made (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "max_opens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many times it opens; `null` for no cap.",
+            "minimum": 0
+          },
+          "opens": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many times it was opened.",
+            "minimum": 0
+          },
+          "pin": {
+            "type": "boolean",
+            "description": "Whether opening needs the PIN check."
+          },
+          "locked": {
+            "type": "boolean",
+            "description": "Whether wrong PINs locked it."
+          }
+        }
+      },
+      "ShareList": {
+        "type": "object",
+        "description": "A space's live share links.",
+        "required": [
+          "shares"
+        ],
+        "properties": {
+          "shares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShareLink"
+            },
+            "description": "Oldest first."
+          }
+        }
+      },
+      "ShareOpen": {
+        "type": "object",
+        "description": "An open of a share link: no body, or the PIN check.",
+        "properties": {
+          "pin_check": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The PIN check (32 bytes, hex), for a link that has a PIN."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ShareStatus": {
+        "type": "object",
+        "description": "A share link's status, as anyone holding it sees it.",
+        "required": [
+          "pin",
+          "expires_ms",
+          "live"
+        ],
+        "properties": {
+          "pin": {
+            "type": "boolean",
+            "description": "Whether opening needs the PIN check."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it lapses (Unix milliseconds)."
+          },
+          "opens_left": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Opens left; `null` for no cap.",
+            "minimum": 0
+          },
+          "live": {
+            "type": "boolean",
+            "description": "Whether it has a live part (not which channel: that is in the sealed body)."
+          }
+        }
+      },
       "Space": {
         "type": "object",
         "description": "A space, as the admin API shows it.",
@@ -7551,6 +11018,85 @@
           }
         }
       },
+      "SupportRequest": {
+        "type": "object",
+        "description": "A support request as the person and the app's backend see it (`support_shown`): never a secret or hash.",
+        "required": [
+          "id",
+          "account",
+          "device",
+          "operator",
+          "reason",
+          "read_only",
+          "status",
+          "created_ms",
+          "expires_ms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id: 16 bytes, hex."
+          },
+          "account": {
+            "type": "string",
+            "description": "The account it is for."
+          },
+          "device": {
+            "type": "string",
+            "description": "The device the access acts as."
+          },
+          "operator": {
+            "type": "string",
+            "description": "Who asks (the operator's name, as the app's backend gave it)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why, as the app's backend gave it."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Whether the access only reads."
+          },
+          "status": {
+            "type": "string",
+            "description": "`pending`, `lapsed`, `active`, `ended`, `denied` or `revoked`."
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was asked (Unix milliseconds)."
+          },
+          "expires_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When a pending request lapses (Unix milliseconds)."
+          },
+          "decided_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it was decided (Unix milliseconds)."
+          },
+          "ends_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When an approved access ends (Unix milliseconds)."
+          },
+          "used_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the access last signed in (Unix milliseconds)."
+          }
+        }
+      },
       "SupportRequestCreated": {
         "type": "object",
         "description": "A support request just made, with its request token.",
@@ -7635,6 +11181,22 @@
           "request_token": {
             "type": "string",
             "description": "The request token (`tsr_…`), shown only this once: `POST /v1/admin/support/token` exchanges it."
+          }
+        }
+      },
+      "SupportRequestList": {
+        "type": "object",
+        "description": "An account's support requests.",
+        "required": [
+          "requests"
+        ],
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SupportRequest"
+            },
+            "description": "Newest first."
           }
         }
       },

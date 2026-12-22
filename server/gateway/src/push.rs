@@ -368,7 +368,7 @@ async fn notify<S: SyncStore, A: Authenticator, B: Bus>(
 /// A notification queued.
 #[derive(Debug, utoipa::ToSchema)]
 #[allow(dead_code)] // a description: `notify` (and the admin API's) writes it with `json!`
-pub(crate) struct NotifyQueued {
+pub struct NotifyQueued {
     /// The notification's id.
     id: String,
     /// How many accounts it goes to.
