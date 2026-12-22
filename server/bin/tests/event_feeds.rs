@@ -122,15 +122,18 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     let space = create(&addr, "notes", &who).await;
     // Feeds of one space: this one, and another.
     let (one, elsewhere) = (format!("one-{run}"), format!("else-{run}"));
-    let only = |s: String| json!({ "kind": "pull", "kinds": ["record.*"], "spaces": [s] });
+    let only = |s: String| json!({ "kind": "pull", "kinds": ["record.*"], "tenant": TENANT, "spaces": [s] });
     assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &only(space.to_string())).await.0, 201);
     let other = create(&addr, "notes", &who).await;
     assert_eq!(
         call(&addr, "PUT", &format!("/v1/admin/events/feeds/{elsewhere}"), &only(other.to_string())).await.0,
         201
     );
-    let bad = json!({ "kind": "pull", "spaces": ["nope"] });
+    let bad = json!({ "kind": "pull", "tenant": TENANT, "spaces": ["nope"] });
     assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &bad).await.0, 400);
+    // Space ids are per tenant: a feed of spaces names theirs.
+    let any_tenant = json!({ "kind": "pull", "spaces": [space.to_string()] });
+    assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &any_tenant).await.0, 400);
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let ws = format!("ws://{addr}/v1/sync");
     let c = Client::open(Config::new(schema).token(token(&who)), WsTransport::new(ws)).unwrap();
