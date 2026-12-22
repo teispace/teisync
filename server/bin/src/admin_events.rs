@@ -297,6 +297,9 @@ struct FeedEvent {
     state: String,
     /// The last delivery error, if any.
     last_error: Option<String>,
+    /// The event's own fields, by its `kind`: `space`, `collection`, `record`, `account`, `fields`, …
+    #[serde(flatten)]
+    rest: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// A page of a feed's events.

@@ -122,6 +122,13 @@ fn common(doc: &mut Spec) {
             ResponseBuilder::new().description("The credential is missing or not valid").content("application/json", error()).build(),
         ),
         (
+            "Forbidden",
+            ResponseBuilder::new()
+                .description("The credential can't do this: a read-only credential on a route that writes, support access on a route that touches keys or devices, or an account the route's rules refuse")
+                .content("application/json", error())
+                .build(),
+        ),
+        (
             "TooLarge",
             ResponseBuilder::new().description("The body is over the server's limit").content("text/plain", text()).build(),
         ),
@@ -169,7 +176,7 @@ fn common(doc: &mut Spec) {
 fn add_common(op: &mut Operation) {
     let signed = op.security.as_ref().is_some_and(|s| s.iter().any(|r| *r != SecurityRequirement::default()));
     let device = SecurityRequirement::new("device", Vec::<String>::new());
-    let limited = op.security.as_ref().is_some_and(|s| s.contains(&device));
+    let as_device = op.security.as_ref().is_some_and(|s| s.contains(&device));
     let has_body = op.request_body.is_some();
     let mut add = |status: &str, name: &str| {
         op.responses.responses.entry(status.to_owned()).or_insert_with(|| RefOr::Ref(Ref::from_response_name(name)));
@@ -178,14 +185,16 @@ fn add_common(op: &mut Operation) {
     if signed {
         add("401", "Unauthorized");
     }
-    if limited {
-        add("429", "TooManyRequests");
+    if as_device {
+        add("403", "Forbidden");
     }
     if has_body {
         add("413", "TooLarge");
         add("415", "UnsupportedMediaType");
         add("422", "Unprocessable");
     }
+    // Every route but the probes is behind the per-address and per-route rates (`ip_gate`).
+    add("429", "TooManyRequests");
     add("503", "Unavailable");
 }
 

@@ -1597,6 +1597,12 @@ struct DeviceRemoval {
     error: Option<String>,
 }
 
+/// A space as the export format's zip (design §8b).
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `export_space` streams the bytes
+#[schema(value_type = String, format = Binary)]
+struct ExportZip(Vec<u8>);
+
 /// The message of an error response made by [`fail`].
 async fn error_text(r: Response) -> String {
     let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024).await.unwrap_or_default();
@@ -2071,7 +2077,7 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
     responses(
         (status = 200, description = "The space: JSON lines, or the export format's zip with `format=zip`", content(
             (String = "application/x-ndjson"),
-            (Vec<u8> = "application/zip"),
+            (ExportZip = "application/zip"),
         )),
         (status = 404, description = "No such space", body = teisync_gateway::openapi::Error),
         (status = 409, description = "A private space as a zip (its data is sealed), or no schema", body = teisync_gateway::openapi::Error),
