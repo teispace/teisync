@@ -1,0 +1,253 @@
+name: nightly
+
+# The long runs behind "never loses an accepted write" (#206): the deterministic simulation (crates/sim) over 10,000
+# new seeds a night plus the fixed seeds 1-1000, and every cargo-fuzz target (fuzz/) for an hour between them. Pull
+# requests run neither: `ci` runs 24 seeds and 20 s per fuzz target. A failing night uploads the simulation logs and
+# the minimized crashing inputs, and opens an issue (area/quality), or comments on the open one; the first clean night
+# closes it.
+#
+# A failing seed replays with `TEISYNC_SIM_SEED=<seed> cargo test -p teisync-sim --release -- --nocapture`; a crash
+# with `cargo +nightly fuzz run -O -a <target> <file>` (fuzz/README.md).
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: New seeds per simulation shard (ten shards)
+        default: "1000"
+      fuzz_seconds:
+        description: Fuzzing time shared by all targets, in seconds
+        default: "3600"
+  # A change to this file runs a small version of it (2 x 40 seeds, 30 s per target), so it is tried before it lands.
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - ".github/workflows/nightly.yml"
+
+concurrency:
+  group: nightly-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # What tonight covers: the shards and their seeds, and each fuzz target's share of the time.
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      seeds: ${{ steps.plan.outputs.seeds }}
+      base: ${{ steps.plan.outputs.base }}
+      targets: ${{ steps.plan.outputs.targets }}
+      seconds: ${{ steps.plan.outputs.seconds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN: ${{ github.run_number }}
+          SEEDS: ${{ inputs.seeds || '1000' }}
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '3600' }}
+        run: |
+          if [[ "$EVENT" == pull_request ]]; then
+            shards=2 seeds=40
+          else
+            shards=10 seeds="$SEEDS"
+          fi
+          [[ "$seeds" =~ ^[0-9]+$ && "$seeds" -ge 1 && "$seeds" -le 10000 ]] || { echo "::error::seeds: 1 to 10000"; exit 1; }
+          [[ "$FUZZ_SECONDS" =~ ^[0-9]+$ ]] || { echo "::error::fuzz_seconds: a number"; exit 1; }
+          # Shard 0 is the fixed set (seeds 1 to $seeds); shards 1 to $shards take new seeds from 1,000,000 up, a
+          # block of 100,000 per run number, so no two runs repeat a seed and a rerun repeats its own.
+          base=$((1000000 + RUN * 100000))
+          # The fuzz targets, as fuzz/Cargo.toml lists them ([[bin]] names), and an equal share of the time each.
+          targets="$(awk '/^\[\[bin\]\]/{bin=1; next} bin && /^name *=/{gsub(/.*= *"|".*/, ""); print; bin=0}' fuzz/Cargo.toml)"
+          count="$(wc -l <<<"$targets")"
+          if [[ "$EVENT" == pull_request ]]; then
+            seconds=30
+          else
+            seconds=$((FUZZ_SECONDS / count))
+            ((seconds >= 30)) || seconds=30
+          fi
+          {
+            echo "shards=$(seq 0 "$shards" | jq -cs .)"
+            echo "seeds=$seeds"
+            echo "base=$base"
+            echo "targets=$(jq -cR . <<<"$targets" | jq -cs .)"
+            echo "seconds=$seconds"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  sim:
+    needs: plan
+    name: sim (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nightly-sim
+          save-if: ${{ matrix.shard == 0 }}
+      - name: Build
+        run: cargo test -p teisync-sim --release --no-run
+      - name: Seeds
+        env:
+          SHARD: ${{ matrix.shard }}
+          SEEDS: ${{ needs.plan.outputs.seeds }}
+          BASE: ${{ needs.plan.outputs.base }}
+        run: |
+          if [[ "$SHARD" == 0 ]]; then first=1; else first=$((BASE + (SHARD - 1) * SEEDS)); fi
+          echo "Seeds $first to $((first + SEEDS - 1))"
+          mkdir -p "$RUNNER_TEMP/out"
+          echo "shard $SHARD: seeds $first to $((first + SEEDS - 1))" >"$RUNNER_TEMP/out/summary.txt"
+          # Each seed's databases on tmpfs: the server and devices commit (and fsync) all the time.
+          set -o pipefail
+          TMPDIR=/dev/shm TEISYNC_SIM_FIRST="$first" TEISYNC_SIM_SEEDS="$SEEDS" \
+            cargo test -p teisync-sim --release --test sim -- --nocapture 2>&1 | tee "$RUNNER_TEMP/out/sim.log"
+      - name: Failing seeds
+        if: failure()
+        run: |
+          grep -E '^seed [0-9]+: ' "$RUNNER_TEMP/out/sim.log" | tee -a "$RUNNER_TEMP/out/summary.txt" || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: sim-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 30
+
+  fuzz:
+    needs: plan
+    name: fuzz (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      TARGET: ${{ matrix.target }}
+      SECONDS_EACH: ${{ needs.plan.outputs.seconds }}
+      # The prebuilt cargo-fuzz is a musl binary and defaults to its own target, which sanitizers refuse. Debug
+      # assertions on, so an overflow is a crash here rather than a wrapped value.
+      FUZZ: cargo +nightly fuzz run -O -a --target x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          shared-key: nightly-fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # Each night starts from the corpus the last one left, so coverage grows night to night.
+      - uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          set -o pipefail
+          $FUZZ "$TARGET" -- -max_total_time="$SECONDS_EACH" -timeout=60 -rss_limit_mb=4096 -print_final_stats=1 \
+            2>&1 | tee "$RUNNER_TEMP/out/fuzz.log"
+      # The corpus without inputs that add no coverage, so the cache stays small.
+      - name: Minimize the corpus
+        if: success()
+        run: cargo +nightly fuzz cmin -O -a --target x86_64-unknown-linux-gnu "$TARGET"
+      - uses: actions/cache/save@v4
+        if: always() && github.event_name != 'pull_request' && hashFiles(format('fuzz/corpus/{0}/*', matrix.target)) != ''
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: Minimize the crashes
+        if: failure()
+        run: |
+          shopt -s nullglob
+          {
+            echo "fuzz target $TARGET:"
+            grep -E '^==[0-9]+==|^thread .* panicked|SUMMARY:' "$RUNNER_TEMP/out/fuzz.log" | head -n 5 || true
+          } >"$RUNNER_TEMP/out/summary.txt"
+          for f in fuzz/artifacts/"$TARGET"/{crash,oom,timeout,leak}-*; do
+            timeout 300 cargo +nightly fuzz tmin -O -a --target x86_64-unknown-linux-gnu "$TARGET" "$f" || true
+          done
+          cp -r fuzz/artifacts/"$TARGET" "$RUNNER_TEMP/out/artifacts" || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 30
+
+  # On main: a failing night opens an issue, or comments on the open one with what failed; a clean one closes it.
+  report:
+    needs: [sim, fuzz]
+    if: always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: results
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SIM: ${{ needs.sim.result }}
+          FUZZ: ${{ needs.fuzz.result }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="nightly: the simulation or a fuzz target fails on main"
+          open="$(gh issue list --state open --label area/quality --search "in:title \"$title\"" \
+            --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
+          if [[ "$SIM" == success && "$FUZZ" == success ]]; then
+            if [[ -n "$open" ]]; then
+              gh issue close "$open" --comment "The nightly simulation and fuzzing pass on main again: $RUN"
+            fi
+            exit 0
+          fi
+
+          shopt -s nullglob
+          findings="$(cat results/*/summary.txt 2>/dev/null || true)"
+          [[ -n "$findings" ]] || findings="simulation: $SIM; fuzzing: $FUZZ (no job left a summary: cancelled or timed out)"
+          {
+            echo "The nightly run on \`main\` fails (simulation: $SIM, fuzzing: $FUZZ): $RUN"
+            echo
+            echo '```'
+            echo "$findings"
+            echo '```'
+            echo
+            echo "The run's artifacts hold each failing shard's log (\`sim-<shard>\`) and each crashing target's inputs,"
+            echo "minimized (\`fuzz-<target>\`). Replay a seed with \`TEISYNC_SIM_SEED=<seed> cargo test -p teisync-sim"
+            echo "--release -- --nocapture\`, a crash with \`cargo +nightly fuzz run -O -a <target> <file>\`; the fix"
+            echo "comes with a regression test. This issue closes itself after a clean night."
+          } >"$RUNNER_TEMP/body.md"
+
+          if [[ -z "$open" ]]; then
+            gh issue create --title "$title" --label area/quality --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue comment "$open" --body-file "$RUNNER_TEMP/body.md"
+          fi
+          exit 1

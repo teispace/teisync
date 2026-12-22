@@ -3,6 +3,9 @@
 //! - `TEISYNC_SIM_SEEDS`: how many seeds (default 24, for CI); seeds are `TEISYNC_SIM_FIRST` (default 1) onwards.
 //! - `TEISYNC_SIM_SEED`: run just this seed (to reproduce a failure).
 //! - Seeds run on all cores; a failure prints the seed, what broke and the last events before it.
+//!
+//! CI runs the default 24 seeds on every pull request; `.github/workflows/nightly.yml` runs seeds 1-1000 and 10,000
+//! new ones every night, sharded, and opens an issue with the failing seeds.
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
 use std::sync::Mutex;
