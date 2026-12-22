@@ -87,9 +87,16 @@ docker buildx build --target bin --build-arg SOURCE_DATE_EPOCH --build-arg RUST_
 sha256sum out/teisync-server   # the teisync-server inside teisync-server-0.2.0-linux-amd64.tar.gz
 ```
 
-The same `docker buildx build` without `--target bin`, with `--provenance=false --platform linux/amd64` and
-`--output type=oci,dest=image.tar,rewrite-timestamp=true`, rebuilds the image. Its manifest digest should be the
-one `docker buildx imagetools inspect ghcr.io/teispace/teisync-server:0.2.0` lists for `linux/amd64`.
+To rebuild the image, run the same `docker buildx build` with these changes:
+
+- leave out `--target bin`;
+- add `--provenance=false --platform linux/amd64`;
+- add the two labels the release sets, `--label org.opencontainers.image.version=0.2.0` and
+  `--label org.opencontainers.image.revision=<the commit>`;
+- write `--output type=oci,dest=image.tar,rewrite-timestamp=true`.
+
+Its manifest digest should be the one that `docker buildx imagetools inspect ghcr.io/teispace/teisync-server:0.2.0`
+lists for `linux/amd64`.
 
 **Where it isn't reproducible yet:**
 
