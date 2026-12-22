@@ -290,21 +290,29 @@ jobs:
           systemd-analyze verify deploy/systemd/teisync.service
 
   # The workspace can be released as is (docs/releasing.md): one version everywhere, every crates.io crate packs
-  # (manifest, files, dependencies on published crates only; no build), and the changelog generates.
+  # (manifest, files, dependencies on published crates only), and the changelog generates. On main, and on pull
+  # requests labelled `full-ci`, each package is also built from its own files, as crates.io will have them: that
+  # catches a build script or include! that reaches outside its crate.
   release-check:
     runs-on: ubuntu-latest
+    env:
+      VERIFY: ${{ (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'yes' || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # git-cliff reads the whole history
+      - uses: Swatinem/rust-cache@v2
+        if: env.VERIFY
       - uses: taiki-e/install-action@v2
         with:
           tool: git-cliff
       - run: scripts/release.sh check
       - name: Every published crate packs
         run: |
+          verify=(--no-verify)
+          [[ -n "$VERIFY" ]] && verify=()
           # shellcheck disable=SC2046 # one -p per crate
-          cargo package --locked --no-verify $(scripts/release.sh published | sed 's/^/-p /')
+          cargo package --locked "${verify[@]}" $(scripts/release.sh published | sed 's/^/-p /')
       - name: The changelog generates
         run: git cliff --unreleased > /dev/null
 
