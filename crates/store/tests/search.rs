@@ -88,6 +88,13 @@ fn local_writes_edits_trash_and_restores_follow_the_index() {
     assert_eq!(find(&s, None, "list"), NONE, "and the old text is gone");
     s.write(space, |w| w.set("note", shop, "tags", Value::List(vec!["market".into(), "food".into()]))).unwrap();
     assert_eq!(find(&s, None, "market"), vec![shop], "a set of text is searched");
+    s.write(space, |w| w.set("note", shop, "tags", Value::List(vec!["line1\nline2".into(), "\"quoted\"".into()])))
+        .unwrap();
+    assert_eq!(find(&s, None, "line2 "), vec![shop], "its items are indexed, not their JSON");
+    assert_eq!(find(&s, None, "quoted "), vec![shop]);
+    let marks = Snippet { open: "<".into(), close: ">".into(), ellipsis: String::new(), tokens: 0 };
+    let hit = s.search(None, "note", "quoted ", 0, Some(&marks)).unwrap();
+    assert_eq!(hit[0].snippet.as_deref(), Some("food market \"<quoted>\" line1\nline2"), "no JSON in the excerpt");
     s.write(space, |w| w.set("note", shop, "memo", "remember the umbrella")).unwrap();
     assert_eq!(find(&s, None, "umbrella"), vec![shop], "a local field stays on the device, and is searched there");
     s.write(space, |w| w.set("note", shop, "body", "secret recipe")).unwrap();

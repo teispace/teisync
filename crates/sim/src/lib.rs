@@ -1873,12 +1873,14 @@ impl Sim {
     /// holds (#185): the triggers kept them in step through every write, apply, snapshot, eviction and drop.
     fn check_search(&self) -> R<()> {
         for (i, d) in self.devs.iter().enumerate() {
-            for (coll, id, cols) in [("note", 1, ["title", "tags"]), ("task", 3, ["status", "title"])] {
+            // What each indexed column holds: text as is, a set's items joined.
+            let items =
+                "(CASE WHEN json_valid(r.tags) THEN (SELECT group_concat(value, ' ') FROM json_each(r.tags)) END)";
+            for (coll, id, cols) in [("note", 1, ["r.title", items]), ("task", 3, ["r.status", "r.title"])] {
                 let sql = format!(
                     "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0), (SELECT count(*) FROM _ts_fts_{id}), \
                      (SELECT count(*) FROM c_{coll} r JOIN _ts_fts_{id}_ids x ON x.space = r._space AND x.id = r.id \
-                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS r.\"{}\" \
-                      AND f.c1 IS r.\"{}\")",
+                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {} AND f.c1 IS {})",
                     cols[0], cols[1]
                 );
                 let row = d.store.query(&sql, &[]).map_err(|e| format!("dev{i}: {e}"))?;

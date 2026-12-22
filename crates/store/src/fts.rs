@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params};
 use teisync_foundation::{RecordId, SpaceId};
-use teisync_schema::{Collection, CollectionKind, Schema, sqlite};
+use teisync_schema::{Collection, CollectionKind, FieldType, Schema, sqlite};
 
 use crate::sql::Cached;
 use crate::{Store, StoreError};
@@ -146,6 +146,18 @@ pub(crate) fn drop_all(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The text field `name` of row `row` (`new`, `old`, or a table alias) gives the index. Lists and sets are stored as
+/// JSON: their items are indexed, not the JSON, so escapes don't run into the next word and snippets show the words.
+fn text_of(c: &Collection, row: &str, name: &str) -> String {
+    let col = format!("{row}.{}", sqlite::quote(name));
+    match c.fields.get(name).map(|f| &f.ty) {
+        Some(FieldType::List(_) | FieldType::Set(_)) => {
+            format!("(CASE WHEN json_valid({col}) THEN (SELECT group_concat(value, ' ') FROM json_each({col})) END)")
+        }
+        _ => col,
+    }
+}
+
 /// Creates collection `c`'s index and triggers, and indexes the records the table holds.
 fn build(conn: &Connection, c: &Collection, spec: &str) -> Result<(), StoreError> {
     let cid = c.id.0;
@@ -153,7 +165,7 @@ fn build(conn: &Connection, c: &Collection, spec: &str) -> Result<(), StoreError
     let (t, f, i) = (sqlite::table_name(c), index(c), ids(c));
     let cols: Vec<String> = (0..c.fts.len()).map(|n| format!("c{n}")).collect();
     let cols = cols.join(", ");
-    let fields = |row: &str| c.fts.iter().map(|n| format!("{row}.{}", sqlite::quote(n))).collect::<Vec<_>>().join(", ");
+    let fields = |row: &str| c.fts.iter().map(|n| text_of(c, row, n)).collect::<Vec<_>>().join(", ");
     // Drops the entry of the record `row` (`new` or `old`) names.
     let unindex = |row: &str| {
         format!(
