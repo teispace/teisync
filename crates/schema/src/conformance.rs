@@ -37,6 +37,10 @@ pub struct Case {
     pub ops: Vec<CaseOp>,
     /// Whether the change is taken.
     pub allowed: bool,
+    /// Whether a server holding the space's rules policy takes the change sealed in a private space (design §7.3):
+    /// it sees the role and the first op's collection, blinded, nothing more. Members' devices answer
+    /// [`Case::allowed`]; never the other way round (a server refusal is a device refusal).
+    pub sealed: bool,
 }
 
 /// One op of a case, by collection, record and field names.
@@ -152,6 +156,8 @@ struct RawCase {
     role: toml::Value,
     ops: Vec<CaseOp>,
     expect: String,
+    #[serde(default)]
+    sealed: Option<String>,
 }
 
 impl Suite {
@@ -172,10 +178,18 @@ impl Suite {
                 "forbidden" => false,
                 e => return Err(format!("{}: expect ok or forbidden, not {e}", c.name)),
             };
+            let sealed = match c.sealed.as_deref() {
+                None | Some("ok") => true,
+                Some("forbidden") => false,
+                Some(e) => return Err(format!("{}: sealed ok or forbidden, not {e}", c.name)),
+            };
+            if allowed && !sealed {
+                return Err(format!("{}: the server can't refuse sealed what devices take", c.name));
+            }
             for op in &c.ops {
                 op.op(&schema).map_err(|e| format!("{}: {e}", c.name))?;
             }
-            cases.push(Case { name: c.name, kind: c.kind, role, ops: c.ops, allowed });
+            cases.push(Case { name: c.name, kind: c.kind, role, ops: c.ops, allowed, sealed });
         }
         Ok(Self { schema_text: raw.schema, schema, cases })
     }
@@ -300,6 +314,13 @@ mod tests {
             let got =
                 suite.schema.kind_rules(Some(&case.kind)).permits_all(case.role, &ops, &|_, r| seeded.contains(&r));
             assert_eq!(got.is_ok(), case.allowed, "{}: {got:?}", case.name);
+            // What the server sees of it sealed: the role, against the policy's roles for the first op's collection.
+            let rules = suite.schema.kind_rules(Some(&case.kind));
+            let first = suite.schema.by_id(ops[0].collection()).unwrap().name.as_str();
+            let restricted = rules.restricted_collections();
+            let listed = restricted.iter().find(|(c, _)| *c == first).map(|(_, r)| r);
+            let sealed = rules.writes(case.role) && listed.is_none_or(|r| r.contains(&case.role));
+            assert_eq!(sealed, case.sealed, "{}: sealed", case.name);
         }
     }
 }

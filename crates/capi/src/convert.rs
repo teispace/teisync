@@ -194,6 +194,7 @@ pub(crate) fn private_state(s: teisync::PrivateState) -> pb::PrivateState {
         S::NotPrivateOnServer => pb::PrivateState::NotPrivateOnServer,
         S::NotAdmin => pb::PrivateState::NotAdmin,
         S::NotMember => pb::PrivateState::NotMember,
+        S::NeedsUpdate => pb::PrivateState::NeedsUpdate,
         // A state this binding doesn't know yet.
         _ => pb::PrivateState::Unspecified,
     }

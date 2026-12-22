@@ -158,12 +158,19 @@ pub enum PrivateState {
     /// Failed: the last handshake didn't list the space for this account (a wrong id, or not a member). Looked at
     /// again at every handshake.
     NotMember,
+    /// The space's rules policy needs a newer schema than this app's (design §7.3): this device neither seals nor
+    /// opens there, and its writes wait, until the app updates.
+    NeedsUpdate,
 }
 
 impl PrivateState {
     /// The state of `space` from this device's keyring and the spaces of its last handshake (`grants`; `listed`:
     /// a handshake happened).
-    pub(crate) fn of(ring: &StoreKeyring, grants: &[SpaceGrant], listed: bool, space: SpaceId) -> Self {
+    /// `schema`: this app's schema version.
+    pub(crate) fn of(ring: &StoreKeyring, grants: &[SpaceGrant], listed: bool, space: SpaceId, schema: u32) -> Self {
+        if ring.min_rules(space) > schema {
+            return Self::NeedsUpdate;
+        }
         if ring.holds_any_key(space) {
             return Self::Private;
         }
@@ -206,6 +213,9 @@ pub(crate) struct Keys {
     /// Spaces whose first key events the server refused (or found started) on this connection: not posted again
     /// until the next one.
     start_refused: Mutex<HashSet<SpaceId>>,
+    /// Spaces whose rules policies the server refused on this connection (a server from before policies, say): not
+    /// posted again until the next one.
+    policy_refused: Mutex<HashSet<SpaceId>>,
     /// Check the account's device list for removed devices that still hold the account box (at start and after
     /// every reconnect: an admin may have removed one meanwhile).
     check_devices: AtomicBool,
@@ -255,6 +265,7 @@ impl Keys {
             received: p.received,
             retired: AtomicBool::new(false),
             start_refused: Mutex::new(HashSet::new()),
+            policy_refused: Mutex::new(HashSet::new()),
             check_devices: AtomicBool::new(true),
         })
     }
@@ -628,6 +639,7 @@ impl Keys {
                         failures = 0;
                         if let Some(k) = keys.upgrade() {
                             k.start_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                            k.policy_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
                             k.check_devices.store(true, Ordering::Relaxed);
                         }
                     }
@@ -721,6 +733,25 @@ impl Keys {
             }
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             self.ring.drop_claim(&mut store, space, claim.id).map_err(Error::Keys)?;
+        }
+        // An admin signs the rules policy each epoch owes (design §7.3): a new epoch someone else started, an older one
+        // without one, or rules this app made newer. Another admin's device may post first: its conflict needs nothing.
+        for space in self.ring.admin_spaces() {
+            if self.policy_refused.lock().unwrap_or_else(PoisonError::into_inner).contains(&space) {
+                continue;
+            }
+            let kind = self.store.lock().unwrap_or_else(PoisonError::into_inner).space_kind(space)?;
+            if let Some(kind) = kind {
+                self.ring.note_kind(space, &kind);
+            }
+            let Some(events) = self.ring.policy_events(space).map_err(Error::Keys)? else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
+                Err(Error::Server { status: 400..=499, .. }) => {
+                    self.policy_refused.lock().unwrap_or_else(PoisonError::into_inner).insert(space);
+                }
+                Err(e) => return Err(e),
+            }
         }
         for space in self.ring.unannounced() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;

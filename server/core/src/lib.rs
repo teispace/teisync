@@ -38,8 +38,10 @@ mod link;
 mod materialise;
 mod membership;
 pub mod notify;
+mod policy;
 mod read;
 mod record_limits;
+use policy::Policies;
 use record_limits::RecordLimits;
 pub mod rules;
 pub mod scheduled;
@@ -164,6 +166,9 @@ pub struct Session {
     pub spaces: Vec<SpaceId>,
     /// The device's registered signing key, loaded at the handshake.
     pub sign_key: Option<SignPublic>,
+    /// The schema version the device writes, from `Hello`: a private space's rules policy may need a newer one
+    /// (design §7.3).
+    pub schema: u32,
 }
 
 /// Who sends an ephemeral message: the device and account the server stamps on it (design §6.6).
@@ -218,6 +223,8 @@ pub struct Server<S> {
     field_keys: Option<Arc<FieldKeys>>,
     /// What this node heard on channels that extend silence timers, not yet written.
     heard: Arc<heard::Heard>,
+    /// Private spaces' rules policies as this node read them (design §7.3).
+    policy_cache: Arc<policy::PolicyCache>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
@@ -267,6 +274,7 @@ impl<S: SyncStore> Server<S> {
             events: Arc::new(Events::default()),
             field_keys: None,
             heard: Arc::default(),
+            policy_cache: Arc::default(),
         }
     }
 
@@ -372,7 +380,7 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let spaces: Vec<SpaceId> = listed.iter().map(|(i, _)| i.id).collect();
-        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
+        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key, schema: *schema };
         let by_rules: HashSet<SpaceId> =
             listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
         let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
@@ -723,9 +731,10 @@ impl<S: SyncStore> Server<S> {
             let ops: Vec<&[Op]> = ops.collect();
             self.find_keys(session.tenant, space, &ops).await?
         };
+        let policies = self.policies_for(session, space, &changes).await?;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| changes.clone());
-            match self.push_once(session, space, changes, &fetched).await? {
+            match self.push_once(session, space, changes, &fetched, &policies).await? {
                 Pass::Done(pushed) => return Ok(*pushed),
                 Pass::Needs(scopes) => self.fetch_keys(session.tenant, scopes, &mut fetched).await?,
             }
@@ -741,6 +750,7 @@ impl<S: SyncStore> Server<S> {
         space: SpaceId,
         changes: Vec<Envelope>,
         fetched: &fields::Fetched,
+        policies: &Policies,
     ) -> Result<Pass, CoreError> {
         let t = session.tenant;
         let member = self.store.membership(t, space, session.account).await?;
@@ -762,7 +772,7 @@ impl<S: SyncStore> Server<S> {
 
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
         let mut verdicts =
-            self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing);
+            self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing, policies);
         let unbound = self.authored(&mut w, session, wrote_here, &mut verdicts).await?;
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
@@ -1260,6 +1270,7 @@ impl<S: SyncStore> Server<S> {
         known: &HashMap<ChangeId, KnownOutcome>,
         last: &mut HashMap<DeviceId, DeviceSeq>,
         existing: &mut HashSet<RecordKey>,
+        policies: &Policies,
     ) -> Vec<Verdict> {
         let now = self.clock.now_ms();
         let mut verdicts = Vec::with_capacity(changes.len());
@@ -1279,8 +1290,17 @@ impl<S: SyncStore> Server<S> {
                     Verdict::Later(ErrorKind::Conflict, format!("device sequence gap: expected {}", prev.next().0))
                 } else if !within_drift(e.hlc(), now) {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
+                } else if matches!(e, Envelope::Sealed(_)) && policies.min_rules > session.schema {
+                    // The space's rules need a newer app (design §7.3). This space waits; the device's others sync on.
+                    Verdict::Later(
+                        ErrorKind::UpgradeRequired,
+                        format!(
+                            "the space's rules need schema version {} or later; this app writes {}",
+                            policies.min_rules, session.schema
+                        ),
+                    )
                 } else {
-                    match self.check(session, info, member, space, e, existing) {
+                    match self.check(session, info, member, space, e, existing, policies) {
                         Ok(ops) => {
                             if let Envelope::Plain(cs) = e {
                                 let made = ops.as_deref().unwrap_or(&cs.ops).iter().filter_map(|op| match op {
@@ -1427,7 +1447,8 @@ impl<S: SyncStore> Server<S> {
         Ok((batch, limited))
     }
 
-    /// The rules for one new change.
+    /// The rules for one new change. `policies`: a private space's rules policies, by key epoch.
+    #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
         session: &Session,
@@ -1436,6 +1457,7 @@ impl<S: SyncStore> Server<S> {
         space: SpaceId,
         e: &Envelope,
         existing: &HashSet<RecordKey>,
+        policies: &Policies,
     ) -> Result<Option<Vec<Op>>, (ErrorKind, String)> {
         if e.space() != space {
             return Err((ErrorKind::Invalid, "the change is for another space".into()));
@@ -1496,7 +1518,19 @@ impl<S: SyncStore> Server<S> {
                 .map_err(|why| (ErrorKind::Forbidden, why))?;
         }
         match (info.mode, e) {
-            (SpaceMode::Private, Envelope::Sealed(s)) => self.check_sealed(session, s).map(|()| None),
+            (SpaceMode::Private, Envelope::Sealed(s)) => {
+                // The admin-signed policy of the change's epoch (design §7.3): the roles that may write the
+                // collection its header names, blinded under that epoch. Without one, `write_roles` alone decide.
+                if let (Some(p), Some(m)) = (policies.by_epoch.get(&s.header.epoch), member)
+                    && p.roles_for(&s.header.collection).is_some_and(|roles| !roles.contains(&m.role))
+                {
+                    return Err((
+                        ErrorKind::Forbidden,
+                        "the space's rules policy keeps this role out of that collection".into(),
+                    ));
+                }
+                self.check_sealed(session, s).map(|()| None)
+            }
             (SpaceMode::Private, Envelope::Plain(_)) => {
                 Err((ErrorKind::Invalid, "a private space takes sealed changes only".into()))
             }
@@ -1550,6 +1584,27 @@ impl<S: SyncStore> Server<S> {
                 Envelope::Sealed(s)
             })
             .collect()
+    }
+
+    /// The rules policies a push to a private space answers to (design §7.3): the newest one's minimum rules version,
+    /// and each sealed change's epoch's policy.
+    async fn policies_for(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        changes: &[Envelope],
+    ) -> Result<Policies, CoreError> {
+        let epochs: std::collections::BTreeSet<u32> = changes
+            .iter()
+            .filter_map(|e| match e {
+                Envelope::Sealed(s) => Some(s.header.epoch),
+                Envelope::Plain(_) => None,
+            })
+            .collect();
+        if epochs.is_empty() {
+            return Ok(Policies::default());
+        }
+        self.policies(session.tenant, space, epochs).await
     }
 
     /// A sealed change's signature, checked with the writer's registered key and no space key.
