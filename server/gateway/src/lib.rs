@@ -1000,7 +1000,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         pokes.is_empty() || conn.send(pokes).await
     }
 
-    /// After lost account events: follows the account's spaces from storage, and pokes every key log.
+    /// After lost account events: closes the connection of a device removed meanwhile, follows the account's spaces
+    /// from storage, and pokes every key log.
     async fn resync(
         &self,
         conn: &mut Conn,
@@ -1008,6 +1009,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         live: &mut Live,
         eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
+        // A device removed while its signal was lost (the bus away) is closed once the account's topic catches up.
+        if let Ok(Some(d)) = self.server.store().device(session.tenant, session.account, session.device).await
+            && d.revoked_ms.is_some()
+        {
+            return conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await;
+        }
         if !self.refollow(conn, session, live, eph).await {
             return false;
         }
