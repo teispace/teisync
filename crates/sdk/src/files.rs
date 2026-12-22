@@ -489,6 +489,7 @@ impl Files {
     /// Stages what `reader` yields, object by object, and queues the upload (none for a local space). The file is
     /// checked against `policy` once its size is known (a reader's isn't before); the field and media type go
     /// with the upload as `policy` says.
+    #[cfg(feature = "export")]
     pub(crate) fn attach_reader<R: Read>(
         &self,
         space: SpaceId,
@@ -502,7 +503,7 @@ impl Files {
         Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
     }
 
-    /// [`Files::attach_reader`], returning the reference before it is encoded.
+    /// `Files::attach_reader`, returning the reference before it is encoded.
     fn stage<R: Read>(
         &self,
         space: SpaceId,
