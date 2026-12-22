@@ -375,6 +375,80 @@ fn a_server_asking_to_wait_is_obeyed() {
     assert_eq!(acts, [Action::Close]);
 }
 
+/// Where the clock-jump tests start, and how far back the wall clock jumps (a user sets the time, NTP corrects).
+const T0: u64 = 10_000_000;
+const HOUR_MS: u64 = 3_600_000;
+
+/// Regression: the reconnect deadline was a wall-clock time, so a clock that went back 1 h while waiting kept the
+/// device offline for that hour. It reconnects within the backoff.
+#[test]
+fn a_clock_that_goes_back_while_waiting_does_not_hold_off_the_reconnect() {
+    let clock = Arc::new(AtomicU64::new(T0));
+    let Device { mut engine, mut store, .. } = device(&clock, 11);
+    engine.handle(&mut store, T0, Event::Start).unwrap();
+    let acts = engine.handle(&mut store, T0, Event::Disconnected).unwrap();
+    assert!(matches!(acts[0], Action::ConnectAfter(ms) if ms <= 1_250), "{acts:?}");
+    let back = T0 - HOUR_MS;
+    clock.store(back, Ordering::Relaxed);
+    let acts = engine.handle(&mut store, back, Event::Tick).unwrap();
+    assert!(!acts.contains(&Action::Connect), "not before the backoff: {acts:?}");
+    let due = engine.next_tick_ms().unwrap();
+    assert!(due <= back + 1_250, "due {} ms after the jump", due - back);
+    let acts = engine.handle(&mut store, due, Event::Tick).unwrap();
+    assert!(acts.contains(&Action::Connect), "{acts:?}");
+}
+
+/// Regression: while connected, a clock that went back made the silence look like none (`now - last_heard`
+/// saturated to 0), so no ping went out and a dead connection went unnoticed for the length of the jump.
+#[test]
+fn a_clock_that_goes_back_while_live_still_notices_a_dead_connection() {
+    let clock = Arc::new(AtomicU64::new(T0));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 12)];
+    act(&mut devs, &mut server, 0, Event::Start, T0);
+    assert_eq!(devs[0].engine.status(), SyncStatus::Live);
+    let back = T0 - HOUR_MS;
+    let d = &mut devs[0];
+    // The server goes silent; the host ticks every 5 s of real time, from the jump on.
+    let (mut pinged, mut closed) = (None, None);
+    for elapsed in (0..=80_000).step_by(5_000) {
+        let acts = d.engine.handle(&mut d.store, back + elapsed, Event::Tick).unwrap();
+        if acts.contains(&Action::Send(Outgoing::Ping)) {
+            pinged.get_or_insert(elapsed);
+        }
+        if acts.contains(&Action::Close) {
+            closed = Some(elapsed);
+            break;
+        }
+    }
+    assert_eq!(pinged, Some(30_000), "a ping after 30 s of silence");
+    assert_eq!(closed, Some(75_000), "declared dead after 75 s of silence, not an hour more");
+}
+
+/// Regression: a change refused for now waited for a wall-clock time, so a clock that went back held it for the
+/// length of the jump. It goes up again after its pause.
+#[test]
+fn a_clock_that_goes_back_does_not_hold_a_refused_change() {
+    let clock = Arc::new(AtomicU64::new(T0));
+    let mut server = Server { later_until: T0 + 1, ..Server::default() };
+    let mut devs = vec![device(&clock, 13)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, T0);
+    devs[0].store.write(space, |w| w.create("note", [("body", "early".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), T0);
+    assert_eq!(devs[0].engine.next_tick_ms(), Some(T0 + 2_000), "refused for now: due again after 2 s");
+    server.later_until = 0;
+    let back = T0 - HOUR_MS;
+    clock.store(back, Ordering::Relaxed);
+    for elapsed in [0, 1_000, 2_000] {
+        let d = &mut devs[0];
+        let acts = d.engine.handle(&mut d.store, back + elapsed, Event::Tick).unwrap();
+        run(&mut devs, &mut server, 0, acts, back + elapsed);
+        settle(&mut devs, &mut server, back + elapsed);
+    }
+    assert_eq!(devs[0].store.pending(space, 10).unwrap(), vec![], "it went up after its 2 s pause");
+}
+
 /// A window whose checksum the device can't match (its filter let the server skip a record it doesn't hold) is
 /// asked for once more with exact fingerprints; a second mismatch is taken as is, so it can't loop.
 #[test]
