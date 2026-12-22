@@ -1,6 +1,6 @@
 //! Upload policies of `blob` fields (design §9): the largest file (`max_bytes`) and the media types it may have
 //! (`types`). The device checks them before it stages a file, and the server again when it hands out upload URLs
-//! and when the file is committed.
+//! and when the file is committed. A field's `retain` says how long the server keeps a file after its commit.
 
 use crate::model::{Field, FieldType, Schema};
 
@@ -14,6 +14,8 @@ pub struct FilePolicy {
     pub max_bytes: Option<u64>,
     /// Media type patterns (`image/*`, `application/pdf`); empty accepts any.
     pub types: Vec<String>,
+    /// How long the server keeps the file after its commit, in milliseconds; `None` until it is released.
+    pub retain_ms: Option<u64>,
 }
 
 /// Why a file doesn't fit a field's [`FilePolicy`].
@@ -37,9 +39,9 @@ pub enum FileRefusal {
 }
 
 impl FilePolicy {
-    /// Whether it limits anything.
+    /// Whether it limits anything (size, type or how long the file is kept).
     pub fn is_open(&self) -> bool {
-        self.max_bytes.is_none() && self.types.is_empty()
+        self.max_bytes.is_none() && self.types.is_empty() && self.retain_ms.is_none()
     }
 
     /// Whether `media_type` is one the policy takes: always, when it names no types; else a well-formed media type
@@ -66,7 +68,7 @@ impl FilePolicy {
 impl Field {
     /// Its upload policy (open for fields that aren't blobs).
     pub fn file_policy(&self) -> FilePolicy {
-        FilePolicy { max_bytes: self.max_bytes, types: self.types.clone() }
+        FilePolicy { max_bytes: self.max_bytes, types: self.types.clone(), retain_ms: self.retain_ms }
     }
 }
 
@@ -77,7 +79,8 @@ impl Schema {
     }
 
     /// The loosest policy among the schema's live blob fields: what an upload that names no field gets, so leaving
-    /// the field out never gets past every field's limits. A field with no limit makes that limit open.
+    /// the field out never gets past every field's limits. A field with no limit makes that limit open (and one
+    /// without `retain` keeps files until released).
     pub fn loosest_file_policy(&self) -> FilePolicy {
         let mut fields = self
             .collections
@@ -88,12 +91,14 @@ impl Schema {
         if fields.peek().is_none() {
             return FilePolicy::default();
         }
-        let (mut max, mut types, mut any_type) = (Some(0u64), Vec::<String>::new(), false);
+        let (mut max, mut types, mut any_type, mut retain) = (Some(0u64), Vec::<String>::new(), false, Some(0u64));
+        let most = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
         for f in fields {
-            max = match (max, f.max_bytes) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                _ => None,
-            };
+            max = most(max, f.max_bytes);
+            retain = most(retain, f.retain_ms);
             if f.types.is_empty() {
                 any_type = true;
             }
@@ -103,8 +108,23 @@ impl Schema {
                 }
             }
         }
-        FilePolicy { max_bytes: max, types: if any_type { Vec::new() } else { types } }
+        FilePolicy { max_bytes: max, types: if any_type { Vec::new() } else { types }, retain_ms: retain }
     }
+}
+
+/// A field's `retain` in milliseconds: a whole number of seconds (`s`), minutes (`m`), hours (`h`) or days (`d`),
+/// from one second to 36500 days.
+pub fn parse_retain(s: &str) -> Option<u64> {
+    let unit = match s.as_bytes().last()? {
+        b's' => 1_000,
+        b'm' => 60_000,
+        b'h' => 3_600_000,
+        b'd' => 86_400_000,
+        _ => return None,
+    };
+    let n: u64 = s.get(..s.len() - 1)?.parse().ok()?;
+    let ms = n.checked_mul(unit)?;
+    (1_000..=36_500 * 86_400_000).contains(&ms).then_some(ms)
 }
 
 /// Whether `media_type` (`image/png`, parameters ignored, any case) matches `pattern` (`image/png`, `image/*` or
@@ -157,7 +177,7 @@ mod tests {
         assert!(!media_type_matches("image/*", "image"));
         assert!(!media_type_matches("image/*", "imagex/png"));
         // A policy takes only well-formed types, so what the device accepts is what it can send.
-        let p = FilePolicy { max_bytes: None, types: vec!["image/*".into()] };
+        let p = FilePolicy { types: vec!["image/*".into()], ..FilePolicy::default() };
         assert!(p.takes_type("image/png") && !p.takes_type("image/png ") && !p.takes_type("image/png; n=\u{e9}"));
     }
 
@@ -178,11 +198,42 @@ mod tests {
 
     #[test]
     fn policies_refuse_large_files_and_other_types() {
-        let p = FilePolicy { max_bytes: Some(10), types: vec!["image/*".into()] };
+        let p = FilePolicy { max_bytes: Some(10), types: vec!["image/*".into()], retain_ms: None };
         assert_eq!(p.check(10, "image/png"), Ok(()));
         assert_eq!(p.check(11, "image/png"), Err(FileRefusal::TooLarge { max: 10 }));
         assert!(matches!(p.check(1, "video/mp4"), Err(FileRefusal::Type { .. })));
         assert_eq!(FilePolicy::default().check(u64::MAX, "x/y"), Ok(()));
+    }
+
+    #[test]
+    fn retention_is_minutes_hours_or_days() {
+        assert_eq!(parse_retain("24h"), Some(86_400_000));
+        assert_eq!(parse_retain("365d"), Some(365 * 86_400_000));
+        assert_eq!(parse_retain("1m"), Some(60_000));
+        assert_eq!(parse_retain("30s"), Some(30_000));
+        assert_eq!(parse_retain("0s"), None);
+        assert_eq!(parse_retain("0d"), None);
+        assert_eq!(parse_retain("36501d"), None);
+        assert_eq!(parse_retain("12"), None);
+        assert_eq!(parse_retain("1.5h"), None);
+        assert_eq!(parse_retain("-1d"), None);
+        assert_eq!(parse_retain("h"), None);
+        let s = Schema::from_toml(
+            r#"
+version = 1
+[collections.story]
+id = 1
+fields = { media = { tag = 1, type = "blob", retain = "24h" }, cover = { tag = 2, type = "blob", retain = "365d" } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(s.blob_field("story", "media").and_then(|f| f.retain_ms), Some(86_400_000));
+        assert_eq!(s.loosest_file_policy().retain_ms, Some(365 * 86_400_000));
+        let bad =
+            |f: &str| Schema::from_toml(&format!("version = 1\n[collections.c]\nid = 1\nfields = {{ f = {f} }}\n"));
+        assert!(bad(r#"{ tag = 1, type = "blob", retain = "1w" }"#).is_err());
+        assert!(bad(r#"{ tag = 1, type = "text", retain = "1d" }"#).is_err());
+        assert!(bad(r#"{ tag = 1, type = "blob", retain = "1d" }"#).is_ok());
     }
 
     #[test]

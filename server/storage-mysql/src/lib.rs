@@ -76,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0031_api_keys.sql"),
     include_str!("migrations/0032_support_requests.sql"),
     include_str!("migrations/0033_space_authors.sql"),
+    include_str!("migrations/0034_blob_retention.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -185,10 +186,10 @@ where
     teisync_storage::retry_conflicts(op, lock_conflict, run).await
 }
 
-/// A stored refresh token: family, account, device, expiry, used.
-/// A `blobs` row: space, size, account, released.
-type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
+/// A `blobs` row: space, size, account, released, expires.
+type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>, Option<i64>);
 
+/// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
 fn is_dup(e: &mysql_async::Error) -> bool {
@@ -1172,6 +1173,7 @@ impl SyncStore for MyStore {
         size: u64,
         a: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
         retried("blob_attach", || async {
@@ -1188,9 +1190,9 @@ impl SyncStore for MyStore {
                 Some(None) => false,
                 Some(Some(_)) => {
                     tx.exec_drop(
-                        "UPDATE blobs SET released_ms = NULL, account_id = ?
+                        "UPDATE blobs SET released_ms = NULL, account_id = ?, expires_ms = ?
                          WHERE tenant_id = ? AND blob_id = ? AND space_id = ?",
-                        (b(a.as_bytes()), tb, b(&blob), sb),
+                        (b(a.as_bytes()), expires_ms.map_or(Value::NULL, int), tb.clone(), b(&blob), sb.clone()),
                     )
                     .await
                     .my()?;
@@ -1199,15 +1201,32 @@ impl SyncStore for MyStore {
                 None => {
                     // A racing attach inserts the same row; then this one adds nothing.
                     tx.exec_drop(
-                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
-                         VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
-                        (tb, b(&blob), sb, u(size), int(now_ms), b(a.as_bytes())),
+                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms)
+                         VALUES (?, ?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
+                        (
+                            tb.clone(),
+                            b(&blob),
+                            sb.clone(),
+                            u(size),
+                            int(now_ms),
+                            b(a.as_bytes()),
+                            expires_ms.map_or(Value::NULL, int),
+                        ),
                     )
                     .await
                     .my()?;
                     tx.affected_rows() == 1
                 }
             };
+            if added && let Some(at) = expires_ms {
+                tx.exec_drop(
+                    "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?, ?, ?) AS new
+                     ON DUPLICATE KEY UPDATE due_ms = LEAST(blob_gc.due_ms, new.due_ms)",
+                    (tb, b(&blob), int(at)),
+                )
+                .await
+                .my()?;
+            }
             if added {
                 let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&mut tx, t, s, &events, |_| head).await?;
@@ -1252,23 +1271,52 @@ impl SyncStore for MyStore {
         let mut c = self.conn().await?;
         let rows: Vec<HolderRow> = c
             .exec(
-                "SELECT space_id, size, account_id, released_ms FROM blobs
+                "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
                  WHERE tenant_id = ? AND blob_id = ? ORDER BY space_id",
                 (b(t.as_bytes()), b(&blob)),
             )
             .await
             .my()?;
         rows.into_iter()
-            .map(|(s, size, a, released_ms)| {
+            .map(|(s, size, a, released_ms, expires_ms)| {
                 Ok(BlobHolder {
                     space: SpaceId::from_slice(&s).ok_or_else(|| corrupt("space id"))?,
                     #[allow(clippy::cast_sign_loss)]
                     size: size as u64,
                     account: a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()?,
                     released_ms,
+                    expires_ms,
                 })
             })
             .collect()
+    }
+
+    async fn blob_expire(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        retried("blob_expire", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "DELETE FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ?
+                 AND expires_ms IS NOT NULL AND expires_ms <= ?",
+                (b(t.as_bytes()), b(&blob), b(s.as_bytes()), int(now_ms)),
+            )
+            .await
+            .my()?;
+            let expired = tx.affected_rows() > 0;
+            if expired {
+                let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&mut tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(expired)
+        })
+        .await
     }
 
     async fn blob_purge(

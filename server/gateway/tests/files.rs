@@ -498,3 +498,137 @@ doc = { tag = 2, type = "blob", max_bytes = 100 }
     task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)] // one story, told in order
+async fn retention_ends_reads_and_collects_the_file() {
+    let dir = std::env::temp_dir().join(format!("teisync-files-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = SqliteStore::open(dir.join("db")).await.unwrap();
+    store.migrate().await.unwrap();
+    let store = Arc::new(store);
+    let tenant = TenantId::new_random();
+    let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
+    let auth = TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
+    let writer = account_id(tenant, ISS, "writer");
+    let (stories, chat) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    for id in [stories, chat] {
+        let members = vec![Member { account: writer, role: ROLE_ADMIN, state: MemberState::Active }];
+        let ns = NewSpace {
+            account: None,
+            capped: false,
+            id,
+            kind: "t".into(),
+            mode: SpaceMode::Readable,
+            parent: None,
+            created_ms: 1,
+            members,
+        };
+        store.create_space(tenant, ns).await.unwrap();
+    }
+    let spec = r#"{"kind":"pull","kinds":["file.*"]}"#;
+    let feed = teisync_storage::FeedId("files".into());
+    store.feed_put(&feed, spec, 1).await.unwrap();
+    let events = Arc::new(Events::default());
+    assert_eq!(events.set_feeds(&store.feeds().await.unwrap()), vec![]);
+    let schema = teisync_schema::Schema::from_toml(
+        r#"
+version = 1
+[collections.story]
+id = 1
+fields = { media = { tag = 1, type = "blob", upload = "direct", retain = "24h" } }
+[collections.message]
+id = 2
+fields = { photo = { tag = 1, type = "blob", upload = "direct" } }
+"#,
+    )
+    .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let blobs = Arc::new(FsBlobStore::new(dir.join("objects"), format!("http://{addr}"), [9; 32]));
+    let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let clock = Arc::new(TestClock(std::sync::atomic::AtomicU64::new(start)));
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let files = Arc::new(Files {
+        store: store.clone(),
+        auth: Arc::new(auth),
+        blobs: blobs.clone(),
+        clock: dyn_clock.clone(),
+        limiter: Arc::new(Limiter::new(Limits::default(), dyn_clock)),
+        events,
+        policy: FilePolicy::default(),
+        schema: Some(Arc::new(schema)),
+    });
+    let app = files_router(files.clone()).merge(fs_routes(blobs.clone()));
+    let task = tokio::spawn(axum::serve(listener, app).into_future());
+    let w = token_for("writer", 10 * 86_400);
+    let url = |p: &str| format!("http://{addr}/v1/files/{p}");
+    let day = 86_400_000u64;
+
+    // Uploads and commits a 5-byte direct file `id` to `space`, naming `field` when given.
+    let upload = |id: u8, space: SpaceId, field: &'static str| {
+        let (addr, w, url) = (addr.clone(), w.clone(), url);
+        async move {
+            let blob = hex(&[id; 16]);
+            let field = if field.is_empty() { String::new() } else { format!(r#","field":"{field}""#) };
+            let req = format!(
+                r#"{{"operation":"upload","space":"{space}","blob":"{blob}","objects":[{{"kind":"d","size":5}}]{field}}}"#
+            );
+            let (st, out) = http(&addr, "POST", &url("batch"), Some(&w), req.as_bytes()).await;
+            assert_eq!(st, 200, "{}", String::from_utf8_lossy(&out));
+            let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            if let Some(put) = v["objects"][0]["action"]["url"].as_str() {
+                assert_eq!(http(&addr, "PUT", put, None, b"story").await.0, 200);
+            }
+            let commit = format!(r#"{{"space":"{space}","blob":"{blob}","size":5,"objects":[{{"kind":"d"}}]{field}}}"#);
+            http(&addr, "POST", &url("commit"), Some(&w), commit.as_bytes()).await.0
+        }
+    };
+    let download = |id: u8| {
+        let (addr, w, url) = (addr.clone(), w.clone(), url);
+        async move {
+            let req = format!(r#"{{"operation":"download","blob":"{}","objects":[{{"kind":"d"}}]}}"#, hex(&[id; 16]));
+            let (st, out) = http(&addr, "POST", &url("batch"), Some(&w), req.as_bytes()).await;
+            (st, serde_json::from_slice::<serde_json::Value>(&out).unwrap_or_default())
+        }
+    };
+    let key = |id: u8| format!("{}/b/{}/d", hex(tenant.as_bytes()), hex(&[id; 16]));
+
+    // A story kept for a day; a chat photo kept until released; one file in both.
+    assert_eq!(upload(1, stories, "story.media").await, 204);
+    assert_eq!(upload(2, chat, "message.photo").await, 204);
+    assert_eq!(upload(3, stories, "story.media").await, 204);
+    assert_eq!(upload(3, chat, "").await, 204);
+    let (st, v) = download(1).await;
+    assert_eq!((st, v["expires_at_ms"].as_u64()), (200, Some(start + day)), "devices learn the expiry");
+    assert!(download(2).await.1.get("expires_at_ms").is_none());
+    assert!(download(3).await.1.get("expires_at_ms").is_none(), "the chat keeps it");
+
+    // Just before the day ends, all three read; at its end the story doesn't, before any collection runs.
+    clock.0.store(start + day - 1, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(download(1).await.0, 200);
+    clock.0.store(start + day, std::sync::atomic::Ordering::Relaxed);
+    let (st, v) = download(1).await;
+    assert_eq!((st, v["kind"].as_str()), (410, Some("not_found")));
+    assert_eq!(download(3).await.0, 200, "still in the chat");
+
+    // Collection forgets the expired holds (`file.removed`) and deletes the story nobody else holds.
+    let report = files.collect_garbage().await.unwrap();
+    assert_eq!((report.purged, report.deleted, report.failed), (2, 1, 0), "{report:?}");
+    assert_eq!(blobs.head(&key(1)).await.unwrap(), None);
+    assert_eq!(blobs.head(&key(2)).await.unwrap(), Some(5));
+    assert_eq!(blobs.head(&key(3)).await.unwrap(), Some(5), "held by the chat");
+    assert_eq!(download(1).await.0, 404, "forgotten");
+    let removed = store
+        .outbox_read(&feed, teisync_storage::OutboxState::Pending, teisync_storage::OutboxPos::ZERO, 100)
+        .await
+        .unwrap();
+    let kinds: Vec<String> = removed
+        .iter()
+        .map(|e| serde_json::from_slice::<serde_json::Value>(&e.payload).unwrap()["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| *k == "file.removed").count(), 2, "{kinds:?}");
+    task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
