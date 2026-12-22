@@ -51,11 +51,13 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       publish: ${{ steps.meta.outputs.publish }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      latest: ${{ steps.meta.outputs.latest }}
       epoch: ${{ steps.meta.outputs.epoch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0 # the tags, for `latest`
       - id: meta
         env:
           EVENT: ${{ github.event_name }}
@@ -71,13 +73,19 @@ jobs:
           fi
           prerelease=false
           [[ "$version" == *-* ]] && prerelease=true
+          # `latest` (the image tag) moves only to the newest release: not to a pre-release, nor to a patch of an
+          # older line released after a newer one.
+          newest="$( (git tag -l 'v[0-9]*'; echo "v$version") | { grep -v -F -e - || true; } | sed 's/^v//' | sort -V | tail -n 1)"
+          latest=false
+          [[ "$prerelease" == false && "$version" == "$newest" ]] && latest=true
           {
             echo "version=$version"
             echo "publish=$publish"
             echo "prerelease=$prerelease"
+            echo "latest=$latest"
             echo "epoch=$(git log -1 --format=%ct)"
           } >>"$GITHUB_OUTPUT"
-          echo "teisync $version: publish=$publish prerelease=$prerelease" >>"$GITHUB_STEP_SUMMARY"
+          echo "teisync $version: publish=$publish prerelease=$prerelease latest=$latest" >>"$GITHUB_STEP_SUMMARY"
 
   # The server, per architecture on a native runner: the binary (the Dockerfile's `bin` stage, Debian 12's glibc) in a
   # tar.gz, and the image as an OCI archive that `publish-image` pushes. Both come from one build in one builder.
@@ -146,8 +154,8 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.meta.outputs.version }}
-      IPHONEOS_DEPLOYMENT_TARGET: "26.0"
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      # No IPHONEOS_DEPLOYMENT_TARGET or MACOSX_DEPLOYMENT_TARGET here: build-xcframework.sh's defaults (15.0, 12.0)
+      # are the platforms sdk/swift/Package.swift declares and the release manifest copies.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -430,8 +438,8 @@ jobs:
           # shellcheck disable=SC2046 # one -p per crate
           cargo publish --locked --no-verify $(sed 's/^/-p /' <<<"$todo")
 
-  # The image: both architectures pushed from their OCI archives, one multi-arch tag (and `latest` for a release that
-  # isn't a pre-release), signed with cosign, with build provenance and the SBOM attached in the registry.
+  # The image: both architectures pushed from their OCI archives, one multi-arch tag (and `latest` for the newest
+  # release), signed with cosign, with build provenance and the SBOM attached in the registry.
   publish-image:
     if: needs.meta.outputs.publish == 'true'
     needs: [meta, assemble]
@@ -444,7 +452,7 @@ jobs:
       attestations: write
     env:
       VERSION: ${{ needs.meta.outputs.version }}
-      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+      LATEST: ${{ needs.meta.outputs.latest }}
     outputs:
       digest: ${{ steps.push.outputs.digest }}
     steps:
@@ -468,7 +476,7 @@ jobs:
             skopeo copy --all "oci-archive:image-$arch.tar" "docker://$IMAGE:$VERSION-$arch"
           done
           tags=(-t "$IMAGE:$VERSION")
-          [[ "$PRERELEASE" == true ]] || tags+=(-t "$IMAGE:latest")
+          [[ "$LATEST" == true ]] && tags+=(-t "$IMAGE:latest")
           docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
           digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
           [[ "$digest" == sha256:* ]]

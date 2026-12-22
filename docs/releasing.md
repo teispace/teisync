@@ -94,8 +94,8 @@ publishing rather than with tokens on a laptop.
    - `github-release`: signs every file with cosign (keyless), attests build provenance and the SBOMs, and creates
      the GitHub release (a pre-release for `-rc.N` and the like);
    - `publish-crates`: crates.io through trusted publishing, skipping crates already at this version;
-   - `publish-image`: pushes `ghcr.io/teispace/teisync-server:<v>` (and `latest` unless it's a pre-release), signs
-     it, and attaches provenance and the SBOM;
+   - `publish-image`: pushes `ghcr.io/teispace/teisync-server:<v>` (and `latest` when it is the newest release,
+     not a pre-release or a patch to an older line), signs it, and attaches provenance and the SBOM;
    - `publish-maven`: signs the Maven files with PGP and uploads them to the Central Portal, where a person
      presses Publish;
    - `publish-swift`: commits the manifest and `sdk/swift/Sources` to `teispace/teisync-swift` and tags it
@@ -139,8 +139,9 @@ The registries need setting up once. These steps belong to the owner:
      `keys.openpgp.org`.
    - Add the `release` environment secrets `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` (the token's two
      halves), `MAVEN_GPG_PRIVATE_KEY` (armoured) and `MAVEN_GPG_PASSPHRASE`.
-6. **Swift**: create `teispace/teisync-swift` (public, empty) and give it a deploy key with write access. The
-   private half goes in the `release` environment secret `SWIFT_DEPLOY_KEY`.
+6. **Swift**: create `teispace/teisync-swift` (public, with a README so it has a `main` branch to check out) and
+   give it a deploy key with write access. The private half goes in the `release` environment secret
+   `SWIFT_DEPLOY_KEY`.
 7. **The first release**: `scripts/release.sh prepare 0.1.0`, merge that PR, then `scripts/release.sh tag 0.1.0`.
    A release candidate first (`0.1.0-rc.1`) tries every step without taking `0.1.0`.
 

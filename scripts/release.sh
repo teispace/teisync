@@ -65,10 +65,13 @@ published() {
 # The published crates whose workspace version isn't on crates.io yet (its sparse index), so a release workflow run
 # that stopped part way publishes only the rest when it runs again.
 unpublished() {
-  local version name index code
+  local version names name index code
   version="$(workspace_version)"
+  # Its own statement, so a failing `published` stops here (errexit skips a command substitution in a for list).
+  names="$(published)"
+  [[ -n "$names" ]] || die "no published crates found"
   index="$(mktemp)"
-  for name in $(published); do
+  for name in $names; do
     # Every teisync name has four letters or more: the index path is ab/cd/abcd...
     code="$(curl -sS --retry 3 -o "$index" -w '%{http_code}' "https://index.crates.io/${name:0:2}/${name:2:2}/$name")"
     case "$code" in
