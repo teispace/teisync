@@ -63,17 +63,69 @@ struct Event {
     data: Data,
 }
 
-#[derive(Deserialize)]
+/// The membership a `teisync.member.set` event sets.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = MembershipEventData)]
 struct Data {
+    /// The tenant (UUID text).
     tenant: String,
+    /// The subject (`sub`) the account signs in with.
     subject: String,
+    /// The issuer that subject is from; needed only when the tenant trusts several.
     #[serde(default)]
     issuer: Option<String>,
+    /// 1 admin, 2 writer, 3 reader, or a role the space kind declares.
     role: u16,
+    /// `active`, `removed` or `banned`.
     state: String,
+    /// When an active membership ends (Unix milliseconds).
     #[serde(default)]
     expires_ms: Option<i64>,
+}
+
+/// A CloudEvents 1.0 event that sets one membership of a space whose kind takes its members from outside.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `feed` reads the event as JSON and then as `Event`
+struct MembershipEvent {
+    /// The event's id, echoed in its result.
+    id: String,
+    /// `teisync.member.set`.
+    #[schema(rename = "type")]
+    kind: String,
+    /// The authority: with the space, the stream the event is ordered in (1 to 255 bytes).
+    source: String,
+    /// The space's id.
+    subject: String,
+    /// The event's number in its stream (1, 2, 3…): a decimal string or a number.
+    sequence: serde_json::Value,
+    /// The CloudEvents version (`1.0`); not checked.
+    specversion: Option<String>,
+    /// The membership.
+    data: Data,
+}
+
+/// One event's result.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `feed` writes it with `json!`
+struct MembershipEventResult {
+    /// The event's id.
+    id: String,
+    /// `applied`, `duplicate` (already applied: nothing changed), `out_of_order` (send from `expected`) or `refused`
+    /// (it can't apply, and took its place in the stream).
+    status: String,
+    /// With `out_of_order`: the number the stream expects next.
+    expected: Option<u64>,
+    /// With `refused`: why.
+    error: Option<String>,
+}
+
+/// The results of a batch, one per event, in order.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `feed` writes it with `json!`
+struct MembershipEventResults {
+    /// One result per event, in the order sent.
+    results: Vec<MembershipEventResult>,
 }
 
 /// One event's answer.
@@ -84,6 +136,26 @@ enum Outcome {
     Refused(String),
 }
 
+/// Applies a batch of membership events from an external authority.
+///
+/// A CloudEvents batch of `teisync.member.set` events (one event alone is taken too), at most 1000. Each applies only
+/// as the next of its stream (`source` and space); the answer has one result per event, in order. See the module
+/// docs.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/membership/events",
+    operation_id = "feedMemberships",
+    tag = "admin-events",
+    request_body(
+        description = "A CloudEvents batch (a JSON array), or one event",
+        content(
+            (Vec<MembershipEvent> = "application/cloudevents-batch+json"),
+            (Vec<MembershipEvent> = "application/json"),
+        ),
+    ),
+    responses((status = 200, description = "One result per event, in order", body = MembershipEventResults)),
+    security(("admin" = [])),
+)]
 async fn feed<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     rid: Option<Extension<RequestId>>,
@@ -225,5 +297,5 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(feed))]
 pub(crate) struct Doc;
