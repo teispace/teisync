@@ -38,7 +38,10 @@ pub(crate) struct Admin<S, A, B> {
     pub store: Arc<S>,
     /// Writes as the server and publishes to connected devices.
     pub gw: Arc<Gateway<S, A, B>>,
-    pub token: String,
+    /// The token for every tenant (`None`: only tenants' own tokens work).
+    pub token: Option<String>,
+    /// Tokens that act for one tenant only (`[[admin.tenant]]`).
+    pub tenant_tokens: Vec<(TenantId, String)>,
     /// Each tenant's issuers, to turn subjects into accounts.
     pub issuers: HashMap<TenantId, Vec<Issuer>>,
     /// File bytes, deleted with their space (`None`: no files API).
@@ -291,8 +294,8 @@ async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<WindowIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant: TenantId = parse("tenant", &body.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant: TenantId = scope.tenant(&body.tenant)?;
     let space: SpaceId = parse("space", &body.space)?;
     let key = match (&body.subject, &body.key) {
         (Some(_), Some(_)) => return Err(fail(StatusCode::BAD_REQUEST, "give subject or key, not both")),
@@ -325,8 +328,8 @@ async fn write_changes<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<ChangesIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant: TenantId = parse("tenant", &body.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant: TenantId = scope.tenant(&body.tenant)?;
     let space: SpaceId = parse("space", &space)?;
     let schema = a.gw.server.schema().ok_or_else(|| fail(StatusCode::BAD_REQUEST, "the server has no schema"))?;
     let ops = ops_from_json(schema, &body.ops).map_err(|(_, why)| fail(StatusCode::BAD_REQUEST, why))?;
@@ -336,6 +339,14 @@ async fn write_changes<S: SyncStore, A: Authenticator, B: Bus>(
     // Never the values: the log says that something was written, and where.
     a.audit(rid, Some(tenant), "changes.write", space, serde_json::json!({ "seq": seq })).await;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "seq": seq }))).into_response())
+}
+
+/// Whether the bearer token `given` is `token`, compared in constant time (but for the length). An empty token is
+/// never one.
+fn same(given: &str, token: &str) -> bool {
+    !token.is_empty()
+        && given.len() == token.len()
+        && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 pub(crate) fn fail(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -431,21 +442,70 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
     }
 }
 
-impl<S, A, B> Admin<S, A, B> {
-    /// Fails unless the request carries the admin token.
-    pub(crate) fn guard(&self, headers: &HeaderMap) -> Result<(), Response> {
-        if self.allowed(headers) { Ok(()) } else { Err(fail(StatusCode::UNAUTHORIZED, "admin token required")) }
+/// What an admin token may act on: every tenant, or one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Scope {
+    /// The server's admin token.
+    All,
+    /// A tenant's own admin token (`[[admin.tenant]]`).
+    Tenant(TenantId),
+}
+
+impl Scope {
+    /// `tenant`, parsed, when this token may act on it; 403 when it is another tenant's.
+    pub(crate) fn tenant(self, tenant: &str) -> Result<TenantId, Response> {
+        self.check(parse("tenant", tenant)?)
     }
 
-    /// Constant-time comparison of the bearer token.
-    fn allowed(&self, headers: &HeaderMap) -> bool {
+    /// `tenant` when this token may act on it; 403 when it is another tenant's.
+    pub(crate) fn check(self, tenant: TenantId) -> Result<TenantId, Response> {
+        match self {
+            Self::Tenant(own) if own != tenant => {
+                Err(fail(StatusCode::FORBIDDEN, "this admin token acts for another tenant"))
+            }
+            _ => Ok(tenant),
+        }
+    }
+
+    /// The tenant a route that may leave it out acts on: the one given (checked), else this token's own (`None`
+    /// for the server's token: every tenant).
+    pub(crate) fn optional(self, tenant: Option<&str>) -> Result<Option<TenantId>, Response> {
+        match (tenant, self) {
+            (Some(t), _) => self.tenant(t).map(Some),
+            (None, Self::Tenant(own)) => Ok(Some(own)),
+            (None, Self::All) => Ok(None),
+        }
+    }
+
+    /// The tenant this token is limited to (`None`: every tenant).
+    pub(crate) const fn only(self) -> Option<TenantId> {
+        match self {
+            Self::All => None,
+            Self::Tenant(t) => Some(t),
+        }
+    }
+}
+
+impl<S, A, B> Admin<S, A, B> {
+    /// What the request's admin token may act on; 401 without one.
+    pub(crate) fn guard(&self, headers: &HeaderMap) -> Result<Scope, Response> {
         let given = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or_default();
-        given.len() == self.token.len()
-            && given.bytes().zip(self.token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+        // Every token is compared (in constant time), so which one matched doesn't show in the timing.
+        let mut scope = None;
+        if self.token.as_deref().is_some_and(|t| same(given, t)) {
+            scope = Some(Scope::All);
+        }
+        for (tenant, t) in &self.tenant_tokens {
+            if same(given, t) && scope.is_none() {
+                scope = Some(Scope::Tenant(*tenant));
+            }
+        }
+        scope.ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "admin token required"))
     }
 
     /// The issuer a subject is from: the one given (it must be the tenant's), else the tenant's only one.
@@ -721,14 +781,14 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<SpaceIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let mode = match body.mode.as_str() {
         "private" => SpaceMode::Private,
         "readable" => SpaceMode::Readable,
         "server" => SpaceMode::Server,
         _ => return Err(fail(StatusCode::BAD_REQUEST, "mode must be private, readable or server")),
     };
-    let tenant: TenantId = parse("tenant", &body.tenant)?;
+    let tenant: TenantId = scope.tenant(&body.tenant)?;
     let id = body.id.as_deref().map(|i| parse("id", i)).transpose()?.unwrap_or_else(|| SpaceId::new_v7(now_ms()));
     let parent = body.parent.as_deref().map(|p| parse("parent", p)).transpose()?;
     if body.members.iter().any(|m| m.expires_ms.is_some()) {
@@ -785,11 +845,11 @@ async fn set_status<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<StatusIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let status: SpaceStatus = STATUSES.into_iter().find(|s| status_name(*s) == body.status).ok_or_else(|| {
         fail(StatusCode::BAD_REQUEST, "status must be active, read_only, frozen, archived or deleting")
     })?;
-    let (tenant, space): (TenantId, SpaceId) = (parse("tenant", &body.tenant)?, parse("space", &space)?);
+    let (tenant, space): (TenantId, SpaceId) = (scope.tenant(&body.tenant)?, parse("space", &space)?);
     let info = a
         .store
         .space(tenant, space)
@@ -838,9 +898,9 @@ async fn set_parent<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<ParentIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let parent: Option<SpaceId> = body.parent.as_deref().map(|p| parse("parent", p)).transpose()?;
-    let (tenant, space): (TenantId, SpaceId) = (parse("tenant", &body.tenant)?, parse("space", &space)?);
+    let (tenant, space): (TenantId, SpaceId) = (scope.tenant(&body.tenant)?, parse("space", &space)?);
     if let Some(before) = a.move_space(tenant, space, parent).await? {
         let name = |p: Option<SpaceId>| p.map(|p| p.to_string());
         let detail = serde_json::json!({ "parent": name(parent), "before": name(before) });
@@ -856,8 +916,8 @@ async fn set_members<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<MembersIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant: TenantId = parse("tenant", &body.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant: TenantId = scope.tenant(&body.tenant)?;
     let space: SpaceId = parse("space", &space)?;
     let info = a.store.space(tenant, space).await.map_err(|e| store_fail(&e))?;
     let kind = info.as_ref().map_or("", |i| i.kind.as_str());
@@ -929,9 +989,9 @@ async fn list_spaces<S: SyncStore, A: Authenticator, B: Bus>(
     Query(q): Query<PageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let after = q.after.as_deref().map(|s| parse::<SpaceId>("after", s)).transpose()?;
-    let tenant = q.tenant()?;
+    let tenant = scope.check(q.tenant()?)?;
     let page = a.store.spaces_page(tenant, after, q.limit()).await.map_err(|e| store_fail(&e))?;
     let next = (page.len() == q.limit() as usize).then(|| page.last().map(|s| s.id.to_string())).flatten();
     let spaces: Vec<_> = page.iter().map(|s| space_json(tenant, s)).collect();
@@ -945,9 +1005,9 @@ async fn list_members<S: SyncStore, A: Authenticator, B: Bus>(
     Query(q): Query<PageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let after = q.after.as_deref().map(|s| parse::<AccountId>("after", s)).transpose()?;
-    let (tenant, space) = (q.tenant()?, parse::<SpaceId>("space", &space)?);
+    let (tenant, space) = (scope.check(q.tenant()?)?, parse::<SpaceId>("space", &space)?);
     if a.store.space(tenant, space).await.map_err(|e| store_fail(&e))?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, "no such space"));
     }
@@ -977,8 +1037,8 @@ async fn delete_space<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let (tenant, space) = (parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?);
+    let scope = a.guard(&headers)?;
+    let (tenant, space) = (scope.tenant(&q.tenant)?, parse::<SpaceId>("space", &space)?);
     let Some(info) = a.store.space(tenant, space).await.map_err(|e| store_fail(&e))? else {
         // A delete that stopped after the space was gone may have left its key.
         a.gw.server.shred_gone_space(tenant, space).await.map_err(|e| core_fail(&e))?;
@@ -1005,10 +1065,10 @@ async fn notify_space<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<teisync_gateway::NotifyIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let space = parse::<SpaceId>("space", &space)?;
     let req = body.request(space).map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let class = req.class.as_str();
     let (id, n) = a.gw.server.notify(tenant, None, req).await.map_err(|e| teisync_gateway::notify_refusal(&e))?;
     if n > 0 {
@@ -1031,8 +1091,8 @@ async fn erase_account<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let accounts = a.subject_accounts(q.tenant.as_deref(), q.issuer.as_deref(), &subject)?;
+    let scope = a.guard(&headers)?;
+    let accounts = a.subject_accounts(scope, q.tenant.as_deref(), q.issuer.as_deref(), &subject)?;
     if accounts.is_empty() {
         return Err(fail(StatusCode::NOT_FOUND, "no tenant trusts that issuer"));
     }
@@ -1061,9 +1121,9 @@ async fn remove_device<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let device: teisync_foundation::DeviceId = parse("device", &device)?;
-    let accounts = a.subject_accounts(q.tenant.as_deref(), q.issuer.as_deref(), &subject)?;
+    let accounts = a.subject_accounts(scope, q.tenant.as_deref(), q.issuer.as_deref(), &subject)?;
     if a.remove_device(&accounts, &subject, device, rid.as_ref()).await? {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
@@ -1106,18 +1166,19 @@ async fn remove_devices<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<RemoveDevicesIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     if body.devices.len() > MAX_REMOVE_BATCH {
         return Err(fail(StatusCode::BAD_REQUEST, format!("at most {MAX_REMOVE_BATCH} devices a call")));
     }
-    if a.tenants_of(body.tenant.as_deref(), body.issuer.as_deref())?.is_empty() {
+    if a.tenants_of(scope, body.tenant.as_deref(), body.issuer.as_deref())?.is_empty() {
         return Err(fail(StatusCode::NOT_FOUND, "no tenant trusts that issuer"));
     }
     let (mut removed, mut gone, mut invalid) = (0u32, 0u32, 0u32);
     let mut results = Vec::with_capacity(body.devices.len());
     for item in &body.devices {
-        let target = parse::<teisync_foundation::DeviceId>("device", &item.device)
-            .and_then(|d| Ok((a.subject_accounts(body.tenant.as_deref(), body.issuer.as_deref(), &item.subject)?, d)));
+        let target = parse::<teisync_foundation::DeviceId>("device", &item.device).and_then(|d| {
+            Ok((a.subject_accounts(scope, body.tenant.as_deref(), body.issuer.as_deref(), &item.subject)?, d))
+        });
         let outcome = match target {
             Err(r) => Err(r),
             Ok((accounts, device)) if body.dry_run => a.device_active(&accounts, device).await,
@@ -1158,20 +1219,24 @@ async fn error_text(r: Response) -> String {
 }
 
 impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
-    /// The accounts a subject names: in `tenant`, or in every tenant that trusts `issuer`.
+    /// The accounts a subject names: in `tenant`, or in every tenant that trusts `issuer` (of those `scope` covers).
     fn subject_accounts(
         &self,
+        scope: Scope,
         tenant: Option<&str>,
         issuer: Option<&str>,
         subject: &str,
     ) -> Result<Vec<(TenantId, AccountId)>, Response> {
-        self.tenants_of(tenant, issuer)?.into_iter().map(|t| Ok((t, self.account(t, issuer, subject)?))).collect()
+        self.tenants_of(scope, tenant, issuer)?
+            .into_iter()
+            .map(|t| Ok((t, self.account(t, issuer, subject)?)))
+            .collect()
     }
 
-    /// `tenant`, or every tenant that trusts `issuer`.
-    fn tenants_of(&self, tenant: Option<&str>, issuer: Option<&str>) -> Result<Vec<TenantId>, Response> {
-        Ok(match (tenant, issuer) {
-            (Some(t), _) => vec![parse("tenant", t)?],
+    /// `tenant`, or every tenant that trusts `issuer`; a tenant's own token reaches only its tenant.
+    fn tenants_of(&self, scope: Scope, tenant: Option<&str>, issuer: Option<&str>) -> Result<Vec<TenantId>, Response> {
+        Ok(match (scope.optional(tenant)?, issuer) {
+            (Some(t), _) => vec![t],
             (None, Some(iss)) => {
                 self.issuers.iter().filter(|(_, l)| l.iter().any(|i| i.name == iss)).map(|(t, _)| *t).collect()
             }
@@ -1227,11 +1292,11 @@ async fn purge_trash<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<PurgeIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     if body.older_than_days == 0 {
         return Err(fail(StatusCode::BAD_REQUEST, "older_than_days must be at least 1"));
     }
-    let tenant = parse::<TenantId>("tenant", &body.tenant)?;
+    let tenant = scope.tenant(&body.tenant)?;
     let cutoff = now_ms().saturating_sub(u64::from(body.older_than_days) * 86_400_000);
     let n = a.store.purge_trash(tenant, Hlc::new(cutoff, 0)).await.map_err(|e| store_fail(&e))?;
     let detail = serde_json::json!({ "older_than_days": body.older_than_days, "purged": n });
@@ -1248,8 +1313,8 @@ async fn set_quota<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<QuotaIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let (tenant, account) = (parse::<TenantId>("tenant", &body.tenant)?, parse::<AccountId>("account", &account)?);
+    let scope = a.guard(&headers)?;
+    let (tenant, account) = (scope.tenant(&body.tenant)?, parse::<AccountId>("account", &account)?);
     a.store.set_account_file_quota(tenant, account, body.file_bytes).await.map_err(|e| store_fail(&e))?;
     let detail = serde_json::json!({ "file_bytes": body.file_bytes });
     a.audit(rid, Some(tenant), "account.quota", account, detail).await;
@@ -1263,8 +1328,8 @@ async fn get_quota<S: SyncStore, A: Authenticator, B: Bus>(
     Query(q): Query<TenantQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let (tenant, account) = (parse::<TenantId>("tenant", &q.tenant)?, parse::<AccountId>("account", &account)?);
+    let scope = a.guard(&headers)?;
+    let (tenant, account) = (scope.tenant(&q.tenant)?, parse::<AccountId>("account", &account)?);
     let own = a.store.account_file_quota(tenant, account).await.map_err(|e| store_fail(&e))?;
     let bytes = a.store.account_blob_bytes(tenant, account).await.map_err(|e| store_fail(&e))?;
     Ok(Json(serde_json::json!({ "file_bytes": bytes, "own_quota": own })).into_response())
@@ -1276,8 +1341,8 @@ async fn audit_log<S: SyncStore, A: Authenticator, B: Bus>(
     Query(q): Query<PageQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = q.tenant.as_deref().map(|t| parse::<TenantId>("tenant", t)).transpose()?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.optional(q.tenant.as_deref())?;
     let after = match q.after.as_deref() {
         Some(s) => s.parse::<u64>().map_err(|_| fail(StatusCode::BAD_REQUEST, "after is an entry id"))?,
         None => 0,
@@ -1314,8 +1379,8 @@ async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let space = parse::<SpaceId>("space", &space)?;
     let series = a.series_key(&collection, &parent)?;
     let limit = q.limit.unwrap_or(DEFAULT_POINTS).clamp(1, MAX_POINTS) as usize;
@@ -1359,10 +1424,10 @@ async fn append_series<S: SyncStore, A: Authenticator, B: Bus>(
     body: axum::body::Bytes,
 ) -> Result<Response, Response> {
     // The token first: the body is read only for an admin.
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let body: SeriesIn =
         serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("bad body: {e}")))?;
-    let tenant = parse::<TenantId>("tenant", &body.tenant)?;
+    let tenant = scope.tenant(&body.tenant)?;
     let space = parse::<SpaceId>("space", &space)?;
     let series = a.series_key(&collection, &parent)?;
     let points = Points::new(body.columns, body.values).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1422,13 +1487,13 @@ async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
+    let scope = a.guard(&headers)?;
     let zip = match q.format.as_deref() {
         None | Some("jsonl") => false,
         Some("zip") => true,
         Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "format must be jsonl or zip")),
     };
-    let (tenant, space) = (parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?);
+    let (tenant, space) = (scope.tenant(&q.tenant)?, parse::<SpaceId>("space", &space)?);
     let info = a
         .store
         .space(tenant, space)

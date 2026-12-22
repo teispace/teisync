@@ -487,6 +487,24 @@ re-pushing those changes automatically (design §12, "Server restored from backu
 
 All admin routes take `Authorization: Bearer <admin token>`; keep the admin API on an internal network.
 
+When one server hosts several apps, give each app's backend a token of its own tenant (`[[admin.tenant]]`, with
+`id` and `token_env` naming the environment variable that holds it) instead of the server's token. Such a token acts
+for that tenant only:
+- a route it calls must name that tenant, or answers 403;
+- where a route may leave the tenant out (the audit log, account erasure, device removal), it means that tenant;
+- it lists, reads, leases and changes only the event feeds limited to its tenant. The feeds it makes are limited to
+  that tenant, are pull feeds (webhooks, which this server posts to from inside your network, stay the operator's),
+  number at most 16, and hold no more than the server's `max_pending`. A feed's tenant never changes: its events were
+  taken for that tenant;
+- it exchanges only its tenant's support requests and feeds only its tenant's memberships.
+
+Keep the server's own token, if any, for the operator.
+
+The per-address rate (`[limits.http] ip`) is off by default. On a public deployment, turn it on: it is the only rate
+on the routes that run before the server knows who is asking (`/v1/auth/exchange`, `/v1/auth/refresh`,
+`/v1/auth/logout`). A tenant named in an unchecked refresh token is never charged, so made-up tokens can't spend that
+tenant's budget.
+
 ## Capacity notes
 
 Measured numbers are in [benchmarks](benchmarks.md). The database does the heavy lifting: size its disk for the

@@ -111,8 +111,8 @@ async fn inspect<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let account = match (&q.account, &q.subject) {
         (Some(acc), None) => parse::<AccountId>("account", acc)?,
         (None, Some(sub)) => a.account(tenant, q.issuer.as_deref(), sub)?,
