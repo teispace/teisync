@@ -62,6 +62,13 @@ impl Schema {
         self.spaces.get(kind).map_or(DEFAULT_WRITE_ROLES, |k| k.write_roles.as_slice())
     }
 
+    /// The oldest schema version whose rules spaces of `kind` take (`min_rules`, design §14.1 Rules; 0 when the kind
+    /// doesn't say). In private spaces an admin's device signs it into the space's rules policy: the server then
+    /// refuses pushes there from sessions on an older schema, and devices on one neither seal nor open there.
+    pub fn min_rules(&self, kind: &str) -> u32 {
+        self.spaces.get(kind).map_or(0, |k| k.min_rules)
+    }
+
     /// Where the members of spaces of `kind` come from ([`MembershipSource::Members`] when the kind isn't declared).
     pub fn membership(&self, kind: &str) -> MembershipSource {
         self.spaces.get(kind).map_or(MembershipSource::Members, |k| k.members)

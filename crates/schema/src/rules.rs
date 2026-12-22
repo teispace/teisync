@@ -354,6 +354,10 @@ pub struct SpaceKind {
     /// The app's own roles its members may hold, by name: ids from 4 (1-3 are admin, writer and reader in every
     /// kind). Empty: only 1-3 ([`crate::permits`]).
     pub roles: BTreeMap<String, u16>,
+    /// The oldest schema version whose rules its spaces take (`min_rules`; 0: any). Private spaces carry it in their
+    /// signed rules policy (design §7.3): older schemas neither seal nor open there, and the server refuses their
+    /// pushes. At most the schema's `version`.
+    pub min_rules: u32,
 }
 
 /// Where a space kind's members come from (design §14.1 G9).

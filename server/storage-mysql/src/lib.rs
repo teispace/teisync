@@ -30,14 +30,15 @@ use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
-    LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
+    KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
+    NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
     SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest,
-    SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
+    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
+    storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -2900,6 +2901,29 @@ impl SyncStore for MyStore {
         )
         .await
         .my()
+    }
+
+    async fn key_event_last(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        epoch: Option<u32>,
+    ) -> Result<Option<StoredKeyEvent>, StoreError> {
+        let mut c = self.conn().await?;
+        let (sql, mut args) = (
+            "SELECT seq, kind, epoch, payload FROM key_events WHERE tenant_id = ? AND space_id = ? AND kind = ?",
+            vec![b(t.as_bytes()), b(s.as_bytes()), int(kind.code())],
+        );
+        let sql = match epoch {
+            Some(e) => {
+                args.push(int(e));
+                format!("{sql} AND epoch = ? ORDER BY seq DESC LIMIT 1")
+            }
+            None => format!("{sql} ORDER BY seq DESC LIMIT 1"),
+        };
+        let rows: Vec<Row> = c.exec(sql, args).await.my()?;
+        rows.first().map(row::key_event).transpose()
     }
 
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {

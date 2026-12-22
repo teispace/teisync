@@ -931,6 +931,18 @@ impl Checker<'_> {
                      the old schema refuse sealed changes from roles that gain it, until they update.",
                 );
             }
+            let (or, nr) = (self.old.min_rules(kind), self.new.min_rules(kind));
+            if or != nr {
+                self.care(
+                    Verdict::NeedsCare,
+                    "space_min_rules_changed",
+                    at,
+                    format!("min_rules {or} -> {nr}"),
+                    "An admin's device on the new schema signs the new minimum into each private space's rules policy. \
+                     Devices on an older schema then neither seal nor open there and the server refuses their \
+                     pushes, until they update. A minimum never goes down in a space that holds it.",
+                );
+            }
             let (om, nm) = (self.old.membership(kind), self.new.membership(kind));
             if om != nm {
                 let name = |m: MembershipSource| match m {

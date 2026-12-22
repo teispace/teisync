@@ -1894,7 +1894,7 @@ fn key_event(kind: KeyEventKind, index: Option<u64>, to: Option<AccountId>, from
 /// Key events: their own gap-free seq per space, membership indexes taken once, members applied with them,
 /// wrapped keys only for their account, pages that say how far they read.
 pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
-    use KeyEventKind::{Device, Epoch, Member as M};
+    use KeyEventKind::{Device, Epoch, Member as M, Policy};
     let t = TenantId::new_random();
     let (alice, bob, carol) = (AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
     let ns = new_space(SpaceMode::Private, vec![Member { account: alice, role: 1, state: MemberState::Active }]);
@@ -1949,6 +1949,25 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!((none.events.len(), none.upto), (0, Seq(9)));
     let other = store.key_events_after(TenantId::new_random(), s, alice, Seq::ZERO, 10).await.unwrap();
     assert!(other.events.is_empty(), "per tenant");
+
+    // Rules policies (design §7.3): the last one of the space, and the last one of an epoch.
+    assert_eq!(store.key_event_last(t, s, Policy, None).await.unwrap(), None);
+    let policies = KeyBatch {
+        events: vec![
+            key_event(Policy, None, None, alice, 8),
+            key_event(Policy, None, None, alice, 9),
+            key_event(Policy, None, None, alice, 8),
+            key_event(Device, None, None, alice, 9),
+        ],
+        ..KeyBatch::default()
+    };
+    store.key_append(t, s, policies).await.unwrap();
+    let last = |e: Option<crate::StoredKeyEvent>| e.map(|e| (e.seq.0, e.kind, e.epoch, e.payload));
+    assert_eq!(last(store.key_event_last(t, s, Policy, None).await.unwrap()), Some((8, Policy, 8, vec![8; 3])));
+    assert_eq!(last(store.key_event_last(t, s, Policy, Some(9)).await.unwrap()), Some((7, Policy, 9, vec![9; 3])));
+    assert_eq!(store.key_event_last(t, s, Policy, Some(3)).await.unwrap(), None, "no policy of that epoch");
+    assert_eq!(last(store.key_event_last(t, s, Device, None).await.unwrap()).map(|l| l.0), Some(9));
+    assert_eq!(store.key_event_last(TenantId::new_random(), s, Policy, None).await.unwrap(), None, "per tenant");
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

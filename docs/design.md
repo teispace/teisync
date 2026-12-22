@@ -324,12 +324,21 @@ take the kind's `write_roles` as changes do.
 - **Readable spaces.** The server checks each plain change against the author's role, the space's kind and the
   records it holds; a mutation with a handler is the handler's to judge. Devices push and the server's refusal
   goes to "Couldn't sync" (`forbidden`): the server is current on roles, a device may be a handshake behind.
-- **Private spaces.** The server checks `write_roles` only (it can't read the ops). Members' devices check every
+- **Private spaces.** The server can't read the ops. It checks `write_roles`, and the collection a sealed header
+  names against the space's **rules policy** for the change's epoch (§7.3, #166 part 3): an admin-signed list of the
+  collections fewer roles may write than `write_roles` (a role counts when it is in one of the collection's or its
+  groups' lists, or a collection list isn't given), blinded under the epoch, with those roles. Members' devices check every
   op of a sealed change against one role its author held from the change's epoch on (§7.3, `Log::held_since`) and
   the records they hold synced (with those the changes before it in the same run create), and refuse it otherwise,
-  as for a writer that wasn't. A device checks its own writes the same way before sealing, by its role in the
-  space's log: a refused one goes to "Couldn't sync" (`forbidden`), since no server could refuse it. A role change
-  that takes any right away starts a new epoch, as a demotion does.
+  as for a writer that wasn't; they also refuse a header whose collection isn't the first op's. A device checks its
+  own writes the same way before sealing, by its role in the space's log: a refused one goes to "Couldn't sync"
+  (`forbidden`), since no server could refuse it. A role change that takes any right away starts a new epoch, as a
+  demotion does.
+- **Minimum rules version.** A space kind's `min_rules` (a schema `version`, at most the schema's own) is the oldest
+  schema whose rules its spaces take. In private spaces an admin's device signs it into the rules policy, and it
+  never goes down there: the server refuses pushes to the space from a session whose handshake schema is older
+  (`upgrade_required`, so the device stops syncing until the app updates), and a device whose schema is older
+  neither seals nor opens there (`Client::private_state` says `NeedsUpdate`). Raising it needs care (§5.2).
 - **Conformance.** The cases are data (`crates/schema/conformance/rules.toml`), run by the server and a device
   engine against it (`server/core/tests/rules_conformance.rs`), by devices opening sealed changes
   (`crates/client`) and by a device's own writes in a private space (`crates/store`).
@@ -358,7 +367,7 @@ app's CI against the schema of the last release.
 | | Changes |
 |---|---|
 | Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; add an alias; `deprecated`; `load`, `retention_days`, `class`, `variants`; raise a `max`, a channel limit or a kv `ttl_ms` |
-| Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a field renamed keeping its old name in `aliases` (backends that read events, the read API or exports take the new name first); an alias dropped; a space kind from `rules` to `full` |
+| Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `min_rules` (older apps stop sealing and opening in private spaces once an admin's device signs it), `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a field renamed keeping its old name in `aliases` (backends that read events, the read API or exports take the new name first); an alias dropped; a space kind from `rules` to `full` |
 | Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection renamed, or a field renamed without its old name in `aliases`; a name or alias given to another field; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
 
 **Renames and deprecations.** The wire carries tags, so a renamed field syncs with apps on the old schema as before;
@@ -1112,6 +1121,43 @@ without encryption, still signed.
   a `SetRole` that takes any right away comes with a `Rotate`.
   Limits: the kind a device checks against is the one the server lists at the handshake; a device certified
   before devices kept the certifying account is checked as before, on its certificate alone.
+- **Rules policy** (#166 part 3). What the server enforces of a space kind's rules (§5) without reading a change is a
+  key event, `KeyPayload::Policy` (a new wire tag after the others, so devices from before skip it and their logs
+  keep verifying; it is not in the membership log's hash chain): `{ space, version, epoch, rules, min_rules,
+  writes: [(collection blinded under the epoch, roles)] }`, signed by an admin's identity (purpose `rules-policy`).
+  `version` numbers policies across the space; `rules` is the signer's schema version; `writes` lists the
+  collections fewer roles may write than `write_roles`, sorted, at most 128.
+  - **Taken** by the server and by members' devices only from an account that is an admin by the log where the policy
+    comes, for an epoch the log has reached, with a number above every one held and a `min_rules` not below the
+    one held: no downgrade. The server answers an equal number `409` (two admin devices racing) and a lower one, or
+    a lower minimum, `403`. It stores it as a key event for every member (key kind 6, `key_event_last`).
+  - **Enforced**: a sealed change under epoch E answers to E's newest policy. When it lists the collection the header
+    names, the author's role must be among its roles (`forbidden` otherwise); an unlisted collection, or an epoch
+    with no policy, falls back to `write_roles`. The header names the first op's collection only, so a change that
+    starts in an open collection gets past the server, and members' devices refuse it (they check every op, and a
+    header whose collection isn't the first op's). A push from a session older than the newest policy's
+    `min_rules` is refused whole (`upgrade_required`).
+  - **Signed** by admins' devices on their own: each epoch whose key the device holds and that has no policy (and
+    something to list), newest first, 16 per batch; an epoch whose policy came from older rules than the device's
+    schema and lists something else; and the newest epoch again when the kind's `min_rules` is above the space's.
+    A device on an older schema than the space's minimum signs nothing; one on an older schema than a policy's
+    `rules` never replaces it, so two admin devices don't take turns. An admin that starts an epoch puts the new
+    epoch's policy in the same batch as the `Rotate`, once the space has any policy (a server from before policies
+    refuses a batch with one, so the first goes alone).
+  - **The rotation window.** The blinding is per epoch, so a policy speaks for one epoch only. When a member who isn't
+    an admin starts an epoch (after a `Leave`, a `SetBox` or a `Follow`), that epoch has no policy until an admin's
+    device is online and signs one: until then the server checks only `write_roles` there, and a writer can get a
+    change past the server that the policy would have refused. Members' devices refuse it either way (they check the
+    full rules), so the window is about what the server stores and relays, not what members accept. An admin's
+    device signs every epoch it holds a key of that lacks one, older ones included, so once it has run, a change
+    sealed later under any of those epochs is checked too; changes the server took in the window stay. A
+    per-space blinding key in a new header slot would close the window but needs a key for members who joined
+    without history (left for a later issue).
+  - *Threat model.* The server learns which blinded collections are restricted and to which roles, per epoch (it
+    already sees roles and blinded collections). A server can withhold a policy (it then enforces less; devices still
+    check). A removed admin, with a colluding server, could have devices take a policy it signed before its removal
+    with a higher number, raising the minimum (availability, not secrecy): the server alone takes a policy only from
+    a current admin.
 - **Parent spaces** (#165, `Client::attach_space`, `Client::detach_space`). A private space can be put under another
   private space: the parent's members are then members of it, with their role there (§8.1), and open it without a
   wrap each. A family's bikes work this way.
@@ -2709,3 +2755,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1: leaving a space with one's records (`Client::leave_with`, C ABI method 330, Swift `leaveWith`, Kotlin `leaveWith`): the records this account created move to another space in chunks of 200 (creates with the same ids and merged values, `Move` tombstones naming the target), others' records, kv entries and series stay; copies first, tombstones only once the server took them; idempotent; a private space is left once the server has every move and refused none; files stay held by the source. A device operation, no wire op | A member leaving with their own records (#156) |
 | 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
 | 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |
+| 2026-12-22 | §5, §7.3: the rules policy of private spaces (#166 part 3): `KeyPayload::Policy` (new wire tag 6, admin-signed, per epoch: collections blinded under the epoch with the roles that may write them, a policy `version` and the minimum rules version `min_rules`), storage key kind 6 and `key_event_last` (all three backends); the server refuses a sealed change whose header collection the epoch's policy keeps from the author's role, and a push from a session older than `min_rules` (`upgrade_required`); devices take a policy only from an admin, never lower, refuse to seal or open below `min_rules` (`PrivateState::NeedsUpdate`, client proto value 7) and refuse a header whose collection isn't the first op's; admins' devices sign policies on their own, and with their own rotations; schema `min_rules` per space kind. A non-admin's rotation leaves the new epoch on `write_roles` at the server until an admin's device signs its policy | The server enforces what it can see of the rules in private spaces, and the rules can't be downgraded (#166) |

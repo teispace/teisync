@@ -23,14 +23,15 @@ use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
     ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage, KvPlan, Limit,
-    LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats,
-    OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
+    KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
+    NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
     SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredWindow, SupportChange, SupportRequest,
-    SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
+    SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
+    storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -3041,6 +3042,27 @@ impl SyncStore for SqliteStore {
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()
+        })
+        .await
+    }
+
+    async fn key_event_last(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        epoch: Option<u32>,
+    ) -> Result<Option<StoredKeyEvent>, StoreError> {
+        call(&self.reader, move |conn| {
+            let (tb, sb, k) = (t.as_bytes(), s.as_bytes(), kind.code());
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT seq, kind, epoch, payload FROM key_events
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND kind = ?3 AND (?4 IS NULL OR epoch = ?4)
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .db()?;
+            Ok(all(&mut stmt, params![tb, sb, k, epoch.map(i64::from)], |r| row::key_event(r))?.pop())
         })
         .await
     }
