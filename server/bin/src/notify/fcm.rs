@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use teisync_server_core::NotifyClass;
 use tokio::sync::Mutex;
 
-use super::{Outcome, Push, Pusher, by_status, client, retry_after, transport};
+use super::{Outcome, Push, Pusher, TenantId, by_status, client, retry_after, transport};
 use crate::BoxError;
 use crate::config::FcmConfig;
 
@@ -153,7 +153,7 @@ impl Pusher for Fcm {
         })
     }
 
-    fn sender(&self, _: &str) -> &'static str {
+    fn sender(&self, _: TenantId, _: &str) -> &'static str {
         "fcm"
     }
 }
