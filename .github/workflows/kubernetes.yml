@@ -138,6 +138,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: kind
+          # The release build is most of the job: keep it even when a later step fails.
+          cache-on-failure: true
       - name: Build the server and the cluster test
         run: cargo test --release --locked -p teisync-server --test cluster --no-run
       - name: The image
@@ -189,6 +191,13 @@ jobs:
       - name: Logs
         if: always()
         run: |
-          kubectl -n teisync get all -o wide || true
-          kubectl -n teisync describe pods -l app.kubernetes.io/name=teisync || true
-          kubectl -n teisync logs -l app.kubernetes.io/name=teisync --all-containers --prefix --tail=200 || true
+          kubectl -n teisync get all,endpointslices -o wide || true
+          kubectl -n teisync describe pods || true
+          for p in $(kubectl -n teisync get pods -o name); do
+            echo "::group::$p"
+            kubectl -n teisync logs "$p" --all-containers --tail=200 || true
+            echo "::endgroup::"
+          done
+          # What the Services answer from inside the cluster.
+          kubectl -n teisync run diag --image=curlimages/curl:8.11.1 --restart=Never --rm -i --quiet -- \
+            sh -c 'for u in http://teisync-metrics:9464/readyz http://teisync:8080/readyz; do curl -sS -m 5 -w " %{http_code} %{time_total}s\n" "$u"; done' || true
