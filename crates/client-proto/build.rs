@@ -12,8 +12,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Sorted maps, so equal messages encode to equal bytes.
     config.btree_map(["."]);
     config.extern_path(".teisync.sync.v1", "::teisync_proto::pb");
-    config.compile_protos(&["proto/teisync/client/v1/client.proto"], &["proto", "../proto/proto"])?;
+    // teisync-proto's .proto files, wherever that crate is: the workspace or a published package.
+    let sync = std::env::var("DEP_TEISYNC_PROTO_INCLUDE")?;
+    config.compile_protos(&["proto/teisync/client/v1/client.proto"], &["proto", sync.as_str()])?;
     println!("cargo:rerun-if-changed=proto");
-    println!("cargo:rerun-if-changed=../proto/proto");
+    println!("cargo:rerun-if-changed={sync}");
     Ok(())
 }

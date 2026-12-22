@@ -17,6 +17,36 @@ This page covers what CI does today to let people trust teisync's code and build
   - To get one: Actions → the `ci` run of the commit → Artifacts.
   - To make one locally: `cargo install cargo-cyclonedx`, then the same command. It writes `<crate>.cdx.json` next
     to each `Cargo.toml`.
+  - They list every dependency that any feature or target could pull in, so they over-report rather than miss
+    one: `ring` shows up, for instance, through optional features of `rustls-webpki` and `quinn-proto` that no build
+    turns on (`cargo tree -i ring --target all --all-features` finds nothing).
+- **Releases** (`.github/workflows/release.yml`, [releasing.md](releasing.md)). A `v<version>` tag publishes, and
+  every release carries:
+
+  | Artefact | SBOM (CycloneDX) | Signature | Provenance (SLSA, GitHub attestation) |
+  |---|---|---|---|
+  | `teisync-server-<v>-linux-{amd64,arm64}.tar.gz` | `teisync-server-<v>.cdx.json`, also attested | `.sigstore.json` bundle | yes |
+  | `ghcr.io/teispace/teisync-server:<v>` | the same, attached as a cosign attestation and a GitHub attestation | `cosign sign` on the digest | yes, pushed to the registry |
+  | `CTeisync-<v>.xcframework.zip` (Swift) | `CTeisync-<v>.xcframework.cdx.json` (teisync-capi), also attested | `.sigstore.json` bundle | yes |
+  | `teisync-<v>-maven.zip` (Kotlin; Maven Central gets the same files PGP-signed) | `teisync-android-<v>.cdx.json` (teisync-jni), also attested | `.sigstore.json` bundle | yes, and for each file in it |
+  | The crates (crates.io) | `teisync-crates-<v>.cdx.tar.gz`, one per crate | crates.io has none | yes, for each `.crate` file |
+  | `SHA256SUMS`, `Package.swift`, the SBOMs | — | `.sigstore.json` bundle | yes |
+
+  - Signatures are keyless: cosign gets a short-lived certificate from Sigstore for the workflow's GitHub OIDC
+    identity (`https://github.com/teispace/teisync/.github/workflows/release.yml@refs/tags/v<v>`), and every
+    signature is in Sigstore's public transparency log. There is no key to leak or rotate.
+  - To check a file: `gh attestation verify <file> --repo teispace/teisync`, or
+    `cosign verify-blob <file> --bundle <file>.sigstore.json --certificate-identity <the identity above>
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com`. The image:
+    `cosign verify ghcr.io/teispace/teisync-server:<v>` with the same two flags, or `gh attestation verify
+    oci://ghcr.io/teispace/teisync-server:<v> --repo teispace/teisync`.
+  - **Trusted publishing.** crates.io takes a short-lived token for this workflow and its `release` environment
+    (`rust-lang/crates-io-auth-action`); GHCR takes the run's own `GITHUB_TOKEN`. Maven Central has no trusted
+    publishing: it takes a Central Portal token and wants PGP signatures, both as secrets of the `release`
+    environment, and the upload waits for a person to press Publish in the portal. The Swift package needs a deploy
+    key for `teispace/teisync-swift`.
+  - Pull requests that change the release files, and `workflow_dispatch`, run every build as a dry run. Nothing is
+    signed there: a signature would write the run's identity to the public log.
 - **TLS stack.** One crypto provider (aws-lc-rs through rustls); `ring` is out of the build (`cargo tree -i ring`
   finds nothing), and `deny.toml` bans it so it can't come back.
 
@@ -46,11 +76,5 @@ For the image, compare the layer digests (`docker buildx build --output type=oci
 
 ## Still to do (#189)
 
-- **Release workflow.** On a release:
-  - attach the SBOMs and checksums;
-  - sign artefacts and the image with Sigstore (`cosign sign --yes`, keyless through GitHub's OIDC token);
-  - add SLSA provenance (`actions/attest-build-provenance`).
-- **Trusted publishing** for crates.io, Maven Central and the Swift package. The registries and namespaces are the
-  owner's to set up.
 - **Pinning** the release toolchain and images by digest, as above.
 - **CI builds with `--locked`.**

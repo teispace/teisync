@@ -3,16 +3,17 @@
 #
 #   CTeisync-<version>.xcframework.zip   the engine for iOS (device, simulator) and macOS, release-small profile
 #   CTeisync-<version>.xcframework.zip.sha256   SwiftPM's checksum of the zip
-#   Package.swift                        the manifest for the repository root at the release tag: Teisync's sources
-#                                        from sdk/swift, CTeisync from the GitHub release asset, pinned by checksum
+#   Package.swift                        the package's manifest: Teisync's sources (SOURCES_PATH), CTeisync from the
+#                                        GitHub release asset, pinned by checksum
 #
 #   sdk/swift/scripts/release.sh            # version from Cargo.toml
 #   sdk/swift/scripts/release.sh 0.2.0      # an explicit version
 #
-# To publish (by hand, after review): commit dist/swift/Package.swift as /Package.swift on the release commit, tag
-# it v<version>, and attach the zip to the GitHub release of that tag. Apps then add the package by the repository
-# URL. SwiftPM needs the manifest at the repository root, which is why the release manifest lives there rather than
-# in sdk/swift (that one builds the XCFramework locally, for development).
+# The release workflow (.github/workflows/release.yml) runs this with SOURCES_PATH=Sources/Teisync, attaches the zip
+# to the GitHub release of v<version>, and publishes the manifest with sdk/swift/Sources to teispace/teisync-swift,
+# tagged v<version>; apps add the package by that repository's URL. SwiftPM needs the manifest, with the zip's
+# checksum, at the root of the tagged commit, which is why it can't live in this repository's release commit
+# (docs/releasing.md). sdk/swift/Package.swift builds the XCFramework locally, for development.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,6 +22,9 @@ version="$("$repo/sdk/scripts/version.sh" "${1:-}")"
 out="$repo/dist/swift"
 zip="CTeisync-$version.xcframework.zip"
 url="https://github.com/teispace/teisync/releases/download/v$version/$zip"
+# Where the manifest finds Teisync's sources: sdk/swift/Sources/Teisync from this repository's root, or
+# SOURCES_PATH=Sources/Teisync for teispace/teisync-swift, where the release workflow publishes the package.
+sources="${SOURCES_PATH:-sdk/swift/Sources/Teisync}"
 
 PROFILE="${PROFILE:-release-small}" PLATFORMS="ios ios-sim macos" "$here/scripts/build-xcframework.sh"
 
@@ -60,7 +64,7 @@ $deps
                 "CTeisync",
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
             ],
-            path: "sdk/swift/Sources/Teisync",
+            path: "$sources",
             linkerSettings: [.linkedLibrary("iconv")]
         ),
     ]
