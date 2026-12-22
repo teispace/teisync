@@ -137,11 +137,29 @@ async fn a_member_leaves_with_the_records_it_created() {
     let (kept, _) = b.write(group, |w| w.create("note", [("body", "his secret".into())])).unwrap();
     eventually("both see both", || note(&a, group, kept).is_some() && note(&b, group, sealed).is_some()).await;
     let out = a.leave_with(group, own, Duration::from_secs(10)).await.unwrap();
-    assert_eq!((out.moved, out.pending, out.left), (1, 0, true));
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (1, 0, 0, true));
     assert_eq!(note(&a, own, sealed).map(|n| n.1), Some(Value::from("her secret")));
     eventually("bob sees her note moved out and her gone", || {
         note(&b, group, sealed).is_some_and(|n| n.0) && b.members(group).unwrap().len() == 1
     })
     .await;
     assert_eq!(note(&b, group, kept).map(|n| n.1), Some(Value::from("his secret")));
+
+    // A move the server refuses (she only reads the target) stops before the source lets go, and she stays.
+    let other = a.create_private_space("notes").await.unwrap();
+    eventually("alice holds its key", || a.has_key(other).unwrap()).await;
+    let reads = {
+        let members = serde_json::json!([{ "subject": names[0], "role": teisync::keys::ROLE_READER }]);
+        let body =
+            serde_json::json!({ "tenant": common::TENANT, "kind": "notes", "mode": "readable", "members": members });
+        let (status, out) = common::http(&addr, "POST", "/v1/admin/spaces", common::ADMIN, &body.to_string()).await;
+        assert_eq!(status, 201, "{out}");
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse::<SpaceId>().unwrap()
+    };
+    eventually("alice is granted it", || a.spaces().unwrap().iter().any(|g| g.space == reads)).await;
+    let (stays, _) = a.write(other, |w| w.create("note", [("body", "stays".into())])).unwrap();
+    let out = a.leave_with(other, reads, Duration::from_secs(10)).await.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (0, 0, 1, false));
+    assert!(a.has_key(other).unwrap(), "she is still in it");
+    assert_eq!(note(&a, other, stays).map(|n| n.0), Some(false), "and so is her note: the copies came first");
 }

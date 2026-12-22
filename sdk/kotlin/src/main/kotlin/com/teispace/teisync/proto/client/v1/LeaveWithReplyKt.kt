@@ -35,7 +35,7 @@ public object LeaveWithReplyKt {
 
     /**
      * ```
-     * The records this call moved.
+     * The records this call marked as moved in `from`.
      * ```
      *
      * `uint64 moved = 1;`
@@ -49,7 +49,7 @@ public object LeaveWithReplyKt {
       }
     /**
      * ```
-     * The records this call moved.
+     * The records this call marked as moved in `from`.
      * ```
      *
      * `uint64 moved = 1;`
@@ -106,6 +106,31 @@ public object LeaveWithReplyKt {
      */
     public fun clearLeft() {
       _builder.clearLeft()
+    }
+
+    /**
+     * ```
+     * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+     * ```
+     *
+     * `uint64 refused = 4;`
+     */
+    public var refused: kotlin.Long
+      @kotlin.jvm.JvmName("getRefused")
+        get() = _builder.refused
+      @kotlin.jvm.JvmName("setRefused")
+        set(value) {
+        _builder.refused = value
+      }
+    /**
+     * ```
+     * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+     * ```
+     *
+     * `uint64 refused = 4;`
+     */
+    public fun clearRefused() {
+      _builder.clearRefused()
     }
   }
 }

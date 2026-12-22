@@ -1524,7 +1524,8 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_LeaveWithRequest()
         req.from = from
         req.to = to
-        req.timeoutMs = UInt64(timeout * 1000)
+        // Past 10^15 seconds it waits as long as it takes.
+        req.timeoutMs = UInt64(min(timeout, 1e15) * 1000)
         return try await call(.leaveWith, req)
     }
 

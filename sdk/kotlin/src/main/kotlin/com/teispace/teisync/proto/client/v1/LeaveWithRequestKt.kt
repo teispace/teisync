@@ -15,9 +15,11 @@ public inline fun leaveWithRequest(block: com.teispace.teisync.proto.client.v1.L
  * Leaves a space with the records this account created there (design §14.1 G1, #156): each moves to `to` with the
  * same id and its values as merged (other members' edits included), and leaves a tombstone in `from` naming `to`,
  * in changes of at most 200 records. Records others created stay, and so do key-value entries and series chunks;
- * only records this device holds move. It then waits up to `timeout_ms` for the server to take every change of the
- * two spaces (sync must be on) and, in a private space, leaves it. A readable or server space's membership is the
- * app's backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
+ * only records this device holds move. The copies in `to` go first and the server takes them (it waits up to
+ * `timeout_ms` in all; sync must be on) before the tombstones in `from` do; a refused copy stops it there. In a
+ * private space it then leaves, unless the server refused a change of the move.
+ * A readable or server space's membership is the app's backend's, so there it stops after the moves. Files attached
+ * to moved records stay held by `from` alone. Call it again when `pending` is above 0 or leaving failed:
  * it moves nothing twice. Fails with INVALID when the account isn't known yet (before the first connection, or a
  * private space without OpenRequest.account_root) or `from` and `to` are the same.
  * ```

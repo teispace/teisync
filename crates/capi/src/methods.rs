@@ -224,7 +224,13 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let r: pb::LeaveWithRequest = decode(req)?;
             let (from, to) = (convert::space(&r.from)?, convert::space(&r.to)?);
             let out = client.leave_with(from, to, std::time::Duration::from_millis(r.timeout_ms)).await.map_err(sdk)?;
-            pb::LeaveWithReply { moved: out.moved as u64, pending: out.pending as u64, left: out.left }.encode_to_vec()
+            pb::LeaveWithReply {
+                moved: out.moved as u64,
+                pending: out.pending as u64,
+                left: out.left,
+                refused: out.refused as u64,
+            }
+            .encode_to_vec()
         }
         Method::AskToJoin => {
             let space = convert::space(&decode::<pb::AskToJoinRequest>(req)?.space)?;

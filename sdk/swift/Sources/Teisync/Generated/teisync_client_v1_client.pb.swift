@@ -4985,9 +4985,11 @@ public nonisolated struct Teisync_Client_V1_DeclineReply: Sendable {
 /// Leaves a space with the records this account created there (design §14.1 G1, #156): each moves to `to` with the
 /// same id and its values as merged (other members' edits included), and leaves a tombstone in `from` naming `to`,
 /// in changes of at most 200 records. Records others created stay, and so do key-value entries and series chunks;
-/// only records this device holds move. It then waits up to `timeout_ms` for the server to take every change of the
-/// two spaces (sync must be on) and, in a private space, leaves it. A readable or server space's membership is the
-/// app's backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
+/// only records this device holds move. The copies in `to` go first and the server takes them (it waits up to
+/// `timeout_ms` in all; sync must be on) before the tombstones in `from` do; a refused copy stops it there. In a
+/// private space it then leaves, unless the server refused a change of the move.
+/// A readable or server space's membership is the app's backend's, so there it stops after the moves. Files attached
+/// to moved records stay held by `from` alone. Call it again when `pending` is above 0 or leaving failed:
 /// it moves nothing twice. Fails with INVALID when the account isn't known yet (before the first connection, or a
 /// private space without OpenRequest.account_root) or `from` and `to` are the same.
 public nonisolated struct Teisync_Client_V1_LeaveWithRequest: Sendable {
@@ -5015,7 +5017,7 @@ public nonisolated struct Teisync_Client_V1_LeaveWithReply: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The records this call moved.
+  /// The records this call marked as moved in `from`.
   public var moved: UInt64 = 0
 
   /// Changes of the two spaces the server didn't have yet when it stopped waiting.
@@ -5023,6 +5025,9 @@ public nonisolated struct Teisync_Client_V1_LeaveWithReply: Sendable {
 
   /// Whether it left the space.
   public var left: Bool = false
+
+  /// Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+  public var refused: UInt64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -13703,7 +13708,7 @@ nonisolated extension Teisync_Client_V1_LeaveWithRequest: SwiftProtobuf.Message,
 
 nonisolated extension Teisync_Client_V1_LeaveWithReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".LeaveWithReply"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}moved\0\u{1}pending\0\u{1}left\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}moved\0\u{1}pending\0\u{1}left\0\u{1}refused\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13714,6 +13719,7 @@ nonisolated extension Teisync_Client_V1_LeaveWithReply: SwiftProtobuf.Message, S
       case 1: try { try decoder.decodeSingularUInt64Field(value: &self.moved) }()
       case 2: try { try decoder.decodeSingularUInt64Field(value: &self.pending) }()
       case 3: try { try decoder.decodeSingularBoolField(value: &self.left) }()
+      case 4: try { try decoder.decodeSingularUInt64Field(value: &self.refused) }()
       default: break
       }
     }
@@ -13729,6 +13735,9 @@ nonisolated extension Teisync_Client_V1_LeaveWithReply: SwiftProtobuf.Message, S
     if self.left != false {
       try visitor.visitSingularBoolField(value: self.left, fieldNumber: 3)
     }
+    if self.refused != 0 {
+      try visitor.visitSingularUInt64Field(value: self.refused, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -13736,6 +13745,7 @@ nonisolated extension Teisync_Client_V1_LeaveWithReply: SwiftProtobuf.Message, S
     if lhs.moved != rhs.moved {return false}
     if lhs.pending != rhs.pending {return false}
     if lhs.left != rhs.left {return false}
+    if lhs.refused != rhs.refused {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

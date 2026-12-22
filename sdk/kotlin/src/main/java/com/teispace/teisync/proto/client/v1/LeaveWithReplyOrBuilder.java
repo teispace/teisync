@@ -12,7 +12,7 @@ public interface LeaveWithReplyOrBuilder extends
 
   /**
    * <pre>
-   * The records this call moved.
+   * The records this call marked as moved in `from`.
    * </pre>
    *
    * <code>uint64 moved = 1;</code>
@@ -39,4 +39,14 @@ public interface LeaveWithReplyOrBuilder extends
    * @return The left.
    */
   boolean getLeft();
+
+  /**
+   * <pre>
+   * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+   * </pre>
+   *
+   * <code>uint64 refused = 4;</code>
+   * @return The refused.
+   */
+  long getRefused();
 }

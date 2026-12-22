@@ -131,9 +131,16 @@ fn a_move_cut_short_finishes_without_writing_twice() {
     assert_eq!((row.get("body"), row.get("likes")), (Value::from("hi"), Value::I64(4)), "the counter isn't doubled");
     assert!(a.get(team, "note", note).unwrap().unwrap().deleted);
 
-    // One deleted in her space since comes back out of Trash when moved again.
+    // One deleted in her space since comes back out of Trash when moved again, with the likes the team space gave it
+    // meanwhile, counted once.
     a.write(mine, |w| w.delete("note", note)).unwrap();
-    a.write(team, |w| w.restore("note", note)).unwrap();
+    a.write(team, |w| {
+        w.restore("note", note)?;
+        w.add("note", note, "likes", 2)
+    })
+    .unwrap();
     assert_eq!(a.move_records(team, mine, &[rec]).unwrap(), 1);
-    assert!(!a.get(mine, "note", note).unwrap().unwrap().deleted);
+    let row = a.get(mine, "note", note).unwrap().unwrap();
+    assert!(!row.deleted);
+    assert_eq!(row.get("likes"), Value::I64(6));
 }

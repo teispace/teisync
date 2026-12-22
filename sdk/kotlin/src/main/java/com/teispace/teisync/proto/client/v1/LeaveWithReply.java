@@ -24,7 +24,7 @@ public  final class LeaveWithReply extends
   private long moved_;
   /**
    * <pre>
-   * The records this call moved.
+   * The records this call marked as moved in `from`.
    * </pre>
    *
    * <code>uint64 moved = 1;</code>
@@ -36,7 +36,7 @@ public  final class LeaveWithReply extends
   }
   /**
    * <pre>
-   * The records this call moved.
+   * The records this call marked as moved in `from`.
    * </pre>
    *
    * <code>uint64 moved = 1;</code>
@@ -48,7 +48,7 @@ public  final class LeaveWithReply extends
   }
   /**
    * <pre>
-   * The records this call moved.
+   * The records this call marked as moved in `from`.
    * </pre>
    *
    * <code>uint64 moved = 1;</code>
@@ -132,6 +132,44 @@ public  final class LeaveWithReply extends
   private void clearLeft() {
 
     left_ = false;
+  }
+
+  public static final int REFUSED_FIELD_NUMBER = 4;
+  private long refused_;
+  /**
+   * <pre>
+   * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+   * </pre>
+   *
+   * <code>uint64 refused = 4;</code>
+   * @return The refused.
+   */
+  @java.lang.Override
+  public long getRefused() {
+    return refused_;
+  }
+  /**
+   * <pre>
+   * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+   * </pre>
+   *
+   * <code>uint64 refused = 4;</code>
+   * @param value The refused to set.
+   */
+  private void setRefused(long value) {
+    
+    refused_ = value;
+  }
+  /**
+   * <pre>
+   * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+   * </pre>
+   *
+   * <code>uint64 refused = 4;</code>
+   */
+  private void clearRefused() {
+
+    refused_ = 0L;
   }
 
   public static com.teispace.teisync.proto.client.v1.LeaveWithReply parseFrom(
@@ -237,7 +275,7 @@ public  final class LeaveWithReply extends
 
     /**
      * <pre>
-     * The records this call moved.
+     * The records this call marked as moved in `from`.
      * </pre>
      *
      * <code>uint64 moved = 1;</code>
@@ -249,7 +287,7 @@ public  final class LeaveWithReply extends
     }
     /**
      * <pre>
-     * The records this call moved.
+     * The records this call marked as moved in `from`.
      * </pre>
      *
      * <code>uint64 moved = 1;</code>
@@ -263,7 +301,7 @@ public  final class LeaveWithReply extends
     }
     /**
      * <pre>
-     * The records this call moved.
+     * The records this call marked as moved in `from`.
      * </pre>
      *
      * <code>uint64 moved = 1;</code>
@@ -355,6 +393,46 @@ public  final class LeaveWithReply extends
       return this;
     }
 
+    /**
+     * <pre>
+     * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+     * </pre>
+     *
+     * <code>uint64 refused = 4;</code>
+     * @return The refused.
+     */
+    @java.lang.Override
+    public long getRefused() {
+      return instance.getRefused();
+    }
+    /**
+     * <pre>
+     * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+     * </pre>
+     *
+     * <code>uint64 refused = 4;</code>
+     * @param value The refused to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRefused(long value) {
+      copyOnWrite();
+      instance.setRefused(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+     * </pre>
+     *
+     * <code>uint64 refused = 4;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRefused() {
+      copyOnWrite();
+      instance.clearRefused();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.LeaveWithReply)
   }
   @java.lang.Override
@@ -374,10 +452,11 @@ public  final class LeaveWithReply extends
             "moved_",
             "pending_",
             "left_",
+            "refused_",
           };
           java.lang.String info =
-              "\u0000\u0003\u0000\u0000\u0001\u0003\u0003\u0000\u0000\u0000\u0001\u0003\u0002\u0003" +
-              "\u0003\u0007";
+              "\u0000\u0004\u0000\u0000\u0001\u0004\u0004\u0000\u0000\u0000\u0001\u0003\u0002\u0003" +
+              "\u0003\u0007\u0004\u0003";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {
