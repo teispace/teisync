@@ -1,6 +1,7 @@
 //! Webhooks end to end: a local HTTP receiver checks every post's signature, fails the first posts so the server
 //! retries with backoff, sees each space's events in order, and a receiver that never takes its events turns them
-//! into dead letters.
+//! into dead letters. A feed's secret rotates with an overlap: every post verifies with an off-the-shelf Standard
+//! Webhooks library under the old secret and the new one until the old one's window ends.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -93,7 +94,7 @@ impl Receiver {
                     _ => (200, ""),
                 }
             }
-            "/ce" => (200, ""),
+            "/ce" | "/rot" => (200, ""),
             _ => (500, ""),
         };
         self.posts.lock().unwrap().push(Post { path, headers, body, status });
@@ -131,15 +132,21 @@ fn verify(post: &Post) {
 fn verify_standard(post: &Post) {
     use base64::Engine;
     let secret = format!("whsec_{}", base64::engine::general_purpose::STANDARD.encode(SECRET));
+    assert!(standard_ok(post, &secret));
+    // Tampering with the body is caught.
+    let tampered = Post { body: format!("{} ", post.body), ..post.clone() };
+    assert!(!standard_ok(&tampered, &secret));
+}
+
+/// Whether the reference Standard Webhooks library takes the post under `secret` (a `whsec_` one, as the server
+/// generates it).
+fn standard_ok(post: &Post, secret: &str) -> bool {
     let mut headers = axum::http::HeaderMap::new();
     for name in ["webhook-id", "webhook-timestamp", "webhook-signature"] {
         let value = post.headers.get(name).unwrap_or_else(|| panic!("no {name}"));
         headers.insert(name, value.parse().unwrap());
     }
-    standardwebhooks::Webhook::new(&secret).unwrap().verify(post.body.as_bytes(), &headers).unwrap();
-    // Tampering with the body is caught.
-    let tampered = format!("{} ", post.body);
-    assert!(standardwebhooks::Webhook::new(&secret).unwrap().verify(tampered.as_bytes(), &headers).is_err());
+    standardwebhooks::Webhook::new(secret).unwrap().verify(post.body.as_bytes(), &headers).is_ok()
 }
 
 fn events(post: &Post) -> Vec<Value> {
@@ -333,4 +340,66 @@ format = "cloudevents"
     }
     let lettered = format!("teisync_events_dead_lettered_total{{feed=\"{bad}\"}} 1");
     assert!(metric(&server.metrics, &lettered).await.is_some());
+
+    rotation(&addr, &receiver, &hook, &who, &run).await;
+}
+
+/// The post to `/rot` about `space`, once it came.
+async fn rot_post(receiver: &Receiver, space: SpaceId) -> Post {
+    let mut found = None;
+    let arrived = common::eventually(|| {
+        found = receiver.posts("/rot").into_iter().find(|p| events(p).iter().any(|e| e["space"] == space.to_string()));
+        found.is_some()
+    })
+    .await;
+    assert!(arrived, "no post about {space}: {:#?}", receiver.posts("/rot"));
+    found.unwrap()
+}
+
+/// A feed defined through the admin API gets a generated `whsec_` secret, which the library takes as it is; a
+/// rotation keeps the old secret signing beside the new one for its window, then drops it; the older header can be
+/// turned off.
+async fn rotation(addr: &str, receiver: &Receiver, hook: &str, who: &str, run: &str) {
+    let (feed, kind) = (format!("rot-{}", &run[..8]), format!("rot-{run}"));
+    let path = format!("/v1/admin/events/feeds/{feed}");
+    let def = |extra: &str| {
+        format!(r#"{{"url":"http://{hook}/rot","kinds":["space.created"],"space_kinds":["{kind}"]{extra}}}"#)
+    };
+    let (status, body) = http(addr, "PUT", &path, ADMIN, &def("")).await;
+    assert_eq!(status, 201, "{body}");
+    let first = serde_json::from_str::<Value>(&body).unwrap()["secret"].as_str().unwrap().to_owned();
+    assert!(first.starts_with("whsec_"), "{first}");
+
+    let p = rot_post(receiver, create(addr, &kind, who).await).await;
+    assert!(standard_ok(&p, &first));
+    assert_eq!(p.headers["teisync-signature"].matches(",v1=").count(), 1);
+
+    // Rotate, keeping the old secret for an hour: posts verify under either.
+    let (status, body) = http(addr, "POST", &format!("{path}/rotate"), ADMIN, r#"{"keep_old_secs":3600}"#).await;
+    assert_eq!(status, 200, "{body}");
+    let shown: Value = serde_json::from_str(&body).unwrap();
+    let second = shown["secret"].as_str().unwrap().to_owned();
+    assert_ne!(first, second);
+    assert!(shown["old_secrets"][0]["until_ms"].as_i64().is_some() && shown["old_secrets"][0].get("secret").is_none());
+    let (_, list) = http(addr, "GET", "/v1/admin/events/feeds", ADMIN, "").await;
+    assert!(!list.contains(&first) && !list.contains(&second), "a secret was shown: {list}");
+    let p = rot_post(receiver, create(addr, &kind, who).await).await;
+    assert!(standard_ok(&p, &first) && standard_ok(&p, &second), "{:?}", p.headers);
+    assert_eq!(p.headers["teisync-signature"].matches(",v1=").count(), 2);
+
+    // Changing the filters keeps the secrets and the rotation; the older header goes.
+    let (status, body) = http(addr, "PUT", &path, ADMIN, &def(r#","teisync_signature":false"#)).await;
+    assert_eq!(status, 200, "{body}");
+    let p = rot_post(receiver, create(addr, &kind, who).await).await;
+    assert!(standard_ok(&p, &first) && standard_ok(&p, &second));
+    assert!(!p.headers.contains_key("teisync-signature"), "{:?}", p.headers);
+
+    // A rotation without a window: only the newest secret signs.
+    let (status, body) = http(addr, "POST", &format!("{path}/rotate"), ADMIN, r#"{"keep_old_secs":0}"#).await;
+    assert_eq!(status, 200, "{body}");
+    let third = serde_json::from_str::<Value>(&body).unwrap()["secret"].as_str().unwrap().to_owned();
+    let p = rot_post(receiver, create(addr, &kind, who).await).await;
+    assert!(standard_ok(&p, &third));
+    // The first secret's window is still open (an hour); the second's closed with this rotation.
+    assert!(standard_ok(&p, &first) && !standard_ok(&p, &second));
 }

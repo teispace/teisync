@@ -99,7 +99,7 @@ pub enum Origin {
 }
 
 /// A feed's definition, stored as JSON with the feed.
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeedSpec {
     /// Webhook or pull.
@@ -136,13 +136,85 @@ pub struct FeedSpec {
     /// Webhooks: how posts are shaped.
     #[serde(default, skip_serializing_if = "Format::is_default")]
     pub format: Format,
+    /// Webhooks: secrets that sign beside [`FeedSpec::secret`] after a rotation, so a receiver can move to the new
+    /// one at its own pace (each post carries one signature per live secret).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_secrets: Vec<OldSecret>,
+    /// Webhooks: whether posts also carry the older `teisync-signature` header (deprecated; the Standard Webhooks
+    /// headers are always sent).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub teisync_signature: bool,
     /// Where it was defined.
     #[serde(default)]
     pub origin: Origin,
 }
 
+impl Default for FeedSpec {
+    fn default() -> Self {
+        Self {
+            kind: FeedKind::default(),
+            url: None,
+            secret: None,
+            tenant: None,
+            kinds: Vec::new(),
+            space_kinds: Vec::new(),
+            collections: Vec::new(),
+            values: Vec::new(),
+            max_pending: None,
+            on_full: OnFull::default(),
+            format: Format::default(),
+            old_secrets: Vec::new(),
+            teisync_signature: true,
+            origin: Origin::default(),
+        }
+    }
+}
+
+/// A secret a webhook signed with before a rotation: it keeps signing beside the current one until `until_ms`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OldSecret {
+    /// The secret.
+    pub secret: String,
+    /// When it stops signing, in Unix milliseconds; absent: while it is listed (a feed from the configuration file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+const fn is_true(b: &bool) -> bool {
+    *b
+}
+
 /// The most bytes of a feed name.
 pub const MAX_FEED_NAME: usize = 64;
+
+/// The most old secrets a webhook signs with beside its current one.
+pub const MAX_OLD_SECRETS: usize = 4;
+
+/// The prefix of a [Standard Webhooks](https://www.standardwebhooks.com) secret, whose key is the base64 after it.
+pub const WHSEC: &str = "whsec_";
+
+/// Checks a webhook secret: 16 to 256 bytes, and a `whsec_` one is base64 of at least 16 bytes after the prefix.
+fn check_secret(secret: &str) -> Result<(), String> {
+    use base64::Engine;
+    if secret.len() < 16 || secret.len() > 256 {
+        return Err("a webhook needs a secret of 16 to 256 bytes".into());
+    }
+    if let Some(b64) = secret.strip_prefix(WHSEC) {
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|_| "a whsec_ secret is base64 after the prefix".to_owned())?;
+        if key.len() < 16 {
+            return Err("a whsec_ secret holds at least 16 bytes".into());
+        }
+    }
+    Ok(())
+}
 
 impl FeedSpec {
     /// Checks the definition: a webhook has an `http(s)` URL and a secret of at least 16 bytes, a pull feed neither;
@@ -154,16 +226,20 @@ impl FeedSpec {
                 if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 {
                     return Err("a webhook needs an http(s) url".into());
                 }
-                if self.secret.as_deref().is_none_or(|s| s.len() < 16 || s.len() > 256) {
-                    return Err("a webhook needs a secret of 16 to 256 bytes".into());
+                check_secret(self.secret.as_deref().unwrap_or_default())?;
+                if self.old_secrets.len() > MAX_OLD_SECRETS {
+                    return Err(format!("a webhook signs with at most {MAX_OLD_SECRETS} old secrets"));
+                }
+                for old in &self.old_secrets {
+                    check_secret(&old.secret)?;
                 }
             }
             FeedKind::Pull => {
-                if self.url.is_some() || self.secret.is_some() {
+                if self.url.is_some() || self.secret.is_some() || !self.old_secrets.is_empty() {
                     return Err("a pull feed has no url or secret".into());
                 }
-                if !self.format.is_default() {
-                    return Err("format applies to webhooks only".into());
+                if !self.format.is_default() || !self.teisync_signature {
+                    return Err("format and teisync_signature apply to webhooks only".into());
                 }
             }
         }
@@ -178,6 +254,14 @@ impl FeedSpec {
             return Err("max_pending must be at least 1".into());
         }
         Ok(())
+    }
+}
+
+impl FeedSpec {
+    /// The secrets that sign a post at `now_ms`: the current one first, then the old ones still in their window.
+    pub fn signing_secrets(&self, now_ms: i64) -> Vec<&str> {
+        let live = self.old_secrets.iter().filter(|o| o.until_ms.is_none_or(|u| u > now_ms));
+        self.secret.as_deref().into_iter().chain(live.map(|o| o.secret.as_str())).collect()
     }
 }
 
@@ -1042,5 +1126,50 @@ mod cloud_tests {
         assert_eq!(spec.format, Format::Cloudevents);
         // The default isn't written, so stored definitions stay as they were.
         assert!(!serde_json::to_string(&FeedSpec::default()).unwrap().contains("format"));
+    }
+
+    #[test]
+    fn old_secrets_sign_until_their_window_ends() {
+        let old = |secret: &str, until_ms| OldSecret { secret: secret.into(), until_ms };
+        let spec = FeedSpec {
+            url: Some("https://backend.example/hooks".into()),
+            secret: Some("the-current-secret".into()),
+            old_secrets: vec![old("an-older-secret-1", Some(1_000)), old("an-older-secret-2", None)],
+            ..FeedSpec::default()
+        };
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.signing_secrets(999), ["the-current-secret", "an-older-secret-1", "an-older-secret-2"]);
+        assert_eq!(spec.signing_secrets(1_000), ["the-current-secret", "an-older-secret-2"]);
+        // Stored definitions without the new fields read as before: the older header on, no old secrets.
+        let stored: FeedSpec =
+            serde_json::from_str(r#"{"kind":"webhook","url":"https://x","secret":"0123456789abcdef"}"#).unwrap();
+        assert!(stored.teisync_signature && stored.old_secrets.is_empty());
+        let text = serde_json::to_string(&stored).unwrap();
+        assert!(!text.contains("teisync_signature") && !text.contains("old_secrets"), "{text}");
+        let off: FeedSpec = serde_json::from_str(r#"{"teisync_signature":false}"#).unwrap();
+        assert!(serde_json::to_string(&off).unwrap().contains(r#""teisync_signature":false"#));
+        // A pull feed signs nothing.
+        assert!(FeedSpec { kind: FeedKind::Pull, teisync_signature: false, ..FeedSpec::default() }.validate().is_err());
+        let pull =
+            FeedSpec { kind: FeedKind::Pull, old_secrets: vec![old("an-older-secret-1", None)], ..FeedSpec::default() };
+        assert!(pull.validate().is_err());
+        // At most four old secrets, each checked like the current one.
+        let many = FeedSpec { old_secrets: vec![old("an-older-secret-1", None); 5], ..spec.clone() };
+        assert!(many.validate().is_err());
+        assert!(FeedSpec { old_secrets: vec![old("short", None)], ..spec.clone() }.validate().is_err());
+    }
+
+    #[test]
+    fn whsec_secrets_are_base64_of_sixteen_bytes_or_more() {
+        let hook = |secret: &str| FeedSpec {
+            url: Some("https://backend.example/hooks".into()),
+            secret: Some(secret.into()),
+            ..FeedSpec::default()
+        };
+        assert!(hook("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").validate().is_ok());
+        assert!(hook("whsec_not base64 at all!").validate().is_err());
+        // Base64 of 12 bytes: too short a key.
+        assert!(hook("whsec_AAAAAAAAAAAAAAAA").validate().is_err());
+        assert!(hook("a-plain-secret-of-16+").validate().is_ok());
     }
 }

@@ -1837,13 +1837,18 @@ from **events**, so it can notify, index, moderate, count and audit.
   `feeds` keep the registry. Every backend runs the same conformance cases, including concurrent leases.
 - **Webhooks.** Every node runs an event worker. For each webhook feed it leases up to `batch` due events, posts
   them as `{"events": [...]}` (each with its `seq`) and acknowledges them on a 2xx. The post carries
-  `teisync-feed: <name>` and `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` keyed
-  with the feed's secret; the receiver checks it in constant time and refuses an old `t` (replay). It also carries
-  the [Standard Webhooks](https://www.standardwebhooks.com) headers, so any of that standard's libraries verifies a
-  post: `webhook-id` (a digest of the feed and the events' positions, the same on every retry of the same events),
-  `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256 of "<id>.<timestamp>.<raw body>">`. Its key is
-  the decoded base64 of a `whsec_…` secret, or else the secret's bytes (give the library `whsec_` and the secret in
-  base64). Anything but a
+  `teisync-feed: <name>` and the [Standard Webhooks](https://www.standardwebhooks.com) headers, so any of that
+  standard's libraries verifies it: `webhook-id` (a digest of the feed and the events' positions, the same on every
+  retry of the same events), `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256 of
+  "<id>.<timestamp>.<raw body>">`. Its key is the decoded base64 of a `whsec_…` secret, or else the secret's bytes
+  (give the library `whsec_` and the secret in base64); secrets the server generates are `whsec_` and 32 random
+  bytes. The library checks it in constant time and refuses an old timestamp (replay). **Rotation:** after a
+  rotation the old secret keeps signing beside the new one for its window (admin API: `keep_old_secs`, a day by
+  default, at most 30; configuration: `old_secret` while it is listed), so `webhook-signature` holds one
+  space-separated `v1,…` per live secret, the current one first, and a receiver moves to the new secret at its own
+  pace; at most four old secrets sign. The older `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
+  "<t>.<raw body>">` (one `v1=` per live secret) is still sent but **deprecated**: a feed turns it off with
+  `teisync_signature = false`; the default flips to off in the next minor release and the header goes in 2.0. Anything but a
   2xx (or no answer within `timeout_secs`) fails the whole post: each event is retried after 1 s, doubling, with
   jitter, up to `max_backoff_secs` (a `Retry-After` is honoured), and after `max_attempts` it becomes a dead letter.
   After a failure the feed sends one event at a time until one goes through, so a broken receiver costs one request
@@ -1864,7 +1869,10 @@ from **events**, so it can notify, index, moderate, count and audit.
   (`pending`, `delivered`, `dead`, `oldest_pending_ms`, `full`, `dropped`); secrets are never shown. `PUT
   feeds/{name}` creates or replaces a feed (a webhook given no secret keeps its old one, or gets a new one, shown
   in that answer only); `DELETE feeds/{name}` removes it with its events. Feeds from the configuration file are
-  read-only here (409). A backend pulls a `pull` feed in one of two ways:
+  read-only here (409). `POST feeds/{name}/rotate {"secret"?, "keep_old_secs"?}` gives a webhook a new secret
+  (generated unless given, and then shown in that answer only); the current one signs beside it for
+  `keep_old_secs` (0: not at all). `PUT` with a new secret is a clean cut; without one (or the same) it keeps the
+  rotation. A feed's listing shows each old secret's `until_ms`, never the secret. A backend pulls a `pull` feed in one of two ways:
   - **Cursor:** `GET {name}?after=&limit=` returns pending events in position order with `next`; the backend
     handles them and `POST {name}/ack {"events": [pos, …]}`. Acknowledged events leave the pending list, so reading
     again from the start never skips one that committed late.
@@ -1879,26 +1887,31 @@ from **events**, so it can notify, index, moderate, count and audit.
   from `secret_env`). At start the server writes them to storage marked `origin = "config"` and removes config
   feeds no longer listed, with their events.
 
-A receiver in Node (NestJS shown; any framework that keeps the raw body works):
+A receiver in Node (NestJS shown; any framework that keeps the raw body works), with the
+[`standardwebhooks`](https://www.npmjs.com/package/standardwebhooks) library:
 
 ```ts
 import { Controller, Headers, HttpCode, Post, RawBodyRequest, Req, UnauthorizedException } from '@nestjs/common';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { Webhook } from 'standardwebhooks';
 import type { Request } from 'express';
 
 // main.ts: NestFactory.create(AppModule, { rawBody: true })
+// The feed's secret as given (whsec_…); during a rotation either secret verifies a post.
+const hook = new Webhook(process.env.TEISYNC_WEBHOOK_SECRET!);
+
 @Controller('teisync')
 export class TeisyncEvents {
   @Post('events')
   @HttpCode(204)
-  async receive(@Req() req: RawBodyRequest<Request>, @Headers('teisync-signature') sig = '') {
-    const { t, v1 } = Object.fromEntries(sig.split(',').map((kv) => kv.split('=', 2)));
-    const want = createHmac('sha256', process.env.TEISYNC_WEBHOOK_SECRET!)
-      .update(`${t}.`).update(req.rawBody!).digest();
-    const got = Buffer.from(v1 ?? '', 'hex');
-    const fresh = Math.abs(Date.now() / 1000 - Number(t)) < 300;
-    if (!fresh || got.length !== want.length || !timingSafeEqual(got, want)) throw new UnauthorizedException();
-    for (const event of JSON.parse(req.rawBody!.toString('utf8')).events) {
+  async receive(@Req() req: RawBodyRequest<Request>, @Headers() headers: Record<string, string>) {
+    let body: { events: { id: string; kind: string; space: string; seq: number }[] };
+    try {
+      // Checks webhook-signature in constant time and refuses a timestamp more than 5 minutes off.
+      body = hook.verify(req.rawBody!, headers) as typeof body;
+    } catch {
+      throw new UnauthorizedException();
+    }
+    for (const event of body.events) {
       // Skip event.id if already handled (at least once); one space's events arrive in seq order.
       await this.handle(event);
     }
@@ -2641,3 +2654,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
+| 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` and `teisync-signature`; generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |

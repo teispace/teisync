@@ -5,6 +5,8 @@
 //! - `PUT /v1/admin/events/feeds/{feed}`: create or replace a feed. A webhook given no secret keeps its old one, or
 //!   gets a new one, returned this once. Feeds from the configuration file can't be changed here.
 //! - `DELETE /v1/admin/events/feeds/{feed}`: remove a feed and its events.
+//! - `POST /v1/admin/events/feeds/{feed}/rotate`: a webhook's new secret, returned this once; the old one keeps
+//!   signing beside it for `keep_old_secs`.
 //! - `GET /v1/admin/events/{feed}?state=&after=&limit=`: events in position order, a page at a time.
 //! - `POST /v1/admin/events/{feed}/lease`: a pull feed's due events, held for this consumer for `lease_secs`.
 //! - `POST /v1/admin/events/{feed}/ack`: a pull feed's events, handled.
@@ -24,8 +26,8 @@ use serde_json::{Value, json};
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_gateway::RequestId;
-use teisync_server_core::events::{Origin, render, valid_feed_name};
-use teisync_server_core::{FeedKind, FeedSpec, Format, OnFull};
+use teisync_server_core::events::{MAX_OLD_SECRETS, Origin, WHSEC, render, valid_feed_name};
+use teisync_server_core::{FeedKind, FeedSpec, Format, OldSecret, OnFull};
 use teisync_storage::{FeedId, OutboxEvent, OutboxPos, OutboxState, SyncStore};
 use teisync_telemetry::metrics;
 
@@ -36,11 +38,15 @@ const MAX_EVENTS: u32 = 1000;
 const DEFAULT_EVENTS: u32 = 100;
 /// The longest a pull lease lasts.
 const MAX_LEASE_SECS: u64 = 3600;
+/// How long a rotated-out secret keeps signing, by default and at most.
+const DEFAULT_KEEP_OLD_SECS: u64 = 24 * 3600;
+const MAX_KEEP_OLD_SECS: u64 = 30 * 24 * 3600;
 
 pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S, A, B>>) -> axum::Router {
     axum::Router::new()
         .route("/v1/admin/events/feeds", get(list_feeds::<S, A, B>))
         .route("/v1/admin/events/feeds/{feed}", put(put_feed::<S, A, B>).delete(delete_feed::<S, A, B>))
+        .route("/v1/admin/events/feeds/{feed}/rotate", post(rotate_secret::<S, A, B>))
         .route("/v1/admin/events/{feed}", get(read_events::<S, A, B>))
         .route("/v1/admin/events/{feed}/lease", post(lease_events::<S, A, B>))
         .route("/v1/admin/events/{feed}/ack", post(ack_events::<S, A, B>))
@@ -71,6 +77,17 @@ pub(crate) struct FeedIn {
     /// Webhooks: `teisync` (default) or `cloudevents`.
     #[serde(default)]
     format: Format,
+    /// Webhooks: whether posts also carry the deprecated `teisync-signature` header (default true).
+    teisync_signature: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RotateIn {
+    /// The new secret; absent: a new `whsec_` one, returned this once.
+    secret: Option<String>,
+    /// How long the current secret keeps signing beside the new one (default a day, at most 30 days; 0: not at all).
+    keep_old_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -98,15 +115,18 @@ pub(crate) struct AckIn {
     events: Vec<u64>,
 }
 
-/// 32 random bytes, hex.
+/// A Standard Webhooks secret: `whsec_` and 32 random bytes in base64, which any of that standard's libraries takes
+/// as it is.
 fn new_secret() -> Result<String, Response> {
+    use base64::Engine;
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "no randomness"))?;
-    Ok(raw.iter().fold(String::new(), |mut s, b| {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-        s
-    }))
+    Ok(format!("{WHSEC}{}", base64::engine::general_purpose::STANDARD.encode(raw)))
+}
+
+/// The old secrets still signing at `now`.
+fn live_old_secrets(spec: &FeedSpec, now: i64) -> Vec<OldSecret> {
+    spec.old_secrets.iter().filter(|o| o.until_ms.is_none_or(|u| u > now)).cloned().collect()
 }
 
 fn feed_id(name: &str) -> Result<FeedId, Response> {
@@ -138,12 +158,18 @@ fn shown(e: &OutboxEvent) -> Value {
     v
 }
 
-/// A feed's definition as shown: never its secret.
+/// A feed's definition as shown: never its secrets; for old ones, only when each stops signing.
 fn spec_json(spec: &FeedSpec) -> Value {
     let mut v = serde_json::to_value(spec).unwrap_or_default();
     if let Value::Object(o) = &mut v {
         o.remove("secret");
         o.insert("has_secret".into(), spec.secret.is_some().into());
+        o.remove("old_secrets");
+        if !spec.old_secrets.is_empty() {
+            let old: Vec<Value> = spec.old_secrets.iter().map(|s| json!({ "until_ms": s.until_ms })).collect();
+            o.insert("old_secrets".into(), old.into());
+        }
+        o.insert("teisync_signature".into(), spec.teisync_signature.into());
     }
     v
 }
@@ -239,6 +265,11 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
             (_, s) => s,
         };
         let changed_secret = secret != before.as_ref().and_then(|b| b.secret.clone());
+        // A rotation's old secrets go on signing while the secret stays; a new secret here is a clean cut.
+        let old_secrets = match &before {
+            Some(b) if !changed_secret && body.kind == FeedKind::Webhook => live_old_secrets(b, now_ms() as i64),
+            _ => Vec::new(),
+        };
         let spec = FeedSpec {
             kind: body.kind,
             url: body.url,
@@ -251,6 +282,8 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
             max_pending: body.max_pending,
             on_full: body.on_full,
             format: body.format,
+            old_secrets,
+            teisync_signature: body.teisync_signature.unwrap_or(true),
             origin: Origin::Admin,
         };
         spec.validate().map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
@@ -271,6 +304,74 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
         }
         let status = if before.is_some() { StatusCode::OK } else { StatusCode::CREATED };
         Ok((status, Json(out)).into_response())
+    };
+    result.await.unwrap_or_else(|r| r)
+}
+
+async fn rotate_secret<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(name): Path<String>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let result = async {
+        a.guard(&headers)?;
+        // An empty body takes the defaults.
+        let body: RotateIn = if body.is_empty() {
+            RotateIn::default()
+        } else {
+            serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?
+        };
+        let (id, mut spec) = a.feed_of(&name, false).await?;
+        if spec.origin == Origin::Config {
+            return Err(fail(StatusCode::CONFLICT, "this feed is defined in the server's configuration file"));
+        }
+        if spec.kind != FeedKind::Webhook {
+            return Err(fail(StatusCode::CONFLICT, "only a webhook has a secret"));
+        }
+        let keep = body.keep_old_secs.unwrap_or(DEFAULT_KEEP_OLD_SECS);
+        if keep > MAX_KEEP_OLD_SECS {
+            return Err(fail(StatusCode::BAD_REQUEST, "keep_old_secs: at most 2592000 (30 days)"));
+        }
+        let (secret, generated) = match body.secret {
+            Some(s) => (s, false),
+            None => (new_secret()?, true),
+        };
+        if spec.secret.as_deref() == Some(secret.as_str()) {
+            return Err(fail(StatusCode::BAD_REQUEST, "the new secret is the current one"));
+        }
+        let now = now_ms() as i64;
+        let mut old = live_old_secrets(&spec, now);
+        old.retain(|o| o.secret != secret);
+        if let Some(current) = spec.secret.take().filter(|_| keep > 0) {
+            old.insert(0, OldSecret { secret: current, until_ms: Some(now.saturating_add((keep * 1000) as i64)) });
+        }
+        // The newest old secrets stay when there are too many.
+        old.truncate(MAX_OLD_SECRETS);
+        spec.secret = Some(secret.clone());
+        spec.old_secrets = old;
+        spec.validate().map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
+        let text = serde_json::to_string(&spec).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        a.store.feed_put(&id, &text, now).await.map_err(|e| store_fail(&e))?;
+        a.reload_feeds().await;
+        let shown = spec_json(&spec);
+        a.audit(
+            rid,
+            None,
+            "event_feed.rotate",
+            &id.0,
+            json!({ "keep_old_secs": keep, "old_secrets": shown["old_secrets"] }),
+        )
+        .await;
+        let mut out = shown;
+        if let Value::Object(o) = &mut out {
+            o.insert("name".into(), id.0.clone().into());
+            if generated {
+                o.insert("secret".into(), secret.into());
+            }
+        }
+        Ok(Json(out).into_response())
     };
     result.await.unwrap_or_else(|r| r)
 }

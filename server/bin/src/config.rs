@@ -371,6 +371,12 @@ pub(crate) struct FeedConfig {
     /// Webhooks: `teisync` (default, `{"events": [...]}`) or `cloudevents` (a CloudEvents 1.0 batch).
     #[serde(default)]
     pub format: teisync_server_core::Format,
+    /// Webhooks: a secret that signs beside `secret` while it is listed, so a receiver can move to the new one (a
+    /// rotation); better in the environment variable named by `old_secret_env`.
+    pub old_secret: Option<String>,
+    pub old_secret_env: Option<String>,
+    /// Webhooks: whether posts also carry the deprecated `teisync-signature` header (default true).
+    pub teisync_signature: Option<bool>,
 }
 
 impl FeedConfig {
@@ -381,6 +387,7 @@ impl FeedConfig {
             return Err(bad("the name is 1 to 64 letters, digits, '-', '_' or '.'".into()));
         }
         let secret = inline_or_env("secret", self.secret.as_ref(), self.secret_env.as_ref()).map_err(bad)?;
+        let old = inline_or_env("old_secret", self.old_secret.as_ref(), self.old_secret_env.as_ref()).map_err(bad)?;
         let spec = teisync_server_core::FeedSpec {
             kind: self.kind,
             url: self.url.clone(),
@@ -393,6 +400,11 @@ impl FeedConfig {
             max_pending: self.max_pending,
             on_full: self.on_full,
             format: self.format,
+            old_secrets: old
+                .into_iter()
+                .map(|secret| teisync_server_core::OldSecret { secret, until_ms: None })
+                .collect(),
+            teisync_signature: self.teisync_signature.unwrap_or(true),
             origin: teisync_server_core::events::Origin::Config,
         };
         spec.validate().map_err(bad)?;
@@ -1805,6 +1817,19 @@ mod tests {
             )
         );
         assert_eq!(c.feeds[1].spec().unwrap().kind, teisync_server_core::FeedKind::Pull);
+        assert!(spec.teisync_signature && spec.old_secrets.is_empty());
+        // A rotation: the old secret signs beside the new one while it is listed; the older header can go.
+        let rotating = r#"
+            [[feeds]]
+            name = "backend"
+            url = "https://api.example.com/hooks"
+            secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+            old_secret = "sixteen-bytes-or-more"
+            teisync_signature = false
+        "#;
+        let spec = toml::from_str::<EventsConfig>(rotating).unwrap().feeds[0].spec().unwrap();
+        assert_eq!(spec.signing_secrets(i64::MAX), ["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "sixteen-bytes-or-more"]);
+        assert!(!spec.teisync_signature);
         for bad in [
             "poll_ms = 1",
             "batch = 0",
@@ -1816,6 +1841,9 @@ mod tests {
             "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret_env = \"TEISYNC_SURELY_UNSET_FOR_TESTS\"",
             "[[feeds]]\nname = \"p\"\nkind = \"pull\"\n[[feeds]]\nname = \"p\"\nkind = \"pull\"",
             "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nurl = \"https://x\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"sixteen-bytes-or-more\"\nold_secret = \"short\"",
+            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"whsec_not base64!!\"",
+            "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nteisync_signature = false",
         ] {
             let c: EventsConfig = toml::from_str(bad).unwrap();
             assert!(c.check().is_err(), "{bad}");
