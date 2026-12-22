@@ -64,7 +64,7 @@ jobs:
       - run: cargo test -p teisync-sqlite-sys -p teisync-capi --features teisync-sqlite-sys/cipher
 
   # A short smoke run of every fuzz target (fuzz/, cargo-fuzz on nightly): they build and nothing obvious crashes.
-  # The long runs happen locally; see fuzz/README.md.
+  # The long runs (an hour between the targets, every night) are in nightly.yml.
   # On main, and on pull requests labelled `full-ci`, to keep the queue short while several lanes push.
   fuzz:
     if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci')

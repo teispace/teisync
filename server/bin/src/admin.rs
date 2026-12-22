@@ -264,6 +264,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/tenants", get(list_tenants::<S, A, B>))
         .with_state(admin.clone())
         .merge(crate::admin_events::routes(admin.clone()))
+        .merge(crate::admin_inspect::routes(admin.clone()))
         .merge(crate::admin_limits::routes(admin.clone()))
         .merge(crate::admin_feed::routes(admin.clone()))
         .merge(crate::admin_shares::routes(admin.clone()))

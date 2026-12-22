@@ -174,7 +174,9 @@ impl Store {
         self.notify(&tags);
         // A checkpoint: the server read this status after committing every write it acknowledged before it (one
         // connection answers in order), so such a write that no subscription holds now isn't selected: it goes.
-        tags.merge(self.evict_own(now)?);
+        // Every own write waiting here was acknowledged (or marked) before this status: all of them, whatever the
+        // clock says now (it may have gone back since an ack).
+        tags.merge(self.evict_own(u64::MAX)?);
         Ok(tags)
     }
 

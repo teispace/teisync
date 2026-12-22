@@ -27,6 +27,7 @@ mod ephemeral;
 mod ephemeral_http;
 mod files;
 mod http;
+mod inspect;
 mod invites;
 mod ip_gate;
 mod keys;
@@ -58,6 +59,10 @@ pub use files::{
     FilePolicy, Files, GcReport, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router,
 };
 pub use http::router;
+pub use inspect::{
+    BucketView, ConnView, DeviceSeen, EventView, Gathered, Inspect, NodeView, PosView, SubView, TargetResult,
+    listen_inspect,
+};
 pub use ip_gate::{ClientIp, IpGate, Peer, TrustedProxies, ip_gate};
 pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
@@ -117,6 +122,8 @@ pub struct Gateway<S, A, B> {
     ephemeral_rates: ephemeral_http::HttpRates,
     /// The streams following share links' live parts on this node.
     followers: share_live::Followers,
+    /// What the sync inspector shows of this node's connections and recent refusals (#194).
+    pub inspect: Arc<Inspect>,
 }
 
 impl<S, A, B: Bus> Gateway<S, A, B> {
@@ -130,6 +137,7 @@ impl<S, A, B> Gateway<S, A, B> {
     /// A gateway with the default timeouts.
     pub fn new(server: Arc<Server<S>>, auth: Arc<A>, bus: Arc<B>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            inspect: Arc::new(Inspect::new(clock.clone())),
             server,
             auth,
             bus,
@@ -275,11 +283,27 @@ struct Conn {
     ip: Option<IpAddr>,
     /// Signed in with a read-only credential: only reading frames are answered.
     read_only: bool,
+    /// Where the inspector learns what happens on the connection.
+    ins: Arc<Inspect>,
+    /// Who signed in (the device, once named), so refusals reach their account's recent events.
+    who: Option<(TenantId, AccountId, Option<DeviceId>)>,
+    /// The connection as the inspector shows it, once open.
+    cell: Option<Arc<inspect::ConnCell>>,
+    /// The request being answered, for the inspector.
+    op: &'static str,
+    /// The error being sent is a routine end of the connection, not a refusal for the inspector.
+    quiet: bool,
 }
+
+/// Close reasons that end a connection in the normal course (the device reconnects), not refusals.
+const ROUTINE_CLOSES: [&str; 5] = ["idle", "expired", "renew", "reauth", "devices"];
 
 impl Conn {
     /// Sends messages; `false` when the device is gone.
     async fn send(&mut self, msgs: Vec<Incoming>) -> bool {
+        for m in &msgs {
+            self.note(m);
+        }
         for m in msgs {
             let Ok(frame) = self.codec.encode(m, self.epoch) else { continue };
             if !self.raw(encode_frame(&frame)).await {
@@ -293,6 +317,9 @@ impl Conn {
     /// for [`Bounds::slow_send`] (then the connection closes for `slow`).
     async fn raw(&mut self, frame: Vec<u8>) -> bool {
         metrics().frame("out", frame.len());
+        if let Some(c) = &self.cell {
+            c.sent(self.ins.now());
+        }
         match self.tx.send(frame).await {
             Ok(()) => true,
             Err(queue::SendError::Slow) => {
@@ -322,13 +349,85 @@ impl Conn {
         retry_after_ms: u64,
     ) {
         metrics().error(kind);
+        let message = message.into();
+        let what = if kind == ErrorKind::Quota && retry_after_ms > 0 { "rate_limited" } else { "error" };
+        self.happened(&inspect::Happened {
+            what,
+            op: self.op,
+            kind: Some(kind),
+            space: about.map(about_space),
+            message: Some(message.clone()),
+            retry_after_ms,
+        });
         let retry_after_ms = u32::try_from(retry_after_ms).unwrap_or(u32::MAX);
-        self.send(vec![Incoming::Error { kind, message: message.into(), about, retry_after_ms }]).await;
+        self.send(vec![Incoming::Error { kind, message, about, retry_after_ms }]).await;
+    }
+
+    /// What the inspector learns from a request of the device: where it is in a space's logs, a subscription it ended.
+    /// Returns the request's name.
+    fn asked(&mut self, msg: &Outgoing) -> &'static str {
+        self.op = op_name(msg);
+        if let Some(c) = &self.cell {
+            match msg {
+                Outgoing::Pull { space, after } => c.cursor(*space, *after),
+                Outgoing::PullKeys { space, after } => c.keys(*space, *after),
+                Outgoing::Unsubscribe { id } => c.unsubscribed(*id),
+                _ => {}
+            }
+        }
+        self.op
+    }
+
+    /// Tells the inspector, when the account is known.
+    fn happened(&self, h: &inspect::Happened) {
+        if self.quiet {
+            return;
+        }
+        if let Some((tenant, account, device)) = self.who {
+            self.ins.happened(tenant, account, device, h);
+        }
+    }
+
+    /// What the inspector learns from a message to the device: how far it was served, and refusals.
+    fn note(&self, m: &Incoming) {
+        match m {
+            Incoming::Changes { space, after, changes } => {
+                if let Some(c) = &self.cell {
+                    c.served(*space, changes.last().map_or(*after, |(s, _)| *s));
+                }
+            }
+            // Not a poke: it only tells the device to pull, which is what a stuck device doesn't do.
+            Incoming::PushResult { space, results } => {
+                for (_, o) in results {
+                    if let PushOutcome::Rejected { kind, message, retryable } = o {
+                        self.happened(&inspect::Happened {
+                            what: if *retryable { "push_waiting" } else { "push_rejected" },
+                            op: "push",
+                            kind: Some(*kind),
+                            space: Some(*space),
+                            message: Some(message.clone()),
+                            retry_after_ms: 0,
+                        });
+                    }
+                }
+            }
+            Incoming::StreamError { kind, message, .. } => self.happened(&inspect::Happened {
+                what: "stream_error",
+                op: "subscribe",
+                kind: Some(*kind),
+                space: None,
+                message: Some(message.clone()),
+                retry_after_ms: 0,
+            }),
+            _ => {}
+        }
     }
 
     /// Sends a last error and ends the connection for `reason`; always `false`.
     async fn close(&mut self, reason: &'static str, kind: ErrorKind, message: impl Into<String>) -> bool {
         self.reason = reason;
+        // A routine end is no refusal: the inspector keeps it only as the close reason.
+        self.quiet = ROUTINE_CLOSES.contains(&reason);
         self.error(kind, message).await;
         false
     }
@@ -336,12 +435,22 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        // The socket pump may have found the device too slow and stopped this task.
+        let reason = if self.tx.is_slow() { "slow" } else { self.reason };
         if self.opened {
-            // The socket pump may have found the device too slow and stopped this task.
-            let reason = if self.tx.is_slow() { "slow" } else { self.reason };
             metrics().connection_closed(reason);
             tracing::debug!(reason, "connection closed");
         }
+        if let Some(c) = &self.cell {
+            self.ins.closed(c, reason);
+        }
+    }
+}
+
+/// The space a request is about.
+const fn about_space(a: About) -> SpaceId {
+    match a {
+        About::Push(s) | About::Pull(s) | About::PullKeys(s) | About::Ephemeral(s) => s,
     }
 }
 
@@ -490,6 +599,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             buckets: ConnBuckets::default(),
             ip,
             read_only: false,
+            ins: self.inspect.clone(),
+            who: None,
+            cell: None,
+            op: "hello",
+            quiet: false,
         };
 
         // Held for the connection's life: shutdown reaches it, and the drain counts it.
@@ -528,6 +642,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             _ => principal.device,
         };
         let who = Who::signed_in(principal.tenant, principal.account, device);
+        conn.who = Some((principal.tenant, principal.account, device));
+        conn.op = "connect";
         if let Err(r) = self.server.limiter().check(Limited::Connect, None, &who).await {
             metrics().request("hello", false, start.elapsed());
             metrics().limited(Limited::Connect.name(), r.scope);
@@ -535,6 +651,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             conn.reply_error(ErrorKind::Quota, r.message(), None, r.retry_after_ms).await;
             return;
         }
+        conn.op = "hello";
         let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
             Err(e) => {
@@ -562,6 +679,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         metrics().request("hello", true, start.elapsed());
         metrics().connection_opened();
         conn.opened = true;
+        conn.who = Some((session.tenant, session.account, Some(session.device)));
+        if let Outgoing::Hello { schema, cursors, .. } = &msg {
+            let who = (session.tenant, session.account, session.device);
+            conn.cell = Some(self.inspect.opened(who, conn.read_only, *schema, &session.spaces, cursors));
+        }
         tracing::debug!("connection open");
         let covered = Covered::of(&welcome);
         let granted = welcome.first().cloned();
@@ -613,6 +735,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
                     idle_at = Instant::now() + self.timeouts.idle;
+                    if let Some(c) = &conn.cell {
+                        c.heard(self.inspect.now());
+                    }
                     metrics().frame("in", bytes.len());
                     let mut subs = Subs { windows: &mut windows, win_tx: &win_tx, rules: &mut rules, rule_tx: &rule_tx };
                     if !self.on_frame(&mut conn, &session, &bytes, &mut subs, &mut eph).await {
@@ -650,6 +775,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                             let before = session.spaces.clone();
                             let membership = is_membership(&d);
                             let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
+                            if let Some(c) = conn.cell.as_ref().filter(|_| before != session.spaces) {
+                                c.spaces(&session.spaces);
+                            }
                             // Joined or left a space, or a role changed: every sync-rule subscription resolves
                             // again, so the device drops what it held of a space it left, and moves to the
                             // visibility buckets of its new role (design §6.3.2).
@@ -730,13 +858,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let wait = lo
             + std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), next_id()) % (hi - lo);
         conn.reason = "shutdown";
+        conn.quiet = true;
         conn.reply_error(ErrorKind::Retry, "the server is restarting; connect again", None, wait).await;
     }
 
     /// A delivery on a space's topic; `false` ends the connection.
     async fn on_space_event(&self, conn: &mut Conn, session: &Session, space: SpaceId, d: Delivery) -> bool {
         match d {
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
+            Delivery::Event(BusEvent { payload: Some(p), seq, .. }) => {
+                if let Some(c) = &conn.cell {
+                    c.served(space, seq);
+                }
+                conn.raw(p.to_vec()).await
+            }
             Delivery::Event(ev) => conn.send(vec![Incoming::Poke { space, seq: ev.seq }]).await,
             Delivery::Lagged { .. } => {
                 metrics().bus_lagged("space");
@@ -925,6 +1059,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             match result {
                 Ok((reply, listed)) => {
                     if let Incoming::Window { space, .. } = &reply {
+                        if let Some(c) = &conn.cell {
+                            c.window(id, &stream);
+                        }
                         self.follow_window(session, id, *space, stream, params, listed, subs.windows, subs.win_tx)
                             .await;
                     }
@@ -955,6 +1092,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok(None) => return true,
             Err(()) => return conn.close("protocol", ErrorKind::Invalid, "unreadable frame").await,
         };
+        let op = conn.asked(&msg);
         if let Some(l) = limited_op(&msg) {
             let who = Who::signed_in(session.tenant, session.account, Some(session.device)).from_ip(conn.ip);
             if let Err(r) = self.server.limiter().check(l, Some(&mut conn.buckets), &who).await {
@@ -969,7 +1107,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             conn.error_about(ErrorKind::Forbidden, "this credential is read-only", msg.about()).await;
             return true;
         }
-        let op = op_name(&msg);
         let start = Instant::now();
         if let Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq, links } = msg {
             let result = self.server.ephemeral(session, space, &channel, (payload, ttl_ms, seq)).await;
@@ -1101,6 +1238,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     ) -> bool {
         let refused = answer.msgs.iter().any(|m| matches!(m, Incoming::StreamError { .. }));
         if refused {
+            if let Some(c) = &conn.cell {
+                c.unsubscribed(id);
+            }
             rules.0.remove(&id);
             return conn.send(answer.msgs).await;
         }
@@ -1146,6 +1286,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     None => live.positions.push((space, bucket, pos)),
                 }
             }
+        }
+        if let Some(c) = &conn.cell {
+            c.rules(id, &live.stream, &live.positions);
         }
         conn.send(answer.msgs).await
     }
