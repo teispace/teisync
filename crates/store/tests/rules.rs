@@ -176,3 +176,24 @@ fn the_ttl_of_an_own_write_counts_from_now_when_the_clock_went_back_after_its_ac
     assert!(ids(&s, space).is_empty(), "the TTL ran from the eviction after the clock went back");
     assert!(!s.holds_own(space).unwrap());
 }
+
+/// What an ended subscription held stays for the window TTL; when the clock went back after it ended, the TTL counts
+/// from the first eviction after that, not from the end's time ahead.
+#[test]
+fn the_ttl_of_what_an_ended_subscription_held_counts_from_now_when_the_clock_went_back() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let (mut s, wall, space) = open("team");
+    let a = s.subscribe("mine", &BTreeMap::new()).unwrap();
+    let r = RecordId::new_v7(1);
+    wall.0.store(100 * HOUR, Ordering::Relaxed);
+    s.apply_rows(a, space, BucketId([1; 16]), BucketPos::START, BucketPos::at(Seq(1)), &[task(r, "one")], &[], false)
+        .unwrap();
+    s.unsubscribe(a).unwrap();
+
+    wall.0.store(10 * HOUR, Ordering::Relaxed);
+    s.evict_windows().unwrap();
+    assert_eq!(ids(&s, space), vec![r], "kept for the TTL");
+    wall.0.store(10 * HOUR + WINDOW_TTL_MS + 1, Ordering::Relaxed);
+    s.evict_windows().unwrap();
+    assert!(ids(&s, space).is_empty(), "the TTL ran from the eviction after the clock went back");
+}

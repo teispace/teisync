@@ -41,6 +41,9 @@ pub(crate) struct Driver {
     status: watch::Sender<SyncStatus>,
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: Presence,
+    /// The clock's time at the engine's last event: a clock below it went back since, and the engine hasn't moved
+    /// its deadlines yet.
+    seen_ms: u64,
     /// How many times the task woke (for the tests that prove an idle client sleeps).
     wakes: Arc<AtomicU64>,
 }
@@ -81,16 +84,20 @@ impl Driver {
             status,
             ephemeral,
             presence,
+            seen_ms: 0,
             wakes: Arc::default(),
         }
     }
 
     /// When the engine next needs a tick, as a timer deadline: its own deadline, capped by [`SAFETY_NET`] while
-    /// sync is on; `None` (sleep until an event) when stopped.
+    /// sync is on; `None` (sleep until an event) when stopped. A clock that went back since the engine's last event
+    /// wakes it at once: the tick moves the engine's deadlines back, which a sleep measured from them would not.
     fn next_wake(&self) -> Option<Instant> {
-        let now = Instant::now();
-        let due =
-            self.engine.next_tick_ms().map(|at| now + Duration::from_millis(at.saturating_sub(self.clock.now_ms())));
+        let (now, wall) = (Instant::now(), self.clock.now_ms());
+        let due = self
+            .engine
+            .next_tick_ms()
+            .map(|at| if wall < self.seen_ms { now } else { now + Duration::from_millis(at.saturating_sub(wall)) });
         let net = (self.engine.status() != SyncStatus::Stopped).then(|| now + SAFETY_NET);
         match (due, net) {
             (Some(d), Some(n)) => Some(d.min(n)),
@@ -169,6 +176,7 @@ impl Driver {
         let mut events = VecDeque::from([first]);
         while let Some(ev) = events.pop_front() {
             let now = self.clock.now_ms();
+            self.seen_ms = now;
             let actions = {
                 let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                 match self.engine.handle(&mut store, now, ev) {
@@ -385,5 +393,45 @@ mod tests {
         // The client is gone: the task ends.
         drop(cmds);
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+    /// Wall time that moves with tokio's (paused) clock, less however far it was set back.
+    struct SetBack(Instant, Arc<AtomicU64>);
+
+    impl Clock for SetBack {
+        fn now_ms(&self) -> u64 {
+            Paused(self.0).now_ms() - self.1.load(Ordering::Relaxed)
+        }
+    }
+
+    /// Regression: after the wall clock went back, a wake worked out before the engine saw the new time (here, on a
+    /// token refresh) was measured from the engine's old deadlines and slept until the safety net.
+    #[tokio::test(start_paused = true)]
+    async fn a_clock_that_goes_back_still_pings_on_time() {
+        let schema = "version = 1\n[collections.note]\nid = 1\nfields = { body = { tag = 1, type = \"text\" } }";
+        let back = Arc::new(AtomicU64::new(0));
+        let clock: Arc<dyn Clock> = Arc::new(SetBack(Instant::now(), back.clone()));
+        let store = Store::open_in_memory(Arc::new(Schema::from_toml(schema).unwrap()), clock.clone()).unwrap();
+        let (links_tx, mut links) = mpsc::unbounded_channel();
+        let net = Net { up: Arc::new(AtomicBool::new(true)), connects: Arc::default(), links: links_tx };
+        let (status_tx, status) = watch::channel(SyncStatus::Stopped);
+        let (eph, _) = broadcast::channel(16);
+        let store = Arc::new(Mutex::new(store));
+        let engine = SyncEngine::new(1);
+        let d =
+            Driver::new(store, Arc::new(net), clock, engine, "token", "test", status_tx, (eph, Presence::default()));
+        let (cmds, rx) = mpsc::unbounded_channel();
+        let _task = tokio::spawn(d.run(rx, Arc::new(Mailbox::default())));
+        cmds.send(Cmd::Start).unwrap();
+        settle().await;
+        let mut far = Far { link: links.try_recv().unwrap(), codec: ServerCodec::new() };
+        assert!(matches!(far.next(), Some(ClientFrame::Hello { .. })));
+        far.send(Incoming::Welcome { server_ms: 0, account: AccountId::new_random(), spaces: vec![] }).await;
+        settle().await;
+        assert_eq!(*status.borrow(), SyncStatus::Live);
+
+        back.store(60 * 60 * 1_000, Ordering::Relaxed);
+        cmds.send(Cmd::Token("fresh".into())).unwrap();
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert!(matches!(far.next(), Some(ClientFrame::Msg(Outgoing::Ping))), "a ping 30 s on, not 5 min");
     }
 }

@@ -83,3 +83,24 @@ fn window_records_go_after_the_ttl_unless_needed() {
     assert!(has(&store, feed, b) && has(&store, feed, c) && has(&store, synced, d));
     assert!(store.evict_windows().unwrap().is_empty(), "nothing more to go");
 }
+
+/// A record a window listed before the device's clock went back (the user set the time, NTP) goes after the TTL
+/// counted from the first eviction after that, not from the listing's time ahead.
+#[test]
+fn the_ttl_of_a_listed_record_counts_from_now_when_the_clock_went_back() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let wall = Arc::new(Wall(AtomicU64::new(100 * HOUR)));
+    let mut store = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall.clone()).unwrap();
+    let feed = SpaceId::new_v7(1);
+    let a = RecordId::from_bytes([1; 16]);
+    let id = store.subscribe("feed", &BTreeMap::default()).unwrap();
+    store.apply_window(id, feed, 1, &[(CollectionId(1), a)], &[post(a, "a")]).unwrap();
+    store.apply_window(id, feed, 2, &[], &[]).unwrap();
+
+    wall.0.store(10 * HOUR, Ordering::Relaxed);
+    store.evict_windows().unwrap();
+    assert!(store.get(feed, "post", a).unwrap().is_some(), "kept for the TTL");
+    wall.0.store(10 * HOUR + WINDOW_TTL_MS + 1, Ordering::Relaxed);
+    store.evict_windows().unwrap();
+    assert!(store.get(feed, "post", a).unwrap().is_none(), "the TTL ran from the eviction after the clock went back");
+}

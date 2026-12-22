@@ -89,6 +89,11 @@ fn seeds_converge_without_losing_writes() {
                             t.duplicates += r.duplicates;
                             t.settle_ms = t.settle_ms.max(r.settle_ms);
                             t.revoked += r.revoked;
+                            t.partitions += r.partitions;
+                            t.stalls += r.stalls;
+                            t.clock_jumps += r.clock_jumps;
+                            t.crashes_after_commit += r.crashes_after_commit;
+                            t.reads += r.reads;
                         }
                         Err(f) => failures.lock().unwrap().push(f.to_string()),
                     }
@@ -98,7 +103,7 @@ fn seeds_converge_without_losing_writes() {
     });
     let t = totals.into_inner().unwrap();
     eprintln!(
-        "{} seeds: {} writes ({} private, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, slowest settle {} ms",
+        "{} seeds: {} writes ({} private, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} reads checked, slowest settle {} ms",
         seeds.len(),
         t.writes,
         t.private_writes,
@@ -112,6 +117,11 @@ fn seeds_converge_without_losing_writes() {
         t.server_restarts,
         t.duplicates,
         t.revoked,
+        t.partitions,
+        t.stalls,
+        t.clock_jumps,
+        t.crashes_after_commit,
+        t.reads,
         t.settle_ms
     );
     let failures = failures.into_inner().unwrap();

@@ -242,7 +242,15 @@ impl SyncEngine {
     }
 
     /// Handles one event at `now_ms` and returns what the host must do, in order.
+    ///
+    /// `now_ms` is a wall clock and may go back (the user sets the time, NTP corrects a fast clock). When it is
+    /// below the last event's, every deadline moves back by as much, so a reconnect, a ping, the dead-connection
+    /// check and a refused change's next try each come after the time they still had to wait, not that plus the jump.
+    /// (The engine can't tell how much real time passed between the two events: it counts as none.)
     pub fn handle(&mut self, store: &mut Store, now_ms: u64, ev: Event) -> Result<Vec<Action>, StoreError> {
+        if now_ms < self.now_ms {
+            self.clock_went_back(self.now_ms - now_ms);
+        }
         self.now_ms = now_ms;
         let mut out = Vec::new();
         match ev {
@@ -336,6 +344,20 @@ impl SyncEngine {
         }
         self.update_status(&mut out);
         Ok(out)
+    }
+
+    /// The clock went back by `back` ms: the times the engine keeps move back with it, so each wait left is as long
+    /// as before (a server's `retry_after` too). The first event never counts: the engine starts at 0.
+    fn clock_went_back(&mut self, back: u64) {
+        self.reconnect_at_ms = self.reconnect_at_ms.saturating_sub(back);
+        self.last_heard_ms = self.last_heard_ms.saturating_sub(back);
+        self.last_ping_ms = self.last_ping_ms.saturating_sub(back);
+        for (at, _) in self.retry.values_mut() {
+            // 0 means it has gone up and waits for the answer; a time stays a time (above 0) so it is still ticked for.
+            if *at > 0 {
+                *at = at.saturating_sub(back).max(1);
+            }
+        }
     }
 
     fn reset_session(&mut self) {
