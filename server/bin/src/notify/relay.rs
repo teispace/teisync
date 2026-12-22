@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
-use super::{Outcome, Push, Pusher, by_status, client, retry_after, transport};
+use super::{Outcome, Push, Pusher, TenantId, by_status, client, retry_after, transport};
 use crate::BoxError;
 
 pub(crate) struct Relay {
@@ -60,7 +60,7 @@ impl Pusher for Relay {
         })
     }
 
-    fn sender(&self, _: &str) -> &'static str {
+    fn sender(&self, _: TenantId, _: &str) -> &'static str {
         "relay"
     }
 }

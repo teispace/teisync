@@ -432,7 +432,8 @@ fn gateway_tasks<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(
     member_expiry::start(gw.clone());
     if let Some(n) = &config.notify {
         let events = gw.server.events().clone();
-        notify::start(gw.server.store().clone(), gw.clock.clone(), events, gw.inspect.clone(), n)?;
+        let tenants = config.tenant_ids()?;
+        notify::start(gw.server.store().clone(), gw.clock.clone(), events, gw.inspect.clone(), n, &tenants)?;
         // Timers armed with a channel on other nodes: this one counts the account's messages at once.
         teisync_gateway::listen_armed(gw.clone());
     }

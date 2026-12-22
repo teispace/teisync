@@ -28,7 +28,7 @@ use teisync_telemetry::{NotifyBacklog, metrics};
 use tracing::{debug, info, warn};
 
 use crate::BoxError;
-use crate::config::NotifyConfig;
+use crate::config::{NotifyConfig, RelayConfig, TenantNotify, WebPushConfig};
 
 mod apns;
 mod fcm;
@@ -88,8 +88,9 @@ pub(crate) trait Pusher: Send + Sync {
     /// Sends one push.
     fn send<'a>(&'a self, push: &'a Push<'a>) -> BoxFuture<'a, Outcome>;
 
-    /// Which sender takes pushes to `platform`, for the metrics: `apns`, `fcm`, `webpush`, `relay`, or `none`.
-    fn sender(&self, platform: &str) -> &'static str;
+    /// Which sender takes `tenant`'s pushes to `platform`, for the metrics: `apns`, `fcm`, `webpush`, `relay`, or
+    /// `none`. The kind of sender only, never whose: the same for a tenant's own adapter as for the server's.
+    fn sender(&self, tenant: TenantId, platform: &str) -> &'static str;
 }
 
 impl Push<'_> {
@@ -155,57 +156,126 @@ fn transport(e: reqwest::Error) -> Outcome {
     Outcome::Retry(format!("couldn't reach the push service: {}", e.without_url()), None)
 }
 
-/// Every way this server sends pushes: each target goes to its platform's adapter, else to the relay.
-pub(crate) struct Senders {
-    apns: Option<apns::Apns>,
-    fcm: Option<fcm::Fcm>,
-    webpush: Option<webpush::WebPush>,
-    relay: Option<relay::Relay>,
+/// One set of ways to send, the server's or a tenant's: each target goes to its platform's adapter, else to the
+/// relay. Adapters are shared, so a tenant's set holds the server's adapters for what it leaves out.
+#[derive(Clone, Default)]
+struct Senders {
+    apns: Option<Arc<apns::Apns>>,
+    fcm: Option<Arc<fcm::Fcm>>,
+    webpush: Option<Arc<webpush::WebPush>>,
+    relay: Option<Arc<relay::Relay>>,
+}
+
+/// A Web Push sender, its VAPID public key logged for the browsers to subscribe with (and `tenant`'s, when it is
+/// the tenant's own).
+fn web_push(c: &WebPushConfig, timeout: Duration, tenant: Option<TenantId>) -> Result<Arc<webpush::WebPush>, BoxError> {
+    let sender = webpush::WebPush::new(c, timeout)?;
+    if let Some(tenant) = tenant {
+        info!(
+            %tenant,
+            public_key = sender.public_key(),
+            "notify: Web Push on for a tenant; its browsers subscribe with this VAPID key"
+        );
+    } else {
+        info!(public_key = sender.public_key(), "notify: Web Push on; browsers subscribe with this VAPID key");
+    }
+    Ok(Arc::new(sender))
+}
+
+fn relay(c: &RelayConfig, timeout: Duration) -> Result<Arc<relay::Relay>, BoxError> {
+    Ok(Arc::new(relay::Relay::new(&c.url, c.secret()?, timeout)?))
 }
 
 impl Senders {
-    fn new(c: &NotifyConfig) -> Result<Self, BoxError> {
-        let timeout = Duration::from_secs(c.timeout_secs);
+    /// The server's own.
+    fn new(c: &NotifyConfig, timeout: Duration) -> Result<Self, BoxError> {
         Ok(Self {
-            apns: c.apns.as_ref().map(|a| apns::Apns::new(a, &c.placeholder, timeout)).transpose()?,
-            fcm: c.fcm.as_ref().map(|f| fcm::Fcm::new(f, timeout)).transpose()?,
-            webpush: match &c.webpush {
-                Some(w) => {
-                    let sender = webpush::WebPush::new(w, timeout)?;
-                    info!(
-                        public_key = sender.public_key(),
-                        "notify: Web Push on; browsers subscribe with this VAPID key"
-                    );
-                    Some(sender)
-                }
-                None => None,
+            apns: c.apns.as_ref().map(|a| apns::Apns::new(a, &c.placeholder, timeout).map(Arc::new)).transpose()?,
+            fcm: c.fcm.as_ref().map(|f| fcm::Fcm::new(f, timeout).map(Arc::new)).transpose()?,
+            webpush: c.webpush.as_ref().map(|w| web_push(w, timeout, None)).transpose()?,
+            relay: c.relay.as_ref().map(|r| relay(r, timeout)).transpose()?,
+        })
+    }
+
+    /// `tenant`'s: its own adapters and relay over the `server`'s. Its placeholder needs an APNs adapter of its own,
+    /// with the server's key when it gives none.
+    fn tenant(
+        server: &Self,
+        c: &NotifyConfig,
+        tenant: TenantId,
+        t: &TenantNotify,
+        timeout: Duration,
+    ) -> Result<Self, BoxError> {
+        let placeholder = t.placeholder.as_deref();
+        let apns = match (t.apns.as_ref(), placeholder) {
+            (Some(a), _) => Some(Arc::new(apns::Apns::new(a, placeholder.unwrap_or(&c.placeholder), timeout)?)),
+            (None, Some(p)) => c.apns.as_ref().map(|a| apns::Apns::new(a, p, timeout).map(Arc::new)).transpose()?,
+            (None, None) => server.apns.clone(),
+        };
+        Ok(Self {
+            apns,
+            fcm: match &t.fcm {
+                Some(f) => Some(Arc::new(fcm::Fcm::new(f, timeout)?)),
+                None => server.fcm.clone(),
             },
-            relay: c.relay.as_ref().map(|r| relay::Relay::new(&r.url, r.secret()?, timeout)).transpose()?,
+            webpush: match &t.webpush {
+                Some(w) => Some(web_push(w, timeout, Some(tenant))?),
+                None => server.webpush.clone(),
+            },
+            relay: match &t.relay {
+                Some(r) => Some(relay(r, timeout)?),
+                None => server.relay.clone(),
+            },
         })
     }
 
     fn pick(&self, platform: &str) -> Option<&dyn Pusher> {
         let native: Option<&dyn Pusher> = match platform {
-            "apns" | "apns_sandbox" => self.apns.as_ref().map(|a| a as &dyn Pusher),
-            "fcm" => self.fcm.as_ref().map(|f| f as &dyn Pusher),
-            "webpush" => self.webpush.as_ref().map(|w| w as &dyn Pusher),
+            "apns" | "apns_sandbox" => self.apns.as_deref().map(|a| a as &dyn Pusher),
+            "fcm" => self.fcm.as_deref().map(|f| f as &dyn Pusher),
+            "webpush" => self.webpush.as_deref().map(|w| w as &dyn Pusher),
             _ => None,
         };
-        native.or_else(|| self.relay.as_ref().map(|r| r as &dyn Pusher))
+        native.or_else(|| self.relay.as_deref().map(|r| r as &dyn Pusher))
     }
 }
 
-impl Pusher for Senders {
+/// Every way this server sends pushes: a tenant's own senders (`[[notify.tenant]]`), else the server's.
+pub(crate) struct Tenants {
+    server: Senders,
+    own: HashMap<TenantId, Senders>,
+}
+
+impl Tenants {
+    /// The senders of the server and of each tenant with its own; `tenants` are the configured tenants.
+    fn new(c: &NotifyConfig, tenants: &[TenantId]) -> Result<Self, BoxError> {
+        let timeout = Duration::from_secs(c.timeout_secs);
+        let server = Senders::new(c, timeout)?;
+        let mut own = HashMap::new();
+        for (id, t) in c.tenants(tenants)? {
+            let senders = Senders::tenant(&server, c, id, t, timeout)
+                .map_err(|e| -> BoxError { format!("notify.tenant {id}: {e}").into() })?;
+            own.insert(id, senders);
+        }
+        Ok(Self { server, own })
+    }
+
+    fn of(&self, tenant: TenantId) -> &Senders {
+        self.own.get(&tenant).unwrap_or(&self.server)
+    }
+}
+
+impl Pusher for Tenants {
     fn send<'a>(&'a self, push: &'a Push<'a>) -> BoxFuture<'a, Outcome> {
-        if let Some(p) = self.pick(&push.target.platform) {
+        if let Some(p) = self.of(push.tenant).pick(&push.target.platform) {
             return p.send(push);
         }
         let why = format!("no way to send to {} is configured", push.target.platform);
         Box::pin(async move { Outcome::Failed(why) })
     }
 
-    fn sender(&self, platform: &str) -> &'static str {
-        self.pick(platform).map_or("none", |p| p.sender(platform))
+    fn sender(&self, tenant: TenantId, platform: &str) -> &'static str {
+        self.of(tenant).pick(platform).map_or("none", |p| p.sender(tenant, platform))
     }
 }
 
@@ -275,8 +345,9 @@ pub(crate) fn start<S: SyncStore>(
     events: Arc<Events>,
     inspect: Arc<teisync_gateway::Inspect>,
     config: &NotifyConfig,
+    tenants: &[TenantId],
 ) -> Result<tokio::task::JoinHandle<()>, BoxError> {
-    let pusher: Arc<dyn Pusher> = Arc::new(Senders::new(config)?);
+    let pusher: Arc<dyn Pusher> = Arc::new(Tenants::new(config, tenants)?);
     let s = Settings { poll: Duration::from_millis(config.poll_ms), max_attempts: config.max_attempts };
     let w = Arc::new(Worker { store, clock, pusher, events, s, woken: Mutex::new(HashMap::new()), inspect });
     Ok(tokio::spawn(w.run()))
@@ -392,7 +463,7 @@ impl<S: SyncStore> Worker<S> {
         let mut failed: Vec<&'static str> = Vec::new();
         let mut pending: HashSet<(AccountId, String)> = HashSet::new();
         for (account, target, outcome, took) in results {
-            let sender = self.pusher.sender(&target.platform);
+            let sender = self.pusher.sender(tenant, &target.platform);
             metrics().notify_push(sender, class, outcome.label(), took);
             // The outcome's word only: a reason may echo the service's reply.
             self.inspect.push_result(tenant, account, target.device, &target.id, &target.platform, outcome.label());
@@ -587,6 +658,68 @@ mod tests {
         unreported[1].reported = false;
         settle_no_targets(&mut unreported);
         assert!(!unreported[1].reported, "only once no_targets went out");
+    }
+
+    /// Whether `a` and `b` are the same adapter, or both absent.
+    fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn a_tenant_uses_its_own_senders_and_the_servers_for_the_rest() {
+        let (a, b, c) = (TenantId::from_bytes([1; 16]), TenantId::from_bytes([2; 16]), TenantId::from_bytes([3; 16]));
+        let key = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/push/apns-test.p8");
+        let config: NotifyConfig = toml::from_str(&format!(
+            r#"
+            [apns]
+            team_id = "ABCDE12345"
+            key_id = "KEY1234567"
+            key_file = "{key}"
+            [relay]
+            url = "https://api.example.com/push"
+            secret = "the-servers-relay-secret"
+            [[tenant]]
+            id = "{a}"
+            [tenant.relay]
+            url = "https://a.example.com/push"
+            secret = "tenant-a-relay-secret"
+            [[tenant]]
+            id = "{b}"
+            placeholder = "Something happened"
+            "#
+        ))
+        .unwrap();
+        let t = Tenants::new(&config, &[a, b, c]).unwrap();
+        let (server, own_a, own_b) = (&t.server, t.of(a), t.of(b));
+        assert!(!same(own_a.relay.as_ref(), server.relay.as_ref()), "A's own relay");
+        assert!(same(own_a.apns.as_ref(), server.apns.as_ref()), "the server's APNs for A");
+        assert!(own_a.fcm.is_none() && own_a.webpush.is_none());
+        assert!(same(own_b.relay.as_ref(), server.relay.as_ref()), "the server's relay for B");
+        assert!(own_b.apns.is_some() && !same(own_b.apns.as_ref(), server.apns.as_ref()), "B's text needs its own");
+        assert!(std::ptr::eq(t.of(c), server), "C has no entry");
+        // The metrics name the kind of sender, whoever's it is.
+        for tenant in [a, b, c] {
+            assert_eq!(t.sender(tenant, "apns_sandbox"), "apns");
+            assert_eq!(t.sender(tenant, "fcm"), "relay");
+            assert_eq!(t.sender(tenant, "webpush"), "relay");
+        }
+        assert!(Tenants::new(&config, &[a, c]).is_err(), "B isn't a configured tenant");
+    }
+
+    #[test]
+    fn a_tenant_may_have_a_way_the_server_lacks() {
+        let a = TenantId::from_bytes([1; 16]);
+        let config: NotifyConfig = toml::from_str(&format!(
+            "[[tenant]]\nid = \"{a}\"\n[tenant.relay]\nurl = \"https://a.example.com/push\"\nsecret = \"tenant-a-relay-secret\"\n"
+        ))
+        .unwrap();
+        let t = Tenants::new(&config, &[a]).unwrap();
+        assert_eq!(t.sender(a, "fcm"), "relay");
+        assert_eq!(t.sender(TenantId::from_bytes([2; 16]), "fcm"), "none", "nothing for the others");
     }
 
     #[test]
