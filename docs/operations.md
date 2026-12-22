@@ -71,8 +71,9 @@ curl -fsS https://<TEISYNC_DOMAIN>/readyz
   create the bucket first; path-style requests are the default, as MinIO wants. `AWS_ALLOW_HTTP=true` is only for a
   plain-`http` endpoint, which phones should never see. Devices upload through S3 POST policies (`upload = "post"`,
   the default), so the bucket itself refuses an object past a blob field's `max_bytes` or of another type; Cloudflare
-  R2 has no POST policies: set `upload = "put"` there, and the server's commit check alone holds the limits (a
-  refused file's objects are deleted at once).
+  R2 has no POST policies, so an R2 endpoint (`*.r2.cloudflarestorage.com`) gets presigned PUTs (`upload = "put"`)
+  by default, and the server's commit check alone holds the limits there (stored bytes no field could take are
+  deleted at that commit). Devices on an SDK older than upload policies get PUTs too.
 - **Valkey** carries pub/sub between nodes and holds nothing durable, so it has no volume. One node can leave out
   `TEISYNC_BUS_URL` (and Valkey); keeping it means a second node needs no configuration change.
 - **Postgres** is tuned in the compose file for the R1 machine ([R1 on one machine](#r1-on-one-machine)); set up its

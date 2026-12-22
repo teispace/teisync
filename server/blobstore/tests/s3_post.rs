@@ -184,7 +184,25 @@ async fn post_policies_bind_the_key_size_and_type() {
     assert_eq!(send(&chunk.url, &chunk.fields, b"abcd").await.0, 400);
     assert_eq!(send(&chunk.url, &chunk.fields, b"abc").await.0, 204);
 
-    // A store without POST policies gets a presigned PUT, told the type it can't enforce.
+    // A device too old to send forms gets a presigned PUT, told the type it can't enforce.
+    let old = PutLimits { form: false, ..PutLimits::typed(10, "image/png") };
+    let p = store.presign_put(key, old, ttl).await.unwrap();
+    assert_eq!((p.method, p.headers), ("PUT", vec![("content-type".to_owned(), "image/png".to_owned())]));
+
+    // R2 has no POST policies: PUTs, by default, for its endpoints.
+    let r2 = S3BlobStore::from_builder(
+        AmazonS3Builder::new()
+            .with_bucket_name("files")
+            .with_region("auto")
+            .with_endpoint("https://account.r2.cloudflarestorage.com")
+            .with_access_key_id("AKIDTEST")
+            .with_secret_access_key(SECRET),
+    )
+    .unwrap();
+    assert_eq!(r2.upload(), teisync_blobstore::S3Upload::Put);
+    assert_eq!(store.upload(), teisync_blobstore::S3Upload::Post);
+
+    // A store set to PUTs gets a presigned PUT, told the type it can't enforce.
     let put = S3BlobStore::from_builder(
         AmazonS3Builder::new()
             .with_bucket_name("files")

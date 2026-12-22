@@ -42,9 +42,11 @@ impl FilePolicy {
         self.max_bytes.is_none() && self.types.is_empty()
     }
 
-    /// Whether `media_type` is one the policy takes (always, when it names no types).
+    /// Whether `media_type` is one the policy takes: always, when it names no types; else a well-formed media type
+    /// ([`valid_media_type`]) that one of them matches.
     pub fn takes_type(&self, media_type: &str) -> bool {
-        self.types.is_empty() || self.types.iter().any(|p| media_type_matches(p, media_type))
+        self.types.is_empty()
+            || (valid_media_type(media_type) && self.types.iter().any(|p| media_type_matches(p, media_type)))
     }
 
     /// Why a file of `size` bytes and `media_type` can't go in the field, or `Ok` when it can.
@@ -69,9 +71,9 @@ impl Field {
 }
 
 impl Schema {
-    /// The blob field `collection.field`, live (not retired or local).
+    /// The blob field `collection.field` (by its name or an alias), live (not retired or local).
     pub fn blob_field(&self, collection: &str, field: &str) -> Option<&Field> {
-        self.collection(collection)?.fields.get(field).filter(|f| f.ty == FieldType::Blob && !f.retired && !f.local)
+        self.collection(collection)?.field_named(field).filter(|f| f.ty == FieldType::Blob && !f.retired && !f.local)
     }
 
     /// The loosest policy among the schema's live blob fields: what an upload that names no field gets, so leaving
@@ -154,6 +156,9 @@ mod tests {
         assert!(!media_type_matches("image/*", "video/mp4"));
         assert!(!media_type_matches("image/*", "image"));
         assert!(!media_type_matches("image/*", "imagex/png"));
+        // A policy takes only well-formed types, so what the device accepts is what it can send.
+        let p = FilePolicy { max_bytes: None, types: vec!["image/*".into()] };
+        assert!(p.takes_type("image/png") && !p.takes_type("image/png ") && !p.takes_type("image/png; n=\u{e9}"));
     }
 
     #[test]
@@ -197,6 +202,17 @@ fields = { photo = { tag = 1, type = "blob", max_bytes = 100, types = ["image/*"
         assert_eq!(p.types, vec!["video/mp4".to_owned(), "image/*".to_owned()]);
         assert_eq!(s.blob_field("post", "photo").map(Field::file_policy).and_then(|p| p.max_bytes), Some(100));
         assert!(s.blob_field("post", "nope").is_none());
+        let renamed = Schema::from_toml(
+            r#"
+version = 1
+[collections.post]
+id = 1
+fields = { image = { tag = 1, type = "blob", max_bytes = 100, aliases = ["photo"] }, old = { tag = 2, type = "blob", retired = true } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(renamed.blob_field("post", "photo").map(|f| f.name.as_str()), Some("image"), "an alias");
+        assert!(renamed.blob_field("post", "old").is_none(), "retired");
         let open = Schema::from_toml(
             r#"
 version = 1

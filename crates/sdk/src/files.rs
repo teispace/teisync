@@ -358,7 +358,8 @@ impl Files {
             let blob = teisync_blobs::inline(bytes.to_vec(), media_type, name).map_err(invalid)?;
             return Ok(Value::Blob(blob.to_bytes().map_err(invalid)?));
         }
-        self.attach_reader(space, bytes, mode, media_type, name, field_name(field))
+        let up = Policy::for_upload(field, &policy);
+        self.attach_reader(space, bytes, mode, media_type, name, &up)
     }
 
     /// Stages the file at `path` without holding it in memory (chunk by chunk) and queues the upload; `field` as
@@ -377,14 +378,16 @@ impl Files {
         let size = std::fs::metadata(path).map_err(invalid)?.len();
         policy.check(size, media_type).map_err(Error::File)?;
         if mode == FileMode::Inline {
-            return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name, None);
+            return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name, field);
         }
         let file = std::io::BufReader::new(std::fs::File::open(path).map_err(invalid)?);
-        self.attach_reader(space, file, mode, media_type, name, field_name(field))
+        let up = Policy::for_upload(field, &policy);
+        self.attach_reader(space, file, mode, media_type, name, &up)
     }
 
-    /// Stages what `reader` yields, object by object, and queues the upload (none for a local space). `field`
-    /// (`collection.field`) goes with the upload, for the server's policy check.
+    /// Stages what `reader` yields, object by object, and queues the upload (none for a local space). The file is
+    /// checked against `policy` once its size is known (a reader's isn't before); the field and media type go
+    /// with the upload as `policy` says.
     pub(crate) fn attach_reader<R: Read>(
         &self,
         space: SpaceId,
@@ -392,7 +395,7 @@ impl Files {
         mode: FileMode,
         media_type: &str,
         name: Option<String>,
-        field: Option<String>,
+        policy: &Policy,
     ) -> Result<Value, Error> {
         let (blob, objects, dir) = match mode {
             FileMode::Inline => return Err(invalid("inline files are attached from bytes")),
@@ -450,15 +453,22 @@ impl Files {
                 }
             }
         };
+        if let Err(e) = policy.policy.check(blob.size, media_type) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(Error::File(e));
+        }
+        // The server learns a sealed file's media type only when a policy needs it, and never one it can't read
+        // (which would fail the upload for good).
+        let send_type = mode == FileMode::Direct || !policy.policy.types.is_empty();
         let up = NewUpload {
             blob: *blob.blob_id.as_bytes(),
             space,
             size: blob.size,
             objects,
             staged: dir.to_string_lossy().into_owned(),
-            field,
-            // One the server can't read would fail the upload for good: such a file goes without it.
-            media_type: teisync_schema::files::valid_media_type(media_type).then(|| media_type.to_owned()),
+            field: policy.field.clone(),
+            media_type: (send_type && teisync_schema::files::valid_media_type(media_type))
+                .then(|| media_type.to_owned()),
         };
         {
             // A local space's file stays staged on this device: no server knows the space.
@@ -578,7 +588,10 @@ impl Files {
         };
         for group in u.new.objects.chunks(TRANSFER_BATCH) {
             let objects = serde_json::to_value(group).map_err(|e| Fail::Never(e.to_string()))?;
-            let batch = serde_json::json!({ "operation": "upload", "space": space, "blob": blob, "objects": objects });
+            // `forms`: this device sends S3 POST policy forms.
+            let batch = serde_json::json!({
+                "operation": "upload", "space": space, "blob": blob, "objects": objects, "forms": true,
+            });
             let out: BatchOut = self
                 .post("/v1/files/batch", &policy(batch))
                 .await?
@@ -1014,9 +1027,21 @@ impl<R: Read, W: Write> Read for Tee<R, W> {
     }
 }
 
-/// `collection.field`, as the files API names a blob field.
-fn field_name(field: Option<(&str, &str)>) -> Option<String> {
-    field.map(|(c, f)| format!("{c}.{f}"))
+/// The upload policy a staged file is checked against, and the field its upload names.
+#[derive(Debug, Default)]
+pub(crate) struct Policy {
+    /// What the file may be.
+    pub(crate) policy: FilePolicy,
+    /// `collection.field`, named to the server only when the field has a policy of its own: a field without one
+    /// gets nothing more by name than the loosest policy, and the name stays off the server.
+    pub(crate) field: Option<String>,
+}
+
+impl Policy {
+    fn for_upload(field: Option<(&str, &str)>, policy: &FilePolicy) -> Self {
+        let field = field.filter(|_| !policy.is_open()).map(|(c, f)| format!("{c}.{f}"));
+        Self { policy: policy.clone(), field }
+    }
 }
 
 /// A `multipart/form-data` body for an S3 POST policy upload: the policy's fields in order, then the file as the

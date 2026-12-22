@@ -419,34 +419,39 @@ doc = { tag = 2, type = "blob", max_bytes = 100 }
     let photo = r#","field":"post.photo","media_type":"image/png""#;
     let kind = |body: &[u8]| serde_json::from_slice::<serde_json::Value>(body).unwrap()["kind"].clone();
 
-    // Refused before any URL: too large, another type, no type, a field that isn't one, a bad media type.
+    // Refused before any URL: too large, another type, a bad media type.
     let (st, body) = http(&addr, "POST", &batch, Some(&w), up(1, 11, photo).as_bytes()).await;
     assert_eq!((st, kind(&body)), (413, "too_large".into()));
     let text = r#","field":"post.photo","media_type":"text/plain""#;
     assert_eq!(http(&addr, "POST", &batch, Some(&w), up(1, 5, text).as_bytes()).await.0, 415);
-    let untyped = r#","field":"post.photo""#;
-    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(1, 5, untyped).as_bytes()).await.0, 415);
-    let nope = r#","field":"post.nope","media_type":"image/png""#;
-    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(1, 5, nope).as_bytes()).await.0, 400);
     let bad = r#","field":"post.photo","media_type":"image/png\r\nx: y""#;
     assert_eq!(http(&addr, "POST", &batch, Some(&w), up(1, 5, bad).as_bytes()).await.0, 400);
+    // A field this schema doesn't have (retired, or an app's typo) gets the loosest policy, never a refusal for good.
+    let nope = r#","field":"post.nope","media_type":"image/png""#;
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(9, 100, nope).as_bytes()).await.0, 200);
+    assert_eq!(http(&addr, "POST", &batch, Some(&w), up(9, 101, nope).as_bytes()).await.0, 413);
+    // No declared type (a device's upload queued before it named types): stored as bytes, never as another type.
+    let untyped = r#","field":"post.photo""#;
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), up(8, 5, untyped).as_bytes()).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["objects"][0]["action"]["headers"], serde_json::json!([["content-type", "application/octet-stream"]]));
 
     // Within the policy: the URL holds the size and the type, and the store enforces both.
     let (st, body) = http(&addr, "POST", &batch, Some(&w), up(1, 5, photo).as_bytes()).await;
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let action = &v["objects"][0]["action"];
+    assert_eq!(action["method"], "PUT");
     assert_eq!(action["headers"], serde_json::json!([["content-type", "image/png"]]));
     let put = action["url"].as_str().unwrap().to_owned();
     assert_eq!(http_typed(&addr, "PUT", &put, None, "text/html", b"<b>!</b>").await.0, 415);
     assert_eq!(http_typed(&addr, "PUT", &put, None, "image/png", b"png!!!").await.0, 413);
     assert_eq!(http_typed(&addr, "PUT", &put, None, "image/png", b"png!!").await.0, 200);
-    // A commit that declares more than the field takes is refused too.
+    // A commit that declares more than the field takes, or another type, is refused too; the bytes stay for the
+    // device's own commit (a request's word never deletes them).
     assert_eq!(http(&addr, "POST", &commit, Some(&w), done(1, 11, photo).as_bytes()).await.0, 413);
-    assert_eq!(http(&addr, "POST", &commit, Some(&w), done(1, 5, photo).as_bytes()).await.0, 409, "and its bytes went");
-    assert_eq!(http_typed(&addr, "PUT", &put, None, "image/png", b"png!!").await.0, 200);
     assert_eq!(http(&addr, "POST", &commit, Some(&w), done(1, 5, text).as_bytes()).await.0, 415);
-    assert_eq!(http_typed(&addr, "PUT", &put, None, "image/png", b"png!!").await.0, 200);
     assert_eq!(http(&addr, "POST", &commit, Some(&w), done(1, 5, photo).as_bytes()).await.0, 204);
 
     // Naming no field gets the loosest policy (`doc`: 100 bytes, any type), never more.
@@ -456,10 +461,25 @@ doc = { tag = 2, type = "blob", max_bytes = 100 }
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let put = v["objects"][0]["action"]["url"].as_str().unwrap().to_owned();
     assert_eq!(http(&addr, "PUT", &put, None, &[7; 50]).await.0, 200);
-    // A commit for the photo field then finds 50 stored bytes, whatever it declares: refused, and the bytes go.
+    // A commit for the photo field finds 50 stored bytes, whatever it declares: refused. Another field takes 50
+    // bytes, so they stay (another writer can't delete a device's upload by naming a stricter field).
     assert_eq!(http(&addr, "POST", &commit, Some(&w), done(2, 5, photo).as_bytes()).await.0, 413);
     let key = format!("{}/b/{}/d", hex(tenant.as_bytes()), hex(&[2; 16]));
+    assert_eq!(blobs.head(&key).await.unwrap(), Some(50));
+    // Bytes no field could take (a store that doesn't bind sizes, such as presigned PUTs on R2) go at once.
+    let key = format!("{}/b/{}/d", hex(tenant.as_bytes()), hex(&[4; 16]));
+    let path = dir.join("objects").join(&key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, [0u8; 101]).unwrap();
+    assert_eq!(http(&addr, "POST", &commit, Some(&w), done(4, 5, "").as_bytes()).await.0, 413);
     assert_eq!(blobs.head(&key).await.unwrap(), None);
+
+    // A device that sends forms gets the same limits; the fs store has no forms and answers a signed PUT.
+    let forms = r#","field":"post.photo","media_type":"image/png","forms":true"#;
+    let (st, body) = http(&addr, "POST", &batch, Some(&w), up(5, 5, forms).as_bytes()).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&body));
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["objects"][0]["action"]["method"], "PUT");
 
     // Sealed objects: the chunks and manifest of a file over the field's limit are refused up front.
     let sealed = format!(

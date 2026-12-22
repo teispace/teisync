@@ -5,7 +5,7 @@
 //!   For single-node deployments, development and tests.
 //! - `S3BlobStore` (feature `s3`): AWS S3, Cloudflare R2, MinIO and other S3-compatible stores. Uploads go through
 //!   S3 POST policies (`content-length-range` and `Content-Type` conditions), or presigned PUTs for stores
-//!   without them (R2), where only the files API's commit check holds the limits.
+//!   without them (R2) and devices that can't send forms, where only the files API's commit check holds the limits.
 //!
 //! Keys come from `teisync_blobs::object_key` (`{tenant}/b/{blob}/c|m|v|d/…`) and are checked by [`check_key`].
 
@@ -48,17 +48,19 @@ pub struct PutLimits<'a> {
     pub max_bytes: u64,
     /// The `Content-Type` the upload must carry, when set (the device is told to send it).
     pub content_type: Option<&'a str>,
+    /// The device can send a `POST` form ([`Presigned::fields`]); devices that can't get a `PUT`.
+    pub form: bool,
 }
 
 impl<'a> PutLimits<'a> {
-    /// At most `max_bytes`, of any type.
+    /// At most `max_bytes`, of any type, for a device that sends forms.
     pub const fn bytes(max_bytes: u64) -> Self {
-        Self { max_bytes, content_type: None }
+        Self { max_bytes, content_type: None, form: true }
     }
 
-    /// At most `max_bytes` of `content_type`.
+    /// At most `max_bytes` of `content_type`, for a device that sends forms.
     pub const fn typed(max_bytes: u64, content_type: &'a str) -> Self {
-        Self { max_bytes, content_type: Some(content_type) }
+        Self { max_bytes, content_type: Some(content_type), form: true }
     }
 }
 

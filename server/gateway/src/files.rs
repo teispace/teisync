@@ -18,9 +18,13 @@
 //! **Upload policies.** A request may name the blob field the file is for (`field`, `collection.field`) and its
 //! media type (`media_type`). The field's `max_bytes` and `types` (design §9) then bound it: an upload request
 //! past them is refused before any URL is made, the URLs carry the size and `Content-Type` for the store to
-//! enforce (an S3 POST policy, the `fs` store's signed PUT), and the commit checks the declared size, the type and
-//! the bytes actually stored, deleting a refused file's objects. A request that names no field gets the loosest
-//! policy among the schema's blob fields, so leaving it out gets past no field's limits.
+//! enforce (an S3 POST policy for devices that send forms, `forms`; the `fs` store's signed PUT), and the commit
+//! checks the declared size and type and the bytes actually stored. A request that names no field, or one this
+//! schema has no live blob field for (retired, or from an older app), gets the loosest policy among the schema's
+//! blob fields, so leaving it out gets past no field's limits. `types` bind the type a device declares; a direct
+//! file declared with none is stored as `application/octet-stream` under a typed policy. Objects that no field
+//! could take are deleted at the refused commit; others stay for their own commit (another device's upload of the
+//! same file) or the upload expiry.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -149,6 +153,9 @@ struct BatchIn {
     /// The file's media type (uploads): checked against the field's `types`, and a direct object's `Content-Type`.
     #[serde(default)]
     media_type: Option<String>,
+    /// The device sends `POST` forms (S3 POST policies); without it, it gets `PUT` URLs.
+    #[serde(default)]
+    forms: bool,
 }
 
 #[derive(Deserialize)]
@@ -231,12 +238,14 @@ const fn stored_bound(max: u64) -> u64 {
     max.saturating_add(max / 256).saturating_add(64 << 10)
 }
 
-/// The `Content-Type` an object's upload must carry: a direct file's media type, when the device names it, and
-/// `application/octet-stream` for sealed objects.
-fn object_type<'a>(o: &ObjectIn, media_type: Option<&'a str>) -> Option<&'a str> {
+/// The `Content-Type` an object's upload must carry: a direct file's media type, when the device names it (else
+/// `application/octet-stream` under a policy with types, none otherwise), and `application/octet-stream` for
+/// sealed objects.
+fn object_type<'a>(o: &ObjectIn, media_type: Option<&'a str>, typed: bool) -> Option<&'a str> {
+    const BYTES: &str = "application/octet-stream";
     match o.kind.as_str() {
-        "d" => media_type,
-        "c" | "m" => Some("application/octet-stream"),
+        "d" => media_type.or(typed.then_some(BYTES)),
+        "c" | "m" => Some(BYTES),
         _ => None,
     }
 }
@@ -254,16 +263,22 @@ fn refused(r: &FileRefusal) -> Response {
 }
 
 impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
-    /// The upload policy of `field` (`collection.field`), or the loosest one when the request names none; open
-    /// without a schema. `400` for a field that isn't a live blob field, or a media type that isn't one.
+    /// The upload policy of `field` (`collection.field`, by name or alias), or the loosest one when the request
+    /// names none or a field this schema has no live blob field for (an upload queued before a field was retired
+    /// must not fail for good); open without a schema. `400` for a media type that isn't one.
     fn upload_policy(&self, field: Option<&str>, media_type: Option<&str>) -> Result<FieldPolicy, Response> {
         if media_type.is_some_and(|t| !teisync_schema::files::valid_media_type(t)) {
             return Err(fail(StatusCode::BAD_REQUEST, "bad media type"));
         }
         let Some(schema) = &self.schema else { return Ok(FieldPolicy::default()) };
-        let Some(field) = field else { return Ok(schema.loosest_file_policy()) };
-        let found = field.split_once('.').and_then(|(c, f)| schema.blob_field(c, f));
-        found.map(teisync_schema::Field::file_policy).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "no such blob field"))
+        let found = field.and_then(|f| f.split_once('.')).and_then(|(c, f)| schema.blob_field(c, f));
+        Ok(found.map_or_else(|| schema.loosest_file_policy(), teisync_schema::Field::file_policy))
+    }
+
+    /// Whether objects of these sizes fit no field of the schema: they can never be committed.
+    fn fits_no_field(&self, direct: u64, sealed: u64) -> bool {
+        let loosest = self.schema.as_ref().map(|s| s.loosest_file_policy()).unwrap_or_default();
+        loosest.max_bytes.is_some_and(|max| direct > max || sealed > stored_bound(max))
     }
 
     /// The space `p` adds files to. One that takes no writes now answers 503: its status can change back, so the
@@ -358,17 +373,17 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
             .map_err(|e| fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), &e.to_string()))
     }
 
-    /// Answers a commit refused by the upload policy with `r`, deleting the file's objects when no space holds the
-    /// file (a refused file never stays; one already held came in under its own policy and stays).
-    async fn refuse_file(&self, p: &Principal, blob: BlobId, r: Response) -> Response {
+    /// Deletes the objects of a file no field could take, unless a space holds it (it came in under its own
+    /// policy). Only stored bytes decide, never what a request declares, so no writer can delete another device's
+    /// upload by committing it under a stricter field.
+    async fn drop_unfit(&self, p: &Principal, blob: BlobId) {
         if let Ok(h) = self.store.blob_holders(p.tenant, *blob.as_bytes()).await
             && h.is_empty()
             && let Err(e) = self.blobs.delete_prefix(&blob_prefix(p.tenant, blob)).await
         {
             // The upload expiry collects them later.
-            tracing::warn!(error = %e, "a refused file's objects weren't deleted");
+            tracing::warn!(error = %e, "an oversized file's objects weren't deleted");
         }
-        r
     }
 
     async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
@@ -439,10 +454,10 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             Ok(p) => p,
             Err(r) => return r,
         };
-        if !policy.types.is_empty() && !body.media_type.as_deref().is_some_and(|t| policy.takes_type(t)) {
-            let r =
-                FileRefusal::Type { media_type: body.media_type.unwrap_or_default(), allowed: policy.types.join(", ") };
-            return refused(&r);
+        if let Some(t) = body.media_type.as_deref()
+            && !policy.takes_type(t)
+        {
+            return refused(&FileRefusal::Type { media_type: t.to_owned(), allowed: policy.types.join(", ") });
         }
         // Refused before any bytes move; the commit checks again.
         let bytes = body.objects.iter().fold(0u64, |n, o| n.saturating_add(o.size));
@@ -476,7 +491,8 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             if o.size > max {
                 return too_large("object too large");
             }
-            let limits = PutLimits { max_bytes: o.size, content_type: object_type(o, body.media_type.as_deref()) };
+            let content_type = object_type(o, body.media_type.as_deref(), !policy.types.is_empty());
+            let limits = PutLimits { max_bytes: o.size, content_type, form: body.forms };
             match f.blobs.head(&key).await {
                 Ok(Some(_)) => None,
                 Ok(None) => f.blobs.presign_put(&key, limits, ttl).await.ok(),
@@ -537,10 +553,14 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         Ok(p) => p,
         Err(r) => return r,
     };
-    // No media type passes only a policy that names no types.
-    let media_type = body.media_type.as_deref().unwrap_or(if policy.types.is_empty() { "" } else { "-" });
-    if let Err(r) = policy.check(body.size, media_type) {
-        return f.refuse_file(&p, blob, refused(&r)).await;
+    // A declared type must be one the field takes; none declared stores a direct file as bytes (`object_type`).
+    let undeclared = FieldPolicy { types: Vec::new(), ..policy.clone() };
+    let check = match body.media_type.as_deref() {
+        Some(t) => policy.check(body.size, t),
+        None => undeclared.check(body.size, ""),
+    };
+    if let Err(r) = check {
+        return refused(&r);
     }
     if let Err(r) = f.within_quota(&p, space, blob, body.size).await {
         return r;
@@ -561,7 +581,10 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     }
     // What the store holds, whatever the device declared: the limit for stores that can't hold an upload to it.
     if policy.max_bytes.is_some_and(|max| direct > max || sealed > stored_bound(max)) {
-        return f.refuse_file(&p, blob, too_large("the stored file is larger than the field allows")).await;
+        if f.fits_no_field(direct, sealed) {
+            f.drop_unfit(&p, blob).await;
+        }
+        return too_large("the stored file is larger than the field allows");
     }
     let id = *blob.as_bytes();
     let events = match f.file_events(FileEvent::Added, p.tenant, space, actor(&p), &id, body.size).await {

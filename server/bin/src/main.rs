@@ -432,14 +432,16 @@ async fn serve<S: SyncStore, B: Bus>(
             info!(dir = %dir.display(), "files on the local disk");
         }
         Some(config::Files::S3 { bucket, upload }) => {
-            let upload = match upload {
-                config::S3UploadConfig::Post => S3Upload::Post,
-                config::S3UploadConfig::Put => S3Upload::Put,
-            };
-            let s3 = Arc::new(S3BlobStore::from_env(bucket)?.with_upload(upload));
+            let mut s3 = S3BlobStore::from_env(bucket)?;
+            match upload {
+                Some(config::S3UploadConfig::Post) => s3 = s3.with_upload(S3Upload::Post),
+                Some(config::S3UploadConfig::Put) => s3 = s3.with_upload(S3Upload::Put),
+                None => {}
+            }
+            info!(bucket, upload = ?s3.upload(), "files in S3");
+            let s3 = Arc::new(s3);
             app = app.merge(files_api(&store, &auth, &s3, &clock, &gw, &config.file_policy)?);
             blob_store = Some(s3);
-            info!(bucket, "files in S3");
         }
         None => info!("files API off (no [files])"),
     }

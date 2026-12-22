@@ -3,8 +3,8 @@
 //! Uploads are S3 POST policies by default ([`S3Upload::Post`]): the device sends a `multipart/form-data` form
 //! whose signed policy holds the object's key, a `content-length-range` and, when the files API names one, the
 //! `Content-Type`, so the store itself refuses a larger object or another type. Stores without POST policies
-//! (Cloudflare R2) take presigned PUTs ([`S3Upload::Put`]), which bind neither; the files API's commit check is
-//! then the only limit.
+//! (Cloudflare R2: the default for an `r2.cloudflarestorage.com` endpoint) take presigned PUTs ([`S3Upload::Put`]),
+//! which bind neither, as do devices too old to send forms; the files API's commit check is then the only limit.
 
 use std::time::Duration;
 
@@ -47,15 +47,23 @@ impl S3BlobStore {
         Self::from_builder(AmazonS3Builder::from_env().with_bucket_name(bucket))
     }
 
-    /// A store from a configured builder.
+    /// A store from a configured builder. Uploads are POST policies, or PUTs on a Cloudflare R2 endpoint, which
+    /// has no POST policies.
     pub fn from_builder(b: AmazonS3Builder) -> Result<Self, BlobStoreError> {
         let bucket = b.get_config_value(&AmazonS3ConfigKey::Bucket).unwrap_or_default();
         // object_store's own default.
         let region = b.get_config_value(&AmazonS3ConfigKey::Region).unwrap_or_else(|| "us-east-1".to_owned());
-        Ok(Self { s3: b.build().map_err(backend)?, bucket, region, upload: S3Upload::default() })
+        let r2 = b.get_config_value(&AmazonS3ConfigKey::Endpoint).is_some_and(|e| is_r2(&e));
+        let upload = if r2 { S3Upload::Put } else { S3Upload::Post };
+        Ok(Self { s3: b.build().map_err(backend)?, bucket, region, upload })
     }
 
-    /// Uploads through `upload` instead of POST policies.
+    /// How devices upload (POST policies, or PUTs on R2).
+    pub const fn upload(&self) -> S3Upload {
+        self.upload
+    }
+
+    /// Uploads through `upload` instead of the default.
     #[must_use]
     pub const fn with_upload(mut self, upload: S3Upload) -> Self {
         self.upload = upload;
@@ -111,8 +119,8 @@ impl S3BlobStore {
 impl BlobStore for S3BlobStore {
     async fn presign_put(&self, key: &str, limits: PutLimits<'_>, ttl: Duration) -> Result<Presigned, BlobStoreError> {
         match self.upload {
-            S3Upload::Post => self.post(key, limits, ttl).await,
-            S3Upload::Put => {
+            S3Upload::Post if limits.form => self.post(key, limits, ttl).await,
+            _ => {
                 let mut p = self.sign("PUT", key, ttl).await?;
                 // Not signed, so not enforced; it sets the object's type.
                 if let Some(t) = limits.content_type {
@@ -244,6 +252,13 @@ impl PostForm<'_> {
     }
 }
 
+/// Whether `endpoint` is Cloudflare R2's (`https://<account>.r2.cloudflarestorage.com`, or a jurisdiction's
+/// `<account>.eu.r2.cloudflarestorage.com`).
+fn is_r2(endpoint: &str) -> bool {
+    let host = endpoint.split("://").nth(1).unwrap_or(endpoint).split(['/', ':']).next().unwrap_or("");
+    host.to_ascii_lowercase().ends_with(".r2.cloudflarestorage.com")
+}
+
 fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     // HMAC takes a key of any length.
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
@@ -308,6 +323,15 @@ mod tests {
         // 2024-02-29 12:34:56 UTC.
         assert_eq!(amz_date(1_709_210_096_000), ("20240229".into(), "20240229T123456Z".into()));
         assert_eq!(iso8601(1_709_210_096_000), "2024-02-29T12:34:56.000Z");
+    }
+
+    #[test]
+    fn r2_endpoints_are_known() {
+        assert!(is_r2("https://abc123.r2.cloudflarestorage.com"));
+        assert!(is_r2("https://abc123.eu.r2.cloudflarestorage.com/"));
+        assert!(!is_r2("https://s3.eu-central-1.amazonaws.com"));
+        assert!(!is_r2("https://minio.example.com:9000"));
+        assert!(!is_r2("https://r2.cloudflarestorage.com.evil.example"));
     }
 
     #[test]

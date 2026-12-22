@@ -2213,18 +2213,23 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
 - **Upload policies** (per blob field): `max_bytes` (the largest file, its plaintext size) and `types` (media type
   patterns: `image/png`, `image/*`, `*/*`). The device checks them before it stages a file (`attach_field`, kind
-  `too_large` or `invalid`); the upload and commit requests name the field (`field`, `collection.field`) and the
-  file's `media_type`, and the server checks again: past the policy an upload request gets `413` (kind `too_large`)
-  or `415` before any URL is made. The URLs bind each object's size and `Content-Type` (a direct file's media type,
-  `application/octet-stream` for sealed objects): S3 stores get a POST policy (`content-length-range`,
-  `Content-Type`, the key), the `fs` store a signed PUT whose route refuses more bytes or another type. The commit
-  checks the declared size and type and the bytes actually stored (a sealed file's chunks and manifest within a
-  small sealing slack), and deletes a refused file's objects when no space holds it, so stores without POST
-  policies (R2, `[files] upload = "put"`) hold the limits too. A request that names no field gets the loosest policy
-  among the schema's blob fields, so leaving the field out gets past no field's limits; the server can't tell which
-  field a sealed record puts a file in, so a device that names a looser field than the record's gets that field's
-  limits (never more than the schema allows anywhere). Tightening a policy needs care in schema evolution
-  (`field_file_policy_tightened`): apps on the old schema find out at upload.
+  `too_large` or `invalid`); the upload and commit requests name the field (`field`, `collection.field`, only for a
+  field with a policy of its own) and the file's `media_type` (always for a direct file; for a sealed one only when
+  the policy has `types`, so a private file's type otherwise stays sealed), and the server checks again: past the
+  policy an upload request gets `413` (kind `too_large`) or `415` before any URL is made. The URLs bind each
+  object's size and `Content-Type` (the declared media type of a direct file, else `application/octet-stream`
+  under a typed policy; `application/octet-stream` for sealed objects): S3 stores give devices that send forms
+  (`forms: true`) a POST policy (`content-length-range`, `Content-Type`, the key), others a presigned PUT; the
+  `fs` store's signed PUT refuses more bytes or another type. The commit checks the declared size and type and the
+  bytes actually stored (a sealed file's chunks and manifest within a small sealing slack), so stores without POST
+  policies (R2: `[files] upload = "put"`, the default on an R2 endpoint) hold the limits too; stored bytes that no
+  field could take are deleted then, others stay for their uploader's own commit or the upload expiry (so a writer
+  can't delete another device's upload by committing it under a stricter field). A request that names no field, or
+  one the server's schema has no live blob field for (retired; aliases resolve), gets the loosest policy among the
+  schema's blob fields, so leaving the field out gets past no field's limits. The server can't see which field a
+  sealed record puts a file in, so a device that names a looser field than the record's gets that field's limits,
+  never more than the schema allows anywhere; and `types` bind the type a device declares, not the bytes. Tightening
+  a policy needs care in schema evolution (`field_file_policy_tightened`).
 - **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
   local decrypting source.
 - **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
@@ -2781,4 +2786,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §14.2 B6: per-tenant push credentials: `[[notify.tenant]]` (`id`, a configured tenant listed once; optional `apns`, `fcm`, `webpush`, `relay` tables shaped like the server's, and `placeholder`); for each platform the tenant's own adapter when it gives one, else the server's, then the tenant's relay, else the server's; checked at start; metrics labels stay the kind of sender, never the tenant; polling and retries stay server-wide | Multi-tenancy (#198, per-tenant push credentials) |
 | 2026-12-22 | §14.2 B7: the sync inspector: `GET /v1/admin/inspect` (an account's devices, connections on every node, spaces with head against each device's position, recent refusals, push results, limits, timers, API keys and support requests, and a checklist per device naming the cause) and a static page at `/v1/admin/inspector`; per-node memory merged over the bus; redacted by the classes of the security model §6.9 | Operators debugging "my phone doesn't sync" without private values (#194) |
 | 2026-12-22 | §5, §7.3: the rules policy of private spaces (#166 part 3): `KeyPayload::Policy` (new wire tag 6, admin-signed, per epoch: collections blinded under the epoch with the roles that may write them, a policy `version` and the minimum rules version `min_rules`), storage key kind 6, `key_event_last` and `KeyBatch::policy_after` (all three backends); the server refuses a sealed change whose header collection the epoch's policy keeps from the author's role, and holds back sealed changes from a session older than `min_rules` (`upgrade_required`, retryable); devices take a policy only from an admin, never lower, refuse to seal or open below `min_rules` (`PrivateState::NeedsUpdate`, client proto value 7) and refuse a header whose collection isn't the first op's; admins' devices sign policies on their own, and with their own rotations; schema `min_rules` per space kind. A non-admin's rotation leaves the new epoch on `write_roles` at the server until an admin's device signs its policy | The server enforces what it can see of the rules in private spaces, and the rules can't be downgraded (#166) |
-| 2026-12-22 | §5, §9: upload policies per blob field (#176 part 1): `max_bytes` and `types`, checked on the device (`attach_field`, `Error::File`) and by the files API (`field` and `media_type` on upload and commit requests; `413`/`415`); upload URLs bind size and `Content-Type` (S3 POST policies by default, `[files] upload = "put"` for R2; the `fs` store's signed `t`); the commit checks stored bytes and deletes a refused file; a request without a field gets the schema's loosest policy; `_ts_blob.field`, `_ts_blob.media_type`; C ABI `AttachRequest`/`AttachPathRequest` `collection` (6) and `field` (7) | Direct uploads need size and type limits enforced by the store, not only the app |
+| 2026-12-22 | §5, §9: upload policies per blob field (#176 part 1): `max_bytes` and `types`, checked on the device (`attach_field`, `Error::File`) and by the files API (`field`, `media_type` and `forms` on upload requests, `field` and `media_type` on commits; `413`/`415`); upload URLs bind size and `Content-Type` (S3 POST policies for devices that send forms, `[files] upload = "put"` and R2 endpoints get PUTs; the `fs` store's signed `t`); the commit checks stored bytes and deletes those no field could take; requests without a known field get the schema's loosest policy; `_ts_blob.field`, `_ts_blob.media_type`; C ABI `AttachRequest`/`AttachPathRequest` `collection` (6) and `field` (7) | Direct uploads need size and type limits enforced by the store, not only the app |
