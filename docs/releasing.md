@@ -13,7 +13,7 @@ Every package shares one version, the `[workspace.package] version` in `Cargo.to
 | The Rust crates (26 of them) | crates.io | `teisync`, `teisync-*` |
 | The server binary | GitHub release (Linux amd64 and arm64) | `teisync-server` |
 | The server image | GitHub Container Registry | `ghcr.io/teispace/teisync-server` |
-| The Swift SDK | GitHub release asset (the XCFramework) and the tag (SwiftPM) | `Teisync` |
+| The Swift SDK | the `teispace/teisync-swift` repository (SwiftPM), its XCFramework attached to the GitHub release | `Teisync` |
 | The Kotlin SDK | Maven Central | `com.teispace:teisync` |
 
 The Swift and Kotlin builds read the same version (`sdk/scripts/version.sh`), so a tag can't ship two numbers.
@@ -67,7 +67,8 @@ Needs [cargo-release](https://github.com/crate-ci/cargo-release) and git-cliff
 3. **Release**: once it has merged, `scripts/release.sh tag 0.2.0`. This is the one command that publishes.
    - It finds the merged `chore(release): v0.2.0` commit on `origin/main`, checks its version and changelog, and
      pushes the annotated tag `v0.2.0` on it.
-   - The tag starts `.github/workflows/release.yml`, which builds, signs and publishes every package.
+   - The tag starts `.github/workflows/release.yml`, which builds, signs and publishes every package. `tag`
+     refuses a commit that doesn't have that workflow, since a tag that publishes nothing would spend the version.
    - Git signs the tag if `tag.gpgSign` is set (`git config tag.gpgSign true` with an SSH or GPG signing key).
 
 The first release is `0.1.0`, the version the workspace already has: `prepare 0.1.0` skips the bump and only writes
