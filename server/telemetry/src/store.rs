@@ -13,11 +13,11 @@ use teisync_storage::{
     BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
     ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage,
     KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey,
-    RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink,
-    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredWindow, SupportChange, SupportRequest, SyncStore,
+    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, PushTarget,
+    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredWindow, SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -976,6 +976,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> Result<u64, StoreError> {
         timed("outbox_requeue", self.0.outbox_requeue(feed, now_ms)).await
+    }
+
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        timed("outbox_redo", self.0.outbox_redo(feed, pick, now_ms)).await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        timed("outbox_discard", self.0.outbox_discard(feed, events)).await
     }
 
     async fn outbox_purge(

@@ -120,6 +120,9 @@ pub struct FeedSpec {
     /// Only events about spaces of these kinds; empty: all (and events about no space, such as devices').
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub space_kinds: Vec<String>,
+    /// Only events about these spaces (UUID text); empty: all (and events about no space).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<String>,
     /// Only record and entry events of these collections (other kinds pass); empty: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
@@ -158,6 +161,7 @@ impl Default for FeedSpec {
             tenant: None,
             kinds: Vec::new(),
             space_kinds: Vec::new(),
+            spaces: Vec::new(),
             collections: Vec::new(),
             values: Vec::new(),
             max_pending: None,
@@ -238,7 +242,10 @@ impl FeedSpec {
         if let Some(t) = &self.tenant {
             t.parse::<TenantId>().map_err(|_| "tenant is not a valid id".to_owned())?;
         }
-        let lists = [&self.kinds, &self.space_kinds, &self.collections, &self.values];
+        if self.spaces.iter().any(|s| s.parse::<SpaceId>().is_err()) {
+            return Err("spaces holds space ids".into());
+        }
+        let lists = [&self.kinds, &self.space_kinds, &self.spaces, &self.collections, &self.values];
         if lists.iter().any(|l| l.len() > 100 || l.iter().any(|x| x.is_empty() || x.len() > 128)) {
             return Err("filters hold at most 100 names of 1 to 128 bytes".into());
         }
@@ -287,6 +294,7 @@ pub struct Feed {
     /// Its definition.
     pub spec: FeedSpec,
     tenant: Option<TenantId>,
+    spaces: HashSet<SpaceId>,
     full: AtomicBool,
     dropped: AtomicU64,
 }
@@ -311,6 +319,9 @@ impl Feed {
             return false;
         }
         if !s.space_kinds.is_empty() && !ev.space.is_some_and(|sp| s.space_kinds.contains(&sp.kind)) {
+            return false;
+        }
+        if !s.spaces.is_empty() && !ev.space.is_some_and(|sp| self.spaces.contains(&sp.id)) {
             return false;
         }
         match ev.collection.as_deref() {
@@ -472,6 +483,7 @@ impl Events {
             next.push(Arc::new(Feed {
                 id: f.feed.clone(),
                 tenant: spec.tenant.as_deref().and_then(|t| t.parse().ok()),
+                spaces: spec.spaces.iter().filter_map(|s| s.parse().ok()).collect(),
                 spec,
                 full: AtomicBool::new(prev.is_some_and(|p| p.is_full())),
                 dropped: AtomicU64::new(prev.map_or(0, |p| p.dropped())),
