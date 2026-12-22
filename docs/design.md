@@ -2578,7 +2578,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 - **B7 and H:**
   - **Operations:**
     - a separate admin listener;
-    - a sync inspector that never shows private values;
+    - a sync inspector that never shows private values (done, #194);
     - a deletion ledger outside the main database, re-applied after a restore;
     - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
     - `governor` rate limits plus a Valkey script for cluster-wide limits (done, §8.3, #192).
@@ -2712,3 +2712,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
 | 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |
 | 2026-12-22 | §14.2 B6: per-tenant push credentials: `[[notify.tenant]]` (`id`, a configured tenant listed once; optional `apns`, `fcm`, `webpush`, `relay` tables shaped like the server's, and `placeholder`); for each platform the tenant's own adapter when it gives one, else the server's, then the tenant's relay, else the server's; checked at start; metrics labels stay the kind of sender, never the tenant; polling and retries stay server-wide | Multi-tenancy (#198, per-tenant push credentials) |
+| 2026-12-22 | §14.2 B7: the sync inspector: `GET /v1/admin/inspect` (an account's devices, connections on every node, spaces with head against each device's position, recent refusals, push results, limits, timers, API keys and support requests, and a checklist per device naming the cause) and a static page at `/v1/admin/inspector`; per-node memory merged over the bus; redacted by the classes of the security model §6.9 | Operators debugging "my phone doesn't sync" without private values (#194) |

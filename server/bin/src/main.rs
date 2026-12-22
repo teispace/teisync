@@ -7,6 +7,7 @@
 mod admin;
 mod admin_events;
 mod admin_feed;
+mod admin_inspect;
 mod admin_limits;
 mod admin_records;
 mod admin_shares;
@@ -340,7 +341,6 @@ async fn serve<S: SyncStore, B: Bus>(
     let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);
     if let Some(n) = &config.notify {
-        notify::start(store.clone(), clock.clone(), server.events().clone(), n, &config.tenant_ids()?)?;
         scheduled::start(server.clone(), clock.clone(), std::time::Duration::from_millis(n.poll_ms));
         if config.metrics.listen.is_some() {
             notify::sample(store.clone(), clock.clone());
@@ -358,11 +358,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let gw = Arc::new(
         Gateway::new(server, auth.clone(), Arc::new(bus), clock.clone()).with_timeouts(timeouts).with_bounds(bounds),
     );
-    member_expiry::start(gw.clone());
-    if config.notify.is_some() {
-        // Timers armed with a channel on other nodes: this one counts the account's messages at once.
-        teisync_gateway::listen_armed(gw.clone());
-    }
+    gateway_tasks(&gw, &config)?;
     let mut app = sync_routes(&gw);
     if let Some(sessions) = sessions {
         info!(issuer = sessions.issuer(), "sessions on");
@@ -426,6 +422,24 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     info!(addr = %listener.local_addr()?, "teisync-server listening");
     serve_until_stopped(listener, app, &gw, &config.shutdown).await
+}
+
+/// The background tasks that need the gateway: memberships that end, the notify worker, and the bus listeners.
+fn gateway_tasks<S: SyncStore, A: teisync_auth::Authenticator, B: Bus>(
+    gw: &Arc<Gateway<S, A, B>>,
+    config: &Config,
+) -> Result<(), BoxError> {
+    member_expiry::start(gw.clone());
+    if let Some(n) = &config.notify {
+        let events = gw.server.events().clone();
+        let tenants = config.tenant_ids()?;
+        notify::start(gw.server.store().clone(), gw.clock.clone(), events, gw.inspect.clone(), n, &tenants)?;
+        // Timers armed with a channel on other nodes: this one counts the account's messages at once.
+        teisync_gateway::listen_armed(gw.clone());
+    }
+    // Other nodes' inspector requests, and this node counted among those up (#194).
+    teisync_gateway::listen_inspect(gw.clone());
+    Ok(())
 }
 
 /// A listener on `addr` whose connections have Nagle's algorithm off (`TCP_NODELAY`), so each WebSocket frame and
