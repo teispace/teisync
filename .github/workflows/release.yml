@@ -1,0 +1,578 @@
+name: release
+
+# Builds, signs and publishes a teisync release from a v<version> tag (docs/releasing.md: `scripts/release.sh tag`).
+#
+#   build:    the server (binaries and image, amd64 and arm64), the Swift XCFramework, the Android AAR and Maven
+#             repository, every crate packaged and verified (`cargo publish --dry-run`), and a CycloneDX SBOM per
+#             artefact.
+#   publish:  only for a pushed v* tag, after every build passed, in the `release` environment:
+#             - a GitHub release with the files, SHA256SUMS, a Sigstore bundle per file (cosign, keyless through
+#               this workflow's OIDC identity), SLSA build provenance and SBOM attestations;
+#             - crates.io (trusted publishing), GHCR (signed, with provenance and the SBOM attached), Maven Central
+#               (staged for a person to release), and the Swift package in teispace/teisync-swift.
+#
+# Pull requests that change how a release is built, and workflow_dispatch, run every build as a dry run: nothing is
+# signed (a signature writes to Sigstore's public log), attested, tagged, pushed or uploaded anywhere but this run's
+# artifacts.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "Dockerfile"
+      - "release.toml"
+      - "cliff.toml"
+      - "scripts/release.sh"
+      - "sdk/scripts/**"
+      - "sdk/swift/scripts/**"
+      - "sdk/kotlin/scripts/**"
+      - "sdk/kotlin/build.gradle.kts"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A tag's run is never cancelled part way; a pull request's superseded dry run is.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/teispace/teisync-server
+
+jobs:
+  # The version, whether this run publishes, and the commit time every archive and image layer is stamped with.
+  meta:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      epoch: ${{ steps.meta.outputs.epoch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(sdk/scripts/version.sh)"
+          publish=false
+          if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]]; then
+            [[ "$REF_NAME" == "v$version" ]] || { echo "::error::tag $REF_NAME but Cargo.toml says $version"; exit 1; }
+            grep -q -F "## [$version]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no $version section"; exit 1; }
+            publish=true
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "prerelease=$prerelease"
+            echo "epoch=$(git log -1 --format=%ct)"
+          } >>"$GITHUB_OUTPUT"
+          echo "teisync $version: publish=$publish prerelease=$prerelease" >>"$GITHUB_STEP_SUMMARY"
+
+  # The server, per architecture on a native runner: the binary (the Dockerfile's `bin` stage, Debian 12's glibc) in a
+  # tar.gz, and the image as an OCI archive that `publish-image` pushes. Both come from one build in one builder.
+  server:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.meta.outputs.epoch }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Builder
+        run: docker buildx create --use --name release --driver docker-container
+      - name: Binary
+        run: |
+          docker buildx build --target bin --build-arg SOURCE_DATE_EPOCH --output type=local,dest=out .
+          name="teisync-server-$VERSION-linux-$ARCH"
+          mkdir -p dist "$name"
+          cp out/teisync-server LICENSE-APACHE LICENSE-MIT README.md "$name/"
+          # Same bytes for the same commit: sorted entries, the commit's time, no owner names, no gzip timestamp.
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - "$name" |
+            gzip -n -9 >"dist/$name.tar.gz"
+          file "$name/teisync-server"
+          sha256sum "$name/teisync-server" "dist/$name.tar.gz"
+      - name: Image (an OCI archive)
+        run: |
+          # BuildKit's own provenance is off: it carries build times, and the release attests with GitHub's instead.
+          docker buildx build --platform "linux/$ARCH" --build-arg SOURCE_DATE_EPOCH --provenance=false \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --output "type=oci,dest=image-$ARCH.tar,rewrite-timestamp=true" .
+          ls -l "image-$ARCH.tar"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: server-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  # The Swift package: the XCFramework (iOS, iOS simulator, macOS; release-small), SwiftPM's checksum, and the
+  # manifest for teispace/teisync-swift.
+  swift:
+    needs: meta
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: SOURCES_PATH=Sources/Teisync sdk/swift/scripts/release.sh "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: swift
+          path: dist/swift/
+          if-no-files-found: error
+
+  # The Kotlin package: the Android libraries (arm64-v8a, x86_64; release-small) in the AAR, with sources, javadoc,
+  # POM and checksums, as com.teispace:teisync:<version> in a Maven repository layout and a zip of it.
+  kotlin:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          cache-disabled: true # a release builds from scratch
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-ndk@4.1.2
+      - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sdk/kotlin/scripts/release.sh "$VERSION"
+      # What `publish-maven` does on a tag, signed with a throwaway key and not uploaded.
+      - name: Maven Central bundle (dry run)
+        run: |
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          gpg --batch --quiet --passphrase '' --quick-gen-key "teisync dry run <dry-run@invalid>" ed25519 sign never
+          GPG_KEY="$(gpg --batch --armor --export-secret-keys)" DRY_RUN=1 \
+            sdk/kotlin/scripts/publish-central.sh dist/kotlin/repo "$VERSION"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kotlin
+          path: dist/kotlin/
+          if-no-files-found: error
+
+  # Every crate that goes to crates.io, packaged and built from its package as crates.io would have it.
+  crates:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: cargo publish --dry-run
+        run: |
+          scripts/release.sh check
+          # shellcheck disable=SC2046 # one -p per crate
+          cargo publish --dry-run --locked $(scripts/release.sh published | sed 's/^/-p /')
+          ls -l target/package/*.crate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: crates
+          path: target/package/*.crate
+          if-no-files-found: error
+
+  # A CycloneDX SBOM per artefact, from Cargo.lock (docs/supply-chain.md): the server (binaries and image), the
+  # XCFramework (teisync-capi), the AAR (teisync-jni), and one per crate in a tar.gz.
+  sbom:
+    needs: meta
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      SOURCE_DATE_EPOCH: ${{ needs.meta.outputs.epoch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-cyclonedx
+      - run: |
+          cargo cyclonedx --format json --all-features
+          mkdir -p dist crates-sbom
+          cp server/bin/teisync-server.cdx.json "dist/teisync-server-$VERSION.cdx.json"
+          cp crates/capi/teisync-capi.cdx.json "dist/CTeisync-$VERSION.xcframework.cdx.json"
+          cp crates/jni/teisync-jni.cdx.json "dist/teisync-android-$VERSION.cdx.json"
+          for c in $(scripts/release.sh published); do
+            find crates server -name "$c.cdx.json" -not -path '*/target/*' -exec cp {} crates-sbom/ \;
+          done
+          test "$(ls crates-sbom | wc -l)" = "$(scripts/release.sh published | wc -l)"
+          tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - crates-sbom |
+            gzip -n -9 >"dist/teisync-crates-$VERSION.cdx.tar.gz"
+          ls -l dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom
+          path: dist/
+          if-no-files-found: error
+
+  # Everything the GitHub release will carry, with SHA256SUMS and the release notes. A dry run stops here: its
+  # `release-files` artifact is what a tag would publish, unsigned.
+  assemble:
+    needs: [meta, server, swift, kotlin, crates, sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      PUBLISH: ${{ needs.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # git-cliff reads the history
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: git-cliff
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: server-*
+          path: artifacts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: swift
+          path: artifacts/swift
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kotlin
+          path: artifacts/kotlin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sbom
+          path: artifacts/sbom
+      - name: Files
+        run: |
+          mkdir -p release
+          cp artifacts/server-*/*.tar.gz artifacts/sbom/* release/
+          cp artifacts/swift/CTeisync-*.xcframework.zip artifacts/swift/Package.swift release/
+          cp artifacts/kotlin/teisync-*-maven.zip release/
+          (cd release && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
+      - name: Release notes
+        run: |
+          if [[ "$PUBLISH" == true ]]; then
+            # The release commit's section of CHANGELOG.md, without its heading.
+            awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md >body.md
+          else
+            git cliff --unreleased --tag "v$VERSION" --strip header | sed 1d >body.md
+          fi
+          {
+            cat body.md
+            echo
+            echo "## Verifying"
+            echo
+            echo "Every file has SLSA build provenance and a Sigstore signature from this repository's release workflow:"
+            echo
+            echo '```sh'
+            echo "gh attestation verify <file> --repo teispace/teisync"
+            echo "cosign verify-blob <file> --bundle <file>.sigstore.json \\"
+            echo "  --certificate-identity https://github.com/teispace/teisync/.github/workflows/release.yml@refs/tags/v$VERSION \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo "cosign verify $IMAGE:$VERSION \\"
+            echo "  --certificate-identity https://github.com/teispace/teisync/.github/workflows/release.yml@refs/tags/v$VERSION \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo '```'
+            echo
+            echo "The \`.cdx.json\` files are CycloneDX SBOMs; [docs/supply-chain.md](https://github.com/teispace/teisync/blob/v$VERSION/docs/supply-chain.md) says what each covers."
+          } >release/NOTES.md
+          test -s body.md
+          cat release/NOTES.md >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: release/
+          if-no-files-found: error
+
+  # ---- Publishing: a pushed v* tag only, after every build passed. ----
+
+  # The GitHub release: every file with a Sigstore bundle, build provenance for all of them, and SBOM attestations.
+  github-release:
+    if: needs.meta.outputs.publish == 'true'
+    needs: [meta, assemble]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # the release
+      id-token: write # Sigstore and attestations
+      attestations: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: release
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign
+        working-directory: release
+        run: |
+          mv NOTES.md ../NOTES.md
+          for f in *; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: release/teisync-server-*.tar.gz
+          sbom-path: release/teisync-server-${{ needs.meta.outputs.version }}.cdx.json
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: release/CTeisync-*.xcframework.zip
+          sbom-path: release/CTeisync-${{ needs.meta.outputs.version }}.xcframework.cdx.json
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: release/teisync-*-maven.zip
+          sbom-path: release/teisync-android-${{ needs.meta.outputs.version }}.cdx.json
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pre=()
+          [[ "$PRERELEASE" == true ]] && pre=(--prerelease)
+          gh release create "v$VERSION" --verify-tag --title "teisync $VERSION" --notes-file NOTES.md "${pre[@]}" release/*
+
+  # crates.io through trusted publishing: a short-lived token for this workflow and environment, no stored secret.
+  # Crates already at this version are skipped, so a run that stopped part way (crates.io limits how fast new crates
+  # appear) finishes when it is re-run. Until each crate exists and has its trusted publisher (crates.io can't set one
+  # up for a crate that doesn't exist), the first release uses a CARGO_REGISTRY_TOKEN secret instead.
+  publish-crates:
+    if: needs.meta.outputs.publish == 'true'
+    needs: [meta, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # crates.io trusted publishing, attestations
+      attestations: write
+    env:
+      FIRST_RELEASE_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: crates
+          path: crates-packaged
+      # Provenance for the .crate files: crates.io serves the same bytes `cargo package` made.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: crates-packaged/*.crate
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        if: env.FIRST_RELEASE_TOKEN == ''
+        id: auth
+      - name: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          todo="$(scripts/release.sh unpublished)"
+          if [[ -z "$todo" ]]; then
+            echo "every crate is on crates.io already"
+            exit 0
+          fi
+          echo "publishing: $todo"
+          # Already verified by the `crates` job on this commit. Cargo orders them and waits for each to be indexed.
+          # shellcheck disable=SC2046 # one -p per crate
+          cargo publish --locked --no-verify $(sed 's/^/-p /' <<<"$todo")
+
+  # The image: both architectures pushed from their OCI archives, one multi-arch tag (and `latest` for a release that
+  # isn't a pre-release), signed with cosign, with build provenance and the SBOM attached in the registry.
+  publish-image:
+    if: needs.meta.outputs.publish == 'true'
+    needs: [meta, assemble]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: write # ghcr.io, with this run's GITHUB_TOKEN
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sbom
+          path: sbom
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - id: push
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          command -v skopeo >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for arch in amd64 arm64; do
+            skopeo copy --all "oci-archive:image-$arch.tar" "docker://$IMAGE:$VERSION-$arch"
+          done
+          tags=(-t "$IMAGE:$VERSION")
+          [[ "$PRERELEASE" == true ]] || tags+=(-t "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" == sha256:* ]]
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          cosign sign --yes "$IMAGE@$digest"
+          cosign attest --yes --type cyclonedx --predicate "sbom/teisync-server-$VERSION.cdx.json" "$IMAGE@$digest"
+          echo "$IMAGE@$digest" >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: sbom/teisync-server-${{ needs.meta.outputs.version }}.cdx.json
+          push-to-registry: true
+
+  # Maven Central has no trusted publishing: the Central Portal takes a user token, and every file must carry a PGP
+  # signature. The bundle is uploaded for a person to release from the portal (USER_MANAGED), so a bad upload can be
+  # dropped there. Skipped, with a notice, until the secrets exist.
+  publish-maven:
+    if: needs.meta.outputs.publish == 'true'
+    needs: [meta, assemble]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+      CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+      GPG_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+      GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kotlin
+          path: dist/kotlin
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/kotlin/repo/com/teispace/teisync/${{ needs.meta.outputs.version }}/teisync-*
+      - name: Upload to the Central Portal
+        run: |
+          if [[ -z "$CENTRAL_USERNAME" || -z "$CENTRAL_PASSWORD" || -z "$GPG_KEY" ]]; then
+            echo "::notice::Maven Central secrets aren't set: com.teispace:teisync:$VERSION is on the GitHub release only"
+            exit 0
+          fi
+          sdk/kotlin/scripts/publish-central.sh dist/kotlin/repo "$VERSION"
+
+  # The Swift package: the manifest from the `swift` job and sdk/swift/Sources, committed to teispace/teisync-swift
+  # and tagged v<version>. Needs that repository and a deploy key with write access; skipped with a notice until
+  # then (the manifest is on the GitHub release either way).
+  publish-swift:
+    if: needs.meta.outputs.publish == 'true'
+    needs: [meta, assemble, github-release]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      DEPLOY_KEY: ${{ secrets.SWIFT_DEPLOY_KEY }}
+    steps:
+      - name: Deploy key
+        id: key
+        run: |
+          if [[ -z "$DEPLOY_KEY" ]]; then
+            echo "::notice::SWIFT_DEPLOY_KEY isn't set: Package.swift for $VERSION is on the GitHub release only"
+            echo "ready=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.key.outputs.ready == 'true'
+        with:
+          path: teisync
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.key.outputs.ready == 'true'
+        with:
+          repository: teispace/teisync-swift
+          path: teisync-swift
+          ssh-key: ${{ secrets.SWIFT_DEPLOY_KEY }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.key.outputs.ready == 'true'
+        with:
+          name: swift
+          path: swift
+      - name: Commit, tag and push
+        if: steps.key.outputs.ready == 'true'
+        working-directory: teisync-swift
+        run: |
+          rm -rf Sources
+          cp -R ../teisync/sdk/swift/Sources Sources
+          cp ../swift/Package.swift ../teisync/LICENSE-APACHE ../teisync/LICENSE-MIT .
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "teisync $VERSION" -m "From teispace/teisync@$GITHUB_SHA."
+          git tag "v$VERSION"
+          git push origin HEAD "v$VERSION"

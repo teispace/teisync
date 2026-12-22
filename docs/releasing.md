@@ -78,8 +78,71 @@ cargo-release only bumps the version here (`release.toml` turns off its publishi
 protected, so the bump goes through a pull request, and publishing happens in CI with each registry's trusted
 publishing rather than with tokens on a laptop.
 
-**If a release fails part way**, fix the cause on `main` and release the next patch. Never move or reuse a tag:
-crates.io versions can't be replaced, and SwiftPM pins the tag's commit and the XCFramework's checksum.
+### The release workflow
+
+`.github/workflows/release.yml` runs on the tag:
+
+1. **Build**, in parallel:
+   - the server: the binary from the Dockerfile's `bin` stage, as `teisync-server-<v>-linux-{amd64,arm64}.tar.gz`,
+     and the image as an OCI archive, each on its own architecture's runner;
+   - the Swift XCFramework and its manifest (`sdk/swift/scripts/release.sh`, macOS);
+   - the Android AAR in a Maven repository (`sdk/kotlin/scripts/release.sh`);
+   - every crate, by `cargo publish --dry-run` (packaged, then built from the package);
+   - a CycloneDX SBOM per artefact.
+2. **Assemble** the files, `SHA256SUMS` and the release notes (the version's `CHANGELOG.md` section).
+3. **Publish**, only once all of that passed, each job in the `release` environment:
+   - `github-release`: signs every file with cosign (keyless), attests build provenance and the SBOMs, and creates
+     the GitHub release (a pre-release for `-rc.N` and the like);
+   - `publish-crates`: crates.io through trusted publishing, skipping crates already at this version;
+   - `publish-image`: pushes `ghcr.io/teispace/teisync-server:<v>` (and `latest` unless it's a pre-release), signs
+     it, and attaches provenance and the SBOM;
+   - `publish-maven`: signs the Maven files with PGP and uploads them to the Central Portal, where a person
+     presses Publish;
+   - `publish-swift`: commits the manifest and `sdk/swift/Sources` to `teispace/teisync-swift` and tags it
+     `v<v>`.
+
+The Maven and Swift jobs skip, with a notice, while their secrets aren't set. What each signature and SBOM covers,
+and how to check them, is in [supply-chain.md](supply-chain.md#in-place).
+
+**Dry runs.** A pull request that changes the release files (the workflow, the Dockerfile, `release.toml`,
+`cliff.toml`, `scripts/release.sh`, the SDK release scripts) runs steps 1 and 2, and so does **Run workflow** on the
+workflow's page for any branch. The `release-files` artifact is what a tag would publish, unsigned. Nothing is
+signed in a dry run, because a signature writes the run's identity to Sigstore's public log. Nothing is uploaded
+anywhere either. The Maven bundle is signed with a throwaway key and checked.
+
+**If a release fails part way**, re-run the failed jobs: `publish-crates` skips the crates that made it, and the
+others start over. If the cause is in the code, fix it on `main` and release the next patch. Never move or reuse a
+tag: crates.io versions can't be replaced, and SwiftPM pins the tag's commit and the XCFramework's checksum.
+
+### Before the first release
+
+The registries need setting up once. These steps belong to the owner:
+
+1. **The `release` environment** (Settings → Environments): add required reviewers, so every publishing job waits
+   for a person, and limit it to `v*` tags.
+2. **Tag protection**: a ruleset for `v*` tags, so only maintainers can create or delete them.
+3. **crates.io**:
+   - Trusted publishing works only for crates that already exist, so the first release needs a crates.io API token
+     (scope `publish-new`) as the `CARGO_REGISTRY_TOKEN` secret of the `release` environment. The workflow uses it
+     instead of trusted publishing while it is set.
+   - crates.io limits how fast new crates appear (a burst of 5, then about one every 10 minutes), so 26 new crates
+     take a few hours. Re-run `publish-crates` until it says every crate is there, or ask crates.io for a higher
+     limit first.
+   - Then, for every crate, add a trusted publisher on crates.io: repository `teispace/teisync`, workflow
+     `release.yml`, environment `release`. Delete the secret and the token.
+   - Add the other maintainers as owners of every crate.
+4. **GHCR**: after the first push, make `teisync-server` public (Packages → teisync-server → settings) and link it to
+   the repository. The run's `GITHUB_TOKEN` pushes; no secret is needed.
+5. **Maven Central**:
+   - Verify the `com.teispace` namespace on central.sonatype.com (a DNS TXT record on teispace.com).
+   - Generate a portal user token and a PGP key for signing, and publish the key's public part to
+     `keys.openpgp.org`.
+   - Add the `release` environment secrets `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD` (the token's two
+     halves), `MAVEN_GPG_PRIVATE_KEY` (armoured) and `MAVEN_GPG_PASSPHRASE`.
+6. **Swift**: create `teispace/teisync-swift` (public, empty) and give it a deploy key with write access. The
+   private half goes in the `release` environment secret `SWIFT_DEPLOY_KEY`.
+7. **The first release**: `scripts/release.sh prepare 0.1.0`, merge that PR, then `scripts/release.sh tag 0.1.0`.
+   A release candidate first (`0.1.0-rc.1`) tries every step without taking `0.1.0`.
 
 ## Support policy
 
