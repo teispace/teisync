@@ -122,6 +122,16 @@ final class TeisyncTests: XCTestCase {
         XCTAssertThrowsError(try TeisyncClient(schema: "not = [valid")) { e in
             XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
         }
+        // Leaving with one's records (#156) needs another space, and an account the server has named.
+        let space = newSpace()
+        for to in [space, newSpace()] {
+            do {
+                _ = try await client.leaveWith(from: space, to: to, timeout: 0)
+                XCTFail("expected invalid")
+            } catch let e as TeisyncError {
+                XCTAssertEqual(e.code, .invalid)
+            }
+        }
     }
 
     func testStoreKeyEncryptsTheStore() async throws {

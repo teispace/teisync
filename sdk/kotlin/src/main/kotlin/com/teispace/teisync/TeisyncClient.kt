@@ -33,6 +33,7 @@ import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
+import com.teispace.teisync.proto.client.v1.LeaveWithReply
 import com.teispace.teisync.proto.client.v1.LeftSpacesReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
 import com.teispace.teisync.proto.client.v1.LinkCodeReply
@@ -103,6 +104,7 @@ import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
 import com.teispace.teisync.proto.client.v1.leaveRequest
+import com.teispace.teisync.proto.client.v1.leaveWithRequest
 import com.teispace.teisync.proto.client.v1.leftSpacesRequest
 import com.teispace.teisync.proto.client.v1.linkApproveRequest
 import com.teispace.teisync.proto.client.v1.linkBeginRequest
@@ -1614,6 +1616,31 @@ public class TeisyncClient(
      */
     public suspend fun leave(space: ByteString) {
         call(Method.METHOD_LEAVE, leaveRequest { this.space = space })
+    }
+
+    /**
+     * Leaves [from] with the records this account created there (#156): each moves to [to] with the same id and its
+     * values as merged (other members' edits included), leaving a tombstone in [from] that names [to], at most 200
+     * records per change. Records others created stay, and so do key-value entries and series chunks; only records
+     * this device holds move. The copies in [to] go first and the server takes them (it waits up to [timeoutMs] in
+     * all; sync must be on) before [from] lets go; a refused copy (`refused`) stops it there. It leaves [from] when it
+     * is private and nothing was refused. Files of moved records stay held by [from] alone. A readable or server space's membership is the app's
+     * backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed: it moves
+     * nothing twice. Throws INVALID before the account is known (the first connection, or `accountRoot` for a private
+     * space) or when [from] and [to] are the same.
+     */
+    public suspend fun leaveWith(from: ByteString, to: ByteString, timeoutMs: Long = 30_000): LeaveWithReply {
+        if (timeoutMs < 0) throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "timeoutMs must be 0 or more")
+        return LeaveWithReply.parseFrom(
+            call(
+                Method.METHOD_LEAVE_WITH,
+                leaveWithRequest {
+                    this.from = from
+                    this.to = to
+                    this.timeoutMs = timeoutMs
+                },
+            ),
+        )
     }
 
     /**
