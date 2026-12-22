@@ -1867,8 +1867,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   per request (`application/cloudevents+json`) and `"cloudevents_binary"` one per request in binary mode: the
   attributes as `ce-specversion`, `ce-id`, `ce-source`, `ce-type`, `ce-subject` and `ce-time` headers and the
   teisync event as the `application/json` body. The signatures cover the body, which holds every value the `ce-*`
-  headers repeat: verify, then read the body. The headers and signatures are the same; one event per post costs a
-  request per event, so these modes suit modest volumes.
+  headers repeat: verify, then read the body. The headers and signatures are the same. Each lease's events go out
+  up to 16 posts at once, one space's at a time and in order, none started too late to end within the lease.
 - **Retention and alerts.** The worker reloads the feeds and counts their backlogs every `poll_ms` (at least 200 ms,
   at most 5 s), deletes delivered events after `retain_delivered_secs` and dead letters after `retain_dead_secs`,
   and warns when a feed fills, misses events, gains dead letters or holds an event older than `alert_after_secs`.
