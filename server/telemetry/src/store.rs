@@ -14,10 +14,11 @@ use teisync_storage::{
     ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
     KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchMatch, SearchTerm,
+    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -188,6 +189,33 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         limit: u32,
     ) -> Result<Vec<ScannedRecord>, StoreError> {
         timed("records_scan", self.0.records_scan(coll, after, limit)).await
+    }
+
+    async fn search_index(&self, t: TenantId, s: SpaceId, rows: &[(SearchUpsert, Seq)]) -> Result<(), StoreError> {
+        timed("search_index", self.0.search_index(t, s, rows)).await
+    }
+
+    async fn search(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> Result<Vec<SearchMatch>, StoreError> {
+        timed("search", self.0.search(t, s, coll, terms, limit)).await
+    }
+
+    async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {
+        timed("search_built", self.0.search_built()).await
+    }
+
+    async fn search_mark(&self, coll: CollectionId, spec: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        timed("search_mark", self.0.search_mark(coll, spec, now_ms)).await
+    }
+
+    async fn search_forget(&self, coll: CollectionId) -> Result<u64, StoreError> {
+        timed("search_forget", self.0.search_forget(coll)).await
     }
 
     async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {

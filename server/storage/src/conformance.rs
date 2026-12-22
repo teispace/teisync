@@ -26,9 +26,9 @@ use crate::{
     CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
-    SupportChange, SupportRequest, SupportState, SyncStore,
+    RecoveryPut, Rejection, ScheduledNotify, SearchMatch, SearchTerm, SearchUpsert, SeriesKey, SessionRotation,
+    ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -105,6 +105,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     membership(&*store).await;
     records_and_snapshot_pages(&*store).await;
     buckets_page_index_and_prune(&*store).await;
+    search_rows_match_rank_and_follow_writes(&*store).await;
     outbox_events_commit_with_writes(&*store).await;
     outbox_device_events(&*store).await;
     outbox_lease_ack_and_fail(&*store).await;
@@ -2034,6 +2035,96 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     assert_eq!(p3.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[4..]);
     assert_eq!(p3.next, None);
     assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, 10).await.unwrap().records, vec![]);
+}
+
+/// Search rows (design §14.2 B6): written with a commit and taken out by one, matched when every word has any of
+/// its terms (as prefixes when it says so), best first, limited, kept apart by tenant, space and collection; a build
+/// writes only over rows no later than its own; marks per collection; forgetting a collection drops its rows; and a
+/// deleted space takes its rows with it.
+pub async fn search_rows_match_rank_and_follow_writes<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    // Marks and forgetting are per collection across tenants: one of its own.
+    let coll = CollectionId(u32::from_le_bytes(t.as_bytes()[..4].try_into().unwrap()) | 1);
+    let mut recs: Vec<RecordId> = (0..5).map(|i| RecordId::new_v7(NOW_MS as u64 + i)).collect();
+    recs.sort_unstable();
+    let key = |i: usize| RecordKey { coll, rec: recs[i] };
+    let row = |i: usize, terms: Option<&str>| SearchUpsert { key: key(i), terms: terms.map(str::to_owned) };
+    let word = |any: &[&str], prefix: bool| SearchTerm { any: any.iter().map(|a| (*a).to_owned()).collect(), prefix };
+    let found = |m: Vec<SearchMatch>| {
+        assert!(m.windows(2).all(|w| w[0].score >= w[1].score), "best first: {m:?}");
+        let mut ids: Vec<RecordId> = m.into_iter().map(|m| m.rec).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let d = DeviceId::new_random();
+    let batch = CommitBatch {
+        search: vec![
+            row(0, Some("wwtrip klktrip wwkathmandu klktmdu")),
+            row(1, Some("wwu0915u093e kdktmdu wwvalley")),
+            row(2, Some("wwpokhara klpukr")),
+            row(3, Some("wwkathmandu wwkathmandu wwkathmandu klktmdu")),
+        ],
+        ..accepts(&[change(d, 1, vec![1])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+
+    let kathmandu = [word(&["wwkathmandu", "kdktmdu"], false)];
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[0], recs[1], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wwkath"], true)], 10).await.unwrap()), [recs[0], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wwkath"], false)], 10).await.unwrap()), []);
+    let both = [word(&["wwkathmandu"], false), word(&["wwtr", "kdtr"], true)];
+    assert_eq!(found(store.search(t, s, coll, &both, 10).await.unwrap()), [recs[0]], "every word");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 1).await.unwrap().len(), 1, "the limit");
+    // Nothing for no word, or a term that isn't ASCII letters and digits (never put in a query).
+    assert_eq!(store.search(t, s, coll, &[], 10).await.unwrap(), []);
+    for bad in ["ww kathmandu", "ww\"", "wwkath*", "wwकाठ", ""] {
+        assert_eq!(store.search(t, s, coll, &[word(&[bad], false)], 10).await.unwrap(), [], "{bad:?}");
+    }
+    // Apart by collection, space and tenant.
+    assert_eq!(store.search(t, s, CollectionId(coll.0 ^ 2), &kathmandu, 10).await.unwrap(), []);
+    let (t2, s2) = fresh(store).await;
+    assert_eq!(store.search(t, s2, coll, &kathmandu, 10).await.unwrap(), []);
+    assert_eq!(store.search(t2, s, coll, &kathmandu, 10).await.unwrap(), []);
+
+    // Commit 2 (head 2): record 0 is deleted, record 1 written over.
+    let batch =
+        CommitBatch { search: vec![row(0, None), row(1, Some("wwother"))], ..accepts(&[change(d, 2, vec![2])]) };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wwother"], false)], 10).await.unwrap()), [recs[1]]);
+
+    // A build writes at the record's seq: over rows no later (3 at seq 1, a new 4), never over a later one (1).
+    let rows =
+        [(row(1, Some("wwkathmandu")), Seq(1)), (row(3, None), Seq(1)), (row(4, Some("wwkathmandu klktmdu")), Seq(2))];
+    store.search_index(t, s, &rows).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[4]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wwother"], false)], 10).await.unwrap()), [recs[1]]);
+    // A space that is gone takes no rows.
+    store.search_index(t2, s, &[(row(2, Some("wwghost")), Seq(1))]).await.unwrap();
+    assert_eq!(store.search(t2, s, coll, &[word(&["wwghost"], false)], 10).await.unwrap(), []);
+
+    // Marks per collection; forgetting one drops its rows and its mark.
+    let (spec, newer) = (*ChangeId::new_random().as_bytes(), *ChangeId::new_random().as_bytes());
+    store.search_mark(coll, spec, NOW_MS).await.unwrap();
+    assert!(store.search_built().await.unwrap().contains(&(coll, spec)));
+    store.search_mark(coll, newer, NOW_MS).await.unwrap();
+    let built = store.search_built().await.unwrap();
+    assert!(built.contains(&(coll, newer)) && !built.contains(&(coll, spec)));
+    let other = CollectionId(coll.0 ^ 2);
+    let batch = CommitBatch {
+        search: vec![SearchUpsert { key: RecordKey { coll: other, rec: recs[0] }, terms: Some("wwkathmandu".into()) }],
+        ..accepts(&[change(d, 3, vec![3])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(store.search_forget(coll).await.unwrap(), 3, "rows 1, 2 and 4");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 10).await.unwrap(), []);
+    assert!(!store.search_built().await.unwrap().iter().any(|(c, _)| *c == coll));
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap().len(), 1, "other collections stay");
+
+    // A deleted space takes its rows.
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap(), []);
+    store.search_forget(other).await.unwrap();
 }
 
 /// Bucket rows are written with a commit, read in `(seq, record)` order from any position, filtered to what's in,

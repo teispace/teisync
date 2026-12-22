@@ -8,6 +8,11 @@
 //!   "created_by", "updated_by", "fields": {…}}]}`. `limit` is 100 by default and at most 1000; `after` is the previous page's `next`; deleted
 //!   records come only with `deleted=true`.
 //!
+//! - `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…&limit=…[&subject=…&issuer=…]`: full-text search
+//!   of the collection's `fts` fields (design §14.2 B6), best first, the same JSON as the members' route
+//!   (`GET /v1/spaces/{space}/search/{collection}`): `{"collection", "as_of", "hits": [{"score", "record": {…}}]}`.
+//!   `limit` is 20 by default and at most 1000. 400 for a collection the server searches nothing of.
+//!
 //! Without `subject` the backend reads every record. With `subject` (and `issuer` when the tenant trusts several) it
 //! reads on behalf of that account: the account must be allowed to read the space and sees only the records its
 //! access rules let through, exactly as with its own token, so a support tool or an agent acting for a user sees
@@ -15,8 +20,9 @@
 //! by rules; 409 for a private space (sealed) or a `privacy = "private"` collection; 400 for a key-value or series
 //! collection.
 //!
-//! Every read answered goes to the audit log (`records.read`) with the collection, how many records it returned and
-//! the account it read for; never values, never the subject. Refused reads are not logged.
+//! Every read answered goes to the audit log (`records.read`, and `records.search` for a search) with the collection,
+//! how many records it returned and the account it read for; never values, never the subject or the search text.
+//! Refused reads are not logged.
 
 use std::sync::Arc;
 
@@ -31,7 +37,7 @@ use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{RecordId, SpaceId};
 use teisync_gateway::{RequestId, read_refusal};
-use teisync_server_core::{DEFAULT_READ_PAGE, Reader, RecordsQuery};
+use teisync_server_core::{DEFAULT_READ_PAGE, DEFAULT_SEARCH_LIMIT, Reader, RecordsQuery, SearchQuery};
 use teisync_storage::SyncStore;
 
 use crate::admin::{Admin, fail, parse};
@@ -39,6 +45,7 @@ use crate::admin::{Admin, fail, parse};
 pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S, A, B>>) -> axum::Router {
     axum::Router::new()
         .route("/v1/admin/spaces/{space}/records/{collection}", get(read_records::<S, A, B>))
+        .route("/v1/admin/spaces/{space}/search/{collection}", get(search_records::<S, A, B>))
         .with_state(admin)
 }
 
@@ -59,6 +66,118 @@ pub(crate) struct RecordsIn {
     subject: Option<String>,
     /// The issuer that subject is from; needed only when the tenant trusts several.
     issuer: Option<String>,
+}
+
+/// The query of a search.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct SearchIn {
+    /// The tenant the space is in (UUID).
+    tenant: String,
+    /// What to search for: records holding every word (the last one as a prefix unless `q` ends with a space).
+    q: String,
+    /// The most hits (20 by default, at most 1000).
+    limit: Option<u32>,
+    /// Search on behalf of the account that signs in with this subject.
+    subject: Option<String>,
+    /// The issuer that subject is from; needed only when the tenant trusts several.
+    issuer: Option<String>,
+}
+
+/// Searches a space's records.
+///
+/// `GET /v1/admin/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its
+/// `fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), best first, as
+/// the backend or (with `subject`) on behalf of an account, which then finds only what its access rules let through.
+/// Never a private space. Every search answered goes to the audit log (`records.search`), without its text.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces/{space}/search/{collection}",
+    operation_id = "adminSearchRecords",
+    tag = "admin-data",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("collection" = String, Path, description = "The collection's name in the server's schema, or its id"),
+        SearchIn,
+    ),
+    responses(
+        (status = 200, description = "The hits, best first", body = SearchPageOut),
+        (status = 400, description = "A collection the server searches nothing of, or a bad query", body = teisync_gateway::openapi::Error),
+        (status = 403, description = "The account may not read the space, or the space syncs by rules", body = teisync_gateway::openapi::Error),
+        (status = 404, description = "No such space or collection, or the server has no schema", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A private space (sealed), or a `privacy = \"private\"` collection", body = teisync_gateway::openapi::Error),
+        (status = 500, description = "A stored record is damaged", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
+async fn search_records<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path((space, collection)): Path<(String, String)>,
+    query: Result<Query<SearchIn>, QueryRejection>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+) -> Response {
+    let parsed = (|| {
+        // The token first: nothing else is looked at for a caller without it.
+        let scope = a.guard(&headers)?;
+        let Query(q) = query.map_err(|e| fail(StatusCode::BAD_REQUEST, e.body_text()))?;
+        let tenant = scope.tenant(&q.tenant)?;
+        let space = parse::<SpaceId>("space", &space)?;
+        let reader = match &q.subject {
+            Some(sub) => Reader::Account(a.account(tenant, q.issuer.as_deref(), sub)?),
+            None if q.issuer.is_some() => return Err(fail(StatusCode::BAD_REQUEST, "issuer needs a subject")),
+            None => Reader::Backend,
+        };
+        Ok::<_, Response>((tenant, space, reader, q.q, q.limit.unwrap_or(DEFAULT_SEARCH_LIMIT)))
+    })();
+    let (tenant, space, reader, text, limit) = match parsed {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let query = SearchQuery { collection: &collection, text: &text, limit };
+    let page = match a.gw.server.search_records(tenant, space, reader, query).await {
+        Ok(p) => p,
+        Err(e) => return read_refusal(&e),
+    };
+    let Some(schema) = a.gw.server.schema() else { return fail(StatusCode::NOT_FOUND, "the server has no schema") };
+    let body = page.json(schema);
+    // Never the values, the subject or what was searched for: which collection, how many hits, and for whom.
+    let on_behalf_of = match reader {
+        Reader::Account(account) => Some(account.to_string()),
+        _ => None,
+    };
+    let detail = serde_json::json!({
+        "collection": body["collection"],
+        "records": page.hits.len(),
+        "on_behalf_of": on_behalf_of,
+    });
+    a.audit(rid, Some(tenant), "records.search", space, detail).await;
+    Json(body).into_response()
+}
+
+/// What a search found (`teisync_server_core::SearchPage::json`).
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `search_records` writes it with `json!`
+#[schema(as = AdminSearchPage)]
+struct SearchPageOut {
+    /// The collection's name in the server's schema (its id, as text, when the schema doesn't name it).
+    collection: String,
+    /// The space's head when it was searched: a record may be newer (its `seq` says so).
+    as_of: u64,
+    /// The hits, best first.
+    hits: Vec<SearchHitOut>,
+}
+
+/// One record a search found.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `search_records` writes it with `json!`
+#[schema(as = AdminSearchHit)]
+struct SearchHitOut {
+    /// How well it matches, by the storage backend's ranking (higher is better; comparable within one search).
+    score: f64,
+    /// The record.
+    record: RecordOut,
 }
 
 /// Reads a page of a space's records.
@@ -177,5 +296,5 @@ struct RecordOut {
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(read_records))]
+#[openapi(paths(read_records, search_records))]
 pub(crate) struct Doc;
