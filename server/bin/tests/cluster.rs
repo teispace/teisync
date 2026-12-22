@@ -199,14 +199,21 @@ async fn ephemeral_messages_and_watchers_cross_nodes() {
     assert!(within(LIVE, || on_a.watchers(group, "location") == Some(0)).await, "and stops counting");
 }
 
-/// A device of `user` on the node at `addr` that registered its key (so it can be removed), and its id.
-async fn registered(addr: &str, user: &str, dir: &std::path::Path, name: &str) -> (Client, teisync::DeviceId) {
+/// A device of `user` (whose identity is `keys`) on the node at `addr` that registered its key (so it can be
+/// removed), and its id.
+async fn registered(
+    addr: &str,
+    user: &str,
+    keys: &Arc<AccountKeys>,
+    dir: &std::path::Path,
+    name: &str,
+) -> (Client, teisync::DeviceId) {
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let c = Client::open(
         Config::new(schema)
             .path(dir.join(format!("{name}.db")))
             .token(token(user))
-            .account(Arc::new(AccountKeys::generate().unwrap()))
+            .account(keys.clone())
             .server(format!("http://{addr}")),
         WsTransport::new(format!("ws://{addr}/v1/sync")),
     )
@@ -228,11 +235,11 @@ async fn registered(addr: &str, user: &str, dir: &std::path::Path, name: &str) -
 
 const REMOVED: &str = r#"teisync_connections_closed_total{reason="removed"}"#;
 
-/// Polls `metrics` until the removed-device closes pass `before`.
-async fn closed_as_removed(metrics: &str, before: f64, limit: Duration) -> bool {
+/// Polls `metrics` until `series` passes `before`.
+async fn rises(metrics: &str, series: &str, before: f64, limit: Duration) -> bool {
     let end = tokio::time::Instant::now() + limit;
     while tokio::time::Instant::now() < end {
-        if counter(metrics, REMOVED).await > before {
+        if counter(metrics, series).await > before {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -245,22 +252,27 @@ async fn closed_as_removed(metrics: &str, before: f64, limit: Duration) -> bool 
 async fn a_device_removed_on_one_node_is_closed_on_the_other() {
     let Some((a, b, _proxy)) = two_nodes().await else { return };
     let user = common::subject("lost");
-    let (lost, id) = registered(&b.addr, &user, &b.dir, "lost").await;
+    let keys = Arc::new(AccountKeys::generate().unwrap());
+    let (lost, id) = registered(&b.addr, &user, &keys, &b.dir, "lost").await;
     let before = counter(&b.metrics, REMOVED).await;
     let (status, out) = http(&a.addr, "DELETE", &format!("/v1/devices/{id}"), &token(&user), "").await;
     assert_eq!(status, 204, "{out}");
-    assert!(closed_as_removed(&b.metrics, before, LIVE).await, "node b closed the removed device's connection");
+    assert!(rises(&b.metrics, REMOVED, before, LIVE).await, "node b closed the removed device's connection");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_ne!(*lost.status().borrow(), SyncStatus::Live, "and doesn't take it back");
 }
 
-/// A device removed while Valkey is away (its signal lost) is closed once Valkey is back.
+/// A device removed while Valkey is away (its signal lost) is closed once Valkey is back, and so is the account's
+/// other device, which then reconnects to check where its keys are, as the signal would have had it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_removed_while_valkey_is_away_is_closed_once_it_is_back() {
     let Some((a, b, proxy)) = two_nodes().await else { return };
     let user = common::subject("lost");
-    let (_lost, id) = registered(&b.addr, &user, &b.dir, "lost").await;
-    let before = counter(&b.metrics, REMOVED).await;
+    let keys = Arc::new(AccountKeys::generate().unwrap());
+    let (_lost, id) = registered(&b.addr, &user, &keys, &b.dir, "lost").await;
+    let (_kept, _) = registered(&b.addr, &user, &keys, &b.dir, "kept").await;
+    let others = r#"teisync_connections_closed_total{reason="devices"}"#;
+    let (before, others_before) = (counter(&b.metrics, REMOVED).await, counter(&b.metrics, others).await);
     proxy.cut();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (status, out) = http(&a.addr, "DELETE", &format!("/v1/devices/{id}"), &token(&user), "").await;
@@ -268,10 +280,8 @@ async fn a_device_removed_while_valkey_is_away_is_closed_once_it_is_back() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(counter(&b.metrics, REMOVED).await <= before, "the signal was lost with the bus");
     proxy.restore();
-    assert!(
-        closed_as_removed(&b.metrics, before, Duration::from_secs(20)).await,
-        "node b closed it once valkey was back"
-    );
+    assert!(rises(&b.metrics, REMOVED, before, Duration::from_secs(20)).await, "node b closed it once valkey was back");
+    assert!(rises(&b.metrics, others, others_before, LIVE).await, "and sent the account's other device to reconnect");
 }
 
 /// Losing a node drops no accepted write, and loses none in flight: a device writes while its node is killed
@@ -343,6 +353,10 @@ async fn nodes_keep_serving_while_valkey_is_away() {
     }
 
     let (missed, _) = on_a.write(notes, |w| w.create("note", [("body", "while valkey was away".into())])).unwrap();
+    assert!(
+        within(Duration::from_secs(15), || on_a.pending_summary().is_ok_and(|p| p.is_empty())).await,
+        "node a accepted the write without the bus"
+    );
     // A device of another account connects meanwhile (new topics on node b) and syncs from storage.
     let late = device(&b.addr, &ben, &b.dir, "ben").await;
     let want = Value::from("while valkey was away");

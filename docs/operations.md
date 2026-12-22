@@ -321,13 +321,14 @@ Valkey outage or restart degrades them; they keep serving:
 | New connections | Accepted; devices sync from storage | |
 | Live updates between devices | Stop, also between devices on the same node: publishes go through Valkey. Failures count in `teisync_bus_publish_errors_total` | Each node reconnects (backoff 50 ms to 5 s), subscribes its topics again and marks every subscriber lagged. Every device is poked to pull, and gets what it missed |
 | Ephemeral messages, watcher counts | Dropped; counts unknown | Rebuilt within 2 s |
-| Access changes | Signals are lost. Storage refuses a removed member's pulls and pushes at once | Each connection re-reads its account's spaces, and a device removed meanwhile is closed then |
+| Access changes | Signals are lost. Storage refuses a removed member's pulls and pushes at once | Each connection re-reads its account's spaces and devices. A connection whose device was removed, whose account was erased, or whose account lost another device meanwhile closes as the signal would have had it |
 | Rate limits | Per node after `cluster_timeout_ms` (50 ms), with a 5 s pause between tries (`teisync_rate_limit_fallback_total`) | Shared again |
 | The sync inspector | Shows this node only | |
 | Timers extended by channel messages | Nodes learn of a newly armed timer within 30 s instead of at once | |
 
-`server/bin/tests/cluster.rs` cuts Valkey away from two running nodes and checks the rows above: readiness, a device
-connecting and syncing meanwhile, the catch-up afterwards, and a device removed meanwhile. The alerts
+A partition that drops packets silently is noticed when a publish or subscribe to Valkey times out (5 s): the node
+then reconnects as above. `server/bin/tests/cluster.rs` cuts Valkey away from two running nodes and checks the rows
+above: readiness, a device connecting and syncing meanwhile, the catch-up afterwards, and a device removed meanwhile. The alerts
 `TeisyncBusPublishFailing` and `TeisyncRateLimitsPerNode` (`deploy/observability/alerts.yml`) fire while it lasts.
 
 ### The database

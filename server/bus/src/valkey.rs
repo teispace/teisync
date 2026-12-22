@@ -285,11 +285,14 @@ impl Task {
                 command = self.commands.recv() => match command {
                     None => return Exit::Done,
                     Some(Upstream::Subscribe(topic, reply)) => {
-                        let result = match timeout(self.options.command_timeout, sink.subscribe(topic.channel())).await {
-                            Ok(done) => done.map_err(BusError::from),
-                            Err(_) => Err(BusError::Connection("subscribe timed out".into())),
-                        };
-                        let _ = reply.send(result);
+                        let done = timeout(self.options.command_timeout, sink.subscribe(topic.channel())).await;
+                        // The hub holds the topic either way. A subscribe that fails or hangs means the connection
+                        // is gone, even when no error said so (a silent partition): reconnect, which subscribes
+                        // every held topic again and marks them lagged, as while reconnecting.
+                        let _ = reply.send(Ok(()));
+                        if !matches!(done, Ok(Ok(()))) {
+                            return Exit::Disconnected;
+                        }
                     }
                     Some(Upstream::Unsubscribe(topic)) => {
                         if !self.hub.contains(&topic) {
