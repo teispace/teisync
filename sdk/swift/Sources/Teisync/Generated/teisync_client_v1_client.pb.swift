@@ -2405,6 +2405,13 @@ public nonisolated struct Teisync_Client_V1_Row: Sendable {
   /// Its newest write's hybrid clock reading.
   public var updatedHlc: UInt64 = 0
 
+  /// The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+  /// and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+  public var createdBy: Data = Data()
+
+  /// The account of its newest write (the last writer), the same way.
+  public var updatedBy: Data = Data()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -8728,7 +8735,7 @@ nonisolated extension Teisync_Client_V1_WriteReply: SwiftProtobuf.Message, Swift
 
 nonisolated extension Teisync_Client_V1_Row: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Row"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}id\0\u{1}deleted\0\u{1}fields\0\u{3}created_hlc\0\u{3}updated_hlc\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{1}id\0\u{1}deleted\0\u{1}fields\0\u{3}created_hlc\0\u{3}updated_hlc\0\u{3}created_by\0\u{3}updated_by\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -8742,6 +8749,8 @@ nonisolated extension Teisync_Client_V1_Row: SwiftProtobuf.Message, SwiftProtobu
       case 4: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Teisync_Sync_V1_ValueMsg>.self, value: &self.fields) }()
       case 5: try { try decoder.decodeSingularUInt64Field(value: &self.createdHlc) }()
       case 6: try { try decoder.decodeSingularUInt64Field(value: &self.updatedHlc) }()
+      case 7: try { try decoder.decodeSingularBytesField(value: &self.createdBy) }()
+      case 8: try { try decoder.decodeSingularBytesField(value: &self.updatedBy) }()
       default: break
       }
     }
@@ -8766,6 +8775,12 @@ nonisolated extension Teisync_Client_V1_Row: SwiftProtobuf.Message, SwiftProtobu
     if self.updatedHlc != 0 {
       try visitor.visitSingularUInt64Field(value: self.updatedHlc, fieldNumber: 6)
     }
+    if !self.createdBy.isEmpty {
+      try visitor.visitSingularBytesField(value: self.createdBy, fieldNumber: 7)
+    }
+    if !self.updatedBy.isEmpty {
+      try visitor.visitSingularBytesField(value: self.updatedBy, fieldNumber: 8)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -8776,6 +8791,8 @@ nonisolated extension Teisync_Client_V1_Row: SwiftProtobuf.Message, SwiftProtobu
     if lhs.fields != rhs.fields {return false}
     if lhs.createdHlc != rhs.createdHlc {return false}
     if lhs.updatedHlc != rhs.updatedHlc {return false}
+    if lhs.createdBy != rhs.createdBy {return false}
+    if lhs.updatedBy != rhs.updatedBy {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -99,6 +99,10 @@ const ENGINE_DDL: &[&str] = &[
      account BLOB, PRIMARY KEY (space, device)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_franking (space BLOB NOT NULL, id BLOB NOT NULL, commitment BLOB NOT NULL, \
      tag BLOB NOT NULL, PRIMARY KEY (space, id)) WITHOUT ROWID",
+    // The account each device that wrote a record here writes for, in readable and server spaces (design §14.1,
+    // G1): NULL until the server named it, empty when the server knows none.
+    "CREATE TABLE IF NOT EXISTS _ts_author (space BLOB NOT NULL, device BLOB NOT NULL, author BLOB, \
+     PRIMARY KEY (space, device)) WITHOUT ROWID",
 ];
 
 /// Columns added to engine tables after they first shipped: (table, column, type). A database made before gets

@@ -10,6 +10,7 @@
 //!
 //! The store is synchronous and owns one connection; the client runs it on its own thread.
 
+mod authors;
 mod cipher;
 mod codec;
 mod engine;
@@ -33,6 +34,7 @@ mod tags;
 mod windows;
 mod write;
 
+pub use authors::Author;
 pub use cipher::StoreKey;
 pub use error::StoreError;
 pub use export::{ExportCounts, FileIn, FileOut};
