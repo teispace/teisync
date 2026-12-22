@@ -42,10 +42,22 @@ pub(crate) struct Admin<S, A, B> {
     pub token: Option<String>,
     /// Tokens that act for one tenant only (`[[admin.tenant]]`).
     pub tenant_tokens: Vec<(TenantId, String)>,
+    /// Each tenant's residency label (`[[tenants]] residency`), and the region this server runs in (`region`).
+    pub residency: Residency,
     /// Each tenant's issuers, to turn subjects into accounts.
     pub issuers: HashMap<TenantId, Vec<Issuer>>,
     /// File bytes, deleted with their space (`None`: no files API).
     pub objects: Option<Arc<dyn Objects>>,
+}
+
+/// Where the tenants' data is meant to live: labels the operator sets. They don't move data (see
+/// `docs/operations.md`, "Data residency").
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Residency {
+    /// The region this server runs in, when the operator named one.
+    pub region: Option<String>,
+    /// Each labelled tenant's residency.
+    pub tenants: HashMap<TenantId, String>,
 }
 
 /// A trusted issuer, as the admin API names accounts by it.
@@ -296,6 +308,7 @@ struct ServerOp {
     remove_devices,
     set_quota,
     get_quota,
+    list_tenants,
     audit_log,
 ))]
 pub(crate) struct Doc;
@@ -321,6 +334,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/devices/remove", post(remove_devices::<S, A, B>))
         .route("/v1/admin/accounts/{account}/quota", put(set_quota::<S, A, B>).get(get_quota::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
+        .route("/v1/admin/tenants", get(list_tenants::<S, A, B>))
         .with_state(admin.clone())
         .merge(crate::admin_events::routes(admin.clone()))
         .merge(crate::admin_inspect::routes(admin.clone()))
@@ -1853,6 +1867,60 @@ struct AccountQuota {
     own_quota: Option<u64>,
 }
 
+/// Lists the configured tenants and the server's region.
+///
+/// `GET /v1/admin/tenants`: the configured tenants (a tenant's own token: its own), each with its issuers and its
+/// residency label, and the server's region: `{"region", "tenants": [{"id", "residency", "issuers"}]}`.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/tenants",
+    operation_id = "listTenants",
+    tag = "admin-ops",
+    responses(
+        (status = 200, description = "The tenants this token reaches, in id order, and the server's region", body = TenantList),
+    ),
+    security(("admin" = [])),
+)]
+async fn list_tenants<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let scope = a.guard(&headers)?;
+    let mut ids: Vec<TenantId> = a.issuers.keys().copied().filter(|t| scope.check(*t).is_ok()).collect();
+    ids.sort_unstable();
+    let tenants: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|t| {
+            let issuers: Vec<&str> =
+                a.issuers.get(t).map(|l| l.iter().map(|i| i.name.as_str()).collect()).unwrap_or_default();
+            serde_json::json!({ "id": t.to_string(), "residency": a.residency.tenants.get(t), "issuers": issuers })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "region": a.residency.region, "tenants": tenants })).into_response())
+}
+
+/// The configured tenants, and the server's region.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct TenantList {
+    /// The region this server runs in (`region`), if the operator named one.
+    region: Option<String>,
+    /// The tenants this token reaches, in id order.
+    tenants: Vec<TenantEntry>,
+}
+
+/// A configured tenant.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+struct TenantEntry {
+    /// Its id (UUID).
+    id: String,
+    /// Its residency label (`[[tenants]] residency`), if it has one.
+    residency: Option<String>,
+    /// The issuers of the sign-in tokens it trusts (`iss`).
+    issuers: Vec<String>,
+}
+
 /// Reads the audit log, a page at a time.
 ///
 /// `GET /v1/admin/audit?tenant=…&after=…&limit=…`: the audit log, oldest first; every tenant's without `tenant`.
@@ -2181,6 +2249,7 @@ async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     }
     let schema = a.gw.server.schema().map(|s| &**s);
     let (collections, latest) = (crate::export::collections(schema), crate::export::latest(schema));
-    let body = crate::export::body(a.store.clone(), tenant, info, collections, latest);
+    let residency = a.residency.tenants.get(&tenant).cloned();
+    let body = crate::export::body(a.store.clone(), (tenant, residency), info, collections, latest);
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }
