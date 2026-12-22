@@ -123,7 +123,7 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
 }
 
 /// Prepares a connection: pragmas, engine tables (with the columns added since), collection tables, columns a newer
-/// schema renamed (from a field's alias) or added, and indexes.
+/// schema renamed (from a field's alias) or added, indexes, and search indexes.
 pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; \
@@ -168,6 +168,7 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
             tx.execute(&s, [])?;
         }
     }
+    crate::fts::prepare(&tx, schema)?;
     tx.commit()?;
     Ok(())
 }

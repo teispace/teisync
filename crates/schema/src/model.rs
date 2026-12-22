@@ -188,6 +188,17 @@ pub enum FieldType {
     Any,
 }
 
+impl FieldType {
+    /// Whether full-text search can read it (`fts`): text, or a list or set of text.
+    pub fn is_text_like(&self) -> bool {
+        match self {
+            Self::Text => true,
+            Self::List(t) | Self::Set(t) => **t == Self::Text,
+            _ => false,
+        }
+    }
+}
+
 /// One field.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Field {
@@ -262,6 +273,9 @@ pub struct Collection {
     pub fields: BTreeMap<String, Field>,
     /// Indexes by name: field names in order.
     pub indexes: BTreeMap<String, Vec<String>>,
+    /// Table collections only: the text fields full-text search reads (`fts = ["title", "notes"]`), in order; empty
+    /// when the collection isn't searchable. Devices keep an FTS5 index of them inside the store (design §14.2 B6).
+    pub fts: Vec<String>,
     /// Kv collections only: what the log keeps of its writes (design §5).
     pub log: KvLog,
     /// Append collections only: the table collection whose records own this collection's series (a ride owns

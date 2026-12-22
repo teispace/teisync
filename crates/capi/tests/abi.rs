@@ -28,6 +28,7 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+fts = ["body"]
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -242,6 +243,27 @@ fn write_then_read_locally() {
         .unwrap();
     assert_eq!(q.rows.len(), 1);
     assert_eq!(Value::try_from(q.rows[0].values[0].clone()).unwrap(), Value::from("hi"));
+
+    // Full-text search, in the space and everywhere, with and without an excerpt.
+    let search = |space: Vec<u8>, text: &str, snippet| {
+        e.call::<pb::SearchReply>(
+            Method::Search,
+            &pb::SearchRequest { space, collection: "note".into(), text: text.into(), limit: 0, snippet },
+        )
+    };
+    let found = search(space.as_bytes().to_vec(), "h", None).unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!((found.hits[0].id.clone(), found.hits[0].space.clone()), (id.clone(), space.as_bytes().to_vec()));
+    assert_eq!(found.hits[0].snippet, None);
+    let marks = pb::SearchSnippet { open: "<".into(), close: ">".into(), ellipsis: String::new(), tokens: 0 };
+    let found = search(Vec::new(), "hi ", Some(marks)).unwrap();
+    assert_eq!(found.hits[0].snippet.as_deref(), Some("<hi>"));
+    assert_eq!(search(Vec::new(), "nothing", None).unwrap().hits, vec![]);
+    let no_fts = e.call::<pb::SearchReply>(
+        Method::Search,
+        &pb::SearchRequest { collection: "ride".into(), text: "x".into(), ..Default::default() },
+    );
+    assert_eq!(no_fts.unwrap_err().code(), ErrorCode::Invalid);
 
     let del = pb::WriteRequest {
         space: space.as_bytes().to_vec(),

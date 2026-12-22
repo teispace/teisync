@@ -105,6 +105,8 @@ struct RawCollection {
     #[serde(default)]
     indexes: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    fts: Vec<String>,
+    #[serde(default)]
     parent: Option<String>,
     #[serde(default)]
     on_delete: Option<String>,
@@ -259,6 +261,38 @@ fn subject_of(
     }
 }
 
+/// The fields full-text search reads (`fts`, design §14.2 B6): live text fields (or lists and sets of text) of a
+/// table collection, each named once by its name.
+fn fts_of(
+    coll: &str,
+    rc: &RawCollection,
+    kind: CollectionKind,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Vec<String>, SchemaError> {
+    if rc.fts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{coll}`: only table collections have fts")));
+    }
+    let mut seen = BTreeSet::new();
+    for name in &rc.fts {
+        if !seen.insert(name.as_str()) {
+            return Err(bad(format!("collection `{coll}`: fts names `{name}` twice")));
+        }
+        match fields.get(name) {
+            Some(f) if !f.retired && f.ty.is_text_like() => {}
+            Some(f) if !f.retired => {
+                return Err(bad(format!(
+                    "collection `{coll}`: fts field `{name}` must be text, list<text> or set<text>"
+                )));
+            }
+            _ => return Err(bad(format!("collection `{coll}`: fts: no live field `{name}`"))),
+        }
+    }
+    Ok(rc.fts.clone())
+}
+
 /// What a kv collection's log keeps (`log`, `ttl_ms`, design §5): only kv collections have one, and only one that
 /// keeps its latest entries has a TTL.
 fn kv_log(name: &str, rc: &RawCollection, kind: CollectionKind) -> Result<KvLog, SchemaError> {
@@ -388,6 +422,7 @@ impl Schema {
                 }
             }
             let subject = subject_of(name, rc, &fields)?;
+            let fts = fts_of(name, rc, kind, &fields)?;
             let collection = Collection {
                 name: name.clone(),
                 id: CollectionId(rc.id),
@@ -401,6 +436,7 @@ impl Schema {
                 delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
                 fields,
                 indexes: rc.indexes.clone(),
+                fts,
                 parent: series_parent(raw, name, rc, kind)?,
                 log: kv_log(name, rc, kind)?,
                 sync: rc.sync,
@@ -1366,6 +1402,26 @@ colour="red""#,
         ] {
             assert!(Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err());
         }
+    }
+
+    #[test]
+    fn fts_names_live_text_fields_of_a_table() {
+        let fields = "fields = { title = { tag = 1, type = \"text\" }, tags = { tag = 2, type = \"list<text>\" }, \
+                      n = { tag = 3, type = \"i64\" }, gone = { tag = 4, type = \"text\", retired = true }, \
+                      memo = { tag = 5, type = \"text\", local = true }, \
+                      label = { tag = 6, type = \"text\", aliases = [\"name\"] } }";
+        let s = Schema::from_toml(&format!(
+            "version = 1\n[collections.note]\nid = 1\n{fields}\nfts = [\"title\", \"tags\", \"memo\"]"
+        ))
+        .unwrap();
+        assert_eq!(s.collections["note"].fts, ["title", "tags", "memo"]);
+        let none = Schema::from_toml(&format!("version = 1\n[collections.note]\nid = 1\n{fields}")).unwrap();
+        assert_eq!(none.collections["note"].fts, Vec::<String>::new(), "not searchable unless it says so");
+        for bad in ["[\"n\"]", "[\"gone\"]", "[\"nothing\"]", "[\"title\", \"title\"]", "[\"name\"]"] {
+            let toml = format!("version = 1\n[collections.note]\nid = 1\n{fields}\nfts = {bad}");
+            assert!(Schema::from_toml(&toml).is_err(), "{bad}");
+        }
+        assert!(Schema::from_toml("version = 1\n[collections.p]\nid = 1\nkind = \"kv\"\nfts = [\"x\"]").is_err());
     }
 
     #[test]
