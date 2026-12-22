@@ -131,7 +131,8 @@ pub struct FeedSpec {
     /// Only events about spaces of these kinds; empty: all (and events about no space, such as devices').
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub space_kinds: Vec<String>,
-    /// Only events about these spaces (UUID text); empty: all (and events about no space).
+    /// Only events about these spaces (UUID text); empty: all (and events about no space). Needs [`Self::tenant`]:
+    /// space ids are per tenant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<String>,
     /// Only record and entry events of these collections (other kinds pass); empty: all.
@@ -225,8 +226,20 @@ fn check_secret(secret: &str) -> Result<(), String> {
 
 impl FeedSpec {
     /// Checks the definition: a webhook has an `http(s)` URL and a secret of at least 16 bytes, a pull feed neither;
-    /// the tenant is an id; filters are short.
+    /// the tenant is an id; filters are short; a feed of spaces names their tenant.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_as_stored()?;
+        // Space ids are per tenant (devices choose them), so `spaces` alone could match another tenant's space.
+        if !self.spaces.is_empty() && self.tenant.is_none() {
+            return Err("a feed that names spaces names their tenant too".into());
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate`] without the rules a definition stored before them may break (`spaces` without a
+    /// `tenant`), for a change that keeps its filters (a new secret): such a feed can still rotate a leaked secret.
+    /// It takes no event about a space until its tenant is named.
+    pub fn validate_as_stored(&self) -> Result<(), String> {
         match self.kind {
             FeedKind::Webhook => {
                 let url = self.url.as_deref().unwrap_or_default();
@@ -332,7 +345,8 @@ impl Feed {
         if !s.space_kinds.is_empty() && !ev.space.is_some_and(|sp| s.space_kinds.contains(&sp.kind)) {
             return false;
         }
-        if !s.spaces.is_empty() && !ev.space.is_some_and(|sp| self.spaces.contains(&sp.id)) {
+        // A space id names a space only within a tenant: a feed stored with `spaces` and no tenant takes none.
+        if !s.spaces.is_empty() && (self.tenant.is_none() || !ev.space.is_some_and(|sp| self.spaces.contains(&sp.id))) {
             return false;
         }
         match ev.collection.as_deref() {
@@ -1186,6 +1200,15 @@ mod cloud_tests {
         let many = FeedSpec { old_secrets: vec![old("an-older-secret-1", None); 5], ..spec.clone() };
         assert!(many.validate().is_err());
         assert!(FeedSpec { old_secrets: vec![old("short", None)], ..spec.clone() }.validate().is_err());
+    }
+
+    #[test]
+    fn a_feed_of_spaces_names_their_tenant() {
+        let space = "0193a1b2-0000-7000-8000-0000000000aa".to_owned();
+        let pull = FeedSpec { kind: FeedKind::Pull, spaces: vec![space], ..FeedSpec::default() };
+        assert!(pull.validate().is_err(), "another tenant may have a space with that id");
+        let tenant = Some("0193a1b2-0000-7000-8000-000000000001".to_owned());
+        assert!(FeedSpec { tenant, ..pull }.validate().is_ok());
     }
 
     #[test]

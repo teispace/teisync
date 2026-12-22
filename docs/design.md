@@ -1829,7 +1829,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   nothing new.
 - **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
   storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
-  space kinds, spaces (ids; up to 100) and collections. A space or space-kind filter leaves out events about no space.
+  space kinds, spaces (ids; up to 100; only with a tenant, as space ids are per tenant) and collections. A space or
+  space-kind filter leaves out events about no space.
   A definition with a newer field doesn't parse on an older server, which skips that feed: upgrade every node before
   using one. Each feed gets its own row per event it takes, with its own delivery state
   (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
@@ -2709,3 +2710,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1: leaving a space with one's records (`Client::leave_with`, C ABI method 330, Swift `leaveWith`, Kotlin `leaveWith`): the records this account created move to another space in chunks of 200 (creates with the same ids and merged values, `Move` tombstones naming the target), others' records, kv entries and series stay; copies first, tombstones only once the server took them; idempotent; a private space is left once the server has every move and refused none; files stay held by the source. A device operation, no wire op | A member leaving with their own records (#156) |
 | 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
 | 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |
+| 2026-12-22 | §8.5, §8.1: tenant isolation checked end to end (`server/bin/tests/tenancy.rs`: every client and admin route across two tenants, with every credential kind and colliding ids); a feed's `spaces` filter needs its `tenant`; `/v1/auth/refresh` and `/v1/auth/logout` charge only the address's rate, not the tenant named in an unchecked token | Multi-tenancy (#198, part 1) |

@@ -180,9 +180,14 @@ async fn readable_changes_emit_record_events_with_the_values_feeds_ask_for() {
         Member { account: bob, role: ROLE_READER, state: MemberState::Active },
     ];
     let space = w.space(SpaceMode::Readable, "team", members).await;
+    let tenant = Some(w.tenant.to_string());
+    // A feed stored before a feed of spaces had to name their tenant: it could match another tenant's space with
+    // the same id, so it takes no event about a space at all.
+    let stale = serde_json::to_string(&spec(|s| s.spaces = vec![space.to_string()])).unwrap();
+    w.server.store().feed_put(&FeedId("stale".into()), &stale, 1).await.unwrap();
     w.feeds(&[
-        ("this-space", spec(|s| s.spaces = vec![space.to_string()])),
-        ("another-space", spec(|s| s.spaces = vec![SpaceId::new_v7(NOW).to_string()])),
+        ("this-space", spec(|s| (s.spaces, s.tenant) = (vec![space.to_string()], tenant.clone()))),
+        ("another-space", spec(|s| (s.spaces, s.tenant) = (vec![SpaceId::new_v7(NOW).to_string()], tenant.clone()))),
     ])
     .await;
     let mut dev = w.device();
@@ -239,6 +244,7 @@ async fn readable_changes_emit_record_events_with_the_values_feeds_ask_for() {
     assert_eq!(w.events_of("elsewhere").await, Vec::<Json>::new());
     assert_eq!(w.events_of("this-space").await, all, "a feed of one space takes its events");
     assert_eq!(w.events_of("another-space").await, Vec::<Json>::new());
+    assert_eq!(w.events_of("stale").await, Vec::<Json>::new(), "spaces without a tenant take nothing");
 
     // A refused change and a retried one emit nothing; values too large for an event are left out.
     let mut reader = w.device();
@@ -413,7 +419,10 @@ fn feed_definitions_are_checked() {
     assert!(FeedSpec { kind: Pull, kinds: vec![String::new()], ..FeedSpec::default() }.validate().is_err());
     assert!(FeedSpec { kind: Pull, spaces: vec!["not-a-space".into()], ..FeedSpec::default() }.validate().is_err());
     let one = FeedSpec { kind: Pull, spaces: vec![SpaceId::new_v7(NOW).to_string()], ..FeedSpec::default() };
-    assert!(one.validate().is_ok());
+    assert!(one.validate().is_err(), "space ids are per tenant: a feed of spaces names its tenant");
+    assert!(one.validate_as_stored().is_ok(), "one stored before can still rotate its secret");
+    let tenant = Some(TenantId::new_random().to_string());
+    assert!(FeedSpec { tenant, ..one }.validate().is_ok());
     assert!(teisync_server_core::events::valid_feed_name("search-index_1.v2"));
     for bad in ["", "has space", "slash/", &"x".repeat(65)] {
         assert!(!teisync_server_core::events::valid_feed_name(bad), "{bad}");

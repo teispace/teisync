@@ -132,10 +132,10 @@ async fn refresh<S: SyncStore, A: Authenticator>(
     Json(body): Json<RefreshIn>,
 ) -> Response {
     let now = api.clock.now_ms();
+    // Only the address's rate applies (judged before routing). The tenant in a refresh token is the caller's word
+    // until the store finds the token, so charging it would let made-up tokens spend another tenant's budget; and
+    // a rotation that went through isn't refused afterwards, which could cost the device its sign-in.
     let Some((tenant, old, next)) = api.sessions.successor(&body.refresh_token, now) else { return signed_out() };
-    if let Err(r) = api.limiter.check(Limited::Http, None, &Who { tenant: Some(tenant), ..Who::default() }).await {
-        return limited(&r);
-    }
     let grace = u64::try_from(REFRESH_GRACE.as_millis()).unwrap_or(u64::MAX);
     let (account, device, issued, next) =
         match api.store.session_rotate(tenant, old, next.hash, next.expires_at_ms, now, grace).await {
@@ -183,12 +183,11 @@ async fn logout<S: SyncStore, A: Authenticator>(
     State(api): State<Arc<SessionApi<S, A>>>,
     Json(body): Json<RefreshIn>,
 ) -> Response {
+    // Only the address's rate (judged before routing): the token's tenant is the caller's word, and charging it
+    // would let anyone spend another tenant's budget with made-up tokens.
     let Some((tenant, token)) = Sessions::parse_refresh(&body.refresh_token) else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if let Err(r) = api.limiter.check(Limited::Http, None, &Who { tenant: Some(tenant), ..Who::default() }).await {
-        return limited(&r);
-    }
     match api.store.session_revoke(tenant, token).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => busy(),
