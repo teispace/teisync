@@ -1240,6 +1240,53 @@ public class TeisyncClient(
         return AttachReply.parseFrom(call(Method.METHOD_ATTACH_PATH, request)).value
     }
 
+    /**
+     * Attaches a file for the blob field [collection].[field], like [attach]: stored the way the field's `upload`
+     * says, and refused at once (`ERROR_CODE_TOO_LARGE`, or `ERROR_CODE_INVALID` for another type) past the field's
+     * `max_bytes` or `types`. The upload names the field, so the server applies the same policy.
+     */
+    public suspend fun attachField(
+        space: ByteString,
+        collection: String,
+        field: String,
+        data: ByteString,
+        mediaType: String,
+        name: String? = null,
+    ): Value {
+        val request = attachRequest {
+            this.space = space
+            this.data = data
+            this.collection = collection
+            this.field = field
+            this.mediaType = mediaType
+            if (name != null) this.name = name
+        }
+        return AttachReply.parseFrom(call(Method.METHOD_ATTACH, request)).value
+    }
+
+    /**
+     * Attaches the file at [path] for the blob field [collection].[field], like [attachField], without reading it
+     * into memory; its size is checked before anything is staged.
+     */
+    public suspend fun attachFieldPath(
+        space: ByteString,
+        collection: String,
+        field: String,
+        path: String,
+        mediaType: String,
+        name: String? = null,
+    ): Value {
+        val request = attachPathRequest {
+            this.space = space
+            this.path = path
+            this.collection = collection
+            this.field = field
+            this.mediaType = mediaType
+            if (name != null) this.name = name
+        }
+        return AttachReply.parseFrom(call(Method.METHOD_ATTACH_PATH, request)).value
+    }
+
     /** A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked. */
     public suspend fun fetch(value: Value): ByteString =
         FetchReply.parseFrom(call(Method.METHOD_FETCH, fetchRequest { this.value = value })).data

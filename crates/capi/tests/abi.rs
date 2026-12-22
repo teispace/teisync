@@ -882,6 +882,7 @@ fn attach_from_and_fetch_to_a_path() {
         mode: pb::FileMode::Sealed.into(),
         media_type: "video/mp4".into(),
         name: Some("clip.bin".into()),
+        ..Default::default()
     };
     // Files off.
     let e = Engine::local();
@@ -1047,7 +1048,7 @@ fn back_value(e: &Engine, space: &[u8], file: &std::path::Path) -> Option<teisyn
         path: file.display().to_string(),
         mode: pb::FileMode::Sealed.into(),
         media_type: "application/octet-stream".into(),
-        name: None,
+        ..Default::default()
     };
     e.call::<pb::AttachReply>(Method::AttachPath, &req).unwrap().value
 }
@@ -1149,4 +1150,53 @@ fn two_engines_sync_through_the_gateway() {
         p.push(suffix);
         let _ = std::fs::remove_file(p);
     }
+}
+
+#[test]
+fn attach_for_a_field_checks_its_upload_policy() {
+    const MEDIA: &str = r#"
+version = 1
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
+"#;
+    let dir = std::env::temp_dir().join(format!("teisync-capi-policy-{}", uuid::Uuid::new_v4()));
+    let files =
+        Some(pb::FilesConfig { url: "http://127.0.0.1:9".into(), dir: dir.join("files").display().to_string() });
+    let e = Engine::open(&pb::OpenRequest { schema: MEDIA.into(), files, ..Default::default() }).unwrap().0;
+    let req = pb::AttachRequest {
+        space: SpaceId::new_v7(1).as_bytes().to_vec(),
+        data: b"0123456789!".to_vec(),
+        media_type: "image/png".into(),
+        collection: "post".into(),
+        field: "photo".into(),
+        ..Default::default()
+    };
+    assert_eq!(e.call::<pb::AttachReply>(Method::Attach, &req).unwrap_err().code(), ErrorCode::TooLarge);
+    let text = pb::AttachRequest { data: b"hi".to_vec(), media_type: "text/plain".into(), ..req.clone() };
+    assert_eq!(e.call::<pb::AttachReply>(Method::Attach, &text).unwrap_err().code(), ErrorCode::Invalid);
+    let nope = pb::AttachRequest { data: b"hi".to_vec(), field: "nope".into(), ..req.clone() };
+    assert_eq!(e.call::<pb::AttachReply>(Method::Attach, &nope).unwrap_err().code(), ErrorCode::NotFound);
+    // Within the policy, stored the way the field says (direct) whatever `mode` asks.
+    let ok = pb::AttachRequest { data: b"png".to_vec(), mode: pb::FileMode::Sealed.into(), ..req };
+    let value = e.call::<pb::AttachReply>(Method::Attach, &ok).unwrap().value;
+    let back = e.call::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value }).unwrap();
+    assert_eq!(back.data, b"png");
+    // A path is checked by its size before it is staged.
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.png");
+    std::fs::write(&file, [0u8; 11]).unwrap();
+    let path = pb::AttachPathRequest {
+        space: ok.space.clone(),
+        path: file.display().to_string(),
+        media_type: "image/png".into(),
+        collection: "post".into(),
+        field: "photo".into(),
+        ..Default::default()
+    };
+    assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &path).unwrap_err().code(), ErrorCode::TooLarge);
+    std::fs::write(&file, [0u8; 10]).unwrap();
+    assert!(e.call::<pb::AttachReply>(Method::AttachPath, &path).is_ok());
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
 }

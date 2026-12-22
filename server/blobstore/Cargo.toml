@@ -10,24 +10,31 @@ repository.workspace = true
 [features]
 default = []
 ## S3-compatible object stores (AWS, R2, MinIO) through object_store.
-s3 = ["dep:object_store", "object_store/aws"]
+s3 = ["dep:object_store", "object_store/aws", "dep:base64", "dep:serde_json"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio", "query"] }
+base64 = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 object_store = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 teisync-foundation.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 
 [dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio", "query"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 uuid.workspace = true
 sha2.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "s3_post"
+required-features = ["s3"]

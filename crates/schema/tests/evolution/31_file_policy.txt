@@ -1,0 +1,23 @@
+A blob field's upload policy: a tighter one needs care (apps on the old schema upload files the server now
+refuses), a looser one is compatible.
+=== old
+version = 1
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", max_bytes = 1000, types = ["image/*"] }, clip = { tag = 2, type = "blob", max_bytes = 1000 } }
+=== new
+version = 2
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", max_bytes = 2000, types = ["image/*", "video/*"] }, clip = { tag = 2, type = "blob", max_bytes = 500, types = ["video/mp4"] } }
+=== report
+schema 1 -> 2: 0 breaking, 1 needing care, 1 compatible
+
+needs care [field_file_policy_tightened] post.clip: file policy max_bytes 1000 -> 500, types [] -> [video/mp4]
+  The server refuses files past the new limits as soon as it runs this schema: apps on the old schema check the old ones, so their uploads of such files fail until they update. Files already stored stay.
+
+compatible [field_file_policy_loosened] post.photo: file policy max_bytes 1000 -> 2000, types [image/*] -> [image/*, video/*]
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.
