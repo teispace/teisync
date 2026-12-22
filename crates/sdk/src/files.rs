@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use teisync_blobs::{Addr, BlobRef, Body, SealOptions};
-use teisync_foundation::{BlobRefBytes, Clock, SpaceId, Value};
+use teisync_foundation::{BlobRefBytes, Clock, ErrorKind, SpaceId, Value};
 use teisync_schema::{FilePolicy, UploadMode, VariantSpec};
 use teisync_store::{FileObject, NewUpload, Store, StoreError, Upload, staged_name};
 use tokio::sync::Notify;
@@ -213,6 +213,9 @@ struct ObjectOut {
 #[derive(Deserialize)]
 struct BatchOut {
     objects: Vec<ObjectOut>,
+    /// Downloads: when the server stops keeping the file (its field's retention); absent when it keeps it.
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
 }
 
 impl Files {
@@ -644,12 +647,15 @@ impl Files {
 
     /// Does every transfer due now that the conditions allow; returns how long until the next one, if any.
     async fn work(&self) -> Option<Duration> {
+        // Copies of files the server no longer keeps go whatever the network does.
+        let expiry = self.drop_expired();
+        let wait = |at: u64| Duration::from_millis(at.saturating_sub(self.clock.now_ms()));
         if !self.on.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
+            return expiry.map(wait);
         }
         let (conditions, policy) = *self.conditions.lock().unwrap_or_else(PoisonError::into_inner);
         if !conditions.online {
-            return None;
+            return expiry.map(wait);
         }
         let uploads = policy.allows(conditions);
         loop {
@@ -687,8 +693,24 @@ impl Files {
                 };
             }
         }
-        let next = self.store.lock().unwrap_or_else(PoisonError::into_inner).next_transfer_at(uploads).ok()??;
-        Some(Duration::from_millis(next.saturating_sub(self.clock.now_ms())))
+        let next = self.store.lock().unwrap_or_else(PoisonError::into_inner).next_transfer_at(uploads).ok().flatten();
+        [next, expiry].into_iter().flatten().min().map(wait)
+    }
+
+    /// Drops this device's cached copies of files whose retention ended (design §9): the server no longer keeps
+    /// them, so neither does the device. Returns the next expiry ahead, for the worker to wake then.
+    pub(crate) fn drop_expired(&self) -> Option<u64> {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let gone = store.take_expired_files(WORK_BATCH * 8).unwrap_or_default();
+            for id in &gone {
+                let _ = std::fs::remove_file(self.cached(id));
+            }
+            if gone.len() < WORK_BATCH * 8 {
+                break;
+            }
+        }
+        store.next_file_expiry().ok().flatten()
     }
 
     /// When to try again after `attempts` failures: 5 s doubling to an hour.
@@ -792,6 +814,12 @@ impl Files {
         });
         let out: BatchOut =
             self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
+        // When the server stops keeping it, so a copy this device caches goes then too.
+        let id = *blob.blob_id.as_bytes();
+        let _ = self.store.lock().unwrap_or_else(PoisonError::into_inner).set_file_expiry(id, out.expires_at_ms);
+        if out.expires_at_ms.is_some() {
+            self.wake.notify_one();
+        }
         out.objects
             .into_iter()
             .map(|o| o.action.ok_or_else(|| Fail::Retry("the file isn't stored yet".into())))
@@ -816,6 +844,8 @@ impl Files {
             let b = teisync_blobs::open_inline(&blob).map_err(invalid)?;
             return tokio::fs::write(dest, b).await.map_err(invalid);
         }
+        // Never from a copy whose retention ended.
+        self.drop_expired();
         let part = dest.with_file_name(format!(
             ".{}.teisync-{}.part",
             dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -988,6 +1018,8 @@ impl Files {
         if matches!(blob.body, Body::Inline { .. }) {
             return Ok(teisync_blobs::open_inline(&blob).map_err(invalid)?.to_vec());
         }
+        // A copy whose retention ended goes first (the worker may not have woken yet).
+        self.drop_expired();
         if let Ok(b) = tokio::fs::read(self.cached(&id)).await {
             return Ok(b);
         }
@@ -1114,6 +1146,17 @@ async fn capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, Fail> {
     Ok(out)
 }
 
+/// A failed download as the caller sees it: a file whose retention ended (`410`, or `404` once the server has
+/// forgotten it) or that no space of the account holds is gone for good (kind `not_found`); anything else says why.
+fn download_failed(why: String) -> Error {
+    for status in [410, 404] {
+        if why.starts_with(&status.to_string()) {
+            return Error::Server { status, message: why, kind: Some(ErrorKind::NotFound), retry_after_ms: None };
+        }
+    }
+    invalid(format!("couldn't download the file: {why}"))
+}
+
 /// A failure that leaves the partial file unusable: it goes.
 const fn bad(e: Error) -> (Error, bool) {
     (e, false)
@@ -1129,17 +1172,10 @@ fn retry(f: Fail) -> (Error, bool) {
     (download_error(f), true)
 }
 
-/// A download that failed: the server's `404` (no such file here, or not stored) as kind `not_found`, the rest as
-/// before.
+/// A download that failed, as [`download_failed`] says.
 fn download_error(f: Fail) -> Error {
     match f {
-        Fail::Retry(why) | Fail::Never(why) if why.starts_with("404") => Error::Server {
-            status: 404,
-            message: format!("couldn't download the file: {why}"),
-            kind: Some(teisync_foundation::ErrorKind::NotFound),
-            retry_after_ms: None,
-        },
-        Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't download the file: {why}")),
+        Fail::Retry(why) | Fail::Never(why) => download_failed(why),
     }
 }
 

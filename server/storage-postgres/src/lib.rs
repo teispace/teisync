@@ -79,6 +79,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0035_api_keys.sql"),
     include_str!("migrations/0036_support_requests.sql"),
     include_str!("migrations/0037_space_authors.sql"),
+    include_str!("migrations/0038_blob_retention.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1099,6 +1100,7 @@ impl SyncStore for PgStore {
         size: u64,
         a: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
         retried("blob_attach", || async {
@@ -1107,21 +1109,24 @@ impl SyncStore for PgStore {
             // Inserted, or a released hold taken again: one row back. Already held: none.
             let stmt = tx
                 .prepare_cached(
-                    "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
-                     VALUES ($1, $2, $3, $4, $5, $6)
+                    "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
                      ON CONFLICT (tenant_id, blob_id, space_id) DO UPDATE
-                       SET released_ms = NULL, account_id = excluded.account_id
-                       WHERE blobs.released_ms IS NOT NULL
+                       SET released_ms = NULL, account_id = excluded.account_id, expires_ms = excluded.expires_ms
+                       WHERE blobs.released_ms IS NOT NULL OR blobs.expires_ms <= excluded.created_ms
                      RETURNING 1",
                 )
                 .await
                 .pg()?;
             let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
             let added = !tx
-                .query(&stmt, &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..]])
+                .query(&stmt, &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..], &expires_ms])
                 .await
                 .pg()?
                 .is_empty();
+            if added && let Some(at) = expires_ms {
+                gc_schedule(&tx, t, blob, at).await?;
+            }
             if added {
                 let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&tx, t, s, &events, |_| head).await?;
@@ -1168,7 +1173,7 @@ impl SyncStore for PgStore {
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT space_id, size, account_id, released_ms FROM blobs
+                "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
                  WHERE tenant_id = $1 AND blob_id = $2 ORDER BY space_id",
             )
             .await
@@ -1183,6 +1188,7 @@ impl SyncStore for PgStore {
                         .map(|a| AccountId::from_slice(a).ok_or_else(|| corrupt("account id")))
                         .transpose()?,
                     released_ms: get(r, 3)?,
+                    expires_ms: get(r, 4)?,
                 })
             })
             .collect()
@@ -1214,6 +1220,36 @@ impl SyncStore for PgStore {
             }
             tx.commit().await.pg()?;
             Ok(purged)
+        })
+        .await
+    }
+
+    async fn blob_expire(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        retried("blob_expire", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            let stmt = tx
+                .prepare_cached(
+                    "DELETE FROM blobs WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3
+                     AND expires_ms IS NOT NULL AND expires_ms <= $4",
+                )
+                .await
+                .pg()?;
+            let expired = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &now_ms]).await.pg()? > 0;
+            if expired {
+                let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(expired)
         })
         .await
     }

@@ -856,6 +856,21 @@ impl Checker<'_> {
                 },
             );
         }
+        self.file_policy(at, of, nf);
+        if of.class != nf.class {
+            self.care(
+                Verdict::Compatible,
+                "field_class_changed",
+                at,
+                format!("class {} -> {}", opt(of.class.map(name_of).as_deref()), opt(nf.class.map(name_of).as_deref())),
+                "Events, exports and the privacy manifest follow the new class once the server runs it; regenerate \
+                 the manifest (`teisync-codegen --privacy`).",
+            );
+        }
+    }
+
+    /// A blob field's upload policy and retention.
+    fn file_policy(&mut self, at: &str, of: &Field, nf: &Field) {
         if (of.max_bytes, &of.types) != (nf.max_bytes, &nf.types) {
             let smaller = match (of.max_bytes, nf.max_bytes) {
                 (_, None) => false,
@@ -884,14 +899,15 @@ impl Checker<'_> {
                 self.push(Verdict::Compatible, "field_file_policy_loosened", at, what);
             }
         }
-        if of.class != nf.class {
+        if of.retain_ms != nf.retain_ms {
+            let ms = |v: Option<u64>| v.map(|n| format!("{n}ms"));
             self.care(
                 Verdict::Compatible,
-                "field_class_changed",
+                "field_retain_changed",
                 at,
-                format!("class {} -> {}", opt(of.class.map(name_of).as_deref()), opt(nf.class.map(name_of).as_deref())),
-                "Events, exports and the privacy manifest follow the new class once the server runs it; regenerate \
-                 the manifest (`teisync-codegen --privacy`).",
+                format!("retain {} -> {}", opt(ms(of.retain_ms).as_deref()), opt(ms(nf.retain_ms).as_deref())),
+                "The server sets a file's expiry from its own schema when the file is committed: files committed \
+                 before keep theirs, new commits take the new one.",
             );
         }
     }
