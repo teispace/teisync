@@ -28,8 +28,9 @@ sqlite3mc-src = { workspace = true, optional = true }
 rusqlite.workspace = true
 teisync-foundation.workspace = true
 teisync-schema.workspace = true
-# `bundled` only matters without `cipher` (then the tests compile to nothing); with it, `in_gecko` wins.
-teisync-store = { workspace = true, features = ["bundled"] }
+# `bundled` only matters without `cipher` (then the tests compile to nothing); with it, `in_gecko` wins. A path with
+# no version: teisync-store depends on this crate, so the published package drops this dev-dependency.
+teisync-store = { path = "../store", features = ["bundled"] }
 
 [lints]
 workspace = true
