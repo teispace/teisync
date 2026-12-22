@@ -275,7 +275,8 @@ async fn the_server_answers_as_described() {
     // A pull feed first, so that the feed routes answer with the events what follows makes.
     let feed = json!({ "kind": "pull", "tenant": TENANT }).to_string();
     let (status, body) = http(&addr, "PUT", "/v1/admin/events/feeds/contract", ADMIN, &feed).await;
-    assert_eq!(status, 201, "{body}");
+    // 200 when it is there already: on Postgres and MySQL the suites share one database.
+    assert!(status == 201 || status == 200, "{status} {body}");
 
     // A space to call the space routes on, besides an unknown one.
     let owner = common::subject("contract");
