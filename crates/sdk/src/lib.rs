@@ -50,6 +50,7 @@ mod export;
 mod files;
 #[cfg(feature = "http")]
 mod http;
+mod leave_with;
 #[cfg(feature = "private")]
 mod link;
 mod mailbox;
@@ -80,6 +81,7 @@ pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
 pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
+pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
@@ -107,8 +109,8 @@ pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
     Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
-    PendingTarget, PendingTouch, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState, Window,
-    Writer,
+    PendingTarget, PendingTouch, RecordRef, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState,
+    Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]

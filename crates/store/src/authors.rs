@@ -154,6 +154,11 @@ fn is_private(conn: &Connection, space: SpaceId) -> Result<bool, StoreError> {
 }
 
 impl Store {
+    /// Whether this device holds `space` as private (end-to-end encrypted): its authors are identities.
+    pub fn space_is_private(&self, space: SpaceId) -> Result<bool, StoreError> {
+        is_private(&self.conn, space)
+    }
+
     /// The author of `device`'s writes in `space`, when this device knows it (see the module docs).
     pub fn author(&self, space: SpaceId, device: DeviceId) -> Result<Option<Author>, StoreError> {
         Authors::new(self)?.of(space, device)
