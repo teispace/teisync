@@ -6,6 +6,11 @@
 //! [`Client::fetch`] returns a file's bytes: inline, from this device's staging or cache, or downloaded,
 //! checked and cached. [`Client::release_file`] tells the server a space no longer needs a file.
 //!
+//! **Upload policies.** [`Client::attach_field`] attaches a file for a blob field: stored the way the field's
+//! `upload` says, and refused at once past its `max_bytes` or `types` ([`Error::File`]), which the server checks
+//! again. A file attached without a field is checked against the loosest of the schema's blob fields, as the
+//! server does.
+//!
 //! **Power.** The worker never polls: it sleeps until the next queued transfer is due or something wakes it (an
 //! attach, a release, a new token, the host reporting the network). Background uploads wait while the host says
 //! the device is offline, or on a metered network or in low-power mode when the app's [`TransferPolicy`] says
@@ -21,6 +26,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use teisync_blobs::{Addr, BlobRef, Body, SealOptions};
 use teisync_foundation::{BlobRefBytes, Clock, SpaceId, Value};
+use teisync_schema::{FilePolicy, UploadMode};
 use teisync_store::{FileObject, NewUpload, Store, StoreError, Upload, staged_name};
 use tokio::sync::Notify;
 
@@ -145,6 +151,9 @@ struct Presigned {
     method: String,
     url: String,
     headers: Vec<(String, String)>,
+    /// `POST` (an S3 POST policy): form fields sent before the file.
+    #[serde(default)]
+    fields: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -310,7 +319,29 @@ impl Files {
         self.dir.join("cache").join(hex(blob))
     }
 
-    /// Stages `bytes` and queues the upload; returns the field value.
+    /// How a file for `field` is stored and what it may be: the field's `upload` (`None` when it names a mode the
+    /// caller gives) and policy; for no field, the loosest policy of the schema's blob fields.
+    pub(crate) fn field_policy(&self, field: Option<(&str, &str)>) -> Result<(Option<FileMode>, FilePolicy), Error> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let schema = store.schema();
+        let Some((collection, name)) = field else { return Ok((None, schema.loosest_file_policy())) };
+        let f = schema.blob_field(collection, name).ok_or_else(|| {
+            Error::Store(StoreError::Unknown { what: "blob field", name: format!("{collection}.{name}") })
+        })?;
+        let mode = match f.upload.unwrap_or_default() {
+            UploadMode::Inline => FileMode::Inline,
+            UploadMode::Direct => FileMode::Direct,
+            // This device seals in fixed chunks; content-defined ones are for files edited in place.
+            UploadMode::Sealed | UploadMode::SealedCdc => FileMode::Sealed,
+            UploadMode::External => {
+                return Err(invalid("an external field's files are the app's: write the reference"));
+            }
+        };
+        Ok((Some(mode), f.file_policy()))
+    }
+
+    /// Stages `bytes` and queues the upload; returns the field value. With `field` (`collection`, `field`) the
+    /// file is stored as the field says (`mode` is not used) and checked against its policy.
     pub(crate) fn attach(
         &self,
         space: SpaceId,
@@ -318,15 +349,21 @@ impl Files {
         mode: FileMode,
         media_type: &str,
         name: Option<String>,
+        field: Option<(&str, &str)>,
     ) -> Result<Value, Error> {
+        let (own, policy) = self.field_policy(field)?;
+        let mode = own.unwrap_or(mode);
+        policy.check(bytes.len() as u64, media_type).map_err(Error::File)?;
         if mode == FileMode::Inline {
             let blob = teisync_blobs::inline(bytes.to_vec(), media_type, name).map_err(invalid)?;
             return Ok(Value::Blob(blob.to_bytes().map_err(invalid)?));
         }
-        self.attach_reader(space, bytes, mode, media_type, name)
+        let up = Policy::for_upload(field, &policy);
+        self.attach_reader(space, bytes, mode, media_type, name, &up)
     }
 
-    /// Stages the file at `path` without holding it in memory (chunk by chunk) and queues the upload.
+    /// Stages the file at `path` without holding it in memory (chunk by chunk) and queues the upload; `field` as
+    /// for [`Files::attach`].
     pub(crate) fn attach_path(
         &self,
         space: SpaceId,
@@ -334,15 +371,23 @@ impl Files {
         mode: FileMode,
         media_type: &str,
         name: Option<String>,
+        field: Option<(&str, &str)>,
     ) -> Result<Value, Error> {
+        let (own, policy) = self.field_policy(field)?;
+        let mode = own.unwrap_or(mode);
+        let size = std::fs::metadata(path).map_err(invalid)?.len();
+        policy.check(size, media_type).map_err(Error::File)?;
         if mode == FileMode::Inline {
-            return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name);
+            return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name, field);
         }
         let file = std::io::BufReader::new(std::fs::File::open(path).map_err(invalid)?);
-        self.attach_reader(space, file, mode, media_type, name)
+        let up = Policy::for_upload(field, &policy);
+        self.attach_reader(space, file, mode, media_type, name, &up)
     }
 
-    /// Stages what `reader` yields, object by object, and queues the upload (none for a local space).
+    /// Stages what `reader` yields, object by object, and queues the upload (none for a local space). The file is
+    /// checked against `policy` once its size is known (a reader's isn't before); the field and media type go
+    /// with the upload as `policy` says.
     pub(crate) fn attach_reader<R: Read>(
         &self,
         space: SpaceId,
@@ -350,6 +395,7 @@ impl Files {
         mode: FileMode,
         media_type: &str,
         name: Option<String>,
+        policy: &Policy,
     ) -> Result<Value, Error> {
         let (blob, objects, dir) = match mode {
             FileMode::Inline => return Err(invalid("inline files are attached from bytes")),
@@ -407,12 +453,22 @@ impl Files {
                 }
             }
         };
+        if let Err(e) = policy.policy.check(blob.size, media_type) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(Error::File(e));
+        }
+        // The server learns a sealed file's media type only when a policy needs it, and never one it can't read
+        // (which would fail the upload for good).
+        let send_type = mode == FileMode::Direct || !policy.policy.types.is_empty();
         let up = NewUpload {
             blob: *blob.blob_id.as_bytes(),
             space,
             size: blob.size,
             objects,
             staged: dir.to_string_lossy().into_owned(),
+            field: policy.field.clone(),
+            media_type: (send_type && teisync_schema::files::valid_media_type(media_type))
+                .then(|| media_type.to_owned()),
         };
         {
             // A local space's file stays staged on this device: no server knows the space.
@@ -520,11 +576,28 @@ impl Files {
     /// anywhere (a lost network, the app killed) resumes with what is missing.
     async fn upload(&self, u: &Upload) -> Result<(), Fail> {
         let (space, blob) = (u.new.space.to_string(), hex(&u.new.blob));
+        // The field and media type the server checks its upload policy against, when known.
+        let policy = |mut v: serde_json::Value| {
+            if let Some(f) = &u.new.field {
+                v["field"] = f.as_str().into();
+            }
+            if let Some(t) = &u.new.media_type {
+                v["media_type"] = t.as_str().into();
+            }
+            v
+        };
         for group in u.new.objects.chunks(TRANSFER_BATCH) {
             let objects = serde_json::to_value(group).map_err(|e| Fail::Never(e.to_string()))?;
-            let batch = serde_json::json!({ "operation": "upload", "space": space, "blob": blob, "objects": objects });
-            let out: BatchOut =
-                self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
+            // `forms`: this device sends S3 POST policy forms.
+            let batch = serde_json::json!({
+                "operation": "upload", "space": space, "blob": blob, "objects": objects, "forms": true,
+            });
+            let out: BatchOut = self
+                .post("/v1/files/batch", &policy(batch))
+                .await?
+                .json()
+                .await
+                .map_err(|e| Fail::Retry(e.to_string()))?;
             for (o, out) in group.iter().zip(out.objects) {
                 let Some(a) = out.action else { continue };
                 // Streamed from the staged file with its length (object stores refuse chunked uploads), so a
@@ -532,11 +605,21 @@ impl Files {
                 let file = tokio::fs::File::open(Path::new(&u.new.staged).join(staged_name(o)))
                     .await
                     .map_err(|e| Fail::Never(format!("staged file: {e}")))?;
-                let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+                let bytes = tokio_util::io::ReaderStream::new(file);
                 let method =
                     reqwest::Method::from_bytes(a.method.as_bytes()).map_err(|e| Fail::Never(e.to_string()))?;
-                let mut req =
-                    self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size).body(body);
+                let mut req = if method == reqwest::Method::POST {
+                    // An S3 POST policy: the form's fields, then the bytes as its last part.
+                    let form = Form::new(&a.fields, o.size);
+                    self.http
+                        .post(&a.url)
+                        .header(reqwest::header::CONTENT_TYPE, form.content_type())
+                        .header(reqwest::header::CONTENT_LENGTH, form.len())
+                        .body(reqwest::Body::wrap_stream(form.body(bytes)))
+                } else {
+                    let req = self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size);
+                    req.body(reqwest::Body::wrap_stream(bytes))
+                };
                 for (k, v) in &a.headers {
                     req = req.header(k, v);
                 }
@@ -544,7 +627,8 @@ impl Files {
             }
         }
         let objects = serde_json::to_value(&u.new.objects).map_err(|e| Fail::Never(e.to_string()))?;
-        let commit = serde_json::json!({ "space": space, "blob": blob, "size": u.new.size, "objects": objects });
+        let commit =
+            policy(serde_json::json!({ "space": space, "blob": blob, "size": u.new.size, "objects": objects }));
         match self.post("/v1/files/commit", &commit).await {
             // An object went missing since (collected after a long wait): the next attempt uploads it again.
             Err(Fail::Never(why)) if why.starts_with("409") => Err(Fail::Retry(why)),
@@ -943,6 +1027,73 @@ impl<R: Read, W: Write> Read for Tee<R, W> {
     }
 }
 
+/// The upload policy a staged file is checked against, and the field its upload names.
+#[derive(Debug, Default)]
+pub(crate) struct Policy {
+    /// What the file may be.
+    pub(crate) policy: FilePolicy,
+    /// `collection.field`, named to the server only when the field has a policy of its own: a field without one
+    /// gets nothing more by name than the loosest policy, and the name stays off the server.
+    pub(crate) field: Option<String>,
+}
+
+impl Policy {
+    fn for_upload(field: Option<(&str, &str)>, policy: &FilePolicy) -> Self {
+        let field = field.filter(|_| !policy.is_open()).map(|(c, f)| format!("{c}.{f}"));
+        Self { policy: policy.clone(), field }
+    }
+}
+
+/// A `multipart/form-data` body for an S3 POST policy upload: the policy's fields in order, then the file as the
+/// part named `file`, streamed with a length known up front (stores refuse chunked uploads).
+struct Form {
+    boundary: String,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    size: u64,
+}
+
+impl Form {
+    fn new(fields: &[(String, String)], size: u64) -> Self {
+        // Random enough never to occur in the fields; the file's bytes are delimited by length for the store, but
+        // the boundary must not appear in them either, which 32 random hex digits make vanishingly unlikely.
+        let boundary = format!("teisync-{}", hex(&rand_id()));
+        let mut head = Vec::new();
+        for (k, v) in fields {
+            head.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+            );
+        }
+        head.extend_from_slice(
+            // No type of its own: the object's is the policy's `Content-Type` field.
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\n\r\n")
+                .as_bytes(),
+        );
+        let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+        Self { boundary, head, tail, size }
+    }
+
+    fn content_type(&self) -> String {
+        format!("multipart/form-data; boundary={}", self.boundary)
+    }
+
+    /// The body's length.
+    fn len(&self) -> u64 {
+        self.head.len() as u64 + self.size + self.tail.len() as u64
+    }
+
+    /// The body: the fields, the file's bytes as `bytes` yields them, and the closing boundary.
+    fn body<S>(self, bytes: S) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static
+    where
+        S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+    {
+        use futures_util::StreamExt;
+        let head = futures_util::stream::once(std::future::ready(Ok(bytes::Bytes::from(self.head))));
+        let tail = futures_util::stream::once(std::future::ready(Ok(bytes::Bytes::from(self.tail))));
+        head.chain(bytes).chain(tail)
+    }
+}
+
 /// A name no other attach in this process uses at the same time, for a temporary staging directory.
 fn rand_id() -> [u8; 16] {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -952,4 +1103,31 @@ fn rand_id() -> [u8; 16] {
     out[..8].copy_from_slice(&t.to_le_bytes());
     out[8..].copy_from_slice(&(n ^ u64::from(std::process::id()) << 40).to_le_bytes());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_post_form_carries_the_fields_then_the_file_with_its_length() {
+        use futures_util::StreamExt;
+        let fields = vec![("key".to_owned(), "t/b/1/d".to_owned()), ("policy".to_owned(), "eyJ9".to_owned())];
+        let form = Form::new(&fields, 5);
+        let ct = form.content_type();
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap().to_owned();
+        let len = form.len();
+        let file =
+            futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"hel")), Ok(bytes::Bytes::from_static(b"lo"))]);
+        let body: Vec<u8> = form.body(file).map(|b| b.unwrap().to_vec()).concat().await;
+        assert_eq!(body.len() as u64, len, "the length is known before the bytes");
+        let text = String::from_utf8(body).unwrap();
+        let expect = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nt/b/1/d\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"policy\"\r\n\r\neyJ9\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\n\r\n\
+             hello\r\n--{boundary}--\r\n"
+        );
+        assert_eq!(text, expect);
+    }
 }

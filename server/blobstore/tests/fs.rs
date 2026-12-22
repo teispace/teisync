@@ -5,14 +5,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
-use teisync_blobstore::{BlobStore, FsBlobStore, check_key, fs_routes};
+use teisync_blobstore::{BlobStore, FsBlobStore, PutLimits, check_key, fs_routes};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn http(addr: &str, method: &str, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    http_typed(addr, method, url, None, body).await
+}
+
+async fn http_typed(addr: &str, method: &str, url: &str, ty: Option<&str>, body: &[u8]) -> (u16, Vec<u8>) {
     let path = url.split_once(addr).unwrap().1;
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let ty = ty.map(|t| format!("Content-Type: {t}\r\n")).unwrap_or_default();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{ty}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     s.write_all(head.as_bytes()).await.unwrap();
@@ -44,7 +49,7 @@ async fn upload_and_download_through_signed_urls() {
     let key = "00ff/b/0011/c/abcd";
 
     assert_eq!(store.head(key).await.unwrap(), None);
-    let put = store.presign_put(key, 5, Duration::from_secs(60)).await.unwrap();
+    let put = store.presign_put(key, PutLimits::bytes(5), Duration::from_secs(60)).await.unwrap();
     assert_eq!(http(&addr, "PUT", &put.url, b"too long").await.0, 413, "over the signed size");
     assert_eq!(http(&addr, "PUT", &put.url.replace("s=", "s=00"), b"hello").await.0, 403, "bad signature");
     assert_eq!(http(&addr, "PUT", &put.url, b"hello").await.0, 200);
@@ -69,6 +74,30 @@ async fn upload_and_download_through_signed_urls() {
     store.delete(key).await.unwrap();
     assert_eq!(store.head(key).await.unwrap(), None);
     assert!(check_key("../etc/passwd").is_err() && check_key("a//b").is_err() && check_key("A/b").is_err());
+    http_task.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_url_holds_its_content_type() {
+    let dir = std::env::temp_dir().join(format!("teisync-fs-{}", uuid::Uuid::new_v4()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let store = Arc::new(FsBlobStore::new(&dir, format!("http://{addr}"), [3; 32]));
+    let http_task = tokio::spawn(axum::serve(listener, fs_routes(store.clone())).into_future());
+    let key = "00ff/b/0011/d";
+    let ty = "text/plain; charset=utf-8";
+    let put = store.presign_put(key, PutLimits::typed(5, ty), Duration::from_secs(60)).await.unwrap();
+    // The device is told to send it.
+    assert_eq!(put.headers, vec![("content-type".to_owned(), ty.to_owned())]);
+    assert_eq!(http(&addr, "PUT", &put.url, b"hello").await.0, 415, "no type");
+    assert_eq!(http_typed(&addr, "PUT", &put.url, Some("image/png"), b"hello").await.0, 415, "another type");
+    let other = put.url.replace("t=text", "t=image");
+    assert_eq!(http_typed(&addr, "PUT", &other, Some("image/plain; charset=utf-8"), b"hello").await.0, 403);
+    assert_eq!(http_typed(&addr, "PUT", &put.url, Some(ty), b"hello!").await.0, 413, "over the size");
+    assert_eq!(http_typed(&addr, "PUT", &put.url, Some(ty), b"hello").await.0, 200);
+    assert_eq!(store.head(key).await.unwrap(), Some(5));
+    assert!(store.presign_put(key, PutLimits::typed(5, "a/b\r\nx: y"), Duration::from_secs(60)).await.is_err());
     http_task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -100,7 +129,7 @@ async fn large_objects_stream_back_whole_with_their_length() {
     let key = "00ff/b/0011/c/beef";
     // Many download pieces, the last one short.
     let bytes: Vec<u8> = (0..1_000_003u32).map(|i| (i % 251) as u8).collect();
-    let put = store.presign_put(key, bytes.len() as u64, Duration::from_secs(60)).await.unwrap();
+    let put = store.presign_put(key, PutLimits::bytes(bytes.len() as u64), Duration::from_secs(60)).await.unwrap();
     assert_eq!(http(&addr, "PUT", &put.url, &bytes).await.0, 200);
 
     let get = store.presign_get(key, Duration::from_secs(60)).await.unwrap();
@@ -154,10 +183,10 @@ async fn chunks_must_match_their_address_and_downloads_resume() {
 
     // Bytes that don't hash to the address are refused and leave nothing behind.
     let wrong = format!("00ff/b/0011/m/{}", hex(&[7; 32]));
-    let put = store.presign_put(&wrong, 10, ttl).await.unwrap();
+    let put = store.presign_put(&wrong, PutLimits::bytes(10), ttl).await.unwrap();
     assert_eq!(http(&addr, "PUT", &put.url, b"not those").await.0, 400);
     assert_eq!(store.head(&wrong).await.unwrap(), None);
-    let put = store.presign_put(&key, body.len() as u64, ttl).await.unwrap();
+    let put = store.presign_put(&key, PutLimits::bytes(body.len() as u64), ttl).await.unwrap();
     assert_eq!(http(&addr, "PUT", &put.url, &body).await.0, 200);
 
     // A download resumes where it stopped.

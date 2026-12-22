@@ -7,7 +7,8 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, \
-  tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" } }
+  tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" }, \
+  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -295,6 +296,43 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+    }
+
+    func testAttachForAFieldChecksItsUploadPolicy() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let client = try TeisyncClient(
+            schema: schema, files: FilesConfig(url: "http://127.0.0.1:9", directory: dir.path))
+        let space = newSpace()
+        do {
+            _ = try await client.attach(
+                space: space, Data(count: 11), collection: "note", field: "avatar", mediaType: "image/png")
+            XCTFail("over max_bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .tooLarge)
+        }
+        do {
+            _ = try await client.attach(
+                space: space, Data("hi".utf8), collection: "note", field: "avatar", mediaType: "text/plain")
+            XCTFail("not an image")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        let value = try await client.attach(
+            space: space, Data("png".utf8), collection: "note", field: "avatar", mediaType: "image/png")
+        let back = try await client.fetch(value)
+        XCTAssertEqual(back, Data("png".utf8))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("big.png")
+        try Data(count: 11).write(to: file)
+        do {
+            _ = try await client.attach(
+                space: space, path: file.path, collection: "note", field: "avatar", mediaType: "image/png")
+            XCTFail("over max_bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .tooLarge)
+        }
+        client.close()
     }
 
     func testAccountsAndDerivedIDs() async throws {
