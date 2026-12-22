@@ -19,6 +19,11 @@
 //! "hain" meet. Keys are loose by design: short words can share one. Ranking puts words matched as written first,
 //! and keys shorter than two letters aren't used.
 //!
+//! **Keys bridge scripts; they don't loosen Latin text.** Keys are kept apart by the [`Script`] of the word they come
+//! from. A word typed in Latin letters is matched against the keys of Devanagari words only, so "cat" never finds
+//! "act" (both key to `kt`), while "kathmandu" finds "काठमाडौं". A word typed in Devanagari is matched against the keys
+//! of both, so it finds the romanised form and the Devanagari one with another vowel sign, nukta or nasal.
+//!
 //! The rules are versioned ([`KEYS_VERSION`]): a device rebuilds its index when they change.
 
 /// Bumped whenever the keys of some word change: devices rebuild their search indexes then.
@@ -58,11 +63,33 @@ fn is_devanagari(c: char) -> bool {
     ('\u{0900}'..='\u{097F}').contains(&c)
 }
 
-/// The keys of every word of `texts`, separated by spaces: what the store indexes next to the text.
-pub fn index_keys<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+/// The script a word is written in, as far as keys go.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Script {
+    /// It has a Devanagari letter or sign.
+    Devanagari,
+    /// It has Latin letters and no Devanagari.
+    Latin,
+}
+
+/// The script of `word`; `None` for a word with neither Devanagari nor Latin letters (digits, other scripts), which
+/// has no key.
+pub fn script(word: &str) -> Option<Script> {
+    if word.chars().any(is_devanagari) {
+        Some(Script::Devanagari)
+    } else if word.chars().flat_map(char::to_lowercase).any(|c| fold_latin(c).is_some_and(|f| !f.is_empty())) {
+        Some(Script::Latin)
+    } else {
+        None
+    }
+}
+
+/// The keys of every word of `texts` written in `script`, separated by spaces: what the store indexes next to the
+/// text, one column per script.
+pub fn index_keys<'a>(of: Script, texts: impl IntoIterator<Item = &'a str>) -> String {
     let mut out = String::new();
     for text in texts {
-        for word in words(text) {
+        for word in words(text).filter(|w| script(w) == Some(of)) {
             for key in word_keys(word, false) {
                 if !out.is_empty() {
                     out.push(' ');
@@ -441,7 +468,10 @@ mod tests {
     fn words_split_on_punctuation_and_keep_their_marks() {
         let w: Vec<&str> = words("नमस्ते, संसार! kathmandu's café 2080 ").collect();
         assert_eq!(w, ["नमस्ते", "संसार", "kathmandu", "s", "café", "2080"]);
-        assert_eq!(index_keys(["नमस्ते संसार", "2080 a"]), "nmsti ssr");
+        assert_eq!(index_keys(Script::Devanagari, ["नमस्ते संसार kathmandu", "2080 a"]), "nmsti ssr");
+        assert_eq!(index_keys(Script::Latin, ["नमस्ते kathmandu", "2080 a"]), "ktmdu");
+        assert_eq!(script("२०८०"), Some(Script::Devanagari));
+        assert_eq!((script("Café"), script("2080"), script("தமிழ்")), (Some(Script::Latin), None, None));
         assert!(k("२०८०").is_empty() && k("covid19").is_empty(), "words with digits have no key");
     }
 }

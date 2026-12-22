@@ -1882,7 +1882,7 @@ impl Sim {
                     "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0), (SELECT count(*) FROM _ts_fts_{id}), \
                      (SELECT count(*) FROM c_{coll} r JOIN _ts_fts_{id}_ids x ON x.space = r._space AND x.id = r.id \
                       JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {a} AND f.c1 IS {b} \
-                      AND f.k IS teisync_search_keys({a}, {b}))",
+                      AND f.kd IS teisync_search_keys('d', {a}, {b}) AND f.kl IS teisync_search_keys('l', {a}, {b}))",
                     a = cols[0],
                     b = cols[1]
                 );

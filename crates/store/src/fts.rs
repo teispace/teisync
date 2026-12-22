@@ -8,11 +8,13 @@
 //! in Trash (`_deleted`) or gone has no entry. The index holds what the table holds: fields the server withholds
 //! from this account never reach the device, and `local` fields (which never leave it) are indexed like any other.
 //!
-//! Next to the fields, column `k` holds the search keys of their words ([`teisync_schema::search`]): a loose
-//! phonetic spelling, the same for a Nepali or Hindi word in Devanagari and in Latin letters. The triggers fill it
-//! through the SQL function `teisync_search_keys`, which the store registers on its connection. A search looks for
-//! each word as written in the fields, or for its key in `k`, so "kathmandu" finds "काठमाडौं" and the other way
-//! round, and a word matched as written ranks above one matched by its key alone.
+//! Next to the fields, columns `kd` and `kl` hold the search keys of their Devanagari and Latin words
+//! ([`teisync_schema::search`]): a loose phonetic spelling, the same for a Nepali or Hindi word in either script.
+//! The triggers fill them through the SQL function `teisync_search_keys`, which the store registers on its
+//! connection. A search looks for each word as written in the fields, or for its key: a word typed in Latin letters
+//! in `kd`, one typed in Devanagari in both. So "kathmandu" finds "काठमाडौं" and the other way round, a Latin word
+//! never matches another Latin word by key alone ("cat" doesn't find "act"), and a word matched as written ranks
+//! above one matched by its key.
 //!
 //! What the index is built from (format version, keys version, tokenizer, table and fields) is kept in `_ts_meta`
 //! as `fts:<id>`. When a schema or the keys change it, the store drops the index and builds it again from the table
@@ -23,7 +25,7 @@ use std::collections::BTreeMap;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, params};
 use teisync_foundation::{RecordId, SpaceId};
-use teisync_schema::search::{self, KEYS_VERSION};
+use teisync_schema::search::{self, KEYS_VERSION, Script};
 use teisync_schema::{Collection, CollectionKind, FieldType, Schema, sqlite};
 
 use crate::sql::Cached;
@@ -32,7 +34,8 @@ use crate::{Store, StoreError};
 /// Bumped when the index layout or what goes into it changes: every index is built again.
 const FORMAT: u32 = 2;
 
-/// The SQL function the triggers fill column `k` with: the search keys of every word of its text arguments.
+/// The SQL function the triggers fill columns `kd` and `kl` with: the search keys of the words of its text arguments
+/// (after the first) in the script its first names (`'d'` Devanagari, `'l'` Latin).
 const KEYS_FN: &str = "teisync_search_keys";
 
 /// How BM25 weighs the columns: each field 1, the keys half, so a word matched as written ranks first.
@@ -105,13 +108,18 @@ fn spec(c: &Collection) -> Option<String> {
 pub(crate) fn register(conn: &Connection) -> Result<(), StoreError> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
     conn.create_scalar_function(KEYS_FN, -1, flags, |ctx| {
+        let of = match ctx.get_raw(0) {
+            rusqlite::types::ValueRef::Text(b"d") => Script::Devanagari,
+            rusqlite::types::ValueRef::Text(b"l") => Script::Latin,
+            _ => return Err(rusqlite::Error::UserFunctionError("the first argument is 'd' or 'l'".into())),
+        };
         let mut texts = Vec::with_capacity(ctx.len());
-        for i in 0..ctx.len() {
+        for i in 1..ctx.len() {
             if let rusqlite::types::ValueRef::Text(t) = ctx.get_raw(i) {
                 texts.push(String::from_utf8_lossy(t).into_owned());
             }
         }
-        Ok(search::index_keys(texts.iter().map(String::as_str)))
+        Ok(search::index_keys(of, texts.iter().map(String::as_str)))
     })?;
     Ok(())
 }
@@ -196,10 +204,10 @@ fn build(conn: &Connection, c: &Collection, spec: &str) -> Result<(), StoreError
     let cols: Vec<String> = (0..c.fts.len()).map(|n| format!("c{n}")).collect();
     let weights = vec!["1"; c.fts.len()].join(", ");
     let cols = cols.join(", ");
-    // The fields' text, then their keys.
+    // The fields' text, then their keys by script.
     let fields = |row: &str| {
         let texts = c.fts.iter().map(|n| text_of(c, row, n)).collect::<Vec<_>>().join(", ");
-        format!("{texts}, {KEYS_FN}({texts})")
+        format!("{texts}, {KEYS_FN}('d', {texts}), {KEYS_FN}('l', {texts})")
     };
     // Drops the entry of the record `row` (`new` or `old`) names.
     let unindex = |row: &str| {
@@ -211,18 +219,18 @@ fn build(conn: &Connection, c: &Collection, spec: &str) -> Result<(), StoreError
     // Indexes the record `new` holds, unless it is in Trash.
     let reindex = format!(
         "INSERT INTO {i} (space, id) SELECT new._space, new.id WHERE new._deleted = 0; \
-         INSERT INTO {f} (rowid, {cols}, k) SELECT rid, {} FROM {i} WHERE new._deleted = 0 AND space = new._space \
+         INSERT INTO {f} (rowid, {cols}, kd, kl) SELECT rid, {} FROM {i} WHERE new._deleted = 0 AND space = new._space \
          AND id = new.id;",
         fields("new")
     );
     let watched =
         ["_space", "id", "_deleted"].into_iter().map(str::to_owned).chain(c.fts.iter().map(|n| sqlite::quote(n)));
     conn.execute_batch(&format!(
-        "CREATE VIRTUAL TABLE {f} USING fts5({cols}, k, tokenize = \"{TOKENIZE}\"); \
-         INSERT INTO {f} ({f}, rank) VALUES ('rank', 'bm25({weights}, {KEY_WEIGHT})'); \
+        "CREATE VIRTUAL TABLE {f} USING fts5({cols}, kd, kl, tokenize = \"{TOKENIZE}\"); \
+         INSERT INTO {f} ({f}, rank) VALUES ('rank', 'bm25({weights}, {KEY_WEIGHT}, {KEY_WEIGHT})'); \
          CREATE TABLE {i} (rid INTEGER PRIMARY KEY, space BLOB NOT NULL, id BLOB NOT NULL, UNIQUE (space, id)); \
          INSERT INTO {i} (space, id) SELECT _space, id FROM {t} WHERE _deleted = 0; \
-         INSERT INTO {f} (rowid, {cols}, k) SELECT x.rid, {} FROM {t} r JOIN {i} x ON x.space = r._space \
+         INSERT INTO {f} (rowid, {cols}, kd, kl) SELECT x.rid, {} FROM {t} r JOIN {i} x ON x.space = r._space \
            AND x.id = r.id WHERE r._deleted = 0; \
          CREATE TRIGGER _ts_fts_{cid}_ai AFTER INSERT ON {t} BEGIN {} {reindex} END; \
          CREATE TRIGGER _ts_fts_{cid}_ad AFTER DELETE ON {t} BEGIN {} END; \
@@ -239,24 +247,32 @@ fn build(conn: &Connection, c: &Collection, spec: &str) -> Result<(), StoreError
 }
 
 /// The FTS5 query for what a person typed, over a collection with `fields` fields: every word must match, as
-/// written in a field or by its key in `k`; the last one as a prefix unless the text ends after it (search as you
-/// type). Words are split as the index splits them and quoted, so FTS5's own syntax never applies; `None` when there
-/// is no word to look for.
+/// written in a field or by its key (a Latin word in `kd`, a Devanagari one in `kd` and `kl`); the last one as a
+/// prefix unless the text ends with a space (search as you type). Words are quoted, so FTS5's own syntax never
+/// applies, and FTS5 splits each as the index did; a word with no key, or that splits into more than one, is matched
+/// as written only. `None` when there is no word to look for.
 fn match_expr(text: &str, fields: usize) -> Option<String> {
-    let words: Vec<&str> = search::words(text).collect();
-    let prefix = text.chars().next_back().is_some_and(search::in_word);
+    let words: Vec<&str> = text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).collect();
+    let prefix = !text.ends_with(char::is_whitespace);
     let last = words.len().checked_sub(1)?;
     let cols = (0..fields).map(|n| format!("c{n}")).collect::<Vec<_>>().join(" ");
     let terms = words.iter().enumerate().map(|(n, w)| {
         let typing = prefix && n == last;
         let star = if typing { "*" } else { "" };
-        let written = format!("{{{cols}}} : \"{w}\"{star}");
-        let keys = search::query_keys(w, typing);
+        let written = format!("{{{cols}}} : \"{}\"{star}", w.replace('"', "\"\""));
+        let mut parts = search::words(w);
+        let (Some(word), None) = (parts.next(), parts.next()) else { return written };
+        let keys_in = match search::script(word) {
+            Some(Script::Devanagari) => "kd kl",
+            Some(Script::Latin) => "kd",
+            None => return written,
+        };
+        let keys = search::query_keys(word, typing);
         if keys.is_empty() {
             return written;
         }
         let keys = keys.iter().map(|k| format!("\"{k}\"{star}")).collect::<Vec<_>>().join(" OR ");
-        format!("({written} OR {{k}} : ({keys}))")
+        format!("({written} OR {{{keys_in}}} : ({keys}))")
     });
     Some(terms.collect::<Vec<_>>().join(" AND "))
 }
@@ -356,16 +372,21 @@ mod tests {
 
     #[test]
     fn typed_text_becomes_quoted_words_and_keys() {
-        assert_eq!(match_expr("kath", 1), Some("({c0} : \"kath\"* OR {k} : (\"kt\"*))".into()));
+        assert_eq!(match_expr("kath", 1), Some("({c0} : \"kath\"* OR {kd} : (\"kt\"*))".into()));
         assert_eq!(
             match_expr("hello wor", 2),
-            Some("({c0 c1} : \"hello\" OR {k} : (\"hilu\")) AND ({c0 c1} : \"wor\"* OR {k} : (\"bur\"*))".into())
+            Some("({c0 c1} : \"hello\" OR {kd} : (\"hilu\")) AND ({c0 c1} : \"wor\"* OR {kd} : (\"bur\"*))".into())
         );
-        assert_eq!(match_expr("nepal ", 1), Some("({c0} : \"nepal\" OR {k} : (\"nipl\"))".into()));
-        assert_eq!(match_expr("say \"hi\" OR", 1).map(|e| e.matches(" AND ").count()), Some(2), "quotes split words");
-        assert_eq!(match_expr("a 2080", 1), Some("{c0} : \"a\" AND {c0} : \"2080\"*".into()), "no key: as written");
+        assert_eq!(match_expr("नेपाल ", 1), Some("({c0} : \"नेपाल\" OR {kd kl} : (\"nipl\"))".into()));
+        assert_eq!(match_expr("say \"hi\" OR", 1).map(|e| e.matches(" AND ").count()), Some(2));
+        assert_eq!(
+            match_expr("o'brien 2080 a", 1),
+            Some("{c0} : \"o'brien\" AND {c0} : \"2080\" AND {c0} : \"a\"*".into()),
+            "no key, or more than one word: as written"
+        );
+        assert_eq!(match_expr("தமிழ் ", 1), Some("{c0} : \"தமிழ்\"".into()), "other scripts: as written, whole");
         assert_eq!(match_expr("  - * ", 1), None);
         assert_eq!(match_expr("", 1), None);
-        assert_eq!(match_expr("हिन्दी", 1), Some("({c0} : \"हिन्दी\"* OR {k} : (\"hidi\"*))".into()));
+        assert_eq!(match_expr("हिन्दी", 1), Some("({c0} : \"हिन्दी\"* OR {kd kl} : (\"hidi\"*))".into()));
     }
 }

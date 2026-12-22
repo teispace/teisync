@@ -305,7 +305,15 @@ fn nepali_and_hindi_find_devanagari_and_romanised_forms() {
     assert_eq!(find(&s, None, "zindagee "), vec![film]);
     assert_eq!(find(&s, None, "zindagi milegi "), vec![film], "every word");
     assert_eq!(find(&s, None, "zindagi kathmandu "), NONE);
-    assert_eq!(find(&s, None, "Kāṭhmāḍauṃ ").len(), 2, "IAST");
+    assert_eq!(find(&s, None, "Kāṭhmāḍauṃ "), vec![valley], "IAST");
+    // Keys bridge scripts; they don't loosen Latin text: "cat" and "act" share a key.
+    let act = note(&mut s, space, "act now");
+    assert_eq!(find(&s, None, "cat "), NONE);
+    assert_eq!(find(&s, None, "act "), vec![act]);
+    // Other scripts are matched as written, whole words (a virama or tone mark stays inside).
+    let tamil = note(&mut s, space, "தமிழ் நாடு");
+    assert_eq!(find(&s, None, "தமிழ் "), vec![tamil]);
+    assert_eq!(find(&s, None, "தமி"), vec![tamil]);
 
     // A field matched by its key alone still gives an excerpt, unmarked.
     let marks = Snippet { open: "<".into(), close: ">".into(), ellipsis: String::new(), tokens: 0 };
