@@ -205,6 +205,8 @@ async fn set_up_a(server: &common::Running, schema: &Arc<Schema>) -> TenantA {
     client.write(space, |w| w.create("note", [("body", CANARY.into())])).unwrap();
     until("the canary on the server", || async { notes(&addr, space, &tok).await == Ok(vec![CANARY.into()]) }).await;
     let card = card_of(&addr, &account, &tok).await;
+    let (status, out) = http(&addr, "GET", "/v1/account/keys", &tok, "").await;
+    assert_eq!((status, json_of(&out)["keys"].clone()), (200, Value::Bool(true)), "{out}");
 
     // A share link, an invitation, a push target on a device of hers, a link request, a timer, support access.
     let share = hex16();
@@ -384,6 +386,18 @@ async fn no_credential_of_one_tenant_reaches_another_tenants_data() {
             for id in [a.link.as_str(), a.support.as_str(), "dead-man", "\"app\""] {
                 assert!(!out.contains(id), "{what}: GET {path} shows tenant A's {id}: {out}");
             }
+        }
+        // Account keys and recovery answer for Mallory's own account, which has none: never Alice's, who has keys.
+        let (status, out) = http(&addr, "GET", "/v1/account/keys", cred, "").await;
+        assert!(refused(status) || json_of(&out)["keys"] == false, "{what}: account keys: {status} {out}");
+        for path in ["/v1/account/box", "/v1/account/identity", "/v1/recovery/code", "/v1/recovery/passkeys"] {
+            let (status, out) = http(&addr, "GET", path, cred, "").await;
+            assert!(refused(status) || out.contains("[]"), "{what}: GET {path}: {status} {out}");
+        }
+        for path in ["/v1/recovery/contacts", "/v1/recovery/asks"] {
+            let (status, out) = http(&addr, "GET", path, cred, "").await;
+            assert!(status == 200 || refused(status), "{what}: GET {path}: {status} {out}");
+            assert!(!out.contains(&a.account), "{what}: GET {path} shows tenant A's account: {out}");
         }
         // The card at Alice's account id is never Alice's.
         let (status, out) = http(&addr, "GET", &format!("/v1/accounts/{}/card", a.account), cred, "").await;
@@ -767,15 +781,18 @@ async fn a_tenants_admin_token_acts_for_that_tenant_only() {
     assert_eq!(put(ADMIN_B, feed_all.clone(), pull.clone()).await.0, 409, "nor the server's");
     let (_, listed) = http(&addr, "GET", "/v1/admin/events/feeds", ADMIN_B, "").await;
     assert!(listed.contains(&feed_b) && !listed.contains(&feed_a) && !listed.contains(&feed_all), "{listed}");
-    for (method, path) in [
-        ("GET", format!("/v1/admin/events/{feed_a}")),
-        ("POST", format!("/v1/admin/events/{feed_a}/lease")),
-        ("POST", format!("/v1/admin/events/{feed_all}/lease")),
-        ("POST", format!("/v1/admin/events/{feed_a}/redeliver")),
-        ("POST", format!("/v1/admin/events/{feed_a}/replay")),
-        ("DELETE", format!("/v1/admin/events/feeds/{feed_a}")),
+    for (method, path, body) in [
+        ("GET", format!("/v1/admin/events/{feed_a}"), "{}"),
+        ("POST", format!("/v1/admin/events/{feed_a}/lease"), "{}"),
+        ("POST", format!("/v1/admin/events/{feed_all}/lease"), "{}"),
+        ("POST", format!("/v1/admin/events/{feed_a}/redeliver"), "{}"),
+        ("POST", format!("/v1/admin/events/{feed_a}/replay"), "{}"),
+        ("POST", format!("/v1/admin/events/{feed_a}/ack"), r#"{"events": [1]}"#),
+        ("POST", format!("/v1/admin/events/{feed_a}/discard"), r#"{"all": true}"#),
+        ("POST", format!("/v1/admin/events/feeds/{feed_a}/rotate"), "{}"),
+        ("DELETE", format!("/v1/admin/events/feeds/{feed_a}"), "{}"),
     ] {
-        let (status, out) = http(&addr, method, &path, ADMIN_B, "{}").await;
+        let (status, out) = http(&addr, method, &path, ADMIN_B, body).await;
         assert_eq!(status, 404, "{method} {path}: {out}");
     }
     let (status, out) = http(&addr, "POST", &format!("/v1/admin/events/{feed_b}/lease"), ADMIN_B, "{}").await;

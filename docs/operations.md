@@ -256,6 +256,14 @@ transfers retry, and the SDKs hand the wait to the app (`Error::retry_after`, `T
   client. The load test in [benchmarks](benchmarks.md#rate-limits-under-a-flood-serverbintestsload_limitsrs) shows a flooding account held to
   its rate while the others keep their latency.
 
+## Tenants and schemas
+
+A server runs one schema (`schema` in `teisync.toml`), and every tenant it serves syncs against it. Tenants are
+isolated from each other (accounts, spaces, devices, events, API keys, support access and admin tokens), and
+each may have its own limits (`[[limits.tenant]]`), push credentials (`[[notify.tenant]]`), admin token
+(`[[admin.tenant]]`) and residency label. Apps whose schemas differ run as separate deployments, which may share
+machines and a database server (each deployment with its own database). A schema per tenant is tracked in #343.
+
 ## Data residency
 
 Each tenant may carry a residency label (`residency = "eu"` on its `[[tenants]]` entries), and the server a region
