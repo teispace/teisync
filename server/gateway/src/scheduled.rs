@@ -42,35 +42,55 @@ use crate::Gateway;
 use crate::push::{NotifyIn, ToIn, notify_refusal};
 use crate::rest::{fail, fail_kind, limited, principal};
 
-#[derive(Deserialize)]
+/// A scheduled notification: the body of `POST /v1/spaces/{space}/notify`, plus the space and when it fires
+/// (`fire_at_ms` or `silence_ms`, not both).
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ScheduledSet)]
 struct ScheduleIn {
+    /// The space whose members it goes to.
     space: String,
+    /// `"members"`, or a list of account ids.
     to: ToIn,
+    /// How urgent.
+    #[schema(value_type = crate::push::NotifyClassName)]
     class: NotifyClass,
+    /// Replaces earlier notifications with the same key on the device.
     #[serde(default)]
     collapse_key: Option<String>,
+    /// The sealed payload, hex (empty for a background notification). Never logged or returned.
     #[serde(default)]
     sealed: String,
+    /// Plaintext fields the push shows as they are.
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     disclosed: Option<serde_json::Map<String, serde_json::Value>>,
+    /// When it fires (Unix milliseconds, at most 30 days ahead).
     #[serde(default)]
     fire_at_ms: Option<u64>,
+    /// It fires after this long without an extend (5 s to 7 days), in milliseconds.
     #[serde(default)]
     silence_ms: Option<u64>,
+    /// With `silence_ms`: an ephemeral channel whose messages from the account in the space count as extends.
     #[serde(default)]
     extend_on: Option<ExtendOn>,
 }
 
-#[derive(Deserialize)]
+/// The ephemeral channel whose messages extend a silence timer.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ScheduledExtendOn)]
 struct ExtendOn {
+    /// A channel declared in the schema.
     channel: String,
 }
 
-#[derive(Default, Deserialize)]
+/// An extend: no body, `{}`, or a new time.
+#[derive(Default, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ScheduledExtend)]
 struct ExtendIn {
+    /// When it now fires (Unix milliseconds); without it, `silence_ms` from now.
     #[serde(default)]
     fire_at_ms: Option<u64>,
 }
@@ -100,6 +120,32 @@ async fn who<S: SyncStore, A: Authenticator, B: Bus>(
     principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), headers).await
 }
 
+/// Arms or re-arms a scheduled notification.
+///
+/// `PUT /v1/scheduled/{name}`: arms or re-arms one of the account's timers (design §14.2 B6, dead-man alerts). The
+/// notification is the body of `POST /v1/spaces/{space}/notify`, checked the same way, plus when it fires: at
+/// `fire_at_ms` (Unix milliseconds, at most 30 days ahead), or after `silence_ms` (5 s to 7 days) without an extend.
+/// With a silence, `extend_on` names an ephemeral channel declared in the schema (404 when it isn't): the account's
+/// messages on it in the space, from any of its devices, over a socket or `POST /v1/ephemeral`, count as extends.
+/// Limited per account (`limits.notify`); at most 16 per account (409 past it). 501 when the server sends no
+/// notifications. Names are per account, so any of the account's devices extends or cancels a timer another one
+/// armed.
+#[utoipa::path(
+    put,
+    path = "/v1/scheduled/{name}",
+    operation_id = "armScheduled",
+    tag = "scheduled",
+    params(("name" = String, Path, description = "The timer's name: 1 to 64 letters, digits, `-`, `_`, `.`")),
+    request_body = ScheduleIn,
+    responses(
+        (status = 200, description = "Armed", body = ScheduledArmed),
+        (status = 403, description = "The caller or a recipient isn't an active member", body = crate::openapi::Error),
+        (status = 404, description = "No such space, or the channel isn't declared", body = crate::openapi::Error),
+        (status = 409, description = "The account has 16 timers armed", body = crate::openapi::Error),
+        (status = 501, description = "The server sends no notifications", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn arm<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(name): Path<String>,
@@ -149,6 +195,24 @@ async fn arm<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Extends a scheduled notification: the heartbeat.
+///
+/// `POST /v1/scheduled/{name}/extend`, with `{"fire_at_ms"?}` or no body: a silence timer is due `silence_ms` from
+/// now, or at `fire_at_ms` when given. 404 once it fired or was cancelled.
+#[utoipa::path(
+    post,
+    path = "/v1/scheduled/{name}/extend",
+    operation_id = "extendScheduled",
+    tag = "scheduled",
+    params(("name" = String, Path, description = "The timer's name")),
+    request_body(content = Option<ExtendIn>, description = "Optional: no body, `{}`, or a new time"),
+    responses(
+        (status = 200, description = "Extended", body = ScheduledDue),
+        (status = 404, description = "It fired or was cancelled, or was never armed", body = crate::openapi::Error),
+        (status = 501, description = "The server sends no notifications", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn extend<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(name): Path<String>,
@@ -173,6 +237,22 @@ async fn extend<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Cancels a scheduled notification.
+///
+/// `DELETE /v1/scheduled/{name}`: cancels it (204, or 404 when it isn't armed).
+#[utoipa::path(
+    delete,
+    path = "/v1/scheduled/{name}",
+    operation_id = "cancelScheduled",
+    tag = "scheduled",
+    params(("name" = String, Path, description = "The timer's name")),
+    responses(
+        (status = 204, description = "Cancelled"),
+        (status = 404, description = "It isn't armed", body = crate::openapi::Error),
+        (status = 501, description = "The server sends no notifications", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(name): Path<String>,
@@ -189,6 +269,21 @@ async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Lists the account's armed timers.
+///
+/// `GET /v1/scheduled`: the account's armed timers, without what they send. `silence_ms` is null for a set time;
+/// `extend_on` is null without a channel. `due_ms` counts the messages on the channel written so far.
+#[utoipa::path(
+    get,
+    path = "/v1/scheduled",
+    operation_id = "listScheduled",
+    tag = "scheduled",
+    responses(
+        (status = 200, description = "The armed timers", body = ScheduledList),
+        (status = 501, description = "The server sends no notifications", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -211,6 +306,60 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
         }
         Err(e) => refusal(&e),
     }
+}
+
+/// A timer just armed.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `arm` writes it with `json!`
+struct ScheduledArmed {
+    /// Its name.
+    name: String,
+    /// When it is due (Unix milliseconds).
+    due_ms: u64,
+}
+
+/// When a timer is now due.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `extend` writes it with `json!`
+struct ScheduledDue {
+    /// Unix milliseconds.
+    due_ms: u64,
+}
+
+/// The account's armed timers.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct ScheduledList {
+    /// Without what they send.
+    scheduled: Vec<ScheduledShown>,
+}
+
+/// An armed timer, without what it sends.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+#[schema(as = Scheduled)]
+struct ScheduledShown {
+    /// Its name.
+    name: String,
+    /// The space whose members it goes to.
+    space: String,
+    /// When it is due (Unix milliseconds).
+    due_ms: u64,
+    /// The silence that fires it, in milliseconds; `null` for a set time.
+    silence_ms: Option<u64>,
+    /// When it was armed (Unix milliseconds).
+    created_ms: u64,
+    /// The channel whose messages extend it; `null` without one.
+    extend_on: Option<ExtendOnShown>,
+}
+
+/// The channel whose messages extend a timer.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+#[schema(as = ScheduledChannel)]
+struct ExtendOnShown {
+    /// The ephemeral channel.
+    channel: String,
 }
 
 /// The bus topic every node with notifications listens on for timers armed with a channel, each event `tenant ‖
@@ -261,5 +410,5 @@ pub fn listen_armed<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(list, arm, extend, cancel))]
 pub(crate) struct Doc;
