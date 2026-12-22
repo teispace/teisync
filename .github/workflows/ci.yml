@@ -211,6 +211,54 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p teisync-bus --all-features
 
+  # Clients generated from docs/openapi.json (which teisync-server's tests keep equal to the code) with pinned
+  # generators, each smoke-tested against a running server, and uploaded as an artefact (clients/README.md).
+  clients:
+    runs-on: ubuntu-latest
+    env:
+      TEISYNC_URL: http://127.0.0.1:18080
+      TEISYNC_ADMIN_TOKEN: a-smoke-test-admin-token-long-enough-1234
+      TEISYNC_TENANT_ADMIN_TOKEN: a-smoke-test-tenant-own-admin-token-5678
+      TEISYNC_TENANT: 0193a1b2-0000-7000-8000-000000000001
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: cargo build -p teisync-server
+      - run: clients/serve.sh target/debug/teisync-server
+      - name: TypeScript (openapi-typescript and openapi-fetch)
+        working-directory: clients/typescript
+        run: |
+          npm ci --no-audit --no-fund
+          npm run generate
+          npm run check
+          npm run smoke
+      - name: Python (openapi-python-client)
+        run: |
+          python -m venv "$RUNNER_TEMP/generator"
+          "$RUNNER_TEMP/generator/bin/pip" install -r clients/python/requirements.txt
+          "$RUNNER_TEMP/generator/bin/openapi-python-client" generate --path docs/openapi.json \
+            --config clients/python/config.yaml --meta pdm --output-path "$RUNNER_TEMP/clients/python"
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install "$RUNNER_TEMP/clients/python"
+          "$RUNNER_TEMP/smoke/bin/python" -I clients/python/smoke.py
+      - name: Gather the clients
+        run: |
+          mkdir -p "$RUNNER_TEMP/clients/typescript"
+          cp clients/typescript/schema.d.ts clients/typescript/package.json clients/typescript/package-lock.json \
+            "$RUNNER_TEMP/clients/typescript/"
+          cp docs/openapi.json "$RUNNER_TEMP/clients/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clients-${{ github.sha }}
+          path: ${{ runner.temp }}/clients
+          retention-days: 30
+
   # The server image builds natively on amd64 and arm64 (not pushed), runs as nonroot and reports healthy.
   # On main, and on pull requests labelled `full-ci` (or that change the Dockerfile: label them).
   docker:
