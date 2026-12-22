@@ -236,6 +236,9 @@ jobs:
           scripts/release.sh check
           # shellcheck disable=SC2046 # one -p per crate
           cargo publish --dry-run --locked $(scripts/release.sh published | sed 's/^/-p /')
+          # The .crate files themselves, for provenance: a dry-run publish keeps them in a scratch registry.
+          # shellcheck disable=SC2046
+          cargo package --locked --no-verify $(scripts/release.sh published | sed 's/^/-p /')
           ls -l target/package/*.crate
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
