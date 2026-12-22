@@ -25,6 +25,8 @@ type Route = [(&'static str, Cow<'static, str>); 1];
 type ScopeRoute = [(&'static str, Cow<'static, str>); 2];
 /// An event feed's name: the operator names feeds, a handful per deployment.
 type FeedL = [(&'static str, Cow<'static, str>); 1];
+/// A residency label: the operator names a few regions (never a tenant id).
+type ResidencyL = [(&'static str, Cow<'static, str>); 1];
 type Timings<L> = Family<L, Histogram, fn() -> Histogram>;
 
 /// Latency buckets: 0.5 ms to about 16 s.
@@ -98,6 +100,7 @@ pub struct Metrics {
     notify_scheduled_armed: Gauge,
     notify_scheduled_overdue: Gauge,
     notify_scheduled_fired: Family<L1, Counter>,
+    tenants: Family<ResidencyL, Gauge>,
 }
 
 static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
@@ -192,6 +195,7 @@ impl Metrics {
             notify_scheduled_armed: Gauge::default(),
             notify_scheduled_overdue: Gauge::default(),
             notify_scheduled_fired: Family::default(),
+            tenants: Family::default(),
         };
         let r = &mut registry;
         r.register("connections_open", "Open sync connections", m.connections_open.clone());
@@ -387,6 +391,7 @@ impl Metrics {
             "Scheduled notifications the timer loop handled, by result",
             m.notify_scheduled_fired.clone(),
         );
+        r.register("tenants", "Configured tenants, by residency label (`none` when unlabelled)", m.tenants.clone());
         Self { registry, ..m }
     }
 
@@ -608,6 +613,12 @@ impl Metrics {
         self.notify_scheduled_fired.get_or_create(&[("result", result)]).inc();
     }
 
+    /// How many configured tenants carry each residency label (`none` for those without one).
+    pub fn tenants(&self, residency: &str, n: u64) {
+        let l = [("residency", Cow::Owned(residency.to_owned()))];
+        self.tenants.get_or_create(&l).set(i64::try_from(n).unwrap_or(i64::MAX));
+    }
+
     /// The notify backlog, as just sampled.
     pub fn notify_backlog(&self, b: NotifyBacklog) {
         let g = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
@@ -707,6 +718,7 @@ mod tests {
         m.notify_given_up("fcm", "normal", 2);
         m.notify_throttled(3);
         m.notify_scheduled_fired("sent");
+        m.tenants("eu", 2);
         m.notify_backlog(NotifyBacklog {
             pending: 4,
             oldest_secs: 12,
@@ -755,6 +767,7 @@ mod tests {
             "teisync_notify_jobs_overdue_seconds 2",
             "teisync_notify_scheduled_armed 6",
             "teisync_notify_scheduled_overdue_seconds 1",
+            "teisync_tenants{residency=\"eu\"} 2",
         ] {
             assert!(text.contains(line), "{line} missing from:\n{text}");
         }

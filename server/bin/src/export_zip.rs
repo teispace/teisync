@@ -230,7 +230,7 @@ async fn write<S: SyncStore, A: Authenticator, B: Bus>(
     }
     drop(work);
 
-    let manifest = json!({
+    let mut manifest = json!({
         "format": EXPORT_FORMAT,
         "version": EXPORT_VERSION,
         "space": id.to_string(),
@@ -243,6 +243,10 @@ async fn write<S: SyncStore, A: Authenticator, B: Bus>(
         "missing_files": missing,
         "withheld": withheld,
     });
+    // Where the tenant's data is meant to live, as the operator labels it (`[[tenants]] residency`).
+    if let Some(r) = admin.residency.tenants.get(&tenant) {
+        manifest["residency"] = r.clone().into();
+    }
     sink.zip.start_file("export.json", deflated())?;
     serde_json::to_writer_pretty(&mut sink.zip, &manifest).map_err(|e| Stop::Failed(e.to_string()))?;
     let zip = std::mem::replace(&mut sink.zip, ZipWriter::new_stream(Shared::default()));
