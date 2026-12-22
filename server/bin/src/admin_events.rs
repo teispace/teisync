@@ -31,13 +31,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
+use teisync_foundation::TenantId;
 use teisync_gateway::RequestId;
 use teisync_server_core::events::{MAX_OLD_SECRETS, Origin, WHSEC, render, valid_feed_name};
 use teisync_server_core::{FeedKind, FeedSpec, Format, OldSecret, OnFull};
 use teisync_storage::{FeedId, OutboxEvent, OutboxPick, OutboxPos, OutboxState, SyncStore};
 use teisync_telemetry::metrics;
 
-use crate::admin::{Admin, fail, now_ms, store_fail};
+use crate::admin::{Admin, Scope, fail, now_ms, store_fail};
 
 /// The most events one read or lease returns, and the default.
 const MAX_EVENTS: u32 = 1000;
@@ -239,6 +240,20 @@ fn spec_json(spec: &FeedSpec) -> Value {
     v
 }
 
+/// The most feeds a tenant's own admin token defines for its tenant (feed names are the server's).
+const MAX_TENANT_FEEDS: usize = 16;
+
+/// The tenant a feed is limited to, when it names one.
+fn feed_tenant(spec: &FeedSpec) -> Option<TenantId> {
+    spec.tenant.as_deref().and_then(|t| t.parse().ok())
+}
+
+/// Whether the token may see and manage the feed: the server's token every feed, a tenant's token only the feeds
+/// limited to its tenant (a feed of every tenant would show it the others' events).
+fn covers(scope: Scope, spec: &FeedSpec) -> bool {
+    scope.only().is_none_or(|t| feed_tenant(spec) == Some(t))
+}
+
 impl<S: SyncStore, A, B> Admin<S, A, B> {
     /// The stored feed named `id`, parsed.
     async fn stored_feed(&self, id: &FeedId) -> Result<Option<FeedSpec>, Response> {
@@ -246,10 +261,14 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
         Ok(feeds.into_iter().find(|f| f.feed == *id).and_then(|f| serde_json::from_str(&f.spec).ok()))
     }
 
-    /// The feed, which must exist (404) and be a pull feed when `pull` (409).
-    async fn feed_of(&self, name: &str, pull: bool) -> Result<(FeedId, FeedSpec), Response> {
+    /// The feed, which must exist and be the token's to see (404), and be a pull feed when `pull` (409).
+    async fn feed_of(&self, scope: Scope, name: &str, pull: bool) -> Result<(FeedId, FeedSpec), Response> {
         let id = feed_id(name)?;
-        let spec = self.stored_feed(&id).await?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such feed"))?;
+        let spec = self
+            .stored_feed(&id)
+            .await?
+            .filter(|spec| covers(scope, spec))
+            .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such feed"))?;
         if pull && spec.kind != FeedKind::Pull {
             return Err(fail(
                 StatusCode::CONFLICT,
@@ -257,6 +276,39 @@ impl<S: SyncStore, A, B> Admin<S, A, B> {
             ));
         }
         Ok((id, spec))
+    }
+
+    /// What a tenant's own token may define: pull feeds only (a webhook would have this server post to any
+    /// address the tenant names, inside the operator's network), at most [`MAX_TENANT_FEEDS`] of them, each holding
+    /// no more than the server's `max_pending`.
+    async fn tenant_feed_rules(
+        &self,
+        tenant: TenantId,
+        kind: FeedKind,
+        max_pending: Option<u64>,
+        before: Option<&FeedSpec>,
+    ) -> Result<(), Response> {
+        if kind != FeedKind::Pull || before.is_some_and(|b| b.kind != FeedKind::Pull) {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                "a tenant's admin token defines pull feeds; webhooks are the operator's",
+            ));
+        }
+        if max_pending.is_some_and(|m| m > self.gw.server.events().limits().max_pending) {
+            return Err(fail(StatusCode::BAD_REQUEST, "max_pending is at most the server's"));
+        }
+        if before.is_none() {
+            let feeds = self.store.feeds().await.map_err(|e| store_fail(&e))?;
+            let mine = feeds
+                .iter()
+                .filter_map(|f| serde_json::from_str::<FeedSpec>(&f.spec).ok())
+                .filter(|f| feed_tenant(f) == Some(tenant))
+                .count();
+            if mine >= MAX_TENANT_FEEDS {
+                return Err(fail(StatusCode::CONFLICT, format!("a tenant defines at most {MAX_TENANT_FEEDS} feeds")));
+            }
+        }
+        Ok(())
     }
 
     /// Reloads the feeds into this node's core at once (other nodes within their next refresh).
@@ -271,16 +323,19 @@ async fn list_feeds<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = a.guard(&headers) {
-        return r;
-    }
+    let scope = match a.guard(&headers) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     let (feeds, stats) = match tokio::try_join!(a.store.feeds(), a.store.outbox_stats()) {
         Ok(x) => x,
         Err(e) => return store_fail(&e),
     };
     let core = a.gw.server.events();
+    let mine = |spec: &str| serde_json::from_str::<FeedSpec>(spec).is_ok_and(|s| covers(scope, &s));
     let list: Vec<Value> = feeds
         .iter()
+        .filter(|f| scope == Scope::All || mine(&f.spec))
         .map(|f| {
             let st = stats.iter().find(|s| s.feed == f.feed);
             let live = core.feed(&f.feed);
@@ -312,12 +367,21 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
     Json(body): Json<FeedIn>,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let id = feed_id(&name)?;
         let _change = FEED_CHANGES.lock().await;
         let before = a.stored_feed(&id).await?;
+        // Feed names are the server's: a tenant's token can't take over another tenant's (or every tenant's) feed.
+        if before.as_ref().is_some_and(|b| !covers(scope, b)) {
+            return Err(fail(StatusCode::CONFLICT, "that feed name is taken"));
+        }
+        // A tenant's token makes feeds of its own tenant only.
+        let tenant = scope.optional(body.tenant.as_deref())?.map(|t| t.to_string()).or(body.tenant);
         if before.as_ref().is_some_and(|b| b.origin == Origin::Config) {
             return Err(fail(StatusCode::CONFLICT, "this feed is defined in the server's configuration file"));
+        }
+        if let Some(own) = scope.only() {
+            a.tenant_feed_rules(own, body.kind, body.max_pending, before.as_ref()).await?;
         }
         let mut generated = None;
         let kept = before.as_ref().and_then(|b| b.secret.clone());
@@ -340,7 +404,7 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
             kind: body.kind,
             url: body.url,
             secret,
-            tenant: body.tenant,
+            tenant,
             kinds: body.kinds,
             space_kinds: body.space_kinds,
             spaces: body.spaces,
@@ -354,6 +418,10 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
             origin: Origin::Admin,
         };
         spec.validate().map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
+        // The events a feed holds were taken for its tenant: moving it would show them to another.
+        if before.as_ref().is_some_and(|b| feed_tenant(b) != feed_tenant(&spec)) {
+            return Err(fail(StatusCode::CONFLICT, "a feed's tenant doesn't change: delete it and make it again"));
+        }
         let text = serde_json::to_string(&spec).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         a.store.feed_put(&id, &text, now_ms() as i64).await.map_err(|e| store_fail(&e))?;
         a.reload_feeds().await;
@@ -361,7 +429,7 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
         if let Value::Object(o) = &mut detail {
             o.insert("secret_changed".into(), changed_secret.into());
         }
-        a.audit(rid, None, "event_feed.put", &id.0, detail).await;
+        a.audit(rid, feed_tenant(&spec), "event_feed.put", &id.0, detail).await;
         let mut out = spec_json(&spec);
         if let Value::Object(o) = &mut out {
             o.insert("name".into(), id.0.clone().into());
@@ -383,10 +451,10 @@ async fn rotate_secret<S: SyncStore, A: Authenticator, B: Bus>(
     body: axum::body::Bytes,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let body: RotateIn = body_or_default(&body)?;
         let _change = FEED_CHANGES.lock().await;
-        let (id, mut spec) = a.feed_of(&name, false).await?;
+        let (id, mut spec) = a.feed_of(scope, &name, false).await?;
         if spec.origin == Origin::Config {
             return Err(fail(StatusCode::CONFLICT, "this feed is defined in the server's configuration file"));
         }
@@ -422,7 +490,7 @@ async fn rotate_secret<S: SyncStore, A: Authenticator, B: Bus>(
         let shown = spec_json(&spec);
         a.audit(
             rid,
-            None,
+            feed_tenant(&spec),
             "event_feed.rotate",
             &id.0,
             json!({ "keep_old_secs": keep, "old_secrets": shown["old_secrets"] }),
@@ -447,15 +515,15 @@ async fn delete_feed<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let _change = FEED_CHANGES.lock().await;
-        let (id, spec) = a.feed_of(&name, false).await?;
+        let (id, spec) = a.feed_of(scope, &name, false).await?;
         if spec.origin == Origin::Config {
             return Err(fail(StatusCode::CONFLICT, "this feed is defined in the server's configuration file"));
         }
         let deleted = a.store.feed_delete(&id).await.map_err(|e| store_fail(&e))?;
         a.reload_feeds().await;
-        a.audit(rid, None, "event_feed.delete", &id.0, json!({ "kind": spec.kind })).await;
+        a.audit(rid, feed_tenant(&spec), "event_feed.delete", &id.0, json!({ "kind": spec.kind })).await;
         Ok(Json(json!({ "deleted": deleted })).into_response())
     };
     result.await.unwrap_or_else(|r| r)
@@ -468,14 +536,14 @@ async fn read_events<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let state = match q.state.as_deref().unwrap_or("pending") {
             "pending" => OutboxState::Pending,
             "delivered" => OutboxState::Delivered,
             "dead" => OutboxState::Dead,
             _ => return Err(fail(StatusCode::BAD_REQUEST, "state is pending, delivered or dead")),
         };
-        let (id, _) = a.feed_of(&name, false).await?;
+        let (id, _) = a.feed_of(scope, &name, false).await?;
         let limit = q.limit.unwrap_or(DEFAULT_EVENTS).clamp(1, MAX_EVENTS);
         let after = OutboxPos(q.after.unwrap_or(0));
         let events = a.store.outbox_read(&id, state, after, limit).await.map_err(|e| store_fail(&e))?;
@@ -492,9 +560,9 @@ async fn lease_events<S: SyncStore, A: Authenticator, B: Bus>(
     body: Option<Json<LeaseIn>>,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let body = body.map(|Json(b)| b).unwrap_or_default();
-        let (id, _) = a.feed_of(&name, true).await?;
+        let (id, _) = a.feed_of(scope, &name, true).await?;
         let limit = body.limit.unwrap_or(DEFAULT_EVENTS).clamp(1, MAX_EVENTS);
         let secs = body.lease_secs.unwrap_or(60).clamp(1, MAX_LEASE_SECS);
         let events = a
@@ -514,11 +582,11 @@ async fn ack_events<S: SyncStore, A: Authenticator, B: Bus>(
     Json(body): Json<AckIn>,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         if body.events.len() > MAX_EVENTS as usize {
             return Err(fail(StatusCode::BAD_REQUEST, "at most 1000 events per acknowledgement"));
         }
-        let (id, _) = a.feed_of(&name, true).await?;
+        let (id, _) = a.feed_of(scope, &name, true).await?;
         let pos: Vec<OutboxPos> = body.events.iter().copied().map(OutboxPos).collect();
         let n = a.store.outbox_ack(&id, &pos, now_ms() as i64).await.map_err(|e| store_fail(&e))?;
         metrics().events_acked(&id.0, n as usize);
@@ -535,12 +603,12 @@ async fn redeliver<S: SyncStore, A: Authenticator, B: Bus>(
     body: axum::body::Bytes,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let body: PickIn = body_or_default(&body)?;
         if body.all {
             return Err(fail(StatusCode::BAD_REQUEST, "redeliver takes events, or nothing for every dead letter"));
         }
-        let (id, _) = a.feed_of(&name, false).await?;
+        let (id, spec) = a.feed_of(scope, &name, false).await?;
         let now = now_ms() as i64;
         let n = match &body.events {
             None => a.store.outbox_requeue(&id, now).await.map_err(|e| store_fail(&e))?,
@@ -550,8 +618,14 @@ async fn redeliver<S: SyncStore, A: Authenticator, B: Bus>(
                 a.store.outbox_redo(&id, &pick, now).await.map_err(|e| store_fail(&e))?.len() as u64
             }
         };
-        a.audit(rid, None, "event_feed.redeliver", &id.0, json!({ "events": n, "listed": body.events.is_some() }))
-            .await;
+        a.audit(
+            rid,
+            feed_tenant(&spec),
+            "event_feed.redeliver",
+            &id.0,
+            json!({ "events": n, "listed": body.events.is_some() }),
+        )
+        .await;
         Ok(Json(json!({ "requeued": n })).into_response())
     };
     result.await.unwrap_or_else(|r| r)
@@ -565,7 +639,7 @@ async fn discard<S: SyncStore, A: Authenticator, B: Bus>(
     body: axum::body::Bytes,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let body: PickIn = body_or_default(&body)?;
         // Deleting is for good: the caller names the events, or says all.
         let events = match (&body.events, body.all) {
@@ -573,9 +647,9 @@ async fn discard<S: SyncStore, A: Authenticator, B: Bus>(
             (None, true) => None,
             _ => return Err(fail(StatusCode::BAD_REQUEST, "discard takes events, or all: true")),
         };
-        let (id, _) = a.feed_of(&name, false).await?;
+        let (id, spec) = a.feed_of(scope, &name, false).await?;
         let n = a.store.outbox_discard(&id, events.as_deref()).await.map_err(|e| store_fail(&e))?;
-        a.audit(rid, None, "event_feed.discard", &id.0, json!({ "events": n, "all": body.all })).await;
+        a.audit(rid, feed_tenant(&spec), "event_feed.discard", &id.0, json!({ "events": n, "all": body.all })).await;
         Ok(Json(json!({ "discarded": n })).into_response())
     };
     result.await.unwrap_or_else(|r| r)
@@ -589,7 +663,7 @@ async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
     body: axum::body::Bytes,
 ) -> Response {
     let result = async {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let body: ReplayIn = body_or_default(&body)?;
         let after = position(body.after.unwrap_or(0))?;
         let until = body.until.map(position).transpose()?;
@@ -598,7 +672,7 @@ async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
         }
         // One replay at a time on this node, so two don't both take the same room.
         let _change = FEED_CHANGES.lock().await;
-        let (id, spec) = a.feed_of(&name, false).await?;
+        let (id, spec) = a.feed_of(scope, &name, false).await?;
         // Never past the feed's room: a replay mustn't fill a feed, which would drop new events or block writes.
         // (Writes meanwhile, or a replay on another node, can still go over it, as the backlog count itself lags.)
         let stats = a.store.outbox_stats().await.map_err(|e| store_fail(&e))?;
@@ -620,7 +694,7 @@ async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
         let detail = json!({
             "after": body.after, "until": body.until, "since_ms": body.since_ms, "events": queued.len(), "next": next,
         });
-        a.audit(rid, None, "event_feed.replay", &id.0, detail).await;
+        a.audit(rid, feed_tenant(&spec), "event_feed.replay", &id.0, detail).await;
         Ok(Json(json!({ "requeued": queued.len(), "next": next })).into_response())
     };
     result.await.unwrap_or_else(|r| r)

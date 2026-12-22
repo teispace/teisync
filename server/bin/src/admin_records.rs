@@ -29,7 +29,7 @@ use axum::routing::get;
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{RecordId, SpaceId, TenantId};
+use teisync_foundation::{RecordId, SpaceId};
 use teisync_gateway::{RequestId, read_refusal};
 use teisync_server_core::{DEFAULT_READ_PAGE, Reader, RecordsQuery};
 use teisync_storage::SyncStore;
@@ -69,9 +69,9 @@ async fn read_records<S: SyncStore, A: Authenticator, B: Bus>(
 ) -> Response {
     let parsed = (|| {
         // The token first: nothing else is looked at for a caller without it.
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let Query(q) = query.map_err(|e| fail(StatusCode::BAD_REQUEST, e.body_text()))?;
-        let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+        let tenant = scope.tenant(&q.tenant)?;
         let space = parse::<SpaceId>("space", &space)?;
         let after = q.after.as_deref().map(|s| parse::<RecordId>("after", s)).transpose()?;
         let reader = match &q.subject {

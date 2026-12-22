@@ -20,7 +20,7 @@ use axum::routing::delete;
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{AccountId, ErrorKind, TenantId};
+use teisync_foundation::{AccountId, ErrorKind};
 use teisync_gateway::RequestId;
 use teisync_server_core::CoreError;
 use teisync_storage::SyncStore;
@@ -51,8 +51,8 @@ async fn shred<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<AccountId>("subject", &id)?))
+        let scope = a.guard(&headers)?;
+        Ok::<_, Response>((scope.tenant(&q.tenant)?, parse::<AccountId>("subject", &id)?))
     })();
     let (tenant, subject) = match parsed {
         Ok(p) => p,
@@ -73,8 +73,8 @@ async fn renew<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<AccountId>("subject", &id)?))
+        let scope = a.guard(&headers)?;
+        Ok::<_, Response>((scope.tenant(&q.tenant)?, parse::<AccountId>("subject", &id)?))
     })();
     let (tenant, subject) = match parsed {
         Ok(p) => p,

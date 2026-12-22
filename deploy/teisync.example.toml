@@ -245,6 +245,13 @@ listen = "0.0.0.0:9464"
 # characters.
 # Leave out to disable.
 # token = "..."
+# A token that acts for one tenant only (its app's backend): every route it calls must name that tenant (on routes
+# where the tenant may be left out, it is that one), it lists, reads and changes nothing of another tenant, and it
+# manages only event feeds of its tenant (pull feeds, at most 16). At least 32 characters, unlike every other admin
+# token. With only these, the admin API is on for them alone.
+# [[admin.tenant]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# token_env = "TEISYNC_ADMIN_TOKEN_APP1"   # or token = "..."
 
 # The keys of the schema's server_encrypt fields (docs/design.md 5.1): needed when it has any. Never in the database,
 # so that destroying a key reaches the database's backups too. Back the directory up on its own, and keep those copies

@@ -154,6 +154,11 @@ pub(crate) async fn register<S: SyncStore>(store: &S, feeds: &[FeedConfig], now_
         if before.as_ref().is_some_and(|b| b.origin == Origin::Admin) {
             warn!(feed = f.name, "the configuration replaces a feed defined through the admin API");
         }
+        // Its events were taken for its old tenant (or every tenant): they don't move to another.
+        if before.as_ref().is_some_and(|b| b.tenant != spec.tenant) {
+            store.feed_delete(&id).await?;
+            warn!(feed = f.name, "an event feed's tenant changed; the events it held are dropped");
+        }
         store.feed_put(&id, &serde_json::to_string(&spec)?, now_ms).await?;
     }
     for s in &stored {

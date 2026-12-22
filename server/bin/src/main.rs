@@ -262,6 +262,25 @@ async fn destroy_field_keys<S: SyncStore>(
     Ok(())
 }
 
+/// The admin API's state, when an admin token is set: the server's, or a tenant's own (`[[admin.tenant]]`).
+fn admin_state<S, A, B>(
+    config: &Config,
+    store: Arc<S>,
+    gw: Arc<Gateway<S, A, B>>,
+    issuers: HashMap<teisync_foundation::TenantId, Vec<admin::Issuer>>,
+    objects: Option<Arc<dyn admin::Objects>>,
+) -> Result<Option<admin::Admin<S, A, B>>, config::ConfigError> {
+    let (token, tenant_tokens) = (config.admin.token.clone(), config.admin.tenant_tokens(&config.tenant_ids()?)?);
+    Ok((token.is_some() || !tenant_tokens.is_empty()).then(|| admin::Admin {
+        store,
+        gw,
+        token,
+        tenant_tokens,
+        issuers,
+        objects,
+    }))
+}
+
 /// Each tenant's issuers, as the admin API names accounts by them.
 fn issuers(tenants: &[teisync_auth::TenantConfig]) -> HashMap<teisync_foundation::TenantId, Vec<admin::Issuer>> {
     let mut issuers: HashMap<_, Vec<admin::Issuer>> = HashMap::new();
@@ -290,7 +309,7 @@ async fn repair_members<S: SyncStore, B: Bus>(
     let events = events::open(&store, &config.events, &clock).await?;
     let server = Server::new(store.clone(), schema, clock.clone()).with_config(config.core()?).with_events(events);
     let gw = Arc::new(Gateway::new(Arc::new(server), auth, Arc::new(bus), clock));
-    let admin = admin::Admin { store, gw, token: String::new(), issuers, objects: None };
+    let admin = admin::Admin { store, gw, token: None, tenant_tokens: Vec::new(), issuers, objects: None };
     let mut out = std::io::stdout();
     let r = admin.repair_members(&config.tenant_ids()?, dry_run, &mut out).await?;
     let summary = serde_json::json!({
@@ -395,14 +414,8 @@ async fn serve<S: SyncStore, B: Bus>(
         }
         None => info!("files API off (no [files])"),
     }
-    if let Some(token) = config.admin.token.clone() {
-        app = app.merge(admin::routes(Arc::new(admin::Admin {
-            store,
-            gw: gw.clone(),
-            token,
-            issuers,
-            objects: blob_store,
-        })));
+    if let Some(a) = admin_state(&config, store, gw.clone(), issuers, blob_store)? {
+        app = app.merge(admin::routes(Arc::new(a)));
     } else {
         info!("admin API off (no admin token)");
     }

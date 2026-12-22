@@ -1320,8 +1320,53 @@ impl RelayConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Admin {
-    /// The bearer token for `/v1/admin`. `TEISYNC_ADMIN_TOKEN` overrides it; no token disables the admin API.
+    /// The bearer token for `/v1/admin`, for every tenant. `TEISYNC_ADMIN_TOKEN` overrides it. With neither it nor
+    /// a tenant's token the admin API is off.
     pub token: Option<String>,
+    /// Tokens that act for one tenant only (`[[admin.tenant]]`): a tenant's own backend.
+    #[serde(default)]
+    pub tenant: Vec<TenantAdmin>,
+}
+
+/// `[[admin.tenant]]`: an admin token scoped to one tenant. Every admin route it calls must name that tenant (or
+/// names it for the caller where the tenant may be left out), and it sees and changes nothing of another tenant.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantAdmin {
+    /// The tenant.
+    pub id: String,
+    /// The token (at least 32 characters); better in the environment variable named by `token_env`.
+    pub token: Option<String>,
+    pub token_env: Option<String>,
+}
+
+impl Admin {
+    /// The tenants' own admin tokens, checked: each tenant configured and listed once, each token at least 32
+    /// characters and unlike every other admin token.
+    pub(crate) fn tenant_tokens(&self, tenants: &[TenantId]) -> Result<Vec<(TenantId, String)>, ConfigError> {
+        let mut out: Vec<(TenantId, String)> = Vec::with_capacity(self.tenant.len());
+        for t in &self.tenant {
+            let bad = |why: &str| ConfigError::Invalid(format!("admin.tenant {:?}: {why}", t.id));
+            let id: TenantId = t.id.parse().map_err(|_| bad("not a tenant id"))?;
+            if !tenants.contains(&id) {
+                return Err(bad("no [[tenants]] entry has that id"));
+            }
+            if out.iter().any(|(o, _)| *o == id) {
+                return Err(bad("listed twice"));
+            }
+            let token = inline_or_env("token", t.token.as_ref(), t.token_env.as_ref())
+                .map_err(|e| bad(&e))?
+                .ok_or_else(|| bad("give token or token_env"))?;
+            if token.len() < 32 {
+                return Err(bad("the token must be at least 32 characters"));
+            }
+            if self.token.as_deref() == Some(token.as_str()) || out.iter().any(|(_, o)| *o == token) {
+                return Err(bad("each admin token must differ from the others"));
+            }
+            out.push((id, token));
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1515,6 +1560,7 @@ impl Config {
         if c.admin.token.as_ref().is_some_and(|t| t.len() < 32) {
             return Err(ConfigError::Invalid("the admin token must be at least 32 characters".into()));
         }
+        c.admin.tenant_tokens(&c.tenant_ids()?)?;
         Ok(c)
     }
 }
@@ -1689,6 +1735,7 @@ mod tests {
             ("storage", keys::<Storage>("")),
             ("bus", keys::<Bus>("")),
             ("admin", keys::<Admin>("")),
+            ("admin.tenant", keys::<TenantAdmin>("")),
             ("files", keys::<Files>("store = \"fs\"\n")),
             ("files", keys::<Files>("store = \"s3\"\n")),
             ("file_policy", keys::<FilePolicyConfig>("")),
@@ -1793,6 +1840,31 @@ mod tests {
         other.issuer = "https://b.example".into();
         assert!(check_tenants(&[tenant("subject_is_account = true")]).is_ok());
         assert!(check_tenants(&[tenant("subject_is_account = true"), other]).is_err());
+    }
+
+    #[test]
+    fn tenant_admin_tokens_are_checked() {
+        let (a, b) = ("0193a1b2-0000-7000-8000-000000000001", "0193a1b2-0000-7000-8000-000000000002");
+        let tenants: Vec<TenantId> = vec![a.parse().unwrap(), b.parse().unwrap()];
+        let admin = |toml: &str| toml::from_str::<Admin>(toml).unwrap();
+        let entry = |id: &str, token: &str| format!("[[tenant]]\nid = \"{id}\"\ntoken = \"{token}\"\n");
+        let long = |c: char| c.to_string().repeat(32);
+        let ok = admin(&format!("token = \"{}\"\n{}{}", long('g'), entry(a, &long('a')), entry(b, &long('b'))));
+        let tokens = ok.tenant_tokens(&tenants).unwrap();
+        assert_eq!(tokens, vec![(tenants[0], long('a')), (tenants[1], long('b'))]);
+        assert_eq!(admin("").tenant_tokens(&tenants).unwrap(), Vec::new());
+        for bad in [
+            entry("0193a1b2-0000-7000-8000-000000000009", &long('a')),
+            entry("not-a-uuid", &long('a')),
+            entry(a, "short"),
+            entry(a, &long('a')) + &entry(a, &long('b')),
+            entry(a, &long('a')) + &entry(b, &long('a')),
+            format!("token = \"{}\"\n{}", long('a'), entry(a, &long('a'))),
+            format!("[[tenant]]\nid = \"{a}\"\n"),
+            format!("[[tenant]]\nid = \"{a}\"\ntoken = \"{}\"\ntoken_env = \"X\"\n", long('a')),
+        ] {
+            assert!(admin(&bad).tenant_tokens(&tenants).is_err(), "{bad}");
+        }
     }
 
     #[test]

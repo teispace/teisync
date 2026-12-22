@@ -20,7 +20,7 @@ operator.
 | **Epoch keys** of private spaces | Devices, sealed at rest under the AVK (`seal_at_rest` in `crates/client/src/keys.rs`) | Wrapped to member accounts only (hybrid HPKE) |
 | **Recovery material** (recovery code, passkey wrap, contact shares) | Envelopes on the server; secrets with the user and their contacts | 128-bit codes, the passkey PRF, Shamir shares sealed to contacts (§4.4) |
 | **Sessions and tokens** | Access tokens on devices; refresh token hashes on the server | Signatures, short lifetimes, rotation with reuse detection (`server/auth/src/sessions.rs`) |
-| **The admin token** | The app's backend and the server config | Constant-time comparison (`server/bin/src/admin.rs` `allowed`) |
+| **The admin tokens** (the server's, and one per tenant) | The operator, each app's backend, and the server config | Constant-time comparison of every token (`server/bin/src/admin.rs` `guard`); a tenant's token acts for its tenant only (`Scope`) |
 | **Metadata**: who is in which space, when, how much | The server | Not hidden from the server (§5) |
 
 ## 2. Actors
@@ -171,7 +171,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228) | `server/gateway` `principal` |
 | Stolen or leaked API key | S | 256-bit random secret, stored as SHA-256 only (no slow hash needed at that entropy); bound to one tenant, account and device; optionally read-only (sync reads only, HTTP routes marked as reads only, so new routes refuse it by default); revocation refuses it on every route and closes the device's connections on every node at once, with an hourly re-sign-in as a backstop; never exchangeable for a session; refused once its tenant leaves the configuration; `tsk_` prefix for secret scanners; shown once. An unknown key costs one indexed lookup before any per-account limit: where clients are untrusted, turn on the address scope of `[limits]` | `server/bin/src/api_keys.rs`; `server/gateway/src/rest.rs` `principal`; `lib.rs` `reads` |
 | Support staff act for a user without consent, or beyond it | S/E/R | Nothing is issued until the user approves on their own device with their own sign-in (an API key or support access can't approve); the access token is opaque (`tss_`), stored as SHA-256, checked on every use, read-only unless the request asked for more and the user approved that request, bounded to the approved window (at most 24 h), acts as its own device of the account, can't become a session, and over HTTP is taken only by data routes that opt in (the read API, files), never keys, recovery, identity, devices or links, so it never gets the account's keys; the user sees when it was last used and revokes it at once; the request token (`tsr_`) is useless without approval and the admin token; every step audited | `server/bin/src/support.rs`; `server/gateway/src/support.rs`; `SupportRequest::apply` |
-| Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `allowed` |
+| Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `guard` |
 | One client floods the API or sync | D | GCRA rates per address, connection, device, account and tenant (§8.3), cluster-wide through Valkey; judged narrowest first, so a client refused at its own scope can't drain a shared bucket; `X-Forwarded-For` only from `trusted_proxies`; per-node limits (never open) when Valkey is down | `server/core/src/limits.rs`, `server/gateway/src/ip_gate.rs` |
 
 ### 6.2 Private spaces (crates/crypto, crates/client)
@@ -250,7 +250,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 
 | Threat | | Mitigation |
 |---|---|---|
-| Leaked admin token | E | Full control of readable data and accounts, but no keys to private content. Rotate the token; every call is audited |
+| Leaked admin token | E | Full control of readable data and accounts, but no keys to private content. Rotate the token; every call is audited. A tenant's own token (`[[admin.tenant]]`) reaches only that tenant, so one app's backend leaking its token exposes no other app's data |
 | Admin removes a device to cut a user off | D | By design (sign-out). Audited; the user's other devices rekey (#150) |
 | Admin erases an account | D | By design; audited |
 
