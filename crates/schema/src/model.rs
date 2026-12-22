@@ -64,7 +64,7 @@ impl Schema {
 
     /// The oldest schema version whose rules spaces of `kind` take (`min_rules`, design §14.1 Rules; 0 when the kind
     /// doesn't say). In private spaces an admin's device signs it into the space's rules policy: the server then
-    /// refuses pushes there from sessions on an older schema, and devices on one neither seal nor open there.
+    /// holds back sealed changes there from sessions on an older schema, and devices on one neither seal nor open there.
     pub fn min_rules(&self, kind: &str) -> u32 {
         self.spaces.get(kind).map_or(0, |k| k.min_rules)
     }

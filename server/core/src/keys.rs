@@ -37,7 +37,6 @@ use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
 use teisync_crypto::identity::{IdentityChange, ResetNotice};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
-use teisync_crypto::policy::Policy;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_schema::DEFAULT_WRITE_ROLES;
@@ -710,6 +709,8 @@ impl<S: SyncStore> Server<S> {
         let mut unsealed = std::collections::BTreeSet::new();
         // The space's rules policy as held (version, minimum), read when the batch brings one.
         let mut policy: Option<(u64, u32)> = None;
+        // The seq of the stored policy that was read: the append checks no other came meanwhile.
+        let mut policy_after = None;
         for payload in payloads {
             let p = KeyPayload::from_bytes(&payload).map_err(|_| invalid("a key event can't be read"))?;
             let mut ev = NewKeyEvent {
@@ -897,19 +898,21 @@ impl<S: SyncStore> Server<S> {
                     if p.space() != space || p.epoch() > log.epoch() {
                         return Err(invalid("a rules policy for another space or a future epoch"));
                     }
-                    let (version, min_rules) = match policy {
-                        Some(held) => held,
-                        None => self.policy_held(tenant, space).await?.map_or((0, 0), |h| (h.version(), h.min_rules())),
+                    let (version, min_rules) = if let Some(held) = policy {
+                        held
+                    } else {
+                        let held = self.policy_event(tenant, space, None).await?;
+                        policy_after = Some(held.as_ref().map_or(Seq::ZERO, |(seq, _)| *seq));
+                        held.map_or((0, 0), |(_, h)| (h.version(), h.min_rules()))
                     };
-                    // Never back down (design §14.1 Rules): a number at or below one held, or a lower minimum.
-                    if p.version() == version {
+                    // Never back down (design §14.1 Rules): not stored at or below the number held, or with a lower
+                    // minimum. Only an admin signs one, so that is a device behind on the log (another admin's came
+                    // first): it syncs and builds it again.
+                    if p.version() <= version || p.min_rules() < min_rules {
                         return Err(refused(
                             ErrorKind::Conflict,
-                            "another admin's policy took this number: sync and retry",
+                            "the space holds a newer rules policy: sync its keys and try again",
                         ));
-                    }
-                    if p.version() < version || p.min_rules() < min_rules {
-                        return Err(refused(ErrorKind::Forbidden, "a rules policy below the one the space holds"));
                     }
                     policy = Some((p.version(), p.min_rules()));
                     ev.kind = KeyEventKind::Policy;
@@ -922,6 +925,7 @@ impl<S: SyncStore> Server<S> {
         if !unsealed.is_empty() {
             return Err(invalid("a space under a parent needs its new key sealed for the parent's members"));
         }
+        batch.policy_after = policy_after;
         let moved = match batch.parent {
             ParentUpdate::Keep => None,
             ParentUpdate::Attach(_) | ParentUpdate::Detach => Some(info.parent),
@@ -975,27 +979,6 @@ impl<S: SyncStore> Server<S> {
             })
             .collect();
         Ok(KeyPosted { space, seqs, deliveries, members: changed, moved })
-    }
-
-    /// The space's rules policy as it holds now (the newest the server took, design §7.3), or `None`.
-    pub(crate) async fn policy_held(&self, tenant: TenantId, space: SpaceId) -> Result<Option<Policy>, CoreError> {
-        self.policy_of(tenant, space, None).await
-    }
-
-    /// The rules policy that holds for `epoch` of a space (the newest of that epoch), or the newest of all.
-    pub(crate) async fn policy_of(
-        &self,
-        tenant: TenantId,
-        space: SpaceId,
-        epoch: Option<u32>,
-    ) -> Result<Option<Policy>, CoreError> {
-        let Some(ev) = self.store.key_event_last(tenant, space, KeyEventKind::Policy, epoch).await? else {
-            return Ok(None);
-        };
-        match KeyPayload::from_bytes(&ev.payload) {
-            Ok(KeyPayload::Policy(p)) => Ok(Some(p)),
-            _ => Err(CoreError::Refused(ErrorKind::Corrupt, "a stored rules policy".into())),
-        }
     }
 
     /// Deletes a private space on a member's signed word: `entry` (a `KeyPayload` holding the log's next entry, a

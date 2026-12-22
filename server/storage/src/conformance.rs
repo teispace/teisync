@@ -1968,6 +1968,23 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!(store.key_event_last(t, s, Policy, Some(3)).await.unwrap(), None, "no policy of that epoch");
     assert_eq!(last(store.key_event_last(t, s, Device, None).await.unwrap()).map(|l| l.0), Some(9));
     assert_eq!(store.key_event_last(TenantId::new_random(), s, Policy, None).await.unwrap(), None, "per tenant");
+
+    // A policy checked against the newest stored one goes in only while that is still the newest: two admins racing
+    // with the same number get one in.
+    let racing = |after| KeyBatch {
+        events: vec![key_event(Policy, None, None, alice, 9)],
+        policy_after: Some(after),
+        ..KeyBatch::default()
+    };
+    assert_eq!(store.key_append(t, s, racing(Seq::ZERO)).await.unwrap(), KeyAppend::IndexTaken, "one is stored");
+    assert_eq!(store.key_append(t, s, racing(Seq(7))).await.unwrap(), KeyAppend::IndexTaken, "not the newest");
+    assert_eq!(store.key_append(t, s, racing(Seq(8))).await.unwrap(), KeyAppend::Appended(vec![Seq(10)]));
+    assert_eq!(store.key_append(t, s, racing(Seq(8))).await.unwrap(), KeyAppend::IndexTaken, "the other lost");
+    assert_eq!(store.key_head(t, s).await.unwrap(), Seq(10));
+    let fresh = new_space(SpaceMode::Private, vec![Member { account: alice, role: 1, state: MemberState::Active }]);
+    let s2 = fresh.id;
+    store.create_space(t, fresh).await.unwrap();
+    assert_eq!(store.key_append(t, s2, racing(Seq::ZERO)).await.unwrap(), KeyAppend::Appended(vec![Seq(1)]));
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

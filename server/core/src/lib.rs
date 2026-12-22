@@ -38,8 +38,10 @@ mod link;
 mod materialise;
 mod membership;
 pub mod notify;
+mod policy;
 mod read;
 mod record_limits;
+use policy::Policies;
 use record_limits::RecordLimits;
 pub mod rules;
 pub mod scheduled;
@@ -169,9 +171,6 @@ pub struct Session {
     pub schema: u32,
 }
 
-/// A push's rules policies by key epoch (design §7.3).
-type Policies = HashMap<u32, teisync_crypto::policy::Policy>;
-
 /// Who sends an ephemeral message: the device and account the server stamps on it (design §6.6).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Sender {
@@ -224,6 +223,8 @@ pub struct Server<S> {
     field_keys: Option<Arc<FieldKeys>>,
     /// What this node heard on channels that extend silence timers, not yet written.
     heard: Arc<heard::Heard>,
+    /// Private spaces' rules policies as this node read them (design §7.3).
+    policy_cache: Arc<policy::PolicyCache>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
@@ -273,6 +274,7 @@ impl<S: SyncStore> Server<S> {
             events: Arc::new(Events::default()),
             field_keys: None,
             heard: Arc::default(),
+            policy_cache: Arc::default(),
         }
     }
 
@@ -1288,6 +1290,15 @@ impl<S: SyncStore> Server<S> {
                     Verdict::Later(ErrorKind::Conflict, format!("device sequence gap: expected {}", prev.next().0))
                 } else if !within_drift(e.hlc(), now) {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
+                } else if matches!(e, Envelope::Sealed(_)) && policies.min_rules > session.schema {
+                    // The space's rules need a newer app (design §7.3). This space waits; the device's others sync on.
+                    Verdict::Later(
+                        ErrorKind::UpgradeRequired,
+                        format!(
+                            "the space's rules need schema version {} or later; this app writes {}",
+                            policies.min_rules, session.schema
+                        ),
+                    )
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
                         Ok(ops) => {
@@ -1510,7 +1521,7 @@ impl<S: SyncStore> Server<S> {
             (SpaceMode::Private, Envelope::Sealed(s)) => {
                 // The admin-signed policy of the change's epoch (design §7.3): the roles that may write the
                 // collection its header names, blinded under that epoch. Without one, `write_roles` alone decide.
-                if let (Some(p), Some(m)) = (policies.get(&s.header.epoch), member)
+                if let (Some(p), Some(m)) = (policies.by_epoch.get(&s.header.epoch), member)
                     && p.roles_for(&s.header.collection).is_some_and(|roles| !roles.contains(&m.role))
                 {
                     return Err((
@@ -1575,9 +1586,8 @@ impl<S: SyncStore> Server<S> {
             .collect()
     }
 
-    /// The rules policies a push to a private space answers to (design §7.3): each sealed change's epoch's, by epoch.
-    /// A session whose schema is older than the space's newest policy's minimum is refused whole
-    /// (`upgrade_required`): the device stops syncing until the app updates.
+    /// The rules policies a push to a private space answers to (design §7.3): the newest one's minimum rules version,
+    /// and each sealed change's epoch's policy.
     async fn policies_for(
         &self,
         session: &Session,
@@ -1591,30 +1601,10 @@ impl<S: SyncStore> Server<S> {
                 Envelope::Plain(_) => None,
             })
             .collect();
-        let mut out = Policies::new();
         if epochs.is_empty() {
-            return Ok(out);
+            return Ok(Policies::default());
         }
-        let Some(newest) = self.policy_held(session.tenant, space).await? else { return Ok(out) };
-        if newest.min_rules() > session.schema {
-            return Err(CoreError::Refused(
-                ErrorKind::UpgradeRequired,
-                format!(
-                    "the space's rules need schema version {} or later; this app writes {}",
-                    newest.min_rules(),
-                    session.schema
-                ),
-            ));
-        }
-        for epoch in epochs {
-            let p = if newest.epoch() == epoch {
-                Some(newest.clone())
-            } else {
-                self.policy_of(session.tenant, space, Some(epoch)).await?
-            };
-            out.extend(p.map(|p| (epoch, p)));
-        }
-        Ok(out)
+        self.policies(session.tenant, space, epochs).await
     }
 
     /// A sealed change's signature, checked with the writer's registered key and no space key.

@@ -1225,6 +1225,10 @@ pub struct KeyBatch {
     pub parent: ParentUpdate,
     /// Outbox events, written in the same transaction when the events are appended.
     pub outbox: Vec<NewOutboxEvent>,
+    /// For a batch with a rules policy (design §7.3): the seq of the space's newest rules policy it was checked
+    /// against (`Seq::ZERO`: none). When another one was stored since, nothing is stored
+    /// ([`KeyAppend::IndexTaken`]), so two admins' policies never take the same number. `None`: not checked.
+    pub policy_after: Option<Seq>,
 }
 
 /// What appending key events did.

@@ -1,7 +1,7 @@
 //! A private space's rules policy on the server (design §7.3, §14.1 Rules): only an admin's, never a lower number or
 //! minimum; sealed changes answer to their epoch's policy by the collection their header names; a rotation by a
 //! member who isn't an admin leaves the server on `write_roles` for the new epoch until an admin's device signs one;
-//! a session on a schema older than the space's minimum is refused.
+//! a session on a schema older than the space's minimum has the space's changes wait.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;
@@ -218,7 +218,7 @@ async fn sealed_changes_answer_to_their_epochs_policy_and_it_never_goes_down() {
     w.post(space, ALICE, policy.clone(), &mut all).await.unwrap();
     assert_eq!(refused(w.post(space, ALICE, policy, &mut all).await), ErrorKind::Conflict, "the same number");
     let lower = signed(ALICE, terms(0, 0, 0), &all);
-    assert_eq!(refused(w.post(space, ALICE, lower, &mut all).await), ErrorKind::Forbidden, "a lower number");
+    assert_eq!(refused(w.post(space, ALICE, lower, &mut all).await), ErrorKind::Conflict, "a lower number: not stored");
 
     // Now a learner's service entry is refused up front; her note goes through, and so does Bob's entry.
     let entry = all[CAROL].sealed(space, &[1], &schema);
@@ -266,11 +266,16 @@ async fn sealed_changes_answer_to_their_epochs_policy_and_it_never_goes_down() {
     let raise = signed(ALICE, raise, &all);
     w.post(space, ALICE, raise, &mut all).await.unwrap();
     let note = all[ERIN].sealed(space, &[2], &schema);
-    assert_eq!(refused(w.push(&all[ERIN], space, note.clone(), 1).await), ErrorKind::UpgradeRequired);
+    // The space's changes wait (retryable), not the device's whole connection.
+    let waits = w.push(&all[ERIN], space, note.clone(), 1).await.unwrap();
+    assert!(
+        matches!(waits, PushOutcome::Rejected { kind: ErrorKind::UpgradeRequired, retryable: true, .. }),
+        "{waits:?}"
+    );
     assert!(matches!(w.push(&all[ERIN], space, note, 2).await.unwrap(), PushOutcome::Accepted(_)));
     // Never back down: a later number with a lower minimum is refused.
     let down = signed(ALICE, terms(version + 2, 2, 1), &all);
-    assert_eq!(refused(w.post(space, ALICE, down, &mut all).await), ErrorKind::Forbidden);
+    assert_eq!(refused(w.post(space, ALICE, down, &mut all).await), ErrorKind::Conflict, "not stored");
     // Devices on schema 2 took it; one on an older schema would refuse to seal (checked in crates/client).
     assert_eq!(all[ERIN].ring.min_rules(space), 2);
     assert_eq!(all[ERIN].ring.rules_policy(space), Some((version + 1, 2)));

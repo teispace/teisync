@@ -2822,6 +2822,18 @@ impl SyncStore for MyStore {
                     return Ok(KeyAppend::IndexTaken);
                 }
             }
+            if let Some(after) = batch.policy_after {
+                let newest: Option<i64> = tx
+                    .exec_first(
+                        "SELECT coalesce(max(seq), 0) FROM key_events WHERE tenant_id = ? AND space_id = ? AND kind = ?",
+                        (b(t.as_bytes()), b(s.as_bytes()), int(KeyEventKind::Policy.code())),
+                    )
+                    .await
+                    .my()?;
+                if u64::try_from(newest.unwrap_or(0)).ok() != Some(after.0) {
+                    return Ok(KeyAppend::IndexTaken);
+                }
+            }
             let head = key_head(&mut tx, t, s).await?;
             let mut seqs = Vec::with_capacity(batch.events.len());
             for (n, e) in batch.events.iter().enumerate() {

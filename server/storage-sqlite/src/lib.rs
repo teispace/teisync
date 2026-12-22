@@ -2953,6 +2953,18 @@ impl SyncStore for SqliteStore {
                     }
                 }
             }
+            if let Some(after) = batch.policy_after {
+                let newest: i64 = tx
+                    .query_row(
+                        "SELECT coalesce(max(seq), 0) FROM key_events WHERE tenant_id = ?1 AND space_id = ?2 AND kind = ?3",
+                        params![tb, sb, KeyEventKind::Policy.code()],
+                        |r| r.get(0),
+                    )
+                    .db()?;
+                if newest as u64 != after.0 {
+                    return Ok(KeyAppend::IndexTaken);
+                }
+            }
             let head: i64 = tx
                 .query_row(
                     "SELECT coalesce(max(seq), 0) FROM key_events WHERE tenant_id = ?1 AND space_id = ?2",

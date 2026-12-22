@@ -2758,6 +2758,21 @@ impl SyncStore for PgStore {
                     return Ok(KeyAppend::IndexTaken);
                 }
             }
+            if let Some(after) = batch.policy_after {
+                let newest: i64 = get(
+                    &tx.query_one(
+                        "SELECT coalesce(max(seq), 0)::bigint FROM key_events
+                         WHERE tenant_id = $1 AND space_id = $2 AND kind = $3",
+                        &[&tb, &sb, &KeyEventKind::Policy.code()],
+                    )
+                    .await
+                    .pg()?,
+                    0,
+                )?;
+                if newest as u64 != after.0 {
+                    return Ok(KeyAppend::IndexTaken);
+                }
+            }
             let head: i64 = get(
                 &tx.query_one(
                     "SELECT coalesce(max(seq), 0)::bigint FROM key_events WHERE tenant_id = $1 AND space_id = $2",

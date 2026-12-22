@@ -11,7 +11,7 @@ min_rules = 3
 schema 2 -> 3: 0 breaking, 1 needing care, 0 compatible
 
 needs care [space_min_rules_changed] space kind workshop: min_rules 0 -> 3
-  An admin's device on the new schema signs the new minimum into each private space's rules policy. Devices on an older schema then neither seal nor open there and the server refuses their pushes, until they update. A minimum never goes down in a space that holds it.
+  An admin's device on the new schema signs the new minimum into each private space's rules policy. Devices on an older schema then neither seal nor open there and the server holds back their sealed changes, until they update. A minimum never goes down in a space that holds it.
 
 rollout:
 1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.

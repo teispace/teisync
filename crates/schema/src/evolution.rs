@@ -939,8 +939,8 @@ impl Checker<'_> {
                     at,
                     format!("min_rules {or} -> {nr}"),
                     "An admin's device on the new schema signs the new minimum into each private space's rules policy. \
-                     Devices on an older schema then neither seal nor open there and the server refuses their \
-                     pushes, until they update. A minimum never goes down in a space that holds it.",
+                     Devices on an older schema then neither seal nor open there and the server holds back their \
+                     sealed changes, until they update. A minimum never goes down in a space that holds it.",
                 );
             }
             let (om, nm) = (self.old.membership(kind), self.new.membership(kind));
