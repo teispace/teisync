@@ -238,8 +238,8 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<CreateIn>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &body.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&body.tenant)?;
     let account = a.account(tenant, body.issuer.as_deref(), &body.subject)?;
     let device = match body.device.as_deref() {
         Some(d) => parse::<DeviceId>("device", d)?,
@@ -295,8 +295,8 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     Query(q): Query<ListQuery>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let account = q.subject.as_deref().map(|s| a.account(tenant, q.issuer.as_deref(), s)).transpose()?;
     let keys = a.store.api_keys(tenant, account, LIST_LIMIT).await.map_err(|e| store_fail(&e))?;
     Ok(Json(serde_json::json!({ "keys": keys.iter().map(shown).collect::<Vec<_>>() })).into_response())
@@ -402,8 +402,8 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     rid: Option<Extension<RequestId>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let id = key_id(&id)?;
     let now = crate::admin::now_ms() as i64;
     let Some(row) = a.store.api_key_end(tenant, id, now).await.map_err(|e| store_fail(&e))? else {
@@ -441,8 +441,8 @@ async fn rotate<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     body: Option<Json<RotateIn>>,
 ) -> Result<Response, Response> {
-    a.guard(&headers)?;
-    let tenant = parse::<TenantId>("tenant", &q.tenant)?;
+    let scope = a.guard(&headers)?;
+    let tenant = scope.tenant(&q.tenant)?;
     let id = key_id(&id)?;
     let grace_secs = body.map(|Json(b)| b.grace_secs).unwrap_or_default();
     if grace_secs > MAX_GRACE_SECS {

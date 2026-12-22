@@ -19,7 +19,7 @@ use axum::routing::{delete, get};
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{SpaceId, TenantId};
+use teisync_foundation::SpaceId;
 use teisync_gateway::{RequestId, shares_json};
 use teisync_storage::SyncStore;
 
@@ -75,8 +75,8 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?))
+        let scope = a.guard(&headers)?;
+        Ok::<_, Response>((scope.tenant(&q.tenant)?, parse::<SpaceId>("space", &space)?))
     })();
     let (tenant, space) = match parsed {
         Ok(p) => p,
@@ -154,9 +154,9 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
 ) -> Response {
     let parsed = (|| {
-        a.guard(&headers)?;
+        let scope = a.guard(&headers)?;
         let link: [u8; 16] = unhex16(&id).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "bad share link id"))?;
-        Ok::<_, Response>((parse::<TenantId>("tenant", &q.tenant)?, parse::<SpaceId>("space", &space)?, link))
+        Ok::<_, Response>((scope.tenant(&q.tenant)?, parse::<SpaceId>("space", &space)?, link))
     })();
     let (tenant, space, link) = match parsed {
         Ok(p) => p,
