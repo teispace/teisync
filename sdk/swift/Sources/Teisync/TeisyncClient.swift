@@ -1514,8 +1514,9 @@ public final class TeisyncClient: @unchecked Sendable {
     /// Leaves `from` with the records this account created there (#156): each moves to `to` with the same id and its
     /// values as merged (other members' edits included), leaving a tombstone in `from` that names `to`, at most 200
     /// records per change. Records others created stay, and so do key-value entries and series chunks; only records
-    /// this device holds move. It then waits up to `timeout` seconds for the server to take every change of the two
-    /// spaces (sync must be on) and leaves `from` when it is private. A readable or server space's membership is the
+    /// this device holds move. The copies in `to` go first and the server takes them (it waits up to `timeout`
+    /// seconds in all; sync must be on) before `from` lets go; a refused copy (`refused`) stops it there. It leaves
+    /// `from` when it is private and nothing was refused. Files of moved records stay held by `from` alone. A readable or server space's membership is the
     /// app's backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
     /// it moves nothing twice. Throws `.invalid` before the account is known (the first connection, or `accountRoot`
     /// for a private space) or when `from` and `to` are the same.
