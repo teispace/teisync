@@ -22,11 +22,13 @@ docker build -t teisync-server .
 docker run -p 8080:8080 -v ./teisync.toml:/etc/teisync/teisync.toml:ro teisync-server
 ```
 
-Three ways to run it, from the `deploy/` directory:
+Four ways to run it, from the `deploy/` directory:
 
 - **Production on one machine** (R1): `deploy/compose.prod.yml`, with Caddy for TLS, secrets in `deploy/.env`, and
   volumes for Postgres and the file store ([Production compose](#production-compose)).
 - **Without Docker**: the binary under systemd with `deploy/systemd/teisync.service` ([systemd](#systemd)).
+- **Kubernetes**: the Helm chart in `deploy/helm/teisync`, or the manifests rendered from it in
+  `deploy/kubernetes` ([Kubernetes](kubernetes.md)).
 - **A local stack** to try it: `deploy/compose.yml` runs Postgres, Valkey and the server on :8080 with the example's
   values; add `--profile observability` for Prometheus and Grafana ([metrics](metrics.md)). Not for production: the
   Postgres password is in the file and nothing terminates TLS.
@@ -306,7 +308,8 @@ the tenants labelled for it, and route each app's devices to its region's URL.
 On SIGTERM, `/readyz` turns 503 for `[shutdown] delay_secs` (so the load balancer stops sending), then the node stops
 accepting, asks devices to reconnect elsewhere (WebSocket close 1012) and waits up to `drain_secs` (25 s). Give
 the orchestrator a stop timeout of at least `delay_secs + drain_secs` (the compose file uses 30 s). In Kubernetes,
-set `delay_secs` a little above your endpoint propagation time and `terminationGracePeriodSeconds` accordingly.
+set `delay_secs` a little above your endpoint propagation time and `terminationGracePeriodSeconds` accordingly (the
+Helm chart derives both from `shutdown`: [Kubernetes](kubernetes.md#shutdown-rollouts-and-drains)).
 Restart nodes one at a time.
 
 ## Upgrades and migrations

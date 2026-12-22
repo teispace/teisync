@@ -1,0 +1,97 @@
+# A production shape: autoscaling, files in a bucket, an Ingress, monitoring, network policy, and most of the
+# configuration's shapes (nested tables, arrays of tables, inline tables, lists, big integers).
+existingSecret: teisync
+image:
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 12
+  targetMemoryUtilizationPercentage: 80
+  connectionsPerPod: 20000
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/teisync
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  hosts:
+    - host: sync.example.com
+      paths:
+        - path: /
+  tls:
+    - secretName: sync-example-com-tls
+      hosts: [sync.example.com]
+serviceMonitor:
+  enabled: true
+  labels:
+    release: prometheus
+networkPolicy:
+  enabled: true
+  httpFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+    - podSelector:
+        matchLabels:
+          app: backend
+  metricsFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+env:
+  - name: AWS_REGION
+    value: eu-west-1
+schema: |
+  version = 1
+  [collections.note]
+  id = 1
+  fields = { body = { tag = 1, type = "text" } }
+config:
+  storage:
+    max_connections: 32
+  personal_space:
+    kind: personal
+    mode: readable
+  limits:
+    cluster: true
+    cluster_timeout_ms: 50
+    trusted_proxies: [10.0.0.0/8]
+    max_tenant_file_bytes: 107374182400
+    push:
+      account: { per_sec: 50, burst: 200 }
+    tenant:
+      - id: 0193a1b2-0000-7000-8000-000000000001
+        push:
+          account: { per_sec: 100, burst: 400 }
+  events:
+    feeds:
+      - name: backend
+        kind: webhook
+        url: https://api.example.com/teisync/events
+        secret_env: TEISYNC_WEBHOOK_SECRET
+        kinds: ["record.*", "member.changed"]
+  retention:
+    history_days: 90
+  files:
+    store: s3
+    bucket: teisync-files
+  tenants:
+    - id: 0193a1b2-0000-7000-8000-000000000001
+      issuer: https://auth.example.com
+      audiences: [teisync]
+      jwks_url: https://auth.example.com/.well-known/jwks.json
+      algorithms: [EdDSA]
+      require_kid: true
+      claim_values: { token_use: access }
+    - id: 0193a1b2-0000-7000-8000-000000000001
+      issuer: https://appleid.apple.com
+      audiences: [com.example.app]
+      jwks_url: https://appleid.apple.com/auth/keys
