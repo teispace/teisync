@@ -296,6 +296,8 @@ pub(crate) struct Worker<S> {
     s: Settings,
     /// When each device last got a background notification (Unix milliseconds), per node.
     woken: Mutex<HashMap<(TenantId, DeviceId), u64>>,
+    /// Where the sync inspector reads the last result of each push target (#194).
+    inspect: Arc<teisync_gateway::Inspect>,
 }
 
 /// The metrics' view of a backlog sampled at `now_ms`.
@@ -341,12 +343,13 @@ pub(crate) fn start<S: SyncStore>(
     store: Arc<S>,
     clock: Arc<dyn Clock>,
     events: Arc<Events>,
+    inspect: Arc<teisync_gateway::Inspect>,
     config: &NotifyConfig,
     tenants: &[TenantId],
 ) -> Result<tokio::task::JoinHandle<()>, BoxError> {
     let pusher: Arc<dyn Pusher> = Arc::new(Tenants::new(config, tenants)?);
     let s = Settings { poll: Duration::from_millis(config.poll_ms), max_attempts: config.max_attempts };
-    let w = Arc::new(Worker { store, clock, pusher, events, s, woken: Mutex::new(HashMap::new()) });
+    let w = Arc::new(Worker { store, clock, pusher, events, s, woken: Mutex::new(HashMap::new()), inspect });
     Ok(tokio::spawn(w.run()))
 }
 
@@ -462,6 +465,8 @@ impl<S: SyncStore> Worker<S> {
         for (account, target, outcome, took) in results {
             let sender = self.pusher.sender(tenant, &target.platform);
             metrics().notify_push(sender, class, outcome.label(), took);
+            // The outcome's word only: a reason may echo the service's reply.
+            self.inspect.push_result(tenant, account, target.device, &target.id, &target.platform, outcome.label());
             let reach = if track { Some(reach_of(&mut notice.reach, account, &target.platform)) } else { None };
             match outcome {
                 Outcome::Sent => {

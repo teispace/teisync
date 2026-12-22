@@ -182,6 +182,26 @@ async fn members_notify_each_other_through_the_relay() {
     let list = format!("/v1/push/targets?device={dee_phone}");
     let (_, dee_targets) = http(&addr, "GET", &list, &token(&dee), "").await;
     assert_eq!(serde_json::from_str::<Value>(&dee_targets).unwrap()["targets"], json!([]), "the gone target went");
+    // The sync inspector (#194) shows that pushes reach Bo's phone, by the outcome's word, never what was sent.
+    let (status, seen) =
+        http(&addr, "GET", &format!("/v1/admin/inspect?tenant={TENANT}&subject={bo}"), ADMIN, "").await;
+    assert_eq!(status, 200, "{seen}");
+    assert!(!seen.contains(&hex(&[7; 48])) && !seen.contains("fail-once"), "{seen}");
+    let seen: Value = serde_json::from_str(&seen).unwrap();
+    let phone = seen["devices"].as_array().unwrap().iter().find(|d| d["device"] == bo_phone.to_string()).unwrap();
+    assert_eq!(phone["push_targets"][0]["last_result"], "sent", "{seen:#}");
+    let reach = phone["checks"].as_array().unwrap().iter().find(|c| c["step"] == "push_notifications").unwrap();
+    assert_eq!(reach["cause"], "reaching", "{reach}");
+    // Dee's target came back gone and was deleted: its last result still says why nothing reaches her phone.
+    let (_, seen) = http(&addr, "GET", &format!("/v1/admin/inspect?tenant={TENANT}&subject={dee}"), ADMIN, "").await;
+    let seen: Value = serde_json::from_str(&seen).unwrap();
+    let phone = seen["devices"].as_array().unwrap().iter().find(|d| d["device"] == dee_phone.to_string()).unwrap();
+    assert_eq!(
+        (phone["push_targets"][0]["removed"].as_bool(), phone["push_targets"][0]["last_result"].as_str()),
+        (Some(true), Some("gone"))
+    );
+    let reach = phone["checks"].as_array().unwrap().iter().find(|c| c["step"] == "push_notifications").unwrap();
+    assert_eq!(reach["cause"], "push_failing", "{reach}");
 
     // Refusals: a non-member sender, a non-member recipient, a bad body, no token.
     assert_eq!(http(&addr, "POST", &path, &token(&cy), &sos.to_string()).await.0, 403);
