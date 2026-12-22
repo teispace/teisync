@@ -37,31 +37,121 @@ use crate::Gateway;
 use crate::devices::refusal;
 use crate::rest::{fail, fail_kind, hex, principal, unhex, unhex_vec};
 
-#[derive(Deserialize)]
+/// The caller's recovery contact set.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = RecoveryContactsSet)]
 struct SetIn {
+    /// Hex of the contact set, signed by the account's identity.
     contacts: String,
 }
 
-#[derive(Deserialize)]
+/// An owner's new device asking a contact for its share.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = RecoveryAskOpen)]
 struct AskIn {
+    /// The ask's id: 16 bytes of hex, chosen by the new device.
     id: String,
+    /// The contact's identity: 32 bytes of hex.
     contact: String,
+    /// The new device's public key: 32 bytes of hex.
     public: String,
+    /// The commitment to the new device's nonce: 32 bytes of hex.
     commitment: String,
 }
 
-#[derive(Deserialize)]
+/// A recovery ask step's nonce.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = RecoveryAskNonce)]
 struct NonceIn {
+    /// 32 bytes of hex.
     nonce: String,
 }
 
-#[derive(Deserialize)]
+/// The contact's answer to a recovery ask.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = RecoveryAskAnswer)]
 struct AnswerIn {
+    /// Hex of the answer, checked against the contact's identity and the ask's transcript.
     answer: String,
+}
+
+/// The caller's recovery contact set.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `get_set` writes it with `json!`
+struct RecoveryContacts {
+    /// Hex of the signed contact set.
+    contacts: String,
+}
+
+/// A recovery ask just opened.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `open` writes it with `json!`
+struct RecoveryAskOpened {
+    /// When the ask lapses (Unix milliseconds).
+    expires_ms: i64,
+}
+
+/// The open recovery asks the caller is in.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct RecoveryAskList {
+    /// Oldest first.
+    asks: Vec<RecoveryAskSummary>,
+}
+
+/// An open recovery ask, as listed.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct RecoveryAskSummary {
+    /// 16 bytes of hex.
+    id: String,
+    /// The caller's side: `owner` or `contact`.
+    side: String,
+    /// The owner's account id (UUID).
+    owner: String,
+    /// The contact's account id (UUID).
+    contact: String,
+    /// When it was opened (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// Whether the contact set its challenge.
+    challenged: bool,
+    /// Whether the contact answered.
+    answered: bool,
+}
+
+/// A recovery ask with the steps taken.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `ask_json` and `one` write it with `json!`
+struct RecoveryAsk {
+    /// 16 bytes of hex.
+    id: String,
+    /// The owner's account id (UUID).
+    owner: String,
+    /// The contact's account id (UUID).
+    contact: String,
+    /// The owner's new device's public key: 32 bytes of hex.
+    public: String,
+    /// The commitment to the owner's nonce: 32 bytes of hex.
+    commitment: String,
+    /// When it was opened (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// The contact's nonce (32 bytes of hex), `null` until set.
+    challenge: Option<String>,
+    /// The owner's nonce (32 bytes of hex), `null` until set.
+    reveal: Option<String>,
+    /// The contact's answer (hex), `null` until set.
+    answer: Option<String>,
+    /// For the contact only: hex of the owner's signed contact set, to open its share.
+    #[schema(required = false)]
+    contacts: Option<String>,
 }
 
 /// The routes, on the gateway's state.
@@ -132,6 +222,21 @@ macro_rules! or_return {
     };
 }
 
+/// Keeps the caller's recovery contact set.
+///
+/// `PUT /v1/recovery/contacts`: keeps the caller's contact set, signed by its identity (204).
+#[utoipa::path(
+    put,
+    path = "/v1/recovery/contacts",
+    operation_id = "setRecoveryContacts",
+    tag = "recovery",
+    request_body = SetIn,
+    responses(
+        (status = 204, description = "Kept"),
+        (status = 403, description = "The set isn't signed by the account's identity", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn put_set<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -145,6 +250,20 @@ async fn put_set<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads the caller's recovery contact set.
+///
+/// `GET /v1/recovery/contacts`: the caller's contact set (404 when none).
+#[utoipa::path(
+    get,
+    path = "/v1/recovery/contacts",
+    operation_id = "getRecoveryContacts",
+    tag = "recovery",
+    responses(
+        (status = 200, description = "The set", body = RecoveryContacts),
+        (status = 404, description = "The account keeps no recovery contacts", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn get_set<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -157,6 +276,20 @@ async fn get_set<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Forgets the caller's recovery contact set.
+///
+/// `DELETE /v1/recovery/contacts`: forgets it (204; 404 when none).
+#[utoipa::path(
+    delete,
+    path = "/v1/recovery/contacts",
+    operation_id = "deleteRecoveryContacts",
+    tag = "recovery",
+    responses(
+        (status = 204, description = "Forgotten"),
+        (status = 404, description = "The account keeps no recovery contacts", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn delete_set<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -169,6 +302,24 @@ async fn delete_set<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Asks a recovery contact for its share.
+///
+/// `POST /v1/recovery/asks`: the owner's new device asks the contact whose identity is `contact` for its share
+/// (201; 403 `quota` past eight open). The server relays; it never sees a share.
+#[utoipa::path(
+    post,
+    path = "/v1/recovery/asks",
+    operation_id = "openRecoveryAsk",
+    tag = "recovery",
+    request_body = AskIn,
+    responses(
+        (status = 201, description = "Opened", body = RecoveryAskOpened),
+        (status = 403, description = "Past eight open asks (`quota`), or refused", body = crate::openapi::Error),
+        (status = 404, description = "No such contact, or the account keeps no contacts", body = crate::openapi::Error),
+        (status = 409, description = "An ask with that id exists", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -187,6 +338,20 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Lists the open recovery asks the caller is in.
+///
+/// `GET /v1/recovery/asks`: the open asks the caller is the owner or the contact of, oldest first (`side`: `owner`
+/// or `contact`, the caller's).
+#[utoipa::path(
+    get,
+    path = "/v1/recovery/asks",
+    operation_id = "listRecoveryAsks",
+    tag = "recovery",
+    responses(
+        (status = 200, description = "The open asks", body = RecoveryAskList),
+    ),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -215,6 +380,22 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads one recovery ask.
+///
+/// `GET /v1/recovery/asks/{id}`: one ask with the steps taken (`challenge`, `reveal`, `answer`, each `null` until
+/// set); for the contact also the owner's contact set (`contacts`), to open its share.
+#[utoipa::path(
+    get,
+    path = "/v1/recovery/asks/{id}",
+    operation_id = "getRecoveryAsk",
+    tag = "recovery",
+    params(("id" = String, Path, description = "The ask's id: 16 bytes of hex")),
+    responses(
+        (status = 200, description = "The ask", body = RecoveryAsk),
+        (status = 404, description = "No such open ask, or the owner keeps no contacts any more", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn one<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -238,6 +419,24 @@ async fn one<S: SyncStore, A: Authenticator, B: Bus>(
     Json(out).into_response()
 }
 
+/// Sets a recovery ask's challenge.
+///
+/// `PUT /v1/recovery/asks/{id}/challenge`: the contact's nonce (204; 409 when one was set).
+#[utoipa::path(
+    put,
+    path = "/v1/recovery/asks/{id}/challenge",
+    operation_id = "challengeRecoveryAsk",
+    tag = "recovery",
+    params(("id" = String, Path, description = "The ask's id: 16 bytes of hex")),
+    request_body = NonceIn,
+    responses(
+        (status = 204, description = "Set"),
+        (status = 403, description = "Only the contact sets it", body = crate::openapi::Error),
+        (status = 404, description = "No such open ask", body = crate::openapi::Error),
+        (status = 409, description = "A challenge was set already", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn challenge<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -252,6 +451,25 @@ async fn challenge<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reveals the owner's nonce.
+///
+/// `PUT /v1/recovery/asks/{id}/reveal`: the owner's nonce, checked against its commitment (204; 400 and the ask
+/// ends when it doesn't match).
+#[utoipa::path(
+    put,
+    path = "/v1/recovery/asks/{id}/reveal",
+    operation_id = "revealRecoveryAsk",
+    tag = "recovery",
+    params(("id" = String, Path, description = "The ask's id: 16 bytes of hex")),
+    request_body = NonceIn,
+    responses(
+        (status = 204, description = "Revealed"),
+        (status = 403, description = "Only the owner reveals", body = crate::openapi::Error),
+        (status = 404, description = "No such open ask", body = crate::openapi::Error),
+        (status = 409, description = "Out of order, or revealed already", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn reveal<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -266,6 +484,25 @@ async fn reveal<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Answers a recovery ask.
+///
+/// `PUT /v1/recovery/asks/{id}/answer`: the contact's answer, checked against its identity and the ask's transcript
+/// (204; 403 when it isn't the contact's).
+#[utoipa::path(
+    put,
+    path = "/v1/recovery/asks/{id}/answer",
+    operation_id = "answerRecoveryAsk",
+    tag = "recovery",
+    params(("id" = String, Path, description = "The ask's id: 16 bytes of hex")),
+    request_body = AnswerIn,
+    responses(
+        (status = 204, description = "Answered"),
+        (status = 403, description = "The answer isn't the contact's", body = crate::openapi::Error),
+        (status = 404, description = "No such open ask", body = crate::openapi::Error),
+        (status = 409, description = "Out of order, or answered already", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn answer<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -281,6 +518,21 @@ async fn answer<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Ends a recovery ask.
+///
+/// `DELETE /v1/recovery/asks/{id}`: ends an ask, from either side (204).
+#[utoipa::path(
+    delete,
+    path = "/v1/recovery/asks/{id}",
+    operation_id = "cancelRecoveryAsk",
+    tag = "recovery",
+    params(("id" = String, Path, description = "The ask's id: 16 bytes of hex")),
+    responses(
+        (status = 204, description = "Ended"),
+        (status = 404, description = "No such open ask", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -296,5 +548,5 @@ async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(put_set, get_set, delete_set, open, list, one, challenge, reveal, answer, cancel))]
 pub(crate) struct Doc;

@@ -31,24 +31,89 @@ use crate::Gateway;
 use crate::devices::refusal;
 use crate::rest::{fail, fail_kind, hex, principal, unhex, unhex_vec};
 
-#[derive(Deserialize)]
+/// A new device's request to be linked.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = LinkOpen)]
 struct OpenIn {
+    /// The request's id: 16 bytes of hex, chosen by the new device.
     id: String,
+    /// The new device's public key: 32 bytes of hex.
     public: String,
+    /// The commitment to the new device's nonce: 32 bytes of hex.
     commitment: String,
 }
 
-#[derive(Deserialize)]
+/// A link step's nonce.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = LinkNonce)]
 struct NonceIn {
+    /// 32 bytes of hex.
     nonce: String,
 }
 
-#[derive(Deserialize)]
+/// The trusted device's answer to a link request.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = LinkAnswer)]
 struct AnswerIn {
+    /// Hex of the answer, checked against the account's identity and the request's transcript.
     answer: String,
+}
+
+/// A link request just opened.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `open` writes it with `json!`
+struct LinkOpened {
+    /// When the request lapses (Unix milliseconds).
+    expires_ms: i64,
+}
+
+/// The account's open link requests.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct LinkList {
+    /// Oldest first.
+    links: Vec<LinkSummary>,
+}
+
+/// An open link request, as listed.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct LinkSummary {
+    /// 16 bytes of hex.
+    id: String,
+    /// The new device's public key: 32 bytes of hex.
+    public: String,
+    /// When it was opened (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// Whether a trusted device set its challenge.
+    challenged: bool,
+}
+
+/// A link request with the steps taken.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `link_json` writes it with `json!`
+struct Link {
+    /// 16 bytes of hex.
+    id: String,
+    /// The new device's public key: 32 bytes of hex.
+    public: String,
+    /// The commitment to the new device's nonce: 32 bytes of hex.
+    commitment: String,
+    /// When it was opened (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// The trusted device's nonce (32 bytes of hex), `null` until set.
+    challenge: Option<String>,
+    /// The new device's nonce (32 bytes of hex), `null` until set.
+    reveal: Option<String>,
+    /// The trusted device's answer (hex), `null` until set.
+    answer: Option<String>,
 }
 
 /// The routes, on the gateway's state.
@@ -106,6 +171,24 @@ macro_rules! principal_or_return {
     };
 }
 
+/// Opens a request to link this new device.
+///
+/// `POST /v1/links`: the new device opens a request (201; 403 `quota` past three open; 404 when the account has no
+/// device yet). The server relays and checks; it never sees a key.
+#[utoipa::path(
+    post,
+    path = "/v1/links",
+    operation_id = "openLink",
+    tag = "links",
+    request_body = OpenIn,
+    responses(
+        (status = 201, description = "Opened", body = LinkOpened),
+        (status = 403, description = "Past three open requests (`quota`), or refused", body = crate::openapi::Error),
+        (status = 404, description = "The account has no device yet", body = crate::openapi::Error),
+        (status = 409, description = "A request with that id exists", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -125,6 +208,17 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Lists the account's open link requests.
+///
+/// `GET /v1/links`: the account's open requests, oldest first.
+#[utoipa::path(
+    get,
+    path = "/v1/links",
+    operation_id = "listLinks",
+    tag = "links",
+    responses((status = 200, description = "The open requests", body = LinkList)),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -150,6 +244,21 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads one link request.
+///
+/// `GET /v1/links/{id}`: one request with the steps taken: `challenge`, `reveal`, `answer` (each `null` until set).
+#[utoipa::path(
+    get,
+    path = "/v1/links/{id}",
+    operation_id = "getLink",
+    tag = "links",
+    params(("id" = String, Path, description = "The request's id: 16 bytes of hex")),
+    responses(
+        (status = 200, description = "The request", body = Link),
+        (status = 404, description = "No such open request", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn one<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -166,6 +275,23 @@ async fn one<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Sets a link request's challenge.
+///
+/// `PUT /v1/links/{id}/challenge`: the trusted device's nonce (204; 409 when one was set).
+#[utoipa::path(
+    put,
+    path = "/v1/links/{id}/challenge",
+    operation_id = "challengeLink",
+    tag = "links",
+    params(("id" = String, Path, description = "The request's id: 16 bytes of hex")),
+    request_body = NonceIn,
+    responses(
+        (status = 204, description = "Set"),
+        (status = 404, description = "No such open request", body = crate::openapi::Error),
+        (status = 409, description = "A challenge was set already", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn challenge<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -183,6 +309,24 @@ async fn challenge<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reveals the new device's nonce.
+///
+/// `PUT /v1/links/{id}/reveal`: the new device's nonce, checked against its commitment (204; 400 and the request
+/// ends when it doesn't match).
+#[utoipa::path(
+    put,
+    path = "/v1/links/{id}/reveal",
+    operation_id = "revealLink",
+    tag = "links",
+    params(("id" = String, Path, description = "The request's id: 16 bytes of hex")),
+    request_body = NonceIn,
+    responses(
+        (status = 204, description = "Revealed"),
+        (status = 404, description = "No such open request", body = crate::openapi::Error),
+        (status = 409, description = "Out of order, or revealed already", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn reveal<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -200,6 +344,25 @@ async fn reveal<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Answers a link request.
+///
+/// `PUT /v1/links/{id}/answer`: the trusted device's answer, checked against the account's identity and the
+/// request's transcript (204; 403 when it isn't the account's).
+#[utoipa::path(
+    put,
+    path = "/v1/links/{id}/answer",
+    operation_id = "answerLink",
+    tag = "links",
+    params(("id" = String, Path, description = "The request's id: 16 bytes of hex")),
+    request_body = AnswerIn,
+    responses(
+        (status = 204, description = "Answered"),
+        (status = 403, description = "The answer isn't the account's", body = crate::openapi::Error),
+        (status = 404, description = "No such open request", body = crate::openapi::Error),
+        (status = 409, description = "Out of order, or answered already", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn answer<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -218,6 +381,21 @@ async fn answer<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Ends a link request.
+///
+/// `DELETE /v1/links/{id}`: ends a request (204).
+#[utoipa::path(
+    delete,
+    path = "/v1/links/{id}",
+    operation_id = "cancelLink",
+    tag = "links",
+    params(("id" = String, Path, description = "The request's id: 16 bytes of hex")),
+    responses(
+        (status = 204, description = "Ended"),
+        (status = 404, description = "No such open request", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
@@ -236,5 +414,5 @@ async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(open, list, one, challenge, reveal, answer, cancel))]
 pub(crate) struct Doc;
