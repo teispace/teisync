@@ -132,9 +132,12 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin)
 }
 
-#[derive(Deserialize)]
+/// A new API key.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = NewApiKey)]
 pub(crate) struct CreateIn {
+    /// The tenant (UUID).
     tenant: String,
     /// The account, by the subject it signs in with (a service can have an account of its own).
     subject: String,
@@ -144,7 +147,9 @@ pub(crate) struct CreateIn {
     /// The device the key signs in as; a new random one when left out.
     #[serde(default)]
     device: Option<String>,
+    /// A name for people to tell keys apart (1 to 255 bytes).
     name: String,
+    /// The key only reads.
     #[serde(default)]
     read_only: bool,
     /// When the key stops working (Unix milliseconds); never when left out.
@@ -152,25 +157,34 @@ pub(crate) struct CreateIn {
     expires_ms: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct ListQuery {
+    /// The tenant (UUID).
     tenant: String,
+    /// Only the keys of the account that signs in with this subject.
     #[serde(default)]
     subject: Option<String>,
+    /// The issuer of that subject; needed only when the tenant trusts several.
     #[serde(default)]
     issuer: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct TenantQuery {
+    /// The tenant (UUID).
     tenant: String,
 }
 
-#[derive(Deserialize, Default)]
+/// How a rotation goes.
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ApiKeyRotation)]
 pub(crate) struct RotateIn {
+    /// How long the old key keeps working beside the new one, in seconds (0 by default, at most 604800: 7 days).
     #[serde(default)]
     grace_secs: u64,
 }
@@ -202,6 +216,22 @@ async fn issue<S: SyncStore>(store: &S, mut row: ApiKeyRow) -> Result<(ApiKeyRow
     Ok((row, key.token))
 }
 
+/// Makes an API key.
+///
+/// `POST /v1/admin/api-keys`: a key for the account the subject names, bound to `device` (a new random one when left
+/// out). 201 with `key`, shown this once. Audited (`api_key.create`).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/api-keys",
+    operation_id = "createApiKey",
+    tag = "admin-api-keys",
+    request_body = CreateIn,
+    responses(
+        (status = 201, description = "Made; `key` is shown only here", body = ApiKeyIssued, headers(("Cache-Control" = String, description = "`no-store`: the key is shown only here"))),
+        (status = 404, description = "Unknown tenant", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     rid: Option<Extension<RequestId>>,
@@ -244,6 +274,22 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(with_secret(&row, &key))
 }
 
+/// Lists API keys.
+///
+/// `GET /v1/admin/api-keys?tenant=…[&subject=…&issuer=…]`: the tenant's keys (or one account's), newest first, at most
+/// 1000, without secrets.
+#[utoipa::path(
+    get,
+    path = "/v1/admin/api-keys",
+    operation_id = "listApiKeys",
+    tag = "admin-api-keys",
+    params(ListQuery),
+    responses(
+        (status = 200, description = "The keys", body = ApiKeysOut),
+        (status = 404, description = "Unknown tenant", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Query(q): Query<ListQuery>,
@@ -254,6 +300,70 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     let account = q.subject.as_deref().map(|s| a.account(tenant, q.issuer.as_deref(), s)).transpose()?;
     let keys = a.store.api_keys(tenant, account, LIST_LIMIT).await.map_err(|e| store_fail(&e))?;
     Ok(Json(serde_json::json!({ "keys": keys.iter().map(shown).collect::<Vec<_>>() })).into_response())
+}
+
+/// The keys a list shows.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+#[schema(as = ApiKeys)]
+struct ApiKeysOut {
+    /// Newest first.
+    keys: Vec<ApiKeyOut>,
+}
+
+/// An API key as lists show it (`shown`): never its secret or hash.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `shown` writes it with `json!`
+#[schema(as = ApiKey)]
+struct ApiKeyOut {
+    /// The key's id (32 hex digits).
+    id: String,
+    /// The tenant (UUID).
+    tenant: String,
+    /// The account it signs in as (UUID).
+    account: String,
+    /// The device it signs in as (UUID).
+    device: String,
+    /// Its name.
+    name: String,
+    /// Whether it only reads.
+    read_only: bool,
+    /// When it was made (Unix milliseconds).
+    created_ms: i64,
+    /// When it stops working (Unix milliseconds); `null` for never.
+    #[schema(required = true)]
+    expires_ms: Option<i64>,
+    /// When it was revoked, or when it ends after a rotation (Unix milliseconds); `null` while neither.
+    #[schema(required = true)]
+    ended_ms: Option<i64>,
+}
+
+/// A key just made or rotated: as lists show it, and the key itself.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `with_secret` writes it with `json!`
+struct ApiKeyIssued {
+    /// The key's id (32 hex digits).
+    id: String,
+    /// The tenant (UUID).
+    tenant: String,
+    /// The account it signs in as (UUID).
+    account: String,
+    /// The device it signs in as (UUID).
+    device: String,
+    /// Its name.
+    name: String,
+    /// Whether it only reads.
+    read_only: bool,
+    /// When it was made (Unix milliseconds).
+    created_ms: i64,
+    /// When it stops working (Unix milliseconds); `null` for never.
+    #[schema(required = true)]
+    expires_ms: Option<i64>,
+    /// `null`: a new key hasn't ended.
+    #[schema(required = true)]
+    ended_ms: Option<i64>,
+    /// The key (`tsk_…`), shown only this once: a bearer credential, on sync and over HTTP.
+    key: String,
 }
 
 /// A key id from the path (32 hex digits).
@@ -269,6 +379,22 @@ pub(crate) fn key_id(text: &str) -> Result<[u8; 16], Response> {
     Ok(id)
 }
 
+/// Revokes an API key.
+///
+/// `DELETE /v1/admin/api-keys/{id}?tenant=…`: ends the key now; the device's open connections sign in again at once
+/// (and fail). Audited (`api_key.revoke`).
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/api-keys/{id}",
+    operation_id = "revokeApiKey",
+    tag = "admin-api-keys",
+    params(("id" = String, Path, description = "The key's id (32 hex digits)"), TenantQuery),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 404, description = "The tenant has no such key", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(id): Path<String>,
@@ -289,6 +415,24 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Rotates an API key.
+///
+/// `POST /v1/admin/api-keys/{id}/rotate?tenant=…`: a new key with the same scope; the old one ends after `grace_secs`.
+/// The body may be left out. 201 with the new `key`, shown this once. Audited (`api_key.rotate`).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/api-keys/{id}/rotate",
+    operation_id = "rotateApiKey",
+    tag = "admin-api-keys",
+    params(("id" = String, Path, description = "The key's id (32 hex digits)"), TenantQuery),
+    request_body = Option<RotateIn>,
+    responses(
+        (status = 201, description = "The new key; `key` is shown only here", body = ApiKeyIssued, headers(("Cache-Control" = String, description = "`no-store`: the key is shown only here"))),
+        (status = 404, description = "The tenant has no such key", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "The key has ended: make a new one", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn rotate<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path(id): Path<String>,
@@ -335,7 +479,7 @@ pub(crate) fn hex(b: &[u8]) -> String {
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(create, list, revoke, rotate))]
 pub(crate) struct Doc;
 
 #[cfg(test)]

@@ -42,13 +42,15 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 pub(crate) struct RecordsIn {
+    /// The tenant the space is in (UUID).
     tenant: String,
     /// The previous page's `next`.
     after: Option<String>,
-    /// The most records to return.
+    /// The most records to return (100 by default, at most 1000).
     limit: Option<u32>,
     /// Include deleted records (Trash).
     #[serde(default)]
@@ -59,7 +61,30 @@ pub(crate) struct RecordsIn {
     issuer: Option<String>,
 }
 
-/// `GET /v1/admin/spaces/{space}/records/{collection}`: a page of records (see the module docs).
+/// Reads a page of a space's records.
+///
+/// `GET /v1/admin/spaces/{space}/records/{collection}`: a page of a readable or server space's records of
+/// `collection`, in record id order, as the backend or (with `subject`) on behalf of an account, which then sees only
+/// what its access rules let through. Every read answered goes to the audit log (`records.read`).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/spaces/{space}/records/{collection}",
+    operation_id = "adminReadRecords",
+    tag = "admin-data",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("collection" = String, Path, description = "The collection's name in the server's schema, or its id"),
+        RecordsIn,
+    ),
+    responses(
+        (status = 200, description = "A page of records", body = RecordsPageOut),
+        (status = 403, description = "The account may not read the space, or the space syncs by rules", body = teisync_gateway::openapi::Error),
+        (status = 404, description = "No such space or collection, or the server has no schema", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A private space (sealed), or a `privacy = \"private\"` collection", body = teisync_gateway::openapi::Error),
+        (status = 500, description = "A stored record is damaged", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn read_records<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     Path((space, collection)): Path<(String, String)>,
@@ -107,7 +132,50 @@ async fn read_records<S: SyncStore, A: Authenticator, B: Bus>(
     Json(body).into_response()
 }
 
+/// A page of records (`teisync_server_core::RecordsPage::json`).
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `read_records` writes it with `json!`
+#[schema(as = AdminRecordsPage)]
+struct RecordsPageOut {
+    /// The collection's name in the server's schema (its id, as text, when the schema doesn't name it).
+    collection: String,
+    /// The space's head when the page was read: a record may be newer (its `seq` says so).
+    as_of: u64,
+    /// Where the next page starts (pass it as `after`); `null` on the last page.
+    #[schema(required = true)]
+    next: Option<String>,
+    /// The records, in record id order.
+    records: Vec<RecordOut>,
+}
+
+/// One record as a read returns it.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `read_records` writes it with `json!`
+#[schema(as = AdminRecord)]
+struct RecordOut {
+    /// The record id (UUID).
+    id: String,
+    /// The log position of the record's latest change.
+    seq: u64,
+    /// Whether the record is deleted (in Trash).
+    deleted: bool,
+    /// When it was created (Unix milliseconds), when known.
+    #[schema(required = true)]
+    created_ms: Option<u64>,
+    /// When it last changed (Unix milliseconds).
+    updated_ms: u64,
+    /// The account that created it, when known.
+    #[schema(required = true)]
+    created_by: Option<String>,
+    /// The account that last changed it, when known.
+    #[schema(required = true)]
+    updated_by: Option<String>,
+    /// The collection's live fields by name, each its value as JSON or `null`.
+    #[schema(value_type = Object)]
+    fields: serde_json::Value,
+}
+
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths())]
+#[openapi(paths(read_records))]
 pub(crate) struct Doc;
