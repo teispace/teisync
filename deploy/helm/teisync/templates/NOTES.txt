@@ -1,0 +1,21 @@
+teisync {{ .Chart.AppVersion }} is installed as {{ include "teisync.fullname" . }} in {{ .Release.Namespace }}.
+
+Inside the cluster (your backend, the admin API):  http://{{ include "teisync.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+Devices:  {{ if .Values.ingress.enabled }}{{ range .Values.ingress.hosts }}wss://{{ .host }}/v1/sync {{ end }}{{ else if .Values.httpRoute.enabled }}wss://{{ join "," .Values.httpRoute.hostnames }}/v1/sync{{ else }}expose the Service (ingress or httpRoute) for devices to reach /v1/sync{{ end }}
+{{- if not .Values.existingSecret }}
+
+No existingSecret: the server reads TEISYNC_DATABASE_URL and the other secrets from env/envFrom only.
+{{- end }}
+{{- if include "teisync.multiNode" . }}
+
+Several pods: they need one database (Postgres or MySQL) and the Valkey bus (TEISYNC_BUS_URL). Without the bus,
+devices on different pods see each other's changes only when they next pull.
+{{- end }}
+{{- if .Values.ingress.enabled }}
+
+The Ingress sends every path to teisync, the admin API (/v1/admin) included, behind its bearer token only. Block
+/v1/admin in your ingress controller (docs/kubernetes.md, "Exposing it").
+{{- end }}
+
+Check it:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+More: https://github.com/teispace/teisync/blob/main/docs/kubernetes.md

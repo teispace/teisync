@@ -1,0 +1,265 @@
+# teisync-server on Kubernetes. docs/kubernetes.md walks through it; docs/operations.md has the rest.
+#
+# Postgres and Valkey are yours (a managed service or another chart): the chart bundles neither. Secrets come from a
+# Secret you create (existingSecret); nothing secret belongs in these values.
+
+# Nodes. More than one needs a shared database (Postgres or MySQL), a Valkey bus (TEISYNC_BUS_URL) and files in a
+# bucket (config.files.store = "s3"), or no files at all. Ignored while autoscaling is on.
+replicaCount: 2
+
+image:
+  repository: ghcr.io/teispace/teisync-server
+  # The chart's appVersion when empty.
+  tag: ""
+  # sha256:…: pins the image exactly, and wins over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# A Secret whose keys are environment variable names, as in deploy/.env (docs/operations.md, "Environment
+# variables"): TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN, TEISYNC_FILES_SECRET, TEISYNC_SESSION_KEY,
+# a feed's secret_env, AWS_*… Every key reaches the server.
+#   kubectl create secret generic teisync --from-env-file=teisync.env
+existingSecret: ""
+# More environment variables (a list of EnvVar: secretKeyRef, configMapKeyRef…) and sources (envFrom).
+env: []
+envFrom: []
+
+# The app's schema (TOML, or JSON when it starts with "{"), mounted at /etc/teisync/schema.toml (or .json) and named
+# by `schema` in the configuration.
+schema: ""
+
+# teisync.toml as YAML: every key of deploy/teisync.example.toml, nested the same way ([limits.push] is
+# limits.push, [[tenants]] a list). The chart sets `listen`, `metrics.listen` and `shutdown` from the values below,
+# `schema` when `schema` above is set, and `files.dir` for store = "fs" when it's left out. Put no secret here: each
+# has an environment variable or a *_env key.
+config:
+  storage:
+    # Connections per node; nodes × this must fit the database's max_connections (or use PgBouncer).
+    max_connections: 16
+  log:
+    format: json
+    level: info
+  # At least one is needed (design §8.3); deploy/teisync.example.toml shows every key.
+  tenants: []
+  # - id: 0193a1b2-0000-7000-8000-000000000001
+  #   issuer: https://auth.example.com
+  #   audiences: [teisync]
+  #   jwks_url: https://auth.example.com/.well-known/jwks.json
+  #   algorithms: [EdDSA]
+  #   require_kid: true
+  #   tenant_claim: tid
+  #   required_claims: [tid]
+  # files:
+  #   store: s3            # credentials, region and endpoint: AWS_* in existingSecret, or the service account's role
+  #   bucket: teisync-files
+
+# The listeners: the API and sync WebSocket, and metrics with the probes. TLS ends at the ingress or gateway.
+listenAddress: 0.0.0.0
+ports:
+  http: 8080
+  metrics: 9464
+
+# SIGTERM, from a rollout, a scale-down or a drained node: /readyz answers 503 for delaySeconds while Kubernetes
+# takes the pod out of the Service's endpoints (and the ingress out of its upstreams), then the server stops
+# accepting, closes sync connections with 1012 (devices reconnect to another pod) and waits up to drainSeconds for
+# requests in flight. terminationGracePeriodSeconds is their sum plus graceSeconds. Raise delaySeconds when your
+# ingress controller is slow to notice endpoint changes.
+shutdown:
+  delaySeconds: 10
+  drainSeconds: 25
+  graceSeconds: 5
+
+# /var/lib/teisync, writable by the server (the root filesystem is read-only): [files] dir with store = "fs", a
+# SQLite file, a local [field_keys] directory. An emptyDir unless enabled; a claim with ReadWriteOnce allows one
+# replica (and the rollout then stops the old pod before starting the new one).
+persistence:
+  enabled: false
+  existingClaim: ""
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  size: 10Gi
+  annotations: {}
+
+serviceAccount:
+  create: true
+  # The release's full name when empty.
+  name: ""
+  # Workload identity for the bucket or KMS (eks.amazonaws.com/role-arn, iam.gke.io/gcp-service-account…).
+  annotations: {}
+  # teisync never calls the Kubernetes API.
+  automountToken: false
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# About 20 KiB per idle connection, 70 KiB just after a reconnect burst, and well under a core for 10,000 devices
+# (docs/operations.md, "Capacity notes"). No CPU limit: the reconnect burst after a rollout is short, and throttling
+# it only makes it longer.
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    memory: 1Gi
+
+# Migrations run at start (under a database lock), before the probes answer: give a release that rewrites a large
+# table more startup time (failureThreshold × periodSeconds).
+startupProbe:
+  periodSeconds: 5
+  failureThreshold: 60
+  timeoutSeconds: 3
+livenessProbe:
+  periodSeconds: 10
+  failureThreshold: 3
+  timeoutSeconds: 3
+readinessProbe:
+  periodSeconds: 5
+  failureThreshold: 2
+  timeoutSeconds: 3
+
+# One new pod at a time, none stopped before its replacement is ready: each stopped pod sends its devices to the
+# others, so a rollout moves them a pod's worth at a time.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+minReadySeconds: 10
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  # Optional; null leaves it out.
+  targetMemoryUtilizationPercentage: null
+  # Open sync connections per pod (teisync_connections_open), through a custom metrics adapter (prometheus-adapter,
+  # KEDA) that serves it under this name. null leaves it out.
+  connectionsPerPod: null
+  connectionsMetric: teisync_connections_open
+  # Scale down slowly: every pod removed sends its devices to reconnect elsewhere.
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+
+# With more than one replica (or autoscaling): voluntary evictions (node drains, upgrades) take one pod at a time.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+service:
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+  # For type LoadBalancer.
+  loadBalancerSourceRanges: []
+  externalTrafficPolicy: ""
+
+# The metrics listener (/metrics, /healthz, /readyz) gets a Service of its own, so exposing the main one never
+# exposes metrics.
+metricsService:
+  enabled: true
+  port: 9464
+  annotations: {}
+
+# The admin API (/v1/admin) is on the main port. Your backend calls it inside the cluster
+# (http://<release>-teisync:8080); keep it off the internet at the ingress (docs/kubernetes.md, "Exposing it").
+ingress:
+  enabled: false
+  className: ""
+  # ingress-nginx closes a WebSocket with no traffic for proxy-read-timeout (60 s by default); devices ping every 30 s,
+  # so the default works, and these give headroom:
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  #   nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  #   nginx.ingress.kubernetes.io/proxy-body-size: 8m
+  annotations: {}
+  hosts:
+    - host: sync.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  # - secretName: sync-example-com-tls
+  #   hosts: [sync.example.com]
+
+# Gateway API (gateway.networking.k8s.io/v1), instead of an Ingress.
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs: []
+  # - name: public
+  #   namespace: gateway-system
+  #   sectionName: https
+  hostnames: []
+  # /v1/admin gets a rule with no backend, so the gateway answers it without reaching teisync.
+  blockAdmin: true
+  # Rule timeouts (request, backendRequest). Leave request unset: a sync WebSocket is one request for its whole life.
+  timeouts: {}
+
+# A Prometheus Operator ServiceMonitor for the metrics Service.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+# Who may reach the pods. Off: anyone in the cluster.
+networkPolicy:
+  enabled: false
+  # Peers allowed on the API port (the ingress controller's namespace, your backend). Empty: every source.
+  # `helm test` is allowed either way.
+  httpFrom: []
+  # - namespaceSelector:
+  #     matchLabels:
+  #       kubernetes.io/metadata.name: ingress-nginx
+  # Peers allowed on the metrics port (Prometheus). Empty: none but the kubelet's probes and `helm test`.
+  metricsFrom: []
+  # Egress rules. Empty: egress is not restricted. When set, DNS is allowed besides these; the server needs the
+  # database, Valkey, each issuer's JWKS, the bucket, webhook receivers and push services.
+  egress: []
+
+# The default spreads pods over nodes and zones when it can; [] turns it off.
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+extraVolumes: []
+extraVolumeMounts: []

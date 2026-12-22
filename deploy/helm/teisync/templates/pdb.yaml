@@ -1,0 +1,14 @@
+{{- if and .Values.podDisruptionBudget.enabled (include "teisync.multiNode" .) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "teisync.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "teisync.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "teisync.selectorLabels" . | nindent 6 }}
+{{- end }}

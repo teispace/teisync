@@ -44,7 +44,7 @@ Measured on an Apple M2 Pro; details, more numbers and how to reproduce them are
 ## Running it
 
 [docs/operations.md](docs/operations.md) covers deployment, configuration, several nodes, shutdown, upgrades,
-backups and restore; [docs/metrics.md](docs/metrics.md) the metrics, dashboard and alerts;
+backups and restore; [docs/kubernetes.md](docs/kubernetes.md) the Helm chart and plain manifests; [docs/metrics.md](docs/metrics.md) the metrics, dashboard and alerts;
 [docs/schema-evolution.md](docs/schema-evolution.md) how to change an app's schema without breaking installed apps.
 
 ## Licence

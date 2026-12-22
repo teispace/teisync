@@ -1,0 +1,194 @@
+name: kubernetes
+
+# The Helm chart (deploy/helm/teisync) and the plain manifests rendered from it (deploy/kubernetes): lint, render with
+# each values set, validate against the Kubernetes schemas, and run it in kind with two pods, Postgres and Valkey.
+# On changes to them, daily (a server change can break the chart without touching it), and by hand.
+on:
+  pull_request:
+    paths:
+      - deploy/helm/**
+      - deploy/kubernetes/**
+      - .github/kind/**
+      - .github/workflows/kubernetes.yml
+      - server/bin/tests/cluster.rs
+  push:
+    branches: [main]
+    paths:
+      - deploy/helm/**
+      - deploy/kubernetes/**
+      - .github/kind/**
+      - .github/workflows/kubernetes.yml
+      - server/bin/tests/cluster.rs
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: kubernetes-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  KUBECONFORM_VERSION: v0.7.0
+  KUBECONFORM_SHA256: c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3
+
+jobs:
+  # helm lint and template with every values set in deploy/helm/teisync/ci, on Helm 3 and 4; the TOML each renders
+  # says what its values say; every manifest validates against Kubernetes 1.30's schemas (and the CRDs' for the
+  # ServiceMonitor and HTTPRoute); deploy/kubernetes/teisync.yaml is what render.sh makes.
+  chart:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        helm: [v3.22.2, v4.3.3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ matrix.helm }}
+      - name: kubeconform
+        run: |
+          curl -fsSL -o /tmp/kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/download/$KUBECONFORM_VERSION/kubeconform-linux-amd64.tar.gz"
+          echo "$KUBECONFORM_SHA256  /tmp/kubeconform.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/kubeconform.tar.gz -C /usr/local/bin kubeconform
+          kubeconform -v
+      - name: Lint and render each values set
+        run: |
+          chart=deploy/helm/teisync
+          mkdir -p /tmp/out
+          # The defaults alone are refused: a server needs a tenant.
+          if helm template t "$chart" > /dev/null 2> /tmp/err; then
+            echo "::error::the chart rendered without a tenant"; exit 1
+          fi
+          grep -q 'config.tenants' /tmp/err
+          for f in "$chart"/ci/*-values.yaml; do
+            name="$(basename "$f" -values.yaml)"
+            echo "::group::$name"
+            helm lint --strict "$chart" -f "$f"
+            helm template teisync "$chart" --namespace teisync -f "$f" > "/tmp/out/$name.yaml"
+            yq 'select(.kind == "ConfigMap") | .data["teisync.toml"]' "/tmp/out/$name.yaml" > "/tmp/out/$name.toml"
+            cat "/tmp/out/$name.toml"
+            yq -o json '.config' "$f" > "/tmp/out/$name.config.json"
+            yq -o json '.' "$f" > "/tmp/out/$name.values.json"
+            python3 "$chart/ci/check-config.py" "/tmp/out/$name.toml" "/tmp/out/$name.config.json" "/tmp/out/$name.values.json"
+            echo "::endgroup::"
+          done
+          # Settings that can't work are refused at install.
+          while IFS='|' read -r bad why; do
+            if out="$(helm template t "$chart" -f "$chart/ci/minimal-values.yaml" --set "$bad" 2>&1)"; then
+              echo "::error::the chart rendered with $bad"; exit 1
+            fi
+            grep -q -F "$why" <<<"$out" || { echo "::error::$bad: $out"; exit 1; }
+          done <<'EOF'
+          replicaCount=3,config.files.store=fs|use store = "s3"
+          autoscaling.enabled=true,replicaCount=1,config.files.store=fs|use store = "s3"
+          replicaCount=2,config.storage.url=sqlite:/var/lib/teisync/db|SQLite serves one node
+          replicaCount=2,persistence.enabled=true|a ReadWriteOnce volume mounts on one node
+          replicaCount=1,config.storage.url=sqlite:/var/lib/teisync/db|turn persistence on
+          replicaCount=1,config.files.store=fs|turn persistence on
+          config.field_keys.store=local,config.field_keys.dir=/var/lib/teisync/keys|turn persistence on
+          httpRoute.enabled=true|httpRoute.parentRefs
+          EOF
+          # Shared keys on a ReadWriteMany volume are fine.
+          helm template t "$chart" -f "$chart/ci/minimal-values.yaml" --set replicaCount=3,persistence.enabled=true \
+            --set 'persistence.accessModes={ReadWriteMany},config.field_keys.store=local,config.field_keys.dir=/var/lib/teisync/keys' > /dev/null
+      - name: deploy/kubernetes/teisync.yaml is current
+        if: startsWith(matrix.helm, 'v3.')
+        run: |
+          deploy/kubernetes/render.sh
+          if [[ -n "$(git status --porcelain deploy/kubernetes)" ]]; then
+            git diff deploy/kubernetes
+            echo "::error::deploy/kubernetes/teisync.yaml is stale: run deploy/kubernetes/render.sh (the job's artifact has the file)"
+            exit 1
+          fi
+      - name: Validate against the schemas
+        run: |
+          kubeconform -strict -summary -kubernetes-version 1.30.0 \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            /tmp/out/*.yaml deploy/kubernetes/teisync.yaml
+      - uses: actions/upload-artifact@v4
+        if: failure() && startsWith(matrix.helm, 'v3.')
+        with:
+          name: rendered
+          path: |
+            deploy/kubernetes/teisync.yaml
+            /tmp/out
+          retention-days: 7
+
+  # The chart in kind: two pods from an image of this commit's binary, Postgres and Valkey beside them. A device on
+  # each pod and one through the Service see every write live; then a rolling restart drains the pods and the new
+  # ones do the same. The image is the binary on the release image's base (distroless/cc), built on Ubuntu 22.04
+  # so its glibc (2.35) is older than Debian 12's (2.36); the Dockerfile's own build is covered by ci.yml's docker job.
+  kind:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kind
+      - name: Build the server and the cluster test
+        run: cargo test --release --locked -p teisync-server --test cluster --no-run
+      - name: The image
+        run: |
+          mkdir -p /tmp/img
+          cp target/release/teisync-server /tmp/img/
+          cat > /tmp/img/Dockerfile <<'EOF'
+          FROM gcr.io/distroless/cc-debian12:nonroot
+          COPY teisync-server /usr/local/bin/teisync-server
+          USER 65532:65532
+          ENTRYPOINT ["/usr/local/bin/teisync-server"]
+          EOF
+          docker build -t teisync-server:ci /tmp/img
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: teisync
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.22.2
+      - name: Postgres, Valkey and the Secret
+        run: |
+          kind load docker-image teisync-server:ci --name teisync
+          kubectl create namespace teisync
+          kubectl -n teisync apply -f .github/kind/backing.yaml
+          kubectl -n teisync rollout status deploy/postgres deploy/valkey --timeout 180s
+          # server/bin/tests/common's admin token; the dev secret is in ci/kind-values.yaml.
+          kubectl -n teisync create secret generic teisync \
+            --from-literal=TEISYNC_DATABASE_URL=postgres://teisync:teisync@postgres:5432/teisync \
+            --from-literal=TEISYNC_BUS_URL=redis://valkey:6379 \
+            --from-literal=TEISYNC_ADMIN_TOKEN=an-admin-token-that-is-long-enough-1234 \
+            --from-literal=TEISYNC_ALLOW_DEV_SECRETS=1
+      - name: Install
+        run: |
+          helm install teisync deploy/helm/teisync -n teisync -f deploy/helm/teisync/ci/kind-values.yaml \
+            --wait --timeout 5m
+          kubectl -n teisync get pods -o wide
+          helm test teisync -n teisync --logs
+      - name: Devices on different pods sync
+        run: .github/kind/sync-across-pods.sh
+      - name: A rolling restart drains, and the new pods sync
+        run: |
+          old="$(kubectl -n teisync get pods -l app.kubernetes.io/instance=teisync,app.kubernetes.io/name=teisync -o name)"
+          kubectl -n teisync rollout restart deploy/teisync
+          kubectl -n teisync rollout status deploy/teisync --timeout 5m
+          # shellcheck disable=SC2086 # one argument per pod
+          kubectl -n teisync wait --for=delete $old --timeout 2m
+          kubectl -n teisync get events --field-selector reason=Killing -o custom-columns=AT:.lastTimestamp,MSG:.message
+          .github/kind/sync-across-pods.sh
+      - name: Logs
+        if: always()
+        run: |
+          kubectl -n teisync get all -o wide || true
+          kubectl -n teisync describe pods -l app.kubernetes.io/name=teisync || true
+          kubectl -n teisync logs -l app.kubernetes.io/name=teisync --all-containers --prefix --tail=200 || true

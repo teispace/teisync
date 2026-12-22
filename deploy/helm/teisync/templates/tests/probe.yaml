@@ -1,0 +1,39 @@
+# `helm test <release>`: a Service answers /readyz (the image's own probe, so nothing else is pulled): the metrics
+# one, plain HTTP even when the main listener has [tls]. Its labels keep it out of the Services' and the PDB's
+# selectors.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "teisync.fullname" . }}-test
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "teisync.testLabels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    - name: probe
+      image: {{ include "teisync.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- if .Values.metricsService.enabled }}
+      args: ["probe", "{{ include "teisync.fullname" . }}-metrics:{{ .Values.metricsService.port }}"]
+      {{- else }}
+      args: ["probe", "{{ include "teisync.fullname" . }}:{{ .Values.service.port }}"]
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 64Mi

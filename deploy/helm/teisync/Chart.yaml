@@ -1,0 +1,14 @@
+apiVersion: v2
+name: teisync
+description: teisync, the local-first sync engine's server, on Kubernetes (docs/kubernetes.md)
+type: application
+# The chart's version follows the workspace's (scripts/release.sh checks it); appVersion is the image tag it runs.
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/teispace/teisync
+sources:
+  - https://github.com/teispace/teisync
+keywords: [sync, local-first, websocket, crdt]
+annotations:
+  artifacthub.io/license: Apache-2.0 OR MIT
