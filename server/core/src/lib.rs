@@ -56,7 +56,7 @@ pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
-pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OnFull, SpaceRef};
+pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OldSecret, OnFull, SpaceRef};
 pub use export::{ExportCounts, ExportLines};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
