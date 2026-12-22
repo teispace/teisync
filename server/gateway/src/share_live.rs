@@ -354,6 +354,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Stream<S, A, B> {
     }
 }
 
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]

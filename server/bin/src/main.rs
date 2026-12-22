@@ -20,6 +20,7 @@ mod export;
 mod export_zip;
 mod member_expiry;
 mod notify;
+mod openapi;
 #[cfg(feature = "otel")]
 mod otel;
 mod repair;

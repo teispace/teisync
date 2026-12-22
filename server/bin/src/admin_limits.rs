@@ -317,3 +317,8 @@ async fn set_space_account<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => store_fail(&e),
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

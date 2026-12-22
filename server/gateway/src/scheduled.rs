@@ -258,3 +258,8 @@ pub fn listen_armed<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A
         }
     })
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

@@ -165,8 +165,9 @@ pub(crate) struct QuotaIn {
     file_bytes: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = MemberSet)]
 pub(crate) struct MemberIn {
     /// The subject (`sub`) the account signs in with.
     subject: String,
@@ -194,8 +195,10 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>
     Option::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize)]
+/// A new space.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = NewSpace)]
 pub(crate) struct SpaceIn {
     tenant: String,
     id: Option<String>,
@@ -224,6 +227,11 @@ pub(crate) struct ChangesIn {
     /// Ops in the JSON form of `teisync_server_core::ops_from_json`.
     ops: serde_json::Value,
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(create_space))]
+pub(crate) struct Doc;
 
 pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S, A, B>>) -> axum::Router {
     axum::Router::new()
@@ -715,6 +723,23 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
     }
 }
 
+/// Creates a space.
+///
+/// `POST /v1/admin/spaces`: a space of `kind`, `private`, `readable` or `server`, with its first members (by the
+/// subject they sign in with) and, for a readable or server space, a parent. 201 with its id.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/spaces",
+    operation_id = "createSpace",
+    tag = "admin-spaces",
+    request_body = SpaceIn,
+    responses(
+        (status = 201, description = "Created", body = SpaceCreated),
+        (status = 404, description = "Unknown tenant", body = teisync_gateway::openapi::Error),
+        (status = 409, description = "A space with that id exists, or a limit is reached", body = teisync_gateway::openapi::Error),
+    ),
+    security(("admin" = [])),
+)]
 async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
     State(a): State<Arc<Admin<S, A, B>>>,
     rid: Option<Extension<RequestId>>,
@@ -766,6 +791,14 @@ async fn create_space<S: SyncStore, A: Authenticator, B: Bus>(
     }
     a.audit(rid, Some(tenant), "space.create", id, detail).await;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id.to_string() }))).into_response())
+}
+
+/// A space just made.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `create_space` writes it with `json!`
+struct SpaceCreated {
+    /// Its id.
+    id: String,
 }
 
 #[derive(Deserialize)]

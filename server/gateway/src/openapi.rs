@@ -1,0 +1,43 @@
+//! The OpenAPI description of the routes devices and people call (`docs/openapi.json`, assembled by the server
+//! binary with the admin API's): each module's handlers carry `#[utoipa::path]`, and its `Doc` lists them.
+
+use utoipa::OpenApi;
+
+/// An error, as every route answers one: `{"error": "…"}`, with a `kind` on some, and `retry_after_ms` on a rate
+/// limit.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handlers write it with `json!`
+pub struct Error {
+    /// What went wrong, for a person (never a private value).
+    error: String,
+    /// The error's kind (`teisync_foundation::ErrorKind::code`), on some routes: `quota` for a rate limit.
+    kind: Option<String>,
+    /// With `429`: how long to wait before trying again, in milliseconds (`Retry-After` has it in whole seconds,
+    /// rounded up).
+    retry_after_ms: Option<u64>,
+}
+
+/// The description of every route this crate serves (besides the WebSocket and the probes).
+#[must_use]
+pub fn doc() -> utoipa::openapi::OpenApi {
+    #[derive(OpenApi)]
+    #[openapi(components(schemas(Error)))]
+    struct Shared;
+    let mut doc = Shared::openapi();
+    doc.merge(<crate::contacts::Doc as OpenApi>::openapi());
+    doc.merge(<crate::devices::Doc as OpenApi>::openapi());
+    doc.merge(<crate::ephemeral_http::Doc as OpenApi>::openapi());
+    doc.merge(<crate::files::Doc as OpenApi>::openapi());
+    doc.merge(<crate::invites::Doc as OpenApi>::openapi());
+    doc.merge(<crate::keys::Doc as OpenApi>::openapi());
+    doc.merge(<crate::links::Doc as OpenApi>::openapi());
+    doc.merge(<crate::members::Doc as OpenApi>::openapi());
+    doc.merge(<crate::push::Doc as OpenApi>::openapi());
+    doc.merge(<crate::records::Doc as OpenApi>::openapi());
+    doc.merge(<crate::scheduled::Doc as OpenApi>::openapi());
+    doc.merge(<crate::sessions::Doc as OpenApi>::openapi());
+    doc.merge(<crate::share_live::Doc as OpenApi>::openapi());
+    doc.merge(<crate::shares::Doc as OpenApi>::openapi());
+    doc.merge(<crate::support::Doc as OpenApi>::openapi());
+    doc
+}

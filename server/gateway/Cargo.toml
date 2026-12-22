@@ -33,6 +33,7 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "net"] }
 tracing.workspace = true
+utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

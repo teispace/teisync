@@ -1,0 +1,411 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "teisync server",
+    "description": "The teisync server's HTTP API besides the sync WebSocket (`/v1/sync`, whose messages are the protobufs of `crates/proto`): the admin API (`/v1/admin`), for the app's backend and operators, and the routes devices and people call.\n\nErrors answer `{\"error\": \"…\"}` (JSON), except a body or query that doesn't parse, which answers plain text (400, 413, 415 or 422). A refusal that clears with time is `503` with `Retry-After` in seconds when the server knows when; a rate limit is `429` with `Retry-After` and `retry_after_ms`. Lists are pages: pass the `next` of one page as `after` to get the next; `next` is `null` on the last.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "1"
+  },
+  "paths": {
+    "/v1/admin/spaces": {
+      "post": {
+        "tags": [
+          "admin-spaces"
+        ],
+        "summary": "Creates a space.",
+        "description": "`POST /v1/admin/spaces`: a space of `kind`, `private`, `readable` or `server`, with its first members (by the\nsubject they sign in with) and, for a readable or server space, a parent. 201 with its id.",
+        "operationId": "createSpace",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSpace"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceCreated"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Unknown tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A space with that id exists, or a limit is reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "description": "An error, as every route answers one: `{\"error\": \"…\"}`, with a `kind` on some, and `retry_after_ms` on a rate\nlimit.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "What went wrong, for a person (never a private value)."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The error's kind (`teisync_foundation::ErrorKind::code`), on some routes: `quota` for a rate limit."
+          },
+          "retry_after_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "With `429`: how long to wait before trying again, in milliseconds (`Retry-After` has it in whole seconds,\nrounded up).",
+            "minimum": 0
+          }
+        }
+      },
+      "MemberSet": {
+        "type": "object",
+        "required": [
+          "subject",
+          "role"
+        ],
+        "properties": {
+          "subject": {
+            "type": "string",
+            "description": "The subject (`sub`) the account signs in with."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer that subject is from; needed only when the tenant trusts several."
+          },
+          "role": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 admin, 2 writer, 3 reader.",
+            "minimum": 0
+          },
+          "removed": {
+            "type": "boolean",
+            "description": "The same as `\"state\": \"removed\"` (kept for callers from before `state`)."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`active` (the default), `removed`, `requested` or `banned`."
+          },
+          "expires_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the membership ends (Unix milliseconds); `null` takes an end off, and leaving it out keeps what there\nis. Readable and server spaces only."
+          }
+        },
+        "additionalProperties": false
+      },
+      "NewSpace": {
+        "type": "object",
+        "description": "A new space.",
+        "required": [
+          "tenant",
+          "kind",
+          "mode"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "description": "`private`, `readable` or `server`."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemberSet"
+            }
+          },
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account id the space counts toward for account limits; without one, its parent's (if any)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SpaceCreated": {
+        "type": "object",
+        "description": "A space just made.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Its id."
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The request is malformed: JSON from the handler, or plain text when the query string or JSON body doesn't parse",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          },
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TooLarge": {
+        "description": "The body is over the server's limit",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Over a rate limit: `Retry-After` (seconds) and `retry_after_ms` say when to try again",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds to wait before trying again"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "The credential is missing or not valid",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "Storage or another service is unavailable, or a queue is full; `Retry-After` says when to try again when the server knows",
+        "headers": {
+          "Retry-After": {
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds to wait before trying again"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unprocessable": {
+        "description": "The JSON body doesn't match the request's schema (a missing or unknown field, a wrong type)",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "The body isn't `application/json`",
+        "content": {
+          "text/plain": {
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "admin": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "The server's admin token (`[admin] token`)"
+      },
+      "device": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A sign-in token from one of the tenant's issuers, a server session's access token (`/v1/auth/exchange`), or an API key; each route says which of the narrower credentials (read-only, support access) it takes"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "admin-spaces",
+      "description": "Spaces and their members, status, parent, limits and share links, as the app's backend manages them"
+    },
+    {
+      "name": "admin-data",
+      "description": "Reading and writing spaces' data as the server: changes, records, series, windows, exports, Trash"
+    },
+    {
+      "name": "admin-accounts",
+      "description": "Accounts: erasure, devices, file quotas, limits, field keys"
+    },
+    {
+      "name": "admin-events",
+      "description": "Event feeds (webhooks and pulled feeds) and the external membership feed"
+    },
+    {
+      "name": "admin-api-keys",
+      "description": "API keys for the app's own services"
+    },
+    {
+      "name": "admin-support",
+      "description": "Support access to an account, as the person approves it"
+    },
+    {
+      "name": "admin-ops",
+      "description": "The audit log and the sync inspector"
+    },
+    {
+      "name": "auth",
+      "description": "Server sessions: exchange a sign-in token, refresh, log out"
+    },
+    {
+      "name": "devices",
+      "description": "A device's registration and the account's devices"
+    },
+    {
+      "name": "keys",
+      "description": "Private spaces' keys, the account's identity and boxed keys, and account cards"
+    },
+    {
+      "name": "recovery",
+      "description": "Account recovery: methods, passkeys, trusted contacts and their asks"
+    },
+    {
+      "name": "links",
+      "description": "Linking a new device to the account"
+    },
+    {
+      "name": "spaces",
+      "description": "Spaces as their members see them: invites, join requests, records, authors"
+    },
+    {
+      "name": "files",
+      "description": "Files: upload and download URLs, commits, releases, usage"
+    },
+    {
+      "name": "shares",
+      "description": "Share links: making them, and opening them without an account"
+    },
+    {
+      "name": "push",
+      "description": "Push targets and notifications"
+    },
+    {
+      "name": "scheduled",
+      "description": "Scheduled notifications"
+    },
+    {
+      "name": "ephemeral",
+      "description": "Ephemeral messages (presence, cursors) over HTTP"
+    },
+    {
+      "name": "support",
+      "description": "Support access, as the person sees and decides it"
+    }
+  ]
+}

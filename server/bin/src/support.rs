@@ -334,3 +334,8 @@ async fn exchange<S: SyncStore, A: Authenticator, B: Bus>(
     });
     no_store(Json(body).into_response())
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

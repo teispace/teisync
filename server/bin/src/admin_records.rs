@@ -106,3 +106,8 @@ async fn read_records<S: SyncStore, A: Authenticator, B: Bus>(
     a.audit(rid, Some(tenant), "records.read", space, detail).await;
     Json(body).into_response()
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

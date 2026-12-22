@@ -345,6 +345,11 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;
+
 #[cfg(test)]
 mod tests {
     use super::*;

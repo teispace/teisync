@@ -625,3 +625,8 @@ async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
     };
     result.await.unwrap_or_else(|r| r)
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

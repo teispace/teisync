@@ -236,6 +236,11 @@ async fn publish<S: SyncStore, A: Authenticator, B: Bus>(
     Json(json!({ "results": results })).into_response()
 }
 
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;
+
 #[cfg(test)]
 mod tests {
     use super::*;

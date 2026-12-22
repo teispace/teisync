@@ -222,3 +222,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         self.gw.server.schema().is_some_and(|s| s.membership(kind) == MembershipSource::External)
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

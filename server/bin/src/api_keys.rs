@@ -333,6 +333,11 @@ pub(crate) fn hex(b: &[u8]) -> String {
     })
 }
 
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

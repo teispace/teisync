@@ -123,3 +123,8 @@ async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => refusal(&e),
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

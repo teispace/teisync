@@ -42,3 +42,8 @@ async fn ask<S: SyncStore, A: Authenticator, B: Bus>(
         Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "try again later"),
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

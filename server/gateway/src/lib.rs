@@ -34,6 +34,7 @@ mod keys;
 mod lifecycle;
 mod links;
 mod members;
+pub mod openapi;
 mod ops;
 mod push;
 mod queue;

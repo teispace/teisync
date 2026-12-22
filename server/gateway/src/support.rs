@@ -121,3 +121,8 @@ async fn decide<S: SyncStore, A: Authenticator, B: Bus>(
     }
     StatusCode::NO_CONTENT.into_response()
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;

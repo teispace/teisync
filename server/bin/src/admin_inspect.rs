@@ -589,3 +589,8 @@ impl DeviceFacts<'_> {
 fn kind(e: &EventView) -> &str {
     e.kind.as_deref().unwrap_or("unknown")
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths())]
+pub(crate) struct Doc;
