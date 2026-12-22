@@ -180,6 +180,20 @@ impl Permits {
             .chain(self.groups.values().flat_map(|g| [g.create.as_deref(), g.update.as_deref()]))
     }
 
+    /// Whether `role` (one that writes the space) may make some op here: it is in one of the lists, or a collection
+    /// list isn't given. A group's list not given falls back to the collection's, counted already.
+    fn may_write_some(&self, role: u16) -> bool {
+        let p = self;
+        [p.create.as_deref(), p.update.as_deref(), p.delete.as_deref()]
+            .into_iter()
+            .any(|l| l.is_none_or(|l| l.contains(&role)))
+            || p.groups
+                .values()
+                .flat_map(|g| [g.create.as_deref(), g.update.as_deref()])
+                .flatten()
+                .any(|l| l.contains(&role))
+    }
+
     /// Every expression it has.
     fn rules(&self) -> impl Iterator<Item = &Rule> {
         [&self.create_if, &self.update_if, &self.delete_if]
@@ -197,6 +211,11 @@ pub struct KindRules<'a> {
 }
 
 impl<'a> KindRules<'a> {
+    /// The schema the rules come from.
+    pub fn schema(&self) -> &'a Schema {
+        self.schema
+    }
+
     /// The roles that write its spaces at all (its `write_roles`).
     pub fn write_roles(&self) -> &'a [u16] {
         self.write_roles
@@ -304,6 +323,23 @@ impl<'a> KindRules<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The collections fewer roles may write than the kind's `write_roles`, by name, with the roles that may write
+    /// them at all: a role that writes the space and is in one of the collection's or its groups' lists (a list not
+    /// given takes every writing role). What a private space's rules policy lists for the server (design §7.3); the
+    /// server can't see ops or values, so expressions don't narrow it.
+    pub fn restricted_collections(&self) -> Vec<(&'a str, Vec<u16>)> {
+        let schema: &'a Schema = self.schema;
+        schema
+            .collections
+            .values()
+            .filter_map(|c| {
+                let roles: Vec<u16> =
+                    self.write_roles.iter().copied().filter(|r| c.permits.may_write_some(*r)).collect();
+                (roles.len() < self.write_roles.len()).then_some((c.name.as_str(), roles))
+            })
+            .collect()
     }
 
     /// Whether `to` lacks a right `from` has: writing at all, or anything a collection's or group's list grants.
@@ -451,6 +487,32 @@ max_speed = { tag = 2, type = "i64" }
         // Garage has the default write_roles: admin and writer; mechanics there write nothing.
         assert!(s.kind_rules(Some("garage")).permits(4, &set(1), false).is_err());
         assert!(s.kind_rules(None).permits(2, &set(1), false).is_ok());
+    }
+
+    #[test]
+    fn restricted_collections_are_those_fewer_roles_write_and_min_rules_is_bounded() {
+        let s = Schema::from_toml(
+            "version = 3\n[spaces.workshop]\nwrite_roles = [\"admin\", \"mechanic\", 5]\nmin_rules = 2\n\
+             roles = { mechanic = 4, learner = 5 }\n\
+             [collections.service]\nid = 1\naccess = { create = [\"mechanic\"], update = [], delete = [] }\n\
+             [collections.bike]\nid = 2\naccess = { delete = [\"admin\"] }\n\
+             [collections.limits]\nid = 3\n[collections.limits.access]\ncreate = [1]\nupdate = []\ndelete = [1]\n\
+             [collections.limits.access.groups.speed]\nfields = [\"max\"]\nupdate = [4]\n\
+             [collections.limits.fields]\nmax = { tag = 1, type = \"i64\" }\n\
+             [collections.closed]\nid = 4\naccess = { create = [], update = [], delete = [] }",
+        )
+        .unwrap();
+        let w = s.kind_rules(Some("workshop"));
+        assert_eq!(
+            w.restricted_collections(),
+            [("closed", vec![]), ("limits", vec![1, 4]), ("service", vec![4])],
+            "bike's create takes every writer; a group's list counts"
+        );
+        // Under the default write_roles (admin, writer), mechanics' lists are no rights.
+        assert_eq!(s.kind_rules(None).restricted_collections()[2], ("service", vec![]));
+        assert_eq!((s.min_rules("workshop"), s.min_rules("other")), (2, 0));
+        let err = Schema::from_toml("version = 1\n[spaces.a]\nmin_rules = 2").unwrap_err().to_string();
+        assert!(err.contains("above the schema's version"), "{err}");
     }
 
     #[test]

@@ -14,13 +14,13 @@ use crate::error::StoreError;
 use crate::types::{
     AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
     BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
-    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyPage,
-    KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, PushTarget,
-    RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredWindow, SupportChange, SupportRequest,
+    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
+    KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
+    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -876,6 +876,16 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         space: SpaceId,
     ) -> impl Future<Output = Result<Vec<Vec<u8>>, StoreError>> + Send;
+
+    /// The space's last key event of `kind`, or of `kind` and `epoch` when one is given (the rules policy that
+    /// holds for an epoch, design §7.3). `None` when there is none.
+    fn key_event_last(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        kind: KeyEventKind,
+        epoch: Option<u32>,
+    ) -> impl Future<Output = Result<Option<StoredKeyEvent>, StoreError>> + Send;
 
     /// The last key seq of a space (0: none yet).
     fn key_head(&self, tenant: TenantId, space: SpaceId) -> impl Future<Output = Result<Seq, StoreError>> + Send;

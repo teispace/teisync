@@ -1164,6 +1164,8 @@ pub enum KeyEventKind {
     Claim,
     /// A notice that a member account started fresh (a new identity on its sign-in alone), written by the server.
     Reset,
+    /// The space's rules policy for one epoch, signed by an admin (design §7.3). The server enforces it.
+    Policy,
 }
 
 impl KeyEventKind {
@@ -1175,6 +1177,7 @@ impl KeyEventKind {
             Self::Epoch => 3,
             Self::Claim => 4,
             Self::Reset => 5,
+            Self::Policy => 6,
         }
     }
 
@@ -1186,6 +1189,7 @@ impl KeyEventKind {
             3 => Some(Self::Epoch),
             4 => Some(Self::Claim),
             5 => Some(Self::Reset),
+            6 => Some(Self::Policy),
             _ => None,
         }
     }
@@ -1221,6 +1225,10 @@ pub struct KeyBatch {
     pub parent: ParentUpdate,
     /// Outbox events, written in the same transaction when the events are appended.
     pub outbox: Vec<NewOutboxEvent>,
+    /// For a batch with a rules policy (design §7.3): the seq of the space's newest rules policy it was checked
+    /// against (`Seq::ZERO`: none). When another one was stored since, nothing is stored
+    /// ([`KeyAppend::IndexTaken`]), so two admins' policies never take the same number. `None`: not checked.
+    pub policy_after: Option<Seq>,
 }
 
 /// What appending key events did.

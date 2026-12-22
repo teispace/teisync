@@ -447,6 +447,9 @@ impl teisync_client::Keyring for Ring {
     fn own_role(&self, space: SpaceId) -> Option<u16> {
         self.inner.own_role(space)
     }
+    fn min_rules(&self, space: SpaceId) -> u32 {
+        self.inner.min_rules(space)
+    }
     fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
         self.inner.key_cursor(space)
     }
@@ -458,8 +461,16 @@ impl teisync_client::Keyring for Ring {
         self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
     }
+    /// Wakes the keys task when it learns a private space's kind: an admin's device may owe it a rules policy.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
-        self.inner.granted(store, grants)
+        let learns = grants
+            .iter()
+            .any(|g| g.mode == SpaceMode::Private && self.inner.kind_of(g.space).as_deref() != Some(g.kind.as_str()));
+        self.inner.granted(store, grants)?;
+        if learns {
+            self.changed.notify_one();
+        }
+        Ok(())
     }
 }
 
@@ -1326,8 +1337,8 @@ impl Client {
     #[cfg(feature = "private")]
     pub fn private_state(&self, space: SpaceId) -> Result<PrivateState, Error> {
         let ring = self.ring()?;
-        let (grants, listed) = self.read(|s| Ok((s.grants()?, s.account()?.is_some())))?;
-        Ok(PrivateState::of(ring, &grants, listed, space))
+        let (grants, listed, schema) = self.read(|s| Ok((s.grants()?, s.account()?.is_some(), s.schema().version)))?;
+        Ok(PrivateState::of(ring, &grants, listed, space, schema))
     }
 
     /// The card of an account, from the server (checked: signed by the account's identity).

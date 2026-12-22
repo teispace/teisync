@@ -146,6 +146,10 @@ pub enum SealError {
     /// the log catches up.
     #[error("the writer's account can't write in this epoch")]
     NotWriter,
+    /// The space's rules policy needs a newer schema than this device's (design §7.3): it neither seals nor opens
+    /// there until the app updates.
+    #[error("the space's rules need schema version {0} or later: update the app")]
+    Outdated(u32),
 }
 
 /// The keys a device holds, per space. The host fills it from its key store and the membership log
@@ -169,6 +173,11 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     /// `None` (the default) when this keyring keeps no log, and the handshake's role counts.
     fn own_role(&self, _space: SpaceId) -> Option<u16> {
         None
+    }
+    /// The oldest schema version whose rules `space` takes, by the newest rules policy this keyring took for it
+    /// (design §7.3); 0 (the default) when none says. A device on an older schema neither seals nor opens there.
+    fn min_rules(&self, _space: SpaceId) -> u32 {
+        0
     }
     /// The last key seq applied in `space`, for keyrings fed by the server's key events (design §7.3); `None`
     /// (the default) when this keyring takes no key events, and the engine ignores them.
@@ -296,6 +305,10 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
     if !keys.is_private(cs.space_id) {
         return Ok(Envelope::Plain(cs));
     }
+    let min = keys.min_rules(cs.space_id);
+    if schema.version < min {
+        return Err(SealError::Outdated(min));
+    }
     let key = keys.current(cs.space_id).ok_or(SealError::NoKey("epoch key"))?;
     let device = keys.device_keys().ok_or(SealError::NoKey("device key"))?;
     let collection = cs.ops.first().and_then(|o| schema.by_id(o.collection())).map_or("", |c| c.name.as_str());
@@ -346,6 +359,11 @@ pub trait Writers {
     }
     /// Hears of a change that opened, before the next of its run opens: the records it creates are there for those.
     fn opened(&self, _cs: &ChangeSet) {}
+    /// The schema these rules come from, when they come from one: its version is checked against the space's
+    /// minimum, and its collection names against sealed headers. `None` (the default): neither is checked.
+    fn schema(&self) -> Option<&Schema> {
+        None
+    }
 }
 
 impl Writers for [u16] {
@@ -379,6 +397,9 @@ impl Writers for KindRules<'_> {
     }
     fn narrows(&self, from: u16, to: u16) -> bool {
         KindRules::narrows(self, from, to)
+    }
+    fn schema(&self) -> Option<&Schema> {
+        Some(KindRules::schema(self))
     }
 }
 
@@ -422,6 +443,9 @@ impl Writers for HeldRules<'_> {
     fn narrows(&self, from: u16, to: u16) -> bool {
         self.rules.narrows(from, to)
     }
+    fn schema(&self) -> Option<&Schema> {
+        Some(self.rules.schema())
+    }
     fn opened(&self, cs: &ChangeSet) {
         if self.rules.per_op() {
             self.made().extend(cs.ops.iter().filter_map(|op| match op {
@@ -456,6 +480,11 @@ pub fn open(
     if h.space != space {
         return Err(SealError::Mismatch("a sealed change for another space"));
     }
+    // The space's rules may be newer than this device's: it can't judge the change (design §7.3).
+    let min = keys.min_rules(space);
+    if writers.schema().is_some_and(|sc| sc.version < min) {
+        return Err(SealError::Outdated(min));
+    }
     let key = keys.epoch(space, h.epoch).ok_or(SealError::NoKey("epoch key"))?;
     let author = keys.device_public(space, h.device).ok_or(SealError::NoKey("writer's public key"))?;
     let body = s.open(&key, &author)?;
@@ -468,6 +497,13 @@ pub fn open(
         != (h.change_id, h.space, h.device, h.device_seq, h.hlc)
     {
         return Err(SealError::Mismatch("the sealed body disagrees with its header"));
+    }
+    // The server checks the header's collection against the space's rules policy (design §7.3): it must be the
+    // first op's, as sealing names it. A collection this device's schema doesn't have is left alone.
+    if let Some(name) = cs.ops.first().and_then(|op| writers.schema()?.by_id(op.collection())).map(|c| c.name.as_str())
+        && key.blind(name) != h.collection
+    {
+        return Err(SealError::Mismatch("the sealed body disagrees with its blinded collection"));
     }
     // The server acts on the series index in the clear: it must say what the body does.
     if teisync_proto::series_from_ext(&h.ext)? != cs.series_index() {

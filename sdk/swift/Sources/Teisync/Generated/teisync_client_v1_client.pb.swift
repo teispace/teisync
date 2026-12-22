@@ -1381,6 +1381,10 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
 
   /// Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
   case notMember // = 6
+
+  /// The space's rules policy needs a newer schema than this app's: the device neither seals nor opens there, and
+  /// its writes wait, until the app updates.
+  case needsUpdate // = 7
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -1396,6 +1400,7 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
     case 4: self = .notPrivateOnServer
     case 5: self = .notAdmin
     case 6: self = .notMember
+    case 7: self = .needsUpdate
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -1409,6 +1414,7 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
     case .notPrivateOnServer: return 4
     case .notAdmin: return 5
     case .notMember: return 6
+    case .needsUpdate: return 7
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -1422,6 +1428,7 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
     .notPrivateOnServer,
     .notAdmin,
     .notMember,
+    .needsUpdate,
   ]
 
 }
@@ -7642,7 +7649,7 @@ nonisolated extension Teisync_Client_V1_SpaceStatus: SwiftProtobuf._ProtoNamePro
 }
 
 nonisolated extension Teisync_Client_V1_PrivateState: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PRIVATE_STATE_UNSPECIFIED\0\u{1}PRIVATE_STATE_NOT_OPENED\0\u{1}PRIVATE_STATE_WAITING\0\u{1}PRIVATE_STATE_PRIVATE\0\u{1}PRIVATE_STATE_NOT_PRIVATE_ON_SERVER\0\u{1}PRIVATE_STATE_NOT_ADMIN\0\u{1}PRIVATE_STATE_NOT_MEMBER\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PRIVATE_STATE_UNSPECIFIED\0\u{1}PRIVATE_STATE_NOT_OPENED\0\u{1}PRIVATE_STATE_WAITING\0\u{1}PRIVATE_STATE_PRIVATE\0\u{1}PRIVATE_STATE_NOT_PRIVATE_ON_SERVER\0\u{1}PRIVATE_STATE_NOT_ADMIN\0\u{1}PRIVATE_STATE_NOT_MEMBER\0\u{1}PRIVATE_STATE_NEEDS_UPDATE\0")
 }
 
 nonisolated extension Teisync_Client_V1_EphemeralDelivery: SwiftProtobuf._ProtoNameProviding {

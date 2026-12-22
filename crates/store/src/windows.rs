@@ -119,9 +119,12 @@ impl Store {
     /// showing one of them refresh.
     pub fn evict_windows(&mut self) -> Result<ChangeTags, StoreError> {
         let now = self.now_ms();
-        // An own write acknowledged after the time it is now was acknowledged before the clock went back: its TTL
-        // counts from now, not from a time that may be far ahead.
-        self.conn.exec("UPDATE _ts_own SET at_ms = ?1 WHERE at_ms > ?1", [i64::try_from(now).unwrap_or(i64::MAX)])?;
+        // An own write acknowledged, or a record last listed (by a window, or held by a subscription since ended),
+        // after the time it is now was so before the clock went back: its TTL counts from now, not from a time that
+        // may be far ahead.
+        let at = i64::try_from(now).unwrap_or(i64::MAX);
+        self.conn.exec("UPDATE _ts_own SET at_ms = ?1 WHERE at_ms > ?1", [at])?;
+        self.conn.exec("UPDATE _ts_listed SET at_ms = ?1 WHERE at_ms > ?1", [at])?;
         let cutoff = now.saturating_sub(self.window_ttl_ms);
         let own = self.evict_own(cutoff)?;
         let tx = self.conn.transaction()?;
