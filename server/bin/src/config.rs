@@ -361,7 +361,7 @@ pub(crate) struct FeedConfig {
     pub kinds: Vec<String>,
     #[serde(default)]
     pub space_kinds: Vec<String>,
-    /// Only events about these spaces (ids); empty: all.
+    /// Only events about these spaces (ids; needs `tenant`, as space ids are per tenant); empty: all.
     #[serde(default)]
     pub spaces: Vec<String>,
     #[serde(default)]

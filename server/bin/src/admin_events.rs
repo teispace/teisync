@@ -734,7 +734,7 @@ async fn rotate_secret<S: SyncStore, A: Authenticator, B: Bus>(
         old.truncate(MAX_OLD_SECRETS);
         spec.secret = Some(secret.clone());
         spec.old_secrets = old;
-        spec.validate().map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
+        spec.validate_as_stored().map_err(|why| fail(StatusCode::BAD_REQUEST, why))?;
         let text = serde_json::to_string(&spec).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         a.store.feed_put(&id, &text, now).await.map_err(|e| store_fail(&e))?;
         a.reload_feeds().await;
