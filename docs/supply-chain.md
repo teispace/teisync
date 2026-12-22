@@ -1,15 +1,21 @@
 # Supply chain
 
-This page covers what CI does today to let people trust teisync's code and builds, and what is still to do (#189).
+This page covers what CI and the release workflow do to let people trust teisync's code and builds, and what is
+still to do (#189).
 
 ## In place
 
 - **Locked dependencies.**
   - `Cargo.lock` is committed.
   - The server image builds with `cargo build --locked` (`Dockerfile`).
-  - CI's own builds don't pass `--locked` yet: a change that leaves the lock file stale still builds there.
-- **cargo-deny** gates every pull request (the `deny` job, `deny.toml`). It checks licences, RustSec advisories,
-  banned crates and sources, so CI fails on a new advisory.
+  - A change that leaves the lock file stale fails CI: the `release-check` job runs `cargo metadata --locked` and
+    `cargo package --locked`. (The test and lint jobs themselves don't pass `--locked`.)
+- **cargo-deny** gates every pull request and every push to `main` (the `deny` job, `deny.toml`, a required check).
+  It checks licences, RustSec advisories, yanked crates, banned crates and sources, so CI fails on a new advisory.
+  - An advisory can also be published between pull requests. The `advisories` workflow runs
+    `cargo deny check advisories` on `main` every day. On a finding it fails, and opens an `area/security` issue
+    with the advisory ids and crates (or comments on the open one when the findings change). The first clean run
+    closes the issue.
 - **SBOM.**
   - The `sbom` job writes a CycloneDX JSON SBOM per crate (`cargo cyclonedx --format json --all-features`), from
     `Cargo.lock` and with no build.
@@ -50,31 +56,61 @@ This page covers what CI does today to let people trust teisync's code and build
 - **TLS stack.** One crypto provider (aws-lc-rs through rustls); `ring` is out of the build (`cargo tree -i ring`
   finds nothing), and `deny.toml` bans it so it can't come back.
 
-## Reproducible builds: notes
+## Reproducible builds
 
-A build is reproducible when two people building the same commit get byte-identical artefacts. Here is where teisync
-stands.
+A build is reproducible when two people building the same commit get byte-identical artefacts. The server is the
+artefact this is checked for: the `reproducible` workflow builds it twice, on two runners that share nothing (no
+cache, different checkout paths). It runs weekly, on demand, and on pull requests that change the Dockerfile. It
+compares the binary, the release archive, and the image's index, manifest, config and every layer, and fails if any
+byte differs. The two binaries are kept for three days so a difference can be examined with
+[diffoscope](https://diffoscope.org).
 
-| Input | Today | For bit-for-bit builds |
-|---|---|---|
-| Dependencies | Locked (`Cargo.lock`, `--locked`) | Done |
-| Rust toolchain | `rust-toolchain.toml` says `stable`, which moves | Pin a version (say `1.92.0`) for release builds; CI can keep `stable` for its checks |
-| Build image | `rust:1-bookworm`, `distroless/cc-debian12:nonroot` by tag | Pin both by digest (`@sha256:…`) in release builds |
-| Paths in the binary | Panic messages and `debug = "line-tables-only"` embed `$CARGO_HOME` and the source path | Build with `RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$CARGO_HOME=/cargo"`, or in the same container path every time (the Dockerfile builds in `/src`) |
-| Code generation | `codegen-units = 1`, thin LTO in `release`; fat LTO in `release-small` | Deterministic as is. Keep `CARGO_INCREMENTAL=0` (release builds don't use incremental) |
-| Timestamps | None embedded by the build | Set `SOURCE_DATE_EPOCH` to the commit time for any archive or image layer we make |
-| C code (`aws-lc-sys`, bundled SQLite) | Built by `cc`/`cmake` from the locked crates | Same compiler version: comes with the pinned image |
-| Mobile packages | XCFramework and AAR built in CI | Same rules. Apple's code signing adds a signature that differs per signer: compare unsigned |
+| Input | How it is fixed |
+|---|---|
+| Dependencies | `Cargo.lock`, `--locked` |
+| Rust toolchain | The build image's own (`RUSTUP_TOOLCHAIN=$RUST_VERSION` in the Dockerfile), not the moving `stable` of `rust-toolchain.toml` |
+| Build and runtime images | `RUST_IMAGE` and `RUNTIME_IMAGE` build arguments. The release workflow resolves them to digests once (`rust:1-bookworm@sha256:…`), builds both architectures with them, and names them in the release notes |
+| C code (`aws-lc-sys`, bundled SQLite) | Built by `cc` and `cmake` from the locked crates, with the image's compiler |
+| Paths in the binary | Always `/src` and `/usr/local/cargo`, inside the build container |
+| Code generation | `codegen-units = 1`, thin LTO, no incremental builds in release |
+| Timestamps | `SOURCE_DATE_EPOCH` (the commit time) for the image (`rewrite-timestamp=true`) and the tar archives (`--mtime`, `--sort=name`, numeric owners, `gzip -n`). BuildKit's own provenance is off, because it records build times; GitHub's attestation covers provenance |
 
-**To check a build:**
+**To rebuild a release** and compare it with the published one, use the commit and the build arguments that its
+release notes name (under "Build inputs"):
 
-1. Build the same commit twice: in two clean checkouts at different paths, or once on two machines.
-2. Use the pinned toolchain and the flags above.
-3. Compare: `sha256sum target/release/teisync-server`.
+```sh
+git checkout v0.2.0
+export SOURCE_DATE_EPOCH=… RUST_IMAGE=rust:1-bookworm@sha256:… RUNTIME_IMAGE=gcr.io/distroless/cc-debian12:nonroot@sha256:…
+docker buildx create --use --driver docker-container
+docker buildx build --target bin --build-arg SOURCE_DATE_EPOCH --build-arg RUST_IMAGE --build-arg RUNTIME_IMAGE \
+  --output type=local,dest=out .
+sha256sum out/teisync-server   # the teisync-server inside teisync-server-0.2.0-linux-amd64.tar.gz
+```
 
-For the image, compare the layer digests (`docker buildx build --output type=oci` plus `SOURCE_DATE_EPOCH`).
+To rebuild the image, run the same `docker buildx build` with these changes:
+
+- leave out `--target bin`;
+- add `--provenance=false --platform linux/amd64`;
+- add the two labels the release sets, `--label org.opencontainers.image.version=0.2.0` and
+  `--label org.opencontainers.image.revision=<the commit>`;
+- write `--output type=oci,dest=image.tar,rewrite-timestamp=true`.
+
+Its manifest digest should be the one that `docker buildx imagetools inspect ghcr.io/teispace/teisync-server:0.2.0`
+lists for `linux/amd64`.
+
+**Where it isn't reproducible yet:**
+
+- **The Dockerfile frontend** (`# syntax=docker/dockerfile:1.7`) floats within 1.7.x. It parses the file and
+  doesn't touch the output, but it isn't pinned.
+- **The Swift XCFramework and the Android AAR** aren't checked. They build on GitHub's macOS and Ubuntu images with
+  whatever Xcode, NDK and stable Rust those have, and the zip and AAR tools write file times. Each release's files
+  are signed and attested, so you can check that a file came from the workflow, but you can't rebuild it to the same
+  bytes. Doing that would need a pinned Rust toolchain and NDK, `SOURCE_DATE_EPOCH`-aware zips, and a pinned Xcode.
+- **The crates** are source archives. `cargo package` writes them deterministically, and crates.io serves the bytes
+  the attestation covers.
 
 ## Still to do (#189)
 
-- **Pinning** the release toolchain and images by digest, as above.
-- **CI builds with `--locked`.**
+- Reproducible Swift and Android packages (above).
+- Trusted publishing on crates.io and the Maven Central and Swift secrets: owner setup, listed in
+  [releasing.md](releasing.md#before-the-first-release).
