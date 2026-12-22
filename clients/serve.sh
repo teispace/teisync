@@ -29,6 +29,11 @@ TOML
 TEISYNC_ALLOW_DEV_SECRETS=1 RUST_LOG=warn nohup "$bin" "$dir/teisync.toml" >"$dir/server.log" 2>&1 &
 pid=$!
 for _ in $(seq 1 150); do
+  # Gone: it didn't start (a taken port, a bad configuration), whatever else answers on the port.
+  if ! kill -0 "$pid" 2>/dev/null; then
+    cat "$dir/server.log"
+    exit 1
+  fi
   if curl -sf "$TEISYNC_URL/healthz" >/dev/null; then
     echo "teisync-server (process $pid) is up on $TEISYNC_URL; its log is $dir/server.log"
     exit 0
