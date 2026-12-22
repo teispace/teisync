@@ -16,5 +16,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     config.btree_map(["."]);
     config.compile_protos(PROTOS, &["proto"])?;
     println!("cargo:rerun-if-changed=proto");
+    // For crates whose protos import these (DEP_TEISYNC_PROTO_INCLUDE in their build scripts).
+    let dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR")?).join("proto");
+    println!("cargo::metadata=include={}", dir.display());
     Ok(())
 }

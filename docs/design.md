@@ -2570,6 +2570,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
       (`Client::open_push`, or `open_push` with a notice bundle in a notification extension); C ABI 290 to 295;
     - delivery receipts: `notify.sent` and `notify.failed` events (§8.5) per recipient and platform, written with the
       job's finish or retry, so the app's backend can escalate (SMS); acknowledgement by the device stays the app's.
+    - push credentials per tenant (`[[notify.tenant]]`): a tenant's own APNs key, FCM project, VAPID key, relay
+      and APNs placeholder; each platform it leaves out, and the relay, are the server's.
   - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
   - **Search:**
     - devices: SQLite FTS5 inside the encrypted database;
@@ -2711,3 +2713,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
 | 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |
 | 2026-12-22 | §8.5, §8.1: tenant isolation checked end to end (`server/bin/tests/tenancy.rs`: every client and admin route across two tenants, with every credential kind and colliding ids); a feed's `spaces` filter needs its `tenant`; `/v1/auth/refresh` and `/v1/auth/logout` charge only the address's rate, not the tenant named in an unchecked token | Multi-tenancy (#198, part 1) |
+| 2026-12-22 | §14.2 B6: per-tenant push credentials: `[[notify.tenant]]` (`id`, a configured tenant listed once; optional `apns`, `fcm`, `webpush`, `relay` tables shaped like the server's, and `placeholder`); for each platform the tenant's own adapter when it gives one, else the server's, then the tenant's relay, else the server's; checked at start; metrics labels stay the kind of sender, never the tenant; polling and retries stay server-wide | Multi-tenancy (#198, per-tenant push credentials) |
