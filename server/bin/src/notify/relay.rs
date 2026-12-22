@@ -44,7 +44,7 @@ impl Pusher for Relay {
                 .client
                 .post(&self.url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(crate::events::SIGNATURE, crate::events::sign(&[self.secret.as_str()], t, &body))
+                .header(crate::events::SIGNATURE, crate::events::sign(self.secret.as_bytes(), t, &body))
                 .body(body)
                 .send()
                 .await;

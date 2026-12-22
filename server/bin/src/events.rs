@@ -23,9 +23,9 @@ use tracing::{info, warn};
 use crate::BoxError;
 use crate::config::{EventsConfig, FeedConfig};
 
-/// The header that carries a post's older signature: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`, one
-/// `v1` per live secret. Deprecated for the Standard Webhooks headers; a feed turns it off with
-/// `teisync_signature = false`.
+/// The header that carries a post's older signature: `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">` with
+/// the current secret only (receivers of this header expect one `v1`). Deprecated for the Standard Webhooks headers,
+/// which carry a rotation's old secrets too; a feed turns it off with `teisync_signature = false`.
 pub(crate) const SIGNATURE: &str = "teisync-signature";
 /// The header that names the feed a post is for.
 pub(crate) const FEED: &str = "teisync-feed";
@@ -72,19 +72,17 @@ impl From<&EventsConfig> for Settings {
     }
 }
 
-/// The older signature header's value for `body`, posted at `t` (Unix seconds): one `v1` per secret, in order.
-pub(crate) fn sign(secrets: &[&str], t: u64, body: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = format!("t={t}");
-    for secret in secrets {
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap_or_else(|_| unreachable!());
-        mac.update(t.to_string().as_bytes());
-        mac.update(b".");
-        mac.update(body);
-        out.push_str(",v1=");
-        for b in mac.finalize().into_bytes() {
-            let _ = write!(out, "{b:02x}");
-        }
+/// The signature header's value for `body`, posted at `t` (Unix seconds).
+pub(crate) fn sign(secret: &[u8], t: u64, body: &[u8]) -> String {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).unwrap_or_else(|_| unreachable!());
+    mac.update(t.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    let sig = mac.finalize().into_bytes();
+    let mut out = format!("t={t},v1=");
+    for b in sig {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
     }
     out
 }
@@ -465,7 +463,7 @@ impl<S: SyncStore> Worker<S> {
             .header(WEBHOOK_SIGNATURE, standard_sign(&secrets, &id, t, &body))
             .header(FEED, &feed.id.0);
         if feed.spec.teisync_signature {
-            req = req.header(SIGNATURE, sign(&secrets, t, &body));
+            req = req.header(SIGNATURE, sign(secrets[0].as_bytes(), t, &body));
         }
         let sent = req.body(body).send().await;
         let result = match sent {
@@ -506,15 +504,11 @@ mod tests {
     #[test]
     fn signatures_cover_the_time_and_the_body() {
         // HMAC-SHA256("a-secret-of-16-bytes", "1765000000.{}"), as Python's hmac module computes it.
-        let s = sign(&["a-secret-of-16-bytes"], 1_765_000_000, b"{}");
+        let s = sign(b"a-secret-of-16-bytes", 1_765_000_000, b"{}");
         assert_eq!(s, "t=1765000000,v1=a9b55e75c1368d112f39f43047edde62bd13985487945ff57fada7701e72a62f");
-        assert_ne!(s, sign(&["a-secret-of-16-bytes"], 1_765_000_001, b"{}"));
-        assert_ne!(s, sign(&["a-secret-of-16-bytes"], 1_765_000_000, b"{ }"));
-        assert_ne!(s, sign(&["another-secret-of-16"], 1_765_000_000, b"{}"));
-        // During a rotation: one v1 per secret, the current one first.
-        let other = sign(&["another-secret-of-16"], 1_765_000_000, b"{}");
-        let both = sign(&["a-secret-of-16-bytes", "another-secret-of-16"], 1_765_000_000, b"{}");
-        assert_eq!(both, format!("{s},{}", other.strip_prefix("t=1765000000,").unwrap()));
+        assert_ne!(s, sign(b"a-secret-of-16-bytes", 1_765_000_001, b"{}"));
+        assert_ne!(s, sign(b"a-secret-of-16-bytes", 1_765_000_000, b"{ }"));
+        assert_ne!(s, sign(b"another-secret-of-16", 1_765_000_000, b"{}"));
     }
 
     #[test]

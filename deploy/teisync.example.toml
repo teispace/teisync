@@ -174,8 +174,8 @@ listen = "0.0.0.0:9464"
 # kind = "webhook"                         # or "pull" (no url or secret)
 # url = "https://api.example.com/teisync/events"
 # secret_env = "TEISYNC_WEBHOOK_SECRET"    # or secret = "..." (16 to 256 bytes; whsec_ + base64 of 32 random bytes is best)
-# old_secret_env = "TEISYNC_WEBHOOK_OLD_SECRET"   # or old_secret = "...": a rotation; it signs beside the secret
-#                                          # (one signature each) while listed, until the receiver uses the new one
+# old_secret_env = "TEISYNC_WEBHOOK_OLD_SECRET"   # or old_secret = "...": a rotation; it signs webhook-signature
+#                                          # beside the secret while listed, until the receiver uses the new one
 # teisync_signature = true                 # false: no deprecated teisync-signature header, Standard Webhooks only
 # tenant = "0193a1b2-0000-7000-8000-000000000001"   # only this tenant's events
 # kinds = ["record.*", "member.changed", "space.*", "device.*"]   # empty: every kind

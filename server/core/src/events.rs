@@ -199,19 +199,11 @@ pub const MAX_OLD_SECRETS: usize = 4;
 /// The prefix of a [Standard Webhooks](https://www.standardwebhooks.com) secret, whose key is the base64 after it.
 pub const WHSEC: &str = "whsec_";
 
-/// Checks a webhook secret: 16 to 256 bytes, and a `whsec_` one is base64 of at least 16 bytes after the prefix.
+/// Checks a webhook secret: 16 to 256 bytes. (A `whsec_` secret whose rest isn't base64 is used as it is, as it
+/// always was.)
 fn check_secret(secret: &str) -> Result<(), String> {
-    use base64::Engine;
     if secret.len() < 16 || secret.len() > 256 {
         return Err("a webhook needs a secret of 16 to 256 bytes".into());
-    }
-    if let Some(b64) = secret.strip_prefix(WHSEC) {
-        let key = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|_| "a whsec_ secret is base64 after the prefix".to_owned())?;
-        if key.len() < 16 {
-            return Err("a whsec_ secret holds at least 16 bytes".into());
-        }
     }
     Ok(())
 }
@@ -1160,16 +1152,16 @@ mod cloud_tests {
     }
 
     #[test]
-    fn whsec_secrets_are_base64_of_sixteen_bytes_or_more() {
+    fn any_secret_of_sixteen_bytes_or_more_is_taken() {
         let hook = |secret: &str| FeedSpec {
             url: Some("https://backend.example/hooks".into()),
             secret: Some(secret.into()),
             ..FeedSpec::default()
         };
         assert!(hook("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").validate().is_ok());
-        assert!(hook("whsec_not base64 at all!").validate().is_err());
-        // Base64 of 12 bytes: too short a key.
-        assert!(hook("whsec_AAAAAAAAAAAAAAAA").validate().is_err());
+        // A whsec_ secret that isn't base64 after the prefix is used as it is, as before.
+        assert!(hook("whsec_my-team-shared-key-2024").validate().is_ok());
         assert!(hook("a-plain-secret-of-16+").validate().is_ok());
+        assert!(hook("whsec_short").validate().is_err());
     }
 }

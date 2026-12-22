@@ -385,7 +385,6 @@ async fn rotation(addr: &str, receiver: &Receiver, hook: &str, who: &str, run: &
     assert!(!list.contains(&first) && !list.contains(&second), "a secret was shown: {list}");
     let p = rot_post(receiver, create(addr, &kind, who).await).await;
     assert!(standard_ok(&p, &first) && standard_ok(&p, &second), "{:?}", p.headers);
-    assert_eq!(p.headers["teisync-signature"].matches(",v1=").count(), 2);
 
     // Changing the filters keeps the secrets and the rotation; the older header goes.
     let (status, body) = http(addr, "PUT", &path, ADMIN, &def(r#","teisync_signature":false"#)).await;
@@ -394,12 +393,18 @@ async fn rotation(addr: &str, receiver: &Receiver, hook: &str, who: &str, run: &
     assert!(standard_ok(&p, &first) && standard_ok(&p, &second));
     assert!(!p.headers.contains_key("teisync-signature"), "{:?}", p.headers);
 
-    // A rotation without a window: only the newest secret signs.
+    // The older header carries the current secret's signature only: its receivers expect one v1.
+    let (status, body) = http(addr, "PUT", &path, ADMIN, &def("")).await;
+    assert_eq!(status, 200, "{body}");
+    let p = rot_post(receiver, create(addr, &kind, who).await).await;
+    assert_eq!(p.headers["teisync-signature"].matches(",v1=").count(), 1);
+    assert!(standard_ok(&p, &first) && standard_ok(&p, &second));
+
+    // A rotation without a window is a clean cut: only the newest secret signs, every earlier window ends.
     let (status, body) = http(addr, "POST", &format!("{path}/rotate"), ADMIN, r#"{"keep_old_secs":0}"#).await;
     assert_eq!(status, 200, "{body}");
     let third = serde_json::from_str::<Value>(&body).unwrap()["secret"].as_str().unwrap().to_owned();
     let p = rot_post(receiver, create(addr, &kind, who).await).await;
     assert!(standard_ok(&p, &third));
-    // The first secret's window is still open (an hour); the second's closed with this rotation.
-    assert!(standard_ok(&p, &first) && !standard_ok(&p, &second));
+    assert!(!standard_ok(&p, &first) && !standard_ok(&p, &second));
 }

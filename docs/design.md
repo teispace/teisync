@@ -1846,9 +1846,12 @@ from **events**, so it can notify, index, moderate, count and audit.
   rotation the old secret keeps signing beside the new one for its window (admin API: `keep_old_secs`, a day by
   default, at most 30; configuration: `old_secret` while it is listed), so `webhook-signature` holds one
   space-separated `v1,…` per live secret, the current one first, and a receiver moves to the new secret at its own
-  pace; at most four old secrets sign. The older `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of
-  "<t>.<raw body>">` (one `v1=` per live secret) is still sent but **deprecated**: a feed turns it off with
-  `teisync_signature = false`; the default flips to off in the next minor release and the header goes in 2.0. Anything but a
+  pace; at most four old secrets sign. Feed definitions with these fields don't parse on a server older than this
+  one, which then skips the feed: upgrade every node before rotating or turning the older header off. The older
+  `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` is still sent, with the current
+  secret only (its receivers expect one `v1`, so for them a rotation is a cut), but it is **deprecated**: a feed turns
+  it off with `teisync_signature = false`; the default flips to off in the next minor release and the header goes in
+  2.0. Anything but a
   2xx (or no answer within `timeout_secs`) fails the whole post: each event is retried after 1 s, doubling, with
   jitter, up to `max_backoff_secs` (a `Retry-After` is honoured), and after `max_attempts` it becomes a dead letter.
   After a failure the feed sends one event at a time until one goes through, so a broken receiver costs one request
@@ -1871,7 +1874,7 @@ from **events**, so it can notify, index, moderate, count and audit.
   in that answer only); `DELETE feeds/{name}` removes it with its events. Feeds from the configuration file are
   read-only here (409). `POST feeds/{name}/rotate {"secret"?, "keep_old_secs"?}` gives a webhook a new secret
   (generated unless given, and then shown in that answer only); the current one signs beside it for
-  `keep_old_secs` (0: not at all). `PUT` with a new secret is a clean cut; without one (or the same) it keeps the
+  `keep_old_secs` (0: a clean cut that also ends earlier rotations' windows, for a leaked secret). `PUT` with a new secret is a clean cut; without one (or the same) it keeps the
   rotation. A feed's listing shows each old secret's `until_ms`, never the secret. A backend pulls a `pull` feed in one of two ways:
   - **Cursor:** `GET {name}?after=&limit=` returns pending events in position order with `next`; the backend
     handles them and `POST {name}/ack {"events": [pos, …]}`. Acknowledged events leave the pending list, so reading
@@ -2654,4 +2657,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |
 | 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
 | 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
-| 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` and `teisync-signature`; generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |
+| 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` (the deprecated `teisync-signature` keeps one, the current secret's); generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |

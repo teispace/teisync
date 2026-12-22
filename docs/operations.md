@@ -127,7 +127,9 @@ follow the unit's comments for the key and for ports below 1024.
    library (`webhook-id`, `webhook-timestamp`, `webhook-signature`; it rejects stale timestamps) and de-duplicate by
    event `id`. The older `teisync-signature` header is deprecated: once the receiver uses the library, set
    `teisync_signature = false`. To rotate a config feed's secret, set the new one as `secret`, the old one as
-   `old_secret` (both sign each post), restart, move the receiver to the new secret, then remove `old_secret`;
+   `old_secret` (both sign each post's `webhook-signature`), restart, move the receiver to the new secret, then
+   remove `old_secret`. Upgrade every node before rotating or turning the older header off: older servers skip a
+   feed whose definition has these fields;
    a feed from the admin API rotates with `POST /v1/admin/events/feeds/{name}/rotate` (design §8.5).
 8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
    push its edits through the log (90 by default). Devices offline longer catch up from records and, for kv

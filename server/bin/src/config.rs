@@ -1842,7 +1842,6 @@ mod tests {
             "[[feeds]]\nname = \"p\"\nkind = \"pull\"\n[[feeds]]\nname = \"p\"\nkind = \"pull\"",
             "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nurl = \"https://x\"",
             "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"sixteen-bytes-or-more\"\nold_secret = \"short\"",
-            "[[feeds]]\nname = \"x\"\nurl = \"https://x\"\nsecret = \"whsec_not base64!!\"",
             "[[feeds]]\nname = \"p\"\nkind = \"pull\"\nteisync_signature = false",
         ] {
             let c: EventsConfig = toml::from_str(bad).unwrap();

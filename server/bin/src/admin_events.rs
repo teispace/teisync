@@ -38,6 +38,11 @@ const MAX_EVENTS: u32 = 1000;
 const DEFAULT_EVENTS: u32 = 100;
 /// The longest a pull lease lasts.
 const MAX_LEASE_SECS: u64 = 3600;
+/// Serialises this node's feed changes, so a rotation retried while the first is still running doesn't lose one of
+/// the two secrets it handed out. (Nodes don't serialise with each other: the last write wins, as for every admin
+/// definition.)
+static FEED_CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// How long a rotated-out secret keeps signing, by default and at most.
 const DEFAULT_KEEP_OLD_SECS: u64 = 24 * 3600;
 const MAX_KEEP_OLD_SECS: u64 = 30 * 24 * 3600;
@@ -86,7 +91,8 @@ pub(crate) struct FeedIn {
 pub(crate) struct RotateIn {
     /// The new secret; absent: a new `whsec_` one, returned this once.
     secret: Option<String>,
-    /// How long the current secret keeps signing beside the new one (default a day, at most 30 days; 0: not at all).
+    /// How long the current secret keeps signing beside the new one (default a day, at most 30 days; 0: a clean cut,
+    /// which also ends every earlier rotation's window).
     keep_old_secs: Option<u64>,
 }
 
@@ -249,6 +255,7 @@ async fn put_feed<S: SyncStore, A: Authenticator, B: Bus>(
     let result = async {
         a.guard(&headers)?;
         let id = feed_id(&name)?;
+        let _change = FEED_CHANGES.lock().await;
         let before = a.stored_feed(&id).await?;
         if before.as_ref().is_some_and(|b| b.origin == Origin::Config) {
             return Err(fail(StatusCode::CONFLICT, "this feed is defined in the server's configuration file"));
@@ -323,6 +330,7 @@ async fn rotate_secret<S: SyncStore, A: Authenticator, B: Bus>(
         } else {
             serde_json::from_slice(&body).map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?
         };
+        let _change = FEED_CHANGES.lock().await;
         let (id, mut spec) = a.feed_of(&name, false).await?;
         if spec.origin == Origin::Config {
             return Err(fail(StatusCode::CONFLICT, "this feed is defined in the server's configuration file"));
@@ -342,7 +350,8 @@ async fn rotate_secret<S: SyncStore, A: Authenticator, B: Bus>(
             return Err(fail(StatusCode::BAD_REQUEST, "the new secret is the current one"));
         }
         let now = now_ms() as i64;
-        let mut old = live_old_secrets(&spec, now);
+        // Without a window, nothing but the new secret signs (a leaked secret is cut off at once).
+        let mut old = if keep > 0 { live_old_secrets(&spec, now) } else { Vec::new() };
         old.retain(|o| o.secret != secret);
         if let Some(current) = spec.secret.take().filter(|_| keep > 0) {
             old.insert(0, OldSecret { secret: current, until_ms: Some(now.saturating_add((keep * 1000) as i64)) });
@@ -384,6 +393,7 @@ async fn delete_feed<S: SyncStore, A: Authenticator, B: Bus>(
 ) -> Response {
     let result = async {
         a.guard(&headers)?;
+        let _change = FEED_CHANGES.lock().await;
         let (id, spec) = a.feed_of(&name, false).await?;
         if spec.origin == Origin::Config {
             return Err(fail(StatusCode::CONFLICT, "this feed is defined in the server's configuration file"));
