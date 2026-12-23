@@ -69,7 +69,8 @@ pub(crate) async fn prepare(
         for name in &f.variants {
             let Some(v) = blob.variants.get(name) else { continue };
             let bytes = v.to_bytes().map_err(|e| Error::NotConfigured(not_a_ref(e)))?;
-            variants.insert(name.clone(), copy(store, &key, &mut p, &bytes, v, f.field.as_deref()).await?);
+            // A variant's type is often not one the field takes (a PDF's thumbnail): it goes under no field.
+            variants.insert(name.clone(), copy(store, &key, &mut p, &bytes, v, None).await?);
         }
         if !variants.is_empty() {
             entry["variants"] = variants.into();
@@ -187,8 +188,18 @@ pub async fn read_share_files(link: &str, pin: Option<&str>) -> Result<(ShareCon
                 .ok_or_else(|| malformed("share file"))?;
             let size = entry.get("size").and_then(serde_json::Value::as_u64).ok_or_else(|| malformed("share file"))?;
             let url = format!("{}/v1/shares/{}/{}/files/{}", p.server, p.tenant, hex(&p.id), hex(&blob));
-            let r = http.post(url).body(json!({ "proof": proof }).to_string()).send().await;
-            let r = r.map_err(|e| Error::Network(e.to_string()))?;
+            let mut tries = 0;
+            let r = loop {
+                let r = http.post(&url).body(json!({ "proof": proof }).to_string()).send().await;
+                let r = r.map_err(|e| Error::Network(e.to_string()))?;
+                // The link's rate: wait as told (a second at least, ten at most) and try again, a few times.
+                if r.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || tries >= 5 {
+                    break r;
+                }
+                tries += 1;
+                let wait = r.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()?.parse().ok());
+                tokio::time::sleep(std::time::Duration::from_secs(wait.unwrap_or(1u64).clamp(1, 10))).await;
+            };
             if !r.status().is_success() {
                 return Err(crate::http::json(Ok(r)).await.err().unwrap_or(Error::Network("unexpected answer".into())));
             }

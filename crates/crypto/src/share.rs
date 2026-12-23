@@ -264,7 +264,7 @@ impl FileKey {
 
     /// The bytes of the copy of a file of `size` plaintext bytes.
     pub fn sealed_len(size: u64) -> u64 {
-        1 + size + Self::chunks(size) * FILE_CHUNK_OVERHEAD as u64
+        crate::share_proof::file_copy_len(size)
     }
 
     /// The version byte a copy starts with, before its chunks.

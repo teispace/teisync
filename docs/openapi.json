@@ -11784,6 +11784,13 @@
           "forms": {
             "type": "boolean",
             "description": "The device sends `POST` forms (S3 POST policies); without it, it gets `PUT` URLs."
+          },
+          "share": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Uploads: the file is a copy for this share link of the space (its id: 16 bytes, hex; #173), which the commit\nnames too. The field's size limit then bounds the file the copy is of: the copy may be larger by its seal."
           }
         },
         "additionalProperties": false

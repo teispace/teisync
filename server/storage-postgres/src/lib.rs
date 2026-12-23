@@ -2383,8 +2383,8 @@ impl SyncStore for PgStore {
                 .execute(
                     "INSERT INTO share_links
                        (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                        pin_failures, body, live_channel, live_proof)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
+                        pin_failures, body, live_channel, live_proof, open_proof)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT DO NOTHING",
                     &[
                         &tb,
                         &&l.id[..],
@@ -2399,6 +2399,7 @@ impl SyncStore for PgStore {
                         &body,
                         &l.live_channel_column(),
                         &l.live_proof_column(),
+                        &l.open_proof_column(),
                     ],
                 )
                 .await
@@ -2609,13 +2610,14 @@ impl SyncStore for PgStore {
         .await
     }
 
-    async fn share_files(&self, t: TenantId, link: [u8; 16]) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+    async fn share_files(&self, t: TenantId, link: [u8; 16], now_ms: i64) -> Result<Vec<([u8; 16], u64)>, StoreError> {
         let client = self.client().await?;
         let rows = client
             .query(
                 "SELECT blob_id, size FROM blobs
-                 WHERE tenant_id = $1 AND share_link = $2 AND released_ms IS NULL ORDER BY blob_id",
-                &[&&t.as_bytes()[..], &&link[..]],
+                 WHERE tenant_id = $1 AND share_link = $2 AND released_ms IS NULL
+                   AND (expires_ms IS NULL OR expires_ms > $3) ORDER BY blob_id",
+                &[&&t.as_bytes()[..], &&link[..], &now_ms],
             )
             .await
             .pg()?;

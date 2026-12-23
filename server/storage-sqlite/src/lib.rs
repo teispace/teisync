@@ -2501,8 +2501,8 @@ impl SyncStore for SqliteStore {
                 .execute(
                     "INSERT OR IGNORE INTO share_links
                        (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                        pin_failures, body, live_channel, live_proof)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        pin_failures, body, live_channel, live_proof, open_proof)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         t.as_bytes(),
                         l.id,
@@ -2516,7 +2516,8 @@ impl SyncStore for SqliteStore {
                         i64::from(l.pin_failures),
                         body,
                         l.live_channel_column(),
-                        l.live_proof_column()
+                        l.live_proof_column(),
+                        l.open_proof_column()
                     ],
                 )
                 .db()?;
@@ -2698,15 +2699,16 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn share_files(&self, t: TenantId, link: [u8; 16]) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+    async fn share_files(&self, t: TenantId, link: [u8; 16], now_ms: i64) -> Result<Vec<([u8; 16], u64)>, StoreError> {
         call(&self.reader, move |conn| {
             let raw: Vec<(Vec<u8>, i64)> = conn
                 .prepare_cached(
                     "SELECT blob_id, size FROM blobs
-                     WHERE tenant_id = ?1 AND share_link = ?2 AND released_ms IS NULL ORDER BY blob_id",
+                     WHERE tenant_id = ?1 AND share_link = ?2 AND released_ms IS NULL
+                       AND (expires_ms IS NULL OR expires_ms > ?3) ORDER BY blob_id",
                 )
                 .db()?
-                .query_map(params![t.as_bytes(), link], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_map(params![t.as_bytes(), link, now_ms], |r| Ok((r.get(0)?, r.get(1)?)))
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;

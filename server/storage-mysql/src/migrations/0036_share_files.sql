@@ -1,4 +1,6 @@
 -- Files in a share link (#173): a copy the device sealed for the link is held by the link's space like any file
 -- (quotas count it), marked with the link it is for. Only that link serves it, and the hold ends with the link.
--- share_links.live_proof now holds every new link's proof of an open, which its files need too.
+-- share_links.open_proof keeps every new link's proof of an open (its files need it, live part or not); live_proof
+-- stays as it was, for links with a live part, so nodes that predate this column read new links unchanged.
 ALTER TABLE blobs ADD COLUMN share_link BINARY(16) NULL, ADD KEY blobs_by_share (tenant_id, share_link);
+ALTER TABLE share_links ADD COLUMN open_proof VARBINARY(32) NULL;

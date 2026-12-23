@@ -1116,11 +1116,13 @@ pub trait SyncStore: Send + Sync + 'static {
         expires_ms: Option<i64>,
     ) -> impl Future<Output = Result<ShareFileAttach, StoreError>> + Send;
 
-    /// The file copies share link `link` holds that aren't released, with their sizes, in file order.
+    /// The file copies share link `link` holds at `now_ms` (neither released nor past their expiry), with their
+    /// sizes, in file order.
     fn share_files(
         &self,
         tenant: TenantId,
         link: [u8; 16],
+        now_ms: i64,
     ) -> impl Future<Output = Result<Vec<([u8; 16], u64)>, StoreError>> + Send;
 
     /// The bytes of files a space holds, released ones left out (for quotas).

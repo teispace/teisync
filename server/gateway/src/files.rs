@@ -169,6 +169,10 @@ struct BatchIn {
     /// The device sends `POST` forms (S3 POST policies); without it, it gets `PUT` URLs.
     #[serde(default)]
     forms: bool,
+    /// Uploads: the file is a copy for this share link of the space (its id: 16 bytes, hex; #173), which the commit
+    /// names too. The field's size limit then bounds the file the copy is of: the copy may be larger by its seal.
+    #[serde(default)]
+    share: Option<String>,
 }
 
 /// A commit of an uploaded file to a space.
@@ -298,6 +302,15 @@ fn object_type<'a>(o: &ObjectIn, media_type: Option<&'a str>, typed: bool) -> Op
         "c" | "m" => Some(BYTES),
         _ => None,
     }
+}
+
+/// The policy a share link's copy is checked against (#173): the field's, with its size limit grown by what the
+/// copy's seal adds, so a file the field takes can always be shared.
+fn for_copy(policy: FieldPolicy, copy: bool) -> FieldPolicy {
+    if !copy {
+        return policy;
+    }
+    FieldPolicy { max_bytes: policy.max_bytes.map(teisync_crypto::share_proof::file_copy_len), ..policy }
 }
 
 fn too_large(msg: &str) -> Response {
@@ -444,7 +457,8 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
         let now = self.clock.now_ms() as i64;
         let (mut readable, mut expired, mut latest) = (false, false, Some(i64::MIN));
-        for h in holders {
+        // A share link's copy is read only through its link.
+        for h in holders.into_iter().filter(|h| h.share_link.is_none()) {
             let member = self
                 .store
                 .membership(p.tenant, h.space, p.account)
@@ -555,7 +569,7 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             Err(r) => return r,
         };
         policy = match f.upload_policy(body.field.as_deref(), body.media_type.as_deref()) {
-            Ok(p) => p,
+            Ok(p) => for_copy(p, body.share.is_some()),
             Err(r) => return r,
         };
         if let Some(t) = body.media_type.as_deref()
@@ -709,7 +723,7 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         None => None,
     };
     let policy = match f.upload_policy(body.field.as_deref(), body.media_type.as_deref()) {
-        Ok(p) => p,
+        Ok(p) => for_copy(p, link.is_some()),
         Err(r) => return r,
     };
     // A declared type must be one the field takes; none declared stores a direct file as bytes (`object_type`).
@@ -756,6 +770,14 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             Err(e) => unavailable(e),
         };
     }
+    // A share link's copy is the link's alone: never committed to a space as its own file.
+    match f.store.blob_holders(p.tenant, id).await {
+        Ok(h) if h.iter().any(|h| h.share_link.is_some()) => {
+            return fail(StatusCode::CONFLICT, "that file id is held already");
+        }
+        Ok(_) => {}
+        Err(e) => return unavailable(e),
+    }
     let events = match f.file_events(FileEvent::Added, p.tenant, space, actor(&p), &id, body.size).await {
         Ok(e) => e,
         Err(r) => return r,
@@ -786,7 +808,7 @@ async fn copy_for<S: SyncStore, A: Authenticator, BS: BlobStore>(
         Ok(_) => return Err(fail(StatusCode::FORBIDDEN, "only the space's admins add files to its share links")),
         Err(e) => return Err(unavailable(e)),
     }
-    let held = f.store.share_files(p.tenant, link).await.map_err(unavailable)?;
+    let held = f.store.share_files(p.tenant, link, f.clock.now_ms() as i64).await.map_err(unavailable)?;
     if held.len() >= MAX_SHARE_FILES && !held.iter().any(|(b, _)| *b == blob) {
         let why = format!("a share link holds at most {MAX_SHARE_FILES} files");
         return Err(fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, &why));
@@ -841,7 +863,8 @@ async fn release_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         return fail(StatusCode::BAD_REQUEST, "bad blob");
     };
     let held = match f.store.blob_holders(p.tenant, id).await {
-        Ok(h) => h.into_iter().find(|h| h.space == space && h.released_ms.is_none()),
+        // A share link's copy goes with its link, never by a release.
+        Ok(h) => h.into_iter().find(|h| h.space == space && h.released_ms.is_none() && h.share_link.is_none()),
         Err(e) => return unavailable(e),
     };
     let Some(held) = held else { return StatusCode::NO_CONTENT.into_response() };

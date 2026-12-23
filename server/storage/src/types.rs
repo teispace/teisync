@@ -1452,8 +1452,8 @@ pub struct ShareLink {
     /// The ephemeral channel its holders follow, when it has a live part.
     pub live: Option<ShareLive>,
     /// `SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`: what a holder who opened the link sends to follow its
-    /// live part or fetch its files. Kept apart from the body, which the last open empties. `None` for links made
-    /// before links had files and without a live part.
+    /// live part or fetch its files. Kept apart from the body, which the last open empties. `None` only for links
+    /// made before links had files, without a live part.
     pub proof: Option<[u8; 32]>,
 }
 
@@ -1510,21 +1510,25 @@ impl ShareLink {
         })
     }
 
-    /// The live part and the proof from their stored columns (for backends). A live part needs the proof; a proof
-    /// without a channel is a link with no live part (its files need it).
+    /// The live part and the proof from their stored columns (for backends): `live_channel` and `live_proof` (both
+    /// or neither), and `open_proof` (every link made since links have files; older links with a live part have
+    /// their proof in `live_proof` only).
     pub fn with_live_columns(
         mut self,
         channel: Option<String>,
-        proof: Option<&[u8]>,
+        live_proof: Option<&[u8]>,
+        open_proof: Option<&[u8]>,
     ) -> Result<Self, crate::StoreError> {
-        self.proof = proof
-            .map(|p| p.try_into().map_err(|_| crate::StoreError::Corrupt("bad share link proof".into())))
-            .transpose()?;
-        self.live = match (channel, self.proof) {
-            (None, _) => None,
-            (Some(channel), Some(_)) => Some(ShareLive { channel }),
-            (Some(_), None) => return Err(crate::StoreError::Corrupt("half a share link's live part".into())),
+        let proof = |p: &[u8]| -> Result<[u8; 32], crate::StoreError> {
+            p.try_into().map_err(|_| crate::StoreError::Corrupt("bad share link proof".into()))
         };
+        let live_proof = live_proof.map(proof).transpose()?;
+        self.live = match (channel, live_proof) {
+            (None, None) => None,
+            (Some(channel), Some(_)) => Some(ShareLive { channel }),
+            _ => return Err(crate::StoreError::Corrupt("half a share link's live part".into())),
+        };
+        self.proof = open_proof.map(proof).transpose()?.or(live_proof);
         Ok(self)
     }
 
@@ -1533,8 +1537,14 @@ impl ShareLink {
         self.live.as_ref().map(|l| l.channel.as_str())
     }
 
-    /// The proof as stored in `live_proof` (`NULL` without one).
+    /// The proof as stored in `live_proof`: only for a link with a live part (`NULL` otherwise), as nodes that
+    /// predate `open_proof` expect.
     pub fn live_proof_column(&self) -> Option<&[u8]> {
+        self.live.as_ref().and(self.proof.as_ref()).map(|p| &p[..])
+    }
+
+    /// The proof as stored in `open_proof` (`NULL` without one).
+    pub fn open_proof_column(&self) -> Option<&[u8]> {
         self.proof.as_ref().map(|p| &p[..])
     }
 

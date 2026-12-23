@@ -394,8 +394,8 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("share_file_attach", self.0.share_file_attach(t, s, link, blob, size, a, now_ms, expires_ms)).await
     }
 
-    async fn share_files(&self, t: TenantId, link: [u8; 16]) -> Result<Vec<([u8; 16], u64)>, StoreError> {
-        timed("share_files", self.0.share_files(t, link)).await
+    async fn share_files(&self, t: TenantId, link: [u8; 16], now_ms: i64) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+        timed("share_files", self.0.share_files(t, link, now_ms)).await
     }
 
     async fn recovery_set(

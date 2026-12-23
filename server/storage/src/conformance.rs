@@ -3233,9 +3233,10 @@ pub async fn share_links_hold_their_file_copies<S: SyncStore>(store: &S) {
     assert_eq!((h.len(), h[0].space, h[0].share_link, h[0].expires_ms), (1, s, Some([1; 16]), Some(now + 1000)));
     assert_eq!(store.blob_holders(t, thumb).await.unwrap()[0].expires_ms, Some(now + 10));
     assert_eq!(store.blob_holders(t, own).await.unwrap()[0].share_link, None);
-    assert_eq!(store.share_files(t, [1; 16]).await.unwrap(), vec![(photo, 100), (thumb, 100)]);
-    assert_eq!(store.share_files(t, [2; 16]).await.unwrap(), vec![]);
-    assert_eq!(store.share_files(TenantId::new_random(), [1; 16]).await.unwrap(), vec![], "per tenant");
+    assert_eq!(store.share_files(t, [1; 16], now).await.unwrap(), vec![(photo, 100), (thumb, 100)]);
+    assert_eq!(store.share_files(t, [1; 16], now + 10).await.unwrap(), vec![(photo, 100)], "past its expiry");
+    assert_eq!(store.share_files(t, [2; 16], now).await.unwrap(), vec![]);
+    assert_eq!(store.share_files(TenantId::new_random(), [1; 16], now).await.unwrap(), vec![], "per tenant");
     assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 207);
     assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 207);
     let mine = |due: &[crate::BlobGcDue]| {
@@ -3247,9 +3248,9 @@ pub async fn share_links_hold_their_file_copies<S: SyncStore>(store: &S) {
 
     // Revoking takes the copies' holds with it, only through the link's space; their files are due at once.
     assert!(!store.share_delete(t, s2, [1; 16]).await.unwrap());
-    assert_eq!(store.share_files(t, [1; 16]).await.unwrap().len(), 2);
+    assert_eq!(store.share_files(t, [1; 16], now).await.unwrap().len(), 2);
     assert!(store.share_delete(t, s, [1; 16]).await.unwrap());
-    assert_eq!(store.share_files(t, [1; 16]).await.unwrap(), vec![]);
+    assert_eq!(store.share_files(t, [1; 16], now).await.unwrap(), vec![]);
     assert_eq!(store.blob_holders(t, photo).await.unwrap(), vec![]);
     assert_eq!(store.blob_holders(t, own).await.unwrap().len(), 1, "the space's own file stays");
     assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 7);

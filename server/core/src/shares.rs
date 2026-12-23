@@ -236,7 +236,7 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<u64, CoreError> {
         let link = self.standing(tenant, id).await?;
         opened(&link, proof)?;
-        let files = self.store.share_files(tenant, id).await?;
+        let files = self.store.share_files(tenant, id, self.share_now()).await?;
         files
             .into_iter()
             .find(|(b, _)| *b == blob)

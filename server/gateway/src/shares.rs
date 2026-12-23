@@ -157,7 +157,7 @@ pub(crate) async fn preflight() -> Response {
 }
 
 /// The tenant and link id of a public route, within the link's rate.
-pub(crate) async fn public_link<S: SyncStore, A, B>(
+async fn public_link<S: SyncStore, A, B>(
     gw: &Gateway<S, A, B>,
     tenant: &str,
     id: &str,

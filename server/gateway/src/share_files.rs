@@ -11,8 +11,9 @@
 //! part): `SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`. The link must still stand (not lapsed, revoked or
 //! locked, its maker still an admin); its opens may be spent, so a holder who opened it with the last open still
 //! fetches its files. 403 for a wrong proof; 404 as for an open, or for a file the link doesn't hold (another link's
-//! copy, or any of the space's own files). Answers are `Cache-Control: no-store`, allow any origin, and share the
-//! link's rate (`[limits.share]`).
+//! copy, or any of the space's own files). Answers are `Cache-Control: no-store` and allow any origin. They have
+//! the link's rate (`[limits.share]`) in a bucket of their own per link (so fetching images doesn't hold up an
+//! open), and the tenant's for links that exist.
 
 use std::sync::Arc;
 
@@ -26,12 +27,13 @@ use teisync_auth::Authenticator;
 use teisync_blobs::{BlobId, ObjectKind, object_key};
 use teisync_blobstore::BlobStore;
 use teisync_bus::Bus;
+use teisync_foundation::{AccountId, TenantId};
 use teisync_server_core::Limited;
 use teisync_storage::SyncStore;
 
 use crate::Gateway;
 use crate::rest::{fail, limited, unhex};
-use crate::shares::{preflight, public, public_link, share_refusal};
+use crate::shares::{preflight, public, share_refusal};
 
 /// What the route needs: the gateway (links, limits) and the blob store (the copies' bytes).
 struct LinkFiles<S, A, B, BS> {
@@ -99,10 +101,15 @@ async fn fetch_inner<S: SyncStore, A: Authenticator, B: Bus, BS: BlobStore>(
     blob: &str,
     body: &[u8],
 ) -> Response {
-    let (tenant, id) = match public_link(&lf.gw, tenant, id).await {
-        Ok(v) => v,
-        Err(r) => return r,
+    let (Ok(tenant), Some(id)) = (tenant.parse::<TenantId>(), unhex::<16>(id)) else {
+        return fail(StatusCode::NOT_FOUND, "no such share link");
     };
+    // A bucket per link of its own, apart from the one its status and opens use: a reader fetching a link's images
+    // doesn't hold up an open.
+    let bucket = AccountId::from_bytes(id.map(|b| b ^ 0x5a));
+    if let Err(r) = lf.gw.server.limiter().check_account(Limited::Share, tenant, bucket).await {
+        return limited(&r);
+    }
     let Some(blob) = unhex::<16>(blob) else { return fail(StatusCode::NOT_FOUND, "no such file in this share link") };
     let Some(proof) = serde_json::from_slice::<FetchIn>(body).ok().and_then(|f| unhex::<32>(&f.proof)) else {
         return fail(StatusCode::BAD_REQUEST, "expected {\"proof\": \"<hex32>\"}");

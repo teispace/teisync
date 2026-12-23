@@ -395,6 +395,8 @@ if (typeof document !== "undefined") {
   const showFiles = (href, c) => {
     $("files").hidden = false;
     const list = $("file-list");
+    // Images load one after another, within the link's rate.
+    let queue = Promise.resolve();
     for (const f of c.files) {
       const item = document.createElement("li");
       const name = (f.name || "file").replace(/[^\w .-]/g, "_");
@@ -405,13 +407,15 @@ if (typeof document !== "undefined") {
         const img = document.createElement("img");
         img.alt = name;
         item.append(img);
-        fetchFile(href, c, shown)
-          .then((b) => {
-            img.src = URL.createObjectURL(new Blob([b], { type: shown.type }));
-          })
-          .catch((e) => {
-            img.replaceWith(Object.assign(document.createElement("p"), { textContent: e.message }));
-          });
+        queue = queue.then(() =>
+          fetchFile(href, c, shown)
+            .then((b) => {
+              img.src = URL.createObjectURL(new Blob([b], { type: shown.type }));
+            })
+            .catch((e) => {
+              img.replaceWith(Object.assign(document.createElement("p"), { textContent: e.message }));
+            }),
+        );
       }
       const button = document.createElement("button");
       const kb = Math.max(1, Math.round(f.size / 1024));

@@ -16,6 +16,14 @@ pub fn max_copy_bytes(max_bytes: u32) -> usize {
     usize::try_from(max_bytes).unwrap_or(usize::MAX).saturating_mul(2).saturating_add(160).min(3584)
 }
 
+/// The bytes of a link's copy of a file of `size` plaintext bytes (`teisync_crypto::share::FileKey`): a version
+/// byte, then a 12-byte nonce and a 16-byte tag for each 64 KiB chunk (at least one). Needs no key: the server
+/// bounds copies with it.
+pub fn file_copy_len(size: u64) -> u64 {
+    let chunks = size.div_ceil(64 << 10).max(1);
+    1u64.saturating_add(size).saturating_add(chunks.saturating_mul(28))
+}
+
 /// The proof of having opened link `id`, whose sealed body is `body`.
 pub fn live_proof(id: &[u8; 16], body: &[u8]) -> [u8; 32] {
     sha256(&[LIVE_LABEL, id, body])

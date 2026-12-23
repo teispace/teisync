@@ -23,7 +23,10 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.crash]
 id = 1
-fields = { note = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" } }
+[collections.crash.fields]
+note = { tag = 1, type = "text" }
+photo = { tag = 2, type = "blob", max_bytes = 150000, types = ["image/jpeg"] }
+papers = { tag = 3, type = "blob" }
 "#;
 
 fn hex(b: &[u8]) -> String {
@@ -107,7 +110,8 @@ async fn a_responder_with_only_the_url_downloads_the_photo() {
         .unwrap();
     let space = c.create_private_space("ride").await.unwrap();
 
-    // A photo over two chunks of a copy, and a thumbnail recorded as its variant.
+    // A photo over two chunks of a copy, as large as its field allows (the copy is larger by its seal), and a
+    // thumbnail of a type the field doesn't take, recorded as its variant.
     let photo: Vec<u8> = (0..150_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
     let thumb: Vec<u8> = (0..3_000u32).map(|i| (i % 7) as u8).collect();
     let original = c.attach(space, &photo, FileMode::Sealed, "image/jpeg", Some("crash.jpg".into())).unwrap();
@@ -192,6 +196,22 @@ async fn a_responder_with_only_the_url_downloads_the_photo() {
     assert_eq!(fetch(&http, &first.api, &other_copy, &first.proof).await.0, 404, "another link's copy");
     assert_eq!(fetch(&http, &second.api, &copy_id, &second.proof).await.0, 404, "and the other way");
     assert_eq!(fetch(&http, &second.api, &other_copy, &first.proof).await.0, 403, "nor with another link's proof");
+    // To the space, a copy isn't a file of its own: members can't download it, a release doesn't take it from the
+    // link, and it can't be committed as the space's own.
+    let bearer = token(&name);
+    let get = serde_json::json!({ "operation": "download", "blob": copy_id, "objects": [{ "kind": "d" }] });
+    let (status, body) = common::http(&addr, "POST", "/v1/files/batch", &bearer, &get.to_string()).await;
+    assert_eq!(status, 404, "{body}");
+    let release = serde_json::json!({ "space": space.to_string(), "blob": copy_id });
+    let (status, body) = common::http(&addr, "POST", "/v1/files/release", &bearer, &release.to_string()).await;
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(fetch(&http, &first.api, &copy_id, &first.proof).await.0, 200, "still the link's");
+    let size = FileKey::sealed_len(photo.len() as u64);
+    let commit = serde_json::json!({
+        "space": space.to_string(), "blob": copy_id, "size": size, "objects": [{ "kind": "d", "size": size }],
+    });
+    let (status, body) = common::http(&addr, "POST", "/v1/files/commit", &bearer, &commit.to_string()).await;
+    assert_eq!(status, 409, "{body}");
 
     // The link's files open after its last open, for whoever opened it.
     let once = c.create_share(space, &content, &options(Some(1))).await.unwrap();

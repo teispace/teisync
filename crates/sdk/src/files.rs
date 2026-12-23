@@ -178,6 +178,14 @@ impl Files {
     ) -> Result<Self, Error> {
         let http = crate::http::client()?;
         std::fs::create_dir_all(config.dir.join("up")).map_err(invalid)?;
+        // Copies a share link was being made with when the app last stopped hold a file's plaintext: never kept.
+        if let Ok(dir) = std::fs::read_dir(config.dir.join("up")) {
+            for e in dir.flatten() {
+                if e.file_name().to_string_lossy().starts_with("link-") {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
         std::fs::create_dir_all(config.dir.join("cache")).map_err(invalid)?;
         Ok(Self {
             http,
@@ -699,7 +707,7 @@ impl Files {
         let o = FileObject { kind: "d".into(), name: String::new(), size };
         let (space, blob) = (space.to_string(), hex(&blob));
         let batch = serde_json::json!({
-            "operation": "upload", "space": space, "blob": blob, "objects": [&o], "forms": true,
+            "operation": "upload", "space": space, "blob": blob, "objects": [&o], "forms": true, "share": hex(&link),
         });
         let post = |path: &str, body: serde_json::Value| {
             self.http.post(format!("{}{path}", self.url)).bearer_auth(&token).json(&body).send()
