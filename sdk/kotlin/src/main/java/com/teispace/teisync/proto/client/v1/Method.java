@@ -1166,6 +1166,33 @@ public enum Method
   METHOD_REPORT_TRANSFER(372),
   /**
    * <pre>
+   * HistoryRequest -&gt; HistoryReply. A record's history on this device (#172): each change that altered it within its
+   * collection's `history_days`, newest first. Local: it works offline and in private spaces. 380 to 389 are
+   * history's.
+   * </pre>
+   *
+   * <code>METHOD_HISTORY = 380;</code>
+   */
+  METHOD_HISTORY(380),
+  /**
+   * <pre>
+   * UndoRequest -&gt; UndoReply. Undoes a change in a record's history with a new change that syncs like any write.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_UNDO = 381;</code>
+   */
+  METHOD_UNDO(381),
+  /**
+   * <pre>
+   * TrashRequest -&gt; TrashReply. The deleted records of a space that can still be restored (WriteOp.restore). Local.
+   * </pre>
+   *
+   * <code>METHOD_TRASH = 382;</code>
+   */
+  METHOD_TRASH(382),
+  /**
+   * <pre>
    * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
    * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
    * </pre>
@@ -2326,6 +2353,33 @@ public enum Method
   public static final int METHOD_REPORT_TRANSFER_VALUE = 372;
   /**
    * <pre>
+   * HistoryRequest -&gt; HistoryReply. A record's history on this device (#172): each change that altered it within its
+   * collection's `history_days`, newest first. Local: it works offline and in private spaces. 380 to 389 are
+   * history's.
+   * </pre>
+   *
+   * <code>METHOD_HISTORY = 380;</code>
+   */
+  public static final int METHOD_HISTORY_VALUE = 380;
+  /**
+   * <pre>
+   * UndoRequest -&gt; UndoReply. Undoes a change in a record's history with a new change that syncs like any write.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_UNDO = 381;</code>
+   */
+  public static final int METHOD_UNDO_VALUE = 381;
+  /**
+   * <pre>
+   * TrashRequest -&gt; TrashReply. The deleted records of a space that can still be restored (WriteOp.restore). Local.
+   * </pre>
+   *
+   * <code>METHOD_TRASH = 382;</code>
+   */
+  public static final int METHOD_TRASH_VALUE = 382;
+  /**
+   * <pre>
    * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
    * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
    * </pre>
@@ -2494,6 +2548,9 @@ public enum Method
       case 370: return METHOD_PLAN_UPLOADS;
       case 371: return METHOD_PLAN_DOWNLOAD;
       case 372: return METHOD_REPORT_TRANSFER;
+      case 380: return METHOD_HISTORY;
+      case 381: return METHOD_UNDO;
+      case 382: return METHOD_TRASH;
       case 400: return METHOD_WAKE_SPACE;
       default: return null;
     }

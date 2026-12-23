@@ -110,9 +110,10 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
-    PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit,
-    SeriesPart, SeriesRange, SeriesRead, Snippet, Store, StoreError, UploadState, Window, Writer,
+    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported, LeftSpace,
+    LocalSpace, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT,
+    SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store, StoreError,
+    TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -833,6 +834,30 @@ impl Client {
         snippet: &Snippet,
     ) -> Result<Vec<SearchHit>, Error> {
         self.read(|s| s.search(space, collection, text, limit, Some(snippet)))
+    }
+
+    /// A record's history, newest first (#172): each change that altered it within its collection's `history_days`,
+    /// this device's and others', with who wrote it and each field from what to what. Local: it works offline and in
+    /// private spaces. See [`Store::history`].
+    pub fn history(&self, space: SpaceId, coll: &str, rec: RecordId) -> Result<Vec<HistoryEntry>, Error> {
+        self.read(|s| s.history(space, coll, rec))
+    }
+
+    /// Undoes a change in a record's history with a new change that syncs like any write: fields back to their
+    /// earlier values, a create to Trash, a delete restored. What changed again since is left alone and listed. See
+    /// [`Store::undo`].
+    pub fn undo(&self, change: ChangeId) -> Result<Undone, Error> {
+        let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).undo(change)?;
+        if let (Some(_), Some(space)) = (out.change, out.space) {
+            self.mailbox.wrote(space);
+        }
+        Ok(out)
+    }
+
+    /// What is in Trash in `space` and can still be restored, most recently deleted first (records past their
+    /// collection's `retention_days` left it for good). Restore one with [`Writer::restore`]. See [`Store::trash`].
+    pub fn trash(&self, space: SpaceId) -> Result<Vec<TrashItem>, Error> {
+        self.read(|s| s.trash(space))
     }
 
     /// Takes spaces off [`Client::left_spaces`] once the app has told the person.

@@ -107,6 +107,7 @@ pub(crate) fn drop_left(
         "_ts_series",
         "_ts_series_deleted",
         "_ts_local_field",
+        "_ts_history",
         "_ts_applied",
         "_ts_quarantine",
         "_ts_listed",

@@ -113,6 +113,20 @@ public typealias SearchHit = Teisync_Client_V1_SearchHit
 /// How a search marks up each hit's excerpt: `open` and `close` around matched words, `ellipsis` where the text is
 /// cut, `tokens` the most words (0 takes 16, at most 64).
 public typealias SearchSnippet = Teisync_Client_V1_SearchSnippet
+/// One change that altered a record (`history`): `changeID`, `device`, `author` (empty when unknown), `hlc`,
+/// `created`, `deleted` when it deleted (true) or restored (false) the record (`hasDeleted`), and `fields`.
+public typealias HistoryEntry = Teisync_Client_V1_HistoryEntry
+/// One field a change altered: `field`, `before` and `after` (`hasBefore`/`hasAfter` false when it had no value).
+public typealias FieldChange = Teisync_Client_V1_FieldChange
+/// What an undo did: `undone`, the new change (`changeID`, empty when nothing was put back or in a local space),
+/// `space` and what it left alone (`skipped`).
+public typealias Undone = Teisync_Client_V1_UndoReply
+/// A record or field an undo left alone: `collection`, `id`, `field` (`hasField` false for the record itself) and
+/// `reason` (`changed_since`, `cant_go_back`, `in_trash` or `expired`).
+public typealias UndoSkip = Teisync_Client_V1_UndoSkip
+/// A deleted record that can still be restored: `collection`, `row`, `deletedMs` and `expiresMs` (`hasExpiresMs`
+/// false when its collection keeps Trash until emptied).
+public typealias TrashItem = Teisync_Client_V1_TrashItem
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
 /// An ask to this account as another account's recovery contact.
@@ -670,6 +684,40 @@ public final class TeisyncClient: @unchecked Sendable {
         if let snippet { req.snippet = snippet }
         let reply: Teisync_Client_V1_SearchReply = try await call(.search, req)
         return reply.hits
+    }
+
+    // MARK: History, undo and Trash
+
+    /// A record's history, newest first (#172): each change that altered it within its collection's `history_days`,
+    /// this device's and others', with who wrote it and each field from what to what, as this device saw it. Empty
+    /// when the collection keeps none. Local: it works offline and in private spaces.
+    public func history(space: Data, collection: String, id: Data) async throws -> [HistoryEntry] {
+        var req = Teisync_Client_V1_HistoryRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_HistoryReply = try await call(.history, req)
+        return reply.entries
+    }
+
+    /// Undoes a change from `history(space:collection:id:)` with a new change that syncs like any write: fields back
+    /// to their earlier values, a create to Trash, a delete restored. A field that changed again since stays as it is
+    /// and is listed in `skipped`, so an undo never overwrites a later edit; undoing the undo redoes the change.
+    /// Throws `.notFound` when the change isn't in any history on this device.
+    public func undo(changeID: Data) async throws -> Undone {
+        var req = Teisync_Client_V1_UndoRequest()
+        req.changeID = changeID
+        return try await call(.undo, req)
+    }
+
+    /// The deleted records of `space` that can still be restored, most recently deleted first. Restore one with
+    /// `write(space:_:)` and `.restore(_:id:)`; a record past its collection's `retention_days` left Trash for good,
+    /// and restoring it throws `.notFound`.
+    public func trash(space: Data) async throws -> [TrashItem] {
+        var req = Teisync_Client_V1_TrashRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_TrashReply = try await call(.trash, req)
+        return reply.items
     }
 
     /// Every live entry of a kv collection in a space, in key order.

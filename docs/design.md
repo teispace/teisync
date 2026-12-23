@@ -267,6 +267,7 @@ load = "instant"            # instant | lazy | on_demand | pinned
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
 retention_days = 0          # days a deleted record stays in Trash on the server (§6.5); 0 = until emptied
+history_days = 0            # days each device keeps a record's history for history and undo (§8b); 0 = none
 visibility = "space"        # space | roles:[1, 2] | subject:<field>: who reads its records (§6.3.2)
 [collections.note.fields]
 title    = { tag = 1, type = "text", merge = "lww", max = 200 }
@@ -2283,6 +2284,7 @@ export class TeisyncEvents {
   | `_ts_keys` | sealed key material |
   | `_ts_local_space` | spaces that live only on this device |
   | `_ts_local_field` | merge state of `local = true` fields, kept across rebuilds |
+  | `_ts_history` | per-record diffs of each change, for `history_days` collections |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
 
@@ -2318,6 +2320,38 @@ export class TeisyncEvents {
     duplicates: target records with the same synced values under another id. A batch move is an import followed by
     `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
+- **History, undo and Trash** (#172; C ABI 380 to 382) are device features, so they work offline and in private
+  spaces, where the server can't help:
+  - A table collection with `history_days` (0 by default, at most 3650) keeps each record's history in
+    `_ts_history`. Each change that alters the record leaves its change id, device, stamp and each field it altered
+    from what to what: the device's own writes as written, and every change from the server's log (which the server
+    keeps for its own history window, §6.5) against the confirmed state, in the server's order, so what a pending
+    change hides or a refused one shows never gets in. Once the server confirms one of the device's own changes (or
+    re-runs it with other ops), its entry is redone the same way, keeping what never reaches the server (`local`
+    fields, `sync = false` collections). Records that reach the device in a snapshot bring no history from before
+    it.
+  - `history(space, coll, rec)` lists the entries, newest first, with each device's account when the device knows
+    it. Entries older than `history_days` are not listed; they leave the table when the record changes again and
+    when the store opens, and a record keeps at most 100. A refused or discarded change leaves the history, and a
+    record the device lets go of (a left space, a rule or window eviction, a visibility drop) takes its history with
+    it. A schema that turns `history_days` off drops the collection's history at the next open.
+  - `undo(change)` writes the inverse as a new change with a new stamp: ordinary ops that sync, converge and go
+    through the server's rules like any write; the log is never rewritten and the merge is unchanged.
+    - A register or map key goes back only while it still holds the change's write (by its stamp), a merge group
+      whole or not at all, a set element only while it is as the change left it, and a counter gets the opposite
+      add, so an undo never overwrites a later edit. A counter is taken back once: undoing the same change again on
+      the device leaves it alone until that undo is undone (`_ts_undone`).
+    - A create goes to Trash and a restore is deleted again while nothing wrote the record since and it holds no
+      series a cascading delete would take for good; a delete is restored.
+    - What it leaves alone is reported: changed since, `max`, `min` and `immutable` fields (can't go back), fields of
+      a record now in Trash, and a restore of an expired record.
+    - Any change in the device's history can be undone, the user's own or another's; the app chooses what to offer
+      (entries carry the device and account). Undoing an undo redoes the change.
+  - `trash(space)` lists the deleted records that can still be restored, most recently deleted first, with when each
+    was deleted and when it expires. A collection with `retention_days` expires its Trash that many days after the
+    delete, by the delete's stamp, as the server does in readable and server spaces (§6.5). Devices apply the same
+    rule in every space, private and local ones too: an expired record isn't listed, and `restore` refuses it
+    (`not_found`, as the server would) instead of writing a change the server refuses.
 - **Export and import** (`export_space(space, path)`, `import_space(path)`; C ABI 190 and 191), the person's copy of
   their data (GDPR, DPDP, Nepal's privacy act). An export is a zip, format `teisync-export` version 1:
   - `data.jsonl`: one JSON line per record (`{"type":"record","collection","id","deleted","fields"}`, Trash
