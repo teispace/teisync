@@ -1,18 +1,24 @@
-//! [`MeteredStore`]: any [`SyncStore`] with every call timed and every failure counted by kind.
+//! [`MeteredStore`]: any [`SyncStore`] with every call timed, every failure counted by kind, and its transaction
+//! retries counted.
 
 use std::future::Future;
 use std::time::Instant;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId,
+    TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
-    KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreCaps, StoreError, StoredDevice, StoredFeed, StoredWindow, SyncStore,
+    AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
+    BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
+    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
+    KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    SyncStore,
 };
 
 use crate::metrics;
@@ -31,8 +37,10 @@ async fn timed<T>(op: &'static str, f: impl Future<Output = Result<T, StoreError
 pub struct MeteredStore<S>(S);
 
 impl<S> MeteredStore<S> {
-    /// Wraps `store`.
-    pub const fn new(store: S) -> Self {
+    /// Wraps `store`, and has the backend's transaction retries (`teisync_storage::retry`) counted in the
+    /// process's metrics.
+    pub fn new(store: S) -> Self {
+        teisync_storage::set_retry_observer(metrics());
         Self(store)
     }
 
@@ -63,12 +71,28 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
         timed("device_seqs", self.0.device_seqs(devices)).await
     }
 
+    async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
+        timed("authors", self.0.authors(devices)).await
+    }
+
+    async fn device_account(&mut self, device: DeviceId) -> Result<Option<AccountId>, StoreError> {
+        timed("device_account", self.0.device_account(device)).await
+    }
+
     async fn series_deleted(&mut self, series: &[SeriesKey]) -> Result<Vec<SeriesKey>, StoreError> {
         timed("series_deleted", self.0.series_deleted(series)).await
     }
 
+    async fn expired(&mut self, records: &[RecordKey]) -> Result<Vec<RecordKey>, StoreError> {
+        timed("expired", self.0.expired(records)).await
+    }
+
     async fn limits(&mut self) -> Result<SpaceLimits, StoreError> {
         timed("limits", self.0.limits()).await
+    }
+
+    async fn account_limits(&mut self) -> Result<Option<AccountHold>, StoreError> {
+        timed("write_account_limits", self.0.account_limits()).await
     }
 
     async fn live_records(&mut self, coll: CollectionId) -> Result<u64, StoreError> {
@@ -117,8 +141,8 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("space", self.0.space(t, s)).await
     }
 
-    async fn set_space_status(&self, t: TenantId, s: SpaceId, status: SpaceStatus) -> Result<(), StoreError> {
-        timed("set_space_status", self.0.set_space_status(t, s, status)).await
+    async fn update_space(&self, t: TenantId, s: SpaceId, update: SpaceUpdate) -> Result<SpaceInfo, StoreError> {
+        timed("update_space", self.0.update_space(t, s, update)).await
     }
 
     async fn begin_write(&self, t: TenantId, s: SpaceId) -> Result<Self::Write<'_>, StoreError> {
@@ -167,6 +191,33 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("records_scan", self.0.records_scan(coll, after, limit)).await
     }
 
+    async fn search_index(&self, t: TenantId, s: SpaceId, rows: &[(SearchUpsert, Seq)]) -> Result<(), StoreError> {
+        timed("search_index", self.0.search_index(t, s, rows)).await
+    }
+
+    async fn search(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> Result<Vec<RecordId>, StoreError> {
+        timed("search", self.0.search(t, s, coll, terms, limit)).await
+    }
+
+    async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {
+        timed("search_built", self.0.search_built()).await
+    }
+
+    async fn search_mark(&self, coll: CollectionId, spec: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        timed("search_mark", self.0.search_mark(coll, spec, now_ms)).await
+    }
+
+    async fn search_forget(&self, coll: CollectionId) -> Result<u64, StoreError> {
+        timed("search_forget", self.0.search_forget(coll)).await
+    }
+
     async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
         timed("rules_built", self.0.rules_built()).await
     }
@@ -185,6 +236,30 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_spaces(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceId, Member)>, StoreError> {
         timed("account_spaces", self.0.account_spaces(t, a)).await
+    }
+
+    async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
+        timed("expired_members", self.0.expired_members(now_ms, limit)).await
+    }
+
+    async fn member_expiries(&self, t: TenantId, s: SpaceId) -> Result<Vec<(AccountId, i64)>, StoreError> {
+        timed("member_expiries", self.0.member_expiries(t, s)).await
+    }
+
+    async fn own_membership(&self, t: TenantId, s: SpaceId, a: AccountId) -> Result<Option<Member>, StoreError> {
+        timed("own_membership", self.0.own_membership(t, s, a)).await
+    }
+
+    async fn space_children(&self, t: TenantId, s: SpaceId) -> Result<Vec<SpaceId>, StoreError> {
+        timed("space_children", self.0.space_children(t, s)).await
+    }
+
+    async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
+        timed("account_space_infos", self.0.account_space_infos(t, a)).await
+    }
+
+    async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
+        timed("known_changes", self.0.known_changes(t, s, ids)).await
     }
 
     async fn account_space_count(
@@ -267,6 +342,44 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("invite_delete", self.0.invite_delete(t, s, id)).await
     }
 
+    async fn share_create(
+        &self,
+        t: TenantId,
+        l: ShareLink,
+        body: Vec<u8>,
+        max: u32,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        timed("share_create", self.0.share_create(t, l, body, max, now)).await
+    }
+
+    async fn share(&self, t: TenantId, id: [u8; 16], now: i64) -> Result<Option<ShareLink>, StoreError> {
+        timed("share", self.0.share(t, id, now)).await
+    }
+
+    async fn shares(&self, t: TenantId, s: SpaceId, now: i64) -> Result<Vec<ShareLink>, StoreError> {
+        timed("shares", self.0.shares(t, s, now)).await
+    }
+
+    async fn share_open(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        pin: Option<[u8; 32]>,
+        max: u32,
+        now: i64,
+    ) -> Result<ShareOpen, StoreError> {
+        timed("share_open", self.0.share_open(t, id, pin, max, now)).await
+    }
+
+    async fn share_purge(&self, t: TenantId, now: i64, limit: u32) -> Result<u64, StoreError> {
+        timed("share_purge", self.0.share_purge(t, now, limit)).await
+    }
+
+    async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
+        timed("share_delete", self.0.share_delete(t, s, id)).await
+    }
+
     async fn recovery_set(
         &self,
         t: TenantId,
@@ -298,6 +411,60 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("session_end_device", self.0.session_end_device(t, a, d)).await
     }
 
+    async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
+        timed("api_key_create", self.0.api_key_create(k)).await
+    }
+
+    async fn api_key_rotate(
+        &self,
+        t: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<ApiKeyRow>, StoreError> {
+        timed("api_key_rotate", self.0.api_key_rotate(t, old, new, old_ends_ms, now_ms)).await
+    }
+
+    async fn api_key(&self, id: [u8; 16]) -> Result<Option<ApiKeyRow>, StoreError> {
+        timed("api_key", self.0.api_key(id)).await
+    }
+
+    async fn api_keys(&self, t: TenantId, a: Option<AccountId>, limit: u32) -> Result<Vec<ApiKeyRow>, StoreError> {
+        timed("api_keys", self.0.api_keys(t, a, limit)).await
+    }
+
+    async fn api_key_end(&self, t: TenantId, id: [u8; 16], at_ms: i64) -> Result<Option<ApiKeyRow>, StoreError> {
+        timed("api_key_end", self.0.api_key_end(t, id, at_ms)).await
+    }
+
+    async fn support_create(&self, r: SupportRequest) -> Result<(), StoreError> {
+        timed("support_create", self.0.support_create(r)).await
+    }
+
+    async fn support_request(&self, id: [u8; 16]) -> Result<Option<SupportRequest>, StoreError> {
+        timed("support_request", self.0.support_request(id)).await
+    }
+
+    async fn support_requests(
+        &self,
+        t: TenantId,
+        a: Option<AccountId>,
+        limit: u32,
+    ) -> Result<Vec<SupportRequest>, StoreError> {
+        timed("support_requests", self.0.support_requests(t, a, limit)).await
+    }
+
+    async fn support_update(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        change: SupportChange,
+        now_ms: i64,
+    ) -> Result<Option<SupportRequest>, StoreError> {
+        timed("support_update", self.0.support_update(t, id, change, now_ms)).await
+    }
+
     async fn session_revoke(&self, t: TenantId, token: [u8; 32]) -> Result<bool, StoreError> {
         timed("session_revoke", self.0.session_revoke(t, token)).await
     }
@@ -324,6 +491,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("recovery_list", self.0.recovery_list(t, a, prefix)).await
     }
 
+    async fn identity_repin(&self, t: TenantId, a: AccountId, repin: NewIdentity) -> Result<IdentityRepin, StoreError> {
+        timed("identity_repin", self.0.identity_repin(t, a, repin)).await
+    }
+
+    async fn identity_changes(&self, t: TenantId, a: AccountId) -> Result<Vec<StoredIdentityChange>, StoreError> {
+        timed("identity_changes", self.0.identity_changes(t, a)).await
+    }
+
     async fn recovery_delete(&self, t: TenantId, a: AccountId, method: &str) -> Result<bool, StoreError> {
         timed("recovery_delete", self.0.recovery_delete(t, a, method)).await
     }
@@ -340,9 +515,21 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         size: u64,
         a: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
-        timed("blob_attach", self.0.blob_attach(t, s, blob, size, a, now_ms, events)).await
+        timed("blob_attach", self.0.blob_attach(t, s, blob, size, a, now_ms, expires_ms, events)).await
+    }
+
+    async fn blob_expire(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("blob_expire", self.0.blob_expire(t, s, blob, now_ms, events)).await
     }
 
     async fn blob_release(
@@ -396,12 +583,149 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("set_account_file_quota", self.0.set_account_file_quota(t, a, bytes)).await
     }
 
+    async fn push_target_put(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        p: &PushTarget,
+        max_per_device: u32,
+    ) -> Result<bool, StoreError> {
+        timed("push_target_put", self.0.push_target_put(t, a, p, max_per_device)).await
+    }
+
+    async fn push_target_delete(&self, t: TenantId, a: AccountId, d: DeviceId, id: &str) -> Result<bool, StoreError> {
+        timed("push_target_delete", self.0.push_target_delete(t, a, d, id)).await
+    }
+
+    async fn push_targets(&self, t: TenantId, a: AccountId) -> Result<Vec<PushTarget>, StoreError> {
+        timed("push_targets", self.0.push_targets(t, a)).await
+    }
+
+    async fn notify_enqueue(&self, t: TenantId, payload: Vec<u8>, now_ms: i64) -> Result<u64, StoreError> {
+        timed("notify_enqueue", self.0.notify_enqueue(t, payload, now_ms)).await
+    }
+
+    async fn notify_lease(&self, now_ms: i64, lease_ms: i64, limit: u32) -> Result<Vec<NotifyJob>, StoreError> {
+        timed("notify_lease", self.0.notify_lease(now_ms, lease_ms, limit)).await
+    }
+
+    async fn notify_finish(
+        &self,
+        id: u64,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("notify_finish", self.0.notify_finish(id, tenant, space, events)).await
+    }
+
+    async fn notify_retry(
+        &self,
+        id: u64,
+        due_ms: i64,
+        payload: Vec<u8>,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        timed("notify_retry", self.0.notify_retry(id, due_ms, payload, tenant, space, events)).await
+    }
+
+    async fn scheduled_put(&self, s: &ScheduledNotify, max_per_account: u32) -> Result<bool, StoreError> {
+        timed("scheduled_put", self.0.scheduled_put(s, max_per_account)).await
+    }
+
+    async fn scheduled_get(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+    ) -> Result<Option<ScheduledNotify>, StoreError> {
+        timed("scheduled_get", self.0.scheduled_get(t, a, name)).await
+    }
+
+    async fn scheduled_list(&self, t: TenantId, a: AccountId) -> Result<Vec<ScheduledNotify>, StoreError> {
+        timed("scheduled_list", self.0.scheduled_list(t, a)).await
+    }
+
+    async fn scheduled_extend(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("scheduled_extend", self.0.scheduled_extend(t, a, name, generation, due_ms)).await
+    }
+
+    async fn scheduled_heard(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        space: SpaceId,
+        channel: &str,
+        heard_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        timed("scheduled_heard", self.0.scheduled_heard(t, a, space, channel, heard_ms)).await
+    }
+
+    async fn scheduled_cancel(&self, t: TenantId, a: AccountId, name: &str) -> Result<bool, StoreError> {
+        timed("scheduled_cancel", self.0.scheduled_cancel(t, a, name)).await
+    }
+
+    async fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<ScheduledNotify>, StoreError> {
+        timed("scheduled_lease", self.0.scheduled_lease(now_ms, lease_ms, limit)).await
+    }
+
+    async fn scheduled_fire(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("scheduled_fire", self.0.scheduled_fire(t, a, name, generation, notify, now_ms)).await
+    }
+
     async fn space_limits(&self, t: TenantId, s: SpaceId) -> Result<SpaceLimits, StoreError> {
         timed("space_limits", self.0.space_limits(t, s)).await
     }
 
     async fn set_space_limits(&self, t: TenantId, s: SpaceId, limits: &SpaceLimits) -> Result<(), StoreError> {
         timed("set_space_limits", self.0.set_space_limits(t, s, limits)).await
+    }
+
+    async fn account_limits(&self, t: TenantId, a: AccountId) -> Result<AccountLimits, StoreError> {
+        timed("account_limits", self.0.account_limits(t, a)).await
+    }
+
+    async fn set_account_limits(&self, t: TenantId, a: AccountId, limits: &AccountLimits) -> Result<(), StoreError> {
+        timed("set_account_limits", self.0.set_account_limits(t, a, limits)).await
+    }
+
+    async fn account_usage(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        timed("account_usage", self.0.account_usage(t, a)).await
+    }
+
+    async fn account_usage_rebuild(&self, t: TenantId, a: AccountId) -> Result<AccountUsage, StoreError> {
+        timed("account_usage_rebuild", self.0.account_usage_rebuild(t, a)).await
+    }
+
+    async fn set_space_account(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        account: Option<AccountId>,
+    ) -> Result<Option<AccountId>, StoreError> {
+        timed("set_space_account", self.0.set_space_account(t, s, account)).await
     }
 
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {
@@ -448,6 +772,25 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("device_key", self.0.device_key(t, a, d)).await
     }
 
+    async fn space_authors(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        timed("space_authors", self.0.space_authors(t, s, after, limit)).await
+    }
+
+    async fn space_authors_of(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        devices: &[DeviceId],
+    ) -> Result<Vec<SpaceAuthor>, StoreError> {
+        timed("space_authors_of", self.0.space_authors_of(t, s, devices)).await
+    }
+
     async fn account_devices(&self, t: TenantId, a: AccountId) -> Result<Vec<AccountDevice>, StoreError> {
         timed("account_devices", self.0.account_devices(t, a)).await
     }
@@ -486,6 +829,37 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("account_card_set", self.0.account_card_set(t, a, identity, card)).await
     }
 
+    async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
+        timed("account_identity", self.0.account_identity(t, a)).await
+    }
+
+    async fn ask_create(&self, t: TenantId, ask: ContactAsk, max_open: u32, now_ms: i64) -> Result<bool, StoreError> {
+        timed("ask_create", self.0.ask_create(t, ask, max_open, now_ms)).await
+    }
+
+    async fn asks(&self, t: TenantId, a: AccountId, now_ms: i64) -> Result<Vec<ContactAsk>, StoreError> {
+        timed("asks", self.0.asks(t, a, now_ms)).await
+    }
+
+    async fn ask(&self, t: TenantId, id: [u8; 16], now_ms: i64) -> Result<Option<ContactAsk>, StoreError> {
+        timed("ask", self.0.ask(t, id, now_ms)).await
+    }
+
+    async fn ask_step(
+        &self,
+        t: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        timed("ask_step", self.0.ask_step(t, id, step, value, now_ms)).await
+    }
+
+    async fn ask_delete(&self, t: TenantId, id: [u8; 16]) -> Result<bool, StoreError> {
+        timed("ask_delete", self.0.ask_delete(t, id)).await
+    }
+
     async fn account_card(&self, t: TenantId, a: AccountId) -> Result<Option<Vec<u8>>, StoreError> {
         timed("account_card", self.0.account_card(t, a)).await
     }
@@ -520,6 +894,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn membership_log(&self, t: TenantId, s: SpaceId) -> Result<Vec<Vec<u8>>, StoreError> {
         timed("membership_log", self.0.membership_log(t, s)).await
+    }
+
+    async fn key_event_last(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        epoch: Option<u32>,
+    ) -> Result<Option<StoredKeyEvent>, StoreError> {
+        timed("key_event_last", self.0.key_event_last(t, s, kind, epoch)).await
     }
 
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
@@ -559,6 +943,26 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn purge_trash(&self, t: TenantId, before: Hlc) -> Result<u64, StoreError> {
         timed("purge_trash", self.0.purge_trash(t, before)).await
+    }
+
+    async fn field_key_put(&self, name: FieldKeyName, wrapped: Vec<u8>, now_ms: i64) -> Result<bool, StoreError> {
+        timed("field_key_put", self.0.field_key_put(name, wrapped, now_ms)).await
+    }
+
+    async fn field_keys(&self, t: TenantId, scope: FieldKeyScope) -> Result<Vec<StoredFieldKey>, StoreError> {
+        timed("field_keys", self.0.field_keys(t, scope)).await
+    }
+
+    async fn field_keys_shred(&self, t: TenantId, scope: FieldKeyScope, now_ms: i64) -> Result<Vec<u32>, StoreError> {
+        timed("field_keys_shred", self.0.field_keys_shred(t, scope, now_ms)).await
+    }
+
+    async fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> Result<Vec<FieldKeyName>, StoreError> {
+        timed("field_keys_shredded", self.0.field_keys_shredded(after, limit)).await
     }
 
     async fn audit_append(&self, entry: AuditEntry) -> Result<u64, StoreError> {
@@ -624,6 +1028,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("outbox_requeue", self.0.outbox_requeue(feed, now_ms)).await
     }
 
+    async fn outbox_redo(&self, feed: &FeedId, pick: &OutboxPick, now_ms: i64) -> Result<Vec<OutboxPos>, StoreError> {
+        timed("outbox_redo", self.0.outbox_redo(feed, pick, now_ms)).await
+    }
+
+    async fn outbox_discard(&self, feed: &FeedId, events: Option<&[OutboxPos]>) -> Result<u64, StoreError> {
+        timed("outbox_discard", self.0.outbox_discard(feed, events)).await
+    }
+
     async fn outbox_purge(
         &self,
         feed: &FeedId,
@@ -634,8 +1046,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("outbox_purge", self.0.outbox_purge(feed, delivered_before_ms, dead_before_ms, limit)).await
     }
 
+    async fn notify_stats(&self) -> Result<NotifyStats, StoreError> {
+        timed("notify_stats", self.0.notify_stats()).await
+    }
+
     async fn outbox_stats(&self) -> Result<Vec<FeedStats>, StoreError> {
         timed("outbox_stats", self.0.outbox_stats()).await
+    }
+
+    async fn storage_size(&self) -> Result<StorageSize, StoreError> {
+        timed("storage_size", self.0.storage_size()).await
     }
 
     async fn series_chunks(
@@ -655,5 +1075,39 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError> {
         timed("prune", self.0.prune(t, s, before)).await
+    }
+
+    async fn trash_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> Result<Vec<RecordRow>, StoreError> {
+        timed("trash_page", self.0.trash_page(t, s, coll, after, limit)).await
+    }
+
+    async fn trash_expire(&self, t: TenantId, s: SpaceId, records: &[(RecordKey, Seq)]) -> Result<u64, StoreError> {
+        timed("trash_expire", self.0.trash_expire(t, s, records)).await
+    }
+
+    async fn kv_expire(&self, t: TenantId, s: SpaceId, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        timed("kv_expire", self.0.kv_expire(t, s, now_ms, limit)).await
+    }
+
+    async fn kv_page(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        after: Option<[u8; 16]>,
+        limit: Limit,
+    ) -> Result<KvPage, StoreError> {
+        timed("kv_page", self.0.kv_page(t, s, coll, after, limit)).await
+    }
+
+    async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {
+        timed("kv_reindex", self.0.kv_reindex(t, s, found)).await
     }
 }

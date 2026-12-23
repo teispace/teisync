@@ -1,0 +1,12 @@
+# Auth0: access tokens for an API (Applications > APIs). Copy this entry into teisync.toml and replace the
+# placeholders. Tested against a mock issuer of this shape (server/bin/src/config/issuer_examples.rs).
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"      # your teisync tenant id
+issuer = "https://example-tenant.eu.auth0.com/"   # Auth0's `iss` ends with a slash; a custom domain works the same
+audiences = ["https://sync.example.com"]          # the API's Identifier
+jwks_url = "https://example-tenant.eu.auth0.com/.well-known/jwks.json"
+# or: discovery = true   (reads jwks_uri from {issuer}.well-known/openid-configuration)
+algorithms = ["RS256"]          # the API's signing algorithm (PS256 when set so)
+require_kid = true
+token_types = ["at+jwt"]        # with the API's token profile set to "RFC 9068"; leave out for the "Auth0" profile
+roles_claim = "https://example.com/roles"   # a namespaced claim an Action adds (RBAC roles); optional

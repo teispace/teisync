@@ -11,12 +11,13 @@ use teisync_merge::{Op, Record};
 use crate::seal::Envelope;
 
 /// A place in a space's bootstrap snapshot, which runs collection by collection in id order and by record id
-/// within each: the next record is after `after` in `coll` (`None`: the collection's first).
+/// within each (by key digest in a kv collection that keeps only its latest entries): the next record or key is
+/// after `after` in `coll` (`None`: the collection's first).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SnapshotPos {
     /// The collection.
     pub coll: CollectionId,
-    /// The last record sent in it.
+    /// The last record sent in it (in a latest kv collection, the last key's 16-byte digest).
     pub after: Option<RecordId>,
 }
 
@@ -154,6 +155,26 @@ pub enum Outgoing {
         payload: Vec<u8>,
         /// How long receivers keep it; 0 asks for the channel's own.
         ttl_ms: u32,
+        /// Rising per device and channel, so receivers drop late messages; 0 for no order.
+        seq: u64,
+        /// Copies sealed for the share links that follow the channel (#173): `(link id, sealed copy)`, each relayed
+        /// only to that link's followers.
+        links: Vec<([u8; 16], Vec<u8>)>,
+    },
+    /// This device shows an ephemeral channel (a map that is open): devices sending on it learn someone watches.
+    /// Held while the connection lasts, until [`Outgoing::Unwatch`].
+    Watch {
+        /// The space.
+        space: SpaceId,
+        /// The channel, as declared in the schema.
+        channel: String,
+    },
+    /// This device no longer shows the channel.
+    Unwatch {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
     },
     /// Subscribes to a named stream (design §6.3), such as a ranked feed.
     Subscribe {
@@ -178,6 +199,18 @@ pub enum Outgoing {
         id: u64,
     },
 }
+
+/// The subscription parameter that asks a stream for a page after the first (design §6.4, queries): the bytes of
+/// the previous page's [`Incoming::Window::next_cursor`]. Each page is a subscription of its own, kept on the device
+/// as a window. Parameters whose names start with `@` are the protocol's, never an app's.
+pub const CURSOR_PARAM: &str = "@cursor";
+/// The subscription parameter that pages a stream: at most this many records a page (an `i64`, 1 to
+/// [`MAX_PAGE`]).
+pub const LIMIT_PARAM: &str = "@limit";
+/// The most records a page of a stream holds.
+pub const MAX_PAGE: u32 = 1000;
+/// A page's size when a subscription pages without saying how many.
+pub const DEFAULT_PAGE: u32 = 50;
 
 /// Server to client.
 #[derive(Clone, PartialEq, Debug)]
@@ -258,6 +291,22 @@ pub enum Incoming {
         payload: Vec<u8>,
         /// How long to keep it.
         ttl_ms: u32,
+        /// The sender's order: drop it when not above the last kept from that device (0: no order).
+        seq: u64,
+    },
+    /// How many other devices watch a channel this device sends on. On the wire an ephemeral message with the
+    /// receiving device's own id and no payload, so a device that doesn't know it drops it as its own.
+    Watchers {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+        /// The receiving device.
+        device: DeviceId,
+        /// The receiving account.
+        account: AccountId,
+        /// How many other devices watch it.
+        watchers: u32,
     },
     /// A subscription failed (a stream that doesn't exist, or no access).
     StreamError {
@@ -284,6 +333,9 @@ pub enum Incoming {
         /// device whose own sum differs holds a stale or missing record (a filter's false positive) and asks again
         /// with exact fingerprints.
         checksum: u64,
+        /// A query stream's next page (design §6.4): the `cursor` parameter that subscribes to it. Empty: no more
+        /// pages, or a stream that isn't paged.
+        next_cursor: Vec<u8>,
     },
     /// A page of one bucket of a sync-rule stream (design §6.3): records that are in it now, with their state,
     /// and records that left it since `after`, which the device drops unless something else holds them.
@@ -311,7 +363,9 @@ pub enum Incoming {
     /// A page of a space's bootstrap snapshot (design §6.5): the answer to a pull from below the space's floor,
     /// whose changes were dropped past the history window. Records are their merged state (tombstones included)
     /// at `upto` or later. The device applies them under its outbox (nothing pending is lost), and after the last
-    /// page drops the records it holds that the snapshot didn't name, then pulls the log after `upto`.
+    /// page drops the records it holds that the snapshot didn't name, then pulls the log after `upto`. kv entries of
+    /// collections that keep only their latest entries come as the change each key keeps (`kv`), merged the same way;
+    /// after the last page the device drops the entries of those collections that no page named.
     Snapshot {
         /// The space.
         space: SpaceId,
@@ -323,6 +377,8 @@ pub enum Incoming {
         next: SnapshotPos,
         /// The records.
         records: Vec<Record>,
+        /// The change each key of a latest kv collection keeps, with its seq (sealed in private spaces).
+        kv: Vec<(Seq, Envelope)>,
         /// More pages follow: ask with [`Outgoing::PullSnapshot`].
         more: bool,
     },

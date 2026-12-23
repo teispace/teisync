@@ -334,6 +334,9 @@ pub enum SyncMode {
     Rules,
 }
 
+/// The roles that write a space whose kind doesn't say: admin (1) and writer (2).
+pub const DEFAULT_WRITE_ROLES: &[u16] = &[1, 2];
+
 /// A space kind's declaration.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SpaceKind {
@@ -341,6 +344,32 @@ pub struct SpaceKind {
     pub name: String,
     /// How its spaces sync.
     pub sync: SyncMode,
+    /// The member roles that may write its spaces, sorted (default [`DEFAULT_WRITE_ROLES`]). In private spaces
+    /// the server refuses changes from other roles, and members' devices refuse a sealed change whose author's
+    /// account didn't hold one of these roles in the change's key epoch or later (design §7.3).
+    pub write_roles: Vec<u16>,
+    /// Where its members come from (`members = "external"`: only from the app's identity service, through the admin
+    /// API's membership feed).
+    pub members: MembershipSource,
+    /// The app's own roles its members may hold, by name: ids from 4 (1-3 are admin, writer and reader in every
+    /// kind). Empty: only 1-3 ([`crate::permits`]).
+    pub roles: BTreeMap<String, u16>,
+    /// The oldest schema version whose rules its spaces take (`min_rules`; 0: any). Private spaces carry it in their
+    /// signed rules policy (design §7.3): older schemas neither seal nor open there, and the server holds back
+    /// their sealed changes. At most the schema's `version`.
+    pub min_rules: u32,
+}
+
+/// Where a space kind's members come from (design §14.1 G9).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub enum MembershipSource {
+    /// The admin API, members' requests and invitations, and private spaces' signed logs (the default).
+    #[default]
+    Members,
+    /// Only an external authority (an organisation's identity service), through the ordered membership feed. Other
+    /// changes to its members are refused. Readable and server spaces only.
+    External,
 }
 
 #[cfg(test)]

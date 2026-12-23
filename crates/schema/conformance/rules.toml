@@ -1,0 +1,302 @@
+# Rule cases (design §14.1 Rules), run by the server (`server/core/tests/rules_conformance.rs`) and by devices
+# (the same test, through the device store's own check before a push, and `crates/client` for sealed changes).
+#
+# Each case is one change: `ops` made by a member holding `role` in a readable space of `kind`. `expect` is `ok`
+# (taken) or `forbidden` (refused, the whole change). Records are named; each test gives a name one id.
+# Ops: create (fields: the names given a value; existing = true: the record is there already), set (value: text or
+# an integer), add (a counter; delta), delete, restore, append, kv_put, kv_del. A record an op changes is there
+# before the change. Collections may have expressions (`create_if`, `update_if`, `delete_if`, design §14.1 Rules).
+#
+# `sealed` (default `ok`) is what a server answers for the same change sealed in a private space whose rules policy
+# an admin signed (design §7.3): it sees the author's role and the first op's collection, blinded under the epoch,
+# and refuses a role the policy doesn't list for that collection (or one outside `write_roles`). It never refuses
+# what devices take; what it lets through, members' devices refuse (`expect`).
+
+schema = '''
+version = 1
+
+[spaces.workshop]                       # a bike workshop: mechanics service bikes, learners help
+write_roles = ["admin", "mechanic", "learner"]
+[spaces.workshop.roles]
+mechanic = 4
+learner = 5
+
+[spaces.notes]                          # no table: admin and writer write everything
+
+[collections.service]                   # signed service entries: mechanics append them, nobody changes them
+id = 1
+access = { create = ["mechanic"], update = [], delete = [], create_if = "has(new.signature) && size(new.work) > 0" }
+[collections.service.fields]
+bike      = { tag = 1, type = "uuid" }
+work      = { tag = 2, type = "text" }
+signature = { tag = 3, type = "bytes" }
+
+[collections.bike]
+id = 2
+[collections.bike.access]
+create = ["admin", "mechanic"]
+delete = ["admin"]
+update_if = "('km' in changed ? new.km > 0 : true) && (has(new.name) ? size(new.name) <= 20 : true)"
+[collections.bike.access.groups.limits] # only admins set or change limits
+fields = ["max_speed"]
+create = ["admin"]
+update = ["admin"]
+[collections.bike.fields]
+name      = { tag = 1, type = "text" }
+max_speed = { tag = 2, type = "i64" }
+km        = { tag = 3, type = "i64", merge = "counter" }
+
+[collections.note]                      # no table: every writing role does everything
+id = 3
+[collections.note.fields]
+title = { tag = 1, type = "text" }
+
+[collections.log]
+id = 4
+kind = "append"
+access = { create = ["admin", "mechanic"] }
+
+[collections.prefs]
+id = 5
+kind = "kv"
+access = { update = ["admin"], delete = ["admin"] }
+'''
+
+[[case]]
+name = "a mechanic appends a service entry"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "create", coll = "service", rec = "s1", fields = ["bike", "work", "signature"] }]
+expect = "ok"
+
+[[case]]
+name = "a learner can't append a service entry"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "create", coll = "service", rec = "s1", fields = ["work"] }]
+expect = "forbidden"
+sealed = "forbidden"
+
+[[case]]
+name = "even an admin can't append a service entry"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "create", coll = "service", rec = "s1", fields = ["work"] }]
+expect = "forbidden"
+sealed = "forbidden"
+
+[[case]]
+name = "an unsigned service entry is refused by its expression"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "create", coll = "service", rec = "s1", fields = ["bike", "work"] }]
+expect = "forbidden"
+
+[[case]]
+name = "a service entry is never changed"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "set", coll = "service", rec = "s0", field = "work" }]
+expect = "forbidden"
+
+[[case]]
+name = "creating an entry that is there writes over it: an update"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "create", coll = "service", rec = "s0", fields = ["work"], existing = true }]
+expect = "forbidden"
+
+[[case]]
+name = "a service entry is never deleted"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "delete", coll = "service", rec = "s0" }]
+expect = "forbidden"
+sealed = "forbidden"
+
+[[case]]
+name = "a learner renames a bike"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "name" }]
+expect = "ok"
+
+[[case]]
+name = "a learner can't edit limits"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "max_speed" }]
+expect = "forbidden"
+
+[[case]]
+name = "a mechanic can't edit limits either"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "max_speed" }]
+expect = "forbidden"
+
+[[case]]
+name = "an admin edits limits"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "max_speed" }]
+expect = "ok"
+
+[[case]]
+name = "a learner adds to a counter outside the group"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "add", coll = "bike", rec = "b0", field = "km" }]
+expect = "ok"
+
+[[case]]
+name = "the odometer only goes up"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "add", coll = "bike", rec = "b0", field = "km", delta = -5 }]
+expect = "forbidden"
+
+[[case]]
+name = "a name of up to 20 characters"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "name", value = "exactly twenty chars" }]
+expect = "ok"
+
+[[case]]
+name = "a longer name is refused by the expression"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "name", value = "a name that is too long" }]
+expect = "forbidden"
+
+[[case]]
+name = "an admin is held to the expression too"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "set", coll = "bike", rec = "b0", field = "max_speed", value = 25 }, { op = "add", coll = "bike", rec = "b0", field = "km", delta = 0 }]
+expect = "forbidden"
+
+[[case]]
+name = "a mechanic creates a bike without limits"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "create", coll = "bike", rec = "b1", fields = ["name"] }]
+expect = "ok"
+
+[[case]]
+name = "a mechanic can't create a bike with limits"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "create", coll = "bike", rec = "b1", fields = ["name", "max_speed"] }]
+expect = "forbidden"
+
+[[case]]
+name = "an admin creates a bike with limits"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "create", coll = "bike", rec = "b1", fields = ["name", "max_speed"] }]
+expect = "ok"
+
+[[case]]
+name = "a learner can't create a bike"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "create", coll = "bike", rec = "b1", fields = ["name"] }]
+expect = "forbidden"
+
+[[case]]
+name = "a mechanic can't delete a bike"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "delete", coll = "bike", rec = "b0" }]
+expect = "forbidden"
+
+[[case]]
+name = "an admin deletes a bike"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "delete", coll = "bike", rec = "b0" }]
+expect = "ok"
+
+[[case]]
+name = "restoring takes the delete right"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "restore", coll = "bike", rec = "b0" }]
+expect = "forbidden"
+
+[[case]]
+name = "one refused op refuses the whole change"
+kind = "workshop"
+role = "learner"
+ops = [
+    { op = "set", coll = "bike", rec = "b0", field = "name" },
+    { op = "set", coll = "bike", rec = "b0", field = "max_speed" },
+]
+expect = "forbidden"
+
+[[case]]
+name = "a learner writes a note: no table, every writing role"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "create", coll = "note", rec = "n1", fields = ["title"] }]
+expect = "ok"
+
+[[case]]
+name = "a writer doesn't write a workshop: write_roles is the gate"
+kind = "workshop"
+role = "writer"
+ops = [{ op = "create", coll = "note", rec = "n1", fields = ["title"] }]
+expect = "forbidden"
+sealed = "forbidden"
+
+[[case]]
+name = "a writer writes a notes space"
+kind = "notes"
+role = "writer"
+ops = [{ op = "set", coll = "note", rec = "n0", field = "title" }]
+expect = "ok"
+
+[[case]]
+name = "a reader writes nothing"
+kind = "notes"
+role = "reader"
+ops = [{ op = "set", coll = "note", rec = "n0", field = "title" }]
+expect = "forbidden"
+sealed = "forbidden"
+
+[[case]]
+name = "a mechanic appends to the log"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "append", coll = "log", rec = "l1" }]
+expect = "ok"
+
+[[case]]
+name = "a learner can't append to the log"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "append", coll = "log", rec = "l1" }]
+expect = "forbidden"
+
+[[case]]
+name = "a kv put is an update"
+kind = "workshop"
+role = "learner"
+ops = [{ op = "kv_put", coll = "prefs", key = "theme" }]
+expect = "forbidden"
+
+[[case]]
+name = "an admin puts a kv entry"
+kind = "workshop"
+role = "admin"
+ops = [{ op = "kv_put", coll = "prefs", key = "theme" }]
+expect = "ok"
+
+[[case]]
+name = "a kv delete is a delete"
+kind = "workshop"
+role = "mechanic"
+ops = [{ op = "kv_del", coll = "prefs", key = "theme" }]
+expect = "forbidden"

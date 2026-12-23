@@ -255,7 +255,114 @@ public object ChangesItemKt {
     public fun clearLagged() {
       _builder.clearLagged()
     }
-  }
+
+    /**
+     * An uninstantiable, behaviorless type to represent the field in
+     * generics.
+     */
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    public class LeftSpacesProxy private constructor() : com.google.protobuf.kotlin.DslProxy()
+    /**
+     * ```
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes left_spaces = 4;`
+     */
+     public val leftSpaces: com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>
+      @kotlin.jvm.JvmSynthetic
+  get() = com.google.protobuf.kotlin.DslList(
+        _builder.leftSpacesList
+      )
+    /**
+     * ```
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes left_spaces = 4;`
+     * @param value The leftSpaces to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("addLeftSpaces")
+    public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>.add(value: com.google.protobuf.ByteString) {
+      _builder.addLeftSpaces(value)
+    }/**
+     * ```
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes left_spaces = 4;`
+     * @param value The leftSpaces to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("plusAssignLeftSpaces")
+    @Suppress("NOTHING_TO_INLINE")
+    public inline operator fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>.plusAssign(value: com.google.protobuf.ByteString) {
+      add(value)
+    }/**
+     * ```
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes left_spaces = 4;`
+     * @param values The leftSpaces to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("addAllLeftSpaces")
+    public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>.addAll(values: kotlin.collections.Iterable<com.google.protobuf.ByteString>) {
+      _builder.addAllLeftSpaces(values)
+    }/**
+     * ```
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes left_spaces = 4;`
+     * @param values The leftSpaces to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("plusAssignAllLeftSpaces")
+    @Suppress("NOTHING_TO_INLINE")
+    public inline operator fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>.plusAssign(values: kotlin.collections.Iterable<com.google.protobuf.ByteString>) {
+      addAll(values)
+    }/**
+     * ```
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes left_spaces = 4;`
+     * @param index The index to set the value at.
+     * @param value The leftSpaces to set.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("setLeftSpaces")
+    public operator fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>.set(index: kotlin.Int, value: com.google.protobuf.ByteString) {
+      _builder.setLeftSpaces(index, value)
+    }/**
+     * ```
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes left_spaces = 4;`
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("clearLeftSpaces")
+    public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>.clear() {
+      _builder.clearLeftSpaces()
+    }}
 }
 public inline fun com.teispace.teisync.proto.client.v1.ChangesItem.copy(block: `com.teispace.teisync.proto.client.v1`.ChangesItemKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.ChangesItem =
   `com.teispace.teisync.proto.client.v1`.ChangesItemKt.Dsl._create(this.toBuilder()).apply { block() }._build()

@@ -1,0 +1,122 @@
+# Alert rules for teisync. Thresholds are starting points: tune them to your traffic.
+groups:
+  - name: teisync
+    rules:
+      - alert: TeisyncDown
+        expr: up{job="teisync"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "teisync node {{ $labels.instance }} is not being scraped"
+
+      - alert: TeisyncSyncLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le, op) (rate(teisync_request_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Sync {{ $labels.op }} p95 above 1 s"
+
+      - alert: TeisyncSyncErrorsHigh
+        expr: |
+          sum(rate(teisync_requests_total{outcome="error"}[5m]))
+            / clamp_min(sum(rate(teisync_requests_total[5m])), 1e-9) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 5% of sync requests fail"
+
+      - alert: TeisyncHttp5xx
+        expr: sum(rate(teisync_http_requests_total{status=~"5.."}[5m])) > 1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "teisync returns server errors"
+
+      - alert: TeisyncStorageErrors
+        expr: sum by (op, kind) (rate(teisync_storage_errors_total{kind=~"io|internal|corrupt"}[5m])) > 0.1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Storage {{ $labels.op }} fails ({{ $labels.kind }})"
+
+      - alert: TeisyncStorageSlow
+        expr: histogram_quantile(0.95, sum by (le, op) (rate(teisync_storage_seconds_bucket[5m]))) > 0.5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Storage {{ $labels.op }} p95 above 500 ms"
+
+      - alert: TeisyncEventBacklog
+        expr: max by (feed) (teisync_events_oldest_pending_seconds) > 600
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Events for feed {{ $labels.feed }} wait more than 10 minutes"
+
+      - alert: TeisyncDeadLetters
+        expr: sum by (feed) (increase(teisync_events_dead_lettered_total[15m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Feed {{ $labels.feed }} gave up on events (dead letters)"
+
+      - alert: TeisyncRetentionFailing
+        expr: sum(increase(teisync_retention_passes_total{outcome="error"}[1h])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A retention pass failed in the last hour"
+
+      - alert: TeisyncBusLag
+        expr: sum(rate(teisync_bus_lagged_total[5m])) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Bus deliveries are lost to lag: devices catch up from the log, slower"
+
+      # With retention on, a change log settles at about the history window's worth of writes; doubling in a week
+      # past 1 GB means writes grew, or retention isn't keeping up (see TeisyncRetentionFailing).
+      - alert: TeisyncChangeLogGrowing
+        expr: |
+          max(teisync_storage_table_bytes{table="changes"}) > 1e9
+            and max(teisync_storage_table_bytes{table="changes"})
+              > 2 * max(teisync_storage_table_bytes{table="changes"} offset 7d)
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "The change log doubled in a week, past 1 GB"
+
+      # Push notifications (only with [notify] on). A give-up means a member didn't hear about something.
+      - alert: TeisyncPushesGivenUp
+        expr: sum by (sender) (increase(teisync_notify_given_up_total[15m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Pushes through {{ $labels.sender }} were given up on after every attempt"
+
+      # Failed or to be retried, out of at least 20 attempts in 15 minutes; sender "none" means a target's platform
+      # has no sender configured.
+      - alert: TeisyncPushFailuresHigh
+        expr: |
+          sum by (sender) (increase(teisync_notify_pushes_total{outcome=~"failed|retry"}[15m]))
+            / clamp_min(sum by (sender) (increase(teisync_notify_pushes_total[15m])), 1) > 0.2
+          and sum by (sender) (increase(teisync_notify_pushes_total[15m])) >= 20
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 20% of pushes through {{ $labels.sender }} fail"
+
+      # The worker takes a notification when it comes due (queued, or its retry's backoff over); one left past its due
+      # time means the worker is stuck or can't keep up. Its age alone (teisync_notify_oldest_pending_seconds)
+      # also grows while a push is retried, which is normal.
+      - alert: TeisyncNotifyBacklog
+        expr: max(teisync_notify_jobs_overdue_seconds) > 120
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Notifications wait more than 2 minutes past their due time to be sent"
+
+      # Timers fire within poll_ms of their due time; a minute late means dead-man alerts are going out late.
+      - alert: TeisyncScheduledNotifyLate
+        expr: max(teisync_notify_scheduled_overdue_seconds) > 60
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Scheduled notifications (dead-man and check-in alerts) are more than a minute late"

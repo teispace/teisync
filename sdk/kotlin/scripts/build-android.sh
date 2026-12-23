@@ -7,6 +7,16 @@
 #   ABIS="arm64-v8a" scripts/build-android.sh         # one ABI
 #   PROFILE=release scripts/build-android.sh          # faster build, larger library
 #
+# The engine links SQLite3 Multiple Ciphers (teisync-sqlite-sys's `cipher` feature), so a `storeKey` encrypts the
+# store at rest (design §7.5).
+#
+# `cargo rustc --crate-type cdylib`, not `cargo build`: teisync-jni is also an rlib, and cargo skips the profile's
+# LTO for a library that builds an rlib too, so `cargo build` linked the engine without it (#207).
+#
+# C code (SQLite3 Multiple Ciphers, aws-lc, zstd) is compiled without unwind tables: a Rust panic never unwinds
+# through C frames (it aborts at an `extern "C"` boundary), so they only served native crash backtraces through C.
+# zstd is built with only what a device uses (sdk/mobile-cflags.sh, shared with the iOS builds).
+#
 # The NDK is $ANDROID_NDK_HOME, else the newest under $ANDROID_HOME/ndk (or ~/Library/Android/sdk/ndk). Pages are
 # aligned to 16 KB (Android 15+ devices with 16 KB pages; NDK r28 does this by default, r27 needs the flag).
 set -euo pipefail
@@ -45,13 +55,16 @@ done
 # RUSTFLAGS, not CARGO_TARGET_<triple>_RUSTFLAGS: cargo ignores the per-target flags whenever RUSTFLAGS is set (CI
 # sets it). With --target it applies only to the Android artifacts, not to build scripts.
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+# cargo-ndk passes TARGET_CFLAGS on to the NDK's clang for the Android targets (not to build scripts).
+# The mobile C flags (sdk/mobile-cflags.sh) go with them.
+. "$repo/sdk/mobile-cflags.sh"
+export TARGET_CFLAGS="${TARGET_CFLAGS:-} -fno-unwind-tables -fno-asynchronous-unwind-tables $TEISYNC_MOBILE_CFLAGS"
 command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 
 rm -rf "$out"
 # cargo-ndk builds the ABIs one after another (they are heavy).
 cargo ndk --manifest-path "$repo/Cargo.toml" "${args[@]}" --platform "$api" -o "$out" \
-  build -p teisync-jni --lib --profile "$profile"
-# cargo-ndk copies every shared library the build produced (teisync-capi's cdylib too); the shim already links
-# the engine, so only libteisync_jni.so ships.
+  rustc -p teisync-jni --features teisync-sqlite-sys/cipher --lib --crate-type cdylib --profile "$profile"
+# Only libteisync_jni.so ships (the shim links the engine); nothing else belongs in jniLibs.
 find "$out" -name '*.so' ! -name 'libteisync_jni.so' -delete
 echo "built $(cd "$out" && find . -name '*.so' | sort | tr '\n' ' ')($profile, NDK $(basename "$ANDROID_NDK_HOME"))"

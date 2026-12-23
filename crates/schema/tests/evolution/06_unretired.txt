@@ -1,0 +1,20 @@
+# Bringing a retired field back.
+=== old
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, mood = { tag = 2, type = "i64", retired = true } }
+=== new
+version = 2
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, mood = { tag = 2, type = "i64" } }
+=== report
+schema 1 -> 2: 0 breaking, 1 needing care, 0 compatible
+
+needs care [field_unretired] note.mood: no longer retired
+  Values apps on older schemas wrote while it was retired show again.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

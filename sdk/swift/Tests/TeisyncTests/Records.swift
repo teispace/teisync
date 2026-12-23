@@ -22,7 +22,7 @@ public struct Todo: Sendable, Equatable {
     public var votes: Int64?
     /// `done`: bool, merged lww.
     public var done: Bool?
-    /// `raw`: bytes, merged lww.
+    /// `raw`: bytes, merged lww. Deprecated: use "photo" instead; it costs $0.
     public var raw: Foundation.Data?
     /// `project_id`: uuid, merged lww.
     public var projectId: Foundation.Data?
@@ -40,6 +40,12 @@ public struct Todo: Sendable, Equatable {
     public var extra: Teisync.Value?
     /// `grid`: list<list<i64>>, merged lww.
     public var grid: [[Int64]]?
+    /// `estimate`, the old name of `estimate_hours`.
+    @available(*, deprecated, renamed: "estimateHours")
+    public var estimate: Double? {
+        get { estimateHours }
+        set { estimateHours = newValue }
+    }
 
     /// A `todo` row as a record; throws `.invalid` when a field doesn't hold its schema type.
     public init(_ row: Teisync.Row) throws {
@@ -111,6 +117,12 @@ public struct Todo: Sendable, Equatable {
         Teisync.WriteOp.set(Self.collection, id: id, "estimate_hours", value.map { e0 in Teisync.Value.double(e0) } ?? Teisync.Value.null)
     }
 
+    /// Writes `estimate_hours` (nil clears it).
+    @available(*, deprecated, message: "`estimate` is renamed `estimate_hours`")
+    public static func setEstimate(_ id: Foundation.Data, _ value: Double?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "estimate_hours", value.map { e0 in Teisync.Value.double(e0) } ?? Teisync.Value.null)
+    }
+
     /// Adds `delta` (may be negative) to `votes`.
     public static func addVotes(_ id: Foundation.Data, _ delta: Int64) -> Teisync.WriteOp {
         Teisync.WriteOp.add(Self.collection, id: id, "votes", delta)
@@ -122,6 +134,7 @@ public struct Todo: Sendable, Equatable {
     }
 
     /// Writes `raw` (nil clears it).
+    @available(*, deprecated, message: "use \"photo\" instead; it costs $0")
     public static func setRaw(_ id: Foundation.Data, _ value: Foundation.Data?) -> Teisync.WriteOp {
         Teisync.WriteOp.set(Self.collection, id: id, "raw", value.map { e0 in Teisync.Value.bytes(e0) } ?? Teisync.Value.null)
     }
@@ -217,6 +230,12 @@ public struct UserProfile: Sendable, Equatable {
     public var `func`: String?
     /// `val`: i64, merged lww.
     public var val: Int64?
+    /// `default`, the old name of `func`.
+    @available(*, deprecated, renamed: "func")
+    public var `default`: String? {
+        get { `func` }
+        set { `func` = newValue }
+    }
 
     /// A `user_profile` row as a record; throws `.invalid` when a field doesn't hold its schema type.
     public init(_ row: Teisync.Row) throws {
@@ -242,6 +261,12 @@ public struct UserProfile: Sendable, Equatable {
 
     /// Writes `func` (nil clears it).
     public static func setFunc(_ id: Foundation.Data, _ value: String?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "func", value.map { e0 in Teisync.Value.text(e0) } ?? Teisync.Value.null)
+    }
+
+    /// Writes `func` (nil clears it).
+    @available(*, deprecated, message: "`default` is renamed `func`")
+    public static func setDefault(_ id: Foundation.Data, _ value: String?) -> Teisync.WriteOp {
         Teisync.WriteOp.set(Self.collection, id: id, "func", value.map { e0 in Teisync.Value.text(e0) } ?? Teisync.Value.null)
     }
 

@@ -29,7 +29,7 @@ public data class Todo(
     public val votes: Long?,
     /** `done`: bool, merged lww. */
     public val done: Boolean?,
-    /** `raw`: bytes, merged lww. */
+    /** `raw`: bytes, merged lww. Deprecated: use "photo" instead; it costs $0. */
     public val raw: ByteString?,
     /** `project_id`: uuid, merged lww. */
     public val projectId: ByteString?,
@@ -48,6 +48,11 @@ public data class Todo(
     /** `grid`: list<list<i64>>, merged lww. */
     public val grid: List<List<Long>>?,
 ) {
+    /** `estimate`, the old name of `estimate_hours`. */
+    @Deprecated("Renamed to estimateHours", ReplaceWith("estimateHours"))
+    public val estimate: Double?
+        get() = estimateHours
+
     public companion object {
         /** The collection's name. */
         public const val COLLECTION: String = "todo"
@@ -122,6 +127,11 @@ public data class Todo(
         public fun setEstimateHours(id: ByteString, value: Double?): TeisyncWriteOp =
             TeisyncOps.set(COLLECTION, id, "estimate_hours", if (value == null) TeisyncValues.NULL else TeisyncValues.double(value))
 
+        /** Writes `estimate_hours` (null clears it). */
+        @Deprecated("`estimate` is renamed `estimate_hours`")
+        public fun setEstimate(id: ByteString, value: Double?): TeisyncWriteOp =
+            TeisyncOps.set(COLLECTION, id, "estimate_hours", if (value == null) TeisyncValues.NULL else TeisyncValues.double(value))
+
         /** Adds [delta] (may be negative) to `votes`. */
         public fun addVotes(id: ByteString, delta: Long): TeisyncWriteOp =
             TeisyncOps.add(COLLECTION, id, "votes", delta)
@@ -131,6 +141,7 @@ public data class Todo(
             TeisyncOps.set(COLLECTION, id, "done", if (value == null) TeisyncValues.NULL else TeisyncValues.bool(value))
 
         /** Writes `raw` (null clears it). */
+        @Deprecated("use \"photo\" instead; it costs \$0")
         public fun setRaw(id: ByteString, value: ByteString?): TeisyncWriteOp =
             TeisyncOps.set(COLLECTION, id, "raw", if (value == null) TeisyncValues.NULL else TeisyncValues.bytes(value))
 
@@ -203,6 +214,11 @@ public data class UserProfile(
     /** `val`: i64, merged lww. */
     public val `val`: Long?,
 ) {
+    /** `default`, the old name of `func`. */
+    @Deprecated("Renamed to func", ReplaceWith("func"))
+    public val default: String?
+        get() = func
+
     public companion object {
         /** The collection's name. */
         public const val COLLECTION: String = "user_profile"
@@ -234,6 +250,11 @@ public data class UserProfile(
 
         /** Writes `func` (null clears it). */
         public fun setFunc(id: ByteString, value: String?): TeisyncWriteOp =
+            TeisyncOps.set(COLLECTION, id, "func", if (value == null) TeisyncValues.NULL else TeisyncValues.text(value))
+
+        /** Writes `func` (null clears it). */
+        @Deprecated("`default` is renamed `func`")
+        public fun setDefault(id: ByteString, value: String?): TeisyncWriteOp =
             TeisyncOps.set(COLLECTION, id, "func", if (value == null) TeisyncValues.NULL else TeisyncValues.text(value))
 
         /** Writes `val` (null clears it). */

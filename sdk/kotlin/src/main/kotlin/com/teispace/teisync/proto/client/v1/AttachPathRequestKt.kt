@@ -175,6 +175,60 @@ public object AttachPathRequestKt {
     public fun hasName(): kotlin.Boolean {
       return _builder.hasName()
     }
+
+    /**
+     * ```
+     * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+     * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+     * upload names the field, so the server applies the same policy. Empty for none.
+     * ```
+     *
+     * `string collection = 6;`
+     */
+    public var collection: kotlin.String
+      @kotlin.jvm.JvmName("getCollection")
+        get() = _builder.collection
+      @kotlin.jvm.JvmName("setCollection")
+        set(value) {
+        _builder.collection = value
+      }
+    /**
+     * ```
+     * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+     * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+     * upload names the field, so the server applies the same policy. Empty for none.
+     * ```
+     *
+     * `string collection = 6;`
+     */
+    public fun clearCollection() {
+      _builder.clearCollection()
+    }
+
+    /**
+     * ```
+     * The field's name in `collection`.
+     * ```
+     *
+     * `string field = 7;`
+     */
+    public var field: kotlin.String
+      @kotlin.jvm.JvmName("getField")
+        get() = _builder.field
+      @kotlin.jvm.JvmName("setField")
+        set(value) {
+        _builder.field = value
+      }
+    /**
+     * ```
+     * The field's name in `collection`.
+     * ```
+     *
+     * `string field = 7;`
+     */
+    public fun clearField() {
+      _builder.clearField()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.AttachPathRequest.copy(block: `com.teispace.teisync.proto.client.v1`.AttachPathRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.AttachPathRequest =

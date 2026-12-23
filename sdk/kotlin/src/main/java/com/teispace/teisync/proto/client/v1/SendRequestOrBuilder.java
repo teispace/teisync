@@ -68,4 +68,15 @@ public interface SendRequestOrBuilder extends
    * @return The ttlMs.
    */
   int getTtlMs();
+
+  /**
+   * <pre>
+   * METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+   * message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+   * </pre>
+   *
+   * <code>uint64 at_ms = 5;</code>
+   * @return The atMs.
+   */
+  long getAtMs();
 }

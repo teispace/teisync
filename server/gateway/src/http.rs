@@ -3,17 +3,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
+use std::net::IpAddr;
+
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use axum::{Extension, Router};
 use futures_util::{SinkExt as _, StreamExt as _};
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_storage::SyncStore;
 use tokio::sync::mpsc;
 
+use crate::ip_gate::ClientIp;
 use crate::{Gateway, outbound};
 
 /// The routes: `GET /v1/sync` (WebSocket, subprotocol `teisync.v1`), `GET /healthz` and `GET /readyz`.
@@ -23,8 +26,11 @@ pub fn router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>)
 
 async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
+    ip: Option<Extension<ClientIp>>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
+    // Its connects were judged per address by `ip_gate`; its frames are, too.
+    let ip = ip.map(|Extension(ClientIp(ip))| ip);
     // Larger frames close the connection (`Limits::max_frame_bytes`).
     let max = gw.server.limiter().limits().max_frame_bytes;
     ws.protocols(["teisync.v1"])
@@ -33,7 +39,7 @@ async fn upgrade<S: SyncStore, A: Authenticator, B: Bus>(
         // Most connections sit idle between pings; a large frame grows the buffer only while it arrives. The
         // default (128 KiB, allocated up front) cost each idle connection more than everything else together.
         .read_buffer_size(READ_BUFFER)
-        .on_upgrade(move |socket| pump(gw, socket))
+        .on_upgrade(move |socket| pump(gw, ip, socket))
 }
 
 /// The WebSocket read buffer each connection starts with.
@@ -42,13 +48,17 @@ const READ_BUFFER: usize = 8 * 1024;
 /// Moves frames between the socket and the connection task: reading and writing run side by side, so a device
 /// that is slow to read never stops the server from reading it, and the other way round. A write that takes longer
 /// than [`Bounds::slow_send`](crate::Bounds::slow_send) ends the connection as too slow.
-async fn pump<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A, B>>, socket: WebSocket) {
+async fn pump<S: SyncStore, A: Authenticator, B: Bus>(
+    gw: Arc<Gateway<S, A, B>>,
+    ip: Option<IpAddr>,
+    socket: WebSocket,
+) {
     let bounds = gw.bounds;
     let (in_tx, in_rx) = mpsc::channel(bounds.receive_frames.max(1));
     let (out_tx, mut out_rx) = outbound(&bounds);
     let conn = tokio::spawn({
         let gw = gw.clone();
-        async move { gw.serve(in_rx, out_tx).await }
+        async move { gw.serve_from(ip, in_rx, out_tx).await }
     });
     let (mut sink, mut stream) = socket.split();
     let read = async {

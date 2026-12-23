@@ -6,17 +6,21 @@
 use std::future::Future;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId,
+    TenantId,
 };
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead,
-    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, DeviceRegistration, FeedId, FeedStats, KeyAppend,
-    KeyBatch, KeyPage, KnownChange, Limit, LinkStep, Member, MemberState, NewOutboxEvent, NewSession, NewSpace,
-    OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecoveryPut, ScannedRecord, SeriesChunkRow, SeriesKey,
-    SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, StoreCaps,
-    StoredDevice, StoredFeed, StoredWindow,
+    AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
+    BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
+    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
+    KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -45,7 +49,9 @@ pub trait SyncStore: Send + Sync + 'static {
     }
 
     /// Creates a space with its first members and writes `events` to the outbox in the same transaction (seq 0).
-    /// Fails with [`StoreError::SpaceExists`] if the id is taken; then nothing is written.
+    /// Fails with [`StoreError::SpaceExists`] if the id is taken; then nothing is written. The space counts toward
+    /// [`NewSpace::account`], or its parent's account without one; a [`NewSpace::capped`] space past that account's
+    /// `spaces` limit fails with [`StoreError::LimitReached`].
     fn create_space_with(
         &self,
         tenant: TenantId,
@@ -60,13 +66,27 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
     ) -> impl Future<Output = Result<Option<SpaceInfo>, StoreError>> + Send;
 
-    /// Changes a space's status (admin).
+    /// Changes a space's status (admin). See [`SyncStore::update_space`].
     fn set_space_status(
         &self,
         tenant: TenantId,
         space: SpaceId,
         status: SpaceStatus,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let update = SpaceUpdate { status: Some(status), ..SpaceUpdate::default() };
+        async move { self.update_space(tenant, space, update).await.map(drop) }
+    }
+
+    /// Changes a space itself and its members, in one transaction that holds the space's lock. It works whatever the
+    /// space's status: status stops changes to the space's data, not its administration. Fails with
+    /// [`StoreError::SpaceNotFound`], or [`StoreError::Invalid`] for a parent the space can't have; then nothing is
+    /// written. Returns the space as it was before.
+    fn update_space(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        update: SpaceUpdate,
+    ) -> impl Future<Output = Result<SpaceInfo, StoreError>> + Send;
 
     /// Locks an active space for writing and reads its head. Concurrent writers to the same space wait here, so
     /// commits are ordered. Fails with [`StoreError::SpaceNotFound`] or [`StoreError::NotWritable`].
@@ -104,7 +124,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<SnapshotPage, StoreError>> + Send;
 
-    /// One account's membership of a space.
+    /// One account's membership of a space: its own active (or banned) row, else the one it inherits from the space's
+    /// parent (as an active member there, with its role there), else its own row in another state.
     fn membership(
         &self,
         tenant: TenantId,
@@ -112,14 +133,59 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Option<Member>, StoreError>> + Send;
 
-    /// The spaces an account is an active member of, with its membership (the handshake lists them).
+    /// The spaces an account is an active member of, itself or through a parent, with its membership.
     fn account_spaces(
         &self,
         tenant: TenantId,
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
-        self.account_spaces_in(tenant, account, MemberState::Active)
+        async move { Ok(self.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i.id, m)).collect()) }
     }
+
+    /// Active memberships whose expiry is at or before `now_ms`, across tenants, soonest first: the server removes them.
+    fn expired_members(
+        &self,
+        now_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(TenantId, SpaceId, Member)>, StoreError>> + Send;
+
+    /// The expiries set on a space's own members, by account id.
+    fn member_expiries(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Vec<(AccountId, i64)>, StoreError>> + Send;
+
+    /// One account's own row in a space, without what it inherits from the space's parent.
+    fn own_membership(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<Member>, StoreError>> + Send;
+
+    /// [`SyncStore::account_spaces`] with each space, in space id order: what a device is told of them.
+    fn account_space_infos(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<(SpaceInfo, Member)>, StoreError>> + Send;
+
+    /// The spaces whose parent is `space`, in id order.
+    fn space_children(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<Vec<SpaceId>, StoreError>> + Send;
+
+    /// The outcomes already stored for `ids` in `space`, whatever its status (unknown ids are left out): what a
+    /// retried push into a space that takes no writes is answered with.
+    fn known_changes(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        ids: &[ChangeId],
+    ) -> impl Future<Output = Result<Vec<KnownChange>, StoreError>> + Send;
 
     /// How many spaces of `mode` an account is an active member of with `role` (for quotas: the private spaces it
     /// administers).
@@ -131,7 +197,8 @@ pub trait SyncStore: Send + Sync + 'static {
         role: u16,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
-    /// The spaces where an account's membership is in `state` (for example its open invitations).
+    /// The spaces where an account's own membership is in `state` (for example its open invitations), without those it
+    /// only inherits.
     fn account_spaces_in(
         &self,
         tenant: TenantId,
@@ -143,6 +210,11 @@ pub trait SyncStore: Send + Sync + 'static {
     /// space that had released it holds it again. Returns `true` when the space didn't hold it, and only then
     /// writes `events` to the outbox (with the space's head), in the same transaction. A file may be in several
     /// spaces.
+    ///
+    /// `expires_ms`: when the hold ends by its field's retention (design §9), for a hold this call makes (a hold
+    /// already held keeps its own; one whose retention ended at `now_ms` counts as released, and is held again with
+    /// the new one); the file is then scheduled for collection at that time, unless a later time is already set (an
+    /// upload's expiry: objects other devices are still uploading stay until then).
     #[allow(clippy::too_many_arguments)]
     fn blob_attach(
         &self,
@@ -152,6 +224,7 @@ pub trait SyncStore: Send + Sync + 'static {
         size: u64,
         account: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
@@ -183,6 +256,17 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
         blob: [u8; 16],
         released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Forgets `space`'s hold on `blob` if its retention ended at or before `now_ms` (design §9); returns whether it
+    /// did, and only then writes `events`.
+    fn blob_expire(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
@@ -249,8 +333,50 @@ pub trait SyncStore: Send + Sync + 'static {
         bytes: Option<u64>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// The limits the app's backend set on an account (empty when none are set).
+    fn account_limits(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<AccountLimits, StoreError>> + Send;
+
+    /// Replaces an account's limits; empty limits remove them. Spaces already past them keep what they hold.
+    fn set_account_limits(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        limits: &AccountLimits,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// What the spaces that count toward an account hold together: the running totals that commits, prunes, kv
+    /// expiry and space creation, moves and deletion keep in the same transaction as the space's own counters.
+    fn account_usage(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<AccountUsage, StoreError>> + Send;
+
+    /// Counts an account's totals again from its spaces' data, under the account's lock, and returns them: a repair
+    /// for totals that drifted (a database restored in part, a write by hand).
+    fn account_usage_rebuild(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<AccountUsage, StoreError>> + Send;
+
+    /// Makes a space count toward `account` (or none), moving what it holds from one account's totals to the other's
+    /// in one transaction. Returns the account it counted toward before. [`StoreError::SpaceNotFound`] when absent.
+    fn set_space_account(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: Option<AccountId>,
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
+
     /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
-    /// card, recovery envelopes, sessions, device links, file quota and the windows published under `window_key`.
+    /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
+    /// Its devices' bindings to spaces name the nil account from then on (records it wrote name no author), and stay,
+    /// so no other account can take its device ids.
     /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
     /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
     /// any row here), and only then writes `events` (about no space, seq 0).
@@ -316,6 +442,177 @@ pub trait SyncStore: Send + Sync + 'static {
         device: DeviceId,
     ) -> impl Future<Output = Result<Option<StoredDevice>, StoreError>> + Send;
 
+    /// Registers or replaces a push target of `target.device`. `false`, storing nothing, when the device already has
+    /// `max_per_device` other targets. Revoking the device or erasing the account removes its targets.
+    fn push_target_put(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        target: &PushTarget,
+        max_per_device: u32,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Removes a device's push target; whether it was there.
+    fn push_target_delete(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+        id: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// An account's push targets, by device and id.
+    fn push_targets(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<PushTarget>, StoreError>> + Send;
+
+    /// Queues a notification for the notify worker, due at once; returns its id.
+    fn notify_enqueue(
+        &self,
+        tenant: TenantId,
+        payload: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Leases up to `limit` due notifications, oldest due first, across tenants: each one's attempts go up by one and
+    /// it is not due again for `lease_ms`, so concurrent workers (other nodes) never hold the same one.
+    fn notify_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<NotifyJob>, StoreError>> + Send;
+
+    /// Removes a notification: sent, or given up on. Whether it was there; only then are `events` (what became of
+    /// it, about `space` of `tenant`, carrying the space's head) written, in the same transaction.
+    fn notify_finish(
+        &self,
+        id: u64,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Puts a notification back, due at `due_ms`, with `payload` (what is left to send). Whether it was there; only
+    /// then are `events` written, as [`SyncStore::notify_finish`] writes them.
+    fn notify_retry(
+        &self,
+        id: u64,
+        due_ms: i64,
+        payload: Vec<u8>,
+        tenant: TenantId,
+        space: SpaceId,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Arms or re-arms the account's scheduled notification `s.name` (design §14.2 B6, dead-man alerts) with
+    /// `s`'s space, due time, silence, payload, channel and heard time; re-arming keeps `created_ms` and raises
+    /// the generation. `false`,
+    /// storing nothing, when the account already has `max_per_account` other ones. Erasing the account or deleting
+    /// the space removes them.
+    fn scheduled_put(
+        &self,
+        s: &ScheduledNotify,
+        max_per_account: u32,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// One of the account's scheduled notifications.
+    fn scheduled_get(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<ScheduledNotify>, StoreError>> + Send;
+
+    /// The account's scheduled notifications, by name.
+    fn scheduled_list(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
+
+    /// Makes a scheduled notification due at `due_ms` and raises its generation, if its generation is still
+    /// `generation` (the one the caller read). `false` when it isn't there (it fired or was cancelled) or was armed
+    /// again since.
+    fn scheduled_extend(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+        generation: i64,
+        due_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The account was heard on `channel` in `space` at `heard_ms`: raises the heard time of each of its silence
+    /// timers that this channel extends to at least that, leaving their due time and generation (the timer loop
+    /// reads it when one comes due). Returns the shortest silence among them, or `None` when there are none.
+    fn scheduled_heard(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        channel: &str,
+        heard_ms: i64,
+    ) -> impl Future<Output = Result<Option<i64>, StoreError>> + Send;
+
+    /// Cancels a scheduled notification; whether it was there.
+    fn scheduled_cancel(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Leases up to `limit` due scheduled notifications, earliest first, across tenants: each one is not due again
+    /// for `lease_ms` (its generation stays), so concurrent nodes never fire the same one at once, and one whose
+    /// node died fires once the lease ends.
+    fn scheduled_lease(
+        &self,
+        now_ms: i64,
+        lease_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ScheduledNotify>, StoreError>> + Send;
+
+    /// Fires a leased scheduled notification: in one transaction, removes it if its generation is still
+    /// `generation` (no arm or extend since the lease) and it wasn't heard on its channel within its silence of
+    /// `now_ms`, and then queues `notify` for the notify worker, due at once (nothing when `None`: it is dropped).
+    /// Whether it fired; `false` leaves it as it is.
+    fn scheduled_fire(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        name: &str,
+        generation: i64,
+        notify: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The notify worker's backlog across tenants: how many notifications wait, when the oldest was queued and when
+    /// the earliest is due, how many scheduled notifications are armed and when the earliest is due. For the metrics, every few seconds:
+    /// both tables are small next to the change logs, and the earliest due time comes from an index.
+    fn notify_stats(&self) -> impl Future<Output = Result<NotifyStats, StoreError>> + Send;
+
+    /// The accounts the devices that wrote in a space write for (design §14.1, G1), in device id order after
+    /// `after`, at most `limit`. Devices of erased accounts are left out.
+    fn space_authors(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        after: Option<DeviceId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
+
+    /// The accounts of `devices` in a space (any order; devices that never wrote there, and those of erased accounts,
+    /// are left out).
+    fn space_authors_of(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        devices: &[DeviceId],
+    ) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
+
     /// An account's devices, active and revoked, oldest first.
     fn account_devices(
         &self,
@@ -360,6 +657,13 @@ pub trait SyncStore: Send + Sync + 'static {
         identity: [u8; 32],
         card: Vec<u8>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The identity key pinned for an account (design §7.2), if any.
+    fn account_identity(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Option<[u8; 32]>, StoreError>> + Send;
 
     /// An account's card, as it was stored.
     fn account_card(
@@ -414,14 +718,93 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Deletes an account's recovery envelope for `method`. Returns whether there was one.
     ///
-    /// Re-pinning an account's identity (a new root key, "lock everything", design §7.3: later work) must delete
-    /// every recovery envelope of the account in the same transaction: each one seals the old root key.
+    /// Re-pinning an account's identity ([`SyncStore::identity_repin`]) deletes every recovery envelope of the
+    /// account in the same transaction: each one seals the old root key.
     fn recovery_delete(
         &self,
         tenant: TenantId,
         account: AccountId,
         method: &str,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Moves an account to a new identity (design §7.3, "lock everything"), in one transaction: while
+    /// `repin.old` is pinned, pins `repin.new`, replaces the card, deletes every recovery envelope (the account box
+    /// too: each seals the old root key), revokes every active device not in `repin.keep` and ends its sessions
+    /// (writing its events), and records the change. Serialised per account: of two racing re-pins from the same
+    /// identity, one wins.
+    fn identity_repin(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        repin: NewIdentity,
+    ) -> impl Future<Output = Result<IdentityRepin, StoreError>> + Send;
+
+    /// An account's identity changes, oldest first.
+    fn identity_changes(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+    ) -> impl Future<Output = Result<Vec<StoredIdentityChange>, StoreError>> + Send;
+
+    /// Stores a new API key (#191). Its id is random; a clash fails as the database refuses it.
+    fn api_key_create(&self, key: ApiKeyRow) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Rotates the tenant's key `old` in one transaction: stores `new` and ends `old` at `old_ends_ms` (unless it
+    /// ends earlier), only while `old` works at `now_ms`. The old key as it is afterwards; `None`, with nothing
+    /// stored, when the tenant has no such key working now.
+    fn api_key_rotate(
+        &self,
+        tenant: TenantId,
+        old: [u8; 16],
+        new: ApiKeyRow,
+        old_ends_ms: i64,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
+
+    /// The API key with `id`, in whatever tenant (ids are unique), ended or not.
+    fn api_key(&self, id: [u8; 16]) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
+
+    /// A tenant's API keys, or one account's, newest first, at most `limit`; ended and expired ones included.
+    fn api_keys(
+        &self,
+        tenant: TenantId,
+        account: Option<AccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<ApiKeyRow>, StoreError>> + Send;
+
+    /// Ends the tenant's key `id` at `at_ms` (now, or later for a rotation's grace), unless it already ends
+    /// earlier. The key as it is afterwards; `None` when the tenant has no such key.
+    fn api_key_end(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        at_ms: i64,
+    ) -> impl Future<Output = Result<Option<ApiKeyRow>, StoreError>> + Send;
+
+    /// Stores a new support request (#191).
+    fn support_create(&self, request: SupportRequest) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The support request with `id`, in whatever tenant (ids are unique).
+    fn support_request(&self, id: [u8; 16]) -> impl Future<Output = Result<Option<SupportRequest>, StoreError>> + Send;
+
+    /// The support requests of a tenant, or for one account, newest first, at most `limit`.
+    fn support_requests(
+        &self,
+        tenant: TenantId,
+        account: Option<AccountId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SupportRequest>, StoreError>> + Send;
+
+    /// Applies `change` to the tenant's request `id` at `now_ms` in one transaction ([`SupportRequest::apply`]).
+    /// The request afterwards; `None`, with nothing written, when the tenant has no such request or the change
+    /// doesn't apply.
+    fn support_update(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        change: SupportChange,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<SupportRequest>, StoreError>> + Send;
 
     /// Stores a new session's refresh token (a sign-in), and drops the tenant's expired ones.
     fn session_create(
@@ -474,7 +857,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<AccountId>, StoreError>> + Send;
 
-    /// The account whose pinned identity key is `identity`.
+    /// The account whose pinned identity key is `identity`, or that moved away from it ([`SyncStore::identity_repin`]):
+    /// key logs still name earlier identities.
     fn account_by_identity(
         &self,
         tenant: TenantId,
@@ -509,6 +893,16 @@ pub trait SyncStore: Send + Sync + 'static {
         tenant: TenantId,
         space: SpaceId,
     ) -> impl Future<Output = Result<Vec<Vec<u8>>, StoreError>> + Send;
+
+    /// The space's last key event of `kind`, or of `kind` and `epoch` when one is given (the rules policy that
+    /// holds for an epoch, design §7.3). `None` when there is none.
+    fn key_event_last(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        kind: KeyEventKind,
+        epoch: Option<u32>,
+    ) -> impl Future<Output = Result<Option<StoredKeyEvent>, StoreError>> + Send;
 
     /// The last key seq of a space (0: none yet).
     fn key_head(&self, tenant: TenantId, space: SpaceId) -> impl Future<Output = Result<Seq, StoreError>> + Send;
@@ -561,6 +955,46 @@ pub trait SyncStore: Send + Sync + 'static {
         id: [u8; 16],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// Stores a recovery contact's ask unless `owner` already has `max_open` asks that haven't lapsed, or the id is
+    /// taken (then `false`). Lapsed asks of the owner go first.
+    fn ask_create(
+        &self,
+        tenant: TenantId,
+        ask: ContactAsk,
+        max_open: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The asks that haven't lapsed where `account` is the owner or the contact, oldest first.
+    fn asks(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<ContactAsk>, StoreError>> + Send;
+
+    /// One ask, if it hasn't lapsed.
+    fn ask(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<ContactAsk>, StoreError>> + Send;
+
+    /// Writes one step of an ask: only once, only after the step before it, and only while it hasn't lapsed.
+    /// `false` when it couldn't.
+    fn ask_step(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        step: LinkStep,
+        value: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Deletes an ask; `false` when there was none.
+    fn ask_delete(&self, tenant: TenantId, id: [u8; 16]) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// Stores a new invitation unless its space already has `max_open` that haven't lapsed, or the id is taken
     /// (then `false`). Lapsed invitations of the space go first.
     fn invite_create(
@@ -605,6 +1039,62 @@ pub trait SyncStore: Send + Sync + 'static {
         id: [u8; 16],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
+    /// Stores a new share link and its sealed body unless its space already has `max_live` that haven't lapsed, or
+    /// the id is taken (then `false`). Lapsed links of the space go first.
+    fn share_create(
+        &self,
+        tenant: TenantId,
+        link: ShareLink,
+        body: Vec<u8>,
+        max_live: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// A share link by id, if it hasn't lapsed (exhausted or locked ones too; the caller decides).
+    fn share(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Option<ShareLink>, StoreError>> + Send;
+
+    /// A space's share links that haven't lapsed, oldest first.
+    fn shares(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<ShareLink>, StoreError>> + Send;
+
+    /// Opens a share link with the reader's PIN check, in one transaction: decides with [`ShareLink::gate`] on the
+    /// row as locked, then counts an open and returns the sealed body, or counts a wrong PIN. Concurrent opens
+    /// can't overspend the opens or the PIN tries. The open that spends the last one also drops the body, which
+    /// nothing can read any more.
+    fn share_open(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        pin_check: Option<[u8; 32]>,
+        max_pin_failures: u32,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<ShareOpen, StoreError>> + Send;
+
+    /// Deletes up to `limit` of a tenant's lapsed share links with their bodies; how many went.
+    fn share_purge(
+        &self,
+        tenant: TenantId,
+        now_ms: i64,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Deletes one of a space's share links and its body; `false` when there was none.
+    fn share_delete(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        id: [u8; 16],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
     /// The bytes of files a space holds, released ones left out (for quotas).
     fn space_blob_bytes(
         &self,
@@ -624,7 +1114,7 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<SpaceInfo>, StoreError>> + Send;
 
-    /// A page of a space's members in account id order, after `after` (`None`: from the start).
+    /// A page of a space's own members (not the ones it inherits) in account id order, after `after` (`None`: from the start).
     fn members_page(
         &self,
         tenant: TenantId,
@@ -634,7 +1124,8 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
 
     /// Deletes a space and everything in it, in one transaction: its changes, dedupe and device rows, members,
-    /// records, key log, windows, outbox events (pending or kept) and file references; then writes `events` to the
+    /// records, key log, windows, outbox events (pending or kept) and file references. Its children stay, without a
+    /// parent. Then writes `events` to the
     /// outbox (with the space's last head). Returns the files no other space of the tenant holds, for the caller
     /// to delete from object storage. [`StoreError::SpaceNotFound`] when absent.
     fn space_delete(
@@ -659,7 +1150,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<AuditRecord>, StoreError>> + Send;
 
-    /// Every member of a space, by account id.
+    /// Every member of a space, by account id: its own rows, and its parent's active members (an account's own active row
+    /// wins).
     fn members(&self, tenant: TenantId, space: SpaceId)
     -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
 
@@ -718,6 +1210,23 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Queues every dead event of `feed` again, due at `now_ms` with no attempts; returns how many.
     fn outbox_requeue(&self, feed: &FeedId, now_ms: i64) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// Queues the finished events of `feed` that `pick` names again (dead letters, or a replay of delivered ones
+    /// too), due at `now_ms` with no attempts; returns their positions, in order. Each space's events are still
+    /// leased in position order, so a replayed event goes before the later pending ones of its space.
+    fn outbox_redo(
+        &self,
+        feed: &FeedId,
+        pick: &OutboxPick,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<OutboxPos>, StoreError>> + Send;
+
+    /// Deletes dead events of `feed`: the listed ones, or with `None` every one; returns how many went.
+    fn outbox_discard(
+        &self,
+        feed: &FeedId,
+        events: Option<&[OutboxPos]>,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Deletes up to `limit` events of `feed` delivered before `delivered_before_ms` or given up on before
     /// `dead_before_ms`; returns how many went.
     fn outbox_purge(
@@ -730,6 +1239,11 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// How many events each feed holds, by state (feeds that hold none are left out).
     fn outbox_stats(&self) -> impl Future<Output = Result<Vec<FeedStats>, StoreError>> + Send;
+
+    /// How big the database is: its bytes on disk and each of the [`SIZED_TABLES`](crate::SIZED_TABLES)' rows and
+    /// bytes, for the storage-growth metrics. Cheap enough to ask for every few minutes: Postgres and MySQL answer
+    /// from their catalogs and statistics (row counts are estimates there), SQLite counts.
+    fn storage_size(&self) -> impl Future<Output = Result<StorageSize, StoreError>> + Send;
 
     /// One page of a sync rule's bucket (design §6.3): its rows after `read.after` in `(seq, coll, rec)` order, each
     /// with the record's state while it is in the bucket. The head and floor are read before the rows, in the
@@ -759,6 +1273,45 @@ pub trait SyncStore: Send + Sync + 'static {
         after: Option<(TenantId, SpaceId, RecordId)>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<ScannedRecord>, StoreError>> + Send;
+
+    /// Writes search rows outside a commit (building a collection's search index from stored records, design §14.2
+    /// B6), each with the seq of the record it was made from, unless the row holds a later one (a commit got there
+    /// first). `terms: None` removes the row unless it is later. [`StoreError::SpaceNotFound`] when the space is gone.
+    fn search_index(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        rows: &[(SearchUpsert, Seq)],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The records of collection `coll` in `space` whose search terms match every one of `terms`, in record id order,
+    /// at most `limit` (1 to 1000). Unranked: a backend's ranking reads statistics of every tenant's rows, so the
+    /// caller ranks from each record's own terms. Nothing when `terms` is empty or a term isn't
+    /// [clean](SearchTerm::is_clean).
+    fn search(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RecordId>, StoreError>> + Send;
+
+    /// The collections whose search index is built, with the spec it was built from
+    /// (`teisync_schema::search::server_spec`).
+    fn search_built(&self) -> impl Future<Output = Result<Vec<(CollectionId, [u8; 16])>, StoreError>> + Send;
+
+    /// Marks collection `coll`'s search index as built from `spec`.
+    fn search_mark(
+        &self,
+        coll: CollectionId,
+        spec: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Forgets collection `coll`'s search index: its rows in every tenant and space, and its mark. Returns how many
+    /// rows went.
+    fn search_forget(&self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// The rules (stream definitions) whose buckets are built.
     fn rules_built(&self) -> impl Future<Output = Result<Vec<[u8; 16]>, StoreError>> + Send;
@@ -793,14 +1346,112 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Drops changes (and their dedupe rows) below `before`, once a snapshot covers them, and raises the floor.
     /// Bucket rows of records that left their bucket below it go too (a device behind the floor starts its
-    /// buckets over). Device sequences stay, so an old retry is still refused. Returns how many changes were
-    /// dropped.
+    /// buckets over). Device sequences stay, so an old retry is still refused. The change each key of a kv
+    /// collection that keeps only its latest entries keeps (`kv_latest`) stays, below the floor too, with its index
+    /// row and bytes: a snapshot sends it ([`SyncStore::kv_page`]), and a later write of the key or its lapse drops
+    /// it as before. Returns how many changes were dropped.
     fn prune(
         &self,
         tenant: TenantId,
         space: SpaceId,
         before: Seq,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// One page of collection `coll`'s Trash in `space`: its tombstones (deleted records) in record id order after
+    /// `after`, at most `limit`. Trash expiry (design §6.5) reads them to find the ones deleted long enough ago.
+    /// [`StoreError::SpaceNotFound`] when absent.
+    fn trash_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        after: Option<RecordId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RecordRow>, StoreError>> + Send;
+
+    /// Expires records from Trash (design §6.5): under the space's lock, deletes each of `records` that is still a
+    /// tombstone last written at the seq given with it, and remembers it as expired ([`SpaceWrite::expired`]), so
+    /// later writes to it are refused. One written since (a restore, a late edit) stays. The log is left alone, so
+    /// a device behind still gets the delete. Returns how many went. [`StoreError::SpaceNotFound`] when absent.
+    fn trash_expire(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        records: &[(RecordKey, Seq)],
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Drops the entries of kv collections that keep only their latest entries (design §5) that lapsed at or before
+    /// `now_ms`: under the space's lock, each one's change leaves the log and the space's byte count, at most `limit`
+    /// in one call, the soonest lapsed first. The change at the head stays until another follows it, so a device
+    /// behind always finds the head in the log; late writes a commit kept as its head (`kv_stale`) go once they
+    /// aren't. Returns how many changes went. A device behind has nothing to miss: the older entry it may still
+    /// hold for the key lapsed no later. [`StoreError::SpaceNotFound`] when absent.
+    fn kv_expire(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        now_ms: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// One page of the changes kv collection `coll` (one that keeps only its latest entries, design §5) keeps for
+    /// its keys, in key digest order after `after`, at most `limit.rows` and, past the first change, `limit.bytes` of
+    /// bodies: what a bootstrap snapshot sends for it (design §6.5). Below the floor too, since a prune leaves them.
+    /// [`StoreError::SpaceNotFound`] when absent.
+    fn kv_page(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        after: Option<[u8; 16]>,
+        limit: Limit,
+    ) -> impl Future<Output = Result<KvPage, StoreError>> + Send;
+
+    /// Indexes changes already in the log as the change their key keeps (design §6.5), for a kv collection that
+    /// became `log = "latest"` after they were written: under the space's lock, each `(key, row)` whose change is
+    /// still in the log becomes the key's kept change when its stamp beats the one indexed, or none is
+    /// ([`crate::reindex_plan`]). A prune then keeps it below the floor. Nothing leaves the log. Returns how many keys
+    /// it indexed. [`StoreError::SpaceNotFound`] when absent.
+    fn kv_reindex(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        found: &[(KvKey, KvLatestRow)],
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// Remembers a field key just made (design §5.1), unless its scope already has that generation (then `false`, and
+    /// the one there stands: another server made it, or it was destroyed).
+    fn field_key_put(
+        &self,
+        name: FieldKeyName,
+        wrapped: Vec<u8>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// A scope's field keys, destroyed ones too, by generation.
+    fn field_keys(
+        &self,
+        tenant: TenantId,
+        scope: FieldKeyScope,
+    ) -> impl Future<Output = Result<Vec<StoredFieldKey>, StoreError>> + Send;
+
+    /// Marks every field key of a scope destroyed and forgets what opened them, in one transaction. A scope with none
+    /// gets a destroyed first generation, so a server about to make one loses to it. Returns every generation, for
+    /// the caller to destroy at the key service. Doing it again is fine: the first time stands.
+    fn field_keys_shred(
+        &self,
+        tenant: TenantId,
+        scope: FieldKeyScope,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<u32>, StoreError>> + Send;
+
+    /// A page of the field keys marked destroyed, every tenant's, in (tenant, scope code, scope id, generation) order
+    /// after `after`: what to destroy again once the key service itself was restored from a copy.
+    fn field_keys_shredded(
+        &self,
+        after: Option<FieldKeyName>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<FieldKeyName>, StoreError>> + Send;
 }
 
 /// An open write to one space (design §4.5). Reads see the state under the lock. Dropping it without
@@ -821,6 +1472,17 @@ pub trait SpaceWrite {
         devices: &[DeviceId],
     ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceSeq)>, StoreError>> + Send;
 
+    /// The accounts `devices` write for in the space, read under the lock (any order; devices that never wrote
+    /// there are left out). A device of an erased account names the nil account.
+    fn authors(&mut self, devices: &[DeviceId]) -> impl Future<Output = Result<Vec<SpaceAuthor>, StoreError>> + Send;
+
+    /// The account `device` writes for in any space of the tenant (the nil account once that account was erased),
+    /// if it wrote in one since the server kept authors.
+    fn device_account(
+        &mut self,
+        device: DeviceId,
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
+
     /// Which of `series` the space has deleted (any order; others are left out). Chunks of a deleted series are
     /// refused.
     fn series_deleted(
@@ -828,8 +1490,17 @@ pub trait SpaceWrite {
         series: &[SeriesKey],
     ) -> impl Future<Output = Result<Vec<SeriesKey>, StoreError>> + Send;
 
+    /// Which of `records` expired from Trash (any order; others are left out, design §6.5). Writes to them are
+    /// refused.
+    fn expired(&mut self, records: &[RecordKey]) -> impl Future<Output = Result<Vec<RecordKey>, StoreError>> + Send;
+
     /// The space's limits, read under the lock (empty when none are set).
     fn limits(&mut self) -> impl Future<Output = Result<SpaceLimits, StoreError>> + Send;
+
+    /// The limits of the account the space counts toward and what that account's spaces hold, when it has limits
+    /// (`None` otherwise). Takes the account's lock until the write ends, so a write into another of its spaces
+    /// reads the totals after this one commits.
+    fn account_limits(&mut self) -> impl Future<Output = Result<Option<AccountHold>, StoreError>> + Send;
 
     /// How many live (not deleted) materialised records collection `coll` holds in the space.
     fn live_records(&mut self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
@@ -841,7 +1512,8 @@ pub trait SpaceWrite {
     ) -> impl Future<Output = Result<Vec<Option<RecordRow>>, StoreError>> + Send;
 
     /// Writes the batch in one transaction and assigns seqs `head+1..` to the accepted entries in order (see
-    /// [`crate::plan_commit`]). On error nothing is written.
+    /// [`crate::plan_commit`]). The totals of the account the space counts toward follow its bytes and live records
+    /// in the same transaction. On error nothing is written.
     fn commit(self, batch: CommitBatch) -> impl Future<Output = Result<CommitOutcome, StoreError>> + Send
     where
         Self: Sized;

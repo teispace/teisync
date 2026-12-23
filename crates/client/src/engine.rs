@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceId};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
 use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
-use crate::seal::{Envelope, Keyring, NoKeys, franked, open, seal};
+use crate::seal::{Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -59,6 +59,25 @@ pub enum Event {
         payload: Vec<u8>,
         /// How long receivers keep it; 0 for the channel's own.
         ttl_ms: u32,
+        /// Rising per channel on this device, so receivers drop late messages.
+        seq: u64,
+        /// Copies already sealed for the share links that follow the channel: `(link id, sealed copy)`.
+        links: Vec<([u8; 16], Vec<u8>)>,
+    },
+    /// This device shows an ephemeral channel (a map that is open): told to the server now and on every connection
+    /// until [`Event::Unwatch`], so devices sending on it learn someone watches.
+    Watch {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+    },
+    /// This device no longer shows the channel.
+    Unwatch {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
     },
 }
 
@@ -90,6 +109,17 @@ pub enum Action {
         payload: Vec<u8>,
         /// When to forget it (device clock, Unix milliseconds).
         expires_at_ms: u64,
+        /// The sender's order (0: none): the host drops a message not above the last it kept from that device.
+        seq: u64,
+    },
+    /// How many other devices watch a channel this device sends on.
+    Watchers {
+        /// The space.
+        space: SpaceId,
+        /// The channel.
+        channel: String,
+        /// How many other devices watch it.
+        watchers: u32,
     },
 }
 
@@ -123,6 +153,9 @@ pub struct SyncEngine {
     spaces: BTreeSet<SpaceId>,
     in_flight: BTreeMap<SpaceId, usize>,
     pulling: BTreeSet<SpaceId>,
+    /// Spaces whose snapshot this device asked for on this connection, though their log is there: a schema update
+    /// lifted a visibility restriction ([`Store::due_snapshots`]).
+    resnapshot: BTreeSet<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
     /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
@@ -142,6 +175,11 @@ pub struct SyncEngine {
     /// Sync-rule subscriptions to ask for again after their stream status: a page said more follow, or a page
     /// didn't follow on from what the device has.
     resubscribe: BTreeSet<u64>,
+    /// The ephemeral channels this device shows, told to the server on every connection.
+    watching: BTreeSet<(SpaceId, String)>,
+    /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted). It refuses their
+    /// changes for now, so they are tried again with growing pauses, and at once when it lists the space as active.
+    closed: BTreeSet<SpaceId>,
 }
 
 impl SyncEngine {
@@ -153,6 +191,7 @@ impl SyncEngine {
             spaces: BTreeSet::new(),
             in_flight: BTreeMap::new(),
             pulling: BTreeSet::new(),
+            resnapshot: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
             retry: BTreeMap::new(),
@@ -165,6 +204,8 @@ impl SyncEngine {
             keyring: Arc::new(NoKeys),
             exact_windows: BTreeSet::new(),
             resubscribe: BTreeSet::new(),
+            watching: BTreeSet::new(),
+            closed: BTreeSet::new(),
         }
     }
 
@@ -201,7 +242,15 @@ impl SyncEngine {
     }
 
     /// Handles one event at `now_ms` and returns what the host must do, in order.
+    ///
+    /// `now_ms` is a wall clock and may go back (the user sets the time, NTP corrects a fast clock). When it is
+    /// below the last event's, every deadline moves back by as much, so a reconnect, a ping, the dead-connection
+    /// check and a refused change's next try each come after the time they still had to wait, not that plus the jump.
+    /// (The engine can't tell how much real time passed between the two events: it counts as none.)
     pub fn handle(&mut self, store: &mut Store, now_ms: u64, ev: Event) -> Result<Vec<Action>, StoreError> {
+        if now_ms < self.now_ms {
+            self.clock_went_back(self.now_ms - now_ms);
+        }
         self.now_ms = now_ms;
         let mut out = Vec::new();
         match ev {
@@ -266,19 +315,30 @@ impl SyncEngine {
                 }
             }
             Event::KeysChanged => self.keys_changed(store, &mut out)?,
-            Event::Ephemeral { space, channel, payload, ttl_ms } => {
+            Event::Ephemeral { space, channel, payload, ttl_ms, seq, links } => {
                 if self.conn == Conn::Live {
                     let payload = if self.keyring.is_private(space) {
                         // No key yet: nothing to say to members we can't reach.
                         let Some(key) = self.keyring.current(space) else { return Ok(out) };
-                        match teisync_crypto::ephemeral::seal_ephemeral(&key, &channel, store.device_id(), &payload) {
+                        let me = store.device_id();
+                        match teisync_crypto::ephemeral::seal_ephemeral_at(&key, &channel, me, seq, &payload) {
                             Ok(p) => p,
                             Err(_) => return Ok(out),
                         }
                     } else {
                         payload
                     };
-                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms }));
+                    out.push(Action::Send(Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq, links }));
+                }
+            }
+            Event::Watch { space, channel } => {
+                if self.watching.insert((space, channel.clone())) && self.conn == Conn::Live {
+                    out.push(Action::Send(Outgoing::Watch { space, channel }));
+                }
+            }
+            Event::Unwatch { space, channel } => {
+                if self.watching.remove(&(space, channel.clone())) && self.conn == Conn::Live {
+                    out.push(Action::Send(Outgoing::Unwatch { space, channel }));
                 }
             }
         }
@@ -286,10 +346,25 @@ impl SyncEngine {
         Ok(out)
     }
 
+    /// The clock went back by `back` ms: the times the engine keeps move back with it, so each wait left is as long
+    /// as before (a server's `retry_after` too). The first event never counts: the engine starts at 0.
+    fn clock_went_back(&mut self, back: u64) {
+        self.reconnect_at_ms = self.reconnect_at_ms.saturating_sub(back);
+        self.last_heard_ms = self.last_heard_ms.saturating_sub(back);
+        self.last_ping_ms = self.last_ping_ms.saturating_sub(back);
+        for (at, _) in self.retry.values_mut() {
+            // 0 means it has gone up and waits for the answer; a time stays a time (above 0) so it is still ticked for.
+            if *at > 0 {
+                *at = at.saturating_sub(back).max(1);
+            }
+        }
+    }
+
     fn reset_session(&mut self) {
         self.retry.clear();
         self.in_flight.clear();
         self.pulling.clear();
+        self.resnapshot.clear();
         self.key_pulls.clear();
         self.key_wanted.clear();
         self.resubscribe.clear();
@@ -370,6 +445,19 @@ impl SyncEngine {
                 self.push_next(store, space, out)?;
             }
             About::Pull(space) => {
+                // A snapshot asked for after a lifted restriction that the server can't send (an older one, under a
+                // schema with key-value or series collections): the space goes on from its log as before.
+                if self.resnapshot.remove(&space) {
+                    store.forget_due_snapshot(space)?;
+                    if kind == ErrorKind::Unsupported {
+                        // The log was held for the snapshot: it goes on from what is applied.
+                        self.pulling.remove(&space);
+                        let have = store.applied_seq(space)?;
+                        self.pull(space, have, out);
+                        self.push_next(store, space, out)?;
+                        return Ok(());
+                    }
+                }
                 // Stop following the space on this connection; the next handshake says whether it's ours again.
                 self.pulling.remove(&space);
                 self.spaces.remove(&space);
@@ -444,28 +532,36 @@ impl SyncEngine {
     }
 
     /// Another device's ephemeral message: opened (in a private space) and handed to the host. One we can't open
-    /// (no key yet, or forged) is dropped; it's short-lived anyway.
-    #[allow(clippy::too_many_arguments)]
+    /// (no key yet, or forged) is dropped; it's short-lived anyway. In a private space a `seq` counts only when the
+    /// seal binds it: one sealed without (an older device) is opened as unordered, so nobody can raise a replayed
+    /// message's order.
     fn heard(
         &self,
         space: SpaceId,
         channel: String,
-        device: DeviceId,
-        account: AccountId,
+        (device, account): (DeviceId, AccountId),
         payload: Vec<u8>,
-        ttl_ms: u32,
+        (ttl_ms, seq): (u32, u64),
         out: &mut Vec<Action>,
     ) {
+        let mut seq = seq;
         let opened = if payload.is_empty() || !self.keyring.is_private(space) {
             Some(payload)
         } else {
-            teisync_crypto::ephemeral::ephemeral_epoch(&payload)
-                .and_then(|e| self.keyring.epoch(space, e))
-                .and_then(|k| teisync_crypto::ephemeral::open_ephemeral(&k, &channel, device, &payload).ok())
+            teisync_crypto::ephemeral::ephemeral_epoch(&payload).and_then(|e| self.keyring.epoch(space, e)).and_then(
+                |k| {
+                    use teisync_crypto::ephemeral::open_ephemeral_at as open;
+                    open(&k, &channel, device, seq, &payload).ok().or_else(|| {
+                        let unordered = open(&k, &channel, device, 0, &payload).ok();
+                        seq = 0;
+                        unordered
+                    })
+                },
+            )
         };
         if let Some(payload) = opened {
             let expires_at_ms = self.now_ms.saturating_add(u64::from(ttl_ms));
-            out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms });
+            out.push(Action::Ephemeral { space, channel, device, account, payload, expires_at_ms, seq });
         }
     }
 
@@ -512,12 +608,16 @@ impl SyncEngine {
             self.retry.remove(&space);
             self.push_next(store, space, out)?;
         }
-        // A space synced by rules: once its queue has drained, read the subscriptions again. The answer holds
-        // every own write a stream selects, and its StreamStatus is the checkpoint that lets go of the rest
-        // (design §6.3).
-        if progress && !self.in_flight.contains_key(&space) && store.syncs_by_rules(space)? {
+        // A space synced by rules, or own writes to a restricted collection (design §6.3.2): once its queue has
+        // drained, read the subscriptions again. The answer holds every own write a stream selects, and its
+        // StreamStatus is the checkpoint that lets go of the rest (design §6.3).
+        let by_rules = progress && store.syncs_by_rules(space)?;
+        let own = progress && !by_rules && store.holds_own(space)?;
+        if (by_rules || own) && !self.in_flight.contains_key(&space) {
             for sub in store.subscriptions()? {
-                if sub.positions.iter().any(|(s, _, _)| *s == space) {
+                // A visibility stream may hold no position in the space yet (nothing was in its bucket there).
+                let visible = own && sub.stream.starts_with(teisync_schema::visibility::VISIBLE_PREFIX);
+                if visible || sub.positions.iter().any(|(s, _, _)| *s == space) {
                     out.push(Action::Send(self.subscribe_msg(sub)));
                 }
             }
@@ -526,7 +626,8 @@ impl SyncEngine {
     }
 
     /// Takes a page of a space's bootstrap snapshot: the log below this device's position is gone, so the space's
-    /// records come instead (design §6.5).
+    /// records come instead, and the change each key of a latest kv collection keeps, opened like pulled changes
+    /// (design §6.5).
     #[allow(clippy::too_many_arguments)]
     fn snapshot(
         &mut self,
@@ -536,16 +637,38 @@ impl SyncEngine {
         after: SnapshotPos,
         next: SnapshotPos,
         records: &[Record],
+        kv: Vec<(Seq, Envelope)>,
         more: bool,
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
-        match store.apply_snapshot(space, upto, after.is_start(), &after.encode(), &next.encode(), records, more)? {
+        let (opened, held) = if kv.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
+            let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
+            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
+            let (opened, held, franked) = self.open_run(space, &writers, kv.into_iter());
+            store.put_franking(space, &franked)?;
+            (opened, held)
+        };
+        let (a, n) = (after.encode(), next.encode());
+        match store.apply_snapshot_page(space, upto, after.is_start(), &a, &n, records, &opened, &held, more)? {
             SnapshotTook::More => out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next })),
             SnapshotTook::Done => {
+                let held = self.resnapshot.remove(&space);
                 self.pulling.remove(&space);
                 self.pull(space, upto, out);
+                if held {
+                    self.push_next(store, space, out)?;
+                }
             }
             SnapshotTook::Stale => {
+                // A run this device asked for itself (a lifted restriction) met another (the log's floor passed it
+                // too): only one of them can follow on. The page that doesn't is let go of, rather than start over,
+                // so the two can't keep restarting each other; the other run's last page settles both.
+                if self.resnapshot.contains(&space) {
+                    return Ok(());
+                }
                 // A page from another run: ask again from what is applied, which starts the snapshot over.
                 self.pulling.remove(&space);
                 let have = store.applied_seq(space)?;
@@ -555,31 +678,105 @@ impl SyncEngine {
         Ok(())
     }
 
-    fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
-        match msg {
-            Incoming::Welcome { server_ms, account, spaces, backend_epoch } => {
-                store.set_server_time(server_ms);
-                store.set_grants(account, &spaces)?;
-                self.conn = Conn::Live;
-                self.failures = 0;
-                self.spaces.extend(spaces.iter().map(|g| g.space));
-                self.restored(store, backend_epoch, out)?;
-                let spaces: Vec<_> = self.spaces.iter().copied().collect();
-                for s in spaces {
-                    self.push_next(store, s, out)?;
-                }
+    /// The account's spaces, then pushes and subscriptions go out: the handshake's answer, or the list again on an
+    /// open connection because something about the spaces changed.
+    fn welcome(
+        &mut self,
+        store: &mut Store,
+        server_ms: u64,
+        account: AccountId,
+        spaces: &[SpaceGrant],
+        backend_epoch: [u8; 16],
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        store.set_server_time(server_ms);
+        // A space the last list had and this one doesn't: the account lost access (design §8b). The store dropped
+        // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
+        // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
+        let dropped = store.set_grants(account, spaces)?;
+        for &space in &dropped {
+            self.pulling.remove(&space);
+            self.resnapshot.remove(&space);
+            self.key_pulls.remove(&space);
+            self.key_wanted.remove(&space);
+            self.retry.remove(&space);
+            if store.pending(space, 1)?.is_empty() {
+                self.spaces.remove(&space);
+            }
+        }
+        self.keyring.granted(store, spaces)?;
+        // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
+        // refused under the old answer are tried again.
+        self.reopen_quarantined(store)?;
+        // On an open connection the server has the subscriptions already, and follows the account's spaces itself.
+        let opened = std::mem::replace(&mut self.conn, Conn::Live) != Conn::Live;
+        self.failures = 0;
+        self.spaces.extend(spaces.iter().map(|g| g.space));
+        self.restored(store, backend_epoch, out)?;
+        let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
+        let readable: BTreeSet<_> = spaces.iter().filter(|g| g.mode != SpaceMode::Private).map(|g| g.space).collect();
+        // Open again: its changes don't sit out the rest of a pause it got for being closed.
+        for open in self.closed.difference(&closed) {
+            self.retry.remove(open);
+        }
+        self.closed = closed;
+        let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        for s in spaces {
+            self.push_next(store, s, out)?;
+        }
+        if !opened {
+            // A space was dropped with what windows and subscriptions held there, which the server still counts as
+            // held on this connection: they are asked for again, so what the account may still read (a server
+            // space's window) comes back, and a space it is back in reads from the start.
+            if !dropped.is_empty() {
                 for sub in store.subscriptions()? {
                     out.push(Action::Send(self.subscribe_msg(sub)));
                 }
             }
+            return Ok(());
+        }
+        // A schema update lifted a visibility restriction (design §6.3.2): the log this device read left that
+        // collection's records out, so each readable or server space it syncs in full takes a snapshot, at its
+        // applied seq, then the log after it as usual. Until the last page the space's log and pushes wait, so
+        // nothing the device applies meanwhile is older in a page than on the device. The server answers in order,
+        // so a push already out is in the pages.
+        for space in store.due_snapshots()? {
+            if !readable.contains(&space) || store.syncs_by_rules(space)? {
+                store.forget_due_snapshot(space)?;
+                continue;
+            }
+            self.resnapshot.insert(space);
+            self.pulling.insert(space);
+            let upto = store.applied_seq(space)?;
+            out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: SnapshotPos::START }));
+        }
+        for sub in store.subscriptions()? {
+            out.push(Action::Send(self.subscribe_msg(sub)));
+        }
+        for (space, channel) in &self.watching {
+            out.push(Action::Send(Outgoing::Watch { space: *space, channel: channel.clone() }));
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        match msg {
+            Incoming::Welcome { server_ms, account, spaces, backend_epoch } => {
+                self.welcome(store, server_ms, account, &spaces, backend_epoch, out)?;
+            }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
-            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms, seq } => {
                 if device != store.device_id() {
-                    self.heard(space, channel, device, account, payload, ttl_ms, out);
+                    self.heard(space, channel, (device, account), payload, (ttl_ms, seq), out);
                 }
             }
-            Incoming::Window { id, space, list_version, ids, records, checksum } => {
-                store.apply_window(id, space, list_version, &ids, &records)?;
+            Incoming::Watchers { space, channel, device, watchers, .. } => {
+                if device == store.device_id() {
+                    out.push(Action::Watchers { space, channel, watchers });
+                }
+            }
+            Incoming::Window { id, space, list_version, ids, records, checksum, next_cursor } => {
+                store.apply_window_page(id, space, list_version, &ids, &records, &next_cursor)?;
                 // The server skipped a record the device's filter wrongly claimed (or a version changed in
                 // between): ask once more with exact fingerprints, which can't be wrong that way.
                 if checksum != 0 && store.window_checksum(id)? != checksum && self.exact_windows.insert(id) {
@@ -597,8 +794,8 @@ impl SyncEngine {
                     self.resubscribe.insert(id);
                 }
             }
-            Incoming::Snapshot { space, upto, after, next, records, more } => {
-                self.snapshot(store, space, upto, after, next, &records, more, out)?;
+            Incoming::Snapshot { space, upto, after, next, records, kv, more } => {
+                self.snapshot(store, space, upto, after, next, &records, kv, more, out)?;
             }
             Incoming::StreamStatus { id, buckets, since } => {
                 store.set_stream_buckets(id, &buckets, since)?;
@@ -620,15 +817,21 @@ impl SyncEngine {
                 self.key_event(store, space, seq, prev, &payload, out)?;
             }
             Incoming::PushResult { space, results } => self.push_result(store, space, results, out)?,
-            // A space that syncs by rules is read through its buckets only.
-            Incoming::Changes { space, .. } | Incoming::Poke { space, .. } if store.syncs_by_rules(space)? => {}
+            // A space that syncs by rules is read through its buckets only; one taking a snapshot it asked for reads
+            // its log after it.
+            Incoming::Changes { space, .. } | Incoming::Poke { space, .. }
+                if self.resnapshot.contains(&space) || store.syncs_by_rules(space)? => {}
             Incoming::Changes { space, after, changes } => {
                 let have = store.applied_seq(space)?;
                 if after > have {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let (opened, held, franked) = self.open_run(space, changes.into_iter().filter(|(s, _)| *s > have));
+                    let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
+                    let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
+                    let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
+                    let (opened, held, franked) =
+                        self.open_run(space, &writers, changes.into_iter().filter(|(s, _)| *s > have));
                     store.apply_remote_quarantining(space, &opened, &held)?;
                     store.put_franking(space, &franked)?;
                     self.pulling.remove(&space);
@@ -667,6 +870,7 @@ impl SyncEngine {
     fn open_run(
         &self,
         space: SpaceId,
+        writers: &dyn Writers,
         changes: impl Iterator<Item = (Seq, Envelope)>,
     ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>, Vec<Franked>) {
         let keys = self.keyring.as_ref();
@@ -675,7 +879,7 @@ impl SyncEngine {
         for (seq, env) in changes {
             let res = match env {
                 Envelope::Plain(cs) if !private => Ok((cs, None)),
-                env => open(space, &env, keys).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
+                env => open(space, &env, keys, writers).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
             };
             match res {
                 Ok((cs, f)) => {
@@ -698,9 +902,17 @@ impl SyncEngine {
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
         type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
         let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
+        let schema = store.shared_schema();
+        let mut kinds: BTreeMap<SpaceId, Option<String>> = BTreeMap::new();
         for q in store.quarantined()? {
+            let kind = match kinds.entry(q.space) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => v.insert(store.space_kind(q.space)?),
+            };
+            let synced = |c, r| store.holds_synced(q.space, c, r).unwrap_or(true);
+            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
             if let Ok(env) = Envelope::from_bytes(&q.body)
-                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref())
+                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &writers)
             {
                 let (changes, franks) = by_space.entry(q.space).or_default();
                 changes.push((q.seq, cs));
@@ -744,17 +956,34 @@ impl SyncEngine {
         }
     }
 
-    fn push_next(&mut self, store: &Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
+    fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting {
+        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.resnapshot.contains(&space)
+        {
             return Ok(());
         }
+        // In a private space, a change this account's role may not make (design §14.1 Rules) goes to "Couldn't sync":
+        // no server can read it to refuse it, and members' devices would refuse it.
+        let role = self.keyring.own_role(space);
+        let pending = loop {
+            let (mut ok, mut refused, mut made) = (Vec::new(), false, BTreeSet::new());
+            for cs in store.pending_within(space, PUSH_BATCH, PUSH_BATCH_BYTES)? {
+                match store.own_write_refusal(space, &cs, role, &mut made)? {
+                    Some(why) => {
+                        store.reject(cs.change_id, ErrorKind::Forbidden.code(), &why)?;
+                        refused = true;
+                    }
+                    None => ok.push(cs),
+                }
+            }
+            // A batch refused whole: the next one goes instead.
+            if !ok.is_empty() || !refused {
+                break ok;
+            }
+        };
         // A private change that can't be sealed yet (no key) waits, and the ones after it too (FIFO).
-        let changes: Vec<Envelope> = store
-            .pending_within(space, PUSH_BATCH, PUSH_BATCH_BYTES)?
-            .into_iter()
-            .map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok())
-            .collect();
+        let changes: Vec<Envelope> =
+            pending.into_iter().map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok()).collect();
         if !changes.is_empty() {
             self.in_flight.insert(space, changes.len());
             out.push(Action::Send(Outgoing::Push { space, changes }));

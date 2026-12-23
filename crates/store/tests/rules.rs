@@ -119,7 +119,81 @@ fn a_space_synced_in_full_keeps_its_records() {
     let bucket = BucketId([2; 16]);
     let r = RecordId::new_v7(1);
     s.apply_rows(id, space, bucket, BucketPos::START, BucketPos::at(Seq(1)), &[task(r, "kept")], &[], false).unwrap();
-    s.set_cursor(space, &[1]).unwrap();
+    assert!(s.syncs_in_full(space).unwrap(), "granted, and its kind doesn't sync by rules");
     s.apply_rows(id, space, bucket, BucketPos::at(Seq(1)), BucketPos::at(Seq(2)), &[], &[(TASK, r)], false).unwrap();
     assert_eq!(ids(&s, space), vec![r]);
+
+    // Once the account left the space, the device drops all of it (#304), what a subscription held included, and
+    // the subscription reads the space from the start if the account is back.
+    let r2 = RecordId::new_v7(2);
+    s.apply_rows(id, space, bucket, BucketPos::at(Seq(2)), BucketPos::at(Seq(3)), &[task(r2, "two")], &[], false)
+        .unwrap();
+    assert_eq!(s.set_grants(AccountId::new_random(), &[]).unwrap(), vec![space]);
+    assert!(!s.syncs_in_full(space).unwrap());
+    assert_eq!(ids(&s, space), vec![]);
+    assert_eq!(s.rule_positions(id).unwrap(), vec![]);
+}
+
+/// The device's clock going back after an ack (the user sets the time, NTP) doesn't keep an own write past the next
+/// stream status: that status comes after the ack, whatever the clock says. One a subscription holds stays.
+#[test]
+fn a_stream_status_lets_go_of_own_writes_acknowledged_before_it_after_the_clock_goes_back() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let (mut s, wall, space) = open("team");
+    let a = s.subscribe("mine", &BTreeMap::new()).unwrap();
+    let bucket = BucketId([3; 16]);
+    wall.0.store(10 * HOUR, Ordering::Relaxed);
+    let (kept, c1) = s.write(space, |w| w.create("task", [("title", Value::from("kept"))])).unwrap();
+    let (gone, c2) = s.write(space, |w| w.create("task", [("title", Value::from("gone"))])).unwrap();
+    s.ack(c1.unwrap(), Seq(1)).unwrap();
+    s.ack(c2.unwrap(), Seq(2)).unwrap();
+    s.apply_rows(a, space, bucket, BucketPos::START, BucketPos::at(Seq(2)), &[task(kept, "kept")], &[], false).unwrap();
+    assert!(s.holds_own(space).unwrap());
+    assert_eq!(ids(&s, space).len(), 2);
+    assert!(ids(&s, space).contains(&gone));
+
+    wall.0.store(9 * HOUR, Ordering::Relaxed);
+    s.set_stream_buckets(a, &[(space, bucket)], None).unwrap();
+    assert_eq!(ids(&s, space), vec![kept], "the write no subscription holds went; the held one stayed");
+    assert!(!s.holds_own(space).unwrap());
+}
+
+/// With no stream status, an own write goes after the window TTL; when the clock went back after its ack, the TTL
+/// counts from the first eviction after that, not from the ack's time ahead.
+#[test]
+fn the_ttl_of_an_own_write_counts_from_now_when_the_clock_went_back_after_its_ack() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let (mut s, wall, space) = open("team");
+    wall.0.store(100 * HOUR, Ordering::Relaxed);
+    let (_, change) = s.write(space, |w| w.create("task", [("title", Value::from("mine"))])).unwrap();
+    s.ack(change.unwrap(), Seq(1)).unwrap();
+
+    wall.0.store(10 * HOUR, Ordering::Relaxed);
+    s.evict_windows().unwrap();
+    assert_eq!(ids(&s, space).len(), 1, "kept for the TTL");
+    wall.0.store(10 * HOUR + WINDOW_TTL_MS + 1, Ordering::Relaxed);
+    s.evict_windows().unwrap();
+    assert!(ids(&s, space).is_empty(), "the TTL ran from the eviction after the clock went back");
+    assert!(!s.holds_own(space).unwrap());
+}
+
+/// What an ended subscription held stays for the window TTL; when the clock went back after it ended, the TTL counts
+/// from the first eviction after that, not from the end's time ahead.
+#[test]
+fn the_ttl_of_what_an_ended_subscription_held_counts_from_now_when_the_clock_went_back() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let (mut s, wall, space) = open("team");
+    let a = s.subscribe("mine", &BTreeMap::new()).unwrap();
+    let r = RecordId::new_v7(1);
+    wall.0.store(100 * HOUR, Ordering::Relaxed);
+    s.apply_rows(a, space, BucketId([1; 16]), BucketPos::START, BucketPos::at(Seq(1)), &[task(r, "one")], &[], false)
+        .unwrap();
+    s.unsubscribe(a).unwrap();
+
+    wall.0.store(10 * HOUR, Ordering::Relaxed);
+    s.evict_windows().unwrap();
+    assert_eq!(ids(&s, space), vec![r], "kept for the TTL");
+    wall.0.store(10 * HOUR + WINDOW_TTL_MS + 1, Ordering::Relaxed);
+    s.evict_windows().unwrap();
+    assert!(ids(&s, space).is_empty(), "the TTL ran from the eviction after the clock went back");
 }

@@ -125,7 +125,9 @@ async fn members_leave_hand_over_and_delete() {
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(body(&b, space, after), None, "bob reads nothing written after he left");
-    assert_eq!(body(&b, space, old), Some(Value::from("before")), "and keeps what he had");
+    // His device dropped what it had of the space once the server's list of his spaces no longer had it (#304).
+    eventually("bob's device dropped the space", || body(&b, space, old).is_none()).await;
+    assert!(b.left_spaces().unwrap().iter().any(|l| l.space == space));
     assert!(b.leave(space).await.is_err(), "he left already");
 
     // Alice hands the admin role to Carol and leaves; Carol's device moves the space on again.

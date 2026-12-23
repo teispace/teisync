@@ -493,7 +493,8 @@ impl EpochKey {
         &self.key
     }
 
-    /// A purpose subkey: `change`, `snapshot`, `ephemeral`, `wrap`, `prev`, `push`, `link`, `cdc`, `blind`.
+    /// A purpose subkey: `change`, `snapshot`, `ephemeral`, `wrap`, `prev`, `push`, `link`, `cdc`, `blind`,
+    /// `child` (wrapping the epoch keys of spaces that have this one as their parent).
     pub fn subkey(&self, purpose: &str) -> Secret32 {
         let mut ctx = Vec::with_capacity(20);
         ctx.extend_from_slice(self.space.as_bytes());
@@ -504,6 +505,17 @@ impl EpochKey {
     /// A collection's blinded name in sealed headers: HMAC(blind subkey, name), 16 bytes. Stable within an epoch.
     pub fn blind(&self, name: &str) -> [u8; 16] {
         hmac16(&self.subkey("blind"), name.as_bytes())
+    }
+
+    /// A key of a kv collection that keeps only its latest entries, blinded for sealed headers (design §5, §7.2):
+    /// HMAC(blind subkey, "teisync/v1/kv-key" ‖ collection (4, BE) ‖ key), 16 bytes. Stable within an epoch, so the
+    /// server matches a key's changes without learning the key.
+    pub fn blind_kv(&self, coll: u32, key: &[u8]) -> [u8; 16] {
+        let mut msg = Vec::with_capacity(21 + key.len());
+        msg.extend_from_slice(b"teisync/v1/kv-key");
+        msg.extend_from_slice(&coll.to_be_bytes());
+        msg.extend_from_slice(key);
+        hmac16(&self.subkey("blind"), &msg)
     }
 }
 
@@ -566,5 +578,9 @@ mod tests {
         assert_ne!(k.subkey("change"), k2.subkey("change"));
         assert_eq!(k.blind("note"), k.blind("note"));
         assert_ne!(k.blind("note"), k.blind("task"));
+        assert_eq!(k.blind_kv(5, b"ana"), k.blind_kv(5, b"ana"));
+        assert_ne!(k.blind_kv(5, b"ana"), k.blind_kv(5, b"bo"));
+        assert_ne!(k.blind_kv(5, b"ana"), k.blind_kv(6, b"ana"));
+        assert_ne!(k.blind_kv(5, b"ana"), k2.blind_kv(5, b"ana"), "a new epoch blinds keys anew");
     }
 }

@@ -151,6 +151,44 @@ public  final class Error extends
 
   }
 
+  public static final int RETRY_AFTER_MS_FIELD_NUMBER = 3;
+  private long retryAfterMs_;
+  /**
+   * <pre>
+   * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+   * </pre>
+   *
+   * <code>uint64 retry_after_ms = 3;</code>
+   * @return The retryAfterMs.
+   */
+  @java.lang.Override
+  public long getRetryAfterMs() {
+    return retryAfterMs_;
+  }
+  /**
+   * <pre>
+   * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+   * </pre>
+   *
+   * <code>uint64 retry_after_ms = 3;</code>
+   * @param value The retryAfterMs to set.
+   */
+  private void setRetryAfterMs(long value) {
+    
+    retryAfterMs_ = value;
+  }
+  /**
+   * <pre>
+   * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+   * </pre>
+   *
+   * <code>uint64 retry_after_ms = 3;</code>
+   */
+  private void clearRetryAfterMs() {
+
+    retryAfterMs_ = 0L;
+  }
+
   public static com.teispace.teisync.proto.client.v1.Error parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -388,6 +426,46 @@ public  final class Error extends
       return this;
     }
 
+    /**
+     * <pre>
+     * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+     * </pre>
+     *
+     * <code>uint64 retry_after_ms = 3;</code>
+     * @return The retryAfterMs.
+     */
+    @java.lang.Override
+    public long getRetryAfterMs() {
+      return instance.getRetryAfterMs();
+    }
+    /**
+     * <pre>
+     * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+     * </pre>
+     *
+     * <code>uint64 retry_after_ms = 3;</code>
+     * @param value The retryAfterMs to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRetryAfterMs(long value) {
+      copyOnWrite();
+      instance.setRetryAfterMs(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+     * </pre>
+     *
+     * <code>uint64 retry_after_ms = 3;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRetryAfterMs() {
+      copyOnWrite();
+      instance.clearRetryAfterMs();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.Error)
   }
   @java.lang.Override
@@ -406,10 +484,11 @@ public  final class Error extends
           java.lang.Object[] objects = new java.lang.Object[] {
             "code_",
             "message_",
+            "retryAfterMs_",
           };
           java.lang.String info =
-              "\u0000\u0002\u0000\u0000\u0001\u0002\u0002\u0000\u0000\u0000\u0001\f\u0002\u0208" +
-              "";
+              "\u0000\u0003\u0000\u0000\u0001\u0003\u0003\u0000\u0000\u0000\u0001\f\u0002\u0208" +
+              "\u0003\u0003";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

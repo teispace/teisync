@@ -1,0 +1,33 @@
+# A name given to another tag: writes by it would land on another field.
+=== old
+version = 2
+[collections.ride]
+id = 1
+fields = { distance_m = { tag = 1, type = "i64", aliases = ["distance"] }, length = { tag = 2, type = "i64" }, span = { tag = 4, type = "i64", aliases = ["width"] } }
+=== new
+version = 3
+[collections.ride]
+id = 1
+fields = { distance_m = { tag = 1, type = "i64" }, length = { tag = 2, type = "i64" }, trip_km = { tag = 3, type = "i64", aliases = ["distance"] }, span = { tag = 4, type = "i64" }, breadth = { tag = 5, type = "i64", aliases = ["width"] } }
+=== report
+schema 2 -> 3: 2 breaking, 2 needing care, 2 compatible
+
+breaking [alias_moved] ride.trip_km: alias `distance` added, which named tag 1 before
+  Backends and apps that use the name would write another field, and a device that skipped the versions between would rename that field's column into this one. A name never moves to another tag.
+
+breaking [alias_moved] ride.breadth: alias `width` added, which named tag 4 before
+  Backends and apps that use the name would write another field, and a device that skipped the versions between would rename that field's column into this one. A name never moves to another tag.
+
+needs care [alias_removed] ride.distance_m: alias `distance` removed
+  Backends and device writes that still use it are refused, code generated with it stops compiling, and a device that skipped every version with the alias gets a new, empty column. Drop an alias once no backend or app version in use names the field by it.
+
+needs care [alias_removed] ride.span: alias `width` removed
+  Backends and device writes that still use it are refused, code generated with it stops compiling, and a device that skipped every version with the alias gets a new, empty column. Drop an alias once no backend or app version in use names the field by it.
+
+compatible [field_added] ride.trip_km: added (tag 3, i64)
+
+compatible [field_added] ride.breadth: added (tag 5, i64)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

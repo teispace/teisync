@@ -65,6 +65,8 @@ pub(crate) struct Running {
     pub(crate) metrics: String,
     pub(crate) dir: PathBuf,
     child: tokio::process::Child,
+    /// Standard error, read as it comes (a full pipe would block the server's logging), when started with `logs`.
+    stderr: Option<tokio::task::JoinHandle<Vec<u8>>>,
 }
 
 impl Running {
@@ -82,14 +84,29 @@ impl Running {
         tokio::time::timeout(within, self.child.wait()).await.ok().map(Result::unwrap)
     }
 
+    /// Kills the server (no clean shutdown, as a crash would) and starts it again on the same directory and
+    /// database, with `opts`, on fresh ports.
+    pub(crate) async fn restart(&mut self, opts: &Options<'_>) {
+        let _ = self.child.kill().await;
+        for _ in 0..5 {
+            if let Some(mut fresh) = try_start(&self.dir, opts).await {
+                std::mem::swap(&mut self.child, &mut fresh.child);
+                self.addr.clone_from(&fresh.addr);
+                self.metrics.clone_from(&fresh.metrics);
+                // `fresh` now holds the killed process; the directory stays ours.
+                fresh.dir = PathBuf::new();
+                return;
+            }
+        }
+        panic!("teisync-server didn't start again in 5 tries");
+    }
+
     /// Stops the server and returns what it logged (when started with `logs`).
     pub(crate) async fn stop_and_logs(mut self) -> String {
         let _ = self.child.start_kill();
-        let mut out = String::new();
-        if let Some(mut err) = self.child.stderr.take() {
-            let _ = err.read_to_string(&mut out).await;
-        }
-        out
+        let Some(reader) = self.stderr.take() else { return String::new() };
+        let bytes = tokio::time::timeout(Duration::from_secs(10), reader).await.unwrap().unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
@@ -222,7 +239,14 @@ listen = "{metrics}"
     if child.try_wait().unwrap().is_some() {
         return None;
     }
-    Some(Running { addr, metrics, dir: dir.to_path_buf(), child })
+    let stderr = child.stderr.take().map(|mut err| {
+        tokio::spawn(async move {
+            let mut out = Vec::new();
+            let _ = err.read_to_end(&mut out).await;
+            out
+        })
+    });
+    Some(Running { addr, metrics, dir: dir.to_path_buf(), child, stderr })
 }
 
 /// Polls `f` for up to 5 s.
@@ -245,4 +269,27 @@ pub(crate) async fn eventually_async<F: std::future::Future<Output = bool>>(mut 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     false
+}
+
+/// Lowercase hex of `bytes`.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut h, b| {
+        use std::fmt::Write;
+        let _ = write!(h, "{b:02x}");
+        h
+    })
+}
+
+/// Registers a new device for `user` and gives it the push target `target` (named `app`; its `device` is filled
+/// in); returns the device.
+pub(crate) async fn push_device(addr: &str, user: &str, mut target: serde_json::Value) -> teisync::DeviceId {
+    let me = teisync_crypto::keys::AccountKeys::generate().unwrap();
+    let device = teisync::DeviceId::new_random();
+    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
+    assert_eq!(http(addr, "POST", "/v1/devices", &token(user), &cert).await.0, 204);
+    target["device"] = device.to_string().into();
+    let (status, body) = http(addr, "PUT", "/v1/push/targets/app", &token(user), &target.to_string()).await;
+    assert_eq!(status, 204, "{body}");
+    device
 }

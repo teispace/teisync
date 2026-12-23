@@ -9,12 +9,16 @@ repository.workspace = true
 
 [features]
 # Async test functions any backend runs against itself (tests only).
-conformance = ["dep:tokio"]
+conformance = ["tokio/rt"]
 
 [dependencies]
 teisync-foundation.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, optional = true, features = ["rt"] }
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

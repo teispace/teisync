@@ -16,16 +16,19 @@
 pub mod conformance;
 mod error;
 mod plan;
+pub mod retry;
+pub mod row;
 mod store;
 mod types;
 
 pub use error::StoreError;
-pub use plan::{CommitPlan, plan_commit};
+pub use plan::{CommitPlan, KvPlan, expired_plan, plan_commit, plan_kv, reindex_plan};
+pub use retry::{RetryObserver, retry_conflicts, set_retry_observer};
 pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 8] = [
+pub const ACCOUNT_TABLES: [&str; 17] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -34,33 +37,57 @@ pub const ACCOUNT_TABLES: [&str; 8] = [
     "device_links",
     "account_quotas",
     "space_invites",
+    "identity_changes",
+    "push_targets",
+    "share_links",
+    "contact_asks",
+    "scheduled_notify",
+    "account_limits",
+    "account_usage",
+    "api_keys",
+    "support_requests",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 15] = [
+pub const SPACE_TABLES: [&str; 23] = [
     "changes",
     "series",
     "series_deleted",
+    "kv_latest",
+    "kv_stale",
+    "records_expired",
     "dedupe",
     "device_seqs",
     "members",
     "records",
+    "record_search",
     "bucket_rows",
     "key_events",
     "windows",
     "outbox",
     "blobs",
     "space_invites",
+    "share_links",
     "space_limits",
+    "scheduled_notify",
+    "membership_feeds",
+    "space_authors",
     "spaces",
 ];
+/// The tables that grow with use, which [`SyncStore::storage_size`] reports on: the change logs, the materialised
+/// records, series chunks, sync-rule buckets, the key logs and the event outbox.
+pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_rows", "key_events", "outbox"];
 pub use types::{
-    AccountDevice, AuditEntry, AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage,
-    BucketPos, BucketRead, BucketRow, BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink,
-    DeviceRegistration, FeedId, FeedStats, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome,
-    Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent, NewSession,
-    NewSpace, OutboxEvent, OutboxPos, OutboxState, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection,
-    ScannedRecord, SeriesChunkRow, SeriesKey, SessionRotation, SnapshotPage, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredKeyEvent,
-    StoredWindow, feed_stats, outbox_error, window_ids, window_ids_from,
+    AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
+    BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketPos, BucketRead, BucketRow, BucketUpsert,
+    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, Expect, FeedId, FeedStats,
+    FeedStep, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatest,
+    KvLatestRow, KvPage, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, SUPPORT_USED_EVERY_MS,
+    ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
+    ShareLink, ShareLive, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SupportState,
+    TableSize, feed_stats, outbox_error, outbox_ids, storage_size, window_ids, window_ids_from,
 };
