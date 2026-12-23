@@ -763,6 +763,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         let update = SpaceUpdate { members: members.to_vec(), expiries, events, ..SpaceUpdate::default() };
         self.store.update_space(tenant, space, update).await?;
         self.gw.publish_members(tenant, space, members).await;
+        // A private space's members are in its signed log: removing or banning one here ends delivery at once, and
+        // asks an admin's device to sign the removal that starts a new epoch without it (#188).
+        if info.mode == SpaceMode::Private
+            && members.iter().any(|m| matches!(m.state, MemberState::Removed | MemberState::Banned))
+            && let Some(posted) = self.gw.server.request_removal(tenant, space).await?
+        {
+            self.gw.publish_keys(tenant, posted).await;
+        }
         Ok(())
     }
 
