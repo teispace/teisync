@@ -2012,7 +2012,9 @@ impl Keyring for StoreKeyring {
             let seen = self
                 .read(|s| s.claim_ids.iter().any(|(sp, id)| *sp == space && id.as_slice() == claim.id.as_slice()))
                 .unwrap_or(true);
-            if !seen {
+            // Only a claim whose MAC checks counts: a forged one under the same id can't use the invite up.
+            let genuine = self.epoch(space, claim.epoch).is_some_and(|k| claim.check(space, &k).is_ok());
+            if !seen && genuine {
                 let mut ids = self.read(|s| s.claim_ids.clone()).unwrap_or_default();
                 ids.push((space, claim.id.to_vec()));
                 ids.drain(..ids.len().saturating_sub(MAX_CLAIM_IDS));
