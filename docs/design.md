@@ -198,14 +198,16 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
 **Today** (#164 part 1): group commit is per node. Each push joins its space's queue on the node it reached; whoever
 takes the queue's turn runs every push waiting there (up to `[sync] max_push_changes` changes) as one pass under one
 lock and one commit, judging each push as if it had taken the lock after the one before (its own device, membership,
-rules policy and author binding), and answers each with its own results. A change that waits for a field key holds
-back the rest of its own push only. One push of the group carries the commit's changes in seq order, so the commit
+rules policy and author binding), and answers each with its own results. A group holds one push per device (the
+leader's own first), so a device's pushes keep their order and a change sent twice is judged against its first
+answer. A change that waits for a field key, or doesn't fit the space's or account's bytes, holds back the rest of
+its own push only. One push of the group carries the commit's changes in seq order, so the commit
 is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
 the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
 take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
 `teisync_push_group` (pushes that shared each push's commit). Many devices liking one post no longer wait for a
-lock take and a commit each: on SQLite the space took about 190,000 likes a minute from 500 devices with a mean
-lock wait of 0.1 ms, against about 55,000 to 100,000 and 260 to 480 ms without it (`docs/benchmarks.md`). Ordering
+lock take and a commit each: on SQLite the space took 145,000 to 234,000 likes a minute from 500 devices with a
+mean lock wait under 0.2 ms, against 55,000 to 100,000 and 260 to 480 ms without it (`docs/benchmarks.md`). Ordering
 per bucket (G8, §14.2) is not built: one post is one bucket, so it wouldn't help the hottest case, and the log's
 single order is what devices' positions, checkpoints and checksums rely on.
 

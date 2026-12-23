@@ -348,15 +348,16 @@ SQLite, 20 s per run:
 | 10,000 a minute | on | 9,999 | 0.9 / 3.0 / 3.8 / 6.3 ms | 3,251 for 3,333 pushes | 0.06 ms | 1.1 |
 | 10,000 a minute, pulling | off | 10,011 | 0.8 / 4.2 / 6.2 / 10.6 ms | one per push | 0.23 ms | 1.0 |
 | 10,000 a minute, pulling | on | 9,987 | 0.6 / 3.4 / 4.5 / 6.0 ms | 3,261 for 3,329 pushes | 0.06 ms | 1.0 |
-| as fast as answered | off | 55,281 (100,683 in an earlier run) | 232 / 1,131 / 25,242 / 26,025 ms | one per push | 479 ms | 1.0 |
-| as fast as answered | on | 191,394 | 43 / 603 / 1,098 / 2,907 ms | 13,084 for 63,876 pushes | 0.11 ms | 10.7 |
+| as fast as answered | off | 55,281 to 100,683 (3 runs) | 232–254 / 1,131–1,327 / 1,475–25,242 ms (p50 / p95 / p99) | one per push | 258–479 ms | 1.0 |
+| as fast as answered | on | 145,479 to 234,360 (3 runs) | 27–76 / 429–846 / 835–1,534 ms (p50 / p95 / p99) | one per 5 pushes | 0.08–0.19 ms | 10.7–11.9 |
 
 - At 10,000 likes a minute one SQLite space has room to spare either way: a push holds the lock for well under a
   millisecond, so pushes rarely meet. Group commit trims the tail (p99 5.8 to 3.8 ms) because the few that meet share
   a commit instead of queueing.
-- Saturated, every push waited its turn for the lock and a commit (mean wait 479 ms, a p99 of 25 s). With group commit
-  the pushes queued meanwhile commit together, about 11 a commit: 3.5 times the likes, and the lock is free again
-  within a millisecond. The rest of the tail is the server's CPU, shared here with the 500 devices.
+- Saturated, every push waited its turn for the lock and a commit (mean wait up to 479 ms, a p99 up to 25 s). With
+  group commit the pushes queued meanwhile commit together, about 11 a commit: two to three times the likes, and the
+  lock is free again within a millisecond. The rest of the tail is the server's CPU, shared here with the 500 devices
+  and other work on the Mac (load average 3 to 14 during these runs, hence the spread).
 - Postgres and MySQL pay a network round trip per statement while they hold the space's row lock: a push makes
   nine storage calls under it (`begin_write`, `known_changes`, `device_seqs`, `authors`, `limits`,
   `write_account_limits`, `expired`, `read_records`, `commit`), so with the millisecond round trips of Docker Desktop

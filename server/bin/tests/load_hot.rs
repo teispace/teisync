@@ -78,6 +78,8 @@ struct Shared {
     totals: Totals,
     /// Each acknowledged like's wait, from the tap to the server's answer (µs).
     waits: Mutex<Vec<u64>>,
+    /// The first few errors devices were sent.
+    error_messages: Mutex<Vec<String>>,
     ready: tokio::sync::mpsc::Sender<()>,
 }
 
@@ -152,8 +154,12 @@ async fn device(sh: Arc<Shared>, subject: String) {
                         pulling = true;
                         tx.send(send(&mut codec, Outgoing::Pull { space, after: applied })).await.unwrap();
                     }
-                    Incoming::Error { .. } => {
+                    Incoming::Error { kind, message, .. } => {
                         totals.errors.fetch_add(1, Ordering::Relaxed);
+                        let mut seen = sh.error_messages.lock().await;
+                        if seen.len() < 5 {
+                            seen.push(format!("{kind:?}: {message}"));
+                        }
                     }
                     _ => {}
                 }
@@ -233,7 +239,9 @@ async fn many_devices_like_one_post() {
     let extra = format!(
         "[sync]\ngroup_commit = {group}\n\
          [limits.push]\ntenant = {{ per_sec = 50000, burst = 50000 }}\naccount = {{ per_sec = 50000, burst = 50000 }}\n\
-         [limits.pull]\ntenant = {{ per_sec = 50000, burst = 50000 }}\naccount = {{ per_sec = 50000, burst = 50000 }}\n"
+         device = {{ per_sec = 50000, burst = 50000 }}\nconnection = {{ per_sec = 50000, burst = 50000 }}\n\
+         [limits.pull]\ntenant = {{ per_sec = 50000, burst = 50000 }}\naccount = {{ per_sec = 50000, burst = 50000 }}\n\
+         device = {{ per_sec = 50000, burst = 50000 }}\nconnection = {{ per_sec = 50000, burst = 50000 }}\n"
     );
     let extra = extra.as_str();
     let pool = std::env::var("TEISYNC_HOT_POOL").ok().and_then(|v| v.parse().ok());
@@ -266,6 +274,7 @@ async fn many_devices_like_one_post() {
         stop_at: Mutex::new(None),
         totals: Totals::default(),
         waits: Mutex::new(Vec::new()),
+        error_messages: Mutex::new(Vec::new()),
         ready,
     });
     let mut tasks = Vec::with_capacity(n as usize);
@@ -346,7 +355,7 @@ async fn many_devices_like_one_post() {
     let counter = page["records"][0]["fields"]["likes"].as_i64().unwrap_or_else(|| panic!("no likes in {out}"));
     println!("  the post's counter: {counter}");
     assert_eq!(counter as u64, acked, "the counter counts every acknowledged like once");
-    assert_eq!(t.errors.load(Ordering::Relaxed), 0);
+    assert_eq!(t.errors.load(Ordering::Relaxed), 0, "{:?}", sh.error_messages.lock().await);
     assert_eq!(refused, 0);
     for t in tasks {
         t.abort();

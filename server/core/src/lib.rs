@@ -781,34 +781,31 @@ impl<S: SyncStore> Server<S> {
     /// A push through its space's lane (design §4.5): it either gets its answer from the pass of another push that
     /// leads, or leads a pass over what is queued itself.
     async fn push_grouped(&self, space: SpaceId, mut push: Waiting) -> Result<Pushed, CoreError> {
-        let tenant = push.session.tenant;
-        let lane = self.lanes.lane(tenant, space);
+        let joined = self.lanes.join(push.session.tenant, space);
+        let Some(lane) = joined.lane() else { return Err(group_lost()) };
         let (tx, mut rx) = oneshot::channel();
-        let token = self.lanes.token();
-        push.token = token;
+        push.token = joined.token;
         push.answer = tx;
         lane.enqueue(push);
-        let answer = loop {
+        loop {
             let leading = tokio::select! {
                 biased;
-                answer = &mut rx => break answer.unwrap_or_else(|_| Err(group_lost())),
+                answer = &mut rx => return answer.unwrap_or_else(|_| Err(group_lost())),
                 leading = lane.leader.lock() => leading,
             };
             // An earlier leader may have answered it while this one waited for the lock.
             match rx.try_recv() {
-                Ok(answer) => break answer,
-                Err(oneshot::error::TryRecvError::Closed) => break Err(group_lost()),
+                Ok(answer) => return answer,
+                Err(oneshot::error::TryRecvError::Closed) => return Err(group_lost()),
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            let group = lane.take(self.config.max_push_changes.max(1));
+            let group = lane.take(joined.token, self.config.max_push_changes.max(1));
             if group.is_empty() {
-                break Err(group_lost());
+                return Err(group_lost());
             }
-            self.run_group(space, group, token).await;
+            self.run_group(space, group, joined.token).await;
             drop(leading);
-        };
-        self.lanes.release(tenant, space, &lane);
-        answer
+        }
     }
 
     /// Answers each push of `group`: in one pass when it holds several, and one by one when that pass can't finish
@@ -923,33 +920,30 @@ impl<S: SyncStore> Server<S> {
             logged
         };
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
+        let starts: Vec<usize> = ranges.iter().skip(1).map(|r| r.start).collect();
+        // The keys each push found; any of them seals any change of the pass.
+        let fetched: std::borrow::Cow<'_, fields::Fetched> = match units.as_slice() {
+            [one] => std::borrow::Cow::Borrowed(one.fetched),
+            _ => std::borrow::Cow::Owned(units.iter().flat_map(|u| u.fetched.clone()).collect()),
+        };
         let limits = w.limits().await?;
         // Holds the account's lock to the commit when it has limits: its other spaces' pushes judge after this one.
         let account = w.account_limits().await?;
         let (sealed, mut batch, limited) = loop {
-            // Sealed push by push: a change waiting for a key holds back the rest of its own push only.
-            let mut sealed: Option<Vec<Envelope>> = None;
-            for (u, r) in units.iter().zip(&ranges) {
-                let part = &changes[r.clone()];
-                match self.seal_changes(&mut w, t, &info, part, &mut verdicts[r.clone()], u.fetched).await? {
-                    fields::Sealed::Needs(scopes) => return Ok(GroupPass::Needs(scopes)),
-                    fields::Sealed::Changes(done) => {
-                        sealed.get_or_insert_with(|| changes[..r.start].to_vec()).extend(done);
-                    }
-                    fields::Sealed::AsTheyAre => {
-                        if let Some(s) = &mut sealed {
-                            s.extend_from_slice(part);
-                        }
-                    }
-                }
-            }
+            // A change waiting for a key holds back the rest of its own push only.
+            let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, &fetched, &starts).await? {
+                fields::Sealed::Needs(scopes) => return Ok(GroupPass::Needs(scopes)),
+                fields::Sealed::Changes(sealed) => Some(sealed),
+                fields::Sealed::AsTheyAre => None,
+            };
             let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
             let series = series_indexes(stored, &mut verdicts);
             let deleted = deleted_series(&mut w, &series, &verdicts).await?;
             let mut gates = self.gates(&mut w, &info, &limits, account.as_ref(), stored, &verdicts).await?;
             let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
             let room = Room::new(&info, &limits, account.as_ref(), self.config.limits.max_private_space_bytes);
-            let (batch, limited) = self.batch(room, &mut gates, &changes, stored, &series, deleted, &mut verdicts)?;
+            let (batch, limited) =
+                self.batch(room, &mut gates, &changes, stored, &series, deleted, &mut verdicts, &starts)?;
             let refused = accepted.iter().zip(&verdicts).any(|(was, v)| *was && matches!(v, Verdict::Refuse(..)));
             // What is refused here gives its records no subject, so the changes after it are sealed again without it.
             // That refuses no more for these limits, so it ends.
@@ -1218,7 +1212,7 @@ impl<S: SyncStore> Server<S> {
         // What goes into the database; `e`, in clear, is what devices are told.
         let mut verdict = [Verdict::Accept(None)];
         let one = std::slice::from_ref(&e);
-        let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched).await?;
+        let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched, &[]).await?;
         if let [Verdict::Refuse(kind, why) | Verdict::Later(kind, why)] = verdict {
             return Err(CoreError::Refused(kind, why));
         }
@@ -1544,7 +1538,7 @@ impl<S: SyncStore> Server<S> {
     /// becomes a refusal (`too_large`), and so does a chunk of a series in `deleted` or deleted by an earlier
     /// change of the batch (`not_found`, design §9b). In a space with a size quota (`[limits]` for private spaces,
     /// the space's own `limits.bytes`, or its account's), the first change that doesn't fit and everything after it
-    /// wait (`quota`, retried): nothing is lost, and the device's order holds. A change that deletes series always
+    /// in its push wait (`quota`, retried; `pushes`: where each push after the first starts): nothing is lost, and the device's order holds. A change that deletes series always
     /// fits, since it frees space. A change that would take a collection past the space's or the account's record
     /// limit is refused for good (`quota`, `limit_reached`), and so is one that writes a record expired from Trash
     /// (`not_found`, design §6.5).
@@ -1558,11 +1552,17 @@ impl<S: SyncStore> Server<S> {
         series: &[SeriesIndex],
         mut deleted: HashSet<SeriesKey>,
         verdicts: &mut [Verdict],
+        pushes: &[usize],
     ) -> Result<(CommitBatch, Vec<PlanLimit>), CoreError> {
         let mut batch = CommitBatch::default();
         let mut limited = Vec::new();
         let mut full: Option<String> = None;
-        for (((sent, e), v), index) in changes.iter().zip(stored).zip(verdicts.iter_mut()).zip(series) {
+        for (i, (((sent, e), v), index)) in changes.iter().zip(stored).zip(verdicts.iter_mut()).zip(series).enumerate()
+        {
+            // A change that didn't fit holds back the rest of its own push; the next push's may fit.
+            if pushes.contains(&i) {
+                full = None;
+            }
             if let Some(why) = &full {
                 if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
