@@ -318,18 +318,18 @@ impl Rehearsal {
 
     /// The restore rehearsal's first phase: a readable space made by the backend, both devices in it, a batch each.
     async fn seed(&self) {
-        let (ann, bo) =
-            (format!("ann-{}", uuid::Uuid::new_v4().simple()), format!("bo-{}", uuid::Uuid::new_v4().simple()));
+        let sub = |who: &str| format!("{who}-{}", uuid::Uuid::new_v4().simple());
+        let (ann, bo, cara) = (sub("ann"), sub("bo"), sub("cara"));
+        let members: Vec<Json> = [&ann, &bo, &cara].map(|s| json!({ "subject": s, "role": 2 })).into();
         let (status, made) = self
             .admin(
                 reqwest::Method::POST,
                 "/v1/admin/spaces",
-                Some(json!({ "tenant": TENANT, "kind": "ride", "mode": "readable",
-                    "members": [{ "subject": ann, "role": 2 }, { "subject": bo, "role": 2 }] })),
+                Some(json!({ "tenant": TENANT, "kind": "ride", "mode": "readable", "members": members })),
             )
             .await;
         assert_eq!(status, 201, "{made}");
-        let state = json!({ "space": made["id"], "ann": ann, "bo": bo, "batches": {} });
+        let state = json!({ "space": made["id"], "ann": ann, "bo": bo, "cara": cara, "batches": {} });
         std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
         self.batch("seed", true).await;
     }
@@ -344,15 +344,18 @@ impl Rehearsal {
         std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
     }
 
-    /// Each device writes 5 notes into the space. `online`: they go live first and the phase waits until the server
-    /// holds them all; otherwise (the server is down) the notes wait in the devices' outboxes.
+    /// Ann's and Bo's devices write 5 notes each into the space. `online`: they go live first and the phase waits
+    /// until the server holds them all and Cara's device, which only reads, has them too (so its position is past
+    /// them); otherwise (the server is down) the notes wait in the outboxes.
     async fn batch(&self, name: &str, online: bool) {
         let (mut state, space) = self.state();
         let a = self.device("ann", state["ann"].as_str().unwrap(), None);
         let b = self.device("bo", state["bo"].as_str().unwrap(), None);
+        let c = self.device("cara", state["cara"].as_str().unwrap(), None);
         if online {
             live(&a, "Ann").await;
             live(&b, "Bo").await;
+            live(&c, "Cara").await;
         }
         let mut ids = Vec::new();
         for (who, c) in [("ann", &a), ("bo", &b)] {
@@ -372,12 +375,18 @@ impl Rehearsal {
                 assert!(t.elapsed() < Duration::from_secs(60), "the server took the {name} batch");
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
+            until("Cara's device has the batch", || {
+                ids.iter()
+                    .all(|id| c.read(|s| s.get(space, "note", id.parse::<RecordId>().unwrap())).unwrap().is_some())
+            })
+            .await;
         } else {
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert!(!matches!(*a.status().borrow(), SyncStatus::Live), "the server is down");
         }
         a.stop();
         b.stop();
+        c.stop();
         state["batches"][name] = json!(ids);
         self.save(&state);
         let at = if online { "the server holds them" } else { "the server is down: they wait on the devices" };
@@ -461,6 +470,32 @@ impl Rehearsal {
              {l2}/10 (accepted before the restore, after its target: {again})."
         ));
 
+        // Cara's device wrote nothing after the target, but had pulled up to the end of the lost batch: does it push,
+        // and does it see what is written after the restore?
+        let c = self.device("cara", state["cara"].as_str().unwrap(), None);
+        live(&c, "Cara").await;
+        let (cara_note, _) = c.write(space, |w| w.create("note", [("body", "from Cara".into())])).unwrap();
+        let (cara_taken, _) = self.server_takes(space, &[cara_note]).await;
+        let ann_sees_cara = sees(&a, space, cara_note, "from Cara").await;
+        let rec = uuid::Uuid::now_v7().to_string();
+        let ops = json!({ "tenant": TENANT, "ops": [{ "op": "create", "collection": "note", "id": rec,
+            "fields": { "body": "from the backend" } }] });
+        let (status, said) =
+            self.admin(reqwest::Method::POST, &format!("/v1/admin/spaces/{space}/changes"), Some(ops)).await;
+        assert_eq!(status, 201, "{said}");
+        let backend: RecordId = rec.parse().unwrap();
+        let cara_sees_backend = sees(&c, space, backend, "from the backend").await;
+        let ann_sees_backend = sees(&a, space, backend, "from the backend").await;
+        self.note(&format!(
+            "- Cara's device (it wrote nothing after the target, and had pulled past it) writes a note: the server \
+             takes it: {}; Ann sees it: {}. The backend writes one through the admin API: Cara sees it: {}; Ann sees \
+             it: {}.",
+            yes(cara_taken == 1),
+            yes(ann_sees_cara),
+            yes(cara_sees_backend),
+            yes(ann_sees_backend)
+        ));
+
         // A write after the restore, while both are live.
         let (note, _) = a.write(space, |w| w.create("note", [("body", "after the restore, live".into())])).unwrap();
         let (taken, took) = self.server_takes(space, &[note]).await;
@@ -497,12 +532,15 @@ impl Rehearsal {
         ));
 
         // What the sync inspector says about each device (its checks that aren't ok).
-        for who in ["ann", "bo"] {
+        for who in ["ann", "bo", "cara"] {
             self.inspect(who, state[who].as_str().unwrap()).await;
         }
         a.stop();
         b.stop();
-        state["observed"] = json!({ "lost": l2, "offline": o2, "live_taken": taken, "live_seen": live_seen,
+        c.stop();
+        state["observed"] = json!({ "lost": l2, "offline": o2, "cara_taken": cara_taken, "ann_sees_cara": ann_sees_cara,
+            "cara_sees_backend": cara_sees_backend, "ann_sees_backend": ann_sees_backend,
+            "live_taken": taken, "live_seen": live_seen,
             "away_taken": taken_away, "caught_up": caught_up });
         self.save(&state);
     }

@@ -500,7 +500,8 @@ Devices that synced after the backup was taken hold changes the restored server 
 re-pushing those changes automatically (design §12, "Server restored from backup") is tracked in
 [#184](https://github.com/teispace/teisync/issues/184) and not complete yet, so for now:
 
-- prefer point-in-time recovery to the latest moment you can, to keep that gap small;
+- prefer point-in-time recovery to the latest moment you can: a device that wrote after the restore point stops
+  pushing to that space ([what devices do](#point-in-time-recovery-with-the-production-compose));
 - after a restore, delete the stored epoch before starting the server, so the restored database is told apart from
   the old one once devices check it: `DELETE FROM meta WHERE key = 'backend_epoch';` (the same on every backend; the
   server makes a new one at start).
@@ -535,10 +536,28 @@ moves its data aside to `pre-restore/<time>` in the backup volume (delete it onc
 newest base backup from before the target, replays the archive up to the target, promotes, deletes the stored epoch
 and starts teisync. It prints how long it took. Restore the file store to the same moment or later.
 
-**What devices do after a restore**, as the CI rehearsal measures it (two devices, writes before the base backup,
-before the target, after the target, and while the server was down; the job's summary has each run's numbers):
+**What devices do after a restore**, as the CI rehearsal measures it: two devices write before the base backup,
+before the target, after the target (accepted by the server), and while the server is down for the restore; then
+they reconnect. The job's summary has each run's numbers.
 
-REHEARSAL-RESULTS
+- **Time.** `restore` takes 12 to 14 s on CI's runner, with a database of a few megabytes: most of it is stopping
+  and starting the containers. Unpacking the base backup and replaying the WAL since it grow with their size; time
+  your own on the VM.
+- **Up to the target** everything is back, and devices reconnect and go live at once.
+- **The epoch.** `restore` deletes the stored epoch and the server makes a new one at start; devices take it from
+  the handshake and do nothing else with it yet ([#184](https://github.com/teispace/teisync/issues/184)).
+- **Writes after the target that the server had accepted** are gone from the server and not pushed again: the
+  devices dropped them from their outboxes once accepted. They stay on the devices that made or received them.
+- **A device that wrote after the target stops syncing its writes to that space.** The server counts each device's
+  changes per space, and the restore took that count back to the target, so the device's next change leaves a gap
+  (`device sequence gap: expected N`). The server answers "later" and the device waits: what it wrote while the
+  server was down, and everything it writes after, stays in its outbox, and the other devices never see it. The
+  sync inspector shows it as `push_waiting` with that message.
+
+So, until #184 lets devices push again what a restore lost: restore to `latest` whenever the database is still
+there (`restore` sends the WAL in progress to the archive first, so `latest` loses no committed write and strands
+no device), and to an earlier moment only when losing the writes after it is the point, knowing every device that
+wrote after it stops pushing to those spaces.
 
 ## Accounts, data rights and support
 
