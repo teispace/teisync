@@ -17,8 +17,8 @@ the table below is generated from that file.
 
 | Budget | What CI measures | Design limit | CI baseline | Fails above | Where CI runs it |
 |---|---|---|---|---|---|
-| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.89 MB | 4.00 MB | Linux, every run |
-| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.53 MB | 3.89 MB | macOS, nightly and `full-ci` |
+| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.87 MB | 4.00 MB | Linux, every run |
+| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.51 MB | 3.86 MB | macOS, nightly and `full-ci` |
 | `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | 0.624 ms | 1.62 ms | Linux, every run |
 | `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | 0.093 ms | 0.193 ms | Linux, every run |
 | `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite (databases on tmpfs), p95 of 100 a round | 1000 ms | 1.05 ms | 4.05 ms | Linux, every run |
