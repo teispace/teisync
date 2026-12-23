@@ -119,12 +119,17 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
+| `map<max>` / `map<min>` | `put(k, v)` | Per key, the larger or smaller value, compared as `max` and `min` compare (read receipts, each member's best). Keys are put, never deleted. Same op and state encoding as `map` |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
 | `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
 | `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
 | kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
+
+**Typed maps** (#158) add kinds without changing any: `map<max>` and `map<min>` reuse the `put` op and the `map`
+field state on the wire and in storage, and every existing kind's behaviour and bytes are unchanged. A device whose
+schema doesn't have the field keeps its state as it does any unknown tag's.
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
@@ -2852,3 +2857,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
+| 2026-12-23 | §4.2: typed maps (#158 part 1): merge kinds `map<max>` and `map<min>` on `map<i64|f64|text|bytes>` fields: per key the larger (smaller) value wins, ties to the newer stamp; `put` only (`del` doesn't fit, the store refuses it, generated Swift/Kotlin have no `del`); no new op or state encoding (the `put` op, the `map` state); changing a field to or from one is `field_merge_changed` (breaking). Existing kinds unchanged. `map<counter>` and `map<set>` need a state of their own and are not in this part | Read receipts, per-member maxima (Teiride G3, design §14.1 G2/G3 `map<account, max>`) |

@@ -3,7 +3,7 @@
 
 use rusqlite::Connection;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, Points, RecordId, SeriesKey, SpaceId, Stamp, Value};
-use teisync_merge::{FieldState, MutationCall, Op, SeriesChunk};
+use teisync_merge::{FieldState, MergeKind, MutationCall, Op, SeriesChunk};
 use teisync_schema::{Collection, CollectionKind, Schema};
 
 use crate::store::{CountedIn, apply_visible, load_visible};
@@ -207,10 +207,16 @@ impl<'a> Writer<'a> {
         self.push(Op::Put { coll: cid, rec, tag, key: key.into(), value: value.into() })
     }
 
-    /// Deletes a key from a `map` field.
+    /// Deletes a key from a `map` field (not `map<max>` or `map<min>`, whose keys are only put).
     pub fn del_key(&mut self, coll: &str, rec: RecordId, field: &str, key: &str) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
         let tag = Self::tag(c, field)?;
+        if matches!(c.merge_kind(tag), Some(MergeKind::MapMax | MergeKind::MapMin)) {
+            return Err(StoreError::Invalid(format!(
+                "field `{}.{field}` keeps each key's extreme: keys aren't deleted",
+                c.name
+            )));
+        }
         self.push(Op::Del { coll: cid, rec, tag, key: key.into() })
     }
 

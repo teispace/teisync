@@ -40,6 +40,8 @@ const REVIEW: FieldTag = FieldTag(7);
 const COUNTER: FieldTag = FieldTag(8);
 const SET: FieldTag = FieldTag(9);
 const MAP: FieldTag = FieldTag(10);
+const MAP_MAX: FieldTag = FieldTag(11);
+const MAP_MIN: FieldTag = FieldTag(12);
 
 /// The change id of writes a state join makes up (registers, maps, removes and the delete register don't read it).
 const JOIN: ChangeId = ChangeId::from_bytes([0xee; 16]);
@@ -56,6 +58,8 @@ fn kinds(t: FieldTag) -> Option<MergeKind> {
         COUNTER => MergeKind::Counter,
         SET => MergeKind::Set,
         MAP => MergeKind::Map,
+        MAP_MAX => MergeKind::MapMax,
+        MAP_MIN => MergeKind::MapMin,
         _ => MergeKind::Lww,
     })
 }
@@ -126,6 +130,8 @@ enum K {
     Counter,
     Set,
     Map,
+    MapMax,
+    MapMin,
     Append,
     /// The record's deleted register: deletes, restores, moves, and edits (which restore under `EditRestores`).
     Deletion,
@@ -143,6 +149,8 @@ fn tag(k: K) -> FieldTag {
         K::Counter => COUNTER,
         K::Set => SET,
         K::Map => MAP,
+        K::MapMax => MAP_MAX,
+        K::MapMin => MAP_MIN,
         K::Append => APPEND,
     }
 }
@@ -156,8 +164,8 @@ enum Gen {
     Add(i64),
     SetAdd(Value),
     SetRemove(Value, Vec<Index>),
-    Put(String, Value),
-    Del(String),
+    Put(FieldTag, String, Value),
+    Del(FieldTag, String),
     Append(Vec<Value>),
     Delete,
     Restore,
@@ -198,10 +206,21 @@ fn gen_op(k: K) -> BoxedStrategy<Gen> {
         K::Map => prop_oneof![
             1 => prop::collection::btree_map(key(), value(), 0..3)
                 .prop_map(|m| Gen::Create(vec![(MAP, Value::Map(m))])),
-            3 => (key(), value()).prop_map(|(k, v)| Gen::Put(k, v)),
-            2 => key().prop_map(Gen::Del),
+            3 => (key(), value()).prop_map(|(k, v)| Gen::Put(MAP, k, v)),
+            2 => key().prop_map(|k| Gen::Del(MAP, k)),
         ]
         .boxed(),
+        // Keys are only put: a del doesn't fit `map<max>` and `map<min>` (and is skipped like any op that doesn't).
+        K::MapMax | K::MapMin => {
+            let t = tag(k);
+            prop_oneof![
+                1 => prop::collection::btree_map(key(), value(), 0..3)
+                    .prop_map(move |m| Gen::Create(vec![(t, Value::Map(m))])),
+                4 => (key(), value()).prop_map(move |(k, v)| Gen::Put(t, k, v)),
+                1 => key().prop_map(move |k| Gen::Del(t, k)),
+            ]
+            .boxed()
+        }
         K::Append => prop::collection::vec(scalar(), 0..3).prop_map(Gen::Append).boxed(),
         K::Deletion => prop_oneof![
             2 => Just(Gen::Delete),
@@ -234,8 +253,8 @@ fn build(raw: Vec<(u8, u64, Vec<Gen>)>) -> Vec<ChangeSet> {
                         if earlier.is_empty() { Vec::new() } else { picks.iter().map(|p| *p.get(&earlier)).collect() };
                     Op::SetRemove { coll: C, rec, tag: SET, elem, observed }
                 }
-                Gen::Put(key, value) => Op::Put { coll: C, rec, tag: MAP, key, value },
-                Gen::Del(key) => Op::Del { coll: C, rec, tag: MAP, key },
+                Gen::Put(tag, key, value) => Op::Put { coll: C, rec, tag, key, value },
+                Gen::Del(tag, key) => Op::Del { coll: C, rec, tag, key },
                 Gen::Append(items) => Op::Append { coll: C, rec, items, series: None },
                 Gen::Delete => Op::Delete { coll: C, rec },
                 Gen::Restore => Op::Restore { coll: C, rec },
@@ -495,6 +514,8 @@ op_laws! {
     counter => K::Counter,
     set => K::Set,
     map => K::Map,
+    map_max => K::MapMax,
+    map_min => K::MapMin,
     append => K::Append,
     deletion => K::Deletion,
 }
@@ -509,6 +530,8 @@ join_laws! {
     counter_state => K::Counter,
     set_state => K::Set,
     map_state => K::Map,
+    map_max_state => K::MapMax,
+    map_min_state => K::MapMin,
     append_state => K::Append,
     deletion_state => K::Deletion,
 }

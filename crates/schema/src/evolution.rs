@@ -1190,7 +1190,7 @@ fn type_name(ty: &FieldType) -> String {
 
 /// A merge kind as the schema writes it.
 fn merge_name(m: MergeKind) -> String {
-    name_of(m)
+    crate::merge_name(m).to_owned()
 }
 
 /// A unit variant as the schema writes it (`OnDemand` is `on_demand`).
