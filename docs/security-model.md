@@ -1,6 +1,7 @@
 # teisync security model
 
-Status: written from the code on `main`, 2026-12-17 (#188). This is the threat model as built, not as planned.
+Status: written from the code on `main`, 2026-12-17 (#188), and checked by the internal review of 2026-12-23
+(`docs/security-review-2026-12.md`). This is the threat model as built, not as planned.
 `docs/research/security.md` holds the research and the plan behind it, and `docs/design.md` §7 and §8.3 hold the
 formats. Where this page and the code disagree, the code is right and this page has a bug: open an issue.
 
@@ -16,7 +17,7 @@ operator.
 | **Content of readable and server spaces** | Devices and server, in the clear | The server's access rules and the database's encryption at rest. Not end-to-end encrypted, by design |
 | **Encrypted fields of readable and server spaces** (`server_encrypt`) | Devices, and the server while it runs, in the clear; the server's database and its backups, sealed | A key per space or person, kept outside the database (`server/fieldkeys`, `server/core/src/fields.rs`) and destroyed to erase |
 | **Account root key (ARK)** and everything derived from it | Devices only, sealed by the platform key store | `crates/crypto/src/keys.rs`; never sent except sealed (§4.3) |
-| **Device keys** (DSK signing, DBK box) | The one device | The platform key store (Secure Enclave, Android Keystore) through the host's `KeyStore` port |
+| **Device keys** (DSK signing, DBK box) | The one device | Sealed under the AVK in the encrypted device database (`crates/client/src/keys.rs` `open`); the AVK derives from the ARK, which the platform key store keeps (Secure Enclave, Android Keystore) through the host's `KeyStore` port |
 | **Epoch keys** of private spaces | Devices, sealed at rest under the AVK (`seal_at_rest` in `crates/client/src/keys.rs`) | Wrapped to member accounts only (hybrid HPKE) |
 | **Recovery material** (recovery code, passkey wrap, contact shares) | Envelopes on the server; secrets with the user and their contacts | 128-bit codes, the passkey PRF, Shamir shares sealed to contacts (§4.4) |
 | **Sessions and tokens** | Access tokens on devices; refresh token hashes on the server | Signatures, short lifetimes, rotation with reuse detection (`server/auth/src/sessions.rs`) |
@@ -168,8 +169,8 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Expired or not-yet-valid token | S | `exp`, `nbf` and `iat` against the server's clock, with leeway (60 s default) | `tenant.rs` `principal` |
 | Forged `kid` floods the issuer with JWKS fetches | D | One refetch per issuer every 30 s; stale keys serve meanwhile; fail closed past `jwks_max_stale_secs` | `jwks.rs` |
 | Stolen refresh token | S | Rotation on each use; reuse of a rotated token ends the whole family; only SHA-256 hashes are stored; 30 s grace for a lost answer | `sessions.rs` |
-| Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228) | `server/gateway` `principal` |
-| Stolen or leaked API key | S | 256-bit random secret, stored as SHA-256 only (no slow hash needed at that entropy); bound to one tenant, account and device; optionally read-only (sync reads only, HTTP routes marked as reads only, so new routes refuse it by default); revocation refuses it on every route and closes the device's connections on every node at once, with an hourly re-sign-in as a backstop; never exchangeable for a session; refused once its tenant leaves the configuration; `tsk_` prefix for secret scanners; shown once. An unknown key costs one indexed lookup before any per-account limit: where clients are untrusted, turn on the address scope of `[limits]` | `server/bin/src/api_keys.rs`; `server/gateway/src/rest.rs` `principal`; `lib.rs` `reads` |
+| Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228). This holds for credentials bound to a device: a session exchanged without `device` is bound to none and outlives a device's removal (R12) | `server/gateway` `principal` |
+| Stolen or leaked API key | S | 256-bit random secret, stored as SHA-256 only (no slow hash needed at that entropy); bound to one tenant, account and device; optionally read-only (sync reads only, HTTP routes marked as reads only, so new routes refuse it by default); revocation refuses it on every route and closes the device's connections on every node at once, with an hourly re-sign-in as a backstop; never exchangeable for a session; never the person: it can't reset or change the account's identity or box, read or change its recovery material, passkey wraps, contact set or recovery asks, link a device or remove one (`rest::person`, #188); refused once its tenant leaves the configuration; `tsk_` prefix for secret scanners; shown once. An unknown key costs one indexed lookup before any per-account limit: where clients are untrusted, turn on the address scope of `[limits]` | `server/bin/src/api_keys.rs`; `server/gateway/src/rest.rs` `principal`; `lib.rs` `reads` |
 | Support staff act for a user without consent, or beyond it | S/E/R | Nothing is issued until the user approves on their own device with their own sign-in (an API key or support access can't approve); the access token is opaque (`tss_`), stored as SHA-256, checked on every use, read-only unless the request asked for more and the user approved that request, bounded to the approved window (at most 24 h), acts as its own device of the account, can't become a session, and over HTTP is taken only by data routes that opt in (the read API, files), never keys, recovery, identity, devices or links, so it never gets the account's keys; the user sees when it was last used and revokes it at once; the request token (`tsr_`) is useless without approval and the admin token; every step audited | `server/bin/src/support.rs`; `server/gateway/src/support.rs`; `SupportRequest::apply` |
 | Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `guard` |
 | One client floods the API or sync | D | GCRA rates per address, connection, device, account and tenant (§8.3), cluster-wide through Valkey; judged narrowest first, so a client refused at its own scope can't drain a shared bucket; `X-Forwarded-For` only from `trusted_proxies`; per-node limits (never open) when Valkey is down | `server/core/src/limits.rs`, `server/gateway/src/ip_gate.rs` |
@@ -187,6 +188,9 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Server adds a member to a private space | E | Membership is a hash-chained log signed by admins. The server's member table controls delivery only; an account the log doesn't name gets no epoch key | `membership.rs` |
 | Server rolls back or forks the key log | T | Hash chain and indexes. A fork shows as a conflict on devices that saw the other branch. It is not detected across devices that never compare (R3) | `membership.rs` |
 | Removed member keeps reading | I | Removal starts a new epoch wrapped only to the remaining members | `Keys::change`, `rekey` |
+| A device seals under a key a removed member or revoked device holds (it was offline during the removal, or the new epoch's key hasn't reached it) | I | Devices seal only with the key of the log's epoch, and nothing while a rotation is due or that key is missing; after a reconnect a private space with writes waiting reads its key log to the end before sealing; the server refuses for now (`conflict`, retryable) a change sealed under an older epoch, or under the current one while a rotation is due, and the device seals it again (#188) | `current` in `crates/client/src/keys.rs`; `key_gate` in `crates/client/src/engine.rs`; `server/core/src/policy.rs` `stale` |
+| A member puts its own key on another account's device | S/D | A device id another account certified in the space stays that account's (unless it moved to a new identity, `Repin`) | `check` (`KeyPayload::Device`) in `crates/client/src/keys.rs` |
+| A second wrap swaps an epoch's key | T/D | The first key of an epoch stays | `check` (`KeyPayload::Epoch`) in `crates/client/src/keys.rs` |
 | Lost device keeps reading | I | Revoke moves the account box to a random key the device doesn't get, and rotates each private space. Since #150 this also happens when the backend removes the device | `private.rs` `rekey`, `drop_removed` |
 | Classic-only wrap to downgrade post-quantum protection | I | Refused once the log binds an ML-KEM key to the box | `requires_hybrid` |
 | A member of a parent space is removed and keeps reading its children | I | Each child starts a new epoch under the parent's new one, by any remaining member; devices in the parent seal nothing in a child until it has | `pending_rotations`, `current` in `crates/client/src/keys.rs` |
@@ -201,6 +205,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Server redirects a claimed code to its own account | S | The claim carries a MAC under the invite key, which the server never sees (derived from the code, one-way) | `invite.rs` |
 | Code guessed | S | 80 bits; claims rate-limited per account (`[limits.invite]`); single use; expiry | `server/core/src/invites.rs` |
 | Offer changed (space, role) | T | Sealed under the invite key; the admin device checks it before writing the signed `Invite` | `invite.rs` |
+| A used claim acts again (the server puts it in the log once more, or a new admin device reads it on its way through the log) and invites back someone removed | E/I | A claim acts only for an account the space's log never named; a former member comes back by an admin's invitation (#188) | `checked_claim` in `crates/client/src/keys.rs` |
 
 ### 6.3a Share links (#173)
 
@@ -239,12 +244,13 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Blob store reads files | I | Per-file random keys, carried in the sealed change; sealed chunks and manifest | `crates/blobs` |
 | Chunk swapped or reordered | T | Chunks bound to the manifest and their index | `crates/blobs` |
 | Deduplication across spaces leaks equality | I | Content-defined chunking keyed per space | `crates/blobs` |
+| Someone who learned a file's id adds it to a space of their own, downloads it, or keeps it from deletion | I | A file some space holds already is added or uploaded to only by someone who reads it there (#188). Not closed: a file no space holds yet (uploaded, not yet committed) goes to whoever commits it first, so a member who sees its record before the upload finishes can take its id (tracked on #188) | `server/gateway/src/files.rs` `may_take` |
 
 ### 6.6 Devices
 
 | Threat | | Mitigation |
 |---|---|---|
-| Stolen locked device | I | Keys sealed by the platform key store; the device database is encrypted (sqlite3mc, `cipher` feature) with a key from the key store |
+| Stolen locked device | I | The account root key is in the platform key store; device and epoch keys are sealed under the AVK (derived from it) in the device database, which is itself encrypted (sqlite3mc, `cipher` feature) with a key from the key store |
 | Stolen unlocked device, or malware in the app's sandbox | I | Out of scope for data already on it. Revoke or backend removal stops new data (§6.2) |
 | Secrets in logs | I | The field classes in §6.9; Debug impls redact keys and tokens (`Secret32`, `RefreshToken`, `PushTarget`) |
 
@@ -354,10 +360,19 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   §5.4).
 - **R8. Recovery contacts are social.** A threshold of colluding contacts, with the asking device's code each time,
   can recover the account. Owners choose the threshold.
-- **R9. External audit.** Not yet done (#188).
+- **R9. External audit.** Not yet done (#188). The internal review is `docs/security-review-2026-12.md`.
 - **R10. A member of a child space who isn't in its parent trusts the server for who in the parent may write.** It
   doesn't see the parent's log, on purpose. With a colluding server, an account that holds the child's current epoch
   key could add changes that only such a member's devices take (#282). It can't give them an epoch key.
+
+- **R11. A backend's removal of a private-space member is server-enforced only.** The admin API can set a member of
+  a private space to removed or banned in the server's member table, which stops delivery to that account at once.
+  No `Remove` is signed and no epoch starts: the account still holds the current key, and members' devices still
+  wrap later epochs to it, as the signed log still names it. Remove members of private spaces from an admin's device
+  (`remove_account`), which starts a new epoch. Tracked on #188.
+- **R12. A session not bound to a device outlives the device's removal.** `POST /v1/auth/exchange` takes `device`
+  as optional. Without it, the session is bound to no device, removing a device doesn't end it, and its refresh
+  family renews without an absolute end. Pass `device` at exchange. Tracked on #188.
 
 ## 8. Keeping this page true
 
