@@ -112,9 +112,9 @@ async fn a_responder_with_only_the_url_downloads_the_photo() {
     let thumb: Vec<u8> = (0..3_000u32).map(|i| (i % 7) as u8).collect();
     let original = c.attach(space, &photo, FileMode::Sealed, "image/jpeg", Some("crash.jpg".into())).unwrap();
     let small = c.attach(space, &thumb, FileMode::Sealed, "image/png", None).unwrap();
-    let (Value::Blob(o), Value::Blob(t)) = (&original, &small) else { panic!("not files") };
-    let mut with_thumb = teisync_blobs::BlobRef::from_bytes(o).unwrap();
-    with_thumb.variants.insert("thumb".into(), teisync_blobs::BlobRef::from_bytes(t).unwrap());
+    let (Value::Blob(photo_ref), Value::Blob(thumb_ref)) = (&original, &small) else { panic!("not files") };
+    let mut with_thumb = teisync_blobs::BlobRef::from_bytes(photo_ref).unwrap();
+    with_thumb.variants.insert("thumb".into(), teisync_blobs::BlobRef::from_bytes(thumb_ref).unwrap());
     let original_id = hex(with_thumb.blob_id.as_bytes());
     let value = with_thumb.to_bytes().unwrap();
     for v in [&original, &small] {
@@ -168,30 +168,30 @@ async fn a_responder_with_only_the_url_downloads_the_photo() {
     // What a holder gets is the copy, sealed: never the original or its key. A wrong proof, another link's copy and
     // the space's own file are refused.
     let http = reqwest::Client::new();
-    let a = open_raw(&http, &link.url).await;
-    let entry = &a.payload["files"][0];
+    let first = open_raw(&http, &link.url).await;
+    let entry = &first.payload["files"][0];
     let copy_id = entry["blob"].as_str().unwrap().to_owned();
     let thumb_id = entry["variants"]["thumb"]["blob"].as_str().unwrap().to_owned();
     assert_ne!(copy_id, original_id, "a copy of its own");
-    let (status, sealed) = fetch(&http, &a.api, &copy_id, &a.proof).await;
+    let (status, sealed) = fetch(&http, &first.api, &copy_id, &first.proof).await;
     assert_eq!(status, 200);
     assert_eq!(sealed.len() as u64, FileKey::sealed_len(photo.len() as u64));
     assert!(!sealed.windows(64).any(|w| photo.windows(64).next() == Some(w)), "sealed");
-    let key = a.secret.file_key().unwrap();
+    let key = first.secret.file_key().unwrap();
     let blob: [u8; 16] = (0..16)
         .map(|i| u8::from_str_radix(&copy_id[2 * i..2 * i + 2], 16).unwrap())
         .collect::<Vec<_>>()
         .try_into()
         .unwrap();
     assert_eq!(key.open(&blob, photo.len() as u64, &sealed).unwrap(), photo);
-    assert_eq!(fetch(&http, &a.api, &copy_id, &"00".repeat(32)).await.0, 403, "a wrong proof");
-    assert_eq!(fetch(&http, &a.api, &original_id, &a.proof).await.0, 404, "the original isn't the link's");
+    assert_eq!(fetch(&http, &first.api, &copy_id, &"00".repeat(32)).await.0, 403, "a wrong proof");
+    assert_eq!(fetch(&http, &first.api, &original_id, &first.proof).await.0, 404, "the original isn't the link's");
     let other = c.create_share(space, &content, &options(None)).await.unwrap();
-    let b = open_raw(&http, &other.url).await;
-    let other_copy = b.payload["files"][0]["blob"].as_str().unwrap().to_owned();
-    assert_eq!(fetch(&http, &a.api, &other_copy, &a.proof).await.0, 404, "another link's copy");
-    assert_eq!(fetch(&http, &b.api, &copy_id, &b.proof).await.0, 404, "and the other way");
-    assert_eq!(fetch(&http, &b.api, &other_copy, &a.proof).await.0, 403, "nor with another link's proof");
+    let second = open_raw(&http, &other.url).await;
+    let other_copy = second.payload["files"][0]["blob"].as_str().unwrap().to_owned();
+    assert_eq!(fetch(&http, &first.api, &other_copy, &first.proof).await.0, 404, "another link's copy");
+    assert_eq!(fetch(&http, &second.api, &copy_id, &second.proof).await.0, 404, "and the other way");
+    assert_eq!(fetch(&http, &second.api, &other_copy, &first.proof).await.0, 403, "nor with another link's proof");
 
     // The link's files open after its last open, for whoever opened it.
     let once = c.create_share(space, &content, &options(Some(1))).await.unwrap();
@@ -203,14 +203,14 @@ async fn a_responder_with_only_the_url_downloads_the_photo() {
     // A revoke stops the very next download, and the copies stop counting at once.
     let in_use = c.file_usage(Some(space)).await.unwrap().space_bytes.unwrap();
     c.revoke_share(space, link.id).await.unwrap();
-    assert_eq!(fetch(&http, &a.api, &copy_id, &a.proof).await.0, 404, "revoked");
-    assert_eq!(fetch(&http, &a.api, &thumb_id, &a.proof).await.0, 404, "revoked");
+    assert_eq!(fetch(&http, &first.api, &copy_id, &first.proof).await.0, 404, "revoked");
+    assert_eq!(fetch(&http, &first.api, &thumb_id, &first.proof).await.0, 404, "revoked");
     assert_eq!(c.file_usage(Some(space)).await.unwrap().space_bytes, Some(in_use - copies));
     if let Some(out) = node_files(&link.url) {
         assert_eq!(out["ok"], false, "{out}");
     }
     // The other link's copies are its own: still there.
-    assert_eq!(fetch(&http, &b.api, &other_copy, &b.proof).await.0, 200);
+    assert_eq!(fetch(&http, &second.api, &other_copy, &second.proof).await.0, 200);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

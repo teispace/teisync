@@ -2645,6 +2645,34 @@ Frozen items are settled now. Additive ones land in the phase shown.
         `CreateShareRequest.live_channel` (field 8), `AddLiveShare` (300), `LiveShares` (301), `DropLiveShare`
         (302). The reader page shows each device's latest message and how old it is, and reconnects until the
         link ends.
+    - Files (optional): the link shows files too (a photo, papers, each with the variants the app names, such as
+      a thumbnail). The device copies each one for the link, so a holder never gets a key that opens the file
+      itself:
+      - `file key = HKDF(secret, "teisync/v1/link/file")`; `copy = 0x01 ‖ chunk_0 ‖ … ‖ chunk_{n-1}` with
+        `n = max(1, ⌈size / 64 KiB⌉)`; `chunk_i = nonce (12) ‖ AES-256-GCM(file key, nonce, 64 KiB (the last 0 to
+        64 KiB), "teisync/v1/link/file" ‖ id ‖ blob (16) ‖ i (4, BE) ‖ last (1))`. A browser opens each chunk with
+        WebCrypto as it arrives; a chunk can't move to another link, copy or place, and a copy can't be cut short.
+      - Each copy has a random file id of its own. The payload lists them (`"files": [{"blob", "type", "name",
+        "size", "variants": {name: {"blob", "type", "size"}}}]`, `size` the plaintext's), so the server never
+        learns names, types or which copy is which file.
+      - The device makes every copy (writing the file out whole, then sealing it chunk by chunk), makes the link,
+        then uploads each copy as one direct object (`POST /v1/files/batch`) and commits it for the link
+        (`POST /v1/files/commit` with `share`); if an upload fails, it revokes the link.
+      - The server holds a copy as a hold of the link's space marked with the link (`blobs.share_link`; SQLite and
+        Postgres 0040, MySQL 0036), so quotas and the field's upload policy apply as for any file; only the space's
+        admins commit one, for a link of that space, at most 100 per link, with an id no other hold has. The hold
+        ends at the link's expiry (or the field's retention, if sooner); revoking the link (members' or admin
+        API, or its maker losing the admin role) deletes its holds in the same transaction and makes their objects
+        due for collection at once. Copies raise no file events.
+      - `POST /v1/shares/{tenant}/{id}/files/{blob}` `{"proof"}` answers a copy's sealed bytes, streamed through
+        the server, so a revoke stops the next request at once and the blob store needs no CORS. The proof is the
+        live part's proof of an open, now kept for every new link (`live_proof`). The link must stand; its opens may
+        be spent, so whoever opened it with the last open still fetches its files. The link's copies only: another
+        link's copy or any of the space's own files is a 404.
+      - SDK `ShareOptions::files` (`ShareFile { file, field, name, variants }`; needs `Config::files`) and
+        `read_share_files(url, pin)`; C ABI `CreateShareRequest.files` (field 9, `ShareFile`); Swift and Kotlin
+        `createShare(files:)`. The reader page shows an image (its first image variant, else the image itself up
+        to 20 MiB) and downloads any file on request.
   - invite links that carry a key, so joining needs no member online;
   - server-side field encryption with a key service for readable spaces' sensitive fields.
 - **B5 (files):** append chunks that compact into one sealed file (GPS tracks).
@@ -2864,3 +2892,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
+| 2026-12-23 | §14.2 B4: files in a share link (#173): the device copies each file (and the variants named) for the link under `HKDF(secret, "teisync/v1/link/file")`, AES-256-GCM in 64 KiB chunks binding link id, copy id, index and last; the payload lists the copies; copies are committed for the link (`POST /v1/files/commit` `share`; `blobs.share_link`: SQLite and Postgres 0040, MySQL 0036; `SyncStore::share_file_attach`, `share_files`; `share_delete` drops the link's holds), count for quotas, and are served to holders with the proof of an open (now kept for every link) at `POST /v1/shares/{tenant}/{id}/files/{blob}`; `ShareOptions::files`, `read_share_files`; `CreateShareRequest.files` (field 9); the reader page shows images and downloads files | Teiride's responder and insurer links carry the crash photo and papers; the browser opens them with WebCrypto alone and never gets a key to the original files (#173) |

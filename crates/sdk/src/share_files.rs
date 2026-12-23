@@ -11,9 +11,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::json;
-use teisync_crypto::share::FileKey;
 #[cfg(feature = "files")]
-use teisync_crypto::share::{FILE_CHUNK, ShareSecret};
+use teisync_crypto::share::{FILE_CHUNK, FileKey, ShareSecret};
 
 use crate::Error;
 use crate::http::{hex, unhex};

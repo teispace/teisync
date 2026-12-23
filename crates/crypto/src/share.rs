@@ -421,13 +421,13 @@ mod tests {
         let plain = vec![5u8; 2 * FILE_CHUNK + 10];
         let copy = k.seal(&blob, &plain).unwrap();
         let full = FILE_CHUNK + FILE_CHUNK_OVERHEAD;
+        let (version, chunks) = copy.split_at(1);
+        let (first, second) = (&chunks[..full], &chunks[full..2 * full]);
         // Cut short at a chunk's end: the new last chunk was sealed as not last.
-        let cut = &copy[..1 + 2 * full];
-        assert!(k.open(&blob, 2 * FILE_CHUNK as u64, cut).is_err(), "cut short");
+        let cut = [version, first, second].concat();
+        assert!(k.open(&blob, 2 * FILE_CHUNK as u64, &cut).is_err(), "cut short");
         // Chunks swapped: each is bound to its place.
-        let mut swapped = copy.clone();
-        swapped[1..1 + full].copy_from_slice(&copy[1 + full..1 + 2 * full]);
-        swapped[1 + full..1 + 2 * full].copy_from_slice(&copy[1..1 + full]);
+        let swapped = [version, second, first, &chunks[2 * full..]].concat();
         assert!(k.open(&blob, plain.len() as u64, &swapped).is_err(), "reordered");
         for i in [0, 1, 13, full, copy.len() - 1] {
             let mut bad = copy.clone();
@@ -437,7 +437,7 @@ mod tests {
         assert!(k.seal_chunk(&blob, 0, false, &[1; 10]).is_err(), "only the last chunk is short");
         assert!(k.open_chunk(&blob, 0, true, &[0; 5]).is_err());
         let live = s.live_key().unwrap();
-        assert!(live.open("x", DeviceId::new_random(), 0, &copy[1..1 + full]).is_err(), "the live key doesn't open it");
+        assert!(live.open("x", DeviceId::new_random(), 0, first).is_err(), "the live key doesn't open it");
         assert!(format!("{k:?}").contains('…'), "never printed");
     }
 
