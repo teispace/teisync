@@ -1619,7 +1619,7 @@ impl StoreKeyring {
         let (Phase::Forked, Some(fork)) = (r.phase, r.fork) else { return Ok(false) };
         let local: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
         let Some(branch) = branch_log(space, &local, fork, &r.branch, None) else { return Ok(false) };
-        if !Self::fork_settled(&local, fork, &branch) {
+        if !self.fork_settled(space, &local, fork, &branch) {
             return Ok(false);
         }
         let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
@@ -1681,54 +1681,67 @@ impl StoreKeyring {
         Ok(true)
     }
 
-    /// Whether the server's `branch` (forking from this device's `local` log at `fork`) is safe to take: every entry
-    /// on it after the fork was signed with standing this device's own log grants ([`Self::branch_authorised`]),
-    /// every account this device saw go after the fork is out of the space on it (or added again there), and an
-    /// epoch started on it after the last entry that put one of them out. Its key is one none of them holds.
-    fn fork_settled(local: &[Entry], fork: u64, branch: &Log) -> bool {
-        Self::branch_authorised(local, fork, branch) && Self::branch_removes_again(local, fork, branch)
+    /// Whether the server's `branch` (forking from this device's `local` log at `fork`) is safe to take
+    /// ([`Self::branch_standing`]): every entry on it after the fork was signed with standing this device's own log
+    /// grants, it grants no account more than that, and (when this device saw someone go after the fork) an epoch
+    /// started on it after the last entry that put one of them out. Its key is one none of them holds.
+    fn fork_settled(&self, space: SpaceId, local: &[Entry], fork: u64, branch: &Log) -> bool {
+        let Some(v) = self.branch_standing(space, local, fork, branch) else { return false };
+        if !v.over.is_empty() {
+            return false;
+        }
+        let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
+        let after = &branch.entries()[from.min(branch.len())..];
+        let gone = crate::resync::gone(&local[from..]);
+        if gone.is_empty() {
+            // Nobody this device saw go: no key to move past.
+            return true;
+        }
+        let last_out = after
+            .iter()
+            .rposition(|e| crate::resync::gone(std::slice::from_ref(e)).iter().any(|who| gone.contains(who)))
+            .map_or(0, |i| i + 1);
+        after[last_out..].iter().any(|e| matches!(e.action(), Action::Rotate { .. } | Action::Follow { .. }))
     }
 
-    /// Whether every entry of the server's `branch` after the fork was signed by an account with the standing it
-    /// needs **by this device's own verified log** (`local`, at its head), not only by the branch: an admin this
-    /// device saw removed, leave or lose the role after the fork can't sign a branch that brings it (or an account it
-    /// controls) back. Standing on the branch is followed entry by entry from what `local` grants: an account a
-    /// trusted entry adds, invites or promotes gets that standing, and none other. A `Repin` on a fork is refused.
-    fn branch_authorised(local: &[Entry], fork: u64, branch: &Log) -> bool {
-        /// How much an account may sign: an invitee answers or moves its box, a member writes and moves its own keys,
-        /// an admin changes members.
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        enum Standing {
-            Invited,
-            Member,
-            Admin,
-        }
-        let standing = |role: u16, member: bool| match (member, role == ROLE_ADMIN) {
-            (false, _) => Standing::Invited,
-            (true, false) => Standing::Member,
-            (true, true) => Standing::Admin,
-        };
+    /// How the server's `branch` stands by this device's own verified log (`local`, at its head). Standing on the
+    /// branch is followed entry by entry from what `local` grants: an account a trusted entry adds, invites, promotes
+    /// or moves to a new identity (`Repin`) gets that standing, and none other. An entry after the fork counts only
+    /// if its author's standing by that is enough for it: an entry that only touches its author's own keys or
+    /// membership (`SetBox`, binding its own ML-KEM key, `Rotate`, `Leave`, `Decline`) needs none (an honest member
+    /// that never saw its removal may post one), a `Follow` may come from a member of the parent space by this
+    /// device's log, and anything that changes who is in the space or with which role needs the author to be an
+    /// admin by it. So an admin this device saw removed, leave or lose the role after the fork can't sign a branch
+    /// that brings it, or an account it controls, back. `None` when an entry doesn't count; otherwise the accounts
+    /// the branch grants more standing than that (to remove or demote again there).
+    fn branch_standing(&self, space: SpaceId, local: &[Entry], fork: u64, branch: &Log) -> Option<BranchStanding> {
         let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
-        let Some(space) = local.first().map(Entry::space) else { return false };
-        let Ok(head) = Log::replay(space, local.iter().cloned()) else { return false };
+        let head = Log::replay(space, local.iter().cloned()).ok()?;
+        let parent = self.read(|s| self.parent_log(s, &head).cloned()).flatten();
         // What this device's log grants now: (role, whether a member rather than an invitee).
         let mut trust: BTreeMap<[u8; 32], (u16, bool)> = head.members().map(|(a, m)| (a.0, (m.role, true))).collect();
         trust.extend(head.invited().map(|(a, m)| (a.0, (m.role, false))));
-        let Ok(mut on_branch) = Log::replay(space, local[..from].iter().cloned()) else { return false };
+        let is_admin = |t: &BTreeMap<[u8; 32], (u16, bool)>, who: &SignPublic| {
+            t.get(&who.0).is_some_and(|(role, member)| *member && *role == ROLE_ADMIN)
+        };
+        let mut on_branch = Log::replay(space, local[..from].iter().cloned()).ok()?;
         for e in branch.entries().get(from..).unwrap_or_default() {
             let author = e.author();
-            let theirs = on_branch
-                .member(&author)
-                .map(|m| standing(m.role, true))
-                .or_else(|| on_branch.invitation(&author).map(|m| standing(m.role, false)));
-            let ours = trust.get(&author.0).map(|(role, member)| standing(*role, *member));
-            // The branch may grant the author no more than this device's log does.
-            if theirs.is_none() || ours < theirs || matches!(e.action(), Action::Repin { .. }) {
-                return false;
+            let counts = match e.action() {
+                Action::SetBox { .. } | Action::Rotate { .. } | Action::Leave | Action::Decline => true,
+                Action::BindPq { account, .. } if *account == author => true,
+                Action::Accept => trust.contains_key(&author.0),
+                Action::Follow { .. } => {
+                    trust.get(&author.0).is_some_and(|(_, member)| *member)
+                        || parent.as_ref().is_some_and(|p| p.member(&author).is_some())
+                }
+                Action::Repin { chain, .. } => chain.first().is_some_and(|l| trust.contains_key(&l.old().0)),
+                _ => is_admin(&trust, &author),
+            };
+            if !counts {
+                return None;
             }
-            if on_branch.apply(e.clone()).is_err() {
-                return false;
-            }
+            on_branch.apply(e.clone()).ok()?;
             match e.action() {
                 Action::Add { account, role, .. } => {
                     trust.insert(account.0, (*role, true));
@@ -1752,49 +1765,66 @@ impl StoreKeyring {
                         t.1 = true;
                     }
                 }
+                Action::Repin { chain, .. } => {
+                    if let Some(t) = chain.first().and_then(|l| trust.remove(&l.old().0)) {
+                        trust.insert(author.0, t);
+                    }
+                }
                 _ => {}
             }
         }
-        true
+        // Who the branch puts higher than this device's log lets it: an account it should have out, or with less.
+        let mut over = Vec::new();
+        for (who, m) in on_branch
+            .members()
+            .map(|(a, m)| (a, (m.role, true)))
+            .chain(on_branch.invited().map(|(a, m)| (a, (m.role, false))))
+        {
+            match trust.get(&who.0) {
+                // Out by this device's log, or only invited there: out again on the branch.
+                None => over.push((who, None)),
+                Some(&(_, false)) if m.1 => over.push((who, None)),
+                Some(&(role, _)) if m.0 == ROLE_ADMIN && role != ROLE_ADMIN => over.push((who, Some(role))),
+                Some(_) => {}
+            }
+        }
+        Some(BranchStanding { over })
     }
 
-    /// Whether the branch has every account this device saw go after the fork out of the space (or added again
-    /// there), with an epoch started after the last entry that put one of them out.
-    fn branch_removes_again(local: &[Entry], fork: u64, branch: &Log) -> bool {
-        let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
-        let after = &branch.entries()[from.min(branch.len())..];
-        let added: Vec<SignPublic> = after
-            .iter()
-            .filter_map(|e| match e.action() {
-                Action::Add { account, .. } | Action::Invite { account, .. } => Some(*account),
-                _ => None,
-            })
-            .collect();
-        let gone = crate::resync::gone(&local[from..]);
-        let out = gone
-            .iter()
-            .all(|who| (branch.member(who).is_none() && branch.invitation(who).is_none()) || added.contains(who));
-        let last_out = after
-            .iter()
-            .rposition(|e| crate::resync::gone(std::slice::from_ref(e)).iter().any(|who| gone.contains(who)))
-            .map_or(0, |i| i + 1);
-        let fresh =
-            after[last_out..].iter().any(|e| matches!(e.action(), Action::Rotate { .. } | Action::Follow { .. }));
-        out && fresh
+    /// The accounts a forked space's server branch puts higher than this device's log lets it: whom an admin's device
+    /// removes there again ([`Self::removal_requests`]) and whom it gives back its lower role ([`Self::fork_demotions`]).
+    fn fork_over(&self, space: SpaceId) -> Vec<(SignPublic, Option<u16>)> {
+        let Some(r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Vec::new() };
+        let (Phase::Forked, Some(fork)) = (r.phase, r.fork) else { return Vec::new() };
+        let local: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
+        let Some(branch) = branch_log(space, &local, fork, &r.branch, None) else { return Vec::new() };
+        self.branch_standing(space, &local, fork, &branch).map(|v| v.over).unwrap_or_default()
     }
 
     /// The accounts this device saw go after a fork that the server's branch still has in the space: an admin's
     /// device removes them there again ([`Self::removal_requests`]).
     fn fork_removals(&self, space: SpaceId) -> Vec<SignPublic> {
-        let Some(r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Vec::new() };
-        let (Phase::Forked, Some(fork)) = (r.phase, r.fork) else { return Vec::new() };
-        let local: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
-        let Some(branch) = branch_log(space, &local, fork, &r.branch, None) else { return Vec::new() };
-        let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
-        crate::resync::gone(&local[from..])
-            .into_iter()
-            .filter(|who| branch.member(who).is_some() || branch.invitation(who).is_some())
-            .collect()
+        self.fork_over(space).into_iter().filter_map(|(who, role)| role.is_none().then_some(who)).collect()
+    }
+
+    /// The accounts a forked space's server branch gives a higher role than this device's log does (a demotion the
+    /// restore lost), with the role to give back: an admin's device posts [`Self::set_role_events`] for each.
+    pub fn fork_demotions(&self) -> Vec<(SpaceId, SignPublic, u16)> {
+        let forked: Vec<SpaceId> = self
+            .read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Forked).map(|(sp, _)| *sp).collect())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for space in forked {
+            if self.admin_log(space).is_err() {
+                continue;
+            }
+            for (who, role) in self.fork_over(space) {
+                if let Some(role) = role {
+                    out.push((space, who, role));
+                }
+            }
+        }
+        out
     }
 
     /// The server's branch of a forked space, as a log: where this device builds changes there (an admin removing
@@ -2456,6 +2486,12 @@ enum Child {
     Waits,
     /// Nothing to take: it doesn't check out, or the key is here already.
     Refused,
+}
+
+/// How a forked space's server branch stands by this device's own log ([`StoreKeyring::branch_standing`]).
+struct BranchStanding {
+    /// The accounts the branch puts higher than that log lets it: with the role to give back, or `None` to remove.
+    over: Vec<(SignPublic, Option<u16>)>,
 }
 
 /// What a key event does to a space getting back in step with a restored server ([`StoreKeyring::resync_step`]).
@@ -3162,6 +3198,82 @@ mod tests {
             feed(&carol2, &mut sc2, space, &server, 0);
             assert_eq!(carol2.caught_up(&mut sc2, space).unwrap(), CaughtUp::Reread, "taken (demoted: {demote})");
             assert!(carol2.log(space).unwrap().member(&bob.identity_public()).is_none());
+        }
+    }
+
+    /// A branch that keeps an admin this device saw demoted (who signs nothing on it) stays locked until an admin
+    /// demotes it there again; an honest entry by a removed admin that never saw its removal (its own rotation) doesn't
+    /// lock the space for good once an admin removes it again with a newer epoch.
+    #[test]
+    fn a_fork_keeps_a_lost_demotion_and_takes_honest_entries_of_the_removed() {
+        for demote in [true, false] {
+            let (mut sa, mut sc) = (store(), store());
+            let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let (bob, dan) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+            let space = SpaceId::new_v7(5);
+            let mut before: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+            feed(&alice, &mut sa, space, &before, 0);
+            for (card, role) in [(AccountCard::new(&bob).unwrap(), ROLE_ADMIN), (carol.card().unwrap(), 2)] {
+                let add = alice.add_events(space, &card, role).unwrap();
+                feed(&alice, &mut sa, space, &add, before.len() as u64);
+                before.extend(add);
+            }
+            let lost = if demote {
+                alice.set_role_events(space, bob.identity_public(), 2, &[1, 2]).unwrap()
+            } else {
+                alice.remove_events(space, bob.identity_public()).unwrap()
+            };
+            let mut after = before.clone();
+            after.extend(lost);
+            catch_up(&carol, &mut sc, space, &after);
+            let mut branch =
+                Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+            let mut server = before.clone();
+            if demote {
+                // Alice adds Dan; Bob, still an admin there, signs nothing.
+                server.push(signed(
+                    &mut branch,
+                    &alice.account,
+                    Action::Add { account: dan.identity_public(), boxk: dan.box_public(), role: 2 },
+                ));
+            } else {
+                // Bob, who never saw his removal, starts an epoch.
+                let next = branch.epoch() + 1;
+                server.push(signed(&mut branch, &bob, Action::Rotate { epoch: next }));
+            }
+            let open = |server: &[Vec<u8>]| {
+                let mut st = store();
+                let k = StoreKeyring::open(&mut st, carol.account.clone()).unwrap();
+                catch_up(&k, &mut st, space, &after);
+                grant_private(&mut st, space);
+                k.restore(&mut st).unwrap();
+                feed(&k, &mut st, space, server, 0);
+                let caught = k.caught_up(&mut st, space).unwrap();
+                (k, caught)
+            };
+            let (k, caught) = open(&server);
+            assert_eq!(caught, CaughtUp::Changed, "locked (demoted: {demote})");
+            assert!(k.current(space).is_none());
+            let want =
+                if demote { vec![(bob.identity_public(), Some(2))] } else { vec![(bob.identity_public(), None)] };
+            assert_eq!(k.fork_over(space), want, "what an admin puts right there");
+
+            // Alice puts it right on the branch: demotes Bob again, or removes him with a newer epoch.
+            if demote {
+                server.push(signed(
+                    &mut branch,
+                    &alice.account,
+                    Action::SetRole { account: bob.identity_public(), role: 2 },
+                ));
+            } else {
+                server.push(signed(&mut branch, &alice.account, Action::Remove { account: bob.identity_public() }));
+                let next = branch.epoch() + 1;
+                server.push(signed(&mut branch, &alice.account, Action::Rotate { epoch: next }));
+            }
+            let (k, caught) = open(&server);
+            assert_eq!(caught, CaughtUp::Reread, "taken (demoted: {demote})");
+            assert!(k.log(space).unwrap().member(&bob.identity_public()).is_none_or(|m| m.role == 2));
         }
     }
 

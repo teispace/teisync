@@ -817,20 +817,30 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       to it for the epochs the server lacked (the server takes another account's wrap only from its recipient), and
       its own certificate. Sealing resumes once the server has every entry.
     - **A fork fails closed:** when the server has another entry at an index the device has, the device keeps its log
-      and seals nothing in the space until the server's branch has every account it saw removed (or leave) after the
-      fork out of the space (or added again on the branch), with an epoch started after the last of those removals,
-      and every branch entry after the fork was signed with standing the device's own verified log grants its
-      author (followed entry by entry: an account a trusted entry adds, invites or promotes gets that standing, and
-      none other; a `Repin` there isn't taken). An admin the device saw removed, leave or lose the role can't sign
-      a branch that brings it, or an account it controls, back.
-      Any admin's device removes them again on the branch; then devices take the branch as their log and read it
-      again for its keys. The keys of the epochs the device's own branch started after the fork are set aside (kept
-      sealed at rest, never sealed with), so the branch's keys of those numbers count.
+      and seals nothing in the space until the server's branch passes three checks against the device's own
+      verified log. Standing on the branch is followed entry by entry from what that log grants at its head: an
+      account a trusted entry adds, invites, promotes or moves to a new identity (`Repin`) gets that standing, and
+      none other.
+      - Every branch entry after the fork is signed with that standing. An entry that changes who is in the space or
+        with which role needs an admin by it. One that only touches its author's own keys or membership (`SetBox`,
+        its own `BindPq`, `Rotate`, `Leave`, `Decline`) needs none, so a member that never saw its own removal
+        doesn't lock the space for good by posting one. A `Follow` may come from a member of the parent space by the
+        device's log. So an admin the device saw removed, leave or lose the role can't sign a branch that brings it,
+        or an account it controls, back.
+      - The branch grants no account more than that: anyone the device saw removed (or leave) is out of it, and
+        anyone it saw demoted holds no more than that role there.
+      - If the device saw anyone go after the fork, an epoch started on the branch after the last entry that put one
+        of them out.
+
+      Any admin's device removes or demotes them again on the branch; then devices take the branch as their log and
+      read it again for its keys. The keys of the epochs the device's own branch started after the fork are set aside
+      (kept sealed at rest, never sealed with), so the branch's keys of those numbers count.
     - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
       the removals they saw, with a new epoch. **The cost is availability:** a space stays locked (seals nothing, so
       its writes wait on the device) until it heals: until the server has the device's log again, or a branch it may
-      take. A branch signed by someone without that standing never heals by itself; the space stays locked there. A whole handshake list that leaves out a space still reading its key
-      log doesn't drop it (the account's membership may be on its way back); a refused key pull ends that.
+      take. A branch with an entry signed without that standing never heals by itself (nothing drops an entry the
+      server keeps): the space stays locked there, as it does for a server that never comes back. A whole handshake
+      list that leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back); a refused key pull ends that.
     - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
       log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
       current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of
