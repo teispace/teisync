@@ -727,7 +727,12 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 ### 6.5 Bootstrap, checkpoints, compaction
 
 - **Bootstrap = snapshot + tail:** snapshot pages at seq S, hot data first by priority, then the log from S. Pages are
-  immutable, so they can be cached by a CDN for server spaces.
+  immutable, so they can be cached by a CDN for server spaces. A server-built SQLite file for new devices of large
+  readable spaces (#164) is not built: devices apply 60,000 to 110,000 records a second, the device database is four
+  to five times the records' size (so the file would send more bytes than the pages), and it would tie the server
+  to the device store's private layout, its migrations and each reader's visibility (`docs/benchmarks.md`, "A new
+  device brings down a large space"). What costs a phone is a pull's round trip per page, which pipelining or larger
+  pages for a device far behind would cut.
 - **Checkpoints:** the UI shows remote data only at checkpoint boundaries, never half a space. A device's own writes
   show at once.
 - **Checksums** are additive 64-bit sums per space and bucket. In private spaces they cover ciphertext hashes, so a
