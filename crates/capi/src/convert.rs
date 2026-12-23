@@ -165,6 +165,53 @@ pub(crate) fn row(r: Row) -> pb::Row {
     }
 }
 
+/// A history entry for the wire (#172).
+pub(crate) fn history_entry(e: teisync::HistoryEntry) -> pb::HistoryEntry {
+    let msg = |v: Value| (v != Value::Null).then(|| v.into());
+    pb::HistoryEntry {
+        change_id: e.change_id.as_bytes().to_vec(),
+        device: e.device.as_bytes().to_vec(),
+        author: e.author.map(|a| a.to_bytes()).unwrap_or_default(),
+        hlc: e.hlc.as_u64(),
+        created: e.created,
+        deleted: e.deleted,
+        fields: e
+            .fields
+            .into_iter()
+            .map(|f| pb::FieldChange { field: f.field, before: msg(f.before), after: msg(f.after) })
+            .collect(),
+    }
+}
+
+/// What an undo did, for the wire.
+pub(crate) fn undone(u: teisync::Undone) -> pb::UndoReply {
+    pb::UndoReply {
+        undone: u.undone,
+        change_id: change_id(u.change),
+        space: u.space.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
+        skipped: u
+            .skipped
+            .into_iter()
+            .map(|s| pb::UndoSkip {
+                collection: s.collection,
+                id: s.id.as_bytes().to_vec(),
+                field: s.field,
+                reason: s.reason.as_str().into(),
+            })
+            .collect(),
+    }
+}
+
+/// A Trash entry for the wire.
+pub(crate) fn trash_item(t: teisync::TrashItem) -> pb::TrashItem {
+    pb::TrashItem {
+        collection: t.collection,
+        row: Some(row(t.row)),
+        deleted_ms: t.deleted_ms,
+        expires_ms: t.expires_ms,
+    }
+}
+
 /// A window for the wire.
 pub(crate) fn window(w: Window) -> pb::Window {
     pb::Window {

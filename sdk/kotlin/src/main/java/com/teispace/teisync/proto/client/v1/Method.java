@@ -1136,6 +1136,33 @@ public enum Method
    * <code>METHOD_SEARCH = 350;</code>
    */
   METHOD_SEARCH(350),
+  /**
+   * <pre>
+   * HistoryRequest -&gt; HistoryReply. A record's history on this device (#172): each change that altered it within its
+   * collection's `history_days`, newest first. Local: it works offline and in private spaces. 380 to 389 are
+   * history's.
+   * </pre>
+   *
+   * <code>METHOD_HISTORY = 380;</code>
+   */
+  METHOD_HISTORY(380),
+  /**
+   * <pre>
+   * UndoRequest -&gt; UndoReply. Undoes a change in a record's history with a new change that syncs like any write.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_UNDO = 381;</code>
+   */
+  METHOD_UNDO(381),
+  /**
+   * <pre>
+   * TrashRequest -&gt; TrashReply. The deleted records of a space that can still be restored (WriteOp.restore). Local.
+   * </pre>
+   *
+   * <code>METHOD_TRASH = 382;</code>
+   */
+  METHOD_TRASH(382),
   UNRECOGNIZED(-1),
   ;
 
@@ -2259,6 +2286,33 @@ public enum Method
    * <code>METHOD_SEARCH = 350;</code>
    */
   public static final int METHOD_SEARCH_VALUE = 350;
+  /**
+   * <pre>
+   * HistoryRequest -&gt; HistoryReply. A record's history on this device (#172): each change that altered it within its
+   * collection's `history_days`, newest first. Local: it works offline and in private spaces. 380 to 389 are
+   * history's.
+   * </pre>
+   *
+   * <code>METHOD_HISTORY = 380;</code>
+   */
+  public static final int METHOD_HISTORY_VALUE = 380;
+  /**
+   * <pre>
+   * UndoRequest -&gt; UndoReply. Undoes a change in a record's history with a new change that syncs like any write.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_UNDO = 381;</code>
+   */
+  public static final int METHOD_UNDO_VALUE = 381;
+  /**
+   * <pre>
+   * TrashRequest -&gt; TrashReply. The deleted records of a space that can still be restored (WriteOp.restore). Local.
+   * </pre>
+   *
+   * <code>METHOD_TRASH = 382;</code>
+   */
+  public static final int METHOD_TRASH_VALUE = 382;
 
 
   @java.lang.Override
@@ -2417,6 +2471,9 @@ public enum Method
       case 323: return METHOD_REVOKE_SUPPORT;
       case 330: return METHOD_LEAVE_WITH;
       case 350: return METHOD_SEARCH;
+      case 380: return METHOD_HISTORY;
+      case 381: return METHOD_UNDO;
+      case 382: return METHOD_TRASH;
       default: return null;
     }
   }

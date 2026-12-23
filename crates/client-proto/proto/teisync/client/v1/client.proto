@@ -321,6 +321,15 @@ enum Method {
   // SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
   // Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
   METHOD_SEARCH = 350;
+  // HistoryRequest -> HistoryReply. A record's history on this device (#172): each change that altered it within its
+  // collection's `history_days`, newest first. Local: it works offline and in private spaces. 380 to 389 are
+  // history's.
+  METHOD_HISTORY = 380;
+  // UndoRequest -> UndoReply. Undoes a change in a record's history with a new change that syncs like any write.
+  // Local.
+  METHOD_UNDO = 381;
+  // TrashRequest -> TrashReply. The deleted records of a space that can still be restored (WriteOp.restore). Local.
+  METHOD_TRASH = 382;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -3018,3 +3027,107 @@ message RevokeSupportRequest {
 }
 
 message RevokeSupportReply {}
+
+// A record's history (#172).
+message HistoryRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The table collection. NOT_FOUND for one the schema doesn't have.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// Its history: empty when the collection keeps none (`history_days` 0).
+message HistoryReply {
+  // Newest first.
+  repeated HistoryEntry entries = 1;
+}
+
+// One change that altered a record, as this device saw it.
+message HistoryEntry {
+  // The change (16 bytes): UndoRequest.change_id.
+  bytes change_id = 1;
+  // The device that wrote it (16 bytes).
+  bytes device = 2;
+  // The account behind that device, when this device knows it: an account id (16 bytes) in readable and server
+  // spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+  bytes author = 3;
+  // Its stamp's hybrid clock reading: when, by the writer's clock.
+  uint64 hlc = 4;
+  // The change created the record.
+  bool created = 5;
+  // Set when the change deleted the record (true: to Trash) or restored it (false).
+  optional bool deleted = 6;
+  // The fields it altered.
+  repeated FieldChange fields = 7;
+}
+
+// One field a change altered.
+message FieldChange {
+  // The field's name.
+  string field = 1;
+  // Its value before; absent when it had none.
+  teisync.sync.v1.ValueMsg before = 2;
+  // Its value after; absent when it has none.
+  teisync.sync.v1.ValueMsg after = 3;
+}
+
+// Undoes a change in a record's history: each field it altered goes back to its earlier value, a record it created
+// goes to Trash, one it deleted is restored and one it restored deleted again. A register goes back only while it
+// still holds what the change wrote, a set element or map key while it is as the change left it, and a counter gets
+// the opposite add, so an undo never overwrites a later edit. NOT_FOUND when the change isn't in any history here.
+message UndoRequest {
+  // The change (16 bytes), from HistoryEntry.change_id.
+  bytes change_id = 1;
+}
+
+// What the undo did.
+message UndoReply {
+  // Whether anything was put back.
+  bool undone = 1;
+  // The change that undoes it (16 bytes); empty when nothing was put back, or in a local space.
+  bytes change_id = 2;
+  // The space it was written to (16 bytes).
+  bytes space = 3;
+  // What was left alone.
+  repeated UndoSkip skipped = 4;
+}
+
+// A record or field an undo left alone.
+message UndoSkip {
+  // The collection.
+  string collection = 1;
+  // The record (16 bytes).
+  bytes id = 2;
+  // The field; absent for the record itself (its create, delete or restore).
+  optional string field = 3;
+  // Why: `changed_since` (it changed again since; for a set or map, at least one element or key did),
+  // `cant_go_back` (a `max`, `min` or `immutable` field, or a retired one), `in_trash` (the record is in Trash:
+  // restore it first) or `expired` (it left Trash for good under `retention_days`).
+  string reason = 4;
+}
+
+// The deleted records of a space that can still be restored.
+message TrashRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// Most recently deleted first. Records past their collection's `retention_days` left Trash for good and are not
+// listed; restoring one fails with NOT_FOUND.
+message TrashReply {
+  repeated TrashItem items = 1;
+}
+
+// A deleted record that can still be restored.
+message TrashItem {
+  // Its collection.
+  string collection = 1;
+  // The record, with the values it had.
+  Row row = 2;
+  // When it was deleted, by the deleting device's clock (ms since the Unix epoch).
+  uint64 deleted_ms = 3;
+  // When it leaves Trash for good; absent when its collection keeps Trash until emptied.
+  optional uint64 expires_ms = 4;
+}

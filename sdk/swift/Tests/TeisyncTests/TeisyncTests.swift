@@ -10,6 +10,7 @@ fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", m
   tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" }, \
   avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
 fts = ["body", "tags"]
+history_days = 90
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -45,6 +46,46 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(q.count, 1)
         XCTAssertEqual(q.first?.first?.textValue, "hi from Swift")
         XCTAssertEqual(q.first?.last?.i64Value, 7)
+        client.close()
+    }
+
+    func testHistoryUndoAndTrash() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let id = try await client.write(space: space, [.create("note", ["body": .text("draft")])]).created[0]
+        let edit = try await client.write(space: space, [.set("note", id: id, "body", .text("final"))])
+        var history = try await client.history(space: space, collection: "note", id: id)
+        XCTAssertEqual(history.count, 2)
+        XCTAssertEqual(history[0].changeID, edit.changeID)
+        XCTAssertEqual(history[0].device, client.deviceID)
+        XCTAssertEqual(history[0].fields.first?.field, "body")
+        XCTAssertEqual(history[0].fields.first?.before.textValue, "draft")
+        XCTAssertEqual(history[0].fields.first?.after.textValue, "final")
+        XCTAssertTrue(history[1].created)
+
+        let undone = try await client.undo(changeID: edit.changeID)
+        XCTAssertTrue(undone.undone)
+        XCTAssertEqual(undone.changeID.count, 16)
+        XCTAssertTrue(undone.skipped.isEmpty)
+        let row = try await client.get(space: space, collection: "note", id: id)
+        XCTAssertEqual(row?.fields["body"]?.textValue, "draft")
+
+        let deleted = try await client.write(space: space, [.delete("note", id: id)])
+        var trash = try await client.trash(space: space)
+        XCTAssertEqual(trash.map(\.row.id), [id])
+        XCTAssertEqual(trash.first?.collection, "note")
+        XCTAssertFalse(trash.first?.hasExpiresMs ?? true, "no retention_days")
+        history = try await client.history(space: space, collection: "note", id: id)
+        XCTAssertTrue(history[0].hasDeleted && history[0].deleted)
+        _ = try await client.undo(changeID: deleted.changeID)
+        trash = try await client.trash(space: space)
+        XCTAssertTrue(trash.isEmpty, "restored")
+        do {
+            _ = try await client.undo(changeID: newSpace())
+            XCTFail("no such change")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
         client.close()
     }
 

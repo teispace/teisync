@@ -1192,6 +1192,27 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.dismiss_left_spaces(&spaces).map_err(sdk)?;
             pb::DismissLeftSpacesReply {}.encode_to_vec()
         }
+        Ok(Method::History) => {
+            let r: pb::HistoryRequest = decode(req)?;
+            let entries = client
+                .history(convert::space(&r.space)?, &r.collection, convert::record(&r.id)?)
+                .map_err(sdk)?
+                .into_iter()
+                .map(convert::history_entry)
+                .collect();
+            pb::HistoryReply { entries }.encode_to_vec()
+        }
+        Ok(Method::Undo) => {
+            let r: pb::UndoRequest = decode(req)?;
+            let change = teisync::ChangeId::from_slice(&r.change_id)
+                .ok_or_else(|| invalid(format!("change id has {} bytes, expected 16", r.change_id.len())))?;
+            convert::undone(client.undo(change).map_err(sdk)?).encode_to_vec()
+        }
+        Ok(Method::Trash) => {
+            let r: pb::TrashRequest = decode(req)?;
+            let items = client.trash(convert::space(&r.space)?).map_err(sdk)?.into_iter().map(convert::trash_item);
+            pb::TrashReply { items: items.collect() }.encode_to_vec()
+        }
         Ok(Method::Search) => {
             let r: pb::SearchRequest = decode(req)?;
             let space = if r.space.is_empty() { None } else { Some(convert::space(&r.space)?) };

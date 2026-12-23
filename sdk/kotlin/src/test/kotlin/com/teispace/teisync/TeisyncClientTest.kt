@@ -33,6 +33,7 @@ private val schema = """
     id = 1
     fields = { body = { tag = 1, type = "text" } }
     fts = ["body"]
+    history_days = 90
     [collections.prefs]
     id = 2
     kind = "kv"
@@ -89,6 +90,46 @@ class TeisyncClientTest {
             assertEquals(listOf(valley), client.search("note", "kathmandu ").map { it.id })
             assertEquals(setOf(a, b), client.search("note", "पोखरा ").map { it.id }.toSet())
             assertInvalid { client.search("ride", "x") }
+        }
+    }
+
+    @Test
+    fun historyUndoAndTrash() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            val id = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("draft"))))).getCreated(0)
+            val edit = client.write(space, listOf(Ops.set("note", id, "body", Values.text("final"))))
+            var history = client.history(space, "note", id)
+            assertEquals(2, history.size)
+            assertEquals(edit.changeId, history[0].changeId)
+            assertEquals(client.deviceId, history[0].device)
+            assertEquals("body", history[0].fieldsList[0].field)
+            assertEquals("draft", history[0].fieldsList[0].before.textValue)
+            assertEquals("final", history[0].fieldsList[0].after.textValue)
+            assertTrue(history[1].created)
+
+            val undone = client.undo(edit.changeId)
+            assertTrue(undone.undone)
+            assertEquals(16, undone.changeId.size())
+            assertTrue(undone.skippedList.isEmpty())
+            assertEquals("draft", client.get(space, "note", id)?.fieldsMap?.get("body")?.textValue)
+
+            val deleted = client.write(space, listOf(Ops.delete("note", id)))
+            var trash = client.trash(space)
+            assertEquals(listOf(id), trash.map { it.row.id })
+            assertEquals("note", trash[0].collection)
+            assertFalse("no retention_days", trash[0].hasExpiresMs())
+            history = client.history(space, "note", id)
+            assertTrue(history[0].hasDeleted() && history[0].deleted)
+            client.undo(deleted.changeId)
+            trash = client.trash(space)
+            assertTrue("restored", trash.isEmpty())
+            try {
+                client.undo(newSpace())
+                fail("no such change")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
         }
     }
 
