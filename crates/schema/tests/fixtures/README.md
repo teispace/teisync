@@ -19,7 +19,7 @@ Each directory holds:
 - `evolution.txt`: the report `teisync schema check released.* schema.*` gives (golden).
 
 `apps.rs` lists, per app, what teisync still refuses in the app's file and the breaking changes the app's last
-change has. Each is an open finding on #215; the tests fail when one goes away, so the list stays true.
+change has. Each is a finding for the app, noted on #215; the tests fail when one goes away, so the list stays true.
 
 ## What runs
 
@@ -43,7 +43,7 @@ the file; when that is newer than `commit`, today's `schema.*` becomes `released
 golden files are regenerated. Review the diff: a new breaking change or refusal is either fixed in the app or listed
 in `apps.rs` with a note on #215, never hidden.
 
-## What the apps' files have that teisync refuses or flags (open on #215)
+## What the apps' files have that teisync refuses or flags (noted on #215)
 
 - Teiride and Tithipatra keep `version = 1` across changes that add collections and a channel; the checker calls
   that breaking (`version_not_raised`): a server can't tell a newer app from an older one.

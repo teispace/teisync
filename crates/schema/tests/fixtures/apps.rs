@@ -15,14 +15,14 @@ pub(crate) struct App {
     pub(crate) schema: &'static str,
     /// `released.<ext>`: the copy before it, which the checker compares it with.
     pub(crate) released: &'static str,
-    /// Text replacements made before loading, for what the app's file has that teisync refuses. Each one is an
-    /// open finding on #215 and goes once the app's own file loads.
+    /// Text replacements made before loading, for what the app's file has that teisync refuses. Each one is a
+    /// finding for the app (noted on #215) and goes once the app's own file loads.
     pub(crate) fixups: &'static [(&'static str, &'static str)],
-    /// The breaking changes (`evolution` codes) from `released` to `schema`, each an open finding on #215. Any other
-    /// breaking change fails.
+    /// The breaking changes (`evolution` codes) from `released` to `schema`, each a finding for the app (noted on
+    /// #215). Any other breaking change fails.
     pub(crate) known_breaking: &'static [&'static str],
     /// Replacements the typed code generator (`teisync-codegen`) needs on top of `fixups`, for what it refuses;
-    /// each an open finding on #215. The apps don't generate typed code yet, so these don't stop them syncing.
+    /// each a finding (noted on #215). The apps don't generate typed code yet, so these don't stop them syncing.
     pub(crate) codegen_fixups: &'static [(&'static str, &'static str)],
 }
 

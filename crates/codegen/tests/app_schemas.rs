@@ -1,6 +1,6 @@
 //! Typed Swift and Kotlin records for the apps' own schemas (#215): the generator handles every collection, field
 //! type and merge kind Teiride and Tithipatra declare (`crates/schema/tests/fixtures`), and refuses only what the
-//! fixtures list as open findings.
+//! fixtures list as findings.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 #[path = "../../schema/tests/fixtures/apps.rs"]
