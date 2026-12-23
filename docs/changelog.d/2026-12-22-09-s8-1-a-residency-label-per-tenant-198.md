@@ -1,0 +1,2 @@
+change: §8.1: a residency label per tenant (`[[tenants]] residency`) and a server `region` (a tenant labelled for another region refuses the start); `GET /v1/admin/tenants`; the label in exports (the JSON-lines `space` line, the zip's `export.json`) and in `teisync_tenants{residency}`; placement stays the operator's (a deployment per region); one schema per server, documented in operations (a schema per tenant is #343)
+why: Multi-tenancy (#198, data residency)

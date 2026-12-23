@@ -1,0 +1,2 @@
+change: §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change
+why: Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1)

@@ -1,0 +1,27 @@
+# The teisync docs site (mdBook): the pages are docs/ itself, listed in docs/SUMMARY.md, so each document has one
+# source and reads the same on GitHub. Build it with `mdbook build` from the repository root (it lands in
+# target/book); CI's `docs` job builds it, adds the SDK's rustdoc under api/, checks every link and uploads it.
+[book]
+title = "teisync"
+description = "A local-first sync engine with optional end-to-end encryption"
+authors = ["The teisync contributors"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "target/book"
+create-missing = false
+
+# Reference pages generated from docs/openapi.json and deploy/teisync.example.toml, and links out of the book
+# pointed at GitHub (scripts/docs-site.py).
+[preprocessor.teisync]
+command = "python3 scripts/docs-site.py"
+after = ["links"]
+
+[output.html]
+git-repository-url = "https://github.com/teispace/teisync"
+edit-url-template = "https://github.com/teispace/teisync/edit/main/{path}"
+no-section-label = true
+
+[output.html.search]
+limit-results = 30
