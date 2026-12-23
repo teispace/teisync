@@ -224,18 +224,22 @@ pub(crate) async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
     }
     let mut done = Replayed { lines: lines.len() as u64, ..Replayed::default() };
     let current = hex(&admin.store.backend_epoch().await?.0);
-    let lacked = lacked(lines, &due, &current);
+    let (lacked, from) = lacked(lines, &due, &current);
     done.lacked = lacked.len() as u64;
-    apply(admin, &lacked, &mut done).await?;
-    admin.store.set_ledger_replayed(due.restored_ms).await?;
+    apply(admin, &lacked, from.as_deref(), &mut done).await?;
+    // Something that couldn't be applied: the next start tries the whole replay again (each step holds when done
+    // twice).
+    if done.failed == 0 {
+        admin.store.set_ledger_replayed(due.restored_ms).await?;
+    }
     Ok(done)
 }
 
 /// The ledger lines the restored database lacks, oldest first. The epoch it had (else the latest one the ledger has
-/// besides the current one): the lines its outbox doesn't hold, above the oldest it still holds (older ones were
+/// besides the current one), returned too: the lines its outbox doesn't hold, above the oldest it still holds (older ones were
 /// purged after delivery). Other epochs before the current one: the lines written after its newest ledger event.
 /// The current epoch's: none (written since the restore).
-fn lacked(mut lines: Vec<Line>, due: &Due, current: &str) -> Vec<Line> {
+fn lacked(mut lines: Vec<Line>, due: &Due, current: &str) -> (Vec<Line>, Option<String>) {
     let known = |e: &str| lines.iter().any(|l| l.epoch == e);
     let from = due.from.clone().filter(|f| known(f)).or_else(|| {
         let latest = lines.iter().filter(|l| l.epoch != current).max_by_key(|l| (l.created_ms, l.pos));
@@ -252,7 +256,7 @@ fn lacked(mut lines: Vec<Line>, due: &Due, current: &str) -> Vec<Line> {
         }
     });
     lines.sort_by_key(|l| (l.created_ms, l.pos));
-    lines
+    (lines, from)
 }
 
 /// A field of an event, as text.
@@ -271,10 +275,15 @@ struct Asked {
     gone: BTreeSet<(TenantId, SpaceId)>,
     members: BTreeMap<(TenantId, SpaceId, AccountId), Member>,
     revoked: BTreeSet<(TenantId, AccountId, DeviceId)>,
-    deleted: BTreeMap<(TenantId, SpaceId, String, RecordId), (u64, u64)>,
+    /// By record: the delete's seq when it is of the restored database's epoch (it compares with that log), and
+    /// when it was made.
+    deleted: BTreeMap<RecordAt, (Option<u64>, u64)>,
 }
 
-fn asked(lines: &[Line]) -> Asked {
+/// A record, by tenant, space, collection name and id.
+type RecordAt = (TenantId, SpaceId, String, RecordId);
+
+fn asked(lines: &[Line], from: Option<&str>) -> Asked {
     let mut a = Asked::default();
     for l in lines {
         let e = &l.event;
@@ -304,7 +313,8 @@ fn asked(lines: &[Line]) -> Asked {
                     continue;
                 };
                 let at = e.get("at_ms").and_then(Json::as_u64).unwrap_or(0);
-                a.deleted.insert((tenant, space, coll.to_owned(), rec), (l.seq, at));
+                let seq = (Some(l.epoch.as_str()) == from).then_some(l.seq);
+                a.deleted.insert((tenant, space, coll.to_owned(), rec), (seq, at));
             }
             _ => {}
         }
@@ -322,9 +332,10 @@ fn failed(done: &mut Replayed, what: &str, e: &dyn std::fmt::Display) {
 async fn apply<S: SyncStore, A: Authenticator, B: Bus>(
     admin: &Admin<S, A, B>,
     lines: &[Line],
+    from: Option<&str>,
     done: &mut Replayed,
 ) -> Result<(), BoxError> {
-    let a = asked(lines);
+    let a = asked(lines, from);
     for (tenant, account) in a.erased {
         match admin.erase(tenant, account, "").await {
             Ok(Some(_)) => done.accounts += 1,
@@ -351,7 +362,14 @@ async fn apply<S: SyncStore, A: Authenticator, B: Bus>(
             continue;
         }
         let now = admin.store.members(tenant, space).await?.into_iter().find(|m| m.account == account);
-        if now.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited | MemberState::Requested)) {
+        // A ban holds whatever the row says now (none, left, removed); a removal or a leave ends what goes on.
+        let due = match member.state {
+            MemberState::Banned => now.is_none_or(|m| m.state != MemberState::Banned),
+            _ => now.is_some_and(|m| {
+                matches!(m.state, MemberState::Active | MemberState::Invited | MemberState::Requested)
+            }),
+        };
+        if due {
             match admin.write_members(tenant, space, &[member], Actor::system()).await {
                 Ok(()) => done.members += 1,
                 Err(e) => failed(done, "member.changed", &e),
@@ -374,8 +392,9 @@ async fn apply<S: SyncStore, A: Authenticator, B: Bus>(
         let Some(c) = schema.collection(&coll) else { continue };
         let Ok(head) = admin.store.space_head(tenant, space).await else { continue };
         let rows = admin.store.records(tenant, space, &[RecordKey { coll: c.id, rec }]).await?;
-        // In the restored log already, or not there (made after the restore point, and gone again).
-        if seq <= head.seq.0 || rows.first().is_none_or(|r| r.as_ref().is_none_or(|r| r.deleted)) {
+        // In the restored log already (a seq of its own log), or not there (made after the restore point, and gone
+        // again), or deleted already.
+        if seq.is_some_and(|s| s <= head.seq.0) || rows.first().is_none_or(|r| r.as_ref().is_none_or(|r| r.deleted)) {
             continue;
         }
         let op = serde_json::json!([{ "op": "delete", "collection": coll, "id": rec.to_string() }]);

@@ -775,6 +775,8 @@ async fn upsert_bucket_rows<C: GenericClient>(
 /// Marks every stored device sequence as restored and notes when (design §6.5).
 async fn mark_restored(tx: &deadpool_postgres::Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
     tx.execute("UPDATE device_seqs SET restored = true", &[]).await.pg()?;
+    // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
+    tx.execute("DELETE FROM meta WHERE key = 'restored_from'", &[]).await.pg()?;
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('restored_ms', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         &[&&now_ms.to_be_bytes()[..]],
@@ -859,6 +861,7 @@ impl SyncStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         let fresh = *uuid::Uuid::new_v4().as_bytes();
+        mark_restored(&tx, now_ms).await?;
         // The epoch the restored database had: the deletion ledger's lines of it compare with its log.
         tx.execute(
             "INSERT INTO meta (key, value) SELECT 'restored_from', value FROM meta WHERE key = 'backend_epoch' \
@@ -873,7 +876,6 @@ impl SyncStore for PgStore {
         )
         .await
         .pg()?;
-        mark_restored(&tx, now_ms).await?;
         tx.commit().await.pg()?;
         Ok(BackendEpoch(fresh))
     }

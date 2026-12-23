@@ -433,8 +433,8 @@ async fn serve<S: SyncStore, B: Bus>(
     let core = config.core()?;
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
-    let feeds = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
     let due = ledger::due_with(&*store, config.files.is_some()).await?; // before any task writes (ledger.rs)
+    let feeds = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
     let server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
     let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);

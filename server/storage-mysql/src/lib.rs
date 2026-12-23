@@ -826,6 +826,8 @@ type DeviceRow = (Vec<u8>, Vec<u8>, i64, Option<i64>);
 /// Marks every stored device sequence as restored and notes when (design §6.5).
 async fn mark_restored<Q: Queryable>(q: &mut Q, now_ms: i64) -> Result<(), StoreError> {
     q.query_drop("UPDATE device_seqs SET restored = TRUE").await.my()?;
+    // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
+    q.query_drop("DELETE FROM meta WHERE `key` = 'restored_from'").await.my()?;
     q.exec_drop(
         "INSERT INTO meta (`key`, value) VALUES ('restored_ms', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
         (b(&now_ms.to_be_bytes()),),
@@ -927,6 +929,7 @@ impl SyncStore for MyStore {
         let fresh = *uuid::Uuid::new_v4().as_bytes();
         // The epoch the restored database had: the deletion ledger's lines of it compare with its log.
         let old: Option<Vec<u8>> = tx.query_first("SELECT value FROM meta WHERE `key` = 'backend_epoch'").await.my()?;
+        mark_restored(&mut tx, now_ms).await?;
         if let Some(old) = old {
             tx.exec_drop(
                 "INSERT INTO meta (`key`, value) VALUES ('restored_from', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
@@ -941,7 +944,6 @@ impl SyncStore for MyStore {
         )
         .await
         .my()?;
-        mark_restored(&mut tx, now_ms).await?;
         tx.commit().await.my()?;
         Ok(BackendEpoch(fresh))
     }
