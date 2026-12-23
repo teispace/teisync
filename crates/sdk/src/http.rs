@@ -39,17 +39,90 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
-/// The response's JSON body, or the server's refusal as [`Error::Server`].
-#[cfg(feature = "private")]
+/// The response's JSON body, or the server's refusal as [`Error::Server`], with the wait it asked for: the body's
+/// `retry_after_ms`, else the `Retry-After` header's whole seconds.
 pub(crate) async fn json(r: Result<reqwest::Response, reqwest::Error>) -> Result<serde_json::Value, Error> {
     let r = r.map_err(|e| Error::Network(e.to_string()))?;
     let status = r.status();
+    let header = retry_after_header(r.headers());
     let body: serde_json::Value = r.json().await.unwrap_or(serde_json::Value::Null);
     if status.is_success() {
         Ok(body)
     } else {
         let message = body.get("error").and_then(|m| m.as_str()).unwrap_or_default().to_owned();
         let kind = body.get("kind").and_then(|k| k.as_str()).and_then(crate::ErrorKind::from_code);
-        Err(Error::Server { status: status.as_u16(), message, kind })
+        let retry_after_ms = body.get("retry_after_ms").and_then(serde_json::Value::as_u64).or(header);
+        Err(Error::Server { status: status.as_u16(), message, kind, retry_after_ms })
+    }
+}
+
+/// A `Retry-After` header's delay in milliseconds, when it names whole seconds (an HTTP date isn't read).
+fn retry_after_header(h: &reqwest::header::HeaderMap) -> Option<u64> {
+    let secs: u64 = h.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
+    Some(secs.saturating_mul(1000))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A one-request server on a local port that answers `response` verbatim; its URL.
+    fn answer_once(response: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            s.write_all(response.as_bytes()).unwrap();
+        });
+        format!("http://{addr}/")
+    }
+
+    fn too_many(headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n{headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn refusal(response: String) -> Error {
+        let url = answer_once(response);
+        json(client().unwrap().get(url).send().await).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_names_the_wait_from_its_body() {
+        let body = r#"{"error":"slow down","kind":"quota","retry_after_ms":1500}"#;
+        let e = refusal(too_many("retry-after: 2\r\n", body)).await;
+        assert!(
+            matches!(
+                &e,
+                Error::Server { status: 429, kind: Some(crate::ErrorKind::Quota), retry_after_ms: Some(1500), .. }
+            ),
+            "{e:?}"
+        );
+        assert_eq!(e.retry_after(), Some(Duration::from_millis(1500)));
+        assert_eq!(e.kind(), crate::ErrorKind::Quota);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_without_a_body_wait_uses_the_header() {
+        let e = refusal(too_many("retry-after: 3\r\n", r#"{"error":"slow down"}"#)).await;
+        assert!(matches!(&e, Error::Server { status: 429, kind: None, retry_after_ms: Some(3000), .. }), "{e:?}");
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(3)));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_wait_names_none() {
+        let e = refusal(too_many("", r#"{"error":"slow down"}"#)).await;
+        assert_eq!(e.retry_after(), None);
+        assert_eq!(Error::Network("down".into()).retry_after(), None);
     }
 }

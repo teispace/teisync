@@ -54,6 +54,8 @@ async fn clients_sync_over_websockets() {
     let account = account_id(tenant, ISS, "user-1");
     let space = SpaceId::new_v7(1);
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "notes".into(),
         mode: SpaceMode::Readable,
@@ -146,6 +148,11 @@ async fn idle_connections_close_and_shutdown_sends_devices_elsewhere() {
     // The device comes back; a second socket hasn't said hello yet. Shutdown reaches both.
     status_becomes(&a, |s| *s == SyncStatus::Live).await;
     let (mut raw, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    // The server counts the raw socket once it has accepted it, a moment after the client's connect returns.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while gw.drain.open() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(gw.drain.open() >= 2, "{}", gw.drain.open());
     gw.drain.start();
     match tokio::time::timeout(Duration::from_secs(5), raw.next()).await.unwrap() {

@@ -57,7 +57,10 @@ fn open(kind: &str, space: SpaceId) -> (Store, Arc<Wall>) {
         role: 2,
         parent: None,
     };
-    s.set_grants(AccountId::new_random(), &[g]).unwrap();
+    // A feed's space is one the account isn't a member of: its records stay only while listed.
+    if kind != "feed" {
+        s.set_grants(AccountId::new_random(), &[g]).unwrap();
+    }
     (s, wall)
 }
 

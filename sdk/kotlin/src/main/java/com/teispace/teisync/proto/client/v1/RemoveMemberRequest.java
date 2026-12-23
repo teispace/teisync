@@ -8,7 +8,7 @@ package com.teispace.teisync.proto.client.v1;
 /**
  * <pre>
  * Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
- * account keeps what it could already read, and can't read anything new.
+ * account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.RemoveMemberRequest}
@@ -301,7 +301,7 @@ public  final class RemoveMemberRequest extends
   /**
    * <pre>
    * Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
-   * account keeps what it could already read, and can't read anything new.
+   * account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.RemoveMemberRequest}

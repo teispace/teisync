@@ -26,6 +26,16 @@ pub enum StoreError {
     /// A merge refused an op.
     #[error("op refused: {0}")]
     Apply(#[from] teisync_merge::ApplyError),
+    /// A file of the database couldn't be removed (a wipe).
+    #[error("file: {0}")]
+    File(#[from] std::io::Error),
+    /// A store key was given, but the linked SQLite has no encryption codec: link SQLCipher or SQLite3 Multiple
+    /// Ciphers, or open without a key. The store fails closed rather than keep the data in the clear.
+    #[error("a store key was given, but the linked SQLite can't encrypt")]
+    NoCipher,
+    /// The store key doesn't open the database: the key is wrong, or the file isn't encrypted.
+    #[error("the store key doesn't open the database (wrong key, or a file that isn't encrypted)")]
+    WrongKey,
 }
 
 impl StoreError {
@@ -37,10 +47,11 @@ impl StoreError {
             {
                 ErrorKind::Retry
             }
-            Self::Db(_) => ErrorKind::Io,
+            Self::Db(_) | Self::File(_) => ErrorKind::Io,
             Self::Corrupt(_) => ErrorKind::Corrupt,
             Self::Unknown { .. } => ErrorKind::NotFound,
-            Self::Invalid(_) | Self::Apply(_) => ErrorKind::Invalid,
+            Self::Invalid(_) | Self::Apply(_) | Self::WrongKey => ErrorKind::Invalid,
+            Self::NoCipher => ErrorKind::Unsupported,
         }
     }
 }

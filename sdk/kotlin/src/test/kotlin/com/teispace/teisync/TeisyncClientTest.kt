@@ -32,6 +32,7 @@ private val schema = """
     [collections.note]
     id = 1
     fields = { body = { tag = 1, type = "text" } }
+    fts = ["body"]
     [collections.prefs]
     id = 2
     kind = "kv"
@@ -43,6 +44,7 @@ private val schema = """
     tags = { tag = 3, type = "set<text>" }
     meta = { tag = 4, type = "map<text>" }
     photo = { tag = 5, type = "blob" }
+    avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] }
     [collections.points]
     id = 4
     kind = "append"
@@ -65,6 +67,32 @@ private fun test(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) =
 
 class TeisyncClientTest {
     @Test
+    fun search() = test {
+        TeisyncClient(schema).use { client ->
+            val home = newSpace()
+            val work = newSpace()
+            suspend fun note(space: ByteString, body: String) =
+                client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text(body))))).getCreated(0)
+            val a = note(home, "Trip to Pokhara")
+            val b = note(work, "Pokhara office")
+            val both = client.search("note", "pokh").map { it.id }.toSet()
+            assertEquals("the last word is a prefix, in every space", setOf(a, b), both)
+            val inHome = client.search("note", "pokhara trip ", space = home)
+            assertEquals(listOf(a), inHome.map { it.id })
+            assertEquals(home, inHome[0].space)
+            assertFalse(inHome[0].hasSnippet())
+            val marks = SearchSnippet.newBuilder().setOpen("<b>").setClose("</b>").build()
+            assertEquals("Pokhara <b>office</b>", client.search("note", "office", space = work, snippet = marks)[0].snippet)
+            assertTrue(client.search("note", "kathmandu").isEmpty())
+            // Nepali and Hindi: either script finds the other.
+            val valley = note(home, "काठमाडौं उपत्यका")
+            assertEquals(listOf(valley), client.search("note", "kathmandu ").map { it.id })
+            assertEquals(setOf(a, b), client.search("note", "पोखरा ").map { it.id }.toSet())
+            assertInvalid { client.search("ride", "x") }
+        }
+    }
+
+    @Test
     fun openWriteRead() = test {
         TeisyncClient(schema).use { client ->
             assertEquals(16, client.deviceId.size())
@@ -76,6 +104,10 @@ class TeisyncClientTest {
             val id = reply.getCreated(0)
 
             assertEquals("hi from Kotlin", client.get(space, "note", id)?.fieldsMap?.get("body")?.textValue)
+            // Who wrote it (design §14.1, G1): unknown until a server has named this device's account.
+            val row = client.get(space, "note", id)!!
+            assertTrue(row.createdBy.isEmpty() && row.updatedBy.isEmpty())
+            assertTrue(row.createdHlc > 0 && row.updatedHlc >= row.createdHlc)
             assertEquals(1, client.list(space, "note").size)
             val rows = client.query("SELECT body, ?1 FROM c_note", listOf(Values.int(7)))
             assertEquals(1, rows.size)
@@ -151,6 +183,50 @@ class TeisyncClientTest {
             fail("expected an error")
         } catch (e: TeisyncException) {
             assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+        }
+    }
+
+    @Test
+    fun storeKeyEncryptsTheStore() = test {
+        val dir = createTempDirectory("teisync-key").toFile()
+        try {
+            val path = File(dir, "store.db").path
+            val key = ByteString.copyFrom(ByteArray(32) { 1 })
+            try {
+                TeisyncClient(schema, path = path, storeKey = ByteString.copyFrom(ByteArray(16) { 1 }))
+                fail("expected an error")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+
+            // The engine links SQLite3 Multiple Ciphers: the store is encrypted from its first page.
+            val space = newSpace()
+            val (device, id) = TeisyncClient(schema, path = path, storeKey = key).use { client ->
+                val reply = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("kept")))))
+                client.deviceId to reply.getCreated(0)
+            }
+            val header = File(path).readBytes().copyOf(16)
+            assertFalse(header.contentEquals("SQLite format 3\u0000".toByteArray()))
+
+            // The same key reopens it; another key, or none, doesn't.
+            TeisyncClient(schema, path = path, storeKey = key).use { client ->
+                assertEquals(device, client.deviceId)
+                assertEquals("kept", client.get(space, "note", id)?.fieldsMap?.get("body")?.textValue)
+            }
+            try {
+                TeisyncClient(schema, path = path, storeKey = ByteString.copyFrom(ByteArray(32) { 2 }))
+                fail("expected an error")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                TeisyncClient(schema, path = path)
+                fail("expected an error")
+            } catch (e: TeisyncException) {
+                assertNotEquals(ErrorCode.ERROR_CODE_UNSUPPORTED, e.code)
+            }
+        } finally {
+            dir.deleteRecursively()
         }
     }
 
@@ -317,6 +393,14 @@ class TeisyncClientTest {
             val window = client.window(id)!!
             assertEquals("comments", window.stream)
             assertEquals(0L, window.listVersion)
+            // A page is a subscription of its own; no next page before the server answers.
+            val cursor = ByteString.copyFrom(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 20))
+            val page = client.subscribePage("comments", params, limit = 20, cursor = cursor)
+            assertNotEquals(id, page)
+            val paged = client.window(page)!!
+            assertEquals(cursor, paged.paramsMap["@cursor"]!!.bytesValue)
+            assertTrue(paged.nextCursor.isEmpty)
+            client.unsubscribe(page)
             client.refresh(id)
             client.unsubscribe(id)
             assertNull(client.window(id))
@@ -353,6 +437,67 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun attachForAFieldChecksItsUploadPolicy() = test {
+        val dir = kotlin.io.path.createTempDirectory("teisync-policy").toFile()
+        try {
+            TeisyncClient(schema, files = FilesConfig(dir.path, url = "http://127.0.0.1:9")).use { client ->
+                val space = newSpace()
+                try {
+                    client.attachField(space, "card", "avatar", ByteString.copyFrom(ByteArray(11)), "image/png")
+                    fail("over max_bytes")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_TOO_LARGE, e.code)
+                }
+                try {
+                    client.attachField(space, "card", "avatar", ByteString.copyFromUtf8("hi"), "text/plain")
+                    fail("not an image")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+                }
+                val png = ByteString.copyFromUtf8("png")
+                val value = client.attachField(space, "card", "avatar", png, "image/png")
+                assertEquals(png, client.fetch(value))
+                val big = java.io.File(dir, "big.png").apply { writeBytes(ByteArray(11)) }
+                try {
+                    client.attachFieldPath(space, "card", "avatar", big.path, "image/png")
+                    fail("over max_bytes")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_TOO_LARGE, e.code)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportAndImportIntoALocalSpace() = test {
+        val dir = createTempDirectory("teisync-export").toFile()
+        try {
+            TeisyncClient(schema).use { client ->
+                val space = newSpace()
+                val id = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("exported"))))).getCreated(0)
+                val path = File(dir, "space.zip").path
+                val out = client.exportSpace(space, path)
+                assertEquals(1L, out.counts.records)
+                assertTrue(out.missingFilesList.isEmpty())
+                val back = client.importSpace(path)
+                assertEquals(1L, back.counts.records)
+                assertNotEquals(space, back.space)
+                assertEquals("exported", client.get(back.space, "note", id)?.fieldsMap?.get("body")?.textValue)
+                try {
+                    client.importSpace(File(dir, "nope.zip").path)
+                    fail("no such file")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_IO, e.code)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun accountsAndDerivedIds() = test {
         TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
             val card = client.accountCard()
@@ -361,6 +506,101 @@ class TeisyncClientTest {
             val space = newSpace()
             assertFalse(client.hasKey(space))
             assertTrue(client.members(space).isEmpty())
+            // Share links need the server; a malformed link is refused before anything is sent.
+            try {
+                client.createShare(space, "text/plain", "t", ByteString.copyFromUtf8("x"))
+                fail("share links need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                client.readShare("https://example.com/s/no-fragment")
+                fail("not a share link")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            // Live share links: none sealed for yet, and a malformed link is refused before anything is sent.
+            assertTrue(client.liveShares().isEmpty())
+            assertFalse(client.dropLiveShare(ByteString.copyFrom(ByteArray(16))))
+            try {
+                client.addLiveShare(space, "location", "https://example.com/s/no-fragment")
+                fail("not a share link")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            // Scheduled notifications need the server; a bad name is refused before anything is sent.
+            try {
+                client.scheduleNotify(
+                    "ride",
+                    space,
+                    FireWhen.Silence(60_000),
+                    notifyClass = NotifyClass.NOTIFY_CLASS_CRITICAL,
+                    payload = ByteString.copyFromUtf8("x"),
+                    label = "test/v1/alert",
+                    disclosed = mapOf("kind" to Values.text("ride")),
+                )
+                fail("scheduled notifications need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            // One the rider's location on a channel keeps quiet goes the same way.
+            try {
+                client.scheduleNotify(
+                    "ride",
+                    space,
+                    FireWhen.SilenceOn(60_000, "location"),
+                    notifyClass = NotifyClass.NOTIFY_CLASS_CRITICAL,
+                )
+                fail("scheduled notifications need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            assertNotEquals(FireWhen.SilenceOn(60_000, "location"), FireWhen.Silence(60_000))
+            try {
+                client.scheduleNotify("ride", space, FireWhen.SilenceOn(60_000, ""))
+                fail("a channel is needed")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                client.extendScheduled("a/b")
+                fail("not a timer's name")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
+                client.scheduled()
+                fail("scheduled notifications need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            // Support access (#191) needs the server too: listing and deciding fail without apiUrl.
+            try {
+                client.supportRequests()
+                fail("support access needs apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            for (decide in listOf<suspend (String) -> Unit>(
+                { client.approveSupport(it) },
+                { client.denySupport(it) },
+                { client.revokeSupport(it) },
+            )) {
+                try {
+                    decide("00112233445566778899aabbccddeeff")
+                    fail("support access needs apiUrl")
+                } catch (e: TeisyncException) {
+                    assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+                }
+            }
+            // A space never opened private here; opening one needs the server, which starts its key log.
+            assertEquals(PrivateState.PRIVATE_STATE_NOT_OPENED, client.privateState(space))
+            try {
+                client.openPrivateSpace(space)
+                fail("opening a private space needs apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
             // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
             try {
                 client.sealForSpace(space, "test/v1/alert", ByteString.EMPTY, ByteString.copyFromUtf8("x"))
@@ -389,6 +629,10 @@ class TeisyncClientTest {
             assertEquals(16, personal.size())
             assertFalse(personal == account)
             assertEquals(16, client.recordId(space, "card", ByteString.copyFromUtf8("settings")).size())
+            // Leaving with one's records (#156) needs another space, and an account the server has named.
+            assertInvalid { client.leaveWith(space, space, 0) }
+            assertInvalid { client.leaveWith(space, newSpace(), 0) }
+            assertInvalid { client.leaveWith(space, newSpace(), -1) }
         }
     }
 
@@ -402,6 +646,43 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun pushTargetsNeedAServerAndAnotherProcessOpensWithABundle() = test {
+        TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
+            val space = newSpace()
+            assertInvalid { client.setPushTarget("fcm", PushPlatform.PUSH_PLATFORM_FCM, "token") }
+            assertInvalid { client.pushTargets() }
+            assertInvalid {
+                client.notify(space, notifyClass = NotifyClass.NOTIFY_CLASS_CRITICAL, payload = ByteString.copyFromUtf8("x"), label = "test/v1/a")
+            }
+            try {
+                client.noticeBundle(listOf(space))
+                fail("a space this device doesn't know")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
+
+            // A bundle for a space whose pushes carry their payload as given, built by hand; FCM's data map opens
+            // with it on a throwaway engine.
+            val bundle = ByteString.copyFromUtf8("TSNB")
+                .concat(ByteString.copyFrom(byteArrayOf(1, 0, 1)))
+                .concat(space)
+                .concat(ByteString.copyFrom(ByteArray(4)))
+            val buf = ByteBuffer.wrap(space.toByteArray())
+            val uuid = UUID(buf.long, buf.long).toString()
+            val fields = """{"id":"n1:d:fcm","notice":"n1","space":"$uuid","class":"critical","sealed":"aGk=","created_ms":7}"""
+            val push = TeisyncClient.pushJson(mapOf("teisync" to fields, "disclosed" to """{"title":"Ride \"6\""}"""))
+            val opened = TeisyncClient.openPush(bundle, push, "test/v1/a")
+            assertEquals(ByteString.copyFromUtf8("hi"), opened.payload)
+            assertEquals(space, opened.space)
+            assertEquals(NotifyClass.NOTIFY_CLASS_CRITICAL, opened.notifyClass)
+            assertTrue(opened.sender.isEmpty)
+            assertEquals(Values.text("Ride \"6\""), opened.disclosedMap["title"])
+            assertInvalid { TeisyncClient.openPush(ByteString.copyFromUtf8("TSNB"), push, "test/v1/a") }
+            assertInvalid { client.openPush("{}".toByteArray(), "test/v1/a") }
+        }
+    }
+
+    @Test
     fun ephemeralGrantsAndRecoveryOffline() = test {
         val client = TeisyncClient(schema, windowTtlMs = 60_000)
         val space = newSpace()
@@ -410,6 +691,15 @@ class TeisyncClientTest {
         assertNull(client.account())
         client.send(space, "location", Values.text("27.7,85.3"))
         assertTrue(client.presence(space, "location").isEmpty())
+        // Over HTTP it needs apiUrl.
+        val here = EphemeralMessage(space, "location", Values.text("27.7,85.3"))
+        assertInvalid { client.sendEphemeralHttp(listOf(here)) }
+        assertInvalid { client.askToJoin(space) }
+        // Watching works offline; no count before the server tells one.
+        client.watch(space, "location")
+        client.unwatch(space, "location")
+        client.unwatch(space, "location")
+        assertNull(client.watchers(space, "location"))
 
         val code = client.newRecoveryCode()
         assertEquals(26 + 6, code.length)
@@ -426,6 +716,24 @@ class TeisyncClientTest {
         val prf = ByteString.copyFrom(ByteArray(32) { 1 })
         assertInvalid { client.savePasskeyWrap(cred, prf) }
         assertInvalid { client.recoverWithPasskey(cred, prf, "token") }
+        // Locking everything needs an account; so do a private space's identity changes.
+        assertInvalid { client.rotateAccount(listOf(ByteString.copyFrom(ByteArray(16) { 1 }))) }
+        assertInvalid { client.adoptAccountChange() }
+        assertInvalid { client.resetAccount("token") }
+        assertInvalid { client.identityChanges(ByteString.copyFrom(ByteArray(16) { 1 })) }
+        // Recovery contacts: starting needs a url; a session or ask this engine never began isn't found.
+        assertInvalid { client.contactRecoveryStart("token") }
+        for (block in listOf<suspend () -> Unit>(
+            { client.contactRecoveryFinish("nope") },
+            { client.recoveryAskApprove("nope") },
+        )) {
+            try {
+                block()
+                fail("expected ERROR_CODE_NOT_FOUND")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_NOT_FOUND, e.code)
+            }
+        }
 
         // Franking: fresh 32-byte opening keys, HMAC-SHA256 commitments, nothing for a record never franked.
         val k1 = client.frankingOpeningKey()
@@ -463,6 +771,8 @@ class TeisyncClientTest {
             assertInvalid { client.accept(space) }
             assertInvalid { client.decline(space) }
             assertInvalid { client.leave(space) }
+            assertInvalid { client.attachSpace(space, newSpace()) }
+            assertInvalid { client.detachSpace(space) }
             assertInvalid { client.setRole(space, Role.ROLE_ADMIN, identity = card.identity) }
             assertInvalid { client.deletePrivateSpace(space) }
             assertInvalid { client.createInvite(space, Role.ROLE_WRITER) }
@@ -492,6 +802,9 @@ class TeisyncClientTest {
                 assertTrue(client.pending(newSpace(), limit = 5).isEmpty())
                 assertTrue(client.couldntSync().isEmpty())
                 assertTrue(client.quarantined().isEmpty())
+                assertTrue("no handshake yet: nothing dropped", client.leftSpaces().isEmpty())
+                client.dismissLeftSpaces(listOf(space))
+                assertInvalid { client.dismissLeftSpaces(listOf(ByteString.copyFrom(byteArrayOf(1, 2, 3)))) }
 
                 val clip = ByteArray(120_000) { (it % 249).toByte() }
                 val file = File(dir, "clip.bin").apply { writeBytes(clip) }

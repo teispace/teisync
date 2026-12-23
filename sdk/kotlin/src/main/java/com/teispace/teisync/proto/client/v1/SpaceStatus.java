@@ -51,6 +51,14 @@ public enum SpaceStatus
    * <code>SPACE_STATUS_ARCHIVED = 4;</code>
    */
   SPACE_STATUS_ARCHIVED(4),
+  /**
+   * <pre>
+   * Being deleted: its data goes soon, and it takes no writes.
+   * </pre>
+   *
+   * <code>SPACE_STATUS_DELETING = 5;</code>
+   */
+  SPACE_STATUS_DELETING(5),
   UNRECOGNIZED(-1),
   ;
 
@@ -90,6 +98,14 @@ public enum SpaceStatus
    * <code>SPACE_STATUS_ARCHIVED = 4;</code>
    */
   public static final int SPACE_STATUS_ARCHIVED_VALUE = 4;
+  /**
+   * <pre>
+   * Being deleted: its data goes soon, and it takes no writes.
+   * </pre>
+   *
+   * <code>SPACE_STATUS_DELETING = 5;</code>
+   */
+  public static final int SPACE_STATUS_DELETING_VALUE = 5;
 
 
   @java.lang.Override
@@ -117,6 +133,7 @@ public enum SpaceStatus
       case 2: return SPACE_STATUS_READ_ONLY;
       case 3: return SPACE_STATUS_FROZEN;
       case 4: return SPACE_STATUS_ARCHIVED;
+      case 5: return SPACE_STATUS_DELETING;
       default: return null;
     }
   }

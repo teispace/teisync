@@ -6,12 +6,18 @@
 //! [`Client::fetch`] returns a file's bytes: inline, from this device's staging or cache, or downloaded,
 //! checked and cached. [`Client::release_file`] tells the server a space no longer needs a file.
 //!
+//! **Upload policies.** [`Client::attach_field`] attaches a file for a blob field: stored the way the field's
+//! `upload` says, and refused at once past its `max_bytes` or `types` ([`Error::File`]), which the server checks
+//! again. A file attached without a field is checked against the loosest of the schema's blob fields, as the
+//! server does.
+//!
 //! **Power.** The worker never polls: it sleeps until the next queued transfer is due or something wakes it (an
 //! attach, a release, a new token, the host reporting the network). Background uploads wait while the host says
 //! the device is offline, or on a metered network or in low-power mode when the app's [`TransferPolicy`] says
 //! so; releases are a few bytes and go whenever online. Bytes stream from and to disk: a transfer holds one
 //! chunk (4 MiB) at most.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,8 +25,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use teisync_blobs::{Addr, BlobRef, Body, SealOptions};
-use teisync_foundation::{BlobRefBytes, Clock, SpaceId, Value};
-use teisync_store::{FileObject, NewUpload, Store, Upload, staged_name};
+use teisync_foundation::{BlobRefBytes, Clock, ErrorKind, SpaceId, Value};
+use teisync_schema::{FilePolicy, UploadMode};
+use teisync_store::{FileObject, NewUpload, Store, StoreError, Upload, staged_name};
 use tokio::sync::Notify;
 
 use crate::Error;
@@ -144,6 +151,9 @@ struct Presigned {
     method: String,
     url: String,
     headers: Vec<(String, String)>,
+    /// `POST` (an S3 POST policy): form fields sent before the file.
+    #[serde(default)]
+    fields: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +164,9 @@ struct ObjectOut {
 #[derive(Deserialize)]
 struct BatchOut {
     objects: Vec<ObjectOut>,
+    /// Downloads: when the server stops keeping the file (its field's retention); absent when it keeps it.
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
 }
 
 impl Files {
@@ -189,6 +202,23 @@ impl Files {
         self.wake.notify_one();
     }
 
+    /// Removes the staged uploads and cached downloads this device holds (a wipe). Other files in the directory
+    /// stay.
+    pub(crate) fn wipe(&self) -> std::io::Result<()> {
+        for sub in ["up", "cache"] {
+            match std::fs::remove_dir_all(self.dir.join(sub)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Wakes the worker to try what is due now.
+    pub(crate) fn nudge(&self) {
+        self.wake.notify_one();
+    }
+
     /// The host's latest network and power state.
     pub(crate) fn set_conditions(&self, c: TransferConditions) {
         self.conditions.lock().unwrap_or_else(PoisonError::into_inner).0 = c;
@@ -208,7 +238,15 @@ impl Files {
             return Ok(()); // inline and external files have nothing stored by teisync
         }
         let id = *blob.blob_id.as_bytes();
-        let staged = self.store.lock().unwrap_or_else(PoisonError::into_inner).queue_release(id, space)?;
+        let staged = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.is_local_space(space)? {
+                // Never uploaded (see `attach_reader`): only this device's copies go, unless something else
+                // still needs them.
+                return self.forget_local(&store, space, [id]);
+            }
+            store.queue_release(id, space)?
+        };
         if let Some(dir) = staged {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -238,6 +276,36 @@ impl Files {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
             Err(e) => Err(invalid(e)),
         }
+    }
+
+    /// Drops this device's copies (staged and cached) of files local space `space` no longer holds, except those
+    /// still needed: an upload waiting for them (a synced space's file copied here), or another local space
+    /// holding them.
+    pub(crate) fn forget_local(
+        &self,
+        store: &Store,
+        space: SpaceId,
+        ids: impl IntoIterator<Item = [u8; 16]>,
+    ) -> Result<(), Error> {
+        let mut others: Option<BTreeSet<[u8; 16]>> = None;
+        for id in ids {
+            if store.upload_state(id)?.is_some() {
+                continue;
+            }
+            if others.is_none() {
+                let mut held = BTreeSet::new();
+                for l in store.local_spaces()?.into_iter().filter(|l| l.space != space) {
+                    held.extend(blob_ids(store, l.space)?);
+                }
+                others = Some(held);
+            }
+            if others.as_ref().is_some_and(|o| o.contains(&id)) {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(self.staging(&id));
+            let _ = std::fs::remove_file(self.cached(&id));
+        }
+        Ok(())
     }
 
     /// The file bytes the account (and `space`, when given) hold on the server, and their quotas.
@@ -277,7 +345,29 @@ impl Files {
         self.dir.join("cache").join(hex(blob))
     }
 
-    /// Stages `bytes` and queues the upload; returns the field value.
+    /// How a file for `field` is stored and what it may be: the field's `upload` (`None` when it names a mode the
+    /// caller gives) and policy; for no field, the loosest policy of the schema's blob fields.
+    pub(crate) fn field_policy(&self, field: Option<(&str, &str)>) -> Result<(Option<FileMode>, FilePolicy), Error> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let schema = store.schema();
+        let Some((collection, name)) = field else { return Ok((None, schema.loosest_file_policy())) };
+        let f = schema.blob_field(collection, name).ok_or_else(|| {
+            Error::Store(StoreError::Unknown { what: "blob field", name: format!("{collection}.{name}") })
+        })?;
+        let mode = match f.upload.unwrap_or_default() {
+            UploadMode::Inline => FileMode::Inline,
+            UploadMode::Direct => FileMode::Direct,
+            // This device seals in fixed chunks; content-defined ones are for files edited in place.
+            UploadMode::Sealed | UploadMode::SealedCdc => FileMode::Sealed,
+            UploadMode::External => {
+                return Err(invalid("an external field's files are the app's: write the reference"));
+            }
+        };
+        Ok((Some(mode), f.file_policy()))
+    }
+
+    /// Stages `bytes` and queues the upload; returns the field value. With `field` (`collection`, `field`) the
+    /// file is stored as the field says (`mode` is not used) and checked against its policy.
     pub(crate) fn attach(
         &self,
         space: SpaceId,
@@ -285,15 +375,21 @@ impl Files {
         mode: FileMode,
         media_type: &str,
         name: Option<String>,
+        field: Option<(&str, &str)>,
     ) -> Result<Value, Error> {
+        let (own, policy) = self.field_policy(field)?;
+        let mode = own.unwrap_or(mode);
+        policy.check(bytes.len() as u64, media_type).map_err(Error::File)?;
         if mode == FileMode::Inline {
             let blob = teisync_blobs::inline(bytes.to_vec(), media_type, name).map_err(invalid)?;
             return Ok(Value::Blob(blob.to_bytes().map_err(invalid)?));
         }
-        self.attach_reader(space, bytes, mode, media_type, name)
+        let up = Policy::for_upload(field, &policy);
+        self.attach_reader(space, bytes, mode, media_type, name, &up)
     }
 
-    /// Stages the file at `path` without holding it in memory (chunk by chunk) and queues the upload.
+    /// Stages the file at `path` without holding it in memory (chunk by chunk) and queues the upload; `field` as
+    /// for [`Files::attach`].
     pub(crate) fn attach_path(
         &self,
         space: SpaceId,
@@ -301,22 +397,31 @@ impl Files {
         mode: FileMode,
         media_type: &str,
         name: Option<String>,
+        field: Option<(&str, &str)>,
     ) -> Result<Value, Error> {
+        let (own, policy) = self.field_policy(field)?;
+        let mode = own.unwrap_or(mode);
+        let size = std::fs::metadata(path).map_err(invalid)?.len();
+        policy.check(size, media_type).map_err(Error::File)?;
         if mode == FileMode::Inline {
-            return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name);
+            return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name, field);
         }
         let file = std::io::BufReader::new(std::fs::File::open(path).map_err(invalid)?);
-        self.attach_reader(space, file, mode, media_type, name)
+        let up = Policy::for_upload(field, &policy);
+        self.attach_reader(space, file, mode, media_type, name, &up)
     }
 
-    /// Stages what `reader` yields, object by object, and queues the upload.
-    fn attach_reader<R: Read>(
+    /// Stages what `reader` yields, object by object, and queues the upload (none for a local space). The file is
+    /// checked against `policy` once its size is known (a reader's isn't before); the field and media type go
+    /// with the upload as `policy` says.
+    pub(crate) fn attach_reader<R: Read>(
         &self,
         space: SpaceId,
         reader: R,
         mode: FileMode,
         media_type: &str,
         name: Option<String>,
+        policy: &Policy,
     ) -> Result<Value, Error> {
         let (blob, objects, dir) = match mode {
             FileMode::Inline => return Err(invalid("inline files are attached from bytes")),
@@ -374,14 +479,30 @@ impl Files {
                 }
             }
         };
+        if let Err(e) = policy.policy.check(blob.size, media_type) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(Error::File(e));
+        }
+        // The server learns a sealed file's media type only when a policy needs it, and never one it can't read
+        // (which would fail the upload for good).
+        let send_type = mode == FileMode::Direct || !policy.policy.types.is_empty();
         let up = NewUpload {
             blob: *blob.blob_id.as_bytes(),
             space,
             size: blob.size,
             objects,
             staged: dir.to_string_lossy().into_owned(),
+            field: policy.field.clone(),
+            media_type: (send_type && teisync_schema::files::valid_media_type(media_type))
+                .then(|| media_type.to_owned()),
         };
-        self.store.lock().unwrap_or_else(PoisonError::into_inner).queue_upload(&up)?;
+        {
+            // A local space's file stays staged on this device: no server knows the space.
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if !store.is_local_space(space)? {
+                store.queue_upload(&up)?;
+            }
+        }
         self.wake.notify_one();
         Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
     }
@@ -411,12 +532,15 @@ impl Files {
 
     /// Does every transfer due now that the conditions allow; returns how long until the next one, if any.
     async fn work(&self) -> Option<Duration> {
+        // Copies of files the server no longer keeps go whatever the network does.
+        let expiry = self.drop_expired();
+        let wait = |at: u64| Duration::from_millis(at.saturating_sub(self.clock.now_ms()));
         if !self.on.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
+            return expiry.map(wait);
         }
         let (conditions, policy) = *self.conditions.lock().unwrap_or_else(PoisonError::into_inner);
         if !conditions.online {
-            return None;
+            return expiry.map(wait);
         }
         let uploads = policy.allows(conditions);
         loop {
@@ -454,8 +578,24 @@ impl Files {
                 };
             }
         }
-        let next = self.store.lock().unwrap_or_else(PoisonError::into_inner).next_transfer_at(uploads).ok()??;
-        Some(Duration::from_millis(next.saturating_sub(self.clock.now_ms())))
+        let next = self.store.lock().unwrap_or_else(PoisonError::into_inner).next_transfer_at(uploads).ok().flatten();
+        [next, expiry].into_iter().flatten().min().map(wait)
+    }
+
+    /// Drops this device's cached copies of files whose retention ended (design §9): the server no longer keeps
+    /// them, so neither does the device. Returns the next expiry ahead, for the worker to wake then.
+    pub(crate) fn drop_expired(&self) -> Option<u64> {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let gone = store.take_expired_files(WORK_BATCH * 8).unwrap_or_default();
+            for id in &gone {
+                let _ = std::fs::remove_file(self.cached(id));
+            }
+            if gone.len() < WORK_BATCH * 8 {
+                break;
+            }
+        }
+        store.next_file_expiry().ok().flatten()
     }
 
     /// When to try again after `attempts` failures: 5 s doubling to an hour.
@@ -481,11 +621,28 @@ impl Files {
     /// anywhere (a lost network, the app killed) resumes with what is missing.
     async fn upload(&self, u: &Upload) -> Result<(), Fail> {
         let (space, blob) = (u.new.space.to_string(), hex(&u.new.blob));
+        // The field and media type the server checks its upload policy against, when known.
+        let policy = |mut v: serde_json::Value| {
+            if let Some(f) = &u.new.field {
+                v["field"] = f.as_str().into();
+            }
+            if let Some(t) = &u.new.media_type {
+                v["media_type"] = t.as_str().into();
+            }
+            v
+        };
         for group in u.new.objects.chunks(TRANSFER_BATCH) {
             let objects = serde_json::to_value(group).map_err(|e| Fail::Never(e.to_string()))?;
-            let batch = serde_json::json!({ "operation": "upload", "space": space, "blob": blob, "objects": objects });
-            let out: BatchOut =
-                self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
+            // `forms`: this device sends S3 POST policy forms.
+            let batch = serde_json::json!({
+                "operation": "upload", "space": space, "blob": blob, "objects": objects, "forms": true,
+            });
+            let out: BatchOut = self
+                .post("/v1/files/batch", &policy(batch))
+                .await?
+                .json()
+                .await
+                .map_err(|e| Fail::Retry(e.to_string()))?;
             for (o, out) in group.iter().zip(out.objects) {
                 let Some(a) = out.action else { continue };
                 // Streamed from the staged file with its length (object stores refuse chunked uploads), so a
@@ -493,11 +650,21 @@ impl Files {
                 let file = tokio::fs::File::open(Path::new(&u.new.staged).join(staged_name(o)))
                     .await
                     .map_err(|e| Fail::Never(format!("staged file: {e}")))?;
-                let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+                let bytes = tokio_util::io::ReaderStream::new(file);
                 let method =
                     reqwest::Method::from_bytes(a.method.as_bytes()).map_err(|e| Fail::Never(e.to_string()))?;
-                let mut req =
-                    self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size).body(body);
+                let mut req = if method == reqwest::Method::POST {
+                    // An S3 POST policy: the form's fields, then the bytes as its last part.
+                    let form = Form::new(&a.fields, o.size);
+                    self.http
+                        .post(&a.url)
+                        .header(reqwest::header::CONTENT_TYPE, form.content_type())
+                        .header(reqwest::header::CONTENT_LENGTH, form.len())
+                        .body(reqwest::Body::wrap_stream(form.body(bytes)))
+                } else {
+                    let req = self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size);
+                    req.body(reqwest::Body::wrap_stream(bytes))
+                };
                 for (k, v) in &a.headers {
                     req = req.header(k, v);
                 }
@@ -505,7 +672,8 @@ impl Files {
             }
         }
         let objects = serde_json::to_value(&u.new.objects).map_err(|e| Fail::Never(e.to_string()))?;
-        let commit = serde_json::json!({ "space": space, "blob": blob, "size": u.new.size, "objects": objects });
+        let commit =
+            policy(serde_json::json!({ "space": space, "blob": blob, "size": u.new.size, "objects": objects }));
         match self.post("/v1/files/commit", &commit).await {
             // An object went missing since (collected after a long wait): the next attempt uploads it again.
             Err(Fail::Never(why)) if why.starts_with("409") => Err(Fail::Retry(why)),
@@ -531,6 +699,12 @@ impl Files {
         });
         let out: BatchOut =
             self.post("/v1/files/batch", &batch).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))?;
+        // When the server stops keeping it, so a copy this device caches goes then too.
+        let id = *blob.blob_id.as_bytes();
+        let _ = self.store.lock().unwrap_or_else(PoisonError::into_inner).set_file_expiry(id, out.expires_at_ms);
+        if out.expires_at_ms.is_some() {
+            self.wake.notify_one();
+        }
         out.objects
             .into_iter()
             .map(|o| o.action.ok_or_else(|| Fail::Retry("the file isn't stored yet".into())))
@@ -555,6 +729,8 @@ impl Files {
             let b = teisync_blobs::open_inline(&blob).map_err(invalid)?;
             return tokio::fs::write(dest, b).await.map_err(invalid);
         }
+        // Never from a copy whose retention ended.
+        self.drop_expired();
         let part = dest.with_file_name(format!(
             ".{}.teisync-{}.part",
             dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -727,11 +903,13 @@ impl Files {
         if matches!(blob.body, Body::Inline { .. }) {
             return Ok(teisync_blobs::open_inline(&blob).map_err(invalid)?.to_vec());
         }
+        // A copy whose retention ended goes first (the worker may not have woken yet).
+        self.drop_expired();
         if let Ok(b) = tokio::fs::read(self.cached(&id)).await {
             return Ok(b);
         }
         let net = |f: Fail| match f {
-            Fail::Retry(why) | Fail::Never(why) => invalid(format!("couldn't download the file: {why}")),
+            Fail::Retry(why) | Fail::Never(why) => download_failed(why),
         };
         let staged = self.staging(&id);
         let plain = match &blob.body {
@@ -784,6 +962,17 @@ impl Files {
     }
 }
 
+/// The ids of the files that the records, kv entries and append chunks of `space` hold on this device.
+pub(crate) fn blob_ids(store: &Store, space: SpaceId) -> Result<BTreeSet<[u8; 16]>, StoreError> {
+    let mut ids = BTreeSet::new();
+    store.file_refs(space, &mut |b| {
+        if let Ok(r) = BlobRef::from_bytes(b) {
+            ids.insert(*r.blob_id.as_bytes());
+        }
+    })?;
+    Ok(ids)
+}
+
 /// A response's status as a transfer result: 4xx other than 401, 408 and 429 won't get better by retrying.
 async fn check(r: reqwest::Response) -> Result<reqwest::Response, Fail> {
     let s = r.status();
@@ -824,6 +1013,17 @@ async fn capped(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>, Fail> {
     Ok(out)
 }
 
+/// A failed download as the caller sees it: a file whose retention ended (`410`, or `404` once the server has
+/// forgotten it) or that no space of the account holds is gone for good (kind `not_found`); anything else says why.
+fn download_failed(why: String) -> Error {
+    for status in [410, 404] {
+        if why.starts_with(&status.to_string()) {
+            return Error::Server { status, message: why, kind: Some(ErrorKind::NotFound), retry_after_ms: None };
+        }
+    }
+    invalid(format!("couldn't download the file: {why}"))
+}
+
 /// A failure that leaves the partial file unusable: it goes.
 const fn bad(e: Error) -> (Error, bool) {
     (e, false)
@@ -837,7 +1037,7 @@ fn kept(e: impl std::fmt::Display) -> (Error, bool) {
 /// A network failure: the partial file stays for the next attempt.
 fn retry(f: Fail) -> (Error, bool) {
     match f {
-        Fail::Retry(why) | Fail::Never(why) => (invalid(format!("couldn't download the file: {why}")), true),
+        Fail::Retry(why) | Fail::Never(why) => (download_failed(why), true),
     }
 }
 
@@ -893,6 +1093,73 @@ impl<R: Read, W: Write> Read for Tee<R, W> {
     }
 }
 
+/// The upload policy a staged file is checked against, and the field its upload names.
+#[derive(Debug, Default)]
+pub(crate) struct Policy {
+    /// What the file may be.
+    pub(crate) policy: FilePolicy,
+    /// `collection.field`, named to the server only when the field has a policy of its own: a field without one
+    /// gets nothing more by name than the loosest policy, and the name stays off the server.
+    pub(crate) field: Option<String>,
+}
+
+impl Policy {
+    fn for_upload(field: Option<(&str, &str)>, policy: &FilePolicy) -> Self {
+        let field = field.filter(|_| !policy.is_open()).map(|(c, f)| format!("{c}.{f}"));
+        Self { policy: policy.clone(), field }
+    }
+}
+
+/// A `multipart/form-data` body for an S3 POST policy upload: the policy's fields in order, then the file as the
+/// part named `file`, streamed with a length known up front (stores refuse chunked uploads).
+struct Form {
+    boundary: String,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    size: u64,
+}
+
+impl Form {
+    fn new(fields: &[(String, String)], size: u64) -> Self {
+        // Random enough never to occur in the fields; the file's bytes are delimited by length for the store, but
+        // the boundary must not appear in them either, which 32 random hex digits make vanishingly unlikely.
+        let boundary = format!("teisync-{}", hex(&rand_id()));
+        let mut head = Vec::new();
+        for (k, v) in fields {
+            head.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+            );
+        }
+        head.extend_from_slice(
+            // No type of its own: the object's is the policy's `Content-Type` field.
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\n\r\n")
+                .as_bytes(),
+        );
+        let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+        Self { boundary, head, tail, size }
+    }
+
+    fn content_type(&self) -> String {
+        format!("multipart/form-data; boundary={}", self.boundary)
+    }
+
+    /// The body's length.
+    fn len(&self) -> u64 {
+        self.head.len() as u64 + self.size + self.tail.len() as u64
+    }
+
+    /// The body: the fields, the file's bytes as `bytes` yields them, and the closing boundary.
+    fn body<S>(self, bytes: S) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static
+    where
+        S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+    {
+        use futures_util::StreamExt;
+        let head = futures_util::stream::once(std::future::ready(Ok(bytes::Bytes::from(self.head))));
+        let tail = futures_util::stream::once(std::future::ready(Ok(bytes::Bytes::from(self.tail))));
+        head.chain(bytes).chain(tail)
+    }
+}
+
 /// A name no other attach in this process uses at the same time, for a temporary staging directory.
 fn rand_id() -> [u8; 16] {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -902,4 +1169,31 @@ fn rand_id() -> [u8; 16] {
     out[..8].copy_from_slice(&t.to_le_bytes());
     out[8..].copy_from_slice(&(n ^ u64::from(std::process::id()) << 40).to_le_bytes());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_post_form_carries_the_fields_then_the_file_with_its_length() {
+        use futures_util::StreamExt;
+        let fields = vec![("key".to_owned(), "t/b/1/d".to_owned()), ("policy".to_owned(), "eyJ9".to_owned())];
+        let form = Form::new(&fields, 5);
+        let ct = form.content_type();
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap().to_owned();
+        let len = form.len();
+        let file =
+            futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"hel")), Ok(bytes::Bytes::from_static(b"lo"))]);
+        let body: Vec<u8> = form.body(file).map(|b| b.unwrap().to_vec()).concat().await;
+        assert_eq!(body.len() as u64, len, "the length is known before the bytes");
+        let text = String::from_utf8(body).unwrap();
+        let expect = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nt/b/1/d\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"policy\"\r\n\r\neyJ9\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\n\r\n\
+             hello\r\n--{boundary}--\r\n"
+        );
+        assert_eq!(text, expect);
+    }
 }

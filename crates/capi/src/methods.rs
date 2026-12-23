@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use teisync::{
-    AccountId, Client, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema, SeriesRange, SpaceId, Store,
-    TenantId, TransferConditions, TransferPolicy, keys,
+    AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema,
+    SeriesRange, SpaceId, Store, TenantId, TransferConditions, TransferPolicy, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
 use teisync_foundation::ErrorKind;
@@ -24,7 +24,8 @@ fn decode<M: Message + Default>(req: &[u8]) -> Result<M, Fail> {
 /// An SDK error as a reply.
 #[allow(clippy::needless_pass_by_value)] // for `map_err(sdk)`
 fn sdk(e: teisync::Error) -> Fail {
-    pb::Error::new(e.kind(), e.to_string())
+    let wait = e.retry_after().map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    pb::Error::new(e.kind(), e.to_string()).with_retry_after_ms(wait)
 }
 
 /// The methods that wait on the server, as a pattern.
@@ -43,11 +44,29 @@ macro_rules! remote_methods {
             | Method::PasskeyWraps
             | Method::DeletePasskeyWrap
             | Method::RecoverWithPasskey
+            | Method::RotateAccount
+            | Method::AdoptAccountChange
+            | Method::ResetAccount
+            | Method::SaveRecoveryContacts
+            | Method::RecoveryContacts
+            | Method::DeleteRecoveryContacts
+            | Method::RecoveryAsks
+            | Method::RecoveryAskBegin
+            | Method::RecoveryAskApprove
+            | Method::RecoveryAskDeny
+            | Method::ContactRecoveryStart
+            | Method::ContactRecoveryAsk
+            | Method::ContactRecoveryCode
+            | Method::ContactRecoveryCollect
+            | Method::ContactRecoveryFinish
+            | Method::ContactRecoveryCancel
             | Method::AccountHasKeys
             | Method::Invite
             | Method::Accept
             | Method::Decline
             | Method::Leave
+            | Method::AttachSpace
+            | Method::DetachSpace
             | Method::SetRole
             | Method::DeletePrivateSpace
             | Method::CreateInvite
@@ -65,16 +84,42 @@ macro_rules! remote_methods {
             | Method::Devices
             | Method::RevokeDevice
             | Method::FileUsage
+            | Method::ExportSpace
+            | Method::CreateShare
+            | Method::Shares
+            | Method::RevokeShare
+            | Method::ReadShare
+            | Method::AddLiveShare
+            | Method::SendEphemeralHttp
+            | Method::AskToJoin
+            | Method::Watch
+            | Method::Unwatch
+            | Method::ScheduleNotify
+            | Method::ExtendScheduled
+            | Method::CancelScheduled
+            | Method::Scheduled
+            | Method::SetPushTarget
+            | Method::RemovePushTarget
+            | Method::PushTargets
+            | Method::Notify
+            | Method::SupportRequests
+            | Method::ApproveSupport
+            | Method::DenySupport
+            | Method::RevokeSupport
+            | Method::LeaveWith
     };
 }
 
-/// What the remote methods share across calls: OpenRequest.api_url, and the secrets of device links in progress
-/// (they never leave the engine).
+/// What the remote methods share across calls: OpenRequest.api_url, the secrets of device links in progress (they
+/// never leave the engine), and the guards of WATCH calls not yet ended by UNWATCH.
 #[derive(Debug, Default)]
 pub(crate) struct Remote {
     pub(crate) api_url: String,
     requests: Mutex<HashMap<String, Arc<LinkRequest>>>,
     approvals: Mutex<HashMap<String, Arc<LinkApproval>>>,
+    watching: Mutex<HashMap<(SpaceId, String), Vec<teisync::Watching>>>,
+    asks: Mutex<HashMap<String, Arc<AskApproval>>>,
+    recoveries: Mutex<HashMap<String, Arc<ContactRecovery>>>,
 }
 
 /// The most device links an engine keeps in progress on each side; the oldest goes first.
@@ -100,7 +145,7 @@ impl Remote {
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .cloned()
-            .ok_or_else(|| pb::Error::new(ErrorKind::NotFound, "no such link in this engine"))
+            .ok_or_else(|| pb::Error::new(ErrorKind::NotFound, "no such link, ask or recovery in this engine"))
     }
 
     fn forget<T>(map: &Mutex<HashMap<String, Arc<T>>>, id: &str) {
@@ -133,6 +178,82 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let value = convert::value(r.value)?;
             client.fetch_to_path(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?;
             pb::FetchToPathReply {}.encode_to_vec()
+        }
+        Method::ExportSpace => {
+            let r: pb::ExportSpaceRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("export_space needs a path"));
+            }
+            let space = convert::space(&r.space)?;
+            let s = client.export_space(space, std::path::Path::new(&r.path)).await.map_err(sdk)?;
+            pb::ExportSpaceReply {
+                counts: Some(convert::export_counts(s.counts)),
+                files: s.files,
+                missing_files: s.missing_files,
+            }
+            .encode_to_vec()
+        }
+        Method::Watch => {
+            let r: pb::WatchRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let guard = client.watch(space, &r.channel);
+            remote
+                .watching
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry((space, r.channel))
+                .or_default()
+                .push(guard);
+            pb::WatchReply {}.encode_to_vec()
+        }
+        Method::Unwatch => {
+            let r: pb::UnwatchRequest = decode(req)?;
+            let key = (convert::space(&r.space)?, r.channel);
+            let guard = {
+                let mut watching = remote.watching.lock().unwrap_or_else(PoisonError::into_inner);
+                let guard = watching.get_mut(&key).and_then(Vec::pop);
+                if watching.get(&key).is_some_and(Vec::is_empty) {
+                    watching.remove(&key);
+                }
+                guard
+            };
+            drop(guard);
+            pb::UnwatchReply {}.encode_to_vec()
+        }
+        Method::LeaveWith => {
+            let r: pb::LeaveWithRequest = decode(req)?;
+            let (from, to) = (convert::space(&r.from)?, convert::space(&r.to)?);
+            let out = client.leave_with(from, to, std::time::Duration::from_millis(r.timeout_ms)).await.map_err(sdk)?;
+            pb::LeaveWithReply {
+                moved: out.moved as u64,
+                pending: out.pending as u64,
+                left: out.left,
+                refused: out.refused as u64,
+            }
+            .encode_to_vec()
+        }
+        Method::AskToJoin => {
+            let space = convert::space(&decode::<pb::AskToJoinRequest>(req)?.space)?;
+            pb::AskToJoinReply { requested: client.ask_to_join(space).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::SendEphemeralHttp => {
+            let r: pb::SendEphemeralHttpRequest = decode(req)?;
+            let messages = r
+                .messages
+                .into_iter()
+                .map(|m| {
+                    Ok(teisync::EphemeralOut {
+                        space: convert::space(&m.space)?,
+                        channel: m.channel,
+                        value: convert::value(m.value)?,
+                        ttl_ms: m.ttl_ms,
+                        at_ms: m.at_ms,
+                    })
+                })
+                .collect::<Result<Vec<_>, Fail>>()?;
+            let results = client.send_ephemeral_http(messages).await.map_err(sdk)?;
+            pb::SendEphemeralHttpReply { results: results.into_iter().map(convert::published).collect() }
+                .encode_to_vec()
         }
         Method::FileUsage => {
             let r: pb::FileUsageRequest = decode(req)?;
@@ -234,6 +355,156 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             }
             let keys = teisync::recover_with_passkey(url, &r.token, &r.credential_id, &prf).await.map_err(sdk)?;
             pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::RotateAccount => {
+            let r: pb::RotateAccountRequest = decode(req)?;
+            let keep = r
+                .keep
+                .iter()
+                .map(|b| {
+                    DeviceId::from_slice(b).ok_or_else(|| invalid(format!("keep has {} bytes, expected 16", b.len())))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let keys = client.rotate_account(&keep).await.map_err(sdk)?;
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::ResetAccount => {
+            let r: pb::ResetAccountRequest = decode(req)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid("reset_account needs a url (ResetAccountRequest.url or OpenRequest.api_url)"));
+            }
+            let keys = teisync::reset_account(url, &r.token).await.map_err(sdk)?;
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::AdoptAccountChange => {
+            decode::<pb::AdoptAccountChangeRequest>(req)?;
+            let keys = client.adopt_account_change().await.map_err(sdk)?;
+            pb::AdoptAccountChangeReply { account_root: keys.map(|k| k.root().expose().to_vec()).unwrap_or_default() }
+                .encode_to_vec()
+        }
+        Method::SaveRecoveryContacts => {
+            let r: pb::SaveRecoveryContactsRequest = decode(req)?;
+            let cards = r
+                .cards
+                .iter()
+                .map(|c| keys::AccountCard::from_bytes(c).map_err(|e| invalid(format!("card: {e}"))))
+                .collect::<Result<Vec<_>, _>>()?;
+            let threshold = u8::try_from(r.threshold).map_err(|_| invalid("threshold is at most 8"))?;
+            client.save_recovery_contacts(&cards, threshold).await.map_err(sdk)?;
+            pb::SaveRecoveryContactsReply {}.encode_to_vec()
+        }
+        Method::RecoveryContacts => {
+            decode::<pb::RecoveryContactsRequest>(req)?;
+            let reply = match client.recovery_contacts().await.map_err(sdk)? {
+                Some(c) => pb::RecoveryContactsReply {
+                    present: true,
+                    threshold: u32::from(c.threshold),
+                    contacts: c.contacts.iter().map(|k| k.0.to_vec()).collect(),
+                    created_ms: c.created_ms,
+                },
+                None => pb::RecoveryContactsReply::default(),
+            };
+            reply.encode_to_vec()
+        }
+        Method::DeleteRecoveryContacts => {
+            decode::<pb::DeleteRecoveryContactsRequest>(req)?;
+            pb::DeleteRecoveryContactsReply { existed: client.delete_recovery_contacts().await.map_err(sdk)? }
+                .encode_to_vec()
+        }
+        Method::RecoveryAsks => {
+            decode::<pb::RecoveryAsksRequest>(req)?;
+            let asks = client.recovery_asks().await.map_err(sdk)?;
+            let asks = asks
+                .into_iter()
+                .map(|a| pb::RecoveryAsk {
+                    id: a.id,
+                    owner: a.owner.as_bytes().to_vec(),
+                    created_ms: a.created_ms,
+                    expires_ms: a.expires_ms,
+                    challenged: a.challenged,
+                })
+                .collect();
+            pb::RecoveryAsksReply { asks }.encode_to_vec()
+        }
+        Method::RecoveryAskBegin => {
+            let id = decode::<pb::RecoveryAskBeginRequest>(req)?.id;
+            let approval = client.recovery_ask_begin(&id).await.map_err(sdk)?;
+            let reply = pb::RecoveryAskBeginReply {
+                id: approval.id(),
+                code: approval.code().to_owned(),
+                owner_identity: approval.owner().0.to_vec(),
+            };
+            Remote::keep(&remote.asks, approval.id(), approval);
+            reply.encode_to_vec()
+        }
+        Method::RecoveryAskApprove => {
+            let id = decode::<pb::RecoveryAskApproveRequest>(req)?.id;
+            let approval = Remote::get(&remote.asks, &id)?;
+            client.recovery_ask_approve(&approval).await.map_err(sdk)?;
+            Remote::forget(&remote.asks, &id);
+            pb::RecoveryAskApproveReply {}.encode_to_vec()
+        }
+        Method::RecoveryAskDeny => {
+            let id = decode::<pb::RecoveryAskDenyRequest>(req)?.id;
+            Remote::forget(&remote.asks, &id);
+            client.recovery_ask_deny(&id).await.map_err(sdk)?;
+            pb::RecoveryAskDenyReply {}.encode_to_vec()
+        }
+        Method::ContactRecoveryStart => {
+            let r: pb::ContactRecoveryStartRequest = decode(req)?;
+            let url = if r.url.is_empty() { api_url } else { r.url.as_str() };
+            if url.is_empty() {
+                return Err(invalid(
+                    "contact_recovery needs a url (ContactRecoveryStartRequest.url or OpenRequest.api_url)",
+                ));
+            }
+            let recovery = teisync::contact_recovery(url, &r.token).await.map_err(sdk)?;
+            let random = keys::Secret::random().map_err(|e| invalid(e.to_string()))?;
+            let session = random.expose()[..16].iter().fold(String::with_capacity(32), |mut s, b| {
+                use std::fmt::Write as _;
+                let _ = write!(s, "{b:02x}");
+                s
+            });
+            let reply = pb::ContactRecoveryStartReply {
+                session: session.clone(),
+                threshold: u32::from(recovery.threshold()),
+                contacts: recovery.contacts().iter().map(|k| k.0.to_vec()).collect(),
+            };
+            Remote::keep(&remote.recoveries, session, recovery);
+            reply.encode_to_vec()
+        }
+        Method::ContactRecoveryAsk => {
+            let r: pb::ContactRecoveryAskRequest = decode(req)?;
+            let recovery = Remote::get(&remote.recoveries, &r.session)?;
+            let contact = keys::SignPublic(convert::array::<32>(&r.contact, "contact")?);
+            pb::ContactRecoveryAskReply { id: recovery.ask(contact).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::ContactRecoveryCode => {
+            let r: pb::ContactRecoveryCodeRequest = decode(req)?;
+            let recovery = Remote::get(&remote.recoveries, &r.session)?;
+            pb::ContactRecoveryCodeReply { code: recovery.code(&r.id).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::ContactRecoveryCollect => {
+            let r: pb::ContactRecoveryCollectRequest = decode(req)?;
+            let recovery = Remote::get(&remote.recoveries, &r.session)?;
+            recovery.collect(&r.id).await.map_err(sdk)?;
+            let collected = u32::try_from(recovery.collected()).unwrap_or(u32::MAX);
+            pb::ContactRecoveryCollectReply { collected }.encode_to_vec()
+        }
+        Method::ContactRecoveryFinish => {
+            let session = decode::<pb::ContactRecoveryFinishRequest>(req)?.session;
+            let recovery = Remote::get(&remote.recoveries, &session)?;
+            let keys = recovery.finish().map_err(sdk)?;
+            Remote::forget(&remote.recoveries, &session);
+            pb::RecoverReply { account_root: keys.root().expose().to_vec() }.encode_to_vec()
+        }
+        Method::ContactRecoveryCancel => {
+            let session = decode::<pb::ContactRecoveryCancelRequest>(req)?.session;
+            let recovery = Remote::get(&remote.recoveries, &session)?;
+            Remote::forget(&remote.recoveries, &session);
+            recovery.cancel().await.map_err(sdk)?;
+            pb::ContactRecoveryCancelReply {}.encode_to_vec()
         }
         Method::AccountHasKeys => {
             let r: pb::AccountHasKeysRequest = decode(req)?;
@@ -355,6 +626,16 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             client.leave(convert::space(&decode::<pb::LeaveRequest>(req)?.space)?).await.map_err(sdk)?;
             pb::LeaveReply {}.encode_to_vec()
         }
+        Method::AttachSpace => {
+            let r: pb::AttachSpaceRequest = decode(req)?;
+            client.attach_space(convert::space(&r.space)?, convert::space(&r.parent)?).await.map_err(sdk)?;
+            pb::AttachSpaceReply {}.encode_to_vec()
+        }
+        Method::DetachSpace => {
+            let r: pb::DetachSpaceRequest = decode(req)?;
+            client.detach_space(convert::space(&r.space)?).await.map_err(sdk)?;
+            pb::DetachSpaceReply {}.encode_to_vec()
+        }
         Method::SetRole => {
             let r: pb::SetRoleRequest = decode(req)?;
             let (space, role) = (convert::space(&r.space)?, convert::role(r.role)?);
@@ -400,6 +681,199 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let id: [u8; 16] = convert::array(&r.id, "id")?;
             client.revoke_invite(convert::space(&r.space)?, id).await.map_err(sdk)?;
             pb::RevokeInviteReply {}.encode_to_vec()
+        }
+        Method::CreateShare => {
+            let r: pb::CreateShareRequest = decode(req)?;
+            let content = teisync::ShareContent { content_type: r.content_type, title: r.title, body: r.body };
+            let options = teisync::ShareOptions {
+                ttl: std::time::Duration::from_millis(r.ttl_ms),
+                max_opens: Some(r.max_opens).filter(|&n| n > 0),
+                pin: Some(r.pin).filter(|p| !p.is_empty()),
+                live: Some(r.live_channel).filter(|c| !c.is_empty()),
+            };
+            let made = client.create_share(convert::space(&r.space)?, &content, &options).await.map_err(sdk)?;
+            pb::CreateShareReply { url: made.url.clone(), id: made.id.to_vec(), expires_ms: made.expires_ms }
+                .encode_to_vec()
+        }
+        Method::Shares => {
+            let space = convert::space(&decode::<pb::SharesRequest>(req)?.space)?;
+            let shares = client
+                .shares(space)
+                .await
+                .map_err(sdk)?
+                .into_iter()
+                .map(|l| pb::ShareLinkInfo {
+                    id: l.id.to_vec(),
+                    created_ms: l.created_ms,
+                    expires_ms: l.expires_ms,
+                    max_opens: l.max_opens.unwrap_or(0),
+                    opens: l.opens,
+                    pin: l.pin,
+                    locked: l.locked,
+                })
+                .collect();
+            pb::SharesReply { shares }.encode_to_vec()
+        }
+        Method::RevokeShare => {
+            let r: pb::RevokeShareRequest = decode(req)?;
+            let id: [u8; 16] = convert::array(&r.id, "id")?;
+            client.revoke_share(convert::space(&r.space)?, id).await.map_err(sdk)?;
+            pb::RevokeShareReply {}.encode_to_vec()
+        }
+        Method::ScheduleNotify => {
+            let r: pb::ScheduleNotifyRequest = decode(req)?;
+            let when = match (r.fire_at_ms, r.silence_ms) {
+                (at, 0) if at > 0 && r.extend_on.is_empty() => teisync::FireWhen::At(at),
+                (0, silence) if silence > 0 && r.extend_on.is_empty() => {
+                    teisync::FireWhen::Silence(std::time::Duration::from_millis(silence))
+                }
+                (0, silence) if silence > 0 => teisync::FireWhen::SilenceOn {
+                    silence: std::time::Duration::from_millis(silence),
+                    channel: r.extend_on.clone(),
+                },
+                _ => return Err(invalid("give one of fire_at_ms and silence_ms; extend_on goes with silence_ms")),
+            };
+            let (class, space) = (notify_class(r.notify_class()), convert::space(&r.space)?);
+            let purpose = r.purpose.unwrap_or_default();
+            let notice = teisync::Notice {
+                to: recipients(&r.to)?,
+                class,
+                collapse_key: Some(r.collapse_key).filter(|k| !k.is_empty()),
+                payload: r.payload,
+                label: purpose.label,
+                sign_label: purpose.sign_label,
+                context: r.context,
+                disclosed: convert::params(r.disclosed)?,
+            };
+            let due_ms = client.schedule_notify(&r.name, space, when, &notice).await.map_err(sdk)?;
+            pb::ScheduleNotifyReply { due_ms }.encode_to_vec()
+        }
+        Method::ExtendScheduled => {
+            let r: pb::ExtendScheduledRequest = decode(req)?;
+            let at = Some(r.fire_at_ms).filter(|&at| at > 0);
+            pb::ExtendScheduledReply { due_ms: client.extend_scheduled(&r.name, at).await.map_err(sdk)? }
+                .encode_to_vec()
+        }
+        Method::CancelScheduled => {
+            let name = decode::<pb::CancelScheduledRequest>(req)?.name;
+            pb::CancelScheduledReply { cancelled: client.cancel_scheduled(&name).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::SupportRequests => {
+            decode::<pb::SupportRequestsRequest>(req)?;
+            let requests = client.support_requests().await.map_err(sdk)?;
+            pb::SupportRequestsReply { requests: requests.into_iter().map(support_request).collect() }.encode_to_vec()
+        }
+        Method::ApproveSupport => {
+            client.approve_support(&decode::<pb::ApproveSupportRequest>(req)?.id).await.map_err(sdk)?;
+            pb::ApproveSupportReply {}.encode_to_vec()
+        }
+        Method::DenySupport => {
+            client.deny_support(&decode::<pb::DenySupportRequest>(req)?.id).await.map_err(sdk)?;
+            pb::DenySupportReply {}.encode_to_vec()
+        }
+        Method::RevokeSupport => {
+            client.revoke_support(&decode::<pb::RevokeSupportRequest>(req)?.id).await.map_err(sdk)?;
+            pb::RevokeSupportReply {}.encode_to_vec()
+        }
+        Method::Scheduled => {
+            decode::<pb::ScheduledRequest>(req)?;
+            let scheduled = client
+                .scheduled()
+                .await
+                .map_err(sdk)?
+                .into_iter()
+                .map(|s| pb::ScheduledNotify {
+                    name: s.name,
+                    space: s.space.as_bytes().to_vec(),
+                    due_ms: s.due_ms,
+                    silence_ms: s.silence_ms.unwrap_or(0),
+                    created_ms: s.created_ms,
+                    extend_on: s.extend_on.unwrap_or_default(),
+                })
+                .collect();
+            pb::ScheduledReply { scheduled }.encode_to_vec()
+        }
+        Method::SetPushTarget => {
+            let r: pb::SetPushTargetRequest = decode(req)?;
+            let platform = match r.platform() {
+                pb::PushPlatform::Apns => teisync::PushPlatform::Apns,
+                pb::PushPlatform::ApnsSandbox => teisync::PushPlatform::ApnsSandbox,
+                pb::PushPlatform::Fcm => teisync::PushPlatform::Fcm,
+                pb::PushPlatform::Webpush => teisync::PushPlatform::WebPush,
+                pb::PushPlatform::Unspecified => return Err(invalid("name the push target's platform")),
+            };
+            let kind = match r.kind() {
+                pb::PushKind::LiveActivity => teisync::PushKind::LiveActivity,
+                pb::PushKind::Unspecified | pb::PushKind::Device => teisync::PushKind::Device,
+            };
+            let mut target = teisync::PushTarget::new(platform, r.token).kind(kind);
+            if !r.topic.is_empty() {
+                target = target.topic(r.topic);
+            }
+            client.set_push_target(&r.id, &target).await.map_err(sdk)?;
+            pb::SetPushTargetReply {}.encode_to_vec()
+        }
+        Method::RemovePushTarget => {
+            let id = decode::<pb::RemovePushTargetRequest>(req)?.id;
+            pb::RemovePushTargetReply { removed: client.remove_push_target(&id).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::PushTargets => {
+            decode::<pb::PushTargetsRequest>(req)?;
+            let targets = client
+                .push_targets()
+                .await
+                .map_err(sdk)?
+                .into_iter()
+                .map(|t| {
+                    let platform = match t.platform {
+                        teisync::PushPlatform::Apns => pb::PushPlatform::Apns,
+                        teisync::PushPlatform::ApnsSandbox => pb::PushPlatform::ApnsSandbox,
+                        teisync::PushPlatform::Fcm => pb::PushPlatform::Fcm,
+                        teisync::PushPlatform::WebPush => pb::PushPlatform::Webpush,
+                        _ => pb::PushPlatform::Unspecified,
+                    };
+                    let kind = match t.kind {
+                        teisync::PushKind::LiveActivity => pb::PushKind::LiveActivity,
+                        _ => pb::PushKind::Device,
+                    };
+                    pb::PushTargetInfo {
+                        id: t.id,
+                        platform: platform.into(),
+                        topic: t.topic.unwrap_or_default(),
+                        kind: kind.into(),
+                        updated_ms: t.updated_ms,
+                    }
+                })
+                .collect();
+            pb::PushTargetsReply { targets }.encode_to_vec()
+        }
+        Method::Notify => {
+            let r: pb::NotifyRequest = decode(req)?;
+            let (class, space) = (notify_class(r.notify_class()), convert::space(&r.space)?);
+            let purpose = r.purpose.unwrap_or_default();
+            let notice = teisync::Notice {
+                to: recipients(&r.to)?,
+                class,
+                collapse_key: Some(r.collapse_key).filter(|k| !k.is_empty()),
+                payload: r.payload,
+                label: purpose.label,
+                sign_label: purpose.sign_label,
+                context: r.context,
+                disclosed: convert::params(r.disclosed)?,
+            };
+            let sent = client.notify(space, &notice).await.map_err(sdk)?;
+            pb::NotifyReply { id: sent.id, recipients: sent.recipients }.encode_to_vec()
+        }
+        Method::AddLiveShare => {
+            let r: pb::AddLiveShareRequest = decode(req)?;
+            let share = client.add_live_share(convert::space(&r.space)?, &r.channel, &r.url).await.map_err(sdk)?;
+            pb::AddLiveShareReply { share: Some(live_share(share)) }.encode_to_vec()
+        }
+        Method::ReadShare => {
+            let r: pb::ReadShareRequest = decode(req)?;
+            let pin = Some(r.pin.as_str()).filter(|p| !p.is_empty());
+            let got = teisync::read_share(&r.url, pin).await.map_err(sdk)?;
+            pb::ReadShareReply { content_type: got.content_type, title: got.title, body: got.body }.encode_to_vec()
         }
         Method::RedeemInvite => {
             let r: pb::RedeemInviteRequest = decode(req)?;
@@ -471,7 +945,13 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
         }
         Ok(Method::Subscribe) => {
             let r: pb::SubscribeRequest = decode(req)?;
-            let id = client.subscribe(&r.stream, &convert::params(r.params)?).map_err(sdk)?;
+            let params = convert::params(r.params)?;
+            let id = if r.limit > 0 || !r.cursor.is_empty() {
+                client.subscribe_page(&r.stream, &params, r.limit, &r.cursor)
+            } else {
+                client.subscribe(&r.stream, &params)
+            }
+            .map_err(sdk)?;
             pb::SubscribeReply { id }.encode_to_vec()
         }
         Ok(Method::Refresh) => {
@@ -488,19 +968,26 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
         }
         Ok(Method::Attach) => {
             let r: pb::AttachRequest = decode(req)?;
-            let mode = file_mode(r.mode());
-            let value = client.attach(convert::space(&r.space)?, &r.data, mode, &r.media_type, r.name).map_err(sdk)?;
-            pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
+            let (space, mode) = (convert::space(&r.space)?, file_mode(r.mode()));
+            let value = if r.collection.is_empty() && r.field.is_empty() {
+                client.attach(space, &r.data, mode, &r.media_type, r.name)
+            } else {
+                client.attach_field(space, &r.collection, &r.field, &r.data, &r.media_type, r.name)
+            };
+            pb::AttachReply { value: Some(value.map_err(sdk)?.into()) }.encode_to_vec()
         }
         Ok(Method::AttachPath) => {
             let r: pb::AttachPathRequest = decode(req)?;
             if r.path.is_empty() {
                 return Err(invalid("attach_path needs a path"));
             }
-            let (space, mode) = (convert::space(&r.space)?, file_mode(r.mode()));
-            let value =
-                client.attach_path(space, std::path::Path::new(&r.path), mode, &r.media_type, r.name).map_err(sdk)?;
-            pb::AttachReply { value: Some(value.into()) }.encode_to_vec()
+            let (space, mode, path) = (convert::space(&r.space)?, file_mode(r.mode()), std::path::Path::new(&r.path));
+            let value = if r.collection.is_empty() && r.field.is_empty() {
+                client.attach_path(space, path, mode, &r.media_type, r.name)
+            } else {
+                client.attach_field_path(space, &r.collection, &r.field, path, &r.media_type, r.name)
+            };
+            pb::AttachReply { value: Some(value.map_err(sdk)?.into()) }.encode_to_vec()
         }
         Ok(Method::Pin) => {
             let r: pb::PinRequest = decode(req)?;
@@ -579,9 +1066,49 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             pb::MembersReply { members: members.into_iter().map(|(id, m)| convert::member(id, m)).collect() }
                 .encode_to_vec()
         }
+        Ok(Method::IdentityChanges) => {
+            let space = convert::space(&decode::<pb::IdentityChangesRequest>(req)?.space)?;
+            let changes = client.identity_changes(space).map_err(sdk)?;
+            pb::IdentityChangesReply {
+                changes: changes
+                    .into_iter()
+                    .map(|m| pb::IdentityChange {
+                        old_identity: m.old.0.to_vec(),
+                        new_identity: m.new.0.to_vec(),
+                        signed: m.signed,
+                        card: m.card.unwrap_or_default(),
+                    })
+                    .collect(),
+            }
+            .encode_to_vec()
+        }
         Ok(Method::HasKey) => {
             let space = convert::space(&decode::<pb::HasKeyRequest>(req)?.space)?;
             pb::HasKeyReply { has_key: client.has_key(space).map_err(sdk)? }.encode_to_vec()
+        }
+        Ok(Method::ImportSpace) => {
+            let r: pb::ImportSpaceRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("import_space needs a path"));
+            }
+            let s = client.import_space(std::path::Path::new(&r.path)).map_err(sdk)?;
+            pb::ImportSpaceReply {
+                space: s.space.as_bytes().to_vec(),
+                counts: Some(convert::export_counts(s.counts)),
+                files: s.files,
+                missing_files: s.missing_files,
+            }
+            .encode_to_vec()
+        }
+        Ok(Method::OpenPrivateSpace) => {
+            let space = convert::space(&decode::<pb::OpenPrivateSpaceRequest>(req)?.space)?;
+            client.open_private_space(space).map_err(sdk)?;
+            pb::OpenPrivateSpaceReply {}.encode_to_vec()
+        }
+        Ok(Method::PrivateState) => {
+            let space = convert::space(&decode::<pb::PrivateStateRequest>(req)?.space)?;
+            let state = convert::private_state(client.private_state(space).map_err(sdk)?);
+            pb::PrivateStateReply { state: state.into() }.encode_to_vec()
         }
         Ok(Method::SealForSpace) => {
             let r: pb::SealForSpaceRequest = decode(req)?;
@@ -621,6 +1148,10 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let r: pb::SendRequest = decode(req)?;
             client.send(convert::space(&r.space)?, &r.channel, convert::value(r.value)?, r.ttl_ms);
             pb::SendReply {}.encode_to_vec()
+        }
+        Ok(Method::Watchers) => {
+            let r: pb::WatchersRequest = decode(req)?;
+            pb::WatchersReply { watchers: client.watchers(convert::space(&r.space)?, &r.channel) }.encode_to_vec()
         }
         Ok(Method::Presence) => {
             let r: pb::PresenceRequest = decode(req)?;
@@ -673,6 +1204,50 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 .collect();
             pb::CouldntSyncReply { changes }.encode_to_vec()
         }
+        Ok(Method::LiveShares) => {
+            decode::<pb::LiveSharesRequest>(req)?;
+            let shares = client.live_shares().map_err(sdk)?;
+            pb::LiveSharesReply { shares: shares.into_iter().map(live_share).collect() }.encode_to_vec()
+        }
+        Ok(Method::DropLiveShare) => {
+            let r: pb::DropLiveShareRequest = decode(req)?;
+            let id: [u8; 16] = convert::array(&r.id, "id")?;
+            pb::DropLiveShareReply { dropped: client.drop_live_share(id).map_err(sdk)? }.encode_to_vec()
+        }
+        Ok(Method::LeftSpaces) => {
+            decode::<pb::LeftSpacesRequest>(req)?;
+            let left = client.left_spaces().map_err(sdk)?;
+            pb::LeftSpacesReply { spaces: left.into_iter().map(convert::left_space).collect() }.encode_to_vec()
+        }
+        Ok(Method::DismissLeftSpaces) => {
+            let r: pb::DismissLeftSpacesRequest = decode(req)?;
+            let spaces = r.spaces.iter().map(|s| convert::space(s)).collect::<Result<Vec<_>, _>>()?;
+            client.dismiss_left_spaces(&spaces).map_err(sdk)?;
+            pb::DismissLeftSpacesReply {}.encode_to_vec()
+        }
+        Ok(Method::Search) => {
+            let r: pb::SearchRequest = decode(req)?;
+            let space = if r.space.is_empty() { None } else { Some(convert::space(&r.space)?) };
+            let hits = match r.snippet {
+                Some(s) => {
+                    let marks =
+                        teisync::Snippet { open: s.open, close: s.close, ellipsis: s.ellipsis, tokens: s.tokens };
+                    client.search_snippets(space, &r.collection, &r.text, r.limit, &marks)
+                }
+                None => client.search(space, &r.collection, &r.text, r.limit),
+            }
+            .map_err(sdk)?;
+            let hits = hits
+                .into_iter()
+                .map(|h| pb::SearchHit {
+                    space: h.space.as_bytes().to_vec(),
+                    id: h.id.as_bytes().to_vec(),
+                    score: h.score,
+                    snippet: h.snippet,
+                })
+                .collect();
+            pb::SearchReply { hits }.encode_to_vec()
+        }
         Ok(Method::Quarantined) => {
             decode::<pb::QuarantinedRequest>(req)?;
             let held = client.read(Store::quarantined).map_err(sdk)?;
@@ -707,6 +1282,29 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             pb::PendingReply { changes: pending.iter().map(|c| convert::local_change(schema, c)).collect() }
                 .encode_to_vec()
         }
+        Ok(Method::NoticeBundle) => {
+            let r: pb::NoticeBundleRequest = decode(req)?;
+            let spaces = r.spaces.iter().map(|s| convert::space(s)).collect::<Result<Vec<_>, _>>()?;
+            let epochs = if r.max_epochs == 0 { 2 } else { r.max_epochs as usize };
+            let bundle = client.notice_bundle(&spaces, epochs).map_err(sdk)?.to_bytes();
+            // The reply's own copy of the keys is wiped once encoded; the host wipes what it is handed.
+            let mut reply = pb::NoticeBundleReply { bundle: bundle.to_vec() };
+            let out = reply.encode_to_vec();
+            zeroize::Zeroize::zeroize(&mut reply.bundle);
+            out
+        }
+        Ok(Method::OpenPush) => {
+            let r: pb::OpenPushRequest = decode(req)?;
+            let p = r.purpose.unwrap_or_default();
+            let purpose = convert::purpose(&p);
+            let opened = if r.bundle.is_empty() {
+                client.open_push(&r.push, &purpose, &r.context)
+            } else {
+                let bundle = teisync::NoticeBundle::from_bytes(&r.bundle).map_err(sdk)?;
+                teisync::open_push(&bundle, &r.push, &purpose, &r.context)
+            };
+            open_push_reply(opened.map_err(sdk)?).encode_to_vec()
+        }
         Ok(Method::DeriveId) => pb::DeriveIdReply { id: derive_id(client, decode(req)?)? }.encode_to_vec(),
         Ok(m @ (Method::Open | Method::Close)) => {
             return Err(invalid(format!("{m:?} goes through tsync_v1_open and tsync_v1_close")));
@@ -729,6 +1327,83 @@ fn file_mode(mode: pb::FileMode) -> FileMode {
         pb::FileMode::Inline => FileMode::Inline,
         pb::FileMode::Direct => FileMode::Direct,
         pb::FileMode::Unspecified | pb::FileMode::Sealed => FileMode::Sealed,
+    }
+}
+
+/// How urgent a notification is; unspecified is normal.
+fn notify_class(class: pb::NotifyClass) -> teisync::NotifyClass {
+    match class {
+        pb::NotifyClass::Critical => teisync::NotifyClass::Critical,
+        pb::NotifyClass::TimeSensitive => teisync::NotifyClass::TimeSensitive,
+        pb::NotifyClass::Background => teisync::NotifyClass::Background,
+        pb::NotifyClass::Unspecified | pb::NotifyClass::Normal => teisync::NotifyClass::Normal,
+    }
+}
+
+/// Who a notification goes to: these accounts, or every member but the sender when none are named.
+fn recipients(to: &[Vec<u8>]) -> Result<teisync::NotifyTo, Fail> {
+    if to.is_empty() {
+        return Ok(teisync::NotifyTo::Members);
+    }
+    Ok(teisync::NotifyTo::Accounts(to.iter().map(|a| convert::account(a)).collect::<Result<_, _>>()?))
+}
+
+/// An opened push for the wire.
+fn support_request(r: teisync::SupportRequest) -> pb::SupportRequest {
+    use pb::SupportStatus as P;
+    use teisync::SupportStatus as S;
+    let status = match r.status {
+        S::Pending => P::Pending,
+        S::Lapsed => P::Lapsed,
+        S::Active => P::Active,
+        S::Ended => P::Ended,
+        S::Denied => P::Denied,
+        S::Revoked => P::Revoked,
+        _ => P::Unspecified,
+    };
+    pb::SupportRequest {
+        id: r.id,
+        operator: r.operator,
+        reason: r.reason,
+        read_only: r.read_only,
+        status: status.into(),
+        created_ms: r.created_ms,
+        expires_ms: r.expires_ms,
+        decided_ms: r.decided_ms.unwrap_or(0),
+        ends_ms: r.ends_ms.unwrap_or(0),
+        used_ms: r.used_ms.unwrap_or(0),
+        device: r.device.as_bytes().to_vec(),
+    }
+}
+
+fn live_share(l: teisync::LiveShare) -> pb::LiveShare {
+    pb::LiveShare {
+        id: l.id.to_vec(),
+        space: l.space.as_bytes().to_vec(),
+        channel: l.channel,
+        expires_ms: l.expires_ms,
+    }
+}
+
+fn open_push_reply(n: teisync::PushNotice) -> pb::OpenPushReply {
+    let class = match n.class {
+        teisync::NotifyClass::Critical => pb::NotifyClass::Critical,
+        teisync::NotifyClass::TimeSensitive => pb::NotifyClass::TimeSensitive,
+        teisync::NotifyClass::Background => pb::NotifyClass::Background,
+        _ => pb::NotifyClass::Normal,
+    };
+    pb::OpenPushReply {
+        id: n.id,
+        notice: n.notice,
+        space: n.space.as_bytes().to_vec(),
+        from: n.from.map(|a| a.as_bytes().to_vec()).unwrap_or_default(),
+        notify_class: class.into(),
+        collapse_key: n.collapse_key.unwrap_or_default(),
+        created_ms: n.created_ms,
+        sender: n.sender.map(|s| s.0.to_vec()).unwrap_or_default(),
+        epoch: n.epoch.unwrap_or_default(),
+        payload: n.payload,
+        disclosed: n.disclosed.into_iter().map(|(k, v)| (k, v.into())).collect(),
     }
 }
 

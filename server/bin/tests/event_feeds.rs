@@ -1,6 +1,7 @@
 //! Event feeds through the admin API end to end: define feeds (secrets never shown again), pull a feed's events a
-//! page at a time, lease and acknowledge them (unacknowledged ones come again), list and redeliver dead letters,
-//! leave configuration feeds alone, and find every change in the audit log.
+//! page at a time, lease and acknowledge them (unacknowledged ones come again), replay them from a cursor, filter a
+//! feed by space, list, redeliver and discard dead letters, leave configuration feeds alone, and find every change
+//! in the audit log.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -77,7 +78,8 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     let (status, out) = call(&addr, "PUT", &format!("/v1/admin/events/feeds/{hook}"), &wh).await;
     assert_eq!(status, 201, "{out}");
     let secret = out["secret"].as_str().unwrap().to_owned();
-    assert_eq!(secret.len(), 64);
+    // A Standard Webhooks secret: whsec_ and 32 bytes in base64.
+    assert!(secret.starts_with("whsec_") && secret.len() == 50, "{secret}");
     let (status, out) = call(&addr, "PUT", &format!("/v1/admin/events/feeds/{hook}"), &wh).await;
     assert_eq!(status, 200, "{out}");
     assert!(out.get("secret").is_none() && out["has_secret"] == true, "{out}");
@@ -97,6 +99,13 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     let path = format!("/v1/admin/events/feeds/{config}");
     assert_eq!(call(&addr, "PUT", &path, &json!({ "kind": "pull" })).await.0, 409);
     assert_eq!(call(&addr, "DELETE", &path, &Value::Null).await.0, 409);
+    // Only an admin webhook's secret rotates here, within 30 days of overlap.
+    assert_eq!(call(&addr, "POST", &format!("{path}/rotate"), &Value::Null).await.0, 409);
+    let rotate = |name: &str| format!("/v1/admin/events/feeds/{name}/rotate");
+    assert_eq!(call(&addr, "POST", &rotate(&pull), &Value::Null).await.0, 409);
+    assert_eq!(call(&addr, "POST", &rotate("nothing-here"), &Value::Null).await.0, 404);
+    assert_eq!(call(&addr, "POST", &rotate(&hook), &json!({ "keep_old_secs": 2_592_001 })).await.0, 400);
+    assert_eq!(call(&addr, "POST", &rotate(&hook), &json!({ "secret": secret })).await.0, 400);
 
     // The list shows every feed, never a secret.
     let (status, out) = call(&addr, "GET", "/v1/admin/events/feeds", &Value::Null).await;
@@ -111,6 +120,20 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     // A device writes three notes.
     let who = common::subject("feeds");
     let space = create(&addr, "notes", &who).await;
+    // Feeds of one space: this one, and another.
+    let (one, elsewhere) = (format!("one-{run}"), format!("else-{run}"));
+    let only = |s: String| json!({ "kind": "pull", "kinds": ["record.*"], "tenant": TENANT, "spaces": [s] });
+    assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &only(space.to_string())).await.0, 201);
+    let other = create(&addr, "notes", &who).await;
+    assert_eq!(
+        call(&addr, "PUT", &format!("/v1/admin/events/feeds/{elsewhere}"), &only(other.to_string())).await.0,
+        201
+    );
+    let bad = json!({ "kind": "pull", "tenant": TENANT, "spaces": ["nope"] });
+    assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &bad).await.0, 400);
+    // Space ids are per tenant: a feed of spaces names theirs.
+    let any_tenant = json!({ "kind": "pull", "spaces": [space.to_string()] });
+    assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &any_tenant).await.0, 400);
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let ws = format!("ws://{addr}/v1/sync");
     let c = Client::open(Config::new(schema).token(token(&who)), WsTransport::new(ws)).unwrap();
@@ -162,6 +185,31 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     let (_, out) = call(&addr, "GET", &format!("/v1/admin/events/{pull}?state=delivered"), &Value::Null).await;
     assert_eq!(ours(&out["events"]).len(), 3, "{out}");
 
+    // The feed of this space has its three events, and only those; the other space's feed none.
+    let (_, out) = call(&addr, "GET", &format!("/v1/admin/events/{one}"), &Value::Null).await;
+    let events = out["events"].as_array().unwrap();
+    assert!(events.len() == 3 && events.iter().all(|e| e["space"] == space.to_string()), "{out}");
+    let (_, out) = call(&addr, "GET", &format!("/v1/admin/events/{elsewhere}"), &Value::Null).await;
+    assert_eq!(out["events"], json!([]), "{out}");
+
+    // A replay from a cursor: delivered events after the first, up to the third, pending again, a page at a time.
+    let replay = format!("/v1/admin/events/{pull}/replay");
+    let (status, out) = call(&addr, "POST", &replay, &json!({ "after": pos[0], "until": pos[2], "limit": 1 })).await;
+    assert_eq!((status, out["requeued"].as_u64()), (200, Some(1)), "{out}");
+    let next = out["next"].as_u64().unwrap();
+    let (status, out) = call(&addr, "POST", &replay, &json!({ "after": next, "until": pos[2] })).await;
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(out["next"], Value::Null, "{out}");
+    let (_, out) = call(&addr, "GET", &format!("/v1/admin/events/{pull}"), &Value::Null).await;
+    let replayed = ours(&out["events"]);
+    let seqs: Vec<u64> = replayed.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, [2, 3], "{out}");
+    assert!(replayed.iter().all(|e| e["attempts"] == 0 && e["state"] == "pending"), "{out}");
+    let ack = json!({ "events": &pos[1..] });
+    assert_eq!(call(&addr, "POST", &format!("/v1/admin/events/{pull}/ack"), &ack).await.1["acked"], 2);
+    assert_eq!(call(&addr, "POST", &replay, &json!({ "after": 5, "until": 5 })).await.0, 400);
+    assert_eq!(call(&addr, "POST", &replay, &json!({ "from": 1 })).await.0, 400);
+
     // Webhook feeds are the server's to deliver; unknown feeds aren't there.
     assert_eq!(call(&addr, "POST", &format!("/v1/admin/events/{hook}/ack"), &json!({ "events": [1] })).await.0, 409);
     assert_eq!(call(&addr, "POST", "/v1/admin/events/nope/lease", &lease(1)).await.0, 404);
@@ -181,8 +229,30 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     assert_eq!(dead.len(), 1, "{dead:?}");
     assert_eq!((dead[0]["space"].as_str(), dead[0]["state"].as_str()), (Some(d.to_string().as_str()), Some("dead")));
     assert!(dead[0]["last_error"].as_str().is_some_and(|e| !e.is_empty()), "{dead:?}");
-    let (status, out) = call(&addr, "POST", &format!("/v1/admin/events/{hook}/redeliver"), &Value::Null).await;
+    let redeliver = format!("/v1/admin/events/{hook}/redeliver");
+    let (status, out) = call(&addr, "POST", &redeliver, &json!({ "events": [u64::MAX >> 2] })).await;
+    assert_eq!((status, out["requeued"].as_u64()), (200, Some(0)), "only the listed ones: {out}");
+    let (status, out) = call(&addr, "POST", &redeliver, &Value::Null).await;
     assert_eq!((status, out["requeued"].as_u64()), (200, Some(1)), "{out}");
+
+    // Sent again, it fails again; then it is discarded, named (discarding takes names, or all).
+    let dead_pos = dead[0]["pos"].as_u64().unwrap();
+    let dead_again = common::eventually_async(|| {
+        let (addr, path) = (addr.clone(), dead_path.clone());
+        async move {
+            let (_, out) = call(&addr, "GET", &path, &Value::Null).await;
+            out["events"].as_array().unwrap().iter().any(|e| e["pos"] == dead_pos && e["attempts"] == 1)
+        }
+    })
+    .await;
+    assert!(dead_again);
+    let discard = format!("/v1/admin/events/{hook}/discard");
+    assert_eq!(call(&addr, "POST", &discard, &Value::Null).await.0, 400);
+    assert_eq!(call(&addr, "POST", &discard, &json!({ "events": [dead_pos], "all": true })).await.0, 400);
+    let (status, out) = call(&addr, "POST", &discard, &json!({ "events": [dead_pos] })).await;
+    assert_eq!((status, out["discarded"].as_u64()), (200, Some(1)), "{out}");
+    assert_eq!(call(&addr, "GET", &dead_path, &Value::Null).await.1["events"], json!([]));
+    assert_eq!(call(&addr, "POST", &discard, &json!({ "all": true })).await.1["discarded"], 0);
 
     // Deleting a feed deletes its events.
     let (status, out) = call(&addr, "DELETE", &format!("/v1/admin/events/feeds/{pull}"), &Value::Null).await;
@@ -201,6 +271,8 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
         ("event_feed.put", &pull),
         ("event_feed.put", &hook),
         ("event_feed.redeliver", &hook),
+        ("event_feed.discard", &hook),
+        ("event_feed.replay", &pull),
         ("event_feed.delete", &pull),
     ] {
         assert!(actions.iter().any(|(a, t)| a == want.0 && t == want.1), "{want:?} in {actions:?}");

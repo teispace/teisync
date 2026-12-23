@@ -247,6 +247,46 @@ fn grant(space: SpaceId) -> teisync_foundation::SpaceGrant {
     }
 }
 
+/// Changes to a space that takes no writes are refused for now: they wait on the device, and go up at once when the
+/// server, on the same connection, lists the space as active again.
+#[test]
+fn changes_wait_while_their_space_is_not_active() {
+    use teisync_foundation::{AccountId, SpaceGrant, SpaceStatus};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 4);
+    let (frozen, open) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let welcome = |status| {
+        let spaces = vec![SpaceGrant { status, ..grant(frozen) }, grant(open)];
+        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+    };
+    let pushes = |acts: &[Action]| -> Vec<SpaceId> {
+        acts.iter()
+            .filter_map(|a| if let Action::Send(Outgoing::Push { space, .. }) = a { Some(*space) } else { None })
+            .collect()
+    };
+    for s in [frozen, open] {
+        store.write(s, |w| w.create("note", [("body", "x".into())])).unwrap();
+    }
+    store.subscribe("feed", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 1_001, welcome(SpaceStatus::Frozen)).unwrap();
+    assert_eq!(pushes(&acts), [frozen, open]);
+    let id = store.pending(frozen, 1).unwrap()[0].change_id;
+    let refused = PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "frozen".into(), retryable: true };
+    let answer = Incoming::PushResult { space: frozen, results: vec![(id, refused)] };
+    engine.handle(&mut store, 1_002, Event::Received(answer)).unwrap();
+    assert_eq!(store.pending(frozen, 10).unwrap().len(), 1, "kept, not given up on");
+    let acts = engine.handle(&mut store, 1_003, Event::LocalWrite(frozen)).unwrap();
+    assert_eq!(pushes(&acts), [], "it sits out a pause");
+    let acts = engine.handle(&mut store, 1_004, welcome(SpaceStatus::Active)).unwrap();
+    assert_eq!(pushes(&acts), [frozen], "and goes up once the space is open; the other push is still in flight");
+    assert!(
+        !acts.iter().any(|a| matches!(a, Action::Send(Outgoing::Subscribe { .. }))),
+        "an open connection keeps its subscriptions"
+    );
+}
+
 /// Regression: a change the server refused for now (`clock_ahead`) waited until something else happened (a local
 /// write, a reconnect). With none, it never went up. Now ticks push it again after a growing pause.
 #[test]
@@ -335,6 +375,80 @@ fn a_server_asking_to_wait_is_obeyed() {
     assert_eq!(acts, [Action::Close]);
 }
 
+/// Where the clock-jump tests start, and how far back the wall clock jumps (a user sets the time, NTP corrects).
+const T0: u64 = 10_000_000;
+const HOUR_MS: u64 = 3_600_000;
+
+/// Regression: the reconnect deadline was a wall-clock time, so a clock that went back 1 h while waiting kept the
+/// device offline for that hour. It reconnects within the backoff.
+#[test]
+fn a_clock_that_goes_back_while_waiting_does_not_hold_off_the_reconnect() {
+    let clock = Arc::new(AtomicU64::new(T0));
+    let Device { mut engine, mut store, .. } = device(&clock, 11);
+    engine.handle(&mut store, T0, Event::Start).unwrap();
+    let acts = engine.handle(&mut store, T0, Event::Disconnected).unwrap();
+    assert!(matches!(acts[0], Action::ConnectAfter(ms) if ms <= 1_250), "{acts:?}");
+    let back = T0 - HOUR_MS;
+    clock.store(back, Ordering::Relaxed);
+    let acts = engine.handle(&mut store, back, Event::Tick).unwrap();
+    assert!(!acts.contains(&Action::Connect), "not before the backoff: {acts:?}");
+    let due = engine.next_tick_ms().unwrap();
+    assert!(due <= back + 1_250, "due {} ms after the jump", due - back);
+    let acts = engine.handle(&mut store, due, Event::Tick).unwrap();
+    assert!(acts.contains(&Action::Connect), "{acts:?}");
+}
+
+/// Regression: while connected, a clock that went back made the silence look like none (`now - last_heard`
+/// saturated to 0), so no ping went out and a dead connection went unnoticed for the length of the jump.
+#[test]
+fn a_clock_that_goes_back_while_live_still_notices_a_dead_connection() {
+    let clock = Arc::new(AtomicU64::new(T0));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 12)];
+    act(&mut devs, &mut server, 0, Event::Start, T0);
+    assert_eq!(devs[0].engine.status(), SyncStatus::Live);
+    let back = T0 - HOUR_MS;
+    let d = &mut devs[0];
+    // The server goes silent; the host ticks every 5 s of real time, from the jump on.
+    let (mut pinged, mut closed) = (None, None);
+    for elapsed in (0..=80_000).step_by(5_000) {
+        let acts = d.engine.handle(&mut d.store, back + elapsed, Event::Tick).unwrap();
+        if acts.contains(&Action::Send(Outgoing::Ping)) {
+            pinged.get_or_insert(elapsed);
+        }
+        if acts.contains(&Action::Close) {
+            closed = Some(elapsed);
+            break;
+        }
+    }
+    assert_eq!(pinged, Some(30_000), "a ping after 30 s of silence");
+    assert_eq!(closed, Some(75_000), "declared dead after 75 s of silence, not an hour more");
+}
+
+/// Regression: a change refused for now waited for a wall-clock time, so a clock that went back held it for the
+/// length of the jump. It goes up again after its pause.
+#[test]
+fn a_clock_that_goes_back_does_not_hold_a_refused_change() {
+    let clock = Arc::new(AtomicU64::new(T0));
+    let mut server = Server { later_until: T0 + 1, ..Server::default() };
+    let mut devs = vec![device(&clock, 13)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, T0);
+    devs[0].store.write(space, |w| w.create("note", [("body", "early".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), T0);
+    assert_eq!(devs[0].engine.next_tick_ms(), Some(T0 + 2_000), "refused for now: due again after 2 s");
+    server.later_until = 0;
+    let back = T0 - HOUR_MS;
+    clock.store(back, Ordering::Relaxed);
+    for elapsed in [0, 1_000, 2_000] {
+        let d = &mut devs[0];
+        let acts = d.engine.handle(&mut d.store, back + elapsed, Event::Tick).unwrap();
+        run(&mut devs, &mut server, 0, acts, back + elapsed);
+        settle(&mut devs, &mut server, back + elapsed);
+    }
+    assert_eq!(devs[0].store.pending(space, 10).unwrap(), vec![], "it went up after its 2 s pause");
+}
+
 /// A window whose checksum the device can't match (its filter let the server skip a record it doesn't hold) is
 /// asked for once more with exact fingerprints; a second mismatch is taken as is, so it can't loop.
 #[test]
@@ -354,6 +468,7 @@ fn a_window_checksum_mismatch_asks_again_exactly_once() {
         ids: vec![(teisync_foundation::CollectionId(1), rec)],
         records: vec![],
         checksum,
+        next_cursor: Vec::new(),
     };
     let resubscribes = |acts: &[Action]| {
         acts.iter()
@@ -541,4 +656,365 @@ fn local_data_never_goes_up() {
     assert_ne!(ops.len(), 0);
     assert!(ops.iter().all(|op| op.record() == Some(note) && op.collection().0 == 1), "{ops:?}");
     assert_eq!(devs[0].store.pending(space, 10).unwrap(), vec![]);
+}
+
+#[test]
+fn watches_are_told_on_every_connection_and_counts_only_from_the_server_about_us() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut d = device(&clock, 9);
+    let space = SpaceId::new_v7(1);
+    let watch = |space, channel: &str| Event::Watch { space, channel: channel.into() };
+    let watches = |acts: &[Action]| {
+        acts.iter().filter(|a| matches!(a, Action::Send(Outgoing::Watch { .. } | Outgoing::Unwatch { .. }))).count()
+    };
+    // Offline: remembered, not sent.
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_000, watch(space, "location")).unwrap()), 0);
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_000, watch(space, "typing")).unwrap()), 0);
+    // Connected: both are told after the welcome, and again after every reconnect.
+    let welcome = || {
+        Event::Received(Incoming::Welcome {
+            server_ms: 1_000,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            spaces: vec![grant(space)],
+        })
+    };
+    for _ in 0..2 {
+        d.engine.handle(&mut d.store, 1_000, Event::Start).unwrap();
+        d.engine.handle(&mut d.store, 1_000, Event::Connected).unwrap();
+        assert_eq!(watches(&d.engine.handle(&mut d.store, 1_001, welcome()).unwrap()), 2);
+        d.engine.handle(&mut d.store, 1_002, Event::Disconnected).unwrap();
+    }
+    d.engine.handle(&mut d.store, 1_003, Event::Connected).unwrap();
+    d.engine.handle(&mut d.store, 1_003, welcome()).unwrap();
+    // Live: a change goes at once; a second watch of the same channel is no news.
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_004, watch(space, "location")).unwrap()), 0);
+    let unwatch = Event::Unwatch { space, channel: "typing".into() };
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_004, unwatch.clone()).unwrap()), 1);
+    assert_eq!(watches(&d.engine.handle(&mut d.store, 1_004, unwatch).unwrap()), 0);
+
+    // A count about this device is handed to the host; one about another device is not.
+    let me = d.store.device_id();
+    let count = |device| {
+        Event::Received(Incoming::Watchers {
+            space,
+            channel: "location".into(),
+            device,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            watchers: 3,
+        })
+    };
+    let acts = d.engine.handle(&mut d.store, 1_005, count(me)).unwrap();
+    assert!(acts.contains(&Action::Watchers { space, channel: "location".into(), watchers: 3 }), "{acts:?}");
+    let acts = d.engine.handle(&mut d.store, 1_005, count(teisync_foundation::DeviceId::new_random())).unwrap();
+    assert!(!acts.iter().any(|a| matches!(a, Action::Watchers { .. })), "{acts:?}");
+}
+
+/// A store whose schema just lifted a visibility restriction (design §6.3.2), in a readable space whose log it read
+/// up to seq 2 without that collection's records.
+fn lifted(dir: &std::path::Path, space: SpaceId) -> Store {
+    let path = dir.join("db");
+    let clock: Arc<dyn Clock> = Arc::new(Wall(Arc::new(AtomicU64::new(1_000))));
+    let restricted = "version = 1\n[collections.order]\nid = 1\nvisibility = \"roles:[1]\"\n\
+                      fields = { total = { tag = 1, type = \"i64\" } }\n";
+    {
+        let mut s = Store::open(&path, Arc::new(Schema::from_toml(restricted).unwrap()), clock.clone()).unwrap();
+        s.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[grant(space)]).unwrap();
+        s.apply_snapshot(space, Seq(2), true, b"", b"p", &[], false).unwrap();
+    }
+    let open = restricted.replace("visibility = \"roles:[1]\"\n", "").replace("version = 1", "version = 2");
+    let s = Store::open(&path, Arc::new(Schema::from_toml(&open).unwrap()), clock).unwrap();
+    assert_eq!(s.due_snapshots().unwrap(), vec![space]);
+    s
+}
+
+fn connect(engine: &mut SyncEngine, store: &mut Store, space: SpaceId) -> Vec<Action> {
+    engine.handle(store, 1_000, Event::Start).unwrap();
+    engine.handle(store, 1_000, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(space)],
+    };
+    engine.handle(store, 1_000, Event::Received(welcome)).unwrap()
+}
+
+fn sent(acts: &[Action]) -> Vec<&Outgoing> {
+    acts.iter().filter_map(|a| if let Action::Send(m) = a { Some(m) } else { None }).collect()
+}
+
+#[test]
+fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_server_has_none() {
+    let dir = std::env::temp_dir().join(format!("teisync-lifted-{}", SpaceId::new_v7(0)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let space = SpaceId::new_v7(1);
+    let mut store = lifted(&dir, space);
+    let mut engine = SyncEngine::new(1);
+    let acts = connect(&mut engine, &mut store, space);
+    let start = teisync_client::SnapshotPos::START;
+    let asked = Outgoing::PullSnapshot { space, upto: Seq(2), after: start };
+    assert!(sent(&acts).contains(&&asked), "{acts:?}");
+
+    // Until the last page the space's log and pushes wait.
+    let changes = Incoming::Changes { space, after: Seq(2), changes: vec![] };
+    let none: Vec<&Outgoing> = vec![];
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::Received(changes)).unwrap()), none);
+    let poke = Incoming::Poke { space, seq: Seq(3) };
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::Received(poke)).unwrap()), none);
+    store.write(space, |w| w.create("order", [("total", Value::I64(1))])).unwrap();
+    assert_eq!(sent(&engine.handle(&mut store, 1_000, Event::LocalWrite(space)).unwrap()), none);
+
+    // The last page settles it; the log goes on after the snapshot, and the write goes up.
+    let page =
+        Incoming::Snapshot { space, upto: Seq(2), after: start, next: start, records: vec![], kv: vec![], more: false };
+    let acts = engine.handle(&mut store, 1_000, Event::Received(page)).unwrap();
+    let acts = sent(&acts);
+    assert_eq!(acts[0], &Outgoing::Pull { space, after: Seq(2) });
+    assert!(matches!(acts[1], Outgoing::Push { space: s, .. } if *s == space), "{acts:?}");
+    assert_eq!(store.due_snapshots().unwrap(), Vec::<SpaceId>::new());
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // A server that can't send one: the space is no longer due, and it syncs on from its log.
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = lifted(&dir, space);
+    let mut engine = SyncEngine::new(1);
+    connect(&mut engine, &mut store, space);
+    let refused = Incoming::Error {
+        kind: ErrorKind::Unsupported,
+        message: "this space has no server snapshot".into(),
+        about: Some(teisync_client::About::Pull(space)),
+        retry_after_ms: 0,
+    };
+    let acts = engine.handle(&mut store, 1_000, Event::Received(refused)).unwrap();
+    assert_eq!(store.due_snapshots().unwrap(), Vec::<SpaceId>::new());
+    assert_eq!(sent(&acts), [&Outgoing::Pull { space, after: Seq(2) }], "still followed");
+
+    // A page of another run (the log's floor passed the device meanwhile): the one asked for here stops rather
+    // than start over, so the two can't keep restarting each other; it stays due until a snapshot ends.
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut store = lifted(&dir, space);
+    let mut engine = SyncEngine::new(1);
+    connect(&mut engine, &mut store, space);
+    let other = teisync_client::SnapshotPos { coll: teisync_foundation::CollectionId(1), after: None };
+    let stale =
+        Incoming::Snapshot { space, upto: Seq(9), after: other, next: other, records: vec![], kv: vec![], more: true };
+    let acts = engine.handle(&mut store, 1_000, Event::Received(stale)).unwrap();
+    assert_eq!(sent(&acts), Vec::<&Outgoing>::new());
+    assert_eq!(store.due_snapshots().unwrap(), vec![space]);
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A record with one text field, as the server sends it in a window or a bucket page.
+fn record(coll: u32, id: teisync_foundation::RecordId, tag: u32, text: &str) -> teisync_merge::Record {
+    use teisync_foundation::{ChangeId, CollectionId, DeviceId, FieldTag, Hlc, Stamp};
+    let coll = CollectionId(coll);
+    let mut r = teisync_merge::Record::new(coll, id);
+    let op = teisync_merge::Op::Create { coll, rec: id, fields: vec![(FieldTag(tag), Value::from(text))] };
+    let stamp = Stamp::new(Hlc::new(1, 0), DeviceId::new_random());
+    r.apply(&op, stamp, ChangeId::new_random(), &|_| None, teisync_merge::DeletePolicy::DeleteWins).unwrap();
+    r
+}
+
+/// A window's records in a space this device syncs in full stay past the window TTL: its log has moved past them
+/// and wouldn't bring them back (#301). In a space read only through a window (no grant), they go.
+#[test]
+fn window_records_stay_past_the_ttl_in_a_space_synced_in_full() {
+    use teisync_foundation::{AccountId, CollectionId, RecordId};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 6);
+    let (home, public) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let (a, b) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    let home_feed = store.subscribe("home_feed", &BTreeMap::new()).unwrap();
+    let public_feed = store.subscribe("public_feed", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    // The account is a member of `home` only; `public` is a server space it reads through a feed.
+    let welcome =
+        Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces: vec![grant(home)] };
+    engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
+    assert!(store.syncs_in_full(home).unwrap() && !store.syncs_in_full(public).unwrap());
+    let window = |id, space, list_version, listed: &[RecordId]| Incoming::Window {
+        id,
+        space,
+        list_version,
+        ids: listed.iter().map(|&r| (CollectionId(1), r)).collect(),
+        records: listed.iter().map(|&r| record(1, r, 1, "hi")).collect(),
+        checksum: 0,
+        next_cursor: Vec::new(),
+    };
+    engine.handle(&mut store, 1_000, Event::Received(window(home_feed, home, 1, &[a]))).unwrap();
+    engine.handle(&mut store, 1_000, Event::Received(window(public_feed, public, 1, &[b]))).unwrap();
+
+    // A week on, both feeds have moved on.
+    let later = 1_000 + teisync_store::WINDOW_TTL_MS + 1;
+    clock.store(later, Ordering::Relaxed);
+    engine.handle(&mut store, later, Event::Received(window(home_feed, home, 2, &[]))).unwrap();
+    engine.handle(&mut store, later, Event::Received(window(public_feed, public, 2, &[]))).unwrap();
+    assert!(store.get(home, "note", a).unwrap().is_some(), "the space syncs in full: the record stays");
+    assert!(store.get(public, "note", b).unwrap().is_none(), "read only through a window: it went");
+}
+
+/// What a sync-rule subscription lets go of leaves a space that syncs by rules, but stays in one this device syncs in
+/// full (#301), whether a stream status drops the bucket or the subscription ends and its TTL runs out.
+#[test]
+fn records_a_subscription_lets_go_of_stay_in_a_space_synced_in_full() {
+    use teisync_foundation::{AccountId, BucketId, BucketPos, RecordId};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(RULES).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock.clone()))).unwrap();
+    let mut engine = SyncEngine::new(7);
+    // `notes` (the kind of `grant`) syncs in full; `team` by rules. The stream reads both.
+    let (team, notes) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let grants = vec![teisync_foundation::SpaceGrant { kind: "team".into(), ..grant(team) }, grant(notes)];
+    let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces: grants };
+    engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
+    assert!(store.syncs_in_full(notes).unwrap() && !store.syncs_in_full(team).unwrap());
+
+    let (tb, nb) = (BucketId([1; 16]), BucketId([2; 16]));
+    let page = |space, bucket, rec, after: u64| Incoming::Rows {
+        id,
+        space,
+        bucket,
+        after: if after == 0 { BucketPos::START } else { BucketPos::at(Seq(after)) },
+        upto: BucketPos::at(Seq(after + 1)),
+        records: vec![record(1, rec, 2, "task")],
+        removed: vec![],
+        reset: false,
+        more: false,
+    };
+    let has = |s: &Store, space, rec| s.get(space, "task", rec).unwrap().is_some();
+    let (t1, n1) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    engine.handle(&mut store, 1_001, Event::Received(page(team, tb, t1, 0))).unwrap();
+    engine.handle(&mut store, 1_001, Event::Received(page(notes, nb, n1, 0))).unwrap();
+    assert!(has(&store, team, t1) && has(&store, notes, n1));
+
+    // The stream no longer reads either space (a bucket removal): the subscription lets go of both.
+    let status = Incoming::StreamStatus { id, buckets: vec![], since: None };
+    engine.handle(&mut store, 1_002, Event::Received(status)).unwrap();
+    assert!(!has(&store, team, t1), "a space that syncs by rules keeps only what a subscription holds");
+    assert!(has(&store, notes, n1), "a space synced in full keeps it");
+
+    // Read again, then unsubscribed: once the TTL has passed, the same.
+    let (t2, n2) = (RecordId::new_v7(3), RecordId::new_v7(4));
+    engine.handle(&mut store, 1_003, Event::Received(page(team, tb, t2, 0))).unwrap();
+    engine.handle(&mut store, 1_003, Event::Received(page(notes, nb, n2, 0))).unwrap();
+    store.unsubscribe(id).unwrap();
+    engine.handle(&mut store, 1_003, Event::Unsubscribed(id)).unwrap();
+    let later = 1_003 + teisync_store::WINDOW_TTL_MS + 1;
+    clock.store(later, Ordering::Relaxed);
+    store.evict_windows().unwrap();
+    assert!(!has(&store, team, t2));
+    assert!(has(&store, notes, n2) && has(&store, notes, n1));
+}
+
+/// A space the account lost access to (#304): the `Welcome` that no longer lists it drops what the device holds of
+/// it, reports the change still pending as "Couldn't sync" and sends an empty change in its turn. A space that is
+/// only read-only keeps its data, and a dropped connection drops nothing. Back in the space, the device reads its log
+/// from the start, so nothing it had is missing.
+#[test]
+fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
+    use teisync_foundation::{AccountId, SpaceGrant, SpaceStatus};
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let Device { mut engine, mut store, .. } = device(&clock, 9);
+    let Device { store: mut other, .. } = device(&clock, 10);
+    let (home, club) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let welcome = |spaces: Vec<SpaceGrant>| {
+        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+    };
+    let notes = |s: &Store, space| s.list(space, "note", false).unwrap().len();
+    // What another member wrote in each space, as their logs carry it.
+    let mut logs = BTreeMap::new();
+    for (space, n) in [(home, 2), (club, 1)] {
+        for i in 0..n {
+            other.write(space, |w| w.create("note", [("body", format!("note {i}").into())])).unwrap();
+        }
+        let log: Vec<(Seq, Envelope)> = other
+            .pending(space, 10)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, cs)| (Seq(i as u64 + 1), Envelope::Plain(cs)))
+            .collect();
+        logs.insert(space, log);
+    }
+    let changes = |space, after: u64| {
+        let changes = logs[&space].iter().filter(|(s, _)| s.0 > after).cloned().collect();
+        Event::Received(Incoming::Changes { space, after: Seq(after), changes })
+    };
+
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    engine.handle(&mut store, 1_000, welcome(vec![grant(home), grant(club)])).unwrap();
+    for space in [home, club] {
+        engine.handle(&mut store, 1_001, changes(space, 0)).unwrap();
+    }
+    assert_eq!((notes(&store, home), notes(&store, club)), (2, 1));
+    // Written here and on its way when the account is removed.
+    let (_, mine) = store.write(home, |w| w.create("note", [("body", "mine".into())])).unwrap();
+    let mine = mine.unwrap();
+    let acts = engine.handle(&mut store, 1_002, Event::LocalWrite(home)).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Push { space, .. }] if *space == home));
+    let refused =
+        PushOutcome::Rejected { kind: ErrorKind::Forbidden, message: "not a member".into(), retryable: false };
+
+    // A dropped connection and a server error say nothing about access: everything stays.
+    engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
+    assert_eq!(notes(&store, home), 3);
+    engine.handle(&mut store, 3_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 3_000, Event::Connected).unwrap();
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "busy".into(), about: None, retry_after_ms: 0 };
+    engine.handle(&mut store, 3_001, Event::Received(busy)).unwrap();
+    assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (3, Seq(2)));
+    engine.handle(&mut store, 9_000, Event::Tick).unwrap();
+    let acts = engine.handle(&mut store, 9_000, Event::Connected).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Hello { cursors, .. }] if cursors.contains(&(home, Seq(2)))));
+
+    engine.handle(&mut store, 9_001, welcome(vec![grant(home), grant(club)])).unwrap();
+    let feed = store.subscribe("feed", &BTreeMap::new()).unwrap();
+    // The write went up and is to be tried again later (the server's clock is behind).
+    let later = PushOutcome::Rejected { kind: ErrorKind::ClockAhead, message: "later".into(), retryable: true };
+    let answer = Incoming::PushResult { space: home, results: vec![(mine, later)] };
+    engine.handle(&mut store, 9_001, Event::Received(answer)).unwrap();
+
+    // On the open connection, the server lists the spaces again: the account was removed from `home`, and `club`
+    // became read-only.
+    let readonly = SpaceGrant { status: SpaceStatus::ReadOnly, ..grant(club) };
+    let acts = engine.handle(&mut store, 9_001, welcome(vec![readonly.clone()])).unwrap();
+    assert_eq!(notes(&store, home), 0, "the records went");
+    assert_eq!(store.applied_seq(home).unwrap(), Seq(0));
+    assert_eq!(store.left_spaces().unwrap().iter().map(|l| (l.space, l.couldnt_sync)).collect::<Vec<_>>(), [(home, 1)]);
+    let couldnt = store.couldnt_sync().unwrap();
+    assert_eq!(
+        couldnt.iter().map(|(cs, code, _)| (cs.change_id, code.as_str())).collect::<Vec<_>>(),
+        [(mine, "forbidden")]
+    );
+    assert_eq!(store.pending_summary().unwrap(), vec![]);
+    // Its turn goes up empty, so the server's device sequence for the space has no gap; and subscriptions are asked
+    // for again, since the server counts what they held there as still on the device.
+    match &sent(&acts)[..] {
+        [Outgoing::Push { space, changes }, Outgoing::Subscribe { id, .. }] => {
+            assert_eq!((*space, *id), (home, feed));
+            assert!(matches!(&changes[..], [Envelope::Plain(cs)] if cs.change_id == mine && cs.ops.is_empty()));
+        }
+        other => panic!("{other:?}"),
+    }
+    let answer = Incoming::PushResult { space: home, results: vec![(mine, refused)] };
+    engine.handle(&mut store, 9_002, Event::Received(answer)).unwrap();
+    assert_eq!(store.pending(home, 10).unwrap(), vec![]);
+    assert_eq!(store.couldnt_sync().unwrap().len(), 1, "the refused empty turn adds nothing");
+    assert_eq!((notes(&store, club), store.applied_seq(club).unwrap()), (1, Seq(1)), "read-only keeps its data");
+
+    // Back in `home` on the same connection: the server pokes the space and the device reads it from the start.
+    engine.handle(&mut store, 9_003, welcome(vec![grant(home), readonly])).unwrap();
+    assert_eq!(store.left_spaces().unwrap(), vec![]);
+    let acts = engine.handle(&mut store, 9_003, Event::Received(Incoming::Poke { space: home, seq: Seq(2) })).unwrap();
+    assert!(matches!(sent(&acts)[..], [Outgoing::Pull { space, after }] if *space == home && *after == Seq(0)));
+    engine.handle(&mut store, 9_004, changes(home, 0)).unwrap();
+    assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (2, Seq(2)));
 }

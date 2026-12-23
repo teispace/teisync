@@ -41,6 +41,12 @@ Measured on an Apple M2 Pro; details, more numbers and how to reproduce them are
 | Server: a 500-change page from the log (SQLite) | 402 µs |
 | One write reaching all 32 devices of a space through the server | 2.9 ms (p50) |
 
+## Running it
+
+[docs/operations.md](docs/operations.md) covers deployment, configuration, several nodes, shutdown, upgrades,
+backups and restore; [docs/kubernetes.md](docs/kubernetes.md) the Helm chart and plain manifests; [docs/metrics.md](docs/metrics.md) the metrics, dashboard and alerts;
+[docs/schema-evolution.md](docs/schema-evolution.md) how to change an app's schema without breaking installed apps.
+
 ## Licence
 
 Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions are accepted

@@ -1,0 +1,18 @@
+# The values deploy/kubernetes/teisync.yaml is rendered with (deploy/kubernetes/render.sh). Two pods, files in a
+# bucket, metrics on their own Service; no Ingress (bring your own, docs/kubernetes.md).
+existingSecret: teisync
+replicaCount: 2
+config:
+  storage:
+    max_connections: 16
+  log:
+    format: json
+    level: info
+  files:
+    store: s3
+    bucket: teisync-files
+  tenants:
+    - id: 0193a1b2-0000-7000-8000-000000000001
+      issuer: https://auth.example.com
+      audiences: [teisync]
+      jwks_url: https://auth.example.com/.well-known/jwks.json

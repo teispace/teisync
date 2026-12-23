@@ -1,8 +1,9 @@
 //! The conformance suite every backend runs (feature `conformance`).
 //!
 //! Each check makes its own tenant and spaces with random ids, so the checks can share one database and run
-//! again on a database that already holds data. Call [`run_all`] from a backend's tests, and
-//! [`backend_epoch_is_stable`] with two stores opened on the same database.
+//! again on a database that already holds data. Call [`run_all`] from a backend's tests,
+//! [`backend_epoch_is_stable`] with two stores opened on the same database, and, on a backend whose transactions
+//! can deadlock, [`deadlock_loser_runs_again`] with a [`LockHolder`] on its own connection.
 //!
 //! These are test functions: they panic on a failed check.
 #![allow(
@@ -16,21 +17,26 @@
 use std::sync::Arc;
 
 use teisync_foundation::{
-    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq,
+    SpaceId, Stamp, TenantId,
 };
 
 use crate::{
-    AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert, CommitBatch, CommitOutcome, DeviceLink,
-    FeedId, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome, Limit, LinkStep, Member, MemberState, NewChange,
-    NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPos, OutboxState, RecordKey, RecordUpsert, RecoveryPut,
-    Rejection, SeriesKey, SessionRotation, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceWrite,
-    StoreError, SyncStore,
+    AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
+    CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
+    KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
+    NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert,
+    RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation, ShareLink,
+    ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
 
 fn new_space(mode: SpaceMode, members: Vec<Member>) -> NewSpace {
     NewSpace {
+        account: None,
+        capped: false,
         id: SpaceId::new_v7(NOW_MS as u64),
         kind: "test".into(),
         mode,
@@ -56,6 +62,7 @@ fn change(device: DeviceId, n: u64, body: Vec<u8>) -> NewChange {
         hlc: Hlc::new(NOW_MS as u64, n as u16),
         body,
         series: None,
+        kv: None,
     }
 }
 
@@ -89,36 +96,118 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     dedupes_by_change_and_device_seq(&*store).await;
     dropped_and_failed_writes_roll_back(&*store).await;
     changes_after_pages(&*store).await;
+    space_authors_bind_once(&*store).await;
     series_index_and_delete(&*store).await;
+    kv_latest_keeps_the_newest_change(&*store).await;
+    prune_keeps_the_latest_kv_changes(&*store).await;
+    kv_reindex_indexes_older_changes(&*store).await;
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
     records_and_snapshot_pages(&*store).await;
     buckets_page_index_and_prune(&*store).await;
+    search_rows_match_and_follow_writes(&*store).await;
     outbox_events_commit_with_writes(&*store).await;
     outbox_device_events(&*store).await;
     outbox_lease_ack_and_fail(&*store).await;
+    outbox_redo_and_discard(&*store).await;
     outbox_leases_are_exclusive(store.clone()).await;
     status_blocks_writes(&*store).await;
+    updates_a_space_in_one_step(&*store).await;
+    children_inherit_their_parents_members(&*store).await;
+    members_expire_ask_and_are_banned(&*store).await;
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
+    blob_retention(&*store).await;
     devices_register_and_revoke(&*store).await;
+    push_targets_per_device(&*store).await;
+    notify_jobs_lease_once(store.clone()).await;
+    notify_events_commit_with_the_job(&*store).await;
+    scheduled_notify_fires_once(&*store).await;
+    scheduled_notify_hears_its_channel(&*store).await;
+    scheduled_notify_cap_holds_under_races(store.clone()).await;
+    lock_conflicts_are_run_again(store.clone()).await;
+    notify_stats_count_the_backlog(&*store).await;
     windows_publish_and_read(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
     recovery_capped_family(&*store).await;
     recovery_capped_races(store.clone()).await;
+    identity_repin_moves_the_account(&*store).await;
+    identity_repin_races(store.clone()).await;
     device_links_step_once_and_lapse(&*store).await;
+    contact_asks_step_once_and_lapse(&*store).await;
     space_invites_claim_once_and_lapse(&*store).await;
+    share_links_open_count_and_lapse(&*store).await;
+    share_links_open_once_under_races(store.clone()).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
+    api_keys_store_list_and_end(&*store).await;
+    support_requests_decide_issue_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
     account_erase_removes_the_account(&*store).await;
     purge_trash_empties_old_tombstones(&*store).await;
+    trash_expiry_drops_tombstones_still_unchanged(&*store).await;
     space_limits_and_live_records(&*store).await;
+    account_limits_and_totals_follow_spaces(&*store).await;
+    account_totals_hold_under_concurrent_writers(store.clone()).await;
     audit_log_appends_and_pages(&*store).await;
+    storage_size_names_every_sized_table(&*store).await;
+    field_keys_are_made_once_and_stay_destroyed(&*store).await;
+    field_keys_race_to_one_outcome(store.clone()).await;
+}
+
+/// A device's account in a space is bound by the first commit that names it and kept after (design §14.1, G1);
+/// the binding reads under the lock and outside it, pages by device, names no account once its account is erased
+/// (and stays taken), and goes with its space.
+pub async fn space_authors_bind_once<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
+    let mut devices: Vec<DeviceId> = (0..3).map(|_| DeviceId::new_random()).collect();
+    devices.sort();
+    let (d1, d2, d3) = (devices[0], devices[1], devices[2]);
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+
+    let bind = |device, account| SpaceAuthor { device, account };
+    let batch = CommitBatch { authors: vec![bind(d1, alice), bind(d3, bob)], ..accepts(&[change(d1, 1, vec![1])]) };
+    commit(store, t, s, batch).await.unwrap();
+    // A second binding of d1 (to bob) changes nothing; d2 is new.
+    let batch = CommitBatch { authors: vec![bind(d1, bob), bind(d2, alice)], ..accepts(&[change(d1, 2, vec![2])]) };
+    commit(store, t, s, batch).await.unwrap();
+
+    let all = store.space_authors(t, s, None, 10).await.unwrap();
+    assert_eq!(all, vec![bind(d1, alice), bind(d2, alice), bind(d3, bob)]);
+    assert_eq!(store.space_authors(t, s, None, 2).await.unwrap(), all[..2]);
+    assert_eq!(store.space_authors(t, s, Some(d2), 10).await.unwrap(), all[2..]);
+    let mut some = store.space_authors_of(t, s, &[d3, DeviceId::new_random(), d1]).await.unwrap();
+    some.sort_by_key(|a| a.device);
+    assert_eq!(some, vec![bind(d1, alice), bind(d3, bob)]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.authors(&[d2]).await.unwrap(), vec![bind(d2, alice)]);
+    // A device writes for one account in every space of the tenant.
+    assert_eq!(w.device_account(d3).await.unwrap(), Some(bob));
+    assert_eq!(w.device_account(DeviceId::new_random()).await.unwrap(), None);
+    drop(w);
+    // Another space and another tenant don't see them.
+    let (t2, s2) = fresh(store).await;
+    assert_eq!(store.space_authors(t2, s2, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+    assert_eq!(store.space_authors_of(t2, s, &[d1]).await.unwrap(), Vec::<SpaceAuthor>::new());
+
+    // Erasing bob leaves his device bound to no account: lists leave it out, and nobody else can take it.
+    store.account_erase(t, bob, format!("authors-{bob}"), true, vec![]).await.unwrap();
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), all[..2]);
+    assert_eq!(store.space_authors_of(t, s, &[d3]).await.unwrap(), Vec::<SpaceAuthor>::new());
+    let batch = CommitBatch { authors: vec![bind(d3, alice)], ..accepts(&[change(d1, 3, vec![3])]) };
+    commit(store, t, s, batch).await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.authors(&[d3]).await.unwrap(), vec![bind(d3, AccountId::nil())]);
+    assert_eq!(w.device_account(d3).await.unwrap(), Some(AccountId::nil()));
+    drop(w);
+    // Deleting the space forgets them all.
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -126,7 +215,9 @@ pub async fn spaces_are_created_once<S: SyncStore>(store: &S) {
     let t = TenantId::new_random();
     let owner = Member { account: AccountId::new_random(), role: 1, state: MemberState::Active };
     let mut ns = new_space(SpaceMode::Private, vec![owner]);
-    ns.parent = Some(SpaceId::new_v7(NOW_MS as u64));
+    let parent = new_space(SpaceMode::Private, vec![]);
+    store.create_space(t, parent.clone()).await.unwrap();
+    ns.parent = Some(parent.id);
     let id = ns.id;
     store.create_space(t, ns.clone()).await.unwrap();
 
@@ -388,10 +479,227 @@ pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
     assert_eq!(store.series_chunks(t, s, other, None, 10).await.unwrap(), []);
     assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap().len(), 1);
     store.space_delete(t, s, vec![]).await.unwrap();
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     assert_eq!(store.series_chunks(t, s, log, None, 10).await.unwrap(), []);
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(w.series_deleted(&[track]).await.unwrap(), []);
+}
+
+/// The seqs of the changes `s` keeps, from its floor.
+async fn log_seqs<S: SyncStore>(store: &S, t: TenantId, s: SpaceId) -> Vec<u64> {
+    let after = Seq(store.space_head(t, s).await.unwrap().floor.0.saturating_sub(1));
+    let p = store.changes_after(t, s, after, Limit::rows(100)).await.unwrap();
+    p.changes.iter().map(|c| c.seq.0).collect()
+}
+
+/// kv collections that keep only their latest entries (design §5): a key keeps the change with the highest stamp and
+/// the others leave the log and the byte count, whatever order they arrive in; a lapsed key's change goes at expiry;
+/// the change at the head always stays, so a device behind always finds the head in the log, and a late one kept
+/// there goes once a change follows; other keys, collections and spaces are left alone.
+pub async fn kv_latest_keeps_the_newest_change<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (a, b) = (DeviceId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
+    let key = |coll: u32, k: u8| KvKey { coll: CollectionId(coll), key: [k; 16] };
+    // A put of `k` stamped at `ms`, lapsing a second later, `size` bytes.
+    let put = |d: DeviceId, n: u64, ms: u64, k: KvKey, size: usize| NewChange {
+        hlc: Hlc::new(ms, 0),
+        kv: Some(KvLatest { key: k, lapses_ms: Some(ms + 1_000) }),
+        ..change(d, n, vec![n as u8; size])
+    };
+    let bytes = |info: Option<SpaceInfo>| info.unwrap().bytes;
+
+    // 1: k1; 2: a plain change; 3: k2; 4: k1 again, newer: 1 goes.
+    let first = put(a, 1, 100, key(5, 1), 10);
+    commit(store, t, s, accepts(&[first.clone(), change(a, 2, vec![0; 7]), put(a, 3, 100, key(5, 2), 10)]))
+        .await
+        .unwrap();
+    commit(store, t, s, accepts(&[put(a, 4, 200, key(5, 1), 11)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 10 + 11);
+    // 5: k1 from a device that was offline, stamped before 4: it loses at once. 6: a plain change.
+    commit(store, t, s, accepts(&[put(b, 1, 150, key(5, 1), 12), change(b, 2, vec![0; 1])])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4, 6]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 10 + 11 + 1);
+    // 7: another late one, at the head: it stays (devices merge it away) until a later change follows.
+    commit(store, t, s, accepts(&[put(b, 3, 160, key(5, 1), 13)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 3, 4, 6, 7]);
+    // 8 and 9 in one commit write k2: 9 (same time, a device that sorts higher) wins, and 3 and 8 go, and 7 with
+    // them. 10: the same key digest in another collection stays.
+    let batch = accepts(&[put(a, 5, 300, key(5, 2), 3), put(b, 4, 300, key(5, 2), 4), put(a, 6, 50, key(6, 2), 5)]);
+    let out = commit(store, t, s, batch).await.unwrap();
+    assert_eq!(out.head, Seq(10));
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 9, 10]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 11 + 1 + 4 + 5);
+    // A retry of a dropped change still gets its answer from the dedupe record.
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.known_changes(&[first.change_id]).await.unwrap().len(), 1);
+    drop(w);
+
+    // Expiry: 10 lapsed at 1 050, 4 at 1 200, 9 at 1 300. 10 is the head and stays until a change follows it.
+    assert_eq!(store.kv_expire(t, s, 1_000, 10).await.unwrap(), 0);
+    assert_eq!(store.kv_expire(t, s, 1_100, 10).await.unwrap(), 0);
+    commit(store, t, s, accepts(&[change(a, 7, vec![0; 2])])).await.unwrap();
+    // The limit holds, the soonest first.
+    assert_eq!(store.kv_expire(t, s, 1_250, 1).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 4, 6, 9, 11]);
+    assert_eq!(store.kv_expire(t, s, 1_250, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 9, 11]);
+    // 12: k3, lapsing at 1 400, at the head: 9 goes, 12 stays.
+    commit(store, t, s, accepts(&[put(a, 8, 400, key(5, 3), 2)])).await.unwrap();
+    assert_eq!(store.kv_expire(t, s, 1_500, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12]);
+    // 13: a late k3 at the head stays; 14, a plain change, leaves it; expiry drops it now that it isn't the head.
+    commit(store, t, s, accepts(&[put(b, 5, 390, key(5, 3), 3)])).await.unwrap();
+    commit(store, t, s, accepts(&[change(b, 6, vec![0; 1])])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12, 13, 14]);
+    assert_eq!(store.kv_expire(t, s, 1_300, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 12, 14]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 7 + 1 + 2 + 2 + 1);
+    assert!(matches!(store.kv_expire(TenantId::new_random(), s, 1_500, 10).await, Err(StoreError::SpaceNotFound)));
+    // 15: k1 again, after its change lapsed, with no TTL: it never lapses, and 12 goes.
+    let never = NewChange { kv: Some(KvLatest { key: key(5, 1), lapses_ms: None }), ..put(a, 9, 120, key(5, 1), 6) };
+    commit(store, t, s, accepts(&[never])).await.unwrap();
+    assert_eq!(store.kv_expire(t, s, u64::MAX >> 2, 10).await.unwrap(), 1);
+    assert_eq!(log_seqs(store, t, s).await, vec![2, 6, 11, 14, 15]);
+
+    // Pruning keeps the index and the kept change (below the floor): an older write of the key loses to it, and
+    // stays only as the head. Deleting the space forgets the index: a later write of the key is kept as new.
+    store.prune(t, s, Seq(16)).await.unwrap();
+    commit(store, t, s, accepts(&[put(a, 10, 10, key(5, 1), 2)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![16]);
+    let kept = store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap();
+    assert_eq!(kept.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>(), vec![15]);
+    store.space_delete(t, s, vec![]).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
+    commit(store, t, s, accepts(&[put(a, 1, 10, key(5, 1), 2)])).await.unwrap();
+    assert_eq!(log_seqs(store, t, s).await, vec![1]);
+}
+
+/// A prune leaves the change each key of a latest kv collection keeps, below the floor too, with its bytes;
+/// `kv_page` reads them by key digest, a collection at a time, in pages (rows and bytes); a newer write or a lapse still drops them.
+pub async fn prune_keeps_the_latest_kv_changes<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let a = DeviceId::from_bytes([1; 16]);
+    let key = |coll: u32, k: u8| KvKey { coll: CollectionId(coll), key: [k; 16] };
+    let put = |n: u64, ms: u64, k: KvKey, lapses_ms: Option<u64>, size: usize| NewChange {
+        hlc: Hlc::new(ms, 0),
+        kv: Some(KvLatest { key: k, lapses_ms }),
+        ..change(a, n, vec![n as u8; size])
+    };
+    let bytes = |info: Option<SpaceInfo>| info.unwrap().bytes;
+    let seqs = |p: &KvPage| p.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>();
+
+    // 1: k2 of collection 5, lapsing; 2: plain; 3: k1 of 5, for good; 4: k1 of 6; 5: plain.
+    let first = put(1, 100, key(5, 2), Some(1_100), 10);
+    let batch = [
+        first.clone(),
+        change(a, 2, vec![0; 7]),
+        put(3, 100, key(5, 1), None, 10),
+        put(4, 100, key(6, 1), None, 5),
+        change(a, 5, vec![0; 3]),
+    ];
+    commit(store, t, s, accepts(&batch)).await.unwrap();
+    assert_eq!(store.prune(t, s, Seq(6)).await.unwrap(), 2, "only the plain changes go");
+    let head = store.space_head(t, s).await.unwrap();
+    assert_eq!((head.seq, head.floor), (Seq(5), Seq(6)));
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 10 + 10 + 5, "kept changes keep their bytes");
+    assert!(matches!(store.changes_after(t, s, Seq(0), Limit::rows(10)).await, Err(StoreError::Pruned { .. })));
+    assert_eq!(log_seqs(store, t, s).await, Vec::<u64>::new(), "the log from the floor doesn't show them");
+
+    // By key digest, whatever the seq; pages resume after the last key.
+    let page = store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap();
+    assert_eq!((seqs(&page), page.next, page.as_of), (vec![3, 1], None, Seq(5)));
+    let c = page.changes.iter().find(|c| c.seq == Seq(1)).unwrap();
+    assert_eq!((c.change_id, c.device_id, c.hlc, &c.body), (first.change_id, a, first.hlc, &first.body));
+    let one = store.kv_page(t, s, CollectionId(5), None, Limit::rows(1)).await.unwrap();
+    assert_eq!((seqs(&one), one.next), (vec![3], Some([1; 16])));
+    let two = store.kv_page(t, s, CollectionId(5), one.next, Limit::rows(1)).await.unwrap();
+    assert_eq!((seqs(&two), two.next), (vec![1], None));
+    // The byte budget ends a page too, past its first change.
+    let budget = |bytes| Limit { rows: 10, bytes };
+    let small = store.kv_page(t, s, CollectionId(5), None, budget(15)).await.unwrap();
+    assert_eq!((seqs(&small), small.next), (vec![3], Some([1; 16])));
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, budget(1)).await.unwrap()), vec![3]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, budget(20)).await.unwrap()), vec![3, 1]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(6), None, Limit::rows(10)).await.unwrap()), vec![4]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(7), None, Limit::rows(10)).await.unwrap()), Vec::<u64>::new());
+
+    // 6: a newer k1 of 5: the kept one below the floor goes, bytes too.
+    commit(store, t, s, accepts(&[put(6, 200, key(5, 1), None, 4)])).await.unwrap();
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6, 1]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 10 + 5 + 4);
+    // k2's change lapses below the floor and goes.
+    assert_eq!(store.kv_expire(t, s, 1_100, 10).await.unwrap(), 1);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6]);
+    assert_eq!(bytes(store.space(t, s).await.unwrap()), 5 + 4);
+    // A prune past the head keeps them all.
+    assert_eq!(store.prune(t, s, Seq(100)).await.unwrap(), 0);
+    assert_eq!(store.space_head(t, s).await.unwrap().floor, Seq(7));
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6]);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(6), None, Limit::rows(10)).await.unwrap()), vec![4]);
+
+    let other = store.kv_page(TenantId::new_random(), s, CollectionId(5), None, Limit::rows(10)).await;
+    assert!(matches!(other, Err(StoreError::SpaceNotFound)), "{other:?}");
+    store.space_delete(t, s, vec![]).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), Vec::<u64>::new());
+}
+
+/// A kv collection that became `log = "latest"` (#309): changes written before carry no index, and `kv_reindex`
+/// gives each key the newest of them unless the indexed change is newer; a prune then keeps them. Changes no longer
+/// in the log, and losing heads, aren't indexed.
+pub async fn kv_reindex_indexes_older_changes<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (a, b) = (DeviceId::from_bytes([1; 16]), DeviceId::from_bytes([2; 16]));
+    let key = |k: u8| KvKey { coll: CollectionId(5), key: [k; 16] };
+    let at = |d: DeviceId, n: u64, ms: u64, size: usize| NewChange {
+        hlc: Hlc::new(ms, 0),
+        ..change(d, n, vec![n as u8; size])
+    };
+    let row = |seq: u64, d: DeviceId, ms: u64, bytes: u64| KvLatestRow {
+        change: Seq(seq),
+        stamp: Stamp::new(Hlc::new(ms, 0), d),
+        bytes,
+        lapses_ms: None,
+    };
+    let seqs = |p: &KvPage| p.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>();
+    // Before the switch: 1 and 2 write k1 (2 newer), 3 writes k2. After it: 4 writes k2 with an older stamp,
+    // indexed by its commit; 5 is plain.
+    let before = [at(a, 1, 100, 10), at(a, 2, 200, 11), at(a, 3, 100, 12)];
+    commit(store, t, s, accepts(&before)).await.unwrap();
+    let late = NewChange { kv: Some(KvLatest { key: key(2), lapses_ms: None }), ..at(b, 1, 50, 13) };
+    commit(store, t, s, accepts(&[late, at(b, 2, 300, 1)])).await.unwrap();
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![4]);
+
+    let found = [
+        (key(1), row(1, a, 100, 10)),
+        (key(1), row(2, a, 200, 11)),
+        (key(2), row(3, a, 100, 12)),
+        (key(3), row(99, a, 500, 1)),
+    ];
+    assert_eq!(store.kv_reindex(t, s, &found).await.unwrap(), 2, "k1 and k2; 99 isn't in the log");
+    assert_eq!(store.kv_reindex(t, s, &found).await.unwrap(), 0, "done once");
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![2, 3]);
+    // The prune keeps the indexed ones and drops the rest, 4 (which lost k2) included.
+    assert_eq!(store.prune(t, s, Seq(6)).await.unwrap(), 3);
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().bytes, 11 + 12);
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![2, 3]);
+    // A newer write of k1 replaces the reindexed change as usual.
+    let newer = NewChange { kv: Some(KvLatest { key: key(1), lapses_ms: None }), ..at(b, 3, 400, 2) };
+    commit(store, t, s, accepts(&[newer])).await.unwrap();
+    assert_eq!(seqs(&store.kv_page(t, s, CollectionId(5), None, Limit::rows(10)).await.unwrap()), vec![6, 3]);
+
+    let other = store.kv_reindex(TenantId::new_random(), s, &found).await;
+    assert!(matches!(other, Err(StoreError::SpaceNotFound)), "{other:?}");
 }
 
 /// Pruning drops old changes, raises the floor, sends old cursors to bootstrap, and still refuses old retries.
@@ -435,6 +743,58 @@ pub async fn prune_raises_the_floor<S: SyncStore>(store: &S) {
     assert_eq!(p.changes, vec![]);
     assert_eq!(bytes(store.space(t, s).await.unwrap()), 0);
     assert_eq!(store.spaces_page(t, None, 10).await.unwrap()[0].bytes, 0);
+}
+
+/// A recovery contact's ask: capped per owner, listed for the owner and the contact, each step once and in order,
+/// gone once it lapses or is deleted.
+pub async fn contact_asks_step_once_and_lapse<S: SyncStore>(store: &S) {
+    use crate::ContactAsk;
+    let (t, owner, contact, other) =
+        (TenantId::new_random(), AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let now = NOW_MS;
+    let ask = |n: u8, to: AccountId, expires_ms: i64| ContactAsk {
+        owner,
+        contact: to,
+        link: DeviceLink {
+            id: [n; 16],
+            public: [n; 32],
+            commitment: [n.wrapping_add(1); 32],
+            created_ms: now + i64::from(n),
+            expires_ms,
+            challenge: None,
+            reveal: None,
+            answer: None,
+        },
+    };
+    assert!(store.ask_create(t, ask(1, contact, now + 1000), 2, now).await.unwrap());
+    assert!(store.ask_create(t, ask(2, other, now + 10), 2, now).await.unwrap());
+    assert!(!store.ask_create(t, ask(3, contact, now + 1000), 2, now).await.unwrap(), "two open at most");
+    assert!(!store.ask_create(t, ask(1, other, now + 1000), 5, now).await.unwrap(), "an id is used once");
+    let ids = |v: Vec<ContactAsk>| v.into_iter().map(|a| a.link.id[0]).collect::<Vec<_>>();
+    assert_eq!(ids(store.asks(t, owner, now).await.unwrap()), vec![1, 2], "the owner sees its asks");
+    assert_eq!(ids(store.asks(t, contact, now).await.unwrap()), vec![1], "a contact sees the ones to it");
+    assert_eq!(ids(store.asks(TenantId::new_random(), owner, now).await.unwrap()), Vec::<u8>::new());
+    let got = store.ask(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!((got.owner, got.contact), (owner, contact));
+
+    // Steps: once each, in order.
+    assert!(!store.ask_step(t, [1; 16], LinkStep::Reveal, vec![5; 32], now).await.unwrap(), "not before the challenge");
+    assert!(store.ask_step(t, [1; 16], LinkStep::Challenge, vec![4; 32], now).await.unwrap());
+    assert!(!store.ask_step(t, [1; 16], LinkStep::Challenge, vec![6; 32], now).await.unwrap(), "once");
+    assert!(store.ask_step(t, [1; 16], LinkStep::Reveal, vec![5; 32], now).await.unwrap());
+    assert!(store.ask_step(t, [1; 16], LinkStep::Answer, vec![7, 7], now).await.unwrap());
+    let got = store.ask(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!(
+        (got.link.challenge, got.link.reveal, got.link.answer),
+        (Some([4; 32]), Some([5; 32]), Some(vec![7, 7]))
+    );
+
+    // A lapsed ask is neither listed nor stepped, and makes room for a new one.
+    assert_eq!(store.ask(t, [2; 16], now + 10).await.unwrap(), None);
+    assert!(!store.ask_step(t, [2; 16], LinkStep::Challenge, vec![1; 32], now + 10).await.unwrap());
+    assert!(store.ask_create(t, ask(3, contact, now + 1000), 2, now + 10).await.unwrap());
+    assert!(store.ask_delete(t, [3; 16]).await.unwrap());
+    assert!(!store.ask_delete(t, [3; 16]).await.unwrap());
 }
 
 /// Device links: at most `max_open` per account, each step written once and in order, gone once lapsed.
@@ -545,10 +905,10 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     let blob = [7u8; 16];
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), vec![]);
     let a = AccountId::new_random();
-    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap());
-    assert!(!store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap(), "already held");
-    assert!(store.blob_attach(t, s2, blob, 100, a, NOW_MS, vec![]).await.unwrap());
-    assert!(store.blob_attach(t, s, [8u8; 16], 5, a, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![]).await.unwrap(), "already held");
+    assert!(store.blob_attach(t, s2, blob, 100, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, [8u8; 16], 5, a, NOW_MS, None, vec![]).await.unwrap());
     let mut want = vec![s, s2];
     want.sort_unstable();
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
@@ -571,10 +931,10 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     let f = feed("files");
     let (a, b) = (AccountId::new_random(), AccountId::new_random());
     let (blob, solo) = ([0x31u8; 16], [0x32u8; 16]);
-    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![ev(&f, None, 1)]).await.unwrap());
-    assert!(!store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![ev(&f, None, 2)]).await.unwrap());
-    assert!(store.blob_attach(t, s2, blob, 100, b, NOW_MS, vec![ev(&f, None, 3)]).await.unwrap());
-    assert!(store.blob_attach(t, s, solo, 7, a, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, b, NOW_MS, None, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(store.blob_attach(t, s2, blob, 100, b, NOW_MS, None, vec![ev(&f, None, 3)]).await.unwrap());
+    assert!(store.blob_attach(t, s, solo, 7, a, NOW_MS, None, vec![]).await.unwrap());
     assert_eq!(payloads(&pending(store, &f).await), vec![1, 3], "only attaches that added a hold report");
     let holders = store.blob_holders(t, blob).await.unwrap();
     assert_eq!(holders.len(), 2);
@@ -595,7 +955,7 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     assert_eq!(store.blob_spaces(t, blob).await.unwrap().len(), 2, "readable until purged");
 
     // Taking it back counts it again, for the new committer.
-    assert!(store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, b, NOW_MS, None, vec![]).await.unwrap());
     assert_eq!(store.account_blob_bytes(t, b).await.unwrap(), 100, "one file, counted once");
     assert!(store.blob_release(t, s, blob, NOW_MS + 10, due, vec![]).await.unwrap());
     assert!(store.blob_release(t, s2, blob, NOW_MS + 20, due, vec![]).await.unwrap());
@@ -635,6 +995,64 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     assert_eq!(store.account_file_quota(TenantId::new_random(), a).await.unwrap(), None);
     store.set_account_file_quota(t, a, None).await.unwrap();
     assert_eq!(store.account_file_quota(t, a).await.unwrap(), None);
+}
+
+/// Holds with a retention (design §9): the expiry is kept, schedules the file's collection at the earliest time,
+/// and ends the hold once passed; a hold taken again gets the new one, a hold already held keeps its own.
+pub async fn blob_retention<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let f = feed("retention");
+    let a = AccountId::new_random();
+    let (brief, kept) = ([0x41u8; 16], [0x42u8; 16]);
+    let day = 86_400_000;
+    let mine = |due: &[crate::BlobGcDue]| due.iter().filter(|d| d.tenant == t).map(|d| d.blob).collect::<Vec<_>>();
+    // An upload request scheduled the file for its upload expiry, earlier than the retention: the later wins.
+    assert!(store.blob_attach(t, s, brief, 10, a, NOW_MS, Some(NOW_MS + day), vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(store.blob_attach(t, s2, brief, 10, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS, None, vec![]).await.unwrap());
+    let holders = store.blob_holders(t, brief).await.unwrap();
+    assert_eq!(holders.iter().find(|h| h.space == s).unwrap().expires_ms, Some(NOW_MS + day));
+    assert_eq!(holders.iter().find(|h| h.space == s2).unwrap().expires_ms, None);
+    assert_eq!(store.blob_holders(t, kept).await.unwrap()[0].expires_ms, None);
+    // Committing again doesn't move it.
+    assert!(!store.blob_attach(t, s, brief, 10, a, NOW_MS + 5, Some(NOW_MS + 3 * day), vec![]).await.unwrap());
+    let held = store.blob_holders(t, brief).await.unwrap();
+    assert_eq!(held.iter().find(|h| h.space == s).unwrap().expires_ms, Some(NOW_MS + day));
+    store.blob_gc_schedule(t, brief, NOW_MS + 1_000).await.unwrap();
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + day - 1, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
+    let leased = store.blob_gc_lease(NOW_MS + day, 60_000, 1000).await.unwrap();
+    assert_eq!(mine(&leased), vec![brief], "due at the retention, not the earlier upload expiry");
+
+    // Expiring respects the time and the hold: too early, a hold without retention, then the one that ended.
+    assert!(!store.blob_expire(t, s, brief, NOW_MS + day - 1, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(!store.blob_expire(t, s2, brief, NOW_MS + 10 * day, vec![]).await.unwrap(), "kept until released");
+    assert!(!store.blob_expire(t, s, kept, NOW_MS + 10 * day, vec![]).await.unwrap());
+    assert!(store.blob_expire(t, s, brief, NOW_MS + day, vec![ev(&f, None, 3)]).await.unwrap());
+    assert!(!store.blob_expire(t, s, brief, NOW_MS + day, vec![ev(&f, None, 4)]).await.unwrap(), "once");
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3]);
+    assert_eq!(store.blob_spaces(t, brief).await.unwrap(), vec![s2]);
+    store.blob_gc_done(t, brief, NOW_MS + day + 60_000).await.unwrap();
+
+    // A hold whose retention ended, not yet collected, is taken back by a new commit with the new retention.
+    assert!(store.blob_attach(t, s2, kept, 5, a, NOW_MS, Some(NOW_MS + day), vec![]).await.unwrap());
+    let back = store.blob_attach(t, s2, kept, 5, a, NOW_MS + day, Some(NOW_MS + 3 * day), vec![ev(&f, None, 5)]);
+    assert!(back.await.unwrap(), "expired: held again");
+    let h = store.blob_holders(t, kept).await.unwrap();
+    assert_eq!(h.iter().find(|h| h.space == s2).unwrap().expires_ms, Some(NOW_MS + 3 * day));
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3, 5]);
+
+    // Released, then committed again: the new retention.
+    assert!(store.blob_release(t, s, kept, NOW_MS, NOW_MS + 30 * day, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS + 1, Some(NOW_MS + 7 * day), vec![]).await.unwrap());
+    let h = store.blob_holders(t, kept).await.unwrap();
+    let h = h.iter().find(|h| h.space == s).unwrap();
+    assert_eq!((h.released_ms, h.expires_ms), (None, Some(NOW_MS + 7 * day)));
+    // The release's later collection time stands: the hold's expiry is looked at then.
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 7 * day, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 30 * day, 1, 1000).await.unwrap()), vec![kept]);
 }
 
 /// Device keys: the identity is pinned at the first device, keys don't change, revoked devices stay out.
@@ -694,6 +1112,487 @@ pub async fn devices_register_and_revoke<S: SyncStore>(store: &S) {
     assert_eq!(store.identities_page(t, Some(first[1]), 2).await.unwrap(), others[2..]);
     assert_eq!(store.identities_page(t, Some(others[2]), 2).await.unwrap(), vec![]);
     assert_eq!(store.identities_page(TenantId::new_random(), None, 10).await.unwrap(), vec![], "per tenant");
+}
+
+/// Push targets: kept per device and id, replaced in place, capped per device, and gone with the device or account.
+pub async fn push_targets_per_device<S: SyncStore>(store: &S) {
+    use crate::PushTarget;
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let (d1, d2) = (DeviceId::new_random(), DeviceId::new_random());
+    for d in [d1, d2] {
+        let r = store.device_register(t, a, [1; 32], d, [d.as_bytes()[0]; 32], vec![], NOW_MS, vec![]).await.unwrap();
+        assert_eq!(r, crate::DeviceRegistration::Registered);
+    }
+    let target = |device, id: &str, token: &str| PushTarget {
+        device,
+        id: id.into(),
+        platform: "apns".into(),
+        token: token.into(),
+        topic: Some("app.example".into()),
+        kind: "device".into(),
+        updated_ms: NOW_MS,
+    };
+    assert_eq!(store.push_targets(t, a).await.unwrap(), vec![]);
+    assert!(store.push_target_put(t, a, &target(d1, "app", "tok-1"), 2).await.unwrap());
+    assert!(store.push_target_put(t, a, &target(d1, "live", "tok-2"), 2).await.unwrap());
+    assert!(!store.push_target_put(t, a, &target(d1, "third", "tok-3"), 2).await.unwrap(), "capped per device");
+    let replaced =
+        PushTarget { platform: "fcm".into(), topic: None, updated_ms: NOW_MS + 1, ..target(d1, "app", "tok-9") };
+    assert!(store.push_target_put(t, a, &replaced, 2).await.unwrap(), "an existing id is replaced, even when full");
+    let webpush =
+        PushTarget { platform: "webpush".into(), token: "{\"endpoint\":\"x\"}".repeat(100), ..target(d2, "app", "") };
+    assert!(store.push_target_put(t, a, &webpush, 2).await.unwrap(), "the cap is per device; long tokens fit");
+
+    let mut listed = store.push_targets(t, a).await.unwrap();
+    listed.sort_by(|x, y| (x.device, &x.id).cmp(&(y.device, &y.id)));
+    let mut want = vec![replaced.clone(), target(d1, "live", "tok-2"), webpush.clone()];
+    want.sort_by(|x, y| (x.device, &x.id).cmp(&(y.device, &y.id)));
+    assert_eq!(listed, want);
+    assert_eq!(store.push_targets(TenantId::new_random(), a).await.unwrap(), vec![], "per tenant");
+    assert_eq!(store.push_targets(t, AccountId::new_random()).await.unwrap(), vec![], "per account");
+    assert!(!format!("{replaced:?}").contains("tok-9"), "Debug leaves the token out");
+
+    assert!(store.push_target_delete(t, a, d1, "live").await.unwrap());
+    assert!(!store.push_target_delete(t, a, d1, "live").await.unwrap());
+    assert!(!store.push_target_delete(t, a, d2, "app-other").await.unwrap());
+    // Revoking a device drops its targets; erasing the account drops the rest.
+    assert!(store.device_revoke(t, a, d1, NOW_MS, vec![]).await.unwrap());
+    let left: Vec<DeviceId> = store.push_targets(t, a).await.unwrap().iter().map(|p| p.device).collect();
+    assert_eq!(left, vec![d2]);
+    assert!(store.account_erase(t, a, String::new(), false, vec![]).await.unwrap());
+    assert_eq!(store.push_targets(t, a).await.unwrap(), vec![]);
+}
+
+/// Notifications: queued, leased by one worker at a time, due again after their lease, retried with what is left,
+/// and finished.
+pub async fn notify_jobs_lease_once<S: SyncStore>(store: Arc<S>) {
+    let t = TenantId::new_random();
+    let mine =
+        |jobs: Vec<crate::NotifyJob>| -> Vec<crate::NotifyJob> { jobs.into_iter().filter(|j| j.tenant == t).collect() };
+    // Far in the future, so jobs other cases left behind are long due and leased first; take them out of the way.
+    let now = NOW_MS + 10_000_000;
+    while !store.notify_lease(now, 1, 1000).await.unwrap().is_empty() {}
+    let mut ids = Vec::new();
+    for i in 0..12u8 {
+        ids.push(store.notify_enqueue(t, vec![i], now).await.unwrap());
+    }
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "ids are unique");
+
+    // Concurrent leases never hand out one job twice; together they take all twelve.
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move { store.notify_lease(now, 60_000, 3).await.unwrap() })
+        })
+        .collect();
+    let mut leased = Vec::new();
+    for task in tasks {
+        leased.extend(mine(task.await.unwrap()));
+    }
+    let mut got: Vec<u64> = leased.iter().map(|j| j.id).collect();
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got.len(), leased.len(), "no job twice");
+    let rest = mine(store.notify_lease(now, 60_000, 100).await.unwrap());
+    assert_eq!(leased.len() + rest.len(), 12, "every job, once");
+    assert!(leased.iter().chain(&rest).all(|j| j.attempts == 1 && j.created_ms == now && j.payload.len() == 1));
+    assert_eq!(mine(store.notify_lease(now + 59_999, 60_000, 100).await.unwrap()), vec![], "held for the lease");
+
+    // Finished jobs go; a retried one comes back when due, with its new payload and attempts counted.
+    let (first, second) = (ids[0], ids[1]);
+    for &id in &ids[2..] {
+        assert!(store.notify_finish(id, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+    }
+    assert!(!store.notify_finish(ids[2], TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap(), "already gone");
+    assert!(store.notify_finish(second, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+    assert!(store.notify_retry(first, now + 5_000, vec![9, 9], TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+    assert!(
+        !store.notify_retry(second, now, vec![], TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap(),
+        "gone jobs aren't retried"
+    );
+    assert_eq!(mine(store.notify_lease(now + 4_999, 60_000, 100).await.unwrap()), vec![]);
+    let again = mine(store.notify_lease(now + 5_000, 60_000, 100).await.unwrap());
+    assert_eq!(again.len(), 1);
+    assert_eq!((again[0].id, again[0].attempts, again[0].payload.clone()), (first, 2, vec![9, 9]));
+    assert!(store.notify_finish(first, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+}
+
+/// A notification's events (what became of it) are written with its finish or retry, carrying its space's head,
+/// and only when the job was there: a second finish, or a retry of a finished job, writes none.
+pub async fn notify_events_commit_with_the_job<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let f = feed("notify");
+    let head = store.space(t, s).await.unwrap().unwrap().seq;
+    let job = store.notify_enqueue(t, vec![1], NOW_MS).await.unwrap();
+    assert!(store.notify_retry(job, NOW_MS + 5_000, vec![2], t, s, vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(store.notify_finish(job, t, s, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(!store.notify_finish(job, t, s, vec![ev(&f, None, 3)]).await.unwrap(), "already finished");
+    assert!(!store.notify_retry(job, NOW_MS, vec![], t, s, vec![ev(&f, None, 4)]).await.unwrap(), "gone");
+    let all = pending(store, &f).await;
+    assert_eq!(payloads(&all), vec![1, 2]);
+    assert!(all.iter().all(|e| (e.tenant, e.space, e.seq) == (t, s, head)));
+}
+
+/// The notify backlog counts queued notifications and armed timers across tenants, with the oldest queued and the
+/// earliest due; finished and cancelled ones leave it. Other cases leave rows behind, so this one counts from what
+/// was there and stamps its own rows earlier than any other case does.
+pub async fn notify_stats_count_the_backlog<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let before = store.notify_stats().await.unwrap();
+    let job = store.notify_enqueue(t, vec![1], 7).await.unwrap();
+    let timer = ScheduledNotify {
+        tenant: t,
+        account: a,
+        name: "stats".into(),
+        space: s,
+        due_ms: 9,
+        silence_ms: 0,
+        generation: 0,
+        created_ms: 5,
+        payload: vec![2],
+        channel: None,
+        heard_ms: 0,
+    };
+    assert!(store.scheduled_put(&timer, 16).await.unwrap());
+    let during = store.notify_stats().await.unwrap();
+    assert_eq!(
+        (during.jobs, during.oldest_job_ms, during.next_job_ms),
+        (before.jobs + 1, Some(7), Some(7)),
+        "{during:?}"
+    );
+    assert_eq!((during.timers, during.next_timer_ms), (before.timers + 1, Some(9)), "{during:?}");
+    assert!(store.notify_finish(job, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+    assert!(store.scheduled_cancel(t, a, "stats").await.unwrap());
+    assert_eq!(store.notify_stats().await.unwrap(), before);
+}
+
+/// Scheduled notifications: armed per account under a cap, re-armed and extended with a new generation, leased
+/// once when due, fired at most once and never past an extend that raced the lease (firing queues the
+/// notification in the same transaction), cancelled, and removed with their space or their account.
+pub async fn scheduled_notify_fires_once<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let (doomed, kept) = (new_space(SpaceMode::Readable, vec![]), new_space(SpaceMode::Readable, vec![]));
+    let (s, k) = (doomed.id, kept.id);
+    store.create_space(t, doomed).await.unwrap();
+    store.create_space(t, kept).await.unwrap();
+    let now = NOW_MS + 20_000_000;
+    // Timers other cases (or runs) left behind are long due: lease them past everything below.
+    while !store.scheduled_lease(now + 1_000_000, 1, 1000).await.unwrap().is_empty() {}
+    let mine = |v: Vec<ScheduledNotify>| -> Vec<ScheduledNotify> { v.into_iter().filter(|x| x.tenant == t).collect() };
+    let timer = |account: AccountId, name: &str, space: SpaceId, due_ms: i64| ScheduledNotify {
+        tenant: t,
+        account,
+        name: name.into(),
+        space,
+        due_ms,
+        silence_ms: 0,
+        generation: 0,
+        created_ms: now,
+        payload: vec![1, 2],
+        channel: None,
+        heard_ms: 0,
+    };
+
+    // At most three per account; re-arming one isn't one more.
+    for name in ["a", "b", "c"] {
+        assert!(store.scheduled_put(&timer(a, name, s, now + 1_000), 3).await.unwrap());
+    }
+    assert!(!store.scheduled_put(&timer(a, "d", s, now + 1_000), 3).await.unwrap(), "past the cap");
+    assert_eq!(store.scheduled_get(t, a, "d").await.unwrap(), None);
+    assert!(store.scheduled_put(&timer(b, "a", k, now + 1_000), 3).await.unwrap(), "the cap is per account");
+    let rearmed = ScheduledNotify {
+        space: k,
+        silence_ms: 30_000,
+        created_ms: now + 1,
+        payload: vec![3],
+        ..timer(a, "a", k, now + 100_000)
+    };
+    assert!(store.scheduled_put(&rearmed, 3).await.unwrap(), "re-arming replaces");
+    let got = store.scheduled_get(t, a, "a").await.unwrap().unwrap();
+    assert_eq!(
+        (got.space, got.due_ms, got.silence_ms, got.generation, got.created_ms, got.payload),
+        (k, now + 100_000, 30_000, 2, now, vec![3]),
+        "the first arming's time stays; the generation goes up"
+    );
+    let names = |v: Vec<ScheduledNotify>| v.into_iter().map(|x| x.name).collect::<Vec<_>>();
+    assert_eq!(names(store.scheduled_list(t, a).await.unwrap()), ["a", "b", "c"]);
+    assert_eq!(names(store.scheduled_list(t, b).await.unwrap()), ["a"]);
+    assert_eq!(store.scheduled_get(t, b, "b").await.unwrap(), None, "names are per account");
+
+    // Leased once when due, and held for the lease.
+    assert_eq!(mine(store.scheduled_lease(now + 999, 60_000, 100).await.unwrap()), vec![], "not due yet");
+    let leased = mine(store.scheduled_lease(now + 1_000, 60_000, 100).await.unwrap());
+    let mut got: Vec<_> = leased.iter().map(|x| (x.account == a, x.name.as_str(), x.due_ms, x.generation)).collect();
+    got.sort_unstable();
+    assert_eq!(got, [(false, "a", now + 61_000, 1), (true, "b", now + 61_000, 1), (true, "c", now + 61_000, 1)]);
+    assert_eq!(mine(store.scheduled_lease(now + 60_999, 60_000, 100).await.unwrap()), vec![], "held for the lease");
+
+    // An extend after the lease wins over the firing it raced.
+    assert!(!store.scheduled_extend(t, a, "b", 2, now + 90_000).await.unwrap(), "not the generation read");
+    assert!(store.scheduled_extend(t, a, "b", 1, now + 90_000).await.unwrap());
+    assert!(!store.scheduled_fire(t, a, "b", 1, Some(vec![7]), now + 1_000).await.unwrap(), "extended since");
+    let b_timer = store.scheduled_get(t, a, "b").await.unwrap().unwrap();
+    assert_eq!((b_timer.due_ms, b_timer.generation), (now + 90_000, 2));
+    // Firing removes it and queues its notification together, once; a fired one can't be extended.
+    assert!(store.scheduled_fire(t, a, "c", 1, Some(vec![8, 8]), now + 1_000).await.unwrap());
+    assert!(!store.scheduled_fire(t, a, "c", 1, Some(vec![8, 8]), now + 1_000).await.unwrap(), "only once");
+    assert_eq!(store.scheduled_get(t, a, "c").await.unwrap(), None);
+    assert!(!store.scheduled_extend(t, a, "c", 1, now + 2_000).await.unwrap(), "already fired");
+    // Dropped without a notification.
+    assert!(store.scheduled_fire(t, b, "a", 1, None, now + 1_000).await.unwrap());
+    let jobs: Vec<_> =
+        store.notify_lease(now + 1_000, 60_000, 1000).await.unwrap().into_iter().filter(|j| j.tenant == t).collect();
+    assert_eq!(jobs.iter().map(|j| (j.payload.clone(), j.created_ms)).collect::<Vec<_>>(), [(vec![8, 8], now + 1_000)]);
+    assert!(store.notify_finish(jobs[0].id, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
+
+    // Cancelled once.
+    assert!(store.scheduled_put(&timer(a, "c", k, now + 1_000), 3).await.unwrap());
+    assert!(store.scheduled_cancel(t, a, "c").await.unwrap());
+    assert!(!store.scheduled_cancel(t, a, "c").await.unwrap(), "already cancelled");
+    assert!(!store.scheduled_extend(t, a, "c", 1, now).await.unwrap());
+
+    // Deleting a space takes its timers; erasing an account takes the rest of its own.
+    assert!(store.scheduled_put(&timer(b, "kept", k, now + 1_000), 3).await.unwrap());
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(names(store.scheduled_list(t, a).await.unwrap()), ["a"], "b was in the deleted space");
+    store.account_erase(t, a, "scheduled".into(), true, vec![]).await.unwrap();
+    assert_eq!(store.scheduled_list(t, a).await.unwrap(), vec![]);
+    assert_eq!(names(store.scheduled_list(t, b).await.unwrap()), ["kept"]);
+}
+
+/// Silence timers that name a channel: a message heard there raises the heard time of the account's timers on
+/// that space and channel (never lowers it, never touches the due time or the generation) and answers with the
+/// shortest silence among them; other accounts, channels and spaces, and timers without a channel, are left alone.
+/// A timer heard within its silence of now doesn't fire; re-arming sets the channel and heard time anew.
+pub async fn scheduled_notify_hears_its_channel<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let (one, two) = (new_space(SpaceMode::Readable, vec![]), new_space(SpaceMode::Private, vec![]));
+    let (s, k) = (one.id, two.id);
+    store.create_space(t, one).await.unwrap();
+    store.create_space(t, two).await.unwrap();
+    // Far ahead of the other cases' times, so no lease of theirs takes these.
+    let now = NOW_MS + 90_000_000_000;
+    let timer = |name: &str, space: SpaceId, silence_ms: i64, channel: Option<&str>| ScheduledNotify {
+        tenant: t,
+        account: a,
+        name: name.into(),
+        space,
+        due_ms: now + silence_ms.max(1),
+        silence_ms,
+        generation: 0,
+        created_ms: now,
+        payload: vec![1],
+        channel: channel.map(str::to_owned),
+        heard_ms: 0,
+    };
+    for x in [
+        timer("ride", s, 60_000, Some("location")),
+        timer("short", s, 30_000, Some("location")),
+        timer("elsewhere", k, 90_000, Some("location")),
+        timer("plain", s, 60_000, None),
+        timer("at", s, 0, None),
+    ] {
+        assert!(store.scheduled_put(&x, 16).await.unwrap());
+    }
+    let ride = store.scheduled_get(t, a, "ride").await.unwrap().unwrap();
+    assert_eq!((ride.channel.as_deref(), ride.heard_ms), (Some("location"), 0));
+
+    assert_eq!(store.scheduled_heard(t, a, s, "location", now + 5).await.unwrap(), Some(30_000), "the shortest");
+    let heard = |name: &'static str| async move {
+        let x = store.scheduled_get(t, a, name).await.unwrap().unwrap();
+        (x.heard_ms, x.due_ms, x.generation)
+    };
+    assert_eq!(heard("ride").await, (now + 5, now + 60_000, ride.generation), "due and generation stay");
+    assert_eq!(heard("short").await.0, now + 5);
+    assert_eq!(store.scheduled_heard(t, a, s, "location", now + 1).await.unwrap(), Some(30_000), "late, still there");
+    assert_eq!(heard("ride").await.0, now + 5, "never lowered");
+    assert_eq!(store.scheduled_heard(t, a, s, "typing", now + 9).await.unwrap(), None, "another channel");
+    assert_eq!(store.scheduled_heard(t, b, s, "location", now + 9).await.unwrap(), None, "another account");
+    assert_eq!(store.scheduled_heard(t, a, k, "location", now + 7).await.unwrap(), Some(90_000));
+    assert_eq!((heard("ride").await.0, heard("elsewhere").await.0, heard("plain").await.0), (now + 5, now + 7, 0));
+
+    // Due, but heard within its silence: it doesn't fire; once the silence has passed since, it does.
+    assert!(!store.scheduled_fire(t, a, "ride", ride.generation, None, now + 60_004).await.unwrap(), "heard since");
+    assert!(store.scheduled_get(t, a, "ride").await.unwrap().is_some());
+    assert!(store.scheduled_fire(t, a, "ride", ride.generation, None, now + 60_005).await.unwrap());
+    let plain = store.scheduled_get(t, a, "plain").await.unwrap().unwrap();
+    assert!(store.scheduled_fire(t, a, "plain", plain.generation, None, now + 60_000).await.unwrap(), "no channel");
+
+    // Re-arming sets the channel and heard time it is given.
+    assert!(store.scheduled_put(&timer("short", s, 30_000, None), 16).await.unwrap());
+    let short = store.scheduled_get(t, a, "short").await.unwrap().unwrap();
+    assert_eq!((short.channel, short.heard_ms), (None, 0));
+    assert_eq!(store.scheduled_heard(t, a, s, "location", now + 20).await.unwrap(), None, "none left there");
+    for name in ["short", "elsewhere", "at"] {
+        assert!(store.scheduled_cancel(t, a, name).await.unwrap());
+    }
+}
+
+/// Racing arms of an account that has no timers yet never pass its cap (a backend may refuse some as a retry).
+pub async fn scheduled_notify_cap_holds_under_races<S: SyncStore>(store: Arc<S>) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let timer = ScheduledNotify {
+                    tenant: t,
+                    account: a,
+                    name: format!("race-{i}"),
+                    space: s,
+                    due_ms: NOW_MS + 3_600_000,
+                    silence_ms: 0,
+                    generation: 0,
+                    created_ms: NOW_MS,
+                    payload: vec![i],
+                    channel: None,
+                    heard_ms: 0,
+                };
+                store.scheduled_put(&timer, 3).await
+            })
+        })
+        .collect();
+    let mut stored = 0;
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(true) => stored += 1,
+            Ok(false) => {}
+            Err(e) => assert_eq!(e.kind(), ErrorKind::Retry, "{e}"),
+        }
+    }
+    let armed = store.scheduled_list(t, a).await.unwrap().len();
+    assert_eq!(armed, stored);
+    assert!(armed <= 3, "{armed} armed past a cap of 3");
+}
+
+/// Two writes racing for the same rows both commit: a backend runs the one that lost a deadlock again, instead of
+/// refusing it as a retry.
+///
+/// On MySQL, two timers put at once for an account with none yet lock the same gap and its insert position in
+/// opposite orders and deadlock, and two sign-ins in one tenant at once (each sweeping expired sessions, then
+/// adding its own) can too. Postgres serialises the first with a lock, and SQLite has one writer, so there they
+/// never conflict; the check still holds. [`deadlock_loser_runs_again`] provokes a deadlock for certain.
+pub async fn lock_conflicts_are_run_again<S: SyncStore>(store: Arc<S>) {
+    for round in 0..16u8 {
+        let (t, a) = (TenantId::new_random(), AccountId::new_random());
+        let space = new_space(SpaceMode::Readable, vec![]);
+        let s = space.id;
+        store.create_space(t, space).await.unwrap();
+        let put = |name: &str| {
+            let store = store.clone();
+            let timer = ScheduledNotify {
+                tenant: t,
+                account: a,
+                name: name.into(),
+                space: s,
+                due_ms: NOW_MS + 3_600_000,
+                silence_ms: 0,
+                generation: 0,
+                created_ms: NOW_MS,
+                payload: vec![round],
+                channel: None,
+                heard_ms: 0,
+            };
+            tokio::spawn(async move { store.scheduled_put(&timer, 10).await })
+        };
+        let (one, two) = (put("one"), put("two"));
+        assert!(one.await.unwrap().unwrap(), "round {round}");
+        assert!(two.await.unwrap().unwrap(), "round {round}");
+        assert_eq!(store.scheduled_list(t, a).await.unwrap().len(), 2, "round {round}");
+
+        let sign_in = |h: u8| {
+            let store = store.clone();
+            let session = NewSession {
+                hash: [h; 32],
+                family: [h; 16],
+                account: a,
+                device: None,
+                expires_at_ms: NOW_MS as u64 + 60_000,
+            };
+            tokio::spawn(async move { store.session_create(t, session, NOW_MS as u64).await })
+        };
+        let (one, two) = (sign_in(1), sign_in(2));
+        one.await.unwrap().unwrap();
+        two.await.unwrap().unwrap();
+    }
+}
+
+/// The other side of [`deadlock_loser_runs_again`]: one transaction on the backend's own connection, outside the
+/// store, that takes the locks a store write takes in the opposite order.
+pub trait LockHolder: Send {
+    /// Opens a transaction and takes the lock on account `a`'s totals that every write to them takes, then writes
+    /// enough else in it (rows of other accounts of `t`) that a backend choosing which side of a deadlock to roll
+    /// back by the work done picks the store's.
+    fn lock_account(&mut self, t: TenantId, a: AccountId) -> impl Future<Output = ()> + Send;
+
+    /// Whether another transaction waits for a lock this one holds.
+    fn blocks_another(&mut self) -> impl Future<Output = bool> + Send;
+
+    /// Locks space `s`'s row, waiting until the transaction holding it ends, then commits. An error if this
+    /// transaction was the one rolled back.
+    fn lock_space_and_commit(&mut self, t: TenantId, s: SpaceId) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+/// The store's re-runs, by operation, as [`deadlock_loser_runs_again`] sees them.
+struct Reruns(std::sync::Mutex<Vec<&'static str>>);
+
+impl crate::RetryObserver for Reruns {
+    fn retried(&self, op: &'static str) {
+        self.0.lock().unwrap().push(op);
+    }
+
+    fn exhausted(&self, _: &'static str) {}
+}
+
+impl Reruns {
+    fn of(&self, op: &str) -> usize {
+        self.0.lock().unwrap().iter().filter(|o| **o == op).count()
+    }
+}
+
+static RERUNS: Reruns = Reruns(std::sync::Mutex::new(Vec::new()));
+static WATCH: std::sync::Once = std::sync::Once::new();
+
+/// A real deadlock between a store write and another transaction on the same rows: the store's write, rolled back,
+/// runs again and commits, and so does the other.
+///
+/// Moving a space to an account locks the space's row, then the account's totals. `holder` locks the totals first;
+/// once the move waits for them, `holder` asks for the space's row, closing the circle. MySQL rolls back the side
+/// that did less work, Postgres the side that waited first (when its `deadlock_timeout` runs out): the store's
+/// either way. The test process must not install another [`RetryObserver`](crate::RetryObserver).
+///
+/// SQLite runs one write at a time, so its transactions never deadlock; it doesn't run this check.
+pub async fn deadlock_loser_runs_again<S: SyncStore + 'static, H: LockHolder>(store: Arc<S>, mut holder: H) {
+    WATCH.call_once(|| assert!(crate::set_retry_observer(&RERUNS), "the test process has another retry observer"));
+    let (t, s) = fresh(&*store).await;
+    let a = AccountId::new_random();
+    let before = RERUNS.of("set_space_account");
+    holder.lock_account(t, a).await;
+    let mover = {
+        let store = store.clone();
+        tokio::spawn(async move { store.set_space_account(t, s, Some(a)).await })
+    };
+    let mut polls = 0;
+    while !holder.blocks_another().await {
+        polls += 1;
+        assert!(polls < 1_000, "the move never waited for the account's totals");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    holder.lock_space_and_commit(t, s).await.expect("the store's write is the one rolled back");
+    assert_eq!(mover.await.unwrap().unwrap(), None, "the move commits after running again");
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().account, Some(a));
+    assert!(RERUNS.of("set_space_account") > before, "the move lost the deadlock and ran again");
 }
 
 /// Windows: published per stream and key, versioned, and their records readable without the write lock.
@@ -802,6 +1701,132 @@ pub async fn recovery_capped_races<S: SyncStore>(store: Arc<S>) {
     assert!(left.len() <= 4 && left.iter().filter(|(m, _)| *m == first).count() <= 1);
 }
 
+/// A re-pin moves the account to its new identity only from the pinned one: the card is replaced, every recovery
+/// envelope goes, devices it doesn't keep are revoked (their sessions end, their events written), and the change is
+/// recorded in order.
+pub async fn identity_repin_moves_the_account<S: SyncStore>(store: &S) {
+    use crate::{IdentityRepin, NewIdentity, StoredIdentityChange};
+    let f = feed("repin");
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let (kept, lost, me) = (DeviceId::new_random(), DeviceId::new_random(), DeviceId::new_random());
+    let (old, new, newer) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let repin = |from: [u8; 32], to: [u8; 32], keep: Vec<DeviceId>, at: i64| NewIdentity {
+        old: from,
+        new: to,
+        card: vec![to[0]],
+        statement: vec![9, to[0]],
+        signed: true,
+        keep,
+        now_ms: at,
+        events: vec![(lost, vec![ev(&f, None, 1)]), (kept, vec![ev(&f, None, 2)])],
+    };
+    assert_eq!(
+        store.identity_repin(t, a, repin(old, new, vec![me], NOW_MS)).await.unwrap(),
+        IdentityRepin::NotPinned,
+        "no pinned identity yet"
+    );
+    for (d, k) in [(me, 1u8), (kept, 2), (lost, 3)] {
+        store.device_register(t, a, old, d, [k; 32], vec![k], NOW_MS, vec![]).await.unwrap();
+    }
+    assert!(store.account_card_set(t, a, old, vec![1]).await.unwrap());
+    assert!(store.recovery_set(t, a, old, "code", vec![1]).await.unwrap());
+    assert!(store.recovery_set(t, a, old, "account-box", vec![2]).await.unwrap());
+    let now = NOW_MS.unsigned_abs();
+    for (h, d) in [(1u8, lost), (2, kept)] {
+        let session =
+            NewSession { hash: [h; 32], family: [h; 16], account: a, device: Some(d), expires_at_ms: now + 60_000 };
+        store.session_create(t, session, now).await.unwrap();
+    }
+    assert_eq!(
+        store.identity_repin(t, a, repin(newer, new, vec![me], NOW_MS)).await.unwrap(),
+        IdentityRepin::NotPinned,
+        "from another identity than the pinned one"
+    );
+    assert_eq!(store.recovery(t, a, "code").await.unwrap(), Some(vec![1]), "nothing changed");
+
+    let done = store.identity_repin(t, a, repin(old, new, vec![me, kept], NOW_MS + 1)).await.unwrap();
+    assert_eq!(done, IdentityRepin::Repinned { revoked: vec![lost] });
+    assert_eq!(store.account_by_identity(t, new).await.unwrap(), Some(a));
+    assert_eq!(store.account_by_identity(t, old).await.unwrap(), Some(a), "an earlier identity still names it");
+    assert_eq!(store.account_by_identity(t, newer).await.unwrap(), None);
+    assert_eq!(store.account_identity(t, a).await.unwrap(), Some(new));
+    assert_eq!(store.account_card(t, a).await.unwrap(), Some(vec![2]));
+    assert_eq!(store.recovery(t, a, "code").await.unwrap(), None, "it sealed the old root key");
+    assert_eq!(store.recovery(t, a, "account-box").await.unwrap(), None);
+    assert_eq!(store.device_key(t, a, lost).await.unwrap(), None, "revoked");
+    assert_eq!(store.device_key(t, a, kept).await.unwrap(), Some([2; 32]), "kept");
+    assert_eq!(
+        store.session_rotate(t, [1; 32], [7; 32], now + 60_000, now, 0).await.unwrap(),
+        SessionRotation::Unknown
+    );
+    assert!(matches!(
+        store.session_rotate(t, [2; 32], [8; 32], now + 60_000, now, 0).await.unwrap(),
+        SessionRotation::Rotated { .. }
+    ));
+    assert_eq!(payloads(&pending(store, &f).await), vec![1], "only the revoked device's events");
+    // Devices register under the new identity only.
+    assert_eq!(
+        store.device_register(t, a, old, DeviceId::new_random(), [5; 32], vec![5], NOW_MS, vec![]).await.unwrap(),
+        crate::DeviceRegistration::OtherIdentity
+    );
+    assert_eq!(
+        store.device_register(t, a, new, kept, [2; 32], vec![22], NOW_MS, vec![]).await.unwrap(),
+        crate::DeviceRegistration::Registered,
+        "a kept device re-certifies itself"
+    );
+    assert!(!store.recovery_set(t, a, old, "code", vec![3]).await.unwrap());
+    assert!(store.recovery_set(t, a, new, "code", vec![3]).await.unwrap());
+
+    store.identity_repin(t, a, repin(new, newer, vec![me], NOW_MS + 2)).await.unwrap();
+    let change = |o: [u8; 32], n: [u8; 32], at: i64| StoredIdentityChange {
+        old: o,
+        new: n,
+        statement: vec![9, n[0]],
+        signed: true,
+        created_ms: at,
+    };
+    assert_eq!(
+        store.identity_changes(t, a).await.unwrap(),
+        vec![change(old, new, NOW_MS + 1), change(new, newer, NOW_MS + 2)],
+        "oldest first"
+    );
+    assert_eq!(store.identity_changes(TenantId::new_random(), a).await.unwrap(), vec![], "per tenant");
+    assert_eq!(store.identity_changes(t, AccountId::new_random()).await.unwrap(), vec![], "per account");
+    store.account_erase(t, a, "repin".into(), true, vec![]).await.unwrap();
+    assert_eq!(store.identity_changes(t, a).await.unwrap(), vec![], "erased with the account");
+}
+
+/// Of two re-pins racing from the same identity, exactly one wins.
+pub async fn identity_repin_races<S: SyncStore>(store: Arc<S>) {
+    use crate::{IdentityRepin, NewIdentity};
+    let (t, a, d) = (TenantId::new_random(), AccountId::new_random(), DeviceId::new_random());
+    store.device_register(t, a, [1; 32], d, [1; 32], vec![1], NOW_MS, vec![]).await.unwrap();
+    let tasks: Vec<_> = (2..8u8)
+        .map(|i| {
+            let store = store.clone();
+            let repin = NewIdentity {
+                old: [1; 32],
+                new: [i; 32],
+                card: vec![i],
+                statement: vec![i],
+                signed: true,
+                keep: vec![d],
+                now_ms: NOW_MS,
+                events: vec![],
+            };
+            tokio::spawn(async move { store.identity_repin(t, a, repin).await.unwrap() })
+        })
+        .collect();
+    let mut won = 0;
+    for task in tasks {
+        if matches!(task.await.unwrap(), IdentityRepin::Repinned { .. }) {
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1);
+    assert_eq!(store.identity_changes(t, a).await.unwrap().len(), 1);
+}
+
 /// Refresh tokens rotate once; a reused one ends its family; sign-out ends it too; expired ones are unknown.
 pub async fn sessions_rotate_and_end<S: SyncStore>(store: &S) {
     let (t, a, d) = (TenantId::new_random(), AccountId::new_random(), DeviceId::new_random());
@@ -902,7 +1927,9 @@ pub async fn account_cards<S: SyncStore>(store: &S) {
     let id = [3u8; 32];
     assert!(!store.account_card_set(t, a, id, vec![1]).await.unwrap(), "no pinned identity yet");
     assert_eq!(store.account_by_identity(t, id).await.unwrap(), None);
+    assert_eq!(store.account_identity(t, a).await.unwrap(), None);
     store.device_register(t, a, id, DeviceId::new_random(), [4; 32], vec![1], NOW_MS, vec![]).await.unwrap();
+    assert_eq!(store.account_identity(t, a).await.unwrap(), Some(id));
     assert!(!store.account_card_set(t, a, [9; 32], vec![1]).await.unwrap(), "another identity");
     assert!(store.account_card_set(t, a, id, vec![1]).await.unwrap());
     assert!(store.account_card_set(t, a, id, vec![2]).await.unwrap(), "replaced");
@@ -927,7 +1954,7 @@ fn key_event(kind: KeyEventKind, index: Option<u64>, to: Option<AccountId>, from
 /// Key events: their own gap-free seq per space, membership indexes taken once, members applied with them,
 /// wrapped keys only for their account, pages that say how far they read.
 pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
-    use KeyEventKind::{Device, Epoch, Member as M};
+    use KeyEventKind::{Device, Epoch, Member as M, Policy};
     let t = TenantId::new_random();
     let (alice, bob, carol) = (AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
     let ns = new_space(SpaceMode::Private, vec![Member { account: alice, role: 1, state: MemberState::Active }]);
@@ -946,6 +1973,7 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
         ],
         members: vec![Member { account: bob, role: 2, state: MemberState::Active }],
         outbox: vec![],
+        ..KeyBatch::default()
     };
     assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended(vec![Seq(1), Seq(2), Seq(3), Seq(4)]));
     assert_eq!(store.membership(t, s, bob).await.unwrap().map(|m| m.role), Some(2));
@@ -955,6 +1983,7 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
         events: vec![key_event(Device, None, None, bob, 5), key_event(M, Some(1), None, alice, 6)],
         members: vec![Member { account: carol, role: 2, state: MemberState::Active }],
         outbox: vec![],
+        ..KeyBatch::default()
     };
     assert_eq!(store.key_append(t, s, clash).await.unwrap(), KeyAppend::IndexTaken);
     assert_eq!(store.membership(t, s, carol).await.unwrap(), None);
@@ -980,6 +2009,42 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!((none.events.len(), none.upto), (0, Seq(9)));
     let other = store.key_events_after(TenantId::new_random(), s, alice, Seq::ZERO, 10).await.unwrap();
     assert!(other.events.is_empty(), "per tenant");
+
+    // Rules policies (design §7.3): the last one of the space, and the last one of an epoch.
+    assert_eq!(store.key_event_last(t, s, Policy, None).await.unwrap(), None);
+    let policies = KeyBatch {
+        events: vec![
+            key_event(Policy, None, None, alice, 8),
+            key_event(Policy, None, None, alice, 9),
+            key_event(Policy, None, None, alice, 8),
+            key_event(Device, None, None, alice, 9),
+        ],
+        ..KeyBatch::default()
+    };
+    store.key_append(t, s, policies).await.unwrap();
+    let last = |e: Option<crate::StoredKeyEvent>| e.map(|e| (e.seq.0, e.kind, e.epoch, e.payload));
+    assert_eq!(last(store.key_event_last(t, s, Policy, None).await.unwrap()), Some((8, Policy, 8, vec![8; 3])));
+    assert_eq!(last(store.key_event_last(t, s, Policy, Some(9)).await.unwrap()), Some((7, Policy, 9, vec![9; 3])));
+    assert_eq!(store.key_event_last(t, s, Policy, Some(3)).await.unwrap(), None, "no policy of that epoch");
+    assert_eq!(last(store.key_event_last(t, s, Device, None).await.unwrap()).map(|l| l.0), Some(9));
+    assert_eq!(store.key_event_last(TenantId::new_random(), s, Policy, None).await.unwrap(), None, "per tenant");
+
+    // A policy checked against the newest stored one goes in only while that is still the newest: two admins racing
+    // with the same number get one in.
+    let racing = |after| KeyBatch {
+        events: vec![key_event(Policy, None, None, alice, 9)],
+        policy_after: Some(after),
+        ..KeyBatch::default()
+    };
+    assert_eq!(store.key_append(t, s, racing(Seq::ZERO)).await.unwrap(), KeyAppend::IndexTaken, "one is stored");
+    assert_eq!(store.key_append(t, s, racing(Seq(7))).await.unwrap(), KeyAppend::IndexTaken, "not the newest");
+    assert_eq!(store.key_append(t, s, racing(Seq(8))).await.unwrap(), KeyAppend::Appended(vec![Seq(10)]));
+    assert_eq!(store.key_append(t, s, racing(Seq(8))).await.unwrap(), KeyAppend::IndexTaken, "the other lost");
+    assert_eq!(store.key_head(t, s).await.unwrap(), Seq(10));
+    let fresh = new_space(SpaceMode::Private, vec![Member { account: alice, role: 1, state: MemberState::Active }]);
+    let s2 = fresh.id;
+    store.create_space(t, fresh).await.unwrap();
+    assert_eq!(store.key_append(t, s2, racing(Seq::ZERO)).await.unwrap(), KeyAppend::Appended(vec![Seq(1)]));
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.
@@ -1029,6 +2094,94 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     assert_eq!(p3.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[4..]);
     assert_eq!(p3.next, None);
     assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, 10).await.unwrap().records, vec![]);
+}
+
+/// Search rows (design §14.2 B6): written with a commit and taken out by one, matched when every word has any of
+/// its terms (as prefixes when it says so), in record id order, limited, kept apart by tenant, space and collection; a build
+/// writes only over rows no later than its own; marks per collection; forgetting a collection drops its rows; and a
+/// deleted space takes its rows with it.
+pub async fn search_rows_match_and_follow_writes<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    // Marks and forgetting are per collection across tenants: one of its own.
+    let coll = CollectionId(u32::from_le_bytes(t.as_bytes()[..4].try_into().unwrap()) | 1);
+    let mut recs: Vec<RecordId> = (0..5).map(|i| RecordId::new_v7(NOW_MS as u64 + i)).collect();
+    recs.sort_unstable();
+    let key = |i: usize| RecordKey { coll, rec: recs[i] };
+    let row = |i: usize, terms: Option<&str>| SearchUpsert { key: key(i), terms: terms.map(str::to_owned) };
+    let word = |any: &[&str], prefix: bool| SearchTerm { any: any.iter().map(|a| (*a).to_owned()).collect(), prefix };
+    let found = |ids: Vec<RecordId>| {
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "in record id order: {ids:?}");
+        ids
+    };
+    let d = DeviceId::new_random();
+    let batch = CommitBatch {
+        search: vec![
+            row(0, Some("wrtrip klktrip wrkathmandu klktmdu")),
+            row(1, Some("wru0915u093e kdktmdu wrvalley")),
+            row(2, Some("wrpokhara klpukr")),
+            row(3, Some("wrkathmandu wrkathmandu wrkathmandu klktmdu")),
+        ],
+        ..accepts(&[change(d, 1, vec![1])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+
+    let kathmandu = [word(&["wrkathmandu", "kdktmdu"], false)];
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[0], recs[1], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrkath"], true)], 10).await.unwrap()), [recs[0], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrkath"], false)], 10).await.unwrap()), []);
+    let both = [word(&["wrkathmandu"], false), word(&["wrtr", "kdtr"], true)];
+    assert_eq!(found(store.search(t, s, coll, &both, 10).await.unwrap()), [recs[0]], "every word");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 1).await.unwrap(), [recs[0]], "the limit, the first by id");
+    // Nothing for no word, or a term that isn't ASCII letters and digits (never put in a query).
+    assert_eq!(store.search(t, s, coll, &[], 10).await.unwrap(), Vec::<RecordId>::new());
+    for bad in ["wr kathmandu", "wr\"", "wrkath*", "wrकाठ", ""] {
+        assert_eq!(store.search(t, s, coll, &[word(&[bad], false)], 10).await.unwrap(), [], "{bad:?}");
+    }
+    // Apart by collection, space and tenant.
+    assert_eq!(store.search(t, s, CollectionId(coll.0 ^ 2), &kathmandu, 10).await.unwrap(), []);
+    let (t2, s2) = fresh(store).await;
+    assert_eq!(store.search(t, s2, coll, &kathmandu, 10).await.unwrap(), []);
+    assert_eq!(store.search(t2, s, coll, &kathmandu, 10).await.unwrap(), []);
+
+    // Commit 2 (head 2): record 0 is deleted, record 1 written over.
+    let batch =
+        CommitBatch { search: vec![row(0, None), row(1, Some("wrother"))], ..accepts(&[change(d, 2, vec![2])]) };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrother"], false)], 10).await.unwrap()), [recs[1]]);
+
+    // A build writes at the record's seq: over rows no later (3 at seq 1, a new 4), never over a later one (1).
+    let rows =
+        [(row(1, Some("wrkathmandu")), Seq(1)), (row(3, None), Seq(1)), (row(4, Some("wrkathmandu klktmdu")), Seq(2))];
+    store.search_index(t, s, &rows).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[4]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrother"], false)], 10).await.unwrap()), [recs[1]]);
+    // A space that is gone takes no rows.
+    store.search_index(t2, s, &[(row(2, Some("wrghost")), Seq(1))]).await.unwrap();
+    assert_eq!(store.search(t2, s, coll, &[word(&["wrghost"], false)], 10).await.unwrap(), []);
+
+    // Marks per collection; forgetting one drops its rows and its mark.
+    let (spec, newer) = (*ChangeId::new_random().as_bytes(), *ChangeId::new_random().as_bytes());
+    store.search_mark(coll, spec, NOW_MS).await.unwrap();
+    assert!(store.search_built().await.unwrap().contains(&(coll, spec)));
+    store.search_mark(coll, newer, NOW_MS).await.unwrap();
+    let built = store.search_built().await.unwrap();
+    assert!(built.contains(&(coll, newer)) && !built.contains(&(coll, spec)));
+    let other = CollectionId(coll.0 ^ 2);
+    let batch = CommitBatch {
+        search: vec![SearchUpsert { key: RecordKey { coll: other, rec: recs[0] }, terms: Some("wrkathmandu".into()) }],
+        ..accepts(&[change(d, 3, vec![3])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(store.search_forget(coll).await.unwrap(), 3, "rows 1, 2 and 4");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 10).await.unwrap(), []);
+    assert!(!store.search_built().await.unwrap().iter().any(|(c, _)| *c == coll));
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap().len(), 1, "other collections stay");
+
+    // A deleted space takes its rows.
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap(), []);
+    store.search_forget(other).await.unwrap();
 }
 
 /// Bucket rows are written with a commit, read in `(seq, record)` order from any position, filtered to what's in,
@@ -1224,12 +2377,14 @@ pub async fn outbox_events_commit_with_writes<S: SyncStore>(store: &S) {
         events: vec![key_event(KeyEventKind::Member, Some(0), None, alice, 1)],
         members: vec![Member { account: alice, role: 1, state: MemberState::Active }],
         outbox: vec![ev(&f, None, 7)],
+        ..KeyBatch::default()
     };
     store.key_append(t, s, batch).await.unwrap();
     let clash = KeyBatch {
         events: vec![key_event(KeyEventKind::Member, Some(0), None, alice, 2)],
         members: vec![],
         outbox: vec![ev(&f, None, 8)],
+        ..KeyBatch::default()
     };
     assert_eq!(store.key_append(t, s, clash).await.unwrap(), KeyAppend::IndexTaken);
     let keyed = pending(store, &f).await;
@@ -1254,6 +2409,117 @@ pub async fn outbox_device_events<S: SyncStore>(store: &S) {
     let events = pending(store, &f).await;
     assert_eq!(payloads(&events), vec![1, 5]);
     assert!(events.iter().all(|e| e.tenant == t && e.space == SpaceId::nil() && e.seq == Seq::ZERO));
+}
+
+/// Finished events queue again by pick: dead letters (all, or listed ones), a replay of delivered ones after a
+/// position, up to one, from a time, a page at a time, never another feed's; a replayed event goes before the later
+/// pending ones of its space. Dead letters are discarded, listed or all.
+pub async fn outbox_redo_and_discard<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let (f, g) = (feed("redo"), feed("redo-other"));
+    store.feed_put(&f, "{}", NOW_MS).await.unwrap();
+    store.feed_put(&g, "{}", NOW_MS).await.unwrap();
+    let d = DeviceId::new_random();
+    let at = |p: u8, ms: i64| NewOutboxEvent { at_ms: ms, ..ev(&f, Some(0), p) };
+    for (space, n, e) in [
+        (s, 1, vec![at(1, NOW_MS), ev(&g, Some(0), 9)]),
+        (s2, 1, vec![at(2, NOW_MS)]),
+        (s, 2, vec![at(3, NOW_MS + 100)]),
+        (s2, 2, vec![at(4, NOW_MS + 100)]),
+    ] {
+        let b = CommitBatch {
+            entries: vec![BatchEntry::Accept(change(d, n, vec![]))],
+            outbox: e,
+            ..CommitBatch::default()
+        };
+        commit(store, t, space, b).await.unwrap();
+    }
+    let all = pending(store, &f).await;
+    let pos: Vec<OutboxPos> = all.iter().map(|e| e.pos).collect();
+    let theirs = pending(store, &g).await[0].pos;
+    // Deliver everything, then 4 goes dead.
+    let fr = &f;
+    let deliver = |n: usize| async move {
+        let leased = store.outbox_lease(fr, NOW_MS + 2000, 1000, 100).await.unwrap();
+        assert_eq!(leased.len(), n, "{leased:?}");
+        let p: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
+        store.outbox_ack(fr, &p, NOW_MS + 2000).await.unwrap();
+        payloads(&leased)
+    };
+    let leased = store.outbox_lease(&f, NOW_MS + 1000, 1000, 100).await.unwrap();
+    store.outbox_ack(&f, &pos[..3], NOW_MS + 1000).await.unwrap();
+    assert_eq!(store.outbox_fail(&f, &[leased[3].pos], None, "gone", NOW_MS + 1000).await.unwrap(), 1);
+    let redo = |p: OutboxPick| async move { store.outbox_redo(fr, &p, NOW_MS + 2000).await.unwrap() };
+
+    // Listed dead letters only: 1 is delivered, not dead; nothing listed, nothing queued.
+    let listed = OutboxPick { events: Some(vec![pos[3], pos[0]]), limit: 10, ..OutboxPick::default() };
+    assert_eq!(redo(listed).await, vec![pos[3]]);
+    assert_eq!(redo(OutboxPick { events: Some(vec![]), limit: 10, ..OutboxPick::default() }).await, vec![]);
+    let again = pending(store, &f).await;
+    assert_eq!((payloads(&again), again[0].attempts), (vec![4], 0));
+    assert_eq!(deliver(1).await, vec![4]);
+
+    // A replay up to a position, and from a time.
+    let replay = |after: OutboxPos, until, since_ms, limit| OutboxPick {
+        delivered: true,
+        after,
+        until,
+        since_ms,
+        limit,
+        ..OutboxPick::default()
+    };
+    assert_eq!(redo(replay(OutboxPos::ZERO, Some(pos[1]), None, 10)).await, vec![pos[0], pos[1]]);
+    assert_eq!(deliver(2).await, vec![1, 2]);
+    assert_eq!(redo(replay(OutboxPos::ZERO, None, Some(NOW_MS + 100), 10)).await, vec![pos[2], pos[3]]);
+    assert_eq!(deliver(2).await, vec![3, 4]);
+    // A page at a time, after a position; pending events aren't touched.
+    assert_eq!(redo(replay(pos[0], None, None, 1)).await, vec![pos[1]]);
+    assert_eq!(redo(replay(pos[0], None, None, 1)).await, vec![pos[2]]);
+    assert_eq!(redo(replay(pos[2], None, None, 0)).await, vec![]);
+    assert_eq!(deliver(2).await, vec![2, 3]);
+    // Another feed's events can't be queued through this one.
+    let mut cross = replay(OutboxPos::ZERO, None, None, 10);
+    cross.events = Some(vec![theirs]);
+    assert_eq!(redo(cross).await, vec![]);
+
+    // A replayed event waits while a later event of its space is out (never two of one space at once), then goes
+    // first.
+    let b = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 3, vec![]))],
+        outbox: vec![ev(&f, Some(0), 5)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, b).await.unwrap();
+    assert_eq!(payloads(&store.outbox_lease(&f, NOW_MS + 2000, 1000, 100).await.unwrap()), vec![5]);
+    assert_eq!(redo(replay(OutboxPos::ZERO, Some(pos[0]), None, 10)).await, vec![pos[0]]);
+    assert_eq!(store.outbox_lease(&f, NOW_MS + 2999, 1000, 100).await.unwrap(), vec![], "5 is still out");
+    let both = store.outbox_lease(&f, NOW_MS + 3000, 1000, 100).await.unwrap();
+    assert_eq!(payloads(&both), vec![1, 5]);
+    let p: Vec<OutboxPos> = both.iter().map(|e| e.pos).collect();
+    assert_eq!(store.outbox_ack(&f, &p, NOW_MS + 3000).await.unwrap(), 2);
+
+    // Dead letters are discarded, listed or all; delivered ones and other feeds' are left alone.
+    let leased = {
+        redo(replay(OutboxPos::ZERO, Some(pos[1]), None, 10)).await;
+        store.outbox_lease(&f, NOW_MS + 3000, 1000, 100).await.unwrap()
+    };
+    let p: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
+    assert_eq!(store.outbox_fail(&f, &p, None, "gone", NOW_MS + 3000).await.unwrap(), 2);
+    store
+        .outbox_fail(&g, &[store.outbox_lease(&g, NOW_MS, 1000, 1).await.unwrap()[0].pos], None, "x", NOW_MS)
+        .await
+        .unwrap();
+    assert_eq!(store.outbox_discard(&f, Some(&[pos[0], pos[2], theirs])).await.unwrap(), 1);
+    assert_eq!(store.outbox_discard(&f, Some(&[])).await.unwrap(), 0);
+    assert_eq!(store.outbox_discard(&f, None).await.unwrap(), 1);
+    let st = store.outbox_stats().await.unwrap();
+    let mine = st.iter().find(|x| x.feed == f).unwrap();
+    assert_eq!((mine.pending, mine.delivered, mine.dead), (0, 3, 0));
+    assert_eq!(st.iter().find(|x| x.feed == g).unwrap().dead, 1, "another feed's dead letter stays");
+    assert!(store.feed_delete(&f).await.unwrap() && store.feed_delete(&g).await.unwrap());
 }
 
 /// Feeds register, list and go; leases hand out due events in order, one space's events to one holder at a time;
@@ -1406,7 +2672,7 @@ pub async fn outbox_leases_are_exclusive<S: SyncStore>(store: Arc<S>) {
 /// Only active spaces accept writes.
 pub async fn status_blocks_writes<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
-    for status in [SpaceStatus::ReadOnly, SpaceStatus::Frozen, SpaceStatus::Archived] {
+    for status in [SpaceStatus::ReadOnly, SpaceStatus::Frozen, SpaceStatus::Archived, SpaceStatus::Deleting] {
         store.set_space_status(t, s, status).await.unwrap();
         assert_eq!(store.space(t, s).await.unwrap().unwrap().status, status);
         let e = store.begin_write(t, s).await.err().unwrap();
@@ -1417,6 +2683,237 @@ pub async fn status_blocks_writes<S: SyncStore>(store: &S) {
     assert!(store.begin_write(t, s).await.is_ok());
     let e = store.set_space_status(TenantId::new_random(), s, SpaceStatus::Frozen).await.unwrap_err();
     assert!(matches!(e, StoreError::SpaceNotFound), "{e:?}");
+}
+
+/// A space's status and members change together with their events, whatever the status; a missing space changes
+/// nothing.
+pub async fn updates_a_space_in_one_step<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let d = DeviceId::new_random();
+    let first = change(d, 1, vec![]);
+    commit(store, t, s, accepts(std::slice::from_ref(&first))).await.unwrap();
+    let feed = FeedId(format!("update-{s}"));
+    store.feed_put(&feed, "{}", NOW_MS).await.unwrap();
+    let event = |n: u8| NewOutboxEvent { feed: feed.clone(), entry: None, at_ms: NOW_MS, payload: vec![n] };
+    let member = Member { account: AccountId::new_random(), role: 2, state: MemberState::Active };
+    store
+        .update_space(
+            t,
+            s,
+            SpaceUpdate {
+                status: Some(SpaceStatus::Archived),
+                members: vec![member],
+                events: vec![event(1)],
+                ..SpaceUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().status, SpaceStatus::Archived);
+    assert_eq!(store.membership(t, s, member.account).await.unwrap(), Some(member));
+    let listed = store.account_space_infos(t, member.account).await.unwrap();
+    assert_eq!(listed, [(store.space(t, s).await.unwrap().unwrap(), member)]);
+    // What it stored before is still answered.
+    let known = store.known_changes(t, s, &[ChangeId::new_random(), first.change_id]).await.unwrap();
+    assert_eq!(
+        known.iter().map(|k| (k.change_id, &k.outcome)).collect::<Vec<_>>(),
+        [(first.change_id, &KnownOutcome::Accepted(Seq(1)))]
+    );
+    // An archived space's members still change, and nothing else does.
+    let gone = Member { state: MemberState::Removed, ..member };
+    let update = SpaceUpdate { members: vec![gone], events: vec![event(2)], ..SpaceUpdate::default() };
+    store.update_space(t, s, update.clone()).await.unwrap();
+    assert_eq!(store.membership(t, s, member.account).await.unwrap(), Some(gone));
+    assert_eq!(store.account_space_infos(t, member.account).await.unwrap(), []);
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().status, SpaceStatus::Archived);
+    let read = store.outbox_lease(&feed, NOW_MS, 1_000, 10).await.unwrap();
+    assert_eq!(read.iter().map(|e| (e.payload[0], e.seq)).collect::<Vec<_>>(), [(1, Seq(1)), (2, Seq(1))]);
+
+    let e = store.update_space(t, SpaceId::new_v7(NOW_MS as u64), update).await.unwrap_err();
+    assert!(matches!(e, StoreError::SpaceNotFound), "{e:?}");
+    assert!(store.feed_delete(&feed).await.unwrap());
+}
+
+/// A parent's active members are members of its children, with their role there; a child's own active row wins.
+pub async fn children_inherit_their_parents_members<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let [ana, ben, cy, dee] = [(); 4].map(|()| AccountId::new_random());
+    let m = |account, role, state| Member { account, role, state };
+    let active = MemberState::Active;
+    let make = |parent: Option<SpaceId>, members: Vec<Member>| NewSpace {
+        account: None,
+        capped: false,
+        parent,
+        ..new_space(SpaceMode::Readable, members)
+    };
+    let family = make(None, vec![m(ana, 1, active), m(ben, 2, active), m(cy, 3, MemberState::Invited)]);
+    store.create_space(t, family.clone()).await.unwrap();
+    let (family, other) = (family.id, make(None, vec![m(cy, 2, active)]));
+    store.create_space(t, other.clone()).await.unwrap();
+    // Ben has his own role in the bike; Ana once left it, and is back through the family.
+    let bike = make(Some(family), vec![m(ben, 1, active), m(ana, 2, MemberState::Left), m(dee, 2, active)]);
+    store.create_space(t, bike.clone()).await.unwrap();
+    let bike = bike.id;
+
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, Some(family));
+    assert_eq!(store.space_children(t, family).await.unwrap(), [bike]);
+    assert_eq!(store.space_children(t, bike).await.unwrap(), []);
+    assert_eq!(store.membership(t, bike, ana).await.unwrap(), Some(m(ana, 1, active)));
+    assert_eq!(store.membership(t, bike, ben).await.unwrap(), Some(m(ben, 1, active)));
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None, "an invitation isn't inherited");
+    assert_eq!(store.membership(t, family, dee).await.unwrap(), None, "a child's members aren't the parent's");
+    let mut all = vec![m(ana, 1, active), m(ben, 1, active), m(dee, 2, active)];
+    all.sort_by_key(|m| m.account);
+    assert_eq!(store.members(t, bike).await.unwrap(), all);
+    assert_eq!(store.own_membership(t, bike, ana).await.unwrap(), Some(m(ana, 2, MemberState::Left)));
+    let own = store.members_page(t, bike, None, 10).await.unwrap();
+    assert!(own.contains(&m(ana, 2, MemberState::Left)), "a page lists the space's own rows");
+
+    let mut spaces = vec![(family, m(ana, 1, active)), (bike, m(ana, 1, active))];
+    spaces.sort_by_key(|(s, _)| *s);
+    assert_eq!(store.account_spaces(t, ana).await.unwrap(), spaces);
+    let infos = store.account_space_infos(t, ana).await.unwrap();
+    assert_eq!(infos.iter().map(|(i, m)| (i.id, *m)).collect::<Vec<_>>(), spaces);
+    let parents: Vec<_> = infos.iter().filter(|(i, _)| i.id == bike).map(|(i, _)| i.parent).collect();
+    assert_eq!(parents, [Some(family)]);
+    let own = store.account_spaces_in(t, ana, active).await.unwrap();
+    assert_eq!(own.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [family], "not the ones she inherits");
+    let bens = store.account_spaces(t, ben).await.unwrap();
+    assert_eq!(bens.len(), 2, "each space once: {bens:?}");
+    assert!(bens.contains(&(bike, m(ben, 1, active))), "his own role wins");
+
+    // Joining and leaving the parent is one row.
+    let join = |state| SpaceUpdate { members: vec![m(cy, 2, state)], ..SpaceUpdate::default() };
+    store.update_space(t, family, join(active)).await.unwrap();
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), Some(m(cy, 2, active)));
+    store.update_space(t, family, join(MemberState::Removed)).await.unwrap();
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
+
+    // One level only, an existing parent, and not itself.
+    let attach = |p| SpaceUpdate { parent: ParentUpdate::Attach(p), ..SpaceUpdate::default() };
+    let nowhere = SpaceId::new_v7(NOW_MS as u64);
+    for (child, parent) in [(other.id, bike), (family, other.id), (bike, bike), (bike, nowhere)] {
+        let e = store.update_space(t, child, attach(parent)).await.unwrap_err();
+        assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+    }
+    let e = store.create_space(t, make(Some(bike), vec![])).await.unwrap_err();
+    assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+
+    // To another parent, out of it, and back.
+    assert_eq!(store.update_space(t, bike, attach(other.id)).await.unwrap().parent, Some(family), "as it was before");
+    assert_eq!(store.membership(t, bike, ana).await.unwrap(), Some(m(ana, 2, MemberState::Left)));
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), Some(m(cy, 2, active)));
+    let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };
+    store.update_space(t, bike, detach).await.unwrap();
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
+    store.update_space(t, bike, attach(other.id)).await.unwrap();
+
+    // A key log's entry moves the space in the transaction that stores it, under the same rules.
+    let event = |i| key_event(KeyEventKind::Member, Some(i), None, dee, 0);
+    let moved = |i, parent| KeyBatch { events: vec![event(i)], parent, ..KeyBatch::default() };
+    store.key_append(t, bike, moved(0, ParentUpdate::Attach(family))).await.unwrap();
+    assert_eq!(store.membership(t, bike, ana).await.unwrap(), Some(m(ana, 1, active)));
+    let e = store.key_append(t, bike, moved(1, ParentUpdate::Attach(nowhere))).await.unwrap_err();
+    assert!(matches!(e, StoreError::Invalid(_)), "{e:?}");
+    assert_eq!(store.key_head(t, bike).await.unwrap(), Seq(1), "and nothing is stored when it can't");
+    store.key_append(t, bike, moved(1, ParentUpdate::Detach)).await.unwrap();
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
+    store.update_space(t, bike, attach(other.id)).await.unwrap();
+
+    // A deleted parent leaves its children, with their own members only.
+    store.space_delete(t, other.id, vec![]).await.unwrap();
+    assert_eq!(store.space(t, bike).await.unwrap().unwrap().parent, None);
+    assert_eq!(store.membership(t, bike, cy).await.unwrap(), None);
+    assert_eq!(store.membership(t, bike, dee).await.unwrap(), Some(m(dee, 2, active)));
+}
+
+/// Memberships end when their expiry passes (the server removes them); a change of state takes the expiry off; a
+/// ban keeps a member of the parent out.
+pub async fn members_expire_ask_and_are_banned<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let [ana, ben, cy] = [(); 3].map(|()| AccountId::new_random());
+    let m = |account, state| Member { account, role: 2, state };
+    let family = new_space(SpaceMode::Readable, vec![m(ana, MemberState::Active), m(ben, MemberState::Active)]);
+    store.create_space(t, family.clone()).await.unwrap();
+    let bike =
+        NewSpace { account: None, capped: false, parent: Some(family.id), ..new_space(SpaceMode::Readable, vec![]) };
+    store.create_space(t, bike.clone()).await.unwrap();
+    let (family, bike) = (family.id, bike.id);
+    for state in [MemberState::Requested, MemberState::Banned] {
+        assert_eq!(MemberState::from_code(state.code()), Some(state));
+    }
+
+    // A support grant for Cy, and one for Ana that ends later.
+    let at = NOW_MS + 1_000_000_000;
+    let grant = |who, until| SpaceUpdate {
+        members: vec![m(who, MemberState::Active)],
+        expiries: vec![(who, Some(until))],
+        ..SpaceUpdate::default()
+    };
+    store.update_space(t, family, grant(cy, at)).await.unwrap();
+    store.update_space(t, family, grant(ana, at + 10)).await.unwrap();
+    let mut both = vec![(ana, at + 10), (cy, at)];
+    both.sort_by_key(|(a, _)| *a);
+    assert_eq!(store.member_expiries(t, family).await.unwrap(), both);
+    let mine = |v: Vec<(TenantId, SpaceId, Member)>| v.into_iter().filter(|(x, _, _)| *x == t).collect::<Vec<_>>();
+    assert_eq!(mine(store.expired_members(at - 1, 10).await.unwrap()), []);
+    assert_eq!(mine(store.expired_members(at, 10).await.unwrap()), [(t, family, m(cy, MemberState::Active))]);
+    let due = mine(store.expired_members(at + 10, 1000).await.unwrap());
+    assert_eq!(due.iter().map(|(_, _, m)| m.account).collect::<Vec<_>>(), [cy, ana], "soonest first");
+    // An update that expects the row as it was writes nothing once it changed.
+    let expect = |member, expired_by| Expect { account: cy, member, expired_by };
+    let stale = SpaceUpdate {
+        members: vec![m(cy, MemberState::Removed)],
+        expect: vec![expect(Some(m(cy, MemberState::Active)), Some(at - 1))],
+        ..SpaceUpdate::default()
+    };
+    let e = store.update_space(t, family, stale).await.unwrap_err();
+    assert!(matches!(e, StoreError::MemberChanged), "{e:?}");
+    let absent = SpaceUpdate { expect: vec![expect(None, None)], ..SpaceUpdate::default() };
+    assert!(matches!(store.update_space(t, family, absent).await, Err(StoreError::MemberChanged)));
+    assert_eq!(store.membership(t, family, cy).await.unwrap(), Some(m(cy, MemberState::Active)));
+    let due =
+        SpaceUpdate { expect: vec![expect(Some(m(cy, MemberState::Active)), Some(at))], ..SpaceUpdate::default() };
+    store.update_space(t, family, due).await.unwrap();
+    // A feed's events apply once, in order, per source.
+    let step = |source: &str, seq| SpaceUpdate {
+        feed: Some(FeedStep { source: source.into(), seq }),
+        members: vec![m(cy, MemberState::Active)],
+        ..SpaceUpdate::default()
+    };
+    store.update_space(t, family, step("idp", 1)).await.unwrap();
+    for (seq, expected) in [(1, 2), (3, 2)] {
+        let e = store.update_space(t, family, step("idp", seq)).await.unwrap_err();
+        assert!(matches!(e, StoreError::FeedOrder { expected: x } if x == expected), "{e:?}");
+    }
+    store.update_space(t, family, step("idp", 2)).await.unwrap();
+    store.update_space(t, family, step("other", 1)).await.unwrap();
+    // A role change keeps it, a new state ends it, and `None` takes it off.
+    let keep =
+        SpaceUpdate { members: vec![Member { role: 3, ..m(cy, MemberState::Active) }], ..SpaceUpdate::default() };
+    store.update_space(t, family, keep).await.unwrap();
+    assert_eq!(mine(store.expired_members(at, 10).await.unwrap()).len(), 1);
+    let gone = SpaceUpdate { members: vec![m(cy, MemberState::Removed)], ..SpaceUpdate::default() };
+    store.update_space(t, family, gone).await.unwrap();
+    let back = SpaceUpdate { members: vec![m(cy, MemberState::Active)], ..SpaceUpdate::default() };
+    store.update_space(t, family, back).await.unwrap();
+    let off = SpaceUpdate { expiries: vec![(ana, None)], ..SpaceUpdate::default() };
+    store.update_space(t, family, off).await.unwrap();
+    assert_eq!(store.member_expiries(t, family).await.unwrap(), []);
+    assert_eq!(mine(store.expired_members(at + 10, 10).await.unwrap()), []);
+
+    // Asking to join gives nothing; a ban in the bike keeps Ben out of it, though he is in the family.
+    let ask = SpaceUpdate { members: vec![m(ben, MemberState::Requested)], ..SpaceUpdate::default() };
+    store.update_space(t, bike, ask).await.unwrap();
+    assert_eq!(store.membership(t, bike, ben).await.unwrap(), Some(m(ben, MemberState::Active)), "the family's");
+    let ban = SpaceUpdate { members: vec![m(ben, MemberState::Banned)], ..SpaceUpdate::default() };
+    store.update_space(t, bike, ban).await.unwrap();
+    assert_eq!(store.membership(t, bike, ben).await.unwrap(), Some(m(ben, MemberState::Banned)));
+    assert!(store.members(t, bike).await.unwrap().contains(&m(ben, MemberState::Banned)));
+    let bens: Vec<SpaceId> = store.account_spaces(t, ben).await.unwrap().into_iter().map(|(s, _)| s).collect();
+    assert_eq!(bens, [family]);
+    assert!(store.account_space_infos(t, ben).await.unwrap().iter().all(|(i, _)| i.id == family));
 }
 
 /// The same space id in two tenants is two spaces.
@@ -1494,7 +2991,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     }
     let (shared, own) = ([1u8; 16], [2u8; 16]);
     for (space, blob, size) in [(s, shared, 10), (k, shared, 10), (s, own, 20)] {
-        store.blob_attach(t, space, blob, size, owner.account, NOW_MS, vec![]).await.unwrap();
+        store.blob_attach(t, space, blob, size, owner.account, NOW_MS, None, vec![]).await.unwrap();
     }
     store.window_put(t, "feed", "", s, &[rec], NOW_MS).await.unwrap();
     let batch =
@@ -1533,7 +3030,10 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
         1
     );
     assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     assert_eq!(store.space(t, s).await.unwrap().unwrap().seq, Seq::ZERO);
 }
 
@@ -1594,6 +3094,290 @@ pub async fn space_invites_claim_once_and_lapse<S: SyncStore>(store: &S) {
     assert_eq!(store.invite(t, [5; 16], now).await.unwrap(), None);
 }
 
+/// Share links: capped per space, opened while live and with opens left (each open counted once, the last one
+/// dropping the body), locked by wrong PINs, revoked through their space, purged once lapsed, and gone with the
+/// space or the account that made them.
+pub async fn share_links_open_count_and_lapse<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (admin, other) = (AccountId::new_random(), AccountId::new_random());
+    let now = NOW_MS;
+    let link = |n: u8, by: AccountId, expires_ms: i64, max_opens: Option<u32>| ShareLink {
+        id: [n; 16],
+        space: s,
+        created_by: by,
+        created_ms: now + i64::from(n),
+        expires_ms,
+        max_opens,
+        opens: 0,
+        pin_check: n.is_multiple_of(2).then_some([n; 32]),
+        pin_failures: 0,
+        live: (n == 3).then(|| ShareLive { channel: "location".into(), proof: [n; 32] }),
+    };
+    let body = |n: u8| vec![n; 100 + usize::from(n)];
+    let opened = |n: u8| ShareOpen::Opened(body(n));
+    assert!(store.share_create(t, link(1, admin, now + 1000, Some(2)), body(1), 2, now).await.unwrap());
+    assert!(store.share_create(t, link(2, admin, now + 10, None), body(2), 2, now).await.unwrap());
+    assert!(!store.share_create(t, link(3, admin, now + 1000, None), body(3), 2, now).await.unwrap(), "two live");
+    assert!(!store.share_create(t, link(1, admin, now + 1000, None), body(1), 5, now).await.unwrap(), "id taken");
+    assert_eq!(store.share(TenantId::new_random(), [1; 16], now).await.unwrap(), None, "per tenant");
+    assert_eq!(store.share_open(TenantId::new_random(), [1; 16], None, 5, now).await.unwrap(), ShareOpen::Gone);
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap(), Some(link(1, admin, now + 1000, Some(2))));
+    assert_eq!(store.share(t, [2; 16], now).await.unwrap().unwrap().pin_check, Some([2; 32]));
+
+    let ids = |v: Vec<ShareLink>| v.iter().map(|l| l.id[0]).collect::<Vec<_>>();
+    assert_eq!(ids(store.shares(t, s, now).await.unwrap()), vec![1, 2]);
+    assert_eq!(ids(store.shares(t, s, now + 20).await.unwrap()), vec![1], "a lapsed link is gone");
+    assert_eq!(store.share(t, [2; 16], now + 10).await.unwrap(), None, "lapsed at its expiry");
+    assert_eq!(store.share_open(t, [2; 16], Some([2; 32]), 5, now + 10).await.unwrap(), ShareOpen::Gone);
+    // A lapsed one makes room for a new one. A live part is kept as given.
+    assert!(store.share_create(t, link(3, other, now + 1000, None), body(3), 2, now + 20).await.unwrap());
+    assert_eq!(store.share(t, [3; 16], now).await.unwrap(), Some(link(3, other, now + 1000, None)));
+    assert_eq!(store.shares(t, s, now + 20).await.unwrap()[1].live, link(3, other, now, None).live);
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap().unwrap().live, None);
+
+    // Opens count, and the last one takes the body with it.
+    assert_eq!(store.share_open(t, [1; 16], None, 5, now).await.unwrap(), opened(1));
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap().unwrap().opens, 1);
+    assert_eq!(store.share_open(t, [1; 16], Some([9; 32]), 5, now).await.unwrap(), opened(1), "no PIN to check");
+    assert_eq!(store.share_open(t, [1; 16], None, 5, now).await.unwrap(), ShareOpen::Gone, "no opens left");
+    let spent = store.share(t, [1; 16], now).await.unwrap().unwrap();
+    assert_eq!((spent.opens, spent.max_opens), (2, Some(2)), "a spent link is still listed until it lapses");
+    for _ in 0..3 {
+        assert_eq!(store.share_open(t, [3; 16], None, 5, now).await.unwrap(), opened(3), "no cap");
+    }
+
+    // A PIN: none asked for, wrong ones counted until the link locks; a right one counts an open.
+    assert!(store.share_create(t, link(4, other, now + 1000, None), body(4), 5, now).await.unwrap());
+    assert_eq!(store.share_open(t, [4; 16], None, 3, now).await.unwrap(), ShareOpen::NeedsPin);
+    assert_eq!(store.share_open(t, [4; 16], Some([1; 32]), 3, now).await.unwrap(), ShareOpen::WrongPin { left: 2 });
+    assert_eq!(store.share_open(t, [4; 16], Some([4; 32]), 3, now).await.unwrap(), opened(4));
+    assert_eq!(store.share_open(t, [4; 16], Some([1; 32]), 3, now).await.unwrap(), ShareOpen::WrongPin { left: 1 });
+    assert_eq!(store.share_open(t, [4; 16], Some([1; 32]), 3, now).await.unwrap(), ShareOpen::WrongPin { left: 0 });
+    let locked = store.share(t, [4; 16], now).await.unwrap().unwrap();
+    assert_eq!((locked.opens, locked.pin_failures), (1, 3));
+    assert_eq!(store.share_open(t, [4; 16], Some([4; 32]), 3, now).await.unwrap(), ShareOpen::Gone, "locked");
+
+    // Revoked only through its space.
+    assert!(!store.share_delete(t, SpaceId::new_v7(1), [3; 16]).await.unwrap());
+    assert!(store.share_delete(t, s, [3; 16]).await.unwrap());
+    assert!(!store.share_delete(t, s, [3; 16]).await.unwrap());
+    assert_eq!(store.share_open(t, [3; 16], None, 5, now).await.unwrap(), ShareOpen::Gone, "revoked at once");
+
+    // Lapsed links are purged with their bodies, a bounded number at a time, and only the tenant's own.
+    let (t2, s2) = fresh(store).await;
+    let elsewhere = ShareLink { space: s2, ..link(5, admin, now + 10, None) };
+    assert!(store.share_create(t2, elsewhere, body(5), 5, now).await.unwrap());
+    assert!(store.share_create(t, link(6, admin, now + 10, None), body(6), 5, now).await.unwrap());
+    assert!(store.share_create(t, link(7, admin, now + 10, None), body(7), 5, now).await.unwrap());
+    assert_eq!(store.share_purge(t, now + 5, 10).await.unwrap(), 0, "nothing lapsed yet");
+    assert_eq!(store.share_purge(t, now + 20, 1).await.unwrap(), 1);
+    assert_eq!(store.share_purge(t, now + 20, 10).await.unwrap(), 1);
+    assert_eq!(store.share(t, [6; 16], i64::MIN).await.unwrap(), None);
+    assert_eq!(store.share(t, [7; 16], i64::MIN).await.unwrap(), None);
+    assert!(store.share(t2, [5; 16], i64::MIN).await.unwrap().is_some(), "another tenant's stay");
+    assert!(store.share(t, [4; 16], i64::MIN).await.unwrap().is_some(), "live ones stay");
+
+    // Erasing the account that made one takes it; deleting the space takes the rest.
+    store.account_erase(t, other, "other".into(), false, vec![]).await.unwrap();
+    assert_eq!(store.share(t, [4; 16], now).await.unwrap(), None);
+    assert_eq!(ids(store.shares(t, s, now).await.unwrap()), vec![1]);
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.share(t, [1; 16], now).await.unwrap(), None);
+}
+
+/// Concurrent opens: of a link with one open left, exactly one gets the body; of a link with a PIN, wrong checks
+/// sent at once are counted one by one, so no more than the allowed tries get through.
+pub async fn share_links_open_once_under_races<S: SyncStore>(store: Arc<S>) {
+    let (t, s) = fresh(&*store).await;
+    let link = |n: u8, max_opens: Option<u32>, pin_check: Option<[u8; 32]>| ShareLink {
+        id: [n; 16],
+        space: s,
+        created_by: AccountId::new_random(),
+        created_ms: NOW_MS,
+        expires_ms: NOW_MS + 1000,
+        max_opens,
+        opens: 0,
+        pin_check,
+        pin_failures: 0,
+        live: None,
+    };
+    assert!(store.share_create(t, link(7, Some(1), None), vec![7; 64], 5, NOW_MS).await.unwrap());
+    assert!(store.share_create(t, link(8, None, Some([8; 32])), vec![8; 64], 5, NOW_MS).await.unwrap());
+    let race = |id: u8, pin: Option<[u8; 32]>| {
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match store.share_open(t, [id; 16], pin, 3, NOW_MS).await {
+                            Err(e) if e.kind() == ErrorKind::Retry => {}
+                            other => break other.unwrap(),
+                        }
+                    }
+                })
+            })
+            .collect();
+        async move {
+            let mut out = Vec::new();
+            for task in tasks {
+                out.push(task.await.unwrap());
+            }
+            out
+        }
+    };
+    let opens = race(7, None).await;
+    assert_eq!(opens.iter().filter(|o| **o == ShareOpen::Opened(vec![7; 64])).count(), 1, "{opens:?}");
+    let guesses = race(8, Some([1; 32])).await;
+    assert_eq!(guesses.iter().filter(|o| matches!(o, ShareOpen::WrongPin { .. })).count(), 3, "{guesses:?}");
+    assert_eq!(store.share(t, [8; 16], NOW_MS).await.unwrap().unwrap().pin_failures, 3);
+    assert_eq!(store.share_open(t, [8; 16], Some([8; 32]), 3, NOW_MS).await.unwrap(), ShareOpen::Gone);
+}
+
+fn api_key(t: TenantId, a: AccountId, created_ms: i64) -> ApiKeyRow {
+    ApiKeyRow {
+        id: *DeviceId::new_random().as_bytes(),
+        tenant: t,
+        account: a,
+        device: DeviceId::new_random(),
+        name: format!("key {created_ms}"),
+        hash: [9; 32],
+        read_only: false,
+        created_ms,
+        expires_ms: None,
+        ended_ms: None,
+    }
+}
+
+/// API keys (#191): stored whole and found by id from any tenant; listed per tenant or account, newest first;
+/// ended at most once (a later end never extends an earlier one), only in their own tenant; erased with the account.
+pub async fn api_keys_store_list_and_end<S: SyncStore>(store: &S) {
+    let (t, other_t) = (TenantId::new_random(), TenantId::new_random());
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let k1 = api_key(t, a, NOW_MS);
+    let k2 = ApiKeyRow { read_only: true, expires_ms: Some(NOW_MS + 1000), ..api_key(t, a, NOW_MS + 1) };
+    let k3 = api_key(t, b, NOW_MS + 2);
+    for k in [&k1, &k2, &k3] {
+        store.api_key_create(k.clone()).await.unwrap();
+    }
+    assert!(store.api_key_create(k1.clone()).await.is_err(), "ids are unique");
+    assert_eq!(store.api_key(k2.id).await.unwrap(), Some(k2.clone()));
+    assert_eq!(store.api_key([0; 16]).await.unwrap(), None);
+    assert_eq!(store.api_keys(t, Some(a), 10).await.unwrap(), vec![k2.clone(), k1.clone()]);
+    assert_eq!(store.api_keys(t, None, 10).await.unwrap(), vec![k3.clone(), k2.clone(), k1.clone()]);
+    assert_eq!(store.api_keys(t, None, 1).await.unwrap(), vec![k3.clone()]);
+    assert_eq!(store.api_keys(other_t, None, 10).await.unwrap(), vec![]);
+    assert!(k2.live_at(NOW_MS + 999) && !k2.live_at(NOW_MS + 1000));
+
+    // Ending: only in its tenant; a later end keeps the earlier one.
+    assert_eq!(store.api_key_end(other_t, k1.id, NOW_MS).await.unwrap(), None);
+    assert_eq!(store.api_key(k1.id).await.unwrap().unwrap().ended_ms, None);
+    let ended = store.api_key_end(t, k1.id, NOW_MS + 500).await.unwrap().unwrap();
+    assert_eq!((ended.ended_ms, ended.ends_ms()), (Some(NOW_MS + 500), Some(NOW_MS + 500)));
+    assert!(ended.live_at(NOW_MS + 499) && !ended.live_at(NOW_MS + 500));
+    let again = store.api_key_end(t, k1.id, NOW_MS + 9000).await.unwrap().unwrap();
+    assert_eq!(again.ended_ms, Some(NOW_MS + 500));
+    let sooner = store.api_key_end(t, k1.id, NOW_MS + 100).await.unwrap().unwrap();
+    assert_eq!(sooner.ended_ms, Some(NOW_MS + 100));
+    assert_eq!(store.api_key_end(t, [0; 16], NOW_MS).await.unwrap(), None);
+    assert_eq!(store.api_key_end(t, k2.id, NOW_MS + 5000).await.unwrap().unwrap().ends_ms(), Some(NOW_MS + 1000));
+
+    // Rotating: the successor is stored and the old key ends, at once; only a key that works now, in its tenant.
+    let k4 = api_key(t, b, NOW_MS + 3);
+    let next = ApiKeyRow { created_ms: NOW_MS + 4, ..api_key(t, b, NOW_MS + 4) };
+    assert_eq!(store.api_key_rotate(other_t, k4.id, next.clone(), NOW_MS + 60, NOW_MS).await.unwrap(), None);
+    store.api_key_create(k4.clone()).await.unwrap();
+    assert_eq!(store.api_key_rotate(other_t, k4.id, next.clone(), NOW_MS + 60, NOW_MS).await.unwrap(), None);
+    let old = store.api_key_rotate(t, k4.id, next.clone(), NOW_MS + 60, NOW_MS).await.unwrap().unwrap();
+    assert_eq!(old.ended_ms, Some(NOW_MS + 60));
+    assert_eq!(store.api_key(next.id).await.unwrap(), Some(next.clone()));
+    let late = api_key(t, b, NOW_MS + 5);
+    assert_eq!(store.api_key_rotate(t, k4.id, late.clone(), NOW_MS + 90, NOW_MS + 60).await.unwrap(), None);
+    assert_eq!(store.api_key(late.id).await.unwrap(), None, "nothing stored for a key that has ended");
+    assert_eq!(store.api_key(k4.id).await.unwrap().unwrap().ended_ms, Some(NOW_MS + 60));
+
+    // Erasing the account erases its keys, and only its.
+    store.account_erase(t, a, format!("keys-{a}"), false, vec![]).await.unwrap();
+    assert_eq!(store.api_key(k1.id).await.unwrap(), None);
+    assert_eq!(store.api_keys(t, None, 10).await.unwrap().len(), 3, "b's three keys stay");
+    assert!(store.api_keys(t, Some(b), 10).await.unwrap().contains(&k3));
+}
+
+fn support_request(t: TenantId, a: AccountId, created_ms: i64) -> SupportRequest {
+    SupportRequest {
+        id: *DeviceId::new_random().as_bytes(),
+        tenant: t,
+        account: a,
+        device: DeviceId::new_random(),
+        operator: "ops@example.com".into(),
+        reason: "ticket 42".into(),
+        read_only: true,
+        ttl_ms: 3_600_000,
+        created_ms,
+        expires_ms: created_ms + 86_400_000,
+        state: SupportState::Pending,
+        decided_ms: None,
+        ends_ms: None,
+        request_hash: [5; 32],
+        token_hash: None,
+        used_ms: None,
+    }
+}
+
+/// Support requests (#191): stored whole, found by id, listed per tenant or account newest first; decided once,
+/// only by their account and while pending; tokens issued and uses kept only while active; revoked by the account or
+/// the backend; erased with the account.
+pub async fn support_requests_decide_issue_and_end<S: SyncStore>(store: &S) {
+    let (t, other_t) = (TenantId::new_random(), TenantId::new_random());
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let r1 = support_request(t, a, NOW_MS);
+    let r2 = support_request(t, a, NOW_MS + 1);
+    let r3 = SupportRequest { read_only: false, ..support_request(t, b, NOW_MS + 2) };
+    for r in [&r1, &r2, &r3] {
+        store.support_create(r.clone()).await.unwrap();
+    }
+    assert!(store.support_create(r1.clone()).await.is_err(), "ids are unique");
+    assert_eq!(store.support_request(r3.id).await.unwrap(), Some(r3.clone()));
+    assert_eq!(store.support_requests(t, Some(a), 10).await.unwrap(), vec![r2.clone(), r1.clone()]);
+    assert_eq!(store.support_requests(t, None, 2).await.unwrap(), vec![r3.clone(), r2.clone()]);
+    assert_eq!(store.support_requests(other_t, None, 10).await.unwrap(), vec![]);
+
+    let at = NOW_MS + 10;
+    let up = |id, change, now| store.support_update(t, id, change, now);
+    // Only its account decides, once, while pending; never through another tenant.
+    assert_eq!(store.support_update(other_t, r1.id, SupportChange::Approve(a), at).await.unwrap(), None);
+    assert_eq!(up(r1.id, SupportChange::Approve(b), at).await.unwrap(), None);
+    assert_eq!(up(r1.id, SupportChange::Issue([6; 32]), at).await.unwrap(), None, "not approved yet");
+    let approved = up(r1.id, SupportChange::Approve(a), at).await.unwrap().unwrap();
+    assert_eq!(
+        (approved.state, approved.decided_ms, approved.ends_ms),
+        (SupportState::Approved, Some(at), Some(at + 3_600_000))
+    );
+    assert_eq!(up(r1.id, SupportChange::Deny(a), at + 1).await.unwrap(), None, "decided already");
+    assert_eq!(store.support_request(r1.id).await.unwrap(), Some(approved.clone()));
+    // Tokens and uses while active; a use is kept at most once a minute.
+    let issued = up(r1.id, SupportChange::Issue([6; 32]), at + 2).await.unwrap().unwrap();
+    assert_eq!(issued.token_hash, Some([6; 32]));
+    assert_eq!(up(r1.id, SupportChange::Used, at + 3).await.unwrap().unwrap().used_ms, Some(at + 3));
+    assert_eq!(up(r1.id, SupportChange::Used, at + 4).await.unwrap(), None);
+    assert_eq!(up(r1.id, SupportChange::Used, at + 3 + 60_000).await.unwrap().unwrap().used_ms, Some(at + 3 + 60_000));
+    assert_eq!(up(r1.id, SupportChange::Used, at + 3_600_000).await.unwrap(), None, "ended");
+    // Denied; lapsed requests can't be approved.
+    assert_eq!(up(r2.id, SupportChange::Deny(a), at).await.unwrap().unwrap().state, SupportState::Denied);
+    assert_eq!(up(r3.id, SupportChange::Approve(b), NOW_MS + 2 + 86_400_000).await.unwrap(), None, "lapsed");
+    // Revoked by the user or the backend: the end comes forward.
+    assert_eq!(up(r1.id, SupportChange::Revoke(Some(b)), at + 5).await.unwrap(), None);
+    let revoked = up(r1.id, SupportChange::Revoke(Some(a)), at + 5).await.unwrap().unwrap();
+    assert_eq!((revoked.state, revoked.ends_ms, revoked.decided_ms), (SupportState::Revoked, Some(at + 5), Some(at)));
+    assert!(!revoked.active_at(at + 5));
+    assert_eq!(up(r1.id, SupportChange::Revoke(None), at + 6).await.unwrap(), None, "ended already");
+    let cancelled = up(r3.id, SupportChange::Revoke(None), at).await.unwrap().unwrap();
+    assert_eq!((cancelled.state, cancelled.status_at(at)), (SupportState::Revoked, "revoked"));
+
+    store.account_erase(t, a, format!("support-{a}"), false, vec![]).await.unwrap();
+    assert_eq!(store.support_request(r1.id).await.unwrap(), None);
+    assert_eq!(store.support_requests(t, None, 10).await.unwrap(), vec![cancelled]);
+}
+
 /// Erasing an account removes its identity, devices, card, recovery, sessions, links, quota and windows, unnames the
 /// files it committed, writes its event once, and leaves other accounts and the spaces' contents alone.
 pub async fn account_erase_removes_the_account<S: SyncStore>(store: &S) {
@@ -1628,7 +3412,7 @@ pub async fn account_erase_removes_the_account<S: SyncStore>(store: &S) {
     let shared = new_space(SpaceMode::Readable, vec![owner]);
     let s = shared.id;
     store.create_space(t, shared).await.unwrap();
-    store.blob_attach(t, s, [3; 16], 100, a, NOW_MS, vec![]).await.unwrap();
+    store.blob_attach(t, s, [3; 16], 100, a, NOW_MS, None, vec![]).await.unwrap();
     let rec = RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) };
     store.window_put(t, "mine", "acct-a", s, &[rec], NOW_MS).await.unwrap();
     store.window_put(t, "mine", "acct-other", s, &[rec], NOW_MS).await.unwrap();
@@ -1688,6 +3472,59 @@ pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
     assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 0, "idempotent");
 }
 
+/// Trash expiry (design §6.5) pages one collection's tombstones, removes only the ones still deleted at the seq it
+/// read and remembers them as expired; the log stays whole.
+pub async fn trash_expiry_drops_tombstones_still_unchanged<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (coll, other) = (CollectionId(4), CollectionId(5));
+    let (a, b, c, live, elsewhere) =
+        (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3), RecordId::new_v7(4), RecordId::new_v7(5));
+    let d = DeviceId::new_random();
+    let up = |coll, rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1] };
+    let steps = [
+        vec![up(coll, a, true), up(coll, b, true), up(coll, live, false), up(other, elsewhere, true)],
+        vec![up(coll, c, true)],
+    ];
+    for (n, records) in steps.into_iter().enumerate() {
+        let batch = CommitBatch { records, ..accepts(&[change(d, n as u64 + 1, vec![7; 10])]) };
+        commit(store, t, s, batch).await.unwrap();
+    }
+    let keys = |rows: &[RecordRow]| rows.iter().map(|r| (r.key.rec, r.seq, r.deleted)).collect::<Vec<_>>();
+    let page = store.trash_page(t, s, coll, None, 2).await.unwrap();
+    assert_eq!(keys(&page), vec![(a, Seq(1), true), (b, Seq(1), true)], "tombstones only, in id order");
+    let rest = store.trash_page(t, s, coll, Some(b), 10).await.unwrap();
+    assert_eq!(keys(&rest), vec![(c, Seq(2), true)]);
+    assert_eq!(store.trash_page(t, s, other, None, 10).await.unwrap().len(), 1);
+
+    // b is restored after it was read: it stays. a goes; a stale seq for c does nothing.
+    let restore = CommitBatch { records: vec![up(coll, b, false)], ..accepts(&[change(d, 3, vec![7; 10])]) };
+    commit(store, t, s, restore).await.unwrap();
+    let k = |rec| RecordKey { coll, rec };
+    let due = [(k(a), Seq(1)), (k(b), Seq(1)), (k(c), Seq(1)), (k(live), Seq(1))];
+    assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 1);
+    assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 0, "idempotent");
+    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![b, c, live]);
+    assert_eq!(store.trash_expire(t, s, &[(k(c), Seq(2))]).await.unwrap(), 1);
+    assert_eq!(store.trash_page(t, s, coll, None, 10).await.unwrap(), vec![]);
+    assert_eq!(store.snapshot_page(t, s, other, None, 10).await.unwrap().records.len(), 1, "other collections stay");
+
+    let mut w = store.begin_write(t, s).await.unwrap();
+    let mut expired = w.expired(&[k(a), k(b), k(c), k(live), RecordKey { coll: other, rec: a }]).await.unwrap();
+    expired.sort();
+    assert_eq!(expired, vec![k(a), k(c)], "remembered, so later writes are refused");
+    assert_eq!(w.expired(&[]).await.unwrap(), vec![]);
+    drop(w);
+
+    let log = store.changes_after(t, s, Seq::ZERO, Limit::rows(10)).await.unwrap();
+    assert_eq!(log.changes.len(), 3, "the log is left alone");
+    assert_eq!(store.space(t, s).await.unwrap().unwrap().bytes, 30);
+
+    let gone = SpaceId::new_v7(1);
+    assert!(matches!(store.trash_page(t, gone, coll, None, 10).await, Err(StoreError::SpaceNotFound)));
+    assert!(matches!(store.trash_expire(t, gone, &due).await, Err(StoreError::SpaceNotFound)));
+}
+
 /// A space's limits are replaced whole, read the same in and out of a write, cleared by empty limits and deleted
 /// with the space; a write counts a collection's live records.
 pub async fn space_limits_and_live_records<S: SyncStore>(store: &S) {
@@ -1730,8 +3567,262 @@ pub async fn space_limits_and_live_records<S: SyncStore>(store: &S) {
 
     store.set_space_limits(t, s, &plan).await.unwrap();
     store.space_delete(t, s, vec![]).await.unwrap();
-    store.create_space(t, NewSpace { id: s, ..new_space(SpaceMode::Readable, vec![]) }).await.unwrap();
+    store
+        .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
+        .await
+        .unwrap();
     assert_eq!(store.space_limits(t, s).await.unwrap(), SpaceLimits::default(), "deleted with the space");
+}
+
+/// An account's limits are replaced whole; its totals follow the bytes, live records and number of the spaces that
+/// count toward it through commits, prunes, space creation (a child takes its parent's account), moves, deletion and
+/// erasure, and a rebuild counts the same. A device's space past the `spaces` limit isn't made.
+pub async fn account_limits_and_totals_follow_spaces<S: SyncStore>(store: &S) {
+    let (t, a, b) = (TenantId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let usage = |bytes, spaces, records: &[(u32, u64)]| AccountUsage {
+        bytes,
+        spaces,
+        records: records.iter().map(|&(c, n)| (CollectionId(c), n)).collect(),
+    };
+    assert_eq!(store.account_limits(t, a).await.unwrap(), AccountLimits::default());
+    assert_eq!(store.account_usage(t, a).await.unwrap(), AccountUsage::default());
+    let plan = AccountLimits { bytes: Some(u64::MAX), spaces: Some(9), records: [(CollectionId(1), 3)].into() };
+    store.set_account_limits(t, a, &plan).await.unwrap();
+    let capped = AccountLimits { bytes: Some(i64::MAX as u64), ..plan.clone() };
+    assert_eq!(store.account_limits(t, a).await.unwrap(), capped, "bytes past i64::MAX are stored as i64::MAX");
+    assert_eq!(store.account_limits(TenantId::new_random(), a).await.unwrap(), AccountLimits::default());
+    let smaller = AccountLimits { spaces: Some(2), ..AccountLimits::default() };
+    store.set_account_limits(t, a, &smaller).await.unwrap();
+    assert_eq!(store.account_limits(t, a).await.unwrap(), smaller, "replaced whole");
+
+    // A space of the account, and a child that takes its parent's account.
+    let parent = NewSpace { account: Some(a), ..new_space(SpaceMode::Readable, vec![]) };
+    let p = parent.id;
+    store.create_space(t, parent).await.unwrap();
+    let child = NewSpace { parent: Some(p), ..new_space(SpaceMode::Readable, vec![]) };
+    let c = child.id;
+    store.create_space(t, child).await.unwrap();
+    assert_eq!(store.space(t, c).await.unwrap().unwrap().account, Some(a));
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(0, 2, &[]));
+    // A device's third space is past the limit; the backend's isn't held to it.
+    let third = NewSpace { account: Some(a), capped: true, ..new_space(SpaceMode::Private, vec![]) };
+    let e = store.create_space(t, third.clone()).await.unwrap_err();
+    assert!(matches!(&e, StoreError::LimitReached(why) if why.starts_with("limit_reached")), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::Quota);
+    assert!(store.space(t, third.id).await.unwrap().is_none(), "nothing made");
+    store.create_space(t, NewSpace { capped: false, ..third.clone() }).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(0, 3, &[]));
+    store.space_delete(t, third.id, vec![]).await.unwrap();
+
+    // Commits: change bytes and live records (tombstones don't count, the last upsert per key wins).
+    let up = |n: u64, coll, deleted| RecordUpsert {
+        key: RecordKey { coll: CollectionId(coll), rec: RecordId::from_bytes([n as u8; 16]) },
+        deleted,
+        body: vec![1],
+    };
+    let d = DeviceId::new_random();
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 1, vec![0; 10]))],
+        records: vec![up(1, 1, false), up(2, 1, false), up(3, 1, true), up(4, 2, false), up(4, 2, true)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, p, batch).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(10, 2, &[(1, 2)]));
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 2, vec![0; 5]))],
+        records: vec![up(1, 1, true), up(3, 1, false), up(5, 1, false), up(4, 2, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, p, batch).await.unwrap();
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(DeviceId::new_random(), 1, vec![0; 7]))],
+        records: vec![up(9, 1, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, c, batch).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(22, 2, &[(1, 4), (2, 1)]));
+
+    // A write into either space reads the totals, when the account has limits.
+    assert_eq!(store.begin_write(t, p).await.unwrap().account_limits().await.unwrap().unwrap().usage.bytes, 22);
+    let mut w = store.begin_write(t, c).await.unwrap();
+    let held = w.account_limits().await.unwrap().unwrap();
+    assert_eq!((held.account, held.limits, held.usage), (a, smaller, usage(22, 2, &[(1, 4), (2, 1)])));
+    drop(w);
+    store.set_account_limits(t, a, &AccountLimits::default()).await.unwrap();
+    assert!(store.begin_write(t, p).await.unwrap().account_limits().await.unwrap().is_none(), "no limits");
+
+    // A prune takes its bytes off the account too.
+    assert_eq!(store.prune(t, p, Seq(2)).await.unwrap(), 1);
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(12, 2, &[(1, 4), (2, 1)]));
+    assert_eq!(store.account_usage_rebuild(t, a).await.unwrap(), usage(12, 2, &[(1, 4), (2, 1)]));
+
+    // Moving the child moves what it holds; moving it again to the same account changes nothing.
+    assert_eq!(store.set_space_account(t, c, Some(b)).await.unwrap(), Some(a));
+    assert_eq!(store.set_space_account(t, c, Some(b)).await.unwrap(), Some(b));
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(5, 1, &[(1, 3), (2, 1)]));
+    assert_eq!(store.account_usage(t, b).await.unwrap(), usage(7, 1, &[(1, 1)]));
+    assert!(matches!(store.set_space_account(t, SpaceId::new_v7(1), Some(b)).await, Err(StoreError::SpaceNotFound)));
+
+    // A rebuild counts the same; one that drifted comes back.
+    assert_eq!(store.account_usage_rebuild(t, b).await.unwrap(), usage(7, 1, &[(1, 1)]));
+    assert_eq!(store.account_usage_rebuild(t, AccountId::new_random()).await.unwrap(), AccountUsage::default());
+
+    // Deleting a space takes what it held off; so does making it count toward nobody.
+    store.space_delete(t, c, vec![]).await.unwrap();
+    assert_eq!(store.account_usage(t, b).await.unwrap(), usage(0, 0, &[]));
+    assert_eq!(store.set_space_account(t, p, None).await.unwrap(), Some(a));
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(0, 0, &[]));
+    assert_eq!(store.space(t, p).await.unwrap().unwrap().account, None);
+    store.set_space_account(t, p, Some(a)).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), usage(5, 1, &[(1, 3), (2, 1)]));
+
+    // Erasing the account forgets its limits and totals, and its spaces count toward nobody.
+    store.set_account_limits(t, a, &plan).await.unwrap();
+    assert!(store.account_erase(t, a, "w".into(), false, vec![]).await.unwrap());
+    assert_eq!(store.account_limits(t, a).await.unwrap(), AccountLimits::default());
+    assert_eq!(store.account_usage(t, a).await.unwrap(), AccountUsage::default());
+    assert_eq!(store.space(t, p).await.unwrap().unwrap().account, None);
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 3, vec![0; 3]))],
+        records: vec![up(6, 1, false)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, p, batch).await.unwrap();
+    assert_eq!(store.account_usage(t, a).await.unwrap(), AccountUsage::default());
+}
+
+/// Two spaces of one account written at once, each write adding a record only while the account's totals, read
+/// under its lock, are below its limit: together they never pass it.
+pub async fn account_totals_hold_under_concurrent_writers<S: SyncStore>(store: Arc<S>) {
+    const CAP: u64 = 7;
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let limits = AccountLimits { records: [(CollectionId(1), CAP)].into(), ..AccountLimits::default() };
+    store.set_account_limits(t, a, &limits).await.unwrap();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let ns = NewSpace { account: Some(a), ..new_space(SpaceMode::Readable, vec![]) };
+        spaces.push(ns.id);
+        store.create_space(t, ns).await.unwrap();
+    }
+    let writer = |store: Arc<S>, s: SpaceId| async move {
+        let d = DeviceId::new_random();
+        let mut added = 0u64;
+        for _ in 0..CAP {
+            let mut w = store.begin_write(t, s).await.unwrap();
+            let held = w.account_limits().await.unwrap().unwrap();
+            if held.usage.records.get(&CollectionId(1)).copied().unwrap_or(0) >= CAP {
+                break;
+            }
+            tokio::task::yield_now().await;
+            added += 1;
+            let batch = CommitBatch {
+                entries: vec![BatchEntry::Accept(change(d, added, vec![1]))],
+                records: vec![RecordUpsert {
+                    key: RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(added) },
+                    deleted: false,
+                    body: vec![1],
+                }],
+                ..CommitBatch::default()
+            };
+            w.commit(batch).await.unwrap();
+        }
+        added
+    };
+    let x = tokio::spawn(writer(store.clone(), spaces[0]));
+    let y = tokio::spawn(writer(store.clone(), spaces[1]));
+    let added = x.await.unwrap() + y.await.unwrap();
+    assert_eq!(added, CAP, "the two writers together stop at the limit");
+    let used = store.account_usage(t, a).await.unwrap();
+    assert_eq!(used.records.get(&CollectionId(1)), Some(&CAP));
+    assert_eq!(store.account_usage_rebuild(t, a).await.unwrap(), used);
+}
+
+/// A field key is remembered once per generation, and a destroyed scope stays destroyed, also one that had no key.
+pub async fn field_keys_are_made_once_and_stay_destroyed<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let id = [7; 16];
+    let (person, space) = (FieldKeyScope::Subject(id), FieldKeyScope::Space(SpaceId::from_bytes(id)));
+    let name = |scope, generation| FieldKeyName { tenant: t, scope, generation };
+    let made = |generation, wrapped: &[u8]| StoredFieldKey {
+        generation,
+        wrapped: wrapped.into(),
+        created_ms: 5,
+        shredded_ms: None,
+    };
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![]);
+    assert!(store.field_key_put(name(person, 1), vec![1, 2], 5).await.unwrap());
+    assert!(!store.field_key_put(name(person, 1), vec![9], 6).await.unwrap(), "made once");
+    assert!(store.field_key_put(name(space, 1), vec![], 5).await.unwrap(), "a space with the same id");
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![made(1, &[1, 2])]);
+    assert_eq!(store.field_keys(TenantId::new_random(), person).await.unwrap(), vec![], "another tenant");
+
+    assert_eq!(store.field_keys_shred(t, person, 10).await.unwrap(), vec![1]);
+    let gone = StoredFieldKey { wrapped: vec![], shredded_ms: Some(10), ..made(1, &[]) };
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![gone.clone()]);
+    assert_eq!(store.field_keys(t, space).await.unwrap(), vec![made(1, &[])], "the space's stays");
+    assert!(!store.field_key_put(name(person, 1), vec![3], 11).await.unwrap());
+
+    // A new generation after it, then both are destroyed; the first time stands.
+    assert!(store.field_key_put(name(person, 2), vec![4], 5).await.unwrap());
+    assert_eq!(store.field_keys_shred(t, person, 20).await.unwrap(), vec![1, 2]);
+    let second = StoredFieldKey { wrapped: vec![], shredded_ms: Some(20), ..made(2, &[]) };
+    assert_eq!(store.field_keys(t, person).await.unwrap(), vec![gone, second]);
+
+    // Every destroyed key, a page at a time, whatever else the database holds.
+    let (mut after, mut mine) = (None, Vec::new());
+    loop {
+        let page = store.field_keys_shredded(after, 1).await.unwrap();
+        mine.extend(page.iter().copied().filter(|n| n.tenant == t));
+        match page.last() {
+            Some(last) => {
+                assert!(after.is_none_or(|a: FieldKeyName| a.to_bytes() < last.to_bytes()), "in order");
+                after = Some(*last);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(mine, vec![name(person, 1), name(person, 2)], "not the space's, which is in use");
+
+    let never = FieldKeyScope::Subject([8; 16]);
+    assert_eq!(store.field_keys_shred(t, never, 30).await.unwrap(), vec![1]);
+    assert!(!store.field_key_put(name(never, 1), vec![5], 31).await.unwrap(), "destroyed before it was made");
+    let left = store.field_keys(t, never).await.unwrap();
+    assert_eq!((left[0].generation, left[0].shredded_ms), (1, Some(30)));
+}
+
+/// Servers making and destroying one scope's first key at once agree: one key is kept, and once a shred returned the
+/// scope has no key in use.
+pub async fn field_keys_race_to_one_outcome<S: SyncStore>(store: Arc<S>) {
+    for round in 0..10u8 {
+        let t = TenantId::new_random();
+        let scope = FieldKeyScope::Subject([round; 16]);
+        let name = FieldKeyName { tenant: t, scope, generation: 1 };
+        let puts: Vec<_> = (0..4u8)
+            .map(|i| {
+                let store = store.clone();
+                tokio::spawn(async move { store.field_key_put(name, vec![i], 1).await.unwrap() })
+            })
+            .collect();
+        let shred = (round % 2 == 1).then(|| {
+            let store = store.clone();
+            tokio::spawn(async move { store.field_keys_shred(t, scope, 2).await.unwrap() })
+        });
+        let mut won = 0;
+        for p in puts {
+            won += usize::from(p.await.unwrap());
+        }
+        let shredded = match shred {
+            Some(s) => {
+                assert_eq!(s.await.unwrap(), vec![1]);
+                true
+            }
+            None => false,
+        };
+        let keys = store.field_keys(t, scope).await.unwrap();
+        assert_eq!(keys.len(), 1, "round {round}");
+        assert_eq!(keys[0].shredded_ms.is_some(), shredded, "round {round}");
+        assert!(won == 1 || (shredded && won == 0), "round {round}: {won} made it");
+    }
 }
 
 /// The audit log keeps entries in order, per tenant or all together.
@@ -1759,4 +3850,26 @@ pub async fn audit_log_appends_and_pages<S: SyncStore>(store: &S) {
     let last = store.audit_page(None, third, 10).await.unwrap();
     assert_eq!(last[0].id, fourth);
     assert_eq!((last[0].entry.tenant, last[0].entry.request_id.as_ref()), (None, None));
+}
+
+/// The storage size names each sized table once, in order, with bytes on disk that fit in the database's; the
+/// change log's rows show up once written (at once on SQLite, within the statistics' delay elsewhere).
+pub async fn storage_size_names_every_sized_table<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    fill(store, t, s, 20, 512).await;
+    let mut size = store.storage_size().await.unwrap();
+    // Up to 30 s: Postgres flushes its statistics when a connection goes idle, MySQL recounts in the background.
+    for _ in 0..150 {
+        if size.tables.iter().any(|x| x.table == "changes" && x.rows > 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        size = store.storage_size().await.unwrap();
+    }
+    let names: Vec<&str> = size.tables.iter().map(|x| x.table).collect();
+    assert_eq!(names, crate::SIZED_TABLES, "{size:?}");
+    assert!(size.tables.iter().all(|x| x.bytes > 0), "every table takes some room: {size:?}");
+    let sum: u64 = size.tables.iter().map(|x| x.bytes).sum();
+    assert!(size.database_bytes >= sum, "the database holds the tables: {size:?}");
+    assert!(size.tables[0].rows > 0, "the change log's rows are counted: {size:?}");
 }

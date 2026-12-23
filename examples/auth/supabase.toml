@@ -1,0 +1,14 @@
+# Supabase Auth with asymmetric JWT signing keys (Project Settings > JWT Keys; ES256 by default, or RS256).
+# The legacy shared secret (HS256) is development-only in teisync (hs256_dev_secret with TEISYNC_ALLOW_DEV_SECRETS=1):
+# anyone holding it can mint a token for any user, so migrate to signing keys before production. Copy this entry
+# into teisync.toml and replace the project ref. Tested against a mock issuer of this shape
+# (server/bin/src/config/issuer_examples.rs).
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://abcdefghijklmnopqrst.supabase.co/auth/v1"   # https://<project ref>.supabase.co/auth/v1
+audiences = ["authenticated"]
+jwks_url = "https://abcdefghijklmnopqrst.supabase.co/auth/v1/.well-known/jwks.json"
+algorithms = ["ES256"]                    # ["RS256"] for an RSA signing key
+require_kid = true
+claim_values = { role = "authenticated" } # refuses the anon and service_role keys, which are JWTs too
+roles_claim = "user_role"                 # optional: a claim a custom access token hook adds

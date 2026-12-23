@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>teisync sync inspector</title>
+<link rel="stylesheet" href="/v1/admin/inspector.css">
+</head>
+<body>
+<main>
+<h1>Sync inspector</h1>
+<p class="lead">Why isn't a device syncing? Enter an account and read the checklist for each of its devices.
+The admin token stays in this tab's memory: it is never saved or put in the address.</p>
+<noscript><p class="fail">This page needs JavaScript to ask the server and show its answer.</p></noscript>
+<form id="ask" autocomplete="off">
+<div class="fields">
+<label for="token">Admin token</label>
+<input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="kept in memory only">
+<label for="tenant">Tenant</label>
+<input id="tenant" required spellcheck="false">
+<label for="account">Account</label>
+<input id="account" spellcheck="false" placeholder="account id, or use a subject">
+<label for="subject">Subject</label>
+<input id="subject" spellcheck="false" placeholder="instead of an account id">
+<label for="issuer">Issuer</label>
+<input id="issuer" spellcheck="false" placeholder="optional, with a subject">
+<label for="device">Device</label>
+<input id="device" spellcheck="false" placeholder="optional: one device only">
+</div>
+<div class="actions">
+<button id="go" type="submit">Inspect</button>
+<button id="forget" type="button">Forget token</button>
+<span id="token-state" class="muted"></span>
+</div>
+</form>
+<p id="status" role="status"></p>
+<section id="results"></section>
+</main>
+<script src="/v1/admin/inspector.js"></script>
+</body>
+</html>

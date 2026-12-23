@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
+use redis::IntoConnectionInfo as _;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig, PubSubSink, PubSubStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -65,7 +66,7 @@ impl ValkeyBus {
     /// Connects to `url` with `options`. Needs a tokio runtime: the pub/sub connection runs in a spawned task that
     /// lives until this bus and all its subscriptions are dropped.
     pub async fn connect_with(url: &str, options: ValkeyOptions) -> Result<Self, BusError> {
-        let client = redis::Client::open(url).map_err(|e| BusError::Connection(e.to_string()))?;
+        let client = client(url)?;
         // The pub/sub connection first: it tries once, so an unreachable server fails fast.
         let (sink, stream) = open_pubsub(&client, options.command_timeout).await?;
         let config = ConnectionManagerConfig::new()
@@ -83,7 +84,61 @@ impl ValkeyBus {
     pub fn topic_count(&self) -> usize {
         self.hub.len()
     }
+
+    /// Takes one request from every rate bucket in `buckets` (`(key, per_sec, burst)`), or from none, shared by
+    /// every node: a GCRA bucket holds `burst` requests and gains `per_sec` a second (`per_sec` 0: no limit). One
+    /// round trip; Valkey's own clock times it, so the nodes' clocks don't matter. `Ok(None)` when each had room;
+    /// `Ok(Some((i, wait)))` when the bucket at index `i` was dry for `wait` more (nothing was taken). A bucket's key
+    /// lapses once it would be full again.
+    pub async fn take_rates(&self, buckets: &[(&str, u32, u32)]) -> Result<Option<(usize, Duration)>, BusError> {
+        if buckets.is_empty() {
+            return Ok(None);
+        }
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(TAKE_RATES).arg(buckets.len());
+        for (key, _, _) in buckets {
+            cmd.arg(*key);
+        }
+        for (_, per_sec, burst) in buckets {
+            // The microseconds between requests: 0 never refuses.
+            let interval = if *per_sec == 0 { 0 } else { 1_000_000 / u64::from(*per_sec) };
+            cmd.arg(interval).arg((*burst).max(1));
+        }
+        let mut conn = self.publisher.clone();
+        let (at, wait_us): (i64, i64) = cmd.query_async(&mut conn).await?;
+        Ok(usize::try_from(at)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .map(|i| (i, Duration::from_micros(u64::try_from(wait_us).unwrap_or(0)))))
+    }
 }
+
+/// GCRA over every bucket in `KEYS` (`ARGV`: each one's interval in microseconds, then its burst), all or none:
+/// `{0, 0}` when each had room and gave one, else `{i, wait}` for the first dry one (1-based; microseconds).
+/// A bucket's key holds its theoretical arrival time, written with `%.0f` (a Lua number would lose digits).
+const TAKE_RATES: &str = r"
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000000 + tonumber(t[2])
+local tats = {}
+for i = 1, #KEYS do
+  local interval = tonumber(ARGV[2 * i - 1])
+  local burst = tonumber(ARGV[2 * i])
+  local tat = tonumber(redis.call('GET', KEYS[i]) or now) or now
+  if tat < now then tat = now end
+  local next_tat = tat + interval
+  local allow_at = next_tat - interval * burst
+  if allow_at > now then
+    return {i, allow_at - now}
+  end
+  tats[i] = next_tat
+end
+for i = 1, #KEYS do
+  if tats[i] > now then
+    redis.call('SET', KEYS[i], string.format('%.0f', tats[i]), 'PX', math.ceil((tats[i] - now) / 1000) + 1)
+  end
+end
+return {0, 0}
+";
 
 impl Bus for ValkeyBus {
     async fn publish(&self, ev: BusEvent) -> Result<(), BusError> {
@@ -103,6 +158,50 @@ impl Bus for ValkeyBus {
         redis::cmd("PING").query_async::<String>(&mut conn).await.map(drop).map_err(BusError::from)
     }
 
+    async fn watch(&self, topic: &Topic, member: &str, ttl: Duration) -> Result<(), BusError> {
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let mut conn = self.publisher.clone();
+        // A sorted set per topic, scored by when each member lapses; the key itself lapses with its last member.
+        redis::pipe()
+            .atomic()
+            .cmd("ZADD")
+            .arg(watch_key(topic))
+            .arg(now_ms().saturating_add(ttl_ms))
+            .arg(member)
+            .ignore()
+            .cmd("PEXPIRE")
+            .arg(watch_key(topic))
+            .arg(ttl_ms)
+            .ignore()
+            .query_async::<()>(&mut conn)
+            .await
+            .map_err(BusError::from)
+    }
+
+    async fn unwatch(&self, topic: &Topic, member: &str) -> Result<(), BusError> {
+        let mut conn = self.publisher.clone();
+        redis::cmd("ZREM")
+            .arg(watch_key(topic))
+            .arg(member)
+            .query_async::<i64>(&mut conn)
+            .await
+            .map(drop)
+            .map_err(BusError::from)
+    }
+
+    async fn watchers(&self, topic: &Topic, except: &str) -> Result<u32, BusError> {
+        let mut conn = self.publisher.clone();
+        let n: i64 = redis::cmd("EVAL")
+            .arg(WATCHERS)
+            .arg(1)
+            .arg(watch_key(topic))
+            .arg(now_ms())
+            .arg(except)
+            .query_async(&mut conn)
+            .await?;
+        Ok(u32::try_from(n.max(0)).unwrap_or(u32::MAX))
+    }
+
     async fn subscribe(&self, topic: &Topic) -> Result<Subscription, BusError> {
         let (sub, first) = self.hub.subscribe(topic, Some(self.upstream.clone()));
         if first {
@@ -113,6 +212,34 @@ impl Bus for ValkeyBus {
         }
         Ok(sub)
     }
+}
+
+/// Drops the members that lapsed and counts the `who`s of the rest (`who/instance`), but `ARGV[2]`.
+const WATCHERS: &str = r"
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+local seen, n = {}, 0
+for _, m in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+  local who = string.match(m, '^[^/]*')
+  if who ~= ARGV[2] and not seen[who] then
+    seen[who] = true
+    n = n + 1
+  end
+end
+return n
+";
+
+/// The sorted set of who watches `topic` (keys and pub/sub channels are separate namespaces).
+fn watch_key(topic: &Topic) -> String {
+    let mut key = topic.channel();
+    key.push_str(":watchers");
+    key
+}
+
+/// The wall clock in Unix milliseconds: scores are compared across nodes, so they use the shared clock.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The background task that owns the pub/sub connection.
@@ -224,10 +351,28 @@ impl Task {
     }
 }
 
+/// A client for `url` whose connections have Nagle's algorithm off (`TCP_NODELAY`): a PUBLISH or a rate-limit
+/// check leaves when it is written, rather than waiting for Valkey's delayed ACK of the command before it.
+fn client(url: &str) -> Result<redis::Client, BusError> {
+    let info = url.into_connection_info().map_err(|e| BusError::Connection(e.to_string()))?;
+    let tcp = info.tcp_settings().clone().set_nodelay(true);
+    redis::Client::open(info.set_tcp_settings(tcp)).map_err(|e| BusError::Connection(e.to_string()))
+}
+
 /// A new pub/sub connection, or a [`BusError::Connection`] if it takes longer than `limit`.
 async fn open_pubsub(client: &redis::Client, limit: Duration) -> Result<(PubSubSink, PubSubStream), BusError> {
     let pubsub = timeout(limit, client.get_async_pubsub())
         .await
         .map_err(|_| BusError::Connection("connecting to the bus timed out".into()))??;
     Ok(pubsub.split())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn connections_turn_nagle_off() {
+        let client = super::client("redis://127.0.0.1:6379").unwrap();
+        assert!(client.get_connection_info().tcp_settings().nodelay());
+        assert!(super::client("not a url").is_err());
+    }
 }

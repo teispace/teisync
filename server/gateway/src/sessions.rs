@@ -27,7 +27,7 @@ use axum::routing::post;
 use serde::Deserialize;
 use teisync_auth::{Authenticator, RefreshToken, Sessions};
 use teisync_foundation::{AccountId, Clock, DeviceId, TenantId};
-use teisync_server_core::{Limited, Limiter};
+use teisync_server_core::{Limited, Limiter, Who};
 use teisync_storage::{NewSession, SessionRotation, SyncStore};
 
 use crate::rest::{fail, limited};
@@ -51,18 +51,42 @@ pub struct SessionApi<S, A> {
     pub limiter: Arc<Limiter>,
 }
 
-#[derive(Deserialize)]
+/// An ID token to exchange for a server session.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = SessionExchange)]
 struct ExchangeIn {
+    /// The ID token from one of the tenant's trusted issuers, checked like any sync token (never a session's own
+    /// access token).
     id_token: String,
+    /// The device (a UUID) to bind the session to; a device the issuer names wins over it.
     #[serde(default)]
     device: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// A session's refresh token.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = SessionRefresh)]
 struct RefreshIn {
+    /// The refresh token from the last exchange or refresh.
     refresh_token: String,
+}
+
+/// A session's tokens.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `answer` writes it with `json!`
+struct SessionTokens {
+    /// What the device sends to sync and the HTTP APIs as `Authorization: Bearer …`.
+    access_token: String,
+    /// Always `Bearer`.
+    token_type: String,
+    /// Seconds until the access token expires.
+    expires_in: u64,
+    /// What `/v1/auth/refresh` and `/v1/auth/logout` take; keep it secret.
+    refresh_token: String,
+    /// Seconds until the refresh token expires.
+    refresh_expires_in: u64,
 }
 
 impl<S, A> std::fmt::Debug for SessionApi<S, A> {
@@ -88,6 +112,27 @@ fn busy() -> Response {
     fail(StatusCode::SERVICE_UNAVAILABLE, "try again later")
 }
 
+/// Exchanges an ID token for a server session.
+///
+/// `POST /v1/auth/exchange`: checks the ID token (in the body, so the route takes no `Authorization`) like any sync
+/// token, once, and answers an access token and a refresh token (lifetimes in seconds). The access token is what the
+/// device sends to sync and the HTTP APIs; `device` (a UUID) binds it to that device. A removed registered device
+/// can't sign in again bound to its id (403). The answer is never cached (`Cache-Control: no-store`).
+#[utoipa::path(
+    post,
+    path = "/v1/auth/exchange",
+    operation_id = "exchangeSession",
+    tag = "auth",
+    request_body = ExchangeIn,
+    responses(
+        (status = 200, description = "The session's tokens", body = SessionTokens),
+        (status = 401, description = "The ID token is refused: sign in again", body = crate::openapi::Error),
+        (status = 403, description = "This device was removed", body = crate::openapi::Error),
+        (status = 429, description = "Over the HTTP rate limit", body = crate::openapi::Error,
+            headers(("Retry-After" = u64, description = "Seconds to wait before trying again"))),
+    ),
+    security(()),
+)]
 async fn exchange<S: SyncStore, A: Authenticator>(
     State(api): State<Arc<SessionApi<S, A>>>,
     Json(body): Json<ExchangeIn>,
@@ -103,7 +148,7 @@ async fn exchange<S: SyncStore, A: Authenticator>(
     };
     let now = api.clock.now_ms();
     let Ok(p) = api.auth.authenticate(&body.id_token, now).await else { return signed_out() };
-    if let Err(r) = api.limiter.check(Limited::Http, None, p.tenant, Some(p.account)) {
+    if let Err(r) = api.limiter.check(Limited::Http, None, &Who::signed_in(p.tenant, p.account, p.device)).await {
         return limited(&r);
     }
     // A device the issuer named wins over one the device claims.
@@ -127,15 +172,35 @@ async fn exchange<S: SyncStore, A: Authenticator>(
     .await
 }
 
+/// Refreshes a server session.
+///
+/// `POST /v1/auth/refresh`: the refresh token is in the body (no `Authorization`). Answers as the exchange does, with
+/// a new refresh token; the old one stops working. Sending the old token again within 30 seconds of that refresh,
+/// while the new one is unused, answers the very same pair: the device lost the first answer. Any other reuse signs
+/// that sign-in out everywhere (someone has a copy), and answers 401, as does a removed device's token.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/refresh",
+    operation_id = "refreshSession",
+    tag = "auth",
+    request_body = RefreshIn,
+    responses(
+        (status = 200, description = "The session's new tokens", body = SessionTokens),
+        (status = 401, description = "The refresh token is refused: sign in again", body = crate::openapi::Error),
+        (status = 429, description = "Over the HTTP rate limit", body = crate::openapi::Error,
+            headers(("Retry-After" = u64, description = "Seconds to wait before trying again"))),
+    ),
+    security(()),
+)]
 async fn refresh<S: SyncStore, A: Authenticator>(
     State(api): State<Arc<SessionApi<S, A>>>,
     Json(body): Json<RefreshIn>,
 ) -> Response {
     let now = api.clock.now_ms();
+    // Only the address's rate applies (judged before routing). The tenant in a refresh token is the caller's word
+    // until the store finds the token, so charging it would let made-up tokens spend another tenant's budget; and
+    // a rotation that went through isn't refused afterwards, which could cost the device its sign-in.
     let Some((tenant, old, next)) = api.sessions.successor(&body.refresh_token, now) else { return signed_out() };
-    if let Err(r) = api.limiter.check(Limited::Http, None, tenant, None) {
-        return limited(&r);
-    }
     let grace = u64::try_from(REFRESH_GRACE.as_millis()).unwrap_or(u64::MAX);
     let (account, device, issued, next) =
         match api.store.session_rotate(tenant, old, next.hash, next.expires_at_ms, now, grace).await {
@@ -179,16 +244,32 @@ async fn removed<S: SyncStore, A>(
     }
 }
 
+/// Ends a server session.
+///
+/// `POST /v1/auth/logout`: ends the sign-in the refresh token (in the body, no `Authorization`) belongs to; 204, also
+/// when it was already gone.
+#[utoipa::path(
+    post,
+    path = "/v1/auth/logout",
+    operation_id = "logoutSession",
+    tag = "auth",
+    request_body = RefreshIn,
+    responses(
+        (status = 204, description = "Signed out (or already gone)"),
+        (status = 429, description = "Over the HTTP rate limit", body = crate::openapi::Error,
+            headers(("Retry-After" = u64, description = "Seconds to wait before trying again"))),
+    ),
+    security(()),
+)]
 async fn logout<S: SyncStore, A: Authenticator>(
     State(api): State<Arc<SessionApi<S, A>>>,
     Json(body): Json<RefreshIn>,
 ) -> Response {
+    // Only the address's rate (judged before routing): the token's tenant is the caller's word, and charging it
+    // would let anyone spend another tenant's budget with made-up tokens.
     let Some((tenant, token)) = Sessions::parse_refresh(&body.refresh_token) else {
         return StatusCode::NO_CONTENT.into_response();
     };
-    if let Err(r) = api.limiter.check(Limited::Http, None, tenant, None) {
-        return limited(&r);
-    }
     match api.store.session_revoke(tenant, token).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => busy(),
@@ -236,3 +317,8 @@ fn answer<S, A>(
     res.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
     res
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(exchange, refresh, logout))]
+pub(crate) struct Doc;

@@ -105,7 +105,16 @@ impl World {
         let id = SpaceId::new_v7(NOW);
         let members =
             members.iter().map(|&account| Member { account, role: ROLE_WRITER, state: MemberState::Active }).collect();
-        let ns = NewSpace { id, kind: kind.into(), mode, parent: None, created_ms: 1, members };
+        let ns = NewSpace {
+            account: None,
+            capped: false,
+            id,
+            kind: kind.into(),
+            mode,
+            parent: None,
+            created_ms: 1,
+            members,
+        };
         self.server.store().create_space(self.tenant, ns).await.unwrap();
         id
     }
@@ -325,6 +334,10 @@ async fn spaces_access_and_parameters_bound_what_a_subscription_reads() {
     assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
     let id = da.subscribe("list_recent", &BTreeMap::from([("list".to_owned(), Value::I64(3))])).unwrap();
     assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
+    // A rule stream is read whole: asking it for a page is refused (design §6.4, queries).
+    let paged = BTreeMap::from([(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(10))]);
+    let id = da.subscribe("my_open_tasks", &paged).unwrap();
+    assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
     // An unknown stream isn't a rule (it may be a window).
     assert!(w.server.subscribe_rules(&sa, 9, "nope", &BTreeMap::new(), &[], None).await.unwrap().is_none());
 
@@ -346,6 +359,10 @@ async fn spaces_access_and_parameters_bound_what_a_subscription_reads() {
     let wr = w.server.store().begin_write(w.tenant, board).await.unwrap();
     let batch = teisync_storage::CommitBatch { members: vec![gone], ..Default::default() };
     wr.commit(batch).await.unwrap();
+    // The open connection gets the account's spaces again: `board` syncs in full, so only its grant going lets
+    // what the subscription held there leave.
+    let Incoming::Welcome { spaces, .. } = w.server.regrant(&sa).await.unwrap() else { panic!() };
+    da.set_grants(alice, &spaces).unwrap();
     sync(&w.server, &sa, &mut da, ia).await;
     assert_eq!(ids(&da, board), BTreeSet::new(), "a space left: its records leave the device");
     assert_eq!(ids(&da, team), [in_team].into());

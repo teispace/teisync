@@ -12,8 +12,8 @@ public inline fun leaveRequest(block: com.teispace.teisync.proto.client.v1.Leave
   com.teispace.teisync.proto.client.v1.LeaveRequestKt.Dsl._create(com.teispace.teisync.proto.client.v1.LeaveRequest.newBuilder()).apply { block() }._build()
 /**
  * ```
- * Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
- * member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+ * Leaves a private space. The account stops receiving it at once, and its devices drop the space
+ * (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
  * admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
  * (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
  * ```

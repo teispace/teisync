@@ -1,0 +1,37 @@
+# Space kinds: how they sync, who writes them, where their members come from.
+=== old
+version = 1
+[spaces.team]
+write_roles = [1, 2]
+[spaces.club]
+sync = "rules"
+[spaces.family]
+write_roles = [1, 2, 3]
+[spaces.org]
+=== new
+version = 2
+[spaces.team]
+sync = "rules"
+[spaces.club]
+[spaces.family]
+write_roles = [1]
+[spaces.org]
+members = "external"
+=== report
+schema 1 -> 2: 1 breaking, 3 needing care, 0 compatible
+
+breaking [space_sync_rules] space kind team: sync full -> rules
+  The server stops sending these spaces' logs. Apps on the old schema follow the log, so they stop receiving changes in these spaces until they update. Declare a new space kind for new spaces.
+
+needs care [space_sync_full] space kind club: sync rules -> full
+  Devices on the new schema download these spaces whole; apps on the old schema keep reading them through their streams.
+
+needs care [space_write_roles_changed] space kind family: write_roles [1, 2, 3] -> [1]
+  Pending writes from roles that lose it are refused (`forbidden`). In private spaces, devices on the old schema refuse sealed changes from roles that gain it, until they update.
+
+needs care [space_members_changed] space kind org: members `members` -> `external`
+  Who may change these spaces' members changes at once on the server: with `external`, invitations and requests from apps are refused and the membership feed is the only source.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

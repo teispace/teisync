@@ -38,6 +38,8 @@ fn fixture(name: &str) -> Fixture {
     let server = Server::new(Arc::new(store), Some(schema()), Arc::new(Wall));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "shared".into(),
         mode: SpaceMode::Readable,

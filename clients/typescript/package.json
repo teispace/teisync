@@ -1,0 +1,20 @@
+{
+  "name": "@teisync/client",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A TypeScript client for the teisync server's HTTP API, generated from docs/openapi.json",
+  "type": "module",
+  "scripts": {
+    "generate": "openapi-typescript ../../docs/openapi.json -o schema.d.ts",
+    "check": "tsc --noEmit",
+    "smoke": "node smoke.ts"
+  },
+  "dependencies": {
+    "openapi-fetch": "0.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

@@ -20,8 +20,10 @@
 //! metadata only; a franked message adds `record` and `franking`: hex `commitment` and `tag`), `member.changed`
 //! (`member`: account, role, state; `by`: the acting account, when one acted; `cause`), `space.created`,
 //! `space.deleted` (`cause`: `admin`, `member` or `account.erased`; `by`),
-//! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`). `fields` is the record as of the commit, only in readable and server
-//! spaces, only for collections the feed lists in `values`, never for collections marked private.
+//! `device.registered`, `device.revoked`, `account.erased` (`account`, `subject`), `file.added`, `file.released`, `file.removed` (`blob`, `size`),
+//! `notify.sent` and `notify.failed` (`notice`, `recipient`, `platform`, `class`, `targets`, `tries`, `reason`). `fields` is the record as of the commit, only in readable and server
+//! spaces, only for collections the feed lists in `values`, never for collections marked private. Sensitive, secret and
+//! server-encrypted fields (design §5.1) are left out and named in `fields_withheld`: the outbox keeps events in clear.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,11 +38,12 @@ use teisync_merge::{Op, Record};
 use teisync_schema::{Privacy, Schema};
 use teisync_storage::{
     FeedId, FeedStats, Member, MemberState, NewOutboxEvent, NewSpace, OutboxEvent, RecordKey, RecordUpsert, SpaceInfo,
-    SpaceMode, StoredFeed,
+    SpaceMode, SpaceStatus, StoredFeed,
 };
 
 use crate::CoreError;
 use crate::json::{hex, value_json};
+use crate::notify::{Notice, Reach};
 
 /// How a feed is consumed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -64,6 +67,37 @@ pub enum OnFull {
     Block,
 }
 
+/// How a webhook feed's posts are shaped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Format {
+    /// `{"events": [...]}`, `application/json`.
+    #[default]
+    Teisync,
+    /// A [CloudEvents 1.0](https://cloudevents.io) batch, `application/cloudevents-batch+json`: an array of events
+    /// whose `data` is the teisync event (see [`cloud_event`]).
+    Cloudevents,
+    /// One CloudEvent per post in structured mode, `application/cloudevents+json`: the event of [`cloud_event`], for
+    /// receivers that don't take batches.
+    CloudeventsStructured,
+    /// One CloudEvent per post in binary mode: its attributes in `ce-*` headers and the teisync event as the
+    /// `application/json` body.
+    CloudeventsBinary,
+}
+
+impl Format {
+    /// Whether each post carries one event.
+    pub const fn one_per_post(self) -> bool {
+        matches!(self, Self::CloudeventsStructured | Self::CloudeventsBinary)
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+    fn is_default(&self) -> bool {
+        *self == Self::Teisync
+    }
+}
+
 /// Where a feed was defined.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,7 +110,7 @@ pub enum Origin {
 }
 
 /// A feed's definition, stored as JSON with the feed.
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FeedSpec {
     /// Webhook or pull.
@@ -97,6 +131,10 @@ pub struct FeedSpec {
     /// Only events about spaces of these kinds; empty: all (and events about no space, such as devices').
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub space_kinds: Vec<String>,
+    /// Only events about these spaces (UUID text); empty: all (and events about no space). Needs [`Self::tenant`]:
+    /// space ids are per tenant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<String>,
     /// Only record and entry events of these collections (other kinds pass); empty: all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
@@ -110,38 +148,128 @@ pub struct FeedSpec {
     /// What happens when it is full.
     #[serde(default)]
     pub on_full: OnFull,
+    /// Webhooks: how posts are shaped.
+    #[serde(default, skip_serializing_if = "Format::is_default")]
+    pub format: Format,
+    /// Webhooks: secrets that sign beside [`FeedSpec::secret`] after a rotation, so a receiver can move to the new
+    /// one at its own pace (each post carries one signature per live secret).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_secrets: Vec<OldSecret>,
+    /// Webhooks: whether posts also carry the older `teisync-signature` header (deprecated; the Standard Webhooks
+    /// headers are always sent).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub teisync_signature: bool,
     /// Where it was defined.
     #[serde(default)]
     pub origin: Origin,
 }
 
+impl Default for FeedSpec {
+    fn default() -> Self {
+        Self {
+            kind: FeedKind::default(),
+            url: None,
+            secret: None,
+            tenant: None,
+            kinds: Vec::new(),
+            space_kinds: Vec::new(),
+            spaces: Vec::new(),
+            collections: Vec::new(),
+            values: Vec::new(),
+            max_pending: None,
+            on_full: OnFull::default(),
+            format: Format::default(),
+            old_secrets: Vec::new(),
+            teisync_signature: true,
+            origin: Origin::default(),
+        }
+    }
+}
+
+/// A secret a webhook signed with before a rotation: it keeps signing beside the current one until `until_ms`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OldSecret {
+    /// The secret.
+    pub secret: String,
+    /// When it stops signing, in Unix milliseconds; absent: while it is listed (a feed from the configuration file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+const fn is_true(b: &bool) -> bool {
+    *b
+}
+
 /// The most bytes of a feed name.
 pub const MAX_FEED_NAME: usize = 64;
 
+/// The most old secrets a webhook signs with beside its current one.
+pub const MAX_OLD_SECRETS: usize = 4;
+
+/// The prefix of a [Standard Webhooks](https://www.standardwebhooks.com) secret, whose key is the base64 after it.
+pub const WHSEC: &str = "whsec_";
+
+/// Checks a webhook secret: 16 to 256 bytes. (A `whsec_` secret whose rest isn't base64 is used as it is, as it
+/// always was.)
+fn check_secret(secret: &str) -> Result<(), String> {
+    if secret.len() < 16 || secret.len() > 256 {
+        return Err("a webhook needs a secret of 16 to 256 bytes".into());
+    }
+    Ok(())
+}
+
 impl FeedSpec {
     /// Checks the definition: a webhook has an `http(s)` URL and a secret of at least 16 bytes, a pull feed neither;
-    /// the tenant is an id; filters are short.
+    /// the tenant is an id; filters are short; a feed of spaces names their tenant.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_as_stored()?;
+        // Space ids are per tenant (devices choose them), so `spaces` alone could match another tenant's space.
+        if !self.spaces.is_empty() && self.tenant.is_none() {
+            return Err("a feed that names spaces names their tenant too".into());
+        }
+        Ok(())
+    }
+
+    /// [`Self::validate`] without the rules a definition stored before them may break (`spaces` without a
+    /// `tenant`), for a change that keeps its filters (a new secret): such a feed can still rotate a leaked secret.
+    /// It takes no event about a space until its tenant is named.
+    pub fn validate_as_stored(&self) -> Result<(), String> {
         match self.kind {
             FeedKind::Webhook => {
                 let url = self.url.as_deref().unwrap_or_default();
                 if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 2048 {
                     return Err("a webhook needs an http(s) url".into());
                 }
-                if self.secret.as_deref().is_none_or(|s| s.len() < 16 || s.len() > 256) {
-                    return Err("a webhook needs a secret of 16 to 256 bytes".into());
+                check_secret(self.secret.as_deref().unwrap_or_default())?;
+                if self.old_secrets.len() > MAX_OLD_SECRETS {
+                    return Err(format!("a webhook signs with at most {MAX_OLD_SECRETS} old secrets"));
+                }
+                for old in &self.old_secrets {
+                    check_secret(&old.secret)?;
                 }
             }
             FeedKind::Pull => {
-                if self.url.is_some() || self.secret.is_some() {
+                if self.url.is_some() || self.secret.is_some() || !self.old_secrets.is_empty() {
                     return Err("a pull feed has no url or secret".into());
+                }
+                if !self.format.is_default() || !self.teisync_signature {
+                    return Err("format and teisync_signature apply to webhooks only".into());
                 }
             }
         }
         if let Some(t) = &self.tenant {
             t.parse::<TenantId>().map_err(|_| "tenant is not a valid id".to_owned())?;
         }
-        let lists = [&self.kinds, &self.space_kinds, &self.collections, &self.values];
+        if self.spaces.iter().any(|s| s.parse::<SpaceId>().is_err()) {
+            return Err("spaces holds space ids".into());
+        }
+        let lists = [&self.kinds, &self.space_kinds, &self.spaces, &self.collections, &self.values];
         if lists.iter().any(|l| l.len() > 100 || l.iter().any(|x| x.is_empty() || x.len() > 128)) {
             return Err("filters hold at most 100 names of 1 to 128 bytes".into());
         }
@@ -149,6 +277,14 @@ impl FeedSpec {
             return Err("max_pending must be at least 1".into());
         }
         Ok(())
+    }
+}
+
+impl FeedSpec {
+    /// The secrets that sign a post at `now_ms`: the current one first, then the old ones still in their window.
+    pub fn signing_secrets(&self, now_ms: i64) -> Vec<&str> {
+        let live = self.old_secrets.iter().filter(|o| o.until_ms.is_none_or(|u| u > now_ms));
+        self.secret.as_deref().into_iter().chain(live.map(|o| o.secret.as_str())).collect()
     }
 }
 
@@ -182,6 +318,7 @@ pub struct Feed {
     /// Its definition.
     pub spec: FeedSpec,
     tenant: Option<TenantId>,
+    spaces: HashSet<SpaceId>,
     full: AtomicBool,
     dropped: AtomicU64,
 }
@@ -206,6 +343,10 @@ impl Feed {
             return false;
         }
         if !s.space_kinds.is_empty() && !ev.space.is_some_and(|sp| s.space_kinds.contains(&sp.kind)) {
+            return false;
+        }
+        // A space id names a space only within a tenant: a feed stored with `spaces` and no tenant takes none.
+        if !s.spaces.is_empty() && (self.tenant.is_none() || !ev.space.is_some_and(|sp| self.spaces.contains(&sp.id))) {
             return false;
         }
         match ev.collection.as_deref() {
@@ -305,8 +446,15 @@ struct Draft<'a> {
     actor: Actor,
     collection: Option<String>,
     extra: Map<String, Json>,
-    /// The fields, when some feed wants them: (collection's privacy allows it, the values).
-    values: Option<Json>,
+    /// The fields, when some feed wants them and the collection's privacy allows it.
+    values: Option<Values>,
+}
+
+/// The field values an event carries.
+struct Values {
+    fields: Json,
+    /// Fields left out because of their class or encryption ([`teisync_schema::Field::may_emit`]).
+    withheld: Vec<String>,
 }
 
 /// The feeds this server writes events for, and the turning of what happened into their outbox rows.
@@ -360,6 +508,7 @@ impl Events {
             next.push(Arc::new(Feed {
                 id: f.feed.clone(),
                 tenant: spec.tenant.as_deref().and_then(|t| t.parse().ok()),
+                spaces: spec.spaces.iter().filter_map(|s| s.parse().ok()).collect(),
                 spec,
                 full: AtomicBool::new(prev.is_some_and(|p| p.is_full())),
                 dropped: AtomicU64::new(prev.map_or(0, |p| p.dropped())),
@@ -441,11 +590,14 @@ impl Events {
             o.insert(k.clone(), v.clone());
         }
         if with_values && let Some(values) = &d.values {
-            let size = serde_json::to_vec(values).map_or(usize::MAX, |v| v.len());
+            let size = serde_json::to_vec(&values.fields).map_or(usize::MAX, |v| v.len());
             if size <= self.limits.max_values_bytes {
-                o.insert("fields".into(), values.clone());
+                o.insert("fields".into(), values.fields.clone());
             } else {
                 o.insert("fields_omitted".into(), true.into());
+            }
+            if !values.withheld.is_empty() {
+                o.insert("fields_withheld".into(), values.withheld.clone().into());
             }
         }
         // Serialising a map of JSON values can't fail.
@@ -520,7 +672,9 @@ impl Events {
                             Err(_) => extra.insert("key_hex".into(), hex(key).into()),
                         };
                         let readable = coll.is_some_and(|c| c.privacy != Privacy::Private);
-                        let values = value.filter(|_| readable).map(|v| json!({ "value": value_json(v) }));
+                        let values = value
+                            .filter(|_| readable)
+                            .map(|v| Values { fields: json!({ "value": value_json(v) }), withheld: Vec::new() });
                         (if value.is_some() { "entry.changed" } else { "entry.deleted" }, values)
                     }
                 };
@@ -593,6 +747,45 @@ impl Events {
         Ok(out)
     }
 
+    /// The event for a space's new status (`space.status`), with the status it had `before`.
+    pub fn space_status(
+        &self,
+        tenant: TenantId,
+        space: &SpaceInfo,
+        status: SpaceStatus,
+        actor: Actor,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let r = SpaceRef::from(space);
+        let mut extra = Map::new();
+        extra.insert("status".into(), status_name(status).into());
+        extra.insert("before".into(), status_name(space.status).into());
+        let d = Draft { kind: "space.status", tenant, space: Some(&r), actor, collection: None, extra, values: None };
+        self.emit(&d, None, now_ms)
+    }
+
+    /// The event for a space that moved to another `parent`, or out of one (then it has none) (`space.parent`). Its
+    /// members change with it, without an event each.
+    pub fn space_parent(
+        &self,
+        tenant: TenantId,
+        space: &SpaceInfo,
+        parent: Option<SpaceId>,
+        actor: Actor,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        let r = SpaceRef::from(space);
+        let mut extra = Map::new();
+        if let Some(p) = parent {
+            extra.insert("parent".into(), p.to_string().into());
+        }
+        if let Some(by) = actor.account {
+            extra.insert("by".into(), by.to_string().into());
+        }
+        let d = Draft { kind: "space.parent", tenant, space: Some(&r), actor, collection: None, extra, values: None };
+        self.emit(&d, None, now_ms)
+    }
+
     /// The event for a deleted space: `cause` says how (`admin`: the admin API; `member`: an admin of a private
     /// space, on its signed word; `account.erased`: the erasure of the only account in it), and `by` names the
     /// account for the last two.
@@ -662,6 +855,48 @@ impl Events {
             extra,
             values: None,
         };
+        self.emit(&d, None, now_ms)
+    }
+
+    /// What became of `notice` for one recipient on one platform (`reach`): `notify.sent` when a push there went
+    /// through, else `notify.failed` with its `reason`. It names the notification, the recipient, the platform,
+    /// the class, how many of the recipient's targets are on that platform and the attempts so far; never the
+    /// payload, the disclosed fields, a token or a target. The actor is the sender: a member (`device`), the app's
+    /// backend (`admin`), or the server firing a member's scheduled notification (`server`, with its account).
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify(
+        &self,
+        tenant: TenantId,
+        space: &SpaceRef,
+        notice: &Notice,
+        reach: &Reach,
+        targets: usize,
+        attempts: u32,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let source = match (notice.scheduled, notice.from) {
+            (true, _) => "server",
+            (false, Some(_)) => "device",
+            (false, None) => "admin",
+        };
+        let actor = Actor { source, account: notice.from, device: None, cause: None };
+        let mut extra = Map::new();
+        extra.insert("notice".into(), notice.id.clone().into());
+        extra.insert("recipient".into(), reach.account.to_string().into());
+        if !reach.platform.is_empty() {
+            extra.insert("platform".into(), reach.platform.clone().into());
+        }
+        extra.insert("class".into(), notice.class.as_str().into());
+        extra.insert("targets".into(), targets.into());
+        extra.insert("tries".into(), attempts.into());
+        if !reach.sent {
+            extra.insert("reason".into(), reach.reason.clone().unwrap_or_else(|| "refused".into()).into());
+        }
+        let kind = if reach.sent { "notify.sent" } else { "notify.failed" };
+        let d = Draft { kind, tenant, space: Some(space), actor, collection: None, extra, values: None };
         self.emit(&d, None, now_ms)
     }
 
@@ -767,17 +1002,15 @@ fn touched(ops: &[Op]) -> Vec<Target<'_>> {
     out
 }
 
-/// A record's live fields by name, from the commit's materialised records.
-fn record_values(schema: Option<&Schema>, records: &[RecordUpsert], key: RecordKey) -> Option<Json> {
+/// A record's live fields by name, from the commit's materialised records, without the ones that events may not carry.
+fn record_values(schema: Option<&Schema>, records: &[RecordUpsert], key: RecordKey) -> Option<Values> {
     let coll = schema?.by_id(key.coll)?;
     let row = records.iter().find(|r| r.key == key)?;
     let rec: Record = postcard::from_bytes(&row.body).ok()?;
-    let fields: Map<String, Json> = coll
-        .live_fields()
-        .into_iter()
-        .map(|f| (f.name.clone(), rec.get(f.tag).map_or(Json::Null, |v| value_json(&v))))
-        .collect();
-    Some(Json::Object(fields))
+    let (emitted, withheld): (Vec<_>, Vec<_>) = coll.live_fields().into_iter().partition(|f| f.may_emit());
+    let fields: Map<String, Json> =
+        emitted.into_iter().map(|f| (f.name.clone(), rec.get(f.tag).map_or(Json::Null, |v| value_json(&v)))).collect();
+    Some(Values { fields: Json::Object(fields), withheld: withheld.into_iter().map(|f| f.name.clone()).collect() })
 }
 
 /// An outbox event as delivered: its payload with `seq` (and `pos`, for pulls) added.
@@ -796,12 +1029,64 @@ pub fn render(ev: &OutboxEvent, with_pos: bool) -> Json {
     Json::Object(o)
 }
 
+/// An event as a CloudEvents 1.0 event (structured JSON): `id` and `time` from the event, `type` `teisync.<kind>`,
+/// `source` `/teisync/tenants/<tenant>`, `subject` the space when there is one, and the event, with its `seq`, as
+/// `data`.
+pub fn cloud_event(ev: &OutboxEvent) -> Json {
+    let data = render(ev, false);
+    let text = |k: &str| data.get(k).and_then(Json::as_str).map(str::to_owned);
+    let mut o = Map::new();
+    o.insert("specversion".into(), "1.0".into());
+    o.insert("id".into(), text("id").unwrap_or_else(|| format!("{}-{}", ev.feed.0, ev.pos.0)).into());
+    o.insert("source".into(), format!("/teisync/tenants/{}", ev.tenant).into());
+    o.insert("type".into(), format!("teisync.{}", text("kind").unwrap_or_default()).into());
+    let at_ms = data.get("at_ms").and_then(Json::as_u64).or_else(|| u64::try_from(ev.created_ms).ok());
+    if let Some(ms) = at_ms {
+        o.insert("time".into(), rfc3339(ms).into());
+    }
+    if let Some(space) = text("space") {
+        o.insert("subject".into(), space.into());
+    }
+    o.insert("datacontenttype".into(), "application/json".into());
+    o.insert("data".into(), data);
+    Json::Object(o)
+}
+
+/// Unix milliseconds as an RFC 3339 UTC time with milliseconds, such as `2025-12-06T05:46:40.000Z`.
+fn rfc3339(ms: u64) -> String {
+    let (secs, milli) = (ms / 1000, ms % 1000);
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm), valid for every u64 day count we see.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{milli:03}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
 /// The JSON name of a space mode.
 pub const fn mode_name(m: SpaceMode) -> &'static str {
     match m {
         SpaceMode::Private => "private",
         SpaceMode::Readable => "readable",
         SpaceMode::Server => "server",
+        _ => "other",
+    }
+}
+
+/// The JSON name of a space status.
+pub const fn status_name(s: SpaceStatus) -> &'static str {
+    match s {
+        SpaceStatus::Active => "active",
+        SpaceStatus::ReadOnly => "read_only",
+        SpaceStatus::Frozen => "frozen",
+        SpaceStatus::Archived => "archived",
+        SpaceStatus::Deleting => "deleting",
         _ => "other",
     }
 }
@@ -813,6 +1098,130 @@ pub const fn state_name(s: MemberState) -> &'static str {
         MemberState::Active => "active",
         MemberState::Left => "left",
         MemberState::Removed => "removed",
+        MemberState::Requested => "requested",
+        MemberState::Banned => "banned",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod cloud_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use teisync_storage::{OutboxPos, OutboxState};
+
+    #[test]
+    fn times_are_rfc3339() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(rfc3339(1_765_000_000_123), "2025-12-06T05:46:40.123Z");
+        assert_eq!(rfc3339(951_782_400_000), "2000-02-29T00:00:00.000Z");
+        assert_eq!(rfc3339(4_107_542_399_999), "2100-02-28T23:59:59.999Z");
+    }
+
+    #[test]
+    fn a_cloud_event_wraps_the_event() {
+        let tenant = TenantId::default();
+        let payload = json!({"id": "e1", "kind": "record.changed", "at_ms": 1_765_000_000_000u64,
+            "tenant": tenant.to_string(), "space": "s1"});
+        let ev = OutboxEvent {
+            pos: OutboxPos(7),
+            feed: FeedId("f".into()),
+            tenant,
+            space: SpaceId::default(),
+            seq: teisync_foundation::Seq(3),
+            created_ms: 0,
+            state: OutboxState::Pending,
+            attempts: 1,
+            last_error: None,
+            payload: serde_json::to_vec(&payload).unwrap(),
+        };
+        let c = cloud_event(&ev);
+        assert_eq!(c["specversion"], "1.0");
+        assert_eq!(c["id"], "e1");
+        assert_eq!(c["type"], "teisync.record.changed");
+        assert_eq!(c["source"], format!("/teisync/tenants/{tenant}"));
+        assert_eq!(c["subject"], "s1");
+        assert_eq!(c["time"], "2025-12-06T05:46:40.000Z");
+        assert_eq!(c["datacontenttype"], "application/json");
+        assert_eq!(c["data"]["seq"], 3);
+        assert_eq!(c["data"]["kind"], "record.changed");
+    }
+
+    #[test]
+    fn cloudevents_modes_are_named_and_post_one_event() {
+        for (name, format, one) in [
+            ("teisync", Format::Teisync, false),
+            ("cloudevents", Format::Cloudevents, false),
+            ("cloudevents_structured", Format::CloudeventsStructured, true),
+            ("cloudevents_binary", Format::CloudeventsBinary, true),
+        ] {
+            let spec: FeedSpec = serde_json::from_str(&format!(r#"{{"format":"{name}"}}"#)).unwrap();
+            assert_eq!((spec.format, spec.format.one_per_post()), (format, one), "{name}");
+        }
+        assert!(serde_json::from_str::<FeedSpec>(r#"{"format":"cloudevents-binary"}"#).is_err());
+    }
+
+    #[test]
+    fn only_webhooks_take_a_format() {
+        let pull = FeedSpec { kind: FeedKind::Pull, format: Format::Cloudevents, ..FeedSpec::default() };
+        assert!(pull.validate().is_err());
+        let spec: FeedSpec = serde_json::from_str(r#"{"kind":"webhook","format":"cloudevents"}"#).unwrap();
+        assert_eq!(spec.format, Format::Cloudevents);
+        // The default isn't written, so stored definitions stay as they were.
+        assert!(!serde_json::to_string(&FeedSpec::default()).unwrap().contains("format"));
+    }
+
+    #[test]
+    fn old_secrets_sign_until_their_window_ends() {
+        let old = |secret: &str, until_ms| OldSecret { secret: secret.into(), until_ms };
+        let spec = FeedSpec {
+            url: Some("https://backend.example/hooks".into()),
+            secret: Some("the-current-secret".into()),
+            old_secrets: vec![old("an-older-secret-1", Some(1_000)), old("an-older-secret-2", None)],
+            ..FeedSpec::default()
+        };
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.signing_secrets(999), ["the-current-secret", "an-older-secret-1", "an-older-secret-2"]);
+        assert_eq!(spec.signing_secrets(1_000), ["the-current-secret", "an-older-secret-2"]);
+        // Stored definitions without the new fields read as before: the older header on, no old secrets.
+        let stored: FeedSpec =
+            serde_json::from_str(r#"{"kind":"webhook","url":"https://x","secret":"0123456789abcdef"}"#).unwrap();
+        assert!(stored.teisync_signature && stored.old_secrets.is_empty());
+        let text = serde_json::to_string(&stored).unwrap();
+        assert!(!text.contains("teisync_signature") && !text.contains("old_secrets"), "{text}");
+        let off: FeedSpec = serde_json::from_str(r#"{"teisync_signature":false}"#).unwrap();
+        assert!(serde_json::to_string(&off).unwrap().contains(r#""teisync_signature":false"#));
+        // A pull feed signs nothing.
+        assert!(FeedSpec { kind: FeedKind::Pull, teisync_signature: false, ..FeedSpec::default() }.validate().is_err());
+        let pull =
+            FeedSpec { kind: FeedKind::Pull, old_secrets: vec![old("an-older-secret-1", None)], ..FeedSpec::default() };
+        assert!(pull.validate().is_err());
+        // At most four old secrets, each checked like the current one.
+        let many = FeedSpec { old_secrets: vec![old("an-older-secret-1", None); 5], ..spec.clone() };
+        assert!(many.validate().is_err());
+        assert!(FeedSpec { old_secrets: vec![old("short", None)], ..spec.clone() }.validate().is_err());
+    }
+
+    #[test]
+    fn a_feed_of_spaces_names_their_tenant() {
+        let space = "0193a1b2-0000-7000-8000-0000000000aa".to_owned();
+        let pull = FeedSpec { kind: FeedKind::Pull, spaces: vec![space], ..FeedSpec::default() };
+        assert!(pull.validate().is_err(), "another tenant may have a space with that id");
+        let tenant = Some("0193a1b2-0000-7000-8000-000000000001".to_owned());
+        assert!(FeedSpec { tenant, ..pull }.validate().is_ok());
+    }
+
+    #[test]
+    fn any_secret_of_sixteen_bytes_or_more_is_taken() {
+        let hook = |secret: &str| FeedSpec {
+            url: Some("https://backend.example/hooks".into()),
+            secret: Some(secret.into()),
+            ..FeedSpec::default()
+        };
+        assert!(hook("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").validate().is_ok());
+        // A whsec_ secret that isn't base64 after the prefix is used as it is, as before.
+        assert!(hook("whsec_my-team-shared-key-2024").validate().is_ok());
+        assert!(hook("a-plain-secret-of-16+").validate().is_ok());
+        assert!(hook("whsec_short").validate().is_err());
     }
 }

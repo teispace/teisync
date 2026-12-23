@@ -14,50 +14,78 @@
 //!    except in spaces that sync by rules, and pokes every sync-rule bucket the commit changed;
 //! 4. forwards bus events to the device, and a poke after lost events; a poke on a bucket a sync-rule subscription
 //!    reads sends the device that bucket's new rows, from where the connection last left it;
-//! 5. closes with `Unauthorized` when the token expires, after [`Timeouts::idle`] with nothing from the device,
+//! 5. closes with `Unauthorized` when the token expires, with `Retry` when a long-lived credential is due to sign in
+//!    again ([`teisync_auth::Principal::renew_at_ms`]), after [`Timeouts::idle`] with nothing from the device,
 //!    and when the server shuts down ([`Drain`]), asking the device to reconnect elsewhere.
 //!
 //! What a connection holds is bounded ([`Bounds`]): its outbound queue in frames and bytes, its inbound queue, its
 //! live subscriptions. A device that reads too slowly is closed for `slow` instead of growing the queue.
 
+mod contacts;
 mod devices;
 mod ephemeral;
+mod ephemeral_http;
 mod files;
 mod http;
+mod inspect;
 mod invites;
+mod ip_gate;
 mod keys;
 mod lifecycle;
 mod links;
+mod members;
+pub mod openapi;
 mod ops;
+mod push;
 mod queue;
+mod records;
 mod rest;
+mod scheduled;
 mod sessions;
+mod share_live;
+mod shares;
 mod signal;
+mod support;
 mod tls;
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+pub use contacts::contacts_router;
 pub use devices::devices_router;
+pub use ephemeral_http::{MAX_BATCH as MAX_EPHEMERAL_BATCH, ephemeral_router};
 pub use files::{
     FilePolicy, Files, GcReport, MAX_CHUNK_BYTES, MAX_DIRECT_BYTES, MAX_OBJECTS, ObjectIn, URL_TTL, files_router,
 };
 pub use http::router;
+pub use inspect::{
+    BucketView, ConnView, DeviceSeen, EventView, Gathered, Inspect, NodeView, PosView, SubView, TargetResult,
+    listen_inspect,
+};
+pub use ip_gate::{ClientIp, IpGate, Peer, TrustedProxies, ip_gate};
 pub use keys::keys_router;
 pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
 pub use links::links_router;
+pub use members::members_router;
 pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
+pub use push::{MAX_PER_DEVICE as MAX_PUSH_TARGETS, NotifyIn, ToIn, notify_refusal, push_router};
 pub use queue::{Bounds, OutRx, OutTx, outbound};
+pub use records::{read_refusal, records_router};
+pub use scheduled::{armed_topic, listen_armed};
 pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
+pub use share_live::{MAX_COPIES, MAX_COPY_BYTES, MAX_FOLLOWERS, MAX_FOLLOWERS_PER_LINK};
+pub use shares::{shares_json, shares_router};
 use std::collections::{BTreeMap, HashMap, HashSet};
+pub use support::{support_router, support_shown};
 pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_config as tls_server_config};
 
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
-use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased};
+use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -68,6 +96,12 @@ use tracing::Instrument;
 
 /// The shortest and longest wait a shut-down server asks of its devices, so they don't all come back at once.
 const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
+/// How long a connection waits before it sends the account's spaces again, so many changes at once (an account that
+/// joins a family with fifty spaces) cost one list.
+const REGRANT_AFTER: Duration = Duration::from_millis(50);
+/// The shortest time between two lists on one connection, when changes keep coming; also the wait after one that
+/// couldn't be read.
+const REGRANT_EVERY: Duration = Duration::from_secs(1);
 
 /// The gateway's parts.
 pub struct Gateway<S, A, B> {
@@ -85,12 +119,26 @@ pub struct Gateway<S, A, B> {
     pub drain: Drain,
     /// What one connection may hold.
     pub bounds: Bounds,
+    /// The channel rates of accounts sending ephemeral messages over HTTP.
+    ephemeral_rates: ephemeral_http::HttpRates,
+    /// The streams following share links' live parts on this node.
+    followers: share_live::Followers,
+    /// What the sync inspector shows of this node's connections and recent refusals (#194).
+    pub inspect: Arc<Inspect>,
+}
+
+impl<S, A, B: Bus> Gateway<S, A, B> {
+    /// Ends at once the streams following share link `id` of `space` (it was revoked), on every node.
+    pub async fn share_revoked(&self, tenant: TenantId, space: SpaceId, id: [u8; 16]) {
+        share_live::end(&*self.bus, tenant, space, &id).await;
+    }
 }
 
 impl<S, A, B> Gateway<S, A, B> {
     /// A gateway with the default timeouts.
     pub fn new(server: Arc<Server<S>>, auth: Arc<A>, bus: Arc<B>, clock: Arc<dyn Clock>) -> Self {
         Self {
+            inspect: Arc::new(Inspect::new(clock.clone())),
             server,
             auth,
             bus,
@@ -98,6 +146,8 @@ impl<S, A, B> Gateway<S, A, B> {
             timeouts: Timeouts::default(),
             drain: Drain::default(),
             bounds: Bounds::default(),
+            ephemeral_rates: ephemeral_http::HttpRates::default(),
+            followers: share_live::Followers::default(),
         }
     }
 
@@ -125,6 +175,16 @@ impl<S, A, B> std::fmt::Debug for Gateway<S, A, B> {
 /// The bus topic a window's publishes are announced on.
 fn window_topic(tenant: TenantId, space: SpaceId, stream: &str) -> Topic {
     Topic::bucket(tenant, space, format!("window/{stream}"))
+}
+
+/// Whether an account event is a membership signal (joined, left, or a new role in a space it follows).
+fn is_membership(d: &Delivery) -> bool {
+    match d {
+        Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(p) => {
+            matches!(signal::Signal::decode(p), Some(signal::Signal::Joined(_) | signal::Signal::Left(_)))
+        }
+        _ => false,
+    }
 }
 
 /// The bus topic a sync-rule bucket's changes are announced on.
@@ -220,11 +280,31 @@ struct Conn {
     reason: &'static str,
     /// This connection's rate-limit buckets.
     buckets: ConnBuckets,
+    /// The device's address, when known (for the IP scope of rate limits).
+    ip: Option<IpAddr>,
+    /// Signed in with a read-only credential: only reading frames are answered.
+    read_only: bool,
+    /// Where the inspector learns what happens on the connection.
+    ins: Arc<Inspect>,
+    /// Who signed in (the device, once named), so refusals reach their account's recent events.
+    who: Option<(TenantId, AccountId, Option<DeviceId>)>,
+    /// The connection as the inspector shows it, once open.
+    cell: Option<Arc<inspect::ConnCell>>,
+    /// The request being answered, for the inspector.
+    op: &'static str,
+    /// The error being sent is a routine end of the connection, not a refusal for the inspector.
+    quiet: bool,
 }
+
+/// Close reasons that end a connection in the normal course (the device reconnects), not refusals.
+const ROUTINE_CLOSES: [&str; 5] = ["idle", "expired", "renew", "reauth", "devices"];
 
 impl Conn {
     /// Sends messages; `false` when the device is gone.
     async fn send(&mut self, msgs: Vec<Incoming>) -> bool {
+        for m in &msgs {
+            self.note(m);
+        }
         for m in msgs {
             let Ok(frame) = self.codec.encode(m, self.epoch) else { continue };
             if !self.raw(encode_frame(&frame)).await {
@@ -238,6 +318,9 @@ impl Conn {
     /// for [`Bounds::slow_send`] (then the connection closes for `slow`).
     async fn raw(&mut self, frame: Vec<u8>) -> bool {
         metrics().frame("out", frame.len());
+        if let Some(c) = &self.cell {
+            c.sent(self.ins.now());
+        }
         match self.tx.send(frame).await {
             Ok(()) => true,
             Err(queue::SendError::Slow) => {
@@ -267,13 +350,85 @@ impl Conn {
         retry_after_ms: u64,
     ) {
         metrics().error(kind);
+        let message = message.into();
+        let what = if kind == ErrorKind::Quota && retry_after_ms > 0 { "rate_limited" } else { "error" };
+        self.happened(&inspect::Happened {
+            what,
+            op: self.op,
+            kind: Some(kind),
+            space: about.map(about_space),
+            message: Some(message.clone()),
+            retry_after_ms,
+        });
         let retry_after_ms = u32::try_from(retry_after_ms).unwrap_or(u32::MAX);
-        self.send(vec![Incoming::Error { kind, message: message.into(), about, retry_after_ms }]).await;
+        self.send(vec![Incoming::Error { kind, message, about, retry_after_ms }]).await;
+    }
+
+    /// What the inspector learns from a request of the device: where it is in a space's logs, a subscription it ended.
+    /// Returns the request's name.
+    fn asked(&mut self, msg: &Outgoing) -> &'static str {
+        self.op = op_name(msg);
+        if let Some(c) = &self.cell {
+            match msg {
+                Outgoing::Pull { space, after } => c.cursor(*space, *after),
+                Outgoing::PullKeys { space, after } => c.keys(*space, *after),
+                Outgoing::Unsubscribe { id } => c.unsubscribed(*id),
+                _ => {}
+            }
+        }
+        self.op
+    }
+
+    /// Tells the inspector, when the account is known.
+    fn happened(&self, h: &inspect::Happened) {
+        if self.quiet {
+            return;
+        }
+        if let Some((tenant, account, device)) = self.who {
+            self.ins.happened(tenant, account, device, h);
+        }
+    }
+
+    /// What the inspector learns from a message to the device: how far it was served, and refusals.
+    fn note(&self, m: &Incoming) {
+        match m {
+            Incoming::Changes { space, after, changes } => {
+                if let Some(c) = &self.cell {
+                    c.served(*space, changes.last().map_or(*after, |(s, _)| *s));
+                }
+            }
+            // Not a poke: it only tells the device to pull, which is what a stuck device doesn't do.
+            Incoming::PushResult { space, results } => {
+                for (_, o) in results {
+                    if let PushOutcome::Rejected { kind, message, retryable } = o {
+                        self.happened(&inspect::Happened {
+                            what: if *retryable { "push_waiting" } else { "push_rejected" },
+                            op: "push",
+                            kind: Some(*kind),
+                            space: Some(*space),
+                            message: Some(message.clone()),
+                            retry_after_ms: 0,
+                        });
+                    }
+                }
+            }
+            Incoming::StreamError { kind, message, .. } => self.happened(&inspect::Happened {
+                what: "stream_error",
+                op: "subscribe",
+                kind: Some(*kind),
+                space: None,
+                message: Some(message.clone()),
+                retry_after_ms: 0,
+            }),
+            _ => {}
+        }
     }
 
     /// Sends a last error and ends the connection for `reason`; always `false`.
     async fn close(&mut self, reason: &'static str, kind: ErrorKind, message: impl Into<String>) -> bool {
         self.reason = reason;
+        // A routine end is no refusal: the inspector keeps it only as the close reason.
+        self.quiet = ROUTINE_CLOSES.contains(&reason);
         self.error(kind, message).await;
         false
     }
@@ -281,12 +436,22 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        // The socket pump may have found the device too slow and stopped this task.
+        let reason = if self.tx.is_slow() { "slow" } else { self.reason };
         if self.opened {
-            // The socket pump may have found the device too slow and stopped this task.
-            let reason = if self.tx.is_slow() { "slow" } else { self.reason };
             metrics().connection_closed(reason);
             tracing::debug!(reason, "connection closed");
         }
+        if let Some(c) = &self.cell {
+            self.ins.closed(c, reason);
+        }
+    }
+}
+
+/// The space a request is about.
+const fn about_space(a: About) -> SpaceId {
+    match a {
+        About::Push(s) | About::Pull(s) | About::PullKeys(s) | About::Ephemeral(s) => s,
     }
 }
 
@@ -296,8 +461,37 @@ const fn limited_op(msg: &Outgoing) -> Option<Limited> {
     match msg {
         Outgoing::Push { .. } => Some(Limited::Push),
         Outgoing::Pull { .. } | Outgoing::PullKeys { .. } => Some(Limited::Pull),
+        // Not `Watch`: a refusal would name no request and so close the connection; a connection's watches are
+        // capped instead.
         Outgoing::Subscribe { .. } => Some(Limited::Subscribe),
         _ => None,
+    }
+}
+
+/// Whether a message only reads, so a read-only credential may send it. Anything else, a message kind added later
+/// included, is refused to one.
+const fn reads(msg: &Outgoing) -> bool {
+    matches!(
+        msg,
+        Outgoing::Pull { .. }
+            | Outgoing::PullSnapshot { .. }
+            | Outgoing::PullKeys { .. }
+            | Outgoing::Ping
+            | Outgoing::Watch { .. }
+            | Outgoing::Unwatch { .. }
+            | Outgoing::Subscribe { .. }
+            | Outgoing::Unsubscribe { .. }
+    )
+}
+
+/// The `route` label of a refused sync request in `teisync_rate_limited_total`.
+const fn sync_route(op: Limited) -> &'static str {
+    match op {
+        Limited::Push => "sync:push",
+        Limited::Pull => "sync:pull",
+        Limited::Subscribe => "sync:subscribe",
+        Limited::Connect => "sync:connect",
+        _ => "sync:other",
     }
 }
 
@@ -311,6 +505,8 @@ fn op_name(msg: &Outgoing) -> &'static str {
         Outgoing::Unsubscribe { .. } => "unsubscribe",
         Outgoing::Hello { .. } => "hello",
         Outgoing::Ephemeral { .. } => "ephemeral",
+        Outgoing::Watch { .. } => "watch",
+        Outgoing::Unwatch { .. } => "unwatch",
         _ => "other",
     }
 }
@@ -335,6 +531,19 @@ fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
     if matches!(kind, ErrorKind::Internal | ErrorKind::Io | ErrorKind::Corrupt | ErrorKind::Retry) {
         tracing::warn!(op, kind = kind.code(), error = %e, "request failed");
     }
+}
+
+/// Whether two `Welcome`s list the same spaces, with the same roles and statuses, in any order.
+fn same_grants(a: Option<&Incoming>, b: &Incoming) -> bool {
+    let list = |m: &Incoming| match m {
+        Incoming::Welcome { spaces, .. } => {
+            let mut spaces = spaces.clone();
+            spaces.sort_by_key(|g| g.space);
+            spaces
+        }
+        _ => Vec::new(),
+    };
+    a.is_some_and(|a| list(a) == list(b))
 }
 
 /// How far a handshake's catch-up brought the device: per space, the last change seq and key seq it named.
@@ -370,12 +579,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// [`outbound`] with [`Gateway::bounds`]) takes the server's. Everything it logs is inside a `conn` span with a
     /// process-unique id.
     pub async fn serve(&self, rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
+        self.serve_from(None, rx, tx).await;
+    }
+
+    /// [`Gateway::serve`] for a device at `ip` (the client's address, for the IP scope of rate limits).
+    pub async fn serve_from(&self, ip: Option<IpAddr>, rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
         let span = tracing::info_span!("conn", id = next_id());
-        self.run(rx, tx).instrument(span).await;
+        self.run(ip, rx, tx).instrument(span).await;
     }
 
     #[allow(clippy::too_many_lines)] // the connection's life, in order
-    async fn run(&self, mut rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
+    async fn run(&self, ip: Option<IpAddr>, mut rx: mpsc::Receiver<Vec<u8>>, tx: OutTx) {
         let Ok(epoch) = self.server.store().backend_epoch().await else { return };
         let mut conn = Conn {
             codec: ServerCodec::new(),
@@ -384,6 +598,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             opened: false,
             reason: "client",
             buckets: ConnBuckets::default(),
+            ip,
+            read_only: false,
+            ins: self.inspect.clone(),
+            who: None,
+            cell: None,
+            op: "hello",
+            quiet: false,
         };
 
         // Held for the connection's life: shutdown reaches it, and the drain counts it.
@@ -413,6 +634,25 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return conn.error(e.kind(), e.to_string()).await;
             }
         };
+        conn.read_only = principal.read_only;
+        // The device's connects (its address's were counted at the upgrade), before the catch-up is read: the device
+        // its token is bound to, else the one it names (counted within its account, so naming another account's
+        // device drains nothing of theirs).
+        let device = match &msg {
+            Outgoing::Hello { device, .. } => principal.device.or(Some(*device)),
+            _ => principal.device,
+        };
+        let who = Who::signed_in(principal.tenant, principal.account, device);
+        conn.who = Some((principal.tenant, principal.account, device));
+        conn.op = "connect";
+        if let Err(r) = self.server.limiter().check(Limited::Connect, None, &who).await {
+            metrics().request("hello", false, start.elapsed());
+            metrics().limited(Limited::Connect.name(), r.scope);
+            metrics().rate_limited(r.scope, "sync:connect".into());
+            conn.reply_error(ErrorKind::Quota, r.message(), None, r.retry_after_ms).await;
+            return;
+        }
+        conn.op = "hello";
         let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
             Err(e) => {
@@ -440,8 +680,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         metrics().request("hello", true, start.elapsed());
         metrics().connection_opened();
         conn.opened = true;
+        conn.who = Some((session.tenant, session.account, Some(session.device)));
+        if let Outgoing::Hello { schema, cursors, .. } = &msg {
+            let who = (session.tenant, session.account, session.device);
+            conn.cell = Some(self.inspect.opened(who, conn.read_only, *schema, &session.spaces, cursors));
+        }
         tracing::debug!("connection open");
         let covered = Covered::of(&welcome);
+        let granted = welcome.first().cloned();
         if !conn.send(welcome).await {
             return;
         }
@@ -459,7 +705,29 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // 3–5.
         let expires = tokio::time::Instant::now()
             + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
+        let renew = principal
+            .renew_at_ms
+            .map(|at| tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(self.clock.now_ms())));
         let mut idle_at = Instant::now() + self.timeouts.idle;
+        // When to send the account's list of spaces again, after something about them changed.
+        let mut regrant_at: Option<Instant> = None;
+        // A change between the handshake's reads and the subscriptions above reached neither.
+        let mut regranted = match self.server.regrant(&session).await {
+            Ok(now) if same_grants(granted.as_ref(), &now) => Instant::now(),
+            Ok(now) => {
+                if !conn.send(vec![now]).await {
+                    return;
+                }
+                Instant::now()
+            }
+            Err(_) => {
+                regrant_at = Some(Instant::now() + REGRANT_EVERY);
+                Instant::now()
+            }
+        };
+        // What the connection watches is refreshed, and the watcher counts of channels it speaks on are checked.
+        let mut refresh = tokio::time::interval(ephemeral::REFRESH);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         if *stop.borrow_and_update() {
             return self.go_elsewhere(&mut conn).await;
         }
@@ -468,6 +736,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
                     idle_at = Instant::now() + self.timeouts.idle;
+                    if let Some(c) = &conn.cell {
+                        c.heard(self.inspect.now());
+                    }
                     metrics().frame("in", bytes.len());
                     let mut subs = Subs { windows: &mut windows, win_tx: &win_tx, rules: &mut rules, rule_tx: &rule_tx };
                     if !self.on_frame(&mut conn, &session, &bytes, &mut subs, &mut eph).await {
@@ -498,15 +769,35 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         Some(space) if !live.follows(space) => true,
                         Some(space) => self.on_space_event(&mut conn, &session, space, d).await,
                         None => {
+                            if signal::changes_grants(&d) {
+                                let soon = (Instant::now() + REGRANT_AFTER).max(regranted + REGRANT_EVERY);
+                                regrant_at.get_or_insert(soon);
+                            }
                             let before = session.spaces.clone();
+                            let membership = is_membership(&d);
                             let ok = self.on_account_event(&mut conn, &mut session, d, &mut live, &mut eph).await;
-                            // Joined or left a space: every sync-rule subscription resolves again, so the device
-                            // drops what it held of a space it left.
-                            if ok && before != session.spaces {
+                            if let Some(c) = conn.cell.as_ref().filter(|_| before != session.spaces) {
+                                c.spaces(&session.spaces);
+                            }
+                            // Joined or left a space, or a role changed: every sync-rule subscription resolves
+                            // again, so the device drops what it held of a space it left, and moves to the
+                            // visibility buckets of its new role (design §6.3.2).
+                            if ok && (before != session.spaces || membership) {
                                 let ids: Vec<u64> = rules.0.keys().copied().collect();
                                 let mut ok = true;
                                 for id in ids {
                                     ok = ok && self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, None).await;
+                                }
+                                // Windows cut restricted records by role too: each is sent again for the new one.
+                                if membership {
+                                    for (&id, (stream, params, _, have)) in &mut windows.0 {
+                                        let held = teisync_server_core::Have::exact(have.iter().copied());
+                                        let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
+                                            continue;
+                                        };
+                                        *have = listed.into_iter().collect();
+                                        ok = ok && conn.send(vec![reply]).await;
+                                    }
                                 }
                                 ok
                             } else {
@@ -518,8 +809,35 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         return;
                     }
                 }
+                _ = refresh.tick(), if eph.active() => {
+                    for (space, channel) in eph.pending() {
+                        if self.server.may_watch(&session, space, &channel).await.is_ok() {
+                            eph.watch(space, channel).await;
+                        }
+                    }
+                    let told = eph.refresh(None).await;
+                    if !told.is_empty() && !conn.send(told).await {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(regrant_at.unwrap_or(expires)), if regrant_at.is_some() => {
+                    regranted = Instant::now();
+                    regrant_at = None;
+                    match self.server.regrant(&session).await {
+                        Ok(list) => {
+                            if !conn.send(vec![list]).await {
+                                return;
+                            }
+                        }
+                        Err(_) => regrant_at = Some(regranted + REGRANT_EVERY),
+                    }
+                }
                 () = tokio::time::sleep_until(expires) => {
                     conn.close("expired", ErrorKind::Unauthorized, "the token expired").await;
+                    return;
+                }
+                () = tokio::time::sleep_until(renew.unwrap_or(expires)), if renew.is_some() => {
+                    conn.close("renew", ErrorKind::Retry, "sign in again").await;
                     return;
                 }
                 () = tokio::time::sleep_until(idle_at) => {
@@ -541,13 +859,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let wait = lo
             + std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), next_id()) % (hi - lo);
         conn.reason = "shutdown";
+        conn.quiet = true;
         conn.reply_error(ErrorKind::Retry, "the server is restarting; connect again", None, wait).await;
     }
 
     /// A delivery on a space's topic; `false` ends the connection.
     async fn on_space_event(&self, conn: &mut Conn, session: &Session, space: SpaceId, d: Delivery) -> bool {
         match d {
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
+            Delivery::Event(BusEvent { payload: Some(p), seq, .. }) => {
+                if let Some(c) = &conn.cell {
+                    c.served(space, seq);
+                }
+                conn.raw(p.to_vec()).await
+            }
             Delivery::Event(ev) => conn.send(vec![Incoming::Poke { space, seq: ev.seq }]).await,
             Delivery::Lagged { .. } => {
                 metrics().bus_lagged("space");
@@ -572,12 +896,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         match d {
             Delivery::Event(BusEvent { payload: Some(p), .. }) if signal::Signal::is_signal(&p) => {
                 match signal::Signal::decode(&p) {
-                    Some(signal::Signal::Joined(space)) => self.join(conn, session, space, live).await,
-                    // Fail closed: leaving needs no lookup.
+                    // It may have brought the space's children too.
+                    Some(signal::Signal::Joined(_)) => self.refollow(conn, session, live, eph).await,
+                    // Fail closed: leaving needs no lookup. The account may still be in the space through its parent,
+                    // and is out of the space's children unless it is in them itself: storage says.
                     Some(signal::Signal::Left(space)) => {
                         live.leave(session, space);
                         eph.leave(space).await;
-                        true
+                        self.refollow(conn, session, live, eph).await
+                    }
+                    Some(signal::Signal::Reauthenticate(device)) if device == session.device => {
+                        conn.close("reauth", ErrorKind::Retry, "the credential changed: connect again").await
                     }
                     Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
                         conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await
@@ -585,7 +914,18 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
-                    Some(signal::Signal::DeviceRemoved(_) | signal::Signal::AccountErased(_)) | None => true,
+                    // Another device of the account was removed: reconnecting has this device check the account's
+                    // devices and move its keys on if the removed one still holds them (design §7.3).
+                    Some(signal::Signal::DeviceRemoved(_)) => {
+                        conn.close("devices", ErrorKind::Retry, "a device of this account was removed").await
+                    }
+                    // After `Regranted` the list of spaces goes out again soon ([`REGRANT_AFTER`]).
+                    Some(
+                        signal::Signal::Regranted(_)
+                        | signal::Signal::AccountErased(_)
+                        | signal::Signal::Reauthenticate(_),
+                    )
+                    | None => true,
                 }
             }
             Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
@@ -597,26 +937,47 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Follows `space` if the account is an active member of it now (signals are hints; storage decides), and
-    /// pokes the device to pull it. `false` ends the connection.
-    async fn join(&self, conn: &mut Conn, session: &mut Session, space: SpaceId, live: &mut Live) -> bool {
-        if live.follows(space) {
-            return true;
+    /// Follows exactly the spaces the account is an active member of now, itself or through a parent (signals are hints;
+    /// storage decides), and pokes the device to pull each one it joined. When storage can't say, the connection ends
+    /// (fail closed); the device reconnects. `false` ends the connection.
+    async fn refollow(
+        &self,
+        conn: &mut Conn,
+        session: &mut Session,
+        live: &mut Live,
+        eph: &mut ephemeral::Ephemerals<B>,
+    ) -> bool {
+        let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
+            return conn.close("error", ErrorKind::Retry, "reconnect").await;
+        };
+        let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
+        for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
+            live.leave(session, gone);
+            eph.leave(gone).await;
         }
-        match self.server.store().membership(session.tenant, space, session.account).await {
-            Ok(Some(m)) if m.state == MemberState::Active => {}
-            Ok(_) => return true,
-            // Can't tell: a fresh connection will.
-            Err(_) => return conn.close("error", ErrorKind::Retry, "reconnect").await,
+        for space in now {
+            if live.follows(space) {
+                continue;
+            }
+            if !self.forward(session.tenant, session.account, Some(space), live).await {
+                return conn.close("error", ErrorKind::Retry, "the server is busy").await;
+            }
+            session.spaces.push(space);
+            let mut pokes = Vec::new();
+            if let Ok(h) = self.server.store().space_head(session.tenant, space).await {
+                pokes.push(Incoming::Poke { space, seq: h.seq });
+            }
+            // A private space joined through its parent: nothing else tells the device of its key log.
+            if let Ok(seq) = self.server.store().key_head(session.tenant, space).await
+                && seq > teisync_foundation::Seq::ZERO
+            {
+                pokes.push(Incoming::KeyPoke { space, seq });
+            }
+            if !pokes.is_empty() && !conn.send(pokes).await {
+                return false;
+            }
         }
-        if !self.forward(session.tenant, session.account, Some(space), live).await {
-            return conn.close("error", ErrorKind::Retry, "the server is busy").await;
-        }
-        session.spaces.push(space);
-        match self.server.store().space_head(session.tenant, space).await {
-            Ok(h) => conn.send(vec![Incoming::Poke { space, seq: h.seq }]).await,
-            Err(_) => true,
-        }
+        true
     }
 
     /// Pokes what moved on after a handshake's catch-up was read: a space's log or key log whose head is now
@@ -640,8 +1001,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         pokes.is_empty() || conn.send(pokes).await
     }
 
-    /// After lost account events: follows exactly the spaces the account is an active member of, from storage,
-    /// and pokes every key log. When storage can't say, the connection ends (fail closed); the device reconnects.
+    /// After lost account events: follows the account's spaces from storage, and pokes every key log.
     async fn resync(
         &self,
         conn: &mut Conn,
@@ -649,18 +1009,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         live: &mut Live,
         eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
-        let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
-            return conn.close("error", ErrorKind::Retry, "reconnect").await;
-        };
-        let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
-        for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
-            live.leave(session, gone);
-            eph.leave(gone).await;
-        }
-        for space in now {
-            if !self.join(conn, session, space, live).await {
-                return false;
-            }
+        if !self.refollow(conn, session, live, eph).await {
+            return false;
         }
         match self.server.key_pokes(session.tenant, session.account).await {
             Ok(pokes) => conn.send(pokes).await,
@@ -710,6 +1060,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             match result {
                 Ok((reply, listed)) => {
                     if let Incoming::Window { space, .. } = &reply {
+                        if let Some(c) = &conn.cell {
+                            c.window(id, &stream);
+                        }
                         self.follow_window(session, id, *space, stream, params, listed, subs.windows, subs.win_tx)
                             .await;
                     }
@@ -740,27 +1093,35 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok(None) => return true,
             Err(()) => return conn.close("protocol", ErrorKind::Invalid, "unreadable frame").await,
         };
-        if let Some(l) = limited_op(&msg)
-            && let Err(r) =
-                self.server.limiter().check(l, Some(&mut conn.buckets), session.tenant, Some(session.account))
-        {
-            // The request is dropped, not queued; the device sends it again after the wait.
-            metrics().limited(l.name(), r.scope);
-            conn.reply_error(ErrorKind::Quota, r.message(), msg.about(), r.retry_after_ms).await;
+        let op = conn.asked(&msg);
+        if let Some(l) = limited_op(&msg) {
+            let who = Who::signed_in(session.tenant, session.account, Some(session.device)).from_ip(conn.ip);
+            if let Err(r) = self.server.limiter().check(l, Some(&mut conn.buckets), &who).await {
+                // The request is dropped, not queued; the device sends it again after the wait.
+                metrics().limited(l.name(), r.scope);
+                metrics().rate_limited(r.scope, sync_route(l).into());
+                conn.reply_error(ErrorKind::Quota, r.message(), msg.about(), r.retry_after_ms).await;
+                return true;
+            }
+        }
+        if conn.read_only && !reads(&msg) {
+            conn.error_about(ErrorKind::Forbidden, "this credential is read-only", msg.about()).await;
             return true;
         }
-        let op = op_name(&msg);
         let start = Instant::now();
-        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms } = msg {
-            let result = self.server.ephemeral(session, space, &channel, payload, ttl_ms).await;
+        if let Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq, links } = msg {
+            let result = self.server.ephemeral(session, space, &channel, (payload, ttl_ms, seq)).await;
             metrics().request(op, result.is_ok(), start.elapsed());
             return match result {
                 Ok((out, declared)) => {
                     // Over the channel's rate: dropped, as a radio drops a packet; the next one replaces it.
                     if eph.allow(space, &channel, declared.per_second) {
+                        share_live::relay(&*self.bus, session.tenant, (&out, declared.max_bytes), links).await;
                         eph.fan_out(space, out).await;
                     }
-                    true
+                    // The first time it speaks there, the device hears at once how many watch.
+                    let told = eph.refresh(Some((space, &channel))).await;
+                    told.is_empty() || conn.send(told).await
                 }
                 Err(e) => {
                     log_failure(op, &e);
@@ -768,6 +1129,28 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     true
                 }
             };
+        }
+        if let Outgoing::Watch { space, channel } = msg {
+            let result = self.server.may_watch(session, space, &channel).await;
+            metrics().request(op, result.is_ok(), start.elapsed());
+            match result {
+                Ok(_) => eph.watch(space, channel).await,
+                // Not answered: a watch names no request, and an error about none would close the connection.
+                // Nobody counts it, which is all a refusal would say. Not a member yet (an invite just accepted):
+                // tried again at the next refreshes.
+                Err(e) => {
+                    log_failure(op, &e);
+                    if e.kind() != ErrorKind::NotFound {
+                        eph.watch_later(space, channel);
+                    }
+                }
+            }
+            return true;
+        }
+        if let Outgoing::Unwatch { space, channel } = &msg {
+            eph.unwatch(*space, channel).await;
+            metrics().request(op, true, start.elapsed());
+            return true;
         }
         if let Outgoing::Subscribe { .. } = msg {
             return self.on_subscribe(conn, session, msg, subs, op, start).await;
@@ -785,10 +1168,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok((replies, pushed)) => {
                 if let Some(p) = &pushed {
                     count_push(&p.reply);
+                    for l in &p.limited {
+                        metrics().plan_limited(l.scope, l.limit);
+                    }
                 }
                 for r in &replies {
-                    if let Incoming::Snapshot { records, .. } = r {
-                        metrics().snapshot_page(records.len());
+                    if let Incoming::Snapshot { records, kv, .. } = r {
+                        metrics().snapshot_page(records.len() + kv.len());
                     }
                 }
                 let ok = conn.send(replies).await;
@@ -820,7 +1206,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let Some(live) = rules.0.get(&id) else { return true };
         let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
         match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
-            Ok(Some(answer)) => self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await,
+            Ok(Some(mut answer)) => {
+                if only.is_some() {
+                    // A page that says nothing new is noise to the device.
+                    let news = |m: &Incoming| match m {
+                        Incoming::Rows { after, upto, records, removed, reset, .. } => {
+                            *reset || after != upto || !records.is_empty() || !removed.is_empty()
+                        }
+                        _ => true,
+                    };
+                    answer.msgs.retain(news);
+                }
+                self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await
+            }
             // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
             Ok(None) | Err(_) => true,
         }
@@ -841,6 +1239,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     ) -> bool {
         let refused = answer.msgs.iter().any(|m| matches!(m, Incoming::StreamError { .. }));
         if refused {
+            if let Some(c) = &conn.cell {
+                c.unsubscribed(id);
+            }
             rules.0.remove(&id);
             return conn.send(answer.msgs).await;
         }
@@ -863,6 +1264,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 };
                 let tx = rule_tx.clone();
                 let h = tokio::spawn(async move {
+                    // The bucket was read before it was followed: a commit in between told nobody here.
+                    if tx.send((id, space, bucket)).await.is_err() {
+                        return;
+                    }
                     while let Some(d) = sub.next().await {
                         if matches!(d, Delivery::Lagged { .. }) {
                             metrics().bus_lagged("bucket");
@@ -882,6 +1287,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     None => live.positions.push((space, bucket, pos)),
                 }
             }
+        }
+        if let Some(c) = &conn.cell {
+            c.rules(id, &live.stream, &live.positions);
         }
         conn.send(answer.msgs).await
     }
@@ -955,8 +1363,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Tells the open connections of each of `members` about its membership of `space`: an active member's
-    /// connections follow the space at once, anyone else's stop following it. Call it after any membership change
-    /// (the admin API, key events, a new space).
+    /// connections follow the space (and its children) at once, anyone else's stop following it. Call it after any
+    /// membership change (the admin API, key events, a new space).
     pub async fn publish_members(&self, tenant: TenantId, space: SpaceId, members: &[Member]) {
         for m in members {
             let sig = if m.state == MemberState::Active {
@@ -968,9 +1376,49 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
+    /// Tells open connections that `space` has another parent now, or none (`before`: the one it had): everyone in it
+    /// now or through the old parent looks up its spaces again, joining or leaving it at once. Call it after the
+    /// change is stored.
+    pub async fn publish_parent(&self, tenant: TenantId, space: SpaceId, before: Option<SpaceId>) {
+        let mut accounts = std::collections::BTreeSet::new();
+        for s in std::iter::once(space).chain(before) {
+            match self.server.store().members(tenant, s).await {
+                Ok(m) => accounts.extend(m.iter().filter(|m| m.state == MemberState::Active).map(|m| m.account)),
+                Err(e) => tracing::warn!(%space, error = %e, "open connections weren't told of a space's new parent"),
+            }
+        }
+        for a in accounts {
+            self.signal(tenant, a, signal::Signal::Joined(space)).await;
+        }
+    }
+
+    /// Sends the open connections of `space`'s active members their list of spaces again: something about the space
+    /// itself changed (its status).
+    pub async fn publish_space(&self, tenant: TenantId, space: SpaceId) {
+        // The store enforces the change whoever hears of it; a connection that misses this learns at its next
+        // handshake.
+        let members = match self.server.store().members(tenant, space).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(%space, error = %e, "open connections weren't told of a space's change");
+                return;
+            }
+        };
+        for m in members.iter().filter(|m| m.state == MemberState::Active) {
+            self.signal(tenant, m.account, signal::Signal::Regranted(space)).await;
+        }
+    }
+
     /// Closes the open connections of a removed device (after [`Server::revoke_device`]).
     pub async fn publish_device_removed(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
         self.signal(tenant, account, signal::Signal::DeviceRemoved(device)).await;
+    }
+
+    /// Has the open connections of `device` sign in again (its credential was revoked or rotated, #191): each closes
+    /// with `retry`, and the device's next `Hello` is judged by the credential as it is now. Other devices of the
+    /// account are not disturbed.
+    pub async fn publish_reauthenticate(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
+        self.signal(tenant, account, signal::Signal::Reauthenticate(device)).await;
     }
 
     /// Closes every open connection of an erased account.
@@ -990,6 +1438,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // Key events first, so a removed member's connections get the removal before they leave the space.
         self.publish_key_events(tenant, posted.deliveries).await;
         self.publish_members(tenant, posted.space, &posted.members).await;
+        if let Some(before) = posted.moved {
+            self.publish_parent(tenant, posted.space, before).await;
+        }
     }
 
     /// Sends the signed `Delete` to the members' connections, then has them leave the space (after

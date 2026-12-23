@@ -1,7 +1,10 @@
 //! Shared fixtures for the benchmarks in `benches/`: one schema, a wall clock and change sets shaped like an
 //! app's (a note with a title, a body, a counter, tags and a map).
 //!
-//! Run them with `cargo bench -p teisync-bench`; `docs/benchmarks.md` has the numbers.
+//! Run them with `cargo bench -p teisync-bench`; `docs/benchmarks.md` has the numbers. [`budgets`] is the CI gate
+//! on the design's budgets (the `budgets` binary).
+
+pub mod budgets;
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

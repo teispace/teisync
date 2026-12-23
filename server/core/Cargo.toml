@@ -8,27 +8,32 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
+governor.workspace = true
 postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 teisync-client.workspace = true
 teisync-crypto.workspace = true
+teisync-fieldkeys.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-proto.workspace = true
 teisync-schema.workspace = true
 teisync-storage.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+teisync-schema = { workspace = true, features = ["conformance"] }
 teisync-crypto.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-store.workspace = true
 teisync-wire.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true

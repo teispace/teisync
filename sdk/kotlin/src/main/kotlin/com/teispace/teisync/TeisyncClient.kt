@@ -9,14 +9,18 @@ import com.google.protobuf.MessageLite
 import com.teispace.teisync.proto.client.v1.AccountCardReply
 import com.teispace.teisync.proto.client.v1.AccountHasKeysReply
 import com.teispace.teisync.proto.client.v1.AccountReply
+import com.teispace.teisync.proto.client.v1.AddLiveShareReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
+import com.teispace.teisync.proto.client.v1.AskToJoinReply
 import com.teispace.teisync.proto.client.v1.AttachReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
+import com.teispace.teisync.proto.client.v1.CreateShareReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
 import com.teispace.teisync.proto.client.v1.DeriveIdRequestKt
 import com.teispace.teisync.proto.client.v1.DevicesReply
+import com.teispace.teisync.proto.client.v1.DropLiveShareReply
 import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.FetchReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
@@ -29,12 +33,15 @@ import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
+import com.teispace.teisync.proto.client.v1.LeaveWithReply
+import com.teispace.teisync.proto.client.v1.LeftSpacesReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
 import com.teispace.teisync.proto.client.v1.LinkCodeReply
 import com.teispace.teisync.proto.client.v1.LinkFinishReply
 import com.teispace.teisync.proto.client.v1.LinkRequestReply
 import com.teispace.teisync.proto.client.v1.LinkRequestsReply
 import com.teispace.teisync.proto.client.v1.ListReply
+import com.teispace.teisync.proto.client.v1.LiveSharesReply
 import com.teispace.teisync.proto.client.v1.MembersReply
 import com.teispace.teisync.proto.client.v1.Method
 import com.teispace.teisync.proto.client.v1.OffloadReply
@@ -43,8 +50,14 @@ import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PinnedRecord
 import com.teispace.teisync.proto.client.v1.PinnedReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
+import com.teispace.teisync.proto.client.v1.SendEphemeralHttpReply
+import com.teispace.teisync.proto.client.v1.WatchersReply
+import com.teispace.teisync.proto.client.v1.PrivateStateReply
+import com.teispace.teisync.proto.client.v1.ExportSpaceReply
+import com.teispace.teisync.proto.client.v1.ImportSpaceReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
+import com.teispace.teisync.proto.client.v1.SearchReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
@@ -59,19 +72,26 @@ import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
 import com.teispace.teisync.proto.client.v1.accountHasKeysRequest
 import com.teispace.teisync.proto.client.v1.accountRequest
+import com.teispace.teisync.proto.client.v1.addLiveShareRequest
 import com.teispace.teisync.proto.client.v1.addMemberRequest
 import com.teispace.teisync.proto.client.v1.appendSeriesRequest
+import com.teispace.teisync.proto.client.v1.askToJoinRequest
 import com.teispace.teisync.proto.client.v1.attachPathRequest
 import com.teispace.teisync.proto.client.v1.attachRequest
+import com.teispace.teisync.proto.client.v1.attachSpaceRequest
 import com.teispace.teisync.proto.client.v1.changesRequest
 import com.teispace.teisync.proto.client.v1.couldntSyncRequest
 import com.teispace.teisync.proto.client.v1.createInviteRequest
+import com.teispace.teisync.proto.client.v1.createShareRequest
 import com.teispace.teisync.proto.client.v1.createPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.declineRequest
 import com.teispace.teisync.proto.client.v1.deletePrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.deleteSeriesRequest
+import com.teispace.teisync.proto.client.v1.detachSpaceRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
+import com.teispace.teisync.proto.client.v1.dismissLeftSpacesRequest
+import com.teispace.teisync.proto.client.v1.dropLiveShareRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
@@ -88,6 +108,8 @@ import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
 import com.teispace.teisync.proto.client.v1.leaveRequest
+import com.teispace.teisync.proto.client.v1.leaveWithRequest
+import com.teispace.teisync.proto.client.v1.leftSpacesRequest
 import com.teispace.teisync.proto.client.v1.linkApproveRequest
 import com.teispace.teisync.proto.client.v1.linkBeginRequest
 import com.teispace.teisync.proto.client.v1.linkCancelRequest
@@ -97,9 +119,11 @@ import com.teispace.teisync.proto.client.v1.linkFinishRequest
 import com.teispace.teisync.proto.client.v1.linkRequestRequest
 import com.teispace.teisync.proto.client.v1.linkRequestsRequest
 import com.teispace.teisync.proto.client.v1.listRequest
+import com.teispace.teisync.proto.client.v1.liveSharesRequest
 import com.teispace.teisync.proto.client.v1.membersRequest
 import com.teispace.teisync.proto.client.v1.newRecoveryCodeRequest
 import com.teispace.teisync.proto.client.v1.offloadRequest
+import com.teispace.teisync.proto.client.v1.openPrivateSpaceRequest
 import com.teispace.teisync.proto.client.v1.openRequest
 import com.teispace.teisync.proto.client.v1.openSealedRequest
 import com.teispace.teisync.proto.client.v1.parseRecoveryCodeRequest
@@ -107,6 +131,9 @@ import com.teispace.teisync.proto.client.v1.pendingRequest
 import com.teispace.teisync.proto.client.v1.pinRequest
 import com.teispace.teisync.proto.client.v1.pinnedRequest
 import com.teispace.teisync.proto.client.v1.presenceRequest
+import com.teispace.teisync.proto.client.v1.privateStateRequest
+import com.teispace.teisync.proto.client.v1.exportSpaceRequest
+import com.teispace.teisync.proto.client.v1.importSpaceRequest
 import com.teispace.teisync.proto.client.v1.quarantinedRequest
 import com.teispace.teisync.proto.client.v1.readSeriesRequest
 import com.teispace.teisync.proto.client.v1.queryRequest
@@ -116,7 +143,30 @@ import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
+import com.teispace.teisync.proto.client.v1.AdoptAccountChangeReply
+import com.teispace.teisync.proto.client.v1.IdentityChangesReply
+import com.teispace.teisync.proto.client.v1.adoptAccountChangeRequest
+import com.teispace.teisync.proto.client.v1.identityChangesRequest
+import com.teispace.teisync.proto.client.v1.resetAccountRequest
+import com.teispace.teisync.proto.client.v1.rotateAccountRequest
+import com.teispace.teisync.proto.client.v1.readShareRequest
 import com.teispace.teisync.proto.client.v1.revokeInviteRequest
+import com.teispace.teisync.proto.client.v1.revokeShareRequest
+import com.teispace.teisync.proto.client.v1.sharesRequest
+import com.teispace.teisync.proto.client.v1.cancelScheduledRequest
+import com.teispace.teisync.proto.client.v1.extendScheduledRequest
+import com.teispace.teisync.proto.client.v1.scheduleNotifyRequest
+import com.teispace.teisync.proto.client.v1.noticeBundleRequest
+import com.teispace.teisync.proto.client.v1.notifyRequest
+import com.teispace.teisync.proto.client.v1.openPushRequest
+import com.teispace.teisync.proto.client.v1.pushTargetsRequest
+import com.teispace.teisync.proto.client.v1.removePushTargetRequest
+import com.teispace.teisync.proto.client.v1.setPushTargetRequest
+import com.teispace.teisync.proto.client.v1.scheduledRequest
+import com.teispace.teisync.proto.client.v1.supportRequestsRequest
+import com.teispace.teisync.proto.client.v1.approveSupportRequest
+import com.teispace.teisync.proto.client.v1.denySupportRequest
+import com.teispace.teisync.proto.client.v1.revokeSupportRequest
 import com.teispace.teisync.proto.client.v1.saveRecoveryRequest
 import com.teispace.teisync.proto.client.v1.PasskeyPrfInputReply
 import com.teispace.teisync.proto.client.v1.PasskeyRefReply
@@ -130,7 +180,12 @@ import com.teispace.teisync.proto.client.v1.deletePasskeyWrapRequest
 import com.teispace.teisync.proto.client.v1.recoverWithPasskeyRequest
 import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
+import com.teispace.teisync.proto.client.v1.searchRequest
+import com.teispace.teisync.proto.client.v1.sendEphemeralHttpRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
+import com.teispace.teisync.proto.client.v1.unwatchRequest
+import com.teispace.teisync.proto.client.v1.watchRequest
+import com.teispace.teisync.proto.client.v1.watchersRequest
 import com.teispace.teisync.proto.client.v1.seriesPoints
 import com.teispace.teisync.proto.client.v1.setRoleRequest
 import com.teispace.teisync.proto.client.v1.setTokenRequest
@@ -157,6 +212,27 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import com.teispace.teisync.proto.client.v1.ContactRecoveryAskReply
+import com.teispace.teisync.proto.client.v1.ContactRecoveryCodeReply
+import com.teispace.teisync.proto.client.v1.ContactRecoveryCollectReply
+import com.teispace.teisync.proto.client.v1.ContactRecoveryStartReply
+import com.teispace.teisync.proto.client.v1.DeleteRecoveryContactsReply
+import com.teispace.teisync.proto.client.v1.RecoveryAskBeginReply
+import com.teispace.teisync.proto.client.v1.RecoveryAsksReply
+import com.teispace.teisync.proto.client.v1.RecoveryContactsReply
+import com.teispace.teisync.proto.client.v1.contactRecoveryAskRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryCancelRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryCodeRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryCollectRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryFinishRequest
+import com.teispace.teisync.proto.client.v1.contactRecoveryStartRequest
+import com.teispace.teisync.proto.client.v1.deleteRecoveryContactsRequest
+import com.teispace.teisync.proto.client.v1.recoveryAskApproveRequest
+import com.teispace.teisync.proto.client.v1.recoveryAskBeginRequest
+import com.teispace.teisync.proto.client.v1.recoveryAskDenyRequest
+import com.teispace.teisync.proto.client.v1.recoveryAsksRequest
+import com.teispace.teisync.proto.client.v1.recoveryContactsRequest
+import com.teispace.teisync.proto.client.v1.saveRecoveryContactsRequest
 import com.teispace.teisync.proto.client.v1.Error as ErrorMessage
 import com.teispace.teisync.proto.client.v1.SchemaFormat as SchemaFormatMessage
 
@@ -175,9 +251,28 @@ public typealias UploadState = com.teispace.teisync.proto.client.v1.UploadState
 public typealias UploadPhase = com.teispace.teisync.proto.client.v1.UploadPhase
 public typealias Role = com.teispace.teisync.proto.client.v1.Role
 public typealias Member = com.teispace.teisync.proto.client.v1.Member
+/** A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys. */
+public typealias IdentityChange = com.teispace.teisync.proto.client.v1.IdentityChange
 public typealias Ephemeral = com.teispace.teisync.proto.client.v1.Ephemeral
+/**
+ * What the server did with one message of [TeisyncClient.sendEphemeralHttp]: `delivery`, `error` when refused, and
+ * `watchers` (with `hasWatchers()`): how many other devices watch the channel.
+ */
+public typealias EphemeralPublished = com.teispace.teisync.proto.client.v1.EphemeralPublished
+
+/** Sent, superseded by a newer message on the same channel, dropped over the channel's rate, or refused. */
+public typealias EphemeralDelivery = com.teispace.teisync.proto.client.v1.EphemeralDelivery
 public typealias SpaceGrant = com.teispace.teisync.proto.client.v1.SpaceGrant
 public typealias SpaceMode = com.teispace.teisync.proto.client.v1.SpaceMode
+
+/** How far a private space is on this device ([TeisyncClient.privateState]). */
+public typealias PrivateState = com.teispace.teisync.proto.client.v1.PrivateState
+
+/** What [TeisyncClient.exportSpace] wrote: `counts`, `files`, and `missingFilesList` (blob ids it couldn't get). */
+public typealias ExportSummary = ExportSpaceReply
+
+/** What [TeisyncClient.importSpace] read: the new local `space`, `counts`, `files` and `missingFiles`. */
+public typealias ImportSummary = ImportSpaceReply
 public typealias SpaceStatus = com.teispace.teisync.proto.client.v1.SpaceStatus
 public typealias Invitation = com.teispace.teisync.proto.client.v1.Invitation
 
@@ -189,18 +284,121 @@ public typealias OpenInvite = com.teispace.teisync.proto.client.v1.OpenInvite
 
 /** What a redeemed invite code offers: `space`, `role`, `history`. */
 public typealias RedeemedInvite = RedeemInviteReply
+
+/** A share link just made: `url` to hand out (its fragment carries the secret), `id` to revoke it, `expiresMs`. */
+public typealias CreatedShare = CreateShareReply
+
+/**
+ * One of a space's live share links: `id`, `createdMs`, `expiresMs`, `maxOpens` (0: no cap), `opens`, `pin`,
+ * `locked`.
+ */
+public typealias ShareLinkInfo = com.teispace.teisync.proto.client.v1.ShareLinkInfo
+
+/** What a share link shows: `contentType`, `title`, `body`. */
+public typealias SharedContent = com.teispace.teisync.proto.client.v1.ReadShareReply
+
+/** A share link this device seals live copies for: `id`, `space`, `channel`, `expiresMs`. */
+public typealias LiveShare = com.teispace.teisync.proto.client.v1.LiveShare
+
+/** How urgent a notification is: critical, time-sensitive, normal or background. */
+public typealias NotifyClass = com.teispace.teisync.proto.client.v1.NotifyClass
+
+/**
+ * One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
+ * `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
+ */
+public typealias ScheduledNotify = com.teispace.teisync.proto.client.v1.ScheduledNotify
+/** A support operator's request to act for this account (#191); `usedMs` and the others are 0 when not yet. */
+public typealias SupportRequest = com.teispace.teisync.proto.client.v1.SupportRequest
+/** Where a support request stands. */
+public typealias SupportStatus = com.teispace.teisync.proto.client.v1.SupportStatus
+
+/** The push service a target is reached through: APNs, its sandbox, FCM or Web Push. */
+public typealias PushPlatform = com.teispace.teisync.proto.client.v1.PushPlatform
+
+/** What a push target shows: the app's notifications, or a Live Activity's updates (APNs only). */
+public typealias PushKind = com.teispace.teisync.proto.client.v1.PushKind
+
+/** One of this device's push targets: `id`, `platform`, `topic`, `kind`, `updatedMs` (never its token). */
+public typealias PushTargetInfo = com.teispace.teisync.proto.client.v1.PushTargetInfo
+
+/** A notification the server took: its `id` (every push of it carries it) and how many `recipients` it goes to. */
+public typealias Notified = com.teispace.teisync.proto.client.v1.NotifyReply
+
+/**
+ * A push, opened: `id` (the same on every retry), `notice`, `space`, `from` (as the server says), `notifyClass`,
+ * `collapseKey`, `createdMs`, `sender` (the identity the seal proves; empty when nothing was sealed), `epoch`,
+ * `payload` (opened, or as given outside a private space) and `disclosed`.
+ */
+public typealias PushNotice = com.teispace.teisync.proto.client.v1.OpenPushReply
+
+/** When a scheduled notification fires. */
+public sealed class FireWhen {
+    /** At [ms] (Unix milliseconds, at most 30 days ahead); a time already past fires at once. */
+    public data class At(val ms: Long) : FireWhen()
+
+    /**
+     * Once the account's devices have been silent [ms] milliseconds (5 seconds to 7 days): arming and every
+     * [TeisyncClient.extendScheduled] make it due that long from then.
+     */
+    public data class Silence(val ms: Long) : FireWhen()
+
+    /**
+     * As [Silence], and the account's messages on [channel] (an ephemeral channel declared in the schema) in the
+     * timer's space count as extends: what [TeisyncClient.send] or [TeisyncClient.sendEphemeralHttp] sends there from
+     * any of its devices, such as a rider's live location, so the app needn't send heartbeats too. Another account's
+     * messages don't count. A message counts within a quarter of the silence (at most 30 s), so send at least every
+     * half of it.
+     */
+    public data class SilenceOn(val ms: Long, val channel: String) : FireWhen()
+}
 public typealias LocalChange = com.teispace.teisync.proto.client.v1.LocalChange
 public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
+/** A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`. */
+public typealias LeftSpace = com.teispace.teisync.proto.client.v1.LeftSpace
+
+/** A record a search found ([TeisyncClient.search]): `space`, `id`, `score` (BM25, higher is better), `snippet`. */
+public typealias SearchHit = com.teispace.teisync.proto.client.v1.SearchHit
+
+/**
+ * How a search marks up each hit's excerpt: `open` and `close` around matched words, `ellipsis` where the text is cut,
+ * `tokens` the most words (0 takes 16, at most 64).
+ */
+public typealias SearchSnippet = com.teispace.teisync.proto.client.v1.SearchSnippet
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
+/** An ask to this account as another account's recovery contact. */
+public typealias RecoveryAsk = com.teispace.teisync.proto.client.v1.RecoveryAsk
 /** One of this account's devices (`hasRevokedMs()` once revoked). */
 public typealias AccountDevice = com.teispace.teisync.proto.client.v1.AccountDevice
 /** A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`. */
 public typealias Unsealed = com.teispace.teisync.proto.client.v1.OpenSealedReply
 
+/**
+ * One message of [TeisyncClient.sendEphemeralHttp]: what to say on a [channel] the schema declares in [space]; [ttlMs]
+ * 0 for the channel's own. [atMs] is when the app made it (Unix ms; 0: when sent): it orders the message, so a batch
+ * sent again after a failure keeps its place.
+ */
+public data class EphemeralMessage(
+    val space: ByteString,
+    val channel: String,
+    val value: Value,
+    val ttlMs: Int = 0,
+    val atMs: Long = 0,
+)
+
 /** A link request open on the server: its [id], the [payload] to show as a QR code, and when it lapses. */
 public data class LinkRequest(val id: String, val payload: String, val expiresMs: Long)
+
+/** An account's recovery contacts: how many give the key back ([threshold]) and the contacts' identity keys. */
+public data class RecoveryContacts(val threshold: Int, val contacts: List<ByteString>, val createdMs: Long)
+
+/** An ask this account began answering as a recovery contact: its [id], the [code] to compare, the [owner] identity. */
+public data class RecoveryAskApproval(val id: String, val code: String, val owner: ByteString)
+
+/** A recovery from contacts begun on this device: its [session], how many must answer, the contacts' identity keys. */
+public data class ContactRecovery(val session: String, val threshold: Int, val contacts: List<ByteString>)
 
 /** A link request this device began answering: its [id] and the [code] to compare. */
 public data class LinkApproval(val id: String, val code: String)
@@ -211,9 +409,16 @@ public data class Franking(val commitment: ByteString, val tag: ByteString)
 /** An account's card: [card] (encoded, to add the account to a space) and its [identity] key (to remove it). */
 public typealias AccountCard = AccountCardReply
 
-/** A failed call: a stable [code] and a developer-facing [detail] (for logs, not for people). */
-public class TeisyncException(public val code: ErrorCode, public val detail: String) :
-    Exception("teisync $code: $detail")
+/**
+ * A failed call: a stable [code] and a developer-facing [detail] (for logs, not for people), and [retryAfterMs]: how
+ * long the server asked to wait before trying again, in milliseconds, when it said (a rate-limited request's refusal
+ * does); 0 otherwise.
+ */
+public class TeisyncException @JvmOverloads constructor(
+    public val code: ErrorCode,
+    public val detail: String,
+    public val retryAfterMs: Long = 0,
+) : Exception("teisync $code: $detail")
 
 /** How the schema text is written. */
 public enum class SchemaFormat { TOML, JSON }
@@ -225,10 +430,10 @@ public enum class SchemaFormat { TOML, JSON }
 public data class FilesConfig(val directory: String, val url: String? = null)
 
 /** The error in an `ERROR` reply, or an `INTERNAL` one when it doesn't decode. */
-private fun decodeError(data: ByteArray): TeisyncException =
+internal fun decodeError(data: ByteArray): TeisyncException =
     try {
         val e = ErrorMessage.parseFrom(data)
-        TeisyncException(e.code, e.message)
+        TeisyncException(e.code, e.message, e.retryAfterMs)
     } catch (_: InvalidProtocolBufferException) {
         TeisyncException(ErrorCode.ERROR_CODE_INTERNAL, "undecodable error")
     }
@@ -243,7 +448,11 @@ private fun engineCancelled(): CancellationException = CancellationException("te
  * (`https://sync.example.com`), needed by private spaces and, unless `files.url` is set, files. `files` turns files
  * on. `accountRoot` (32 bytes) turns private spaces on: keep it in the Android Keystore and pass it at every open;
  * the engine keeps it in memory only. `windowTtlMs` is how long a record from a window stays on the device after no
- * window lists it; null for the engine's default (7 days).
+ * window lists it; null for the engine's default (7 days). `storeKey` (32 bytes) encrypts the database file at rest,
+ * applied before any other statement; keep it in the Android Keystore too. The codec comes from the SQLite the engine
+ * links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); the engine built from this package links plain
+ * SQLite for now. Without a codec, opening throws `ERROR_CODE_UNSUPPORTED` rather than write in the clear; a wrong key
+ * throws `ERROR_CODE_INVALID`. Ignored when `path` is null.
  * Close it with [close]: calls and streams in flight then end with a [CancellationException].
  *
  * Cancelling the coroutine of a call cancels the call in the engine. Each collection of a Flow opens its own
@@ -261,6 +470,7 @@ public class TeisyncClient(
     files: FilesConfig? = null,
     accountRoot: ByteString? = null,
     windowTtlMs: Long? = null,
+    storeKey: ByteString? = null,
 ) : AutoCloseable {
     /** Readers are native calls on the handle; [close] takes the write side so it never frees it under them. */
     private val lock = ReentrantReadWriteLock()
@@ -293,6 +503,7 @@ public class TeisyncClient(
             }
             this.accountRoot = accountRoot ?: ByteString.EMPTY
             if (windowTtlMs != null) this.windowTtlMs = windowTtlMs
+            this.storeKey = storeKey ?: ByteString.EMPTY
         }
         val out = LongArray(1)
         val reply = NativeBridge.open(request.toByteArray(), out)
@@ -310,6 +521,52 @@ public class TeisyncClient(
         @JvmStatic
         public val version: String
             get() = NativeBridge.version()
+
+        /**
+         * Opens a push with a [bundle] the app exported ([noticeBundle]), without the app's database: on a throwaway
+         * in-memory engine with no file, no account and no network, for a process that doesn't run the client.
+         * [push] is the push as JSON ([pushJson] for FCM's `RemoteMessage.data`); [label], [context] and [signLabel]
+         * are the sender's. Fails as the instance [openPush]; NOT_FOUND means the bundle is older than the push (the
+         * app exports again when it next syncs).
+         */
+        public suspend fun openPush(
+            bundle: ByteString,
+            push: ByteArray,
+            label: String,
+            context: ByteString = ByteString.EMPTY,
+            signLabel: String = "",
+        ): PushNotice {
+            if (bundle.isEmpty) throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "open pushes here with a bundle")
+            return TeisyncClient("version = 1").use { scratch ->
+                scratch.openPushWith(bundle, push, label, context, signLabel)
+            }
+        }
+
+        /** FCM's `RemoteMessage.data` as the JSON [openPush] reads. */
+        @JvmStatic
+        public fun pushJson(data: Map<String, String>): ByteArray {
+            val out = StringBuilder("{")
+            data.entries.forEachIndexed { i, (k, v) ->
+                if (i > 0) out.append(',')
+                jsonString(out, k)
+                out.append(':')
+                jsonString(out, v)
+            }
+            return out.append('}').toString().toByteArray(Charsets.UTF_8)
+        }
+
+        private fun jsonString(out: StringBuilder, s: String) {
+            out.append('"')
+            for (c in s) {
+                when {
+                    c == '"' -> out.append("\\\"")
+                    c == '\\' -> out.append("\\\\")
+                    c < ' ' -> out.append("\\u%04x".format(c.code))
+                    else -> out.append(c)
+                }
+            }
+            out.append('"')
+        }
     }
 
     /** Closes the engine; calls and streams in flight end with a [CancellationException]. Idempotent. */
@@ -485,6 +742,63 @@ public class TeisyncClient(
             this.ttlMs = ttlMs
         }
         call(Method.METHOD_SEND, request)
+    }
+
+    /**
+     * Sends a batch of ephemeral messages over HTTP, for an app the system keeps in the background, where it can't hold
+     * the connection open (live location from a phone in a pocket). Needs `apiUrl` and a token bound to this device (a
+     * server-issued session's). Messages in a private space are sealed here; one this device has no key for yet is
+     * refused without being sent. Only the newest message per space and channel goes (the others are superseded) and
+     * counts against the channel's rate. Answers one result per message, in order; throws when the request as a whole
+     * failed (the network, the token), so the batch can be sent again.
+     */
+    public suspend fun sendEphemeralHttp(messages: List<EphemeralMessage>): List<EphemeralPublished> {
+        val request = sendEphemeralHttpRequest {
+            this.messages += messages.map { m ->
+                sendRequest {
+                    space = m.space
+                    channel = m.channel
+                    value = m.value
+                    ttlMs = m.ttlMs
+                    atMs = m.atMs
+                }
+            }
+        }
+        return SendEphemeralHttpReply.parseFrom(call(Method.METHOD_SEND_EPHEMERAL_HTTP, request)).resultsList
+    }
+
+    /**
+     * Watches an ephemeral [channel] while it is on screen (a map that is open): the devices sending on it learn
+     * someone watches, through [watchers] on theirs, and can send more often. Told to the server now and on every
+     * connection. Each call is ended by one [unwatch]; the last one stops watching.
+     */
+    public suspend fun watch(space: ByteString, channel: String) {
+        call(Method.METHOD_WATCH, watchRequest {
+            this.space = space
+            this.channel = channel
+        })
+    }
+
+    /** Ends one [watch] of the [channel]. */
+    public suspend fun unwatch(space: ByteString, channel: String) {
+        call(Method.METHOD_UNWATCH, unwatchRequest {
+            this.space = space
+            this.channel = channel
+        })
+    }
+
+    /**
+     * How many other devices watch [channel] in [space], as the server last told this device after it sent there (on
+     * the connection, or in [sendEphemeralHttp]'s answers); null before that. On the connection a change arrives within
+     * a few seconds. Lets a phone send its location less often while nobody looks.
+     */
+    public suspend fun watchers(space: ByteString, channel: String): Int? {
+        val request = watchersRequest {
+            this.space = space
+            this.channel = channel
+        }
+        val reply = WatchersReply.parseFrom(call(Method.METHOD_WATCHERS, request))
+        return if (reply.hasWatchers()) reply.watchers else null
     }
 
     /** Who is present in [space] on [channel] now: each device's latest unexpired message, newest first. */
@@ -672,6 +986,111 @@ public class TeisyncClient(
         call(Method.METHOD_LINK_DENY, linkDenyRequest { this.id = id })
     }
 
+    /**
+     * Splits this account's root key among recovery contacts: the [cards] of 2 to 8 accounts the user trusts
+     * ([accountCard]), any [threshold] of whom (at least 2) give the key back to a new device of this account when
+     * every device and the recovery code are lost; fewer learn nothing. Replaces the contacts saved before.
+     */
+    public suspend fun saveRecoveryContacts(cards: List<ByteString>, threshold: Int) {
+        val request = saveRecoveryContactsRequest {
+            this.cards += cards
+            this.threshold = threshold
+        }
+        call(Method.METHOD_SAVE_RECOVERY_CONTACTS, request)
+    }
+
+    /** This account's recovery contacts as saved; null when it keeps none. */
+    public suspend fun recoveryContacts(): RecoveryContacts? {
+        val reply = RecoveryContactsReply.parseFrom(call(Method.METHOD_RECOVERY_CONTACTS, recoveryContactsRequest {}))
+        return if (reply.present) RecoveryContacts(reply.threshold, reply.contactsList, reply.createdMs) else null
+    }
+
+    /** Forgets this account's recovery contacts; false when it kept none. */
+    public suspend fun deleteRecoveryContacts(): Boolean =
+        DeleteRecoveryContactsReply.parseFrom(
+            call(Method.METHOD_DELETE_RECOVERY_CONTACTS, deleteRecoveryContactsRequest {}),
+        ).existed
+
+    /** The open asks to this account as another account's recovery contact. */
+    public suspend fun recoveryAsks(): List<RecoveryAsk> =
+        RecoveryAsksReply.parseFrom(call(Method.METHOD_RECOVERY_ASKS, recoveryAsksRequest {})).asksList
+
+    /**
+     * Begins answering an ask, waits for the asking device and returns the code to compare. Approve
+     * ([recoveryAskApprove]) only when the account's owner, on a call with this user (never through the app), reads
+     * the same digits; otherwise [recoveryAskDeny].
+     */
+    public suspend fun recoveryAskBegin(id: String): RecoveryAskApproval {
+        val reply =
+            RecoveryAskBeginReply.parseFrom(call(Method.METHOD_RECOVERY_ASK_BEGIN, recoveryAskBeginRequest { this.id = id }))
+        return RecoveryAskApproval(reply.id, reply.code, reply.ownerIdentity)
+    }
+
+    /** Hands this account's share to the asking device, sealed to it and signed by this account. */
+    public suspend fun recoveryAskApprove(id: String) {
+        call(Method.METHOD_RECOVERY_ASK_APPROVE, recoveryAskApproveRequest { this.id = id })
+    }
+
+    /** Turns an ask down: it ends, and the asking device gets nothing from this account. */
+    public suspend fun recoveryAskDeny(id: String) {
+        call(Method.METHOD_RECOVERY_ASK_DENY, recoveryAskDenyRequest { this.id = id })
+    }
+
+    /**
+     * Starts getting the account [token] signs in as back from its recovery contacts, on a new device with no key.
+     * Then, for each contact the user calls: [contactRecoveryAsk], [contactRecoveryCode] (read the digits to the
+     * contact), [contactRecoveryCollect]; then [contactRecoveryFinish]. Throws NOT_FOUND when the account keeps none.
+     */
+    public suspend fun contactRecoveryStart(token: String, url: String? = null): ContactRecovery {
+        val request = contactRecoveryStartRequest {
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        val reply = ContactRecoveryStartReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_START, request))
+        return ContactRecovery(reply.session, reply.threshold, reply.contactsList)
+    }
+
+    /** Asks one [contact] (its identity key) for its share; returns the ask's id. */
+    public suspend fun contactRecoveryAsk(session: String, contact: ByteString): String {
+        val request = contactRecoveryAskRequest {
+            this.session = session
+            this.contact = contact
+        }
+        return ContactRecoveryAskReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_ASK, request)).id
+    }
+
+    /** Waits for the contact to begin answering; returns the six digits to read to it. */
+    public suspend fun contactRecoveryCode(session: String, id: String): String {
+        val request = contactRecoveryCodeRequest {
+            this.session = session
+            this.id = id
+        }
+        return ContactRecoveryCodeReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_CODE, request)).code
+    }
+
+    /** Waits for the contact's approval and keeps its share; returns how many shares this device holds. */
+    public suspend fun contactRecoveryCollect(session: String, id: String): Int {
+        val request = contactRecoveryCollectRequest {
+            this.session = session
+            this.id = id
+        }
+        return ContactRecoveryCollectReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_COLLECT, request)).collected
+    }
+
+    /**
+     * The account root key (32 bytes), rebuilt from the shares collected: keep it in the Keystore, open the client
+     * again with it, and save a new recovery code.
+     */
+    public suspend fun contactRecoveryFinish(session: String): ByteString {
+        val request = contactRecoveryFinishRequest { this.session = session }
+        return RecoverReply.parseFrom(call(Method.METHOD_CONTACT_RECOVERY_FINISH, request)).accountRoot
+    }
+
+    /** Ends the asks still open and forgets the recovery. */
+    public suspend fun contactRecoveryCancel(session: String) {
+        call(Method.METHOD_CONTACT_RECOVERY_CANCEL, contactRecoveryCancelRequest { this.session = session })
+    }
+
     /** This account's devices as the server lists them, oldest first, revoked ones included. */
     public suspend fun devices(): List<AccountDevice> =
         DevicesReply.parseFrom(call(Method.METHOD_DEVICES, devicesRequest {})).devicesList
@@ -683,6 +1102,43 @@ public class TeisyncClient(
     public suspend fun revokeDevice(device: ByteString) {
         call(Method.METHOD_REVOKE_DEVICE, revokeDeviceRequest { this.device = device })
     }
+
+    /**
+     * Locks everything (design §7.3): moves this account to a new root key, so a lost device that kept the old one
+     * can't act as the account or read anything written from now on. The devices in [keep] (as [devices] lists them)
+     * get the new key and take it with [adoptAccountChange]; every other device is removed, and every recovery
+     * envelope and passkey wrap deleted. This device is always kept. Returns the new account root key (32 bytes):
+     * keep it in the Keystore and open the client again with it; this client stops. Save a new recovery code
+     * afterwards.
+     */
+    public suspend fun rotateAccount(keep: List<ByteString>): ByteString =
+        RecoverReply.parseFrom(call(Method.METHOD_ROTATE_ACCOUNT, rotateAccountRequest { this.keep.addAll(keep) })).accountRoot
+
+    /**
+     * Starts the account [token] signs in as fresh when every device and the recovery code are lost: a new root key,
+     * and the server at [url] (null for `apiUrl`) re-pins the account to it on the sign-in alone. Every device is
+     * removed and every recovery envelope and passkey wrap deleted; members of its private spaces see an unsigned
+     * [IdentityChange], and an admin re-adds the new card. Ask the identity provider for a step-up first. Returns the
+     * new account root key (32 bytes): keep it in the Keystore, open the client with it and save a new recovery code.
+     * Throws `ERROR_CODE_NOT_FOUND` when the account has no keys yet.
+     */
+    public suspend fun resetAccount(token: String, url: String? = null): ByteString {
+        val request = resetAccountRequest {
+            this.token = token
+            this.url = url.orEmpty()
+        }
+        return RecoverReply.parseFrom(call(Method.METHOD_RESET_ACCOUNT, request)).accountRoot
+    }
+
+    /**
+     * Takes the account's new root key after another of its devices locked everything and kept this one: null when
+     * there is nothing to take. When it returns a key, keep it in the Keystore and open the client again with it; this
+     * client stops. Call it when the app starts.
+     */
+    public suspend fun adoptAccountChange(): ByteString? =
+        AdoptAccountChangeReply.parseFrom(call(Method.METHOD_ADOPT_ACCOUNT_CHANGE, adoptAccountChangeRequest {}))
+            .accountRoot
+            .takeUnless { it.isEmpty }
 
     // Outbox
 
@@ -699,9 +1155,48 @@ public class TeisyncClient(
     public suspend fun couldntSync(): List<CouldntSync> =
         CouldntSyncReply.parseFrom(call(Method.METHOD_COULDNT_SYNC, couldntSyncRequest {})).changesList
 
+    /**
+     * The spaces this device dropped because the account lost access to them (it left, was removed or banned, or the
+     * space was deleted), oldest first, so the app can tell the person; `couldntSync` counts the changes made here that
+     * went to [couldntSync] with it. [changes] names them in `leftSpacesList` as it happens; this list keeps them until
+     * [dismissLeftSpaces], or until the account is back in the space (which then syncs from the start). A space that is
+     * only read-only, frozen or archived is still the account's and keeps its data. Local.
+     */
+    public suspend fun leftSpaces(): List<LeftSpace> =
+        LeftSpacesReply.parseFrom(call(Method.METHOD_LEFT_SPACES, leftSpacesRequest {})).spacesList
+
+    /** Takes [spaces] off [leftSpaces] once the app has told the person. Local. */
+    public suspend fun dismissLeftSpaces(spaces: List<ByteString>) {
+        call(Method.METHOD_DISMISS_LEFT_SPACES, dismissLeftSpacesRequest { this.spaces.addAll(spaces) })
+    }
+
     /** Changes from the server this device couldn't open (a missing key, a bad signature). */
     public suspend fun quarantined(): List<Quarantined> =
         QuarantinedReply.parseFrom(call(Method.METHOD_QUARANTINED, quarantinedRequest {})).changesList
+
+    /**
+     * Searches the records of table collection [collection] on this device for [text] in its `fts` fields (design §14.2
+     * B6): records holding every word, the last one as a prefix unless the text ends with a space, best first, at most
+     * [limit] (0 takes 20, at most 1000). Case and diacritics don't matter, and FTS5 query syntax is taken as words.
+     * [space] null searches every space; [snippet] asks for an excerpt of each hit. Local: it never asks the server, so it
+     * works offline and a search in a private space stays on the device.
+     */
+    public suspend fun search(
+        collection: String,
+        text: String,
+        space: ByteString? = null,
+        limit: Int = 0,
+        snippet: SearchSnippet? = null,
+    ): List<SearchHit> {
+        val request = searchRequest {
+            if (space != null) this.space = space
+            this.collection = collection
+            this.text = text
+            this.limit = limit
+            if (snippet != null) this.snippet = snippet
+        }
+        return SearchReply.parseFrom(call(Method.METHOD_SEARCH, request)).hitsList
+    }
 
     /** Every live entry of a kv collection in a space, in key order. */
     public suspend fun kvEntries(space: ByteString, collection: String): List<KvEntry> {
@@ -723,6 +1218,27 @@ public class TeisyncClient(
         val request = subscribeRequest {
             this.stream = stream
             this.params.putAll(params)
+        }
+        return SubscribeReply.parseFrom(call(Method.METHOD_SUBSCRIBE, request)).id
+    }
+
+    /**
+     * Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most [limit] records
+     * (1 to 1000), the first page with an empty [cursor], the next with the
+     * `nextCursor` of the page before's window. Each page is a subscription of its own, kept on this device and read
+     * with [window], offline too; unsubscribe from the pages the app no longer shows.
+     */
+    public suspend fun subscribePage(
+        stream: String,
+        params: Map<String, Value> = emptyMap(),
+        limit: Int,
+        cursor: ByteString = ByteString.EMPTY,
+    ): Long {
+        val request = subscribeRequest {
+            this.stream = stream
+            this.params.putAll(params)
+            this.limit = limit
+            this.cursor = cursor
         }
         return SubscribeReply.parseFrom(call(Method.METHOD_SUBSCRIBE, request)).id
     }
@@ -781,6 +1297,53 @@ public class TeisyncClient(
             this.space = space
             this.path = path
             this.mode = mode
+            this.mediaType = mediaType
+            if (name != null) this.name = name
+        }
+        return AttachReply.parseFrom(call(Method.METHOD_ATTACH_PATH, request)).value
+    }
+
+    /**
+     * Attaches a file for the blob field [collection].[field], like [attach]: stored the way the field's `upload`
+     * says, and refused at once (`ERROR_CODE_TOO_LARGE`, or `ERROR_CODE_INVALID` for another type) past the field's
+     * `max_bytes` or `types`. The upload names the field, so the server applies the same policy.
+     */
+    public suspend fun attachField(
+        space: ByteString,
+        collection: String,
+        field: String,
+        data: ByteString,
+        mediaType: String,
+        name: String? = null,
+    ): Value {
+        val request = attachRequest {
+            this.space = space
+            this.data = data
+            this.collection = collection
+            this.field = field
+            this.mediaType = mediaType
+            if (name != null) this.name = name
+        }
+        return AttachReply.parseFrom(call(Method.METHOD_ATTACH, request)).value
+    }
+
+    /**
+     * Attaches the file at [path] for the blob field [collection].[field], like [attachField], without reading it
+     * into memory; its size is checked before anything is staged.
+     */
+    public suspend fun attachFieldPath(
+        space: ByteString,
+        collection: String,
+        field: String,
+        path: String,
+        mediaType: String,
+        name: String? = null,
+    ): Value {
+        val request = attachPathRequest {
+            this.space = space
+            this.path = path
+            this.collection = collection
+            this.field = field
             this.mediaType = mediaType
             if (name != null) this.name = name
         }
@@ -966,6 +1529,14 @@ public class TeisyncClient(
     public suspend fun members(space: ByteString): List<Member> =
         MembersReply.parseFrom(call(Method.METHOD_MEMBERS, membersRequest { this.space = space })).membersList
 
+    /**
+     * The identity changes in [space] (a member locked everything and moved to a new root key), oldest first, from its
+     * membership log on this device. Show them as a key-change notice: the same account, with new keys.
+     */
+    public suspend fun identityChanges(space: ByteString): List<IdentityChange> =
+        IdentityChangesReply.parseFrom(call(Method.METHOD_IDENTITY_CHANGES, identityChangesRequest { this.space = space }))
+            .changesList
+
     /** Whether this device holds a key for [space] (it can read and write it). */
     public suspend fun hasKey(space: ByteString): Boolean =
         HasKeyReply.parseFrom(call(Method.METHOD_HAS_KEY, hasKeyRequest { this.space = space })).hasKey
@@ -1066,6 +1637,49 @@ public class TeisyncClient(
     }
 
     /**
+     * Opens a space the server already created private, such as the personal space of a server with
+     * `[personal_space] mode = "private"`, or a private space the app's backend created with this account as admin.
+     * Local and offline: call it before the first write, even before the first connection. Writes wait on this device
+     * and are sealed once the space's first key exists, never sent plain; the engine starts the key log once a
+     * handshake lists the space as private with this account as admin, and resumes after a restart. Calling it again
+     * changes nothing. A space's mode is fixed: throws [ErrorCode.ERROR_CODE_INVALID] when the last handshake listed
+     * the space as readable. Follow it with [privateState].
+     */
+    public suspend fun openPrivateSpace(space: ByteString) {
+        call(Method.METHOD_OPEN_PRIVATE_SPACE, openPrivateSpaceRequest { this.space = space })
+    }
+
+    /**
+     * How far [space] is on this device as a private space: not opened, waiting for its first key, private, or failed
+     * (the server keeps it readable; this account isn't its admin and no key log exists). Local; poll it while the UI
+     * shows it.
+     */
+    public suspend fun privateState(space: ByteString): PrivateState =
+        PrivateStateReply.parseFrom(call(Method.METHOD_PRIVATE_STATE, privateStateRequest { this.space = space })).state
+
+    /**
+     * Exports [space] to a zip at [path] for the person whose data it is: every record, append chunk, kv entry and
+     * series chunk this device holds, decrypted, as JSON lines named by the schema, each file's bytes, and a manifest
+     * (`export.json`). Files this device doesn't have are downloaded; one it can't get is listed in
+     * `missingFilesList` rather than failing the export. [path] appears only once complete.
+     */
+    public suspend fun exportSpace(space: ByteString, path: String): ExportSummary =
+        ExportSpaceReply.parseFrom(
+            call(Method.METHOD_EXPORT_SPACE, exportSpaceRequest {
+                this.space = space
+                this.path = path
+            }),
+        )
+
+    /**
+     * Imports a zip made by [exportSpace] (on this device or another, or by a server) into a new local space of its
+     * kind: records keep their ids, files are attached in the new space and stay on this device. Lines, collections
+     * and fields this schema doesn't have are skipped and counted. Local; on failure nothing is kept.
+     */
+    public suspend fun importSpace(path: String): ImportSummary =
+        ImportSpaceReply.parseFrom(call(Method.METHOD_IMPORT_SPACE, importSpaceRequest { this.path = path }))
+
+    /**
      * Adds an account to [space] with [role], by its [card] or its [account] id (exactly one), and gives it every key
      * this device holds for the space. Only an admin can. Fails with `ERROR_CODE_CONFLICT` when another admin changed
      * the members first.
@@ -1130,13 +1744,71 @@ public class TeisyncClient(
     }
 
     /**
-     * Leaves the private space [space]. This account stops receiving it at once and keeps what it could already read;
-     * a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The space
+     * Asks to join the readable or server space [space] (a club, a team): the app's backend decides, and the space syncs
+     * once the membership is active. True when the request is stored, false when this account is in the space already.
+     * Throws FORBIDDEN for an account the space banned, INVALID for a private space. Needs `apiUrl` and the network.
+     */
+    public suspend fun askToJoin(space: ByteString): Boolean =
+        AskToJoinReply.parseFrom(call(Method.METHOD_ASK_TO_JOIN, askToJoinRequest { this.space = space })).requested
+
+    /**
+     * Leaves the private space [space]. This account stops receiving it at once, and its devices drop the space
+     * ([leftSpaces]); a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The space
      * keeps an admin: its last admin hands the role over first ([setRole]), and its last member deletes it instead
      * ([deletePrivateSpace]). Fails with CONFLICT when the members changed first. Needs the network.
      */
     public suspend fun leave(space: ByteString) {
         call(Method.METHOD_LEAVE, leaveRequest { this.space = space })
+    }
+
+    /**
+     * Leaves [from] with the records this account created there (#156): each moves to [to] with the same id and its
+     * values as merged (other members' edits included), leaving a tombstone in [from] that names [to], at most 200
+     * records per change. Records others created stay, and so do key-value entries and series chunks; only records
+     * this device holds move. The copies in [to] go first and the server takes them (it waits up to [timeoutMs] in
+     * all; sync must be on) before [from] lets go; a refused copy (`refused`) stops it there. It leaves [from] when it
+     * is private and nothing was refused. Files of moved records stay held by [from] alone. A readable or server space's membership is the app's
+     * backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed: it moves
+     * nothing twice. Throws INVALID before the account is known (the first connection, or `accountRoot` for a private
+     * space) or when [from] and [to] are the same.
+     */
+    public suspend fun leaveWith(from: ByteString, to: ByteString, timeoutMs: Long = 30_000): LeaveWithReply {
+        if (timeoutMs < 0) throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "timeoutMs must be 0 or more")
+        return LeaveWithReply.parseFrom(
+            call(
+                Method.METHOD_LEAVE_WITH,
+                leaveWithRequest {
+                    this.from = from
+                    this.to = to
+                    this.timeoutMs = timeoutMs
+                },
+            ),
+        )
+    }
+
+    /**
+     * Puts the private space [space] under [parent], another private space: the parent's members become members of it,
+     * with their role there, and read all of it. Whoever joins the parent later opens every space under it too (a
+     * family and its bikes). Only an admin of [space] who may write in [parent] can; a parent can't have a parent
+     * itself. Fails with CONFLICT when the members changed first. Needs the network.
+     */
+    public suspend fun attachSpace(space: ByteString, parent: ByteString) {
+        call(
+            Method.METHOD_ATTACH_SPACE,
+            attachSpaceRequest {
+                this.space = space
+                this.parent = parent
+            },
+        )
+    }
+
+    /**
+     * Takes the private space [space] out of its parent and starts a new key epoch (a bike is sold): the parent's
+     * members stop receiving it at once and read nothing written after. The space's own members stay. Only an admin of
+     * the space can. Needs the network.
+     */
+    public suspend fun detachSpace(space: ByteString) {
+        call(Method.METHOD_DETACH_SPACE, detachSpaceRequest { this.space = space })
     }
 
     /**
@@ -1203,6 +1875,335 @@ public class TeisyncClient(
                 this.id = id
             },
         )
+    }
+
+    /**
+     * Makes a share link for [space] (#173): [body] (of media type [contentType], shown under [title]) sealed under a
+     * new random secret that only the returned URL's fragment carries. Anyone holding the URL opens it in a browser
+     * without an account, for [ttlMs] (a minute to 30 days; a day by default), at most [maxOpens] times (0: no cap),
+     * and with [pin] when one is given (4 to 64 characters; hand it out apart from the link). The server never sees
+     * the secret or the content. With [liveChannel], the link's holders also follow that ephemeral channel of the
+     * space live while the link lasts (a rider's location): this device seals a copy of each message it sends there
+     * for them. Admins only. Needs the network.
+     */
+    public suspend fun createShare(
+        space: ByteString,
+        contentType: String,
+        title: String,
+        body: ByteString,
+        ttlMs: Long = 24L * 3600 * 1000,
+        maxOpens: Int = 0,
+        pin: String = "",
+        liveChannel: String = "",
+    ): CreatedShare =
+        CreateShareReply.parseFrom(
+            call(
+                Method.METHOD_CREATE_SHARE,
+                createShareRequest {
+                    this.space = space
+                    this.contentType = contentType
+                    this.title = title
+                    this.body = body
+                    this.ttlMs = ttlMs
+                    this.maxOpens = maxOpens
+                    this.pin = pin
+                    this.liveChannel = liveChannel
+                },
+            ),
+        )
+
+    /**
+     * Seals copies of what this device sends on [channel] in [space] for a share link's holders, from now on until the
+     * link lapses: for a link another device made (a group's spectator link that every rider's phone feeds), handed
+     * over by the app with the channel it follows. Fails with `NOT_FOUND` when the link doesn't stand or has no live
+     * part. Needs the network.
+     */
+    public suspend fun addLiveShare(space: ByteString, channel: String, url: String): LiveShare =
+        AddLiveShareReply.parseFrom(
+            call(
+                Method.METHOD_ADD_LIVE_SHARE,
+                addLiveShareRequest {
+                    this.space = space
+                    this.channel = channel
+                    this.url = url
+                },
+            ),
+        ).share
+
+    /** The share links this device seals live copies for, without their secrets. Local. */
+    public suspend fun liveShares(): List<LiveShare> =
+        LiveSharesReply.parseFrom(call(Method.METHOD_LIVE_SHARES, liveSharesRequest {})).sharesList
+
+    /** Stops sealing live copies for share link [id] on this device (the link stays); `false` when it didn't. Local. */
+    public suspend fun dropLiveShare(id: ByteString): Boolean =
+        DropLiveShareReply.parseFrom(call(Method.METHOD_DROP_LIVE_SHARE, dropLiveShareRequest { this.id = id })).dropped
+
+    /** The live share links of [space], oldest first (admins only). Needs the network. */
+    public suspend fun shares(space: ByteString): List<ShareLinkInfo> =
+        com.teispace.teisync.proto.client.v1.SharesReply
+            .parseFrom(call(Method.METHOD_SHARES, sharesRequest { this.space = space }))
+            .sharesList
+
+    /** Revokes a share link by its [id]: its next open fails (admins only). Needs the network. */
+    public suspend fun revokeShare(space: ByteString, id: ByteString) {
+        call(
+            Method.METHOD_REVOKE_SHARE,
+            revokeShareRequest {
+                this.space = space
+                this.id = id
+            },
+        )
+    }
+
+    /**
+     * Opens a share link from its [url], with its [pin] when it has one, and counts one open, as the browser reader
+     * does. Needs no account. Fails with `NOT_FOUND` when it can't be opened (lapsed, spent, revoked or locked),
+     * `UNAUTHORIZED` when it needs a PIN and `FORBIDDEN` for a wrong one (counted). Needs the network.
+     */
+    public suspend fun readShare(url: String, pin: String = ""): SharedContent =
+        SharedContent.parseFrom(
+            call(
+                Method.METHOD_READ_SHARE,
+                readShareRequest {
+                    this.url = url
+                    this.pin = pin
+                },
+            ),
+        )
+
+    /**
+     * Arms, or re-arms, the account's scheduled notification [name] (1 to 64 letters, digits, `-`, `_` or `.`) for
+     * the members of [space] ([to]: these account ids instead, 16 bytes each): the server sends it at a set time, or
+     * once the account's devices stop calling [extendScheduled] (a dead-man's switch), even when this device has died.
+     * Arming the same name again replaces it. In a private space [payload] is sealed here for the space's members
+     * with [label], [context] and [signLabel], as [sealForSpace] seals, and the recipients open it with [openSealed];
+     * in any other space it goes as given. [disclosed] holds plaintext fields the push itself shows (text, numbers or
+     * booleans). Returns when it is due (Unix milliseconds). Fails with NOT_FOUND while this device holds no key for
+     * a private space or doesn't know the space yet, CONFLICT past 16 armed per account and UNSUPPORTED when the
+     * server sends no notifications. Needs `apiUrl`.
+     */
+    public suspend fun scheduleNotify(
+        name: String,
+        space: ByteString,
+        fire: FireWhen,
+        to: List<ByteString> = emptyList(),
+        notifyClass: NotifyClass = NotifyClass.NOTIFY_CLASS_NORMAL,
+        collapseKey: String = "",
+        payload: ByteString = ByteString.EMPTY,
+        label: String = "",
+        context: ByteString = ByteString.EMPTY,
+        disclosed: Map<String, Value> = emptyMap(),
+        signLabel: String = "",
+    ): Long {
+        val request = scheduleNotifyRequest {
+            this.name = name
+            this.space = space
+            this.to.addAll(to)
+            this.notifyClass = notifyClass
+            this.collapseKey = collapseKey
+            this.payload = payload
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.disclosed.putAll(disclosed)
+            when (fire) {
+                is FireWhen.At -> this.fireAtMs = fire.ms
+                is FireWhen.Silence -> this.silenceMs = fire.ms
+                is FireWhen.SilenceOn -> {
+                    // An empty channel would arm a plain silence timer that the messages never extend.
+                    if (fire.channel.isEmpty()) {
+                        throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "SilenceOn needs a channel")
+                    }
+                    this.silenceMs = fire.ms
+                    this.extendOn = fire.channel
+                }
+            }
+        }
+        return com.teispace.teisync.proto.client.v1.ScheduleNotifyReply
+            .parseFrom(call(Method.METHOD_SCHEDULE_NOTIFY, request))
+            .dueMs
+    }
+
+    /**
+     * The heartbeat of the account's scheduled notification [name]: a silence timer becomes due its silence from
+     * now, or either kind moves to [fireAtMs] when given (a set time needs one). Returns when it is due. Fails with
+     * NOT_FOUND once it fired or was cancelled. Needs `apiUrl`.
+     */
+    public suspend fun extendScheduled(name: String, fireAtMs: Long? = null): Long {
+        val request = extendScheduledRequest {
+            this.name = name
+            this.fireAtMs = fireAtMs ?: 0L
+        }
+        return com.teispace.teisync.proto.client.v1.ExtendScheduledReply
+            .parseFrom(call(Method.METHOD_EXTEND_SCHEDULED, request))
+            .dueMs
+    }
+
+    /**
+     * Cancels the account's scheduled notification [name], so it never goes out. Returns whether it was still armed
+     * (false: it already fired, or was cancelled). Needs `apiUrl`.
+     */
+    public suspend fun cancelScheduled(name: String): Boolean =
+        com.teispace.teisync.proto.client.v1.CancelScheduledReply
+            .parseFrom(call(Method.METHOD_CANCEL_SCHEDULED, cancelScheduledRequest { this.name = name }))
+            .cancelled
+
+    /**
+     * The account's armed scheduled notifications, whichever of its devices armed them, without what they send.
+     * Needs `apiUrl`.
+     */
+    public suspend fun scheduled(): List<ScheduledNotify> =
+        com.teispace.teisync.proto.client.v1.ScheduledReply
+            .parseFrom(call(Method.METHOD_SCHEDULED, scheduledRequest {}))
+            .scheduledList
+
+    /**
+     * Support operators' requests to act for this account (#191), newest first: pending ones to decide, and past ones
+     * with when their access was last used. Needs `apiUrl` and the person's own sign-in.
+     */
+    public suspend fun supportRequests(): List<SupportRequest> =
+        com.teispace.teisync.proto.client.v1.SupportRequestsReply
+            .parseFrom(call(Method.METHOD_SUPPORT_REQUESTS, supportRequestsRequest {}))
+            .requestsList
+
+    /**
+     * Approves a pending support request: its operator may act for this account, read-only unless it said otherwise,
+     * until `endsMs`. Show the user who asks, why and for how long first. Needs `apiUrl`.
+     */
+    public suspend fun approveSupport(id: String) {
+        call(Method.METHOD_APPROVE_SUPPORT, approveSupportRequest { this.id = id })
+    }
+
+    /** Turns a pending support request down. Needs `apiUrl`. */
+    public suspend fun denySupport(id: String) {
+        call(Method.METHOD_DENY_SUPPORT, denySupportRequest { this.id = id })
+    }
+
+    /** Ends a pending or active support request: its access is refused at once. Needs `apiUrl`. */
+    public suspend fun revokeSupport(id: String) {
+        call(Method.METHOD_REVOKE_SUPPORT, revokeSupportRequest { this.id = id })
+    }
+
+    /**
+     * Registers where notifications reach this device, or updates it: the push target [id] (1 to 64 letters, digits,
+     * `-`, `_` or `.`, such as `fcm`), set again with the same id whenever the platform hands the app a new token
+     * (`FirebaseMessagingService.onNewToken`). [token] is the FCM registration token, the APNs device token as hex, or
+     * a Web Push subscription as JSON; [topic] is the app's bundle id, for APNs only. At most 8 per device (CONFLICT
+     * past that). Needs `apiUrl`.
+     */
+    public suspend fun setPushTarget(
+        id: String,
+        platform: PushPlatform,
+        token: String,
+        topic: String = "",
+        kind: PushKind = PushKind.PUSH_KIND_DEVICE,
+    ) {
+        val request = setPushTargetRequest {
+            this.id = id
+            this.platform = platform
+            this.token = token
+            this.topic = topic
+            this.kind = kind
+        }
+        call(Method.METHOD_SET_PUSH_TARGET, request)
+    }
+
+    /** Removes this device's push target [id]. Returns whether it was there. Needs `apiUrl`. */
+    public suspend fun removePushTarget(id: String): Boolean =
+        com.teispace.teisync.proto.client.v1.RemovePushTargetReply
+            .parseFrom(call(Method.METHOD_REMOVE_PUSH_TARGET, removePushTargetRequest { this.id = id }))
+            .removed
+
+    /** This device's push targets, without their tokens. Needs `apiUrl`. */
+    public suspend fun pushTargets(): List<PushTargetInfo> =
+        com.teispace.teisync.proto.client.v1.PushTargetsReply
+            .parseFrom(call(Method.METHOD_PUSH_TARGETS, pushTargetsRequest {}))
+            .targetsList
+
+    /**
+     * Notifies members of [space] now ([to]: these account ids instead, 16 bytes each): the server pushes it to every
+     * push target of each recipient's devices. In a private space [payload] is sealed here for the space's members
+     * with [label], [context] and [signLabel], as [sealForSpace] seals; in any other space it goes as given.
+     * [disclosed] holds plaintext fields the push itself shows (a `title`, a Live Activity's state). Fails with
+     * NOT_FOUND while this device holds no key for a private space or doesn't know the space, FORBIDDEN when this
+     * account or a recipient isn't an active member, RETRY over the account's notify rate and UNSUPPORTED when the
+     * server sends no notifications. Needs `apiUrl`.
+     */
+    public suspend fun notify(
+        space: ByteString,
+        to: List<ByteString> = emptyList(),
+        notifyClass: NotifyClass = NotifyClass.NOTIFY_CLASS_NORMAL,
+        collapseKey: String = "",
+        payload: ByteString = ByteString.EMPTY,
+        label: String = "",
+        context: ByteString = ByteString.EMPTY,
+        disclosed: Map<String, Value> = emptyMap(),
+        signLabel: String = "",
+    ): Notified {
+        val request = notifyRequest {
+            this.space = space
+            this.to.addAll(to)
+            this.notifyClass = notifyClass
+            this.collapseKey = collapseKey
+            this.payload = payload
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+            this.disclosed.putAll(disclosed)
+        }
+        return com.teispace.teisync.proto.client.v1.NotifyReply.parseFrom(call(Method.METHOD_NOTIFY, request))
+    }
+
+    /**
+     * What a process that doesn't run the client needs to open pushes for [spaces] with the companion [openPush]: the
+     * notice keys of each private space's newest [maxEpochs] epochs and the identities allowed to send there, and
+     * nothing else of the spaces. Keep it as secret as the database key, make it again whenever the client syncs
+     * (keys and members change), and delete it at sign-out. Local.
+     */
+    public suspend fun noticeBundle(spaces: List<ByteString>, maxEpochs: Int = 2): ByteString {
+        val request = noticeBundleRequest {
+            this.spaces.addAll(spaces)
+            this.maxEpochs = maxEpochs
+        }
+        return com.teispace.teisync.proto.client.v1.NoticeBundleReply
+            .parseFrom(call(Method.METHOD_NOTICE_BUNDLE, request))
+            .bundle
+    }
+
+    /**
+     * Opens a push that arrived for this account with this device's keys, in the app's process (a
+     * `FirebaseMessagingService`): [push] is the push as JSON ([pushJson] for `RemoteMessage.data`), and [label],
+     * [context] and [signLabel] the sender's. Local. Fails with INVALID when it isn't a teisync push, NOT_FOUND
+     * without the key it needs, FORBIDDEN when the sender isn't a member and CORRUPT when it doesn't open.
+     */
+    public suspend fun openPush(
+        push: ByteArray,
+        label: String,
+        context: ByteString = ByteString.EMPTY,
+        signLabel: String = "",
+    ): PushNotice = openPushWith(ByteString.EMPTY, push, label, context, signLabel)
+
+    internal suspend fun openPushWith(
+        bundle: ByteString,
+        push: ByteArray,
+        label: String,
+        context: ByteString,
+        signLabel: String,
+    ): PushNotice {
+        val request = openPushRequest {
+            this.bundle = bundle
+            this.push = ByteString.copyFrom(push)
+            this.purpose = sealPurpose {
+                this.label = label
+                this.signLabel = signLabel
+            }
+            this.context = context
+        }
+        return com.teispace.teisync.proto.client.v1.OpenPushReply.parseFrom(call(Method.METHOD_OPEN_PUSH, request))
     }
 
     /**

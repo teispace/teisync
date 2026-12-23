@@ -245,6 +245,16 @@ message SeriesIndexMsg {
   repeated SeriesRef deleted = 3;
 }
 
+// The key a change writes in a kv collection that keeps only its latest entries (design §5, §7.2): a sealed change
+// carries it in its header's ext slot (key 3), the key blinded with the epoch's blind subkey, so the server keeps
+// one change per key without reading keys or values. Members check it against the body when they open the change.
+message KvIndexMsg {
+  // The kv collection.
+  uint32 coll = 1;
+  // HMAC(blind subkey, "teisync/v1/kv-key" || coll (4, BE) || key), the first 16 bytes.
+  bytes key = 2;
+}
+
 // A change sealed for a private space: header, nonce, ciphertext of the padded, compressed change set, signature.
 message SealedChange {
   // The cleartext header (also the AEAD associated data).

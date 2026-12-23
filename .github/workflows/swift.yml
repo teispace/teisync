@@ -9,18 +9,23 @@ on:
     branches: [main]
     paths:
       - "sdk/swift/**"
+      - "sdk/mobile-cflags.sh"
       - "crates/**"
       - "server/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/swift.yml"
+  # On pull requests only when the package or what it wraps changes (macOS runners are scarce); on main for every
+  # Rust change, so a break elsewhere still shows up there.
   pull_request:
     paths:
       - "sdk/swift/**"
-      - "crates/**"
-      - "server/**"
-      - "Cargo.toml"
+      - "sdk/mobile-cflags.sh"
+      - "crates/capi/**"
+      - "crates/client-proto/**"
+      - "crates/sdk/**"
+      - "crates/sqlite-sys/**"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/swift.yml"

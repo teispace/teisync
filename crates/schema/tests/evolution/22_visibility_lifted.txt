@@ -1,0 +1,36 @@
+# Lifting a restriction, and widening another.
+=== old
+version = 1
+[collections.order]
+id = 1
+visibility = "subject:buyer"
+[collections.order.fields]
+buyer = { tag = 1, type = "uuid" }
+[collections.member]
+id = 2
+[collections.member.fields]
+salary = { tag = 1, type = "i64", visibility = "roles:[1]" }
+=== new
+version = 2
+[collections.order]
+id = 1
+[collections.order.fields]
+buyer = { tag = 1, type = "uuid" }
+[collections.member]
+id = 2
+[collections.member.fields]
+salary = { tag = 1, type = "i64", visibility = "roles:[1, 2]" }
+=== report
+schema 1 -> 2: 0 breaking, 2 needing care, 0 compatible
+
+needs care [visibility_changed] collection order: visibility subject:buyer -> space
+  `order` is back in its spaces' logs. Devices on the new schema ask once for a snapshot of each readable or server space, since the changes they read meanwhile came without its ops; apps on the old schema don't, so records written while it was restricted stay incomplete on them until they update.
+
+needs care [visibility_changed] member.salary: visibility roles:[1] -> roles:[1,2]
+  `@visible/member` gets new buckets (the declarations are in the rule id), which devices read from the start.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (deploy) Deploy the schema to every node at once, stopping the nodes on the old schema before the first new one starts: each new sync rule's buckets are built once, at the first start-up that sees it, from a scan of its collection, and a node on the old schema doesn't index writes into them.
+3. (after) Release the apps built with the new schema.
+4. (after) Once every node runs the new schema, drop the bucket rows of the sync rules it no longer has (`Server::retire_rules`).

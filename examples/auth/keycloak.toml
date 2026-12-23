@@ -1,0 +1,13 @@
+# Keycloak: access tokens for a realm's client. Add an "Audience" mapper to the client (or a client scope) so
+# tokens carry `aud = "teisync"`; Keycloak's default access token audience is "account". Copy this entry into
+# teisync.toml and replace the placeholders. Tested against a mock issuer of this shape
+# (server/bin/src/config/issuer_examples.rs).
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://id.example.com/realms/example"   # /auth/realms/... on Keycloak before 17
+audiences = ["teisync"]
+discovery = true                  # jwks_uri from {issuer}/.well-known/openid-configuration (.../protocol/openid-connect/certs)
+algorithms = ["RS256"]            # the realm's default signature algorithm
+require_kid = true
+claim_values = { typ = "Bearer" } # Keycloak's own claim: refuses its ID ("ID") and refresh ("Refresh") tokens
+roles_claim = "/realm_access/roles"   # or /resource_access/<client>/roles for client roles

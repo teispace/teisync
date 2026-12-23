@@ -115,6 +115,21 @@ impl Op {
         }
     }
 
+    /// The field the op writes to; `None` for ops on a whole record, kv ops and series ops.
+    pub fn tag(&self) -> Option<FieldTag> {
+        match self {
+            Self::Set { tag, .. }
+            | Self::Resolve { tag, .. }
+            | Self::Add { tag, .. }
+            | Self::SetAdd { tag, .. }
+            | Self::SetRemove { tag, .. }
+            | Self::Put { tag, .. }
+            | Self::Del { tag, .. }
+            | Self::Text { tag, .. } => Some(*tag),
+            _ => None,
+        }
+    }
+
     /// The series chunk's key, when the op writes one.
     pub fn series_chunk(&self) -> Option<(SeriesKey, &SeriesChunk)> {
         match self {
@@ -173,6 +188,11 @@ impl ChangeSet {
         series_index(&self.ops)
     }
 
+    /// The kv entry the change set writes, when it writes that one key and nothing else (see [`kv_key`]).
+    pub fn kv_key(&self) -> Option<(CollectionId, &[u8])> {
+        kv_key(&self.ops)
+    }
+
     /// Sums `Add` ops to the same field, keeping the first one's position, so a change holds one `Add` per field.
     pub fn squash_adds(&mut self) {
         let mut out: Vec<Op> = Vec::with_capacity(self.ops.len());
@@ -191,6 +211,22 @@ impl ChangeSet {
         }
         self.ops = out;
     }
+}
+
+/// The kv entry `ops` write, when they are puts and deletes of that one key of one collection and nothing else: the
+/// shape of a write to a kv collection that keeps only its latest entries, whose change the server drops once a
+/// newer one for the key arrives (design §5).
+pub fn kv_key(ops: &[Op]) -> Option<(CollectionId, &[u8])> {
+    let mut out: Option<(CollectionId, &[u8])> = None;
+    for op in ops {
+        let (Op::KvPut { coll, key, .. } | Op::KvDel { coll, key }) = op else { return None };
+        match out {
+            Some((c, k)) if c != *coll || k != key.as_slice() => return None,
+            Some(_) => {}
+            None => out = Some((*coll, key.as_slice())),
+        }
+    }
+    out
 }
 
 /// What `ops` say about series (see [`SeriesIndex`]).
@@ -216,4 +252,23 @@ pub fn series_index(ops: &[Op]) -> SeriesIndex {
         }
     }
     SeriesIndex { chunk: chunk.filter(|_| only_chunks), deleted }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_key_is_one_key_and_nothing_else() {
+        let (a, b) = (CollectionId(1), CollectionId(2));
+        let put = |coll, key: &[u8]| Op::KvPut { coll, key: key.to_vec(), value: Value::I64(1), expires_at: None };
+        let del = |coll, key: &[u8]| Op::KvDel { coll, key: key.to_vec() };
+        assert_eq!(kv_key(&[put(a, b"k")]), Some((a, &b"k"[..])));
+        assert_eq!(kv_key(&[put(a, b"k"), del(a, b"k"), put(a, b"k")]), Some((a, &b"k"[..])));
+        assert_eq!(kv_key(&[]), None);
+        assert_eq!(kv_key(&[put(a, b"k"), put(a, b"j")]), None);
+        assert_eq!(kv_key(&[put(a, b"k"), put(b, b"k")]), None);
+        let other = Op::Delete { coll: a, rec: RecordId::from_bytes([1; 16]) };
+        assert_eq!(kv_key(&[put(a, b"k"), other]), None);
+    }
 }

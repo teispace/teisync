@@ -69,13 +69,17 @@ pub(crate) fn array<const N: usize>(bytes: &[u8], what: &str) -> Result<[u8; N],
     bytes.try_into().map_err(|_| invalid(format!("{what} has {} bytes, expected {N}", bytes.len())))
 }
 
-/// A member role for the membership log.
+/// A member role for the membership log: admin, writer, reader, or an app-defined role id from 4 that the space
+/// kind declares (design §14.1 Rules; the server refuses one the kind doesn't).
 pub(crate) fn role(role: i32) -> Result<u16, Fail> {
     match pb::Role::try_from(role) {
         Ok(pb::Role::Admin) => Ok(keys::ROLE_ADMIN),
         Ok(pb::Role::Writer) => Ok(keys::ROLE_WRITER),
         Ok(pb::Role::Reader) => Ok(keys::ROLE_READER),
-        Ok(pb::Role::Unspecified) | Err(_) => Err(invalid(format!("role {role} is not admin, writer or reader"))),
+        _ => u16::try_from(role)
+            .ok()
+            .filter(|r| *r >= 4)
+            .ok_or_else(|| invalid(format!("role {role} is not admin, writer, reader or an app's role (4 and up)"))),
     }
 }
 
@@ -156,6 +160,8 @@ pub(crate) fn row(r: Row) -> pb::Row {
         fields: r.fields.into_iter().map(|(k, v)| (k, v.into())).collect(),
         created_hlc: r.created.map_or(0, |s| s.hlc.as_u64()),
         updated_hlc: r.updated.hlc.as_u64(),
+        created_by: r.created_by.map(|a| a.to_bytes()).unwrap_or_default(),
+        updated_by: r.updated_by.map(|a| a.to_bytes()).unwrap_or_default(),
     }
 }
 
@@ -170,6 +176,28 @@ pub(crate) fn window(w: Window) -> pb::Window {
         updated_ms: w.updated_ms,
         error: w.error,
         rows: w.rows.into_iter().map(row).collect(),
+        next_cursor: w.next_cursor.unwrap_or_default(),
+    }
+}
+
+/// What an export wrote or an import read.
+pub(crate) fn export_counts(c: teisync::ExportCounts) -> pb::ExportCounts {
+    pb::ExportCounts { records: c.records, items: c.items, kv: c.kv, series: c.series, skipped: c.skipped }
+}
+
+/// A private space's state for the wire.
+pub(crate) fn private_state(s: teisync::PrivateState) -> pb::PrivateState {
+    use teisync::PrivateState as S;
+    match s {
+        S::NotOpened => pb::PrivateState::NotOpened,
+        S::Waiting => pb::PrivateState::Waiting,
+        S::Private => pb::PrivateState::Private,
+        S::NotPrivateOnServer => pb::PrivateState::NotPrivateOnServer,
+        S::NotAdmin => pb::PrivateState::NotAdmin,
+        S::NotMember => pb::PrivateState::NotMember,
+        S::NeedsUpdate => pb::PrivateState::NeedsUpdate,
+        // A state this binding doesn't know yet.
+        _ => pb::PrivateState::Unspecified,
     }
 }
 
@@ -223,7 +251,13 @@ pub(crate) fn changes(schema: &Schema, tags: &ChangeTags) -> pb::ChangesItem {
             .map(|(s, c)| pb::Touched { space: s.as_bytes().to_vec(), collection: name(*c), ids: vec![] })
             .collect(),
         lagged: false,
+        left_spaces: tags.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
     }
+}
+
+/// A space this device dropped because the account lost access to it.
+pub(crate) fn left_space(l: teisync::LeftSpace) -> pb::LeftSpace {
+    pb::LeftSpace { space: l.space.as_bytes().to_vec(), kind: l.kind, left_ms: l.left_ms, couldnt_sync: l.couldnt_sync }
 }
 
 /// An ephemeral message for the wire; a "left" has no value.
@@ -236,6 +270,21 @@ pub(crate) fn ephemeral(e: teisync::Ephemeral) -> pb::Ephemeral {
         value: e.value.map(Into::into),
         expires_at_ms: e.expires_at_ms,
     }
+}
+
+/// What the server did with one ephemeral message sent over HTTP, for the wire.
+pub(crate) fn published(p: teisync::Published) -> pb::EphemeralPublished {
+    let watchers = p.watchers;
+    let (delivery, error) = match p.delivery {
+        teisync::Delivery::Sent => (pb::EphemeralDelivery::Sent, None),
+        teisync::Delivery::Superseded => (pb::EphemeralDelivery::Superseded, None),
+        teisync::Delivery::Dropped => (pb::EphemeralDelivery::Dropped, None),
+        teisync::Delivery::Refused { kind, message } => {
+            (pb::EphemeralDelivery::Refused, Some(pb::Error::new(kind, message)))
+        }
+        _ => (pb::EphemeralDelivery::Unspecified, None),
+    };
+    pb::EphemeralPublished { delivery: delivery.into(), error, watchers }
 }
 
 /// A space grant for the wire.
@@ -251,6 +300,7 @@ pub(crate) fn grant(g: SpaceGrant) -> pb::SpaceGrant {
         SpaceStatus::ReadOnly => pb::SpaceStatus::ReadOnly,
         SpaceStatus::Frozen => pb::SpaceStatus::Frozen,
         SpaceStatus::Archived => pb::SpaceStatus::Archived,
+        SpaceStatus::Deleting => pb::SpaceStatus::Deleting,
         _ => pb::SpaceStatus::Unspecified,
     };
     pb::SpaceGrant {

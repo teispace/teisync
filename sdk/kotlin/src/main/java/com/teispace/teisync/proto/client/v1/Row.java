@@ -21,6 +21,8 @@ public  final class Row extends
   private Row() {
     space_ = com.google.protobuf.ByteString.EMPTY;
     id_ = com.google.protobuf.ByteString.EMPTY;
+    createdBy_ = com.google.protobuf.ByteString.EMPTY;
+    updatedBy_ = com.google.protobuf.ByteString.EMPTY;
   }
   public static final int SPACE_FIELD_NUMBER = 1;
   private com.google.protobuf.ByteString space_;
@@ -329,6 +331,87 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
   private void clearUpdatedHlc() {
 
     updatedHlc_ = 0L;
+  }
+
+  public static final int CREATED_BY_FIELD_NUMBER = 7;
+  private com.google.protobuf.ByteString createdBy_;
+  /**
+   * <pre>
+   * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+   * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+   * </pre>
+   *
+   * <code>bytes created_by = 7;</code>
+   * @return The createdBy.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getCreatedBy() {
+    return createdBy_;
+  }
+  /**
+   * <pre>
+   * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+   * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+   * </pre>
+   *
+   * <code>bytes created_by = 7;</code>
+   * @param value The createdBy to set.
+   */
+  private void setCreatedBy(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    createdBy_ = value;
+  }
+  /**
+   * <pre>
+   * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+   * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+   * </pre>
+   *
+   * <code>bytes created_by = 7;</code>
+   */
+  private void clearCreatedBy() {
+
+    createdBy_ = getDefaultInstance().getCreatedBy();
+  }
+
+  public static final int UPDATED_BY_FIELD_NUMBER = 8;
+  private com.google.protobuf.ByteString updatedBy_;
+  /**
+   * <pre>
+   * The account of its newest write (the last writer), the same way.
+   * </pre>
+   *
+   * <code>bytes updated_by = 8;</code>
+   * @return The updatedBy.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getUpdatedBy() {
+    return updatedBy_;
+  }
+  /**
+   * <pre>
+   * The account of its newest write (the last writer), the same way.
+   * </pre>
+   *
+   * <code>bytes updated_by = 8;</code>
+   * @param value The updatedBy to set.
+   */
+  private void setUpdatedBy(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    updatedBy_ = value;
+  }
+  /**
+   * <pre>
+   * The account of its newest write (the last writer), the same way.
+   * </pre>
+   *
+   * <code>bytes updated_by = 8;</code>
+   */
+  private void clearUpdatedBy() {
+
+    updatedBy_ = getDefaultInstance().getUpdatedBy();
   }
 
   public static com.teispace.teisync.proto.client.v1.Row parseFrom(
@@ -760,6 +843,89 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+     * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+     * </pre>
+     *
+     * <code>bytes created_by = 7;</code>
+     * @return The createdBy.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getCreatedBy() {
+      return instance.getCreatedBy();
+    }
+    /**
+     * <pre>
+     * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+     * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+     * </pre>
+     *
+     * <code>bytes created_by = 7;</code>
+     * @param value The createdBy to set.
+     * @return This builder for chaining.
+     */
+    public Builder setCreatedBy(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setCreatedBy(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+     * and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+     * </pre>
+     *
+     * <code>bytes created_by = 7;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearCreatedBy() {
+      copyOnWrite();
+      instance.clearCreatedBy();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * The account of its newest write (the last writer), the same way.
+     * </pre>
+     *
+     * <code>bytes updated_by = 8;</code>
+     * @return The updatedBy.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getUpdatedBy() {
+      return instance.getUpdatedBy();
+    }
+    /**
+     * <pre>
+     * The account of its newest write (the last writer), the same way.
+     * </pre>
+     *
+     * <code>bytes updated_by = 8;</code>
+     * @param value The updatedBy to set.
+     * @return This builder for chaining.
+     */
+    public Builder setUpdatedBy(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setUpdatedBy(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The account of its newest write (the last writer), the same way.
+     * </pre>
+     *
+     * <code>bytes updated_by = 8;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearUpdatedBy() {
+      copyOnWrite();
+      instance.clearUpdatedBy();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.Row)
   }
   @java.lang.Override
@@ -783,10 +949,12 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             FieldsDefaultEntryHolder.defaultEntry,
             "createdHlc_",
             "updatedHlc_",
+            "createdBy_",
+            "updatedBy_",
           };
           java.lang.String info =
-              "\u0000\u0006\u0000\u0000\u0001\u0006\u0006\u0001\u0000\u0000\u0001\n\u0002\n\u0003" +
-              "\u0007\u00042\u0005\u0003\u0006\u0003";
+              "\u0000\b\u0000\u0000\u0001\b\b\u0001\u0000\u0000\u0001\n\u0002\n\u0003\u0007\u0004" +
+              "2\u0005\u0003\u0006\u0003\u0007\n\b\n";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

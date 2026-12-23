@@ -1,0 +1,31 @@
+# The kind smoke test (.github/workflows/kubernetes.yml): two pods on an image built from the job's binary, the
+# tenant, dev secret and admin token of server/bin/tests/common (TEISYNC_ALLOW_DEV_SECRETS=1 is in the Secret).
+existingSecret: teisync
+replicaCount: 2
+image:
+  repository: teisync-server
+  tag: ci
+  pullPolicy: Never
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 512Mi
+shutdown:
+  delaySeconds: 2
+  drainSeconds: 10
+minReadySeconds: 2
+schema: |
+  version = 1
+  [collections.note]
+  id = 1
+  fields = { body = { tag = 1, type = "text" } }
+config:
+  log:
+    level: info
+  tenants:
+    - id: 0193a1b2-0000-7000-8000-000000000001
+      issuer: https://auth.test
+      audiences: [teisync]
+      hs256_dev_secret: a dev-only secret of at least thirty-two bytes

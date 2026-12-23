@@ -23,6 +23,8 @@ use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_storage::SyncStore;
 use teisync_telemetry::metrics;
+
+use crate::rest::RateLimited;
 use tracing::Instrument;
 
 use crate::Gateway;
@@ -89,6 +91,9 @@ pub async fn observe(mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(RequestId(id.clone()));
     let mut res = next.run(req).instrument(span.clone()).await;
     let status = res.status();
+    if let Some(RateLimited(scope)) = res.extensions().get::<RateLimited>() {
+        metrics().rate_limited(scope, route.clone());
+    }
     metrics().http(route, method, status.as_u16(), start.elapsed());
     if status.is_server_error() {
         span.in_scope(|| tracing::warn!(status = status.as_u16(), "request failed"));

@@ -7,23 +7,37 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# OpenTelemetry: export traces over OTLP/HTTP to a collector ([otel] in the configuration).
+otel = ["dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
+
 [[bin]]
 name = "teisync-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["json", "http1", "tokio", "query"] }
+axum = { workspace = true, features = ["json", "http1", "tokio", "query", "form"] }
+# Web Push encryption and VAPID (the workspace's one crypto provider).
+aws-lc-rs.workspace = true
 base64.workspace = true
+# Only to give zip's deflate a backend (flate2 has none without a feature).
+flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
-reqwest = { workspace = true, features = ["rustls"] }
+jsonwebtoken.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls", "http2", "json"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 teisync-auth.workspace = true
 teisync-blobs.workspace = true
 teisync-blobstore = { workspace = true, features = ["s3"] }
+teisync-crypto.workspace = true
+teisync-fieldkeys.workspace = true
 teisync-bus = { workspace = true, features = ["valkey"] }
 teisync-foundation.workspace = true
 teisync-gateway.workspace = true
@@ -36,23 +50,27 @@ teisync-storage-postgres.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-telemetry.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "sync", "fs"] }
 toml.workspace = true
 tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
+utoipa.workspace = true
+# The export archive (design §8b).
+zip.workspace = true
 
 [dev-dependencies]
-jsonwebtoken.workspace = true
+axum = { workspace = true, features = ["http2"] }
 postcard.workspace = true
 prost.workspace = true
+standardwebhooks.workspace = true
 teisync-capi.workspace = true
 teisync-client.workspace = true
 teisync-client-proto.workspace = true
-teisync-crypto.workspace = true
 teisync-merge.workspace = true
 teisync-wire.workspace = true
 teisync.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process", "test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 uuid.workspace = true
 

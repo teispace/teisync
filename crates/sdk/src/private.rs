@@ -24,7 +24,8 @@
 //!
 //! **Leaving** posts the account's own signed `Leave`. It can't start the next epoch (it would know the key), so
 //! the background task of every remaining member's device does: the first rotation the server takes wins, and the
-//! others' conflicts are dropped. Until it lands no device seals anything new in the space. **Deleting** posts an
+//! others' conflicts are dropped. Until it lands no device seals anything new in the space. The spaces under a parent
+//! follow it the same way when someone leaves the parent, and any member of the parent may start their epochs. **Deleting** posts an
 //! admin's signed `Delete` to `POST /v1/spaces/{id}/delete`, and the server erases the space.
 //!
 //! **Invite codes** let an admin invite someone without knowing their account: the admin's device makes a code
@@ -38,7 +39,14 @@
 //! server mirrors into its member table. The admin API still creates readable and server spaces, and can create a
 //! private space for an app's backend: its first admin member then writes the log's first entry with
 //! [`Client::start_private_space`](crate::Client::start_private_space).
+//!
+//! **Opening a space the server made private** ([`Client::open_private_space`](crate::Client::open_private_space)):
+//! a private personal space, say. The device marks it private at once, so writes made before the first connection
+//! wait sealed, and keeps a pending start in its keyring; the background task posts the log's first events once a
+//! handshake lists the space as private with this account as admin. A space's mode is fixed: nothing here migrates a
+//! readable space.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -47,11 +55,13 @@ use serde_json::json;
 use teisync_client::SyncStatus;
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
+use teisync_crypto::identity::{IdentityChange, IdentityLink};
 use teisync_crypto::invite::InviteCode;
-use teisync_crypto::keys::DeviceCert;
+use teisync_crypto::keys::{AccountKeys, DeviceCert};
+use teisync_crypto::membership::ROLE_ADMIN;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap, RecoveryCode, passkey_ref};
 use teisync_crypto::wrap::Recipient;
-use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceId};
+use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode};
 use teisync_store::Store;
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -125,6 +135,58 @@ pub struct RedeemedInvite {
     pub history: bool,
 }
 
+/// How far a private space is on this device ([`Client::private_state`](crate::Client::private_state)), for a space
+/// opened with [`Client::open_private_space`](crate::Client::open_private_space). A query: read it again when the UI
+/// shows it (after [`Client::changes`](crate::Client::changes) or a status change, say).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PrivateState {
+    /// Not private on this device: it was never opened here, and no key of it arrived.
+    NotOpened,
+    /// Private on this device, without a key yet: waiting for the first connection, for the server to list the
+    /// space, or for its key log to start (here, or on another device of the account). Writes wait on this device
+    /// and are sealed once the key arrives.
+    Waiting,
+    /// This device holds a key of the space: writes are sealed and sync.
+    Private,
+    /// Failed: the server keeps the space readable (or server mode). A space's mode is fixed, so it never becomes
+    /// private. At the handshake that tells, the space is plain on this device again, unless writes made while it
+    /// was private here wait: they never go up plain, so they stay here until the app discards them.
+    NotPrivateOnServer,
+    /// Failed: the space has no key log yet and this account isn't its admin, so it can't start one.
+    NotAdmin,
+    /// Failed: the last handshake didn't list the space for this account (a wrong id, or not a member). Looked at
+    /// again at every handshake.
+    NotMember,
+    /// The space's rules policy needs a newer schema than this app's (design §7.3): this device neither seals nor
+    /// opens there, and its writes wait, until the app updates.
+    NeedsUpdate,
+}
+
+impl PrivateState {
+    /// The state of `space` from this device's keyring and the spaces of its last handshake (`grants`; `listed`:
+    /// a handshake happened).
+    /// `schema`: this app's schema version.
+    pub(crate) fn of(ring: &StoreKeyring, grants: &[SpaceGrant], listed: bool, space: SpaceId, schema: u32) -> Self {
+        if ring.min_rules(space) > schema {
+            return Self::NeedsUpdate;
+        }
+        if ring.holds_any_key(space) {
+            return Self::Private;
+        }
+        // Opened here: still private here, or made plain again once the server listed it readable.
+        if !ring.is_private(space) && !ring.start_pending(space) {
+            return Self::NotOpened;
+        }
+        match grants.iter().find(|g| g.space == space) {
+            Some(g) if g.mode != SpaceMode::Private => Self::NotPrivateOnServer,
+            Some(g) if g.role != u32::from(ROLE_ADMIN) && ring.log(space).is_none() => Self::NotAdmin,
+            None if listed => Self::NotMember,
+            _ => Self::Waiting,
+        }
+    }
+}
+
 /// The keys half of a client: device registration, announcements, and membership changes.
 pub(crate) struct Keys {
     http: reqwest::Client,
@@ -145,6 +207,18 @@ pub(crate) struct Keys {
     passes: AtomicU64,
     /// Counts key events this device received (see [`Keys::caught_up`]).
     received: Arc<watch::Sender<u64>>,
+    /// The account moved to another root key here: this client does no more key work (open it again with the new
+    /// key).
+    retired: AtomicBool,
+    /// Spaces whose first key events the server refused (or found started) on this connection: not posted again
+    /// until the next one.
+    start_refused: Mutex<HashSet<SpaceId>>,
+    /// Spaces whose rules policies the server refused on this connection (a server from before policies, say): not
+    /// posted again until the next one.
+    policy_refused: Mutex<HashSet<SpaceId>>,
+    /// Check the account's device list for removed devices that still hold the account box (at start and after
+    /// every reconnect: an admin may have removed one meanwhile).
+    check_devices: AtomicBool,
 }
 
 impl Drop for Keys {
@@ -189,6 +263,10 @@ impl Keys {
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
             passes: AtomicU64::new(0),
             received: p.received,
+            retired: AtomicBool::new(false),
+            start_refused: Mutex::new(HashSet::new()),
+            policy_refused: Mutex::new(HashSet::new()),
+            check_devices: AtomicBool::new(true),
         })
     }
 
@@ -212,7 +290,7 @@ impl Keys {
     }
 
     pub(crate) fn set_on(&self, on: bool) {
-        self.on.store(on, Ordering::Relaxed);
+        self.on.store(on && !self.retired.load(Ordering::Relaxed), Ordering::Relaxed);
         self.changed.notify_one();
     }
 
@@ -267,6 +345,7 @@ impl Keys {
                     status: 502,
                     message: "the server sent no box".into(),
                     kind: None,
+                    retry_after_ms: None,
                 })?;
                 Ok(Some(AccountBox::from_bytes(&bytes).map_err(keys_err)?))
             }
@@ -329,10 +408,93 @@ impl Keys {
         self.rekey(true).await
     }
 
+    /// Moves the account to a new root key ("lock everything", design §7.3): makes it, hands it to the devices in
+    /// `keep` (active devices of the account, sealed to each one's own box key), has the server re-pin the account
+    /// to the new identity (every other device is removed, every recovery envelope deleted), and moves this
+    /// device's keyring to it. Returns the new keys; this client is retired (see [`Keys::adopt`]).
+    pub(crate) async fn rotate_account(&self, keep: &[DeviceId]) -> Result<AccountKeys, Error> {
+        let _one = self.rekeying.lock().await;
+        self.ensure_registered().await?;
+        let listed = self.listed().await?;
+        let mut to = Vec::new();
+        for d in keep.iter().filter(|d| **d != self.ring.device_id()) {
+            let (found, _) = listed
+                .iter()
+                .find(|(l, _)| l.device == *d && l.revoked_ms.is_none())
+                .ok_or(Error::NotConfigured("a device to keep must be an active device of this account"))?;
+            to.push((*d, found.to.clone()));
+        }
+        let new = AccountKeys::generate().map_err(keys_err)?;
+        let change = IdentityChange::new(self.ring.account(), &new, &to, self.now_ms()).map_err(keys_err)?;
+        let card = AccountCard::new(&new).map_err(keys_err)?;
+        {
+            // Kept here first: if this device stops after the server took the change, `adopt_change` finishes.
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.stash_pending_root(&mut store, &new)?;
+        }
+        let body = json!({
+            "change": hex(&change.to_bytes().map_err(keys_err)?),
+            "card": hex(&card.to_bytes().map_err(keys_err)?),
+            "device": self.ring.device_id().to_string(),
+        });
+        let url = format!("{}/v1/account/identity", self.url);
+        json(self.http.put(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        self.adopt(&new, change.link())?;
+        Ok(new)
+    }
+
+    /// Takes the account's new root key after another device moved it ([`Keys::rotate_account`]) and kept this
+    /// one, or finishes a move this device started: `None` when the account's newest identity change doesn't start
+    /// at this device's identity.
+    pub(crate) async fn adopt_change(&self) -> Result<Option<AccountKeys>, Error> {
+        let _one = self.rekeying.lock().await;
+        let url = format!("{}/v1/account/identity", self.url);
+        let bytes = match json(self.http.get(url).bearer_auth(self.token()).send().await).await {
+            Ok(out) => out.get("change").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| no_field("change"))?,
+            Err(Error::Server { status: 404, .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let change = IdentityChange::from_bytes(&bytes).map_err(keys_err)?;
+        if change.link().old() != self.ring.account().identity_public() {
+            return Ok(None);
+        }
+        let pending = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.pending_root(&store)?
+        };
+        let new = if let Some(p) = pending.filter(|p| p.identity_public() == change.link().new_identity()) {
+            p
+        } else {
+            let device = self.ring.device_keys().ok_or(Error::NotConfigured("no device keys"))?;
+            change.open(self.ring.account(), self.ring.device_id(), &device).map_err(keys_err)?
+        };
+        self.adopt(&new, change.link())?;
+        Ok(Some(new))
+    }
+
+    /// Moves this device's keyring to `new` along `link`, and retires this client: no more key work, sync stops.
+    /// The app keeps `new` in its key store and opens the client again with it; the background task then moves
+    /// the account in each of its spaces (`Repin`, and a new epoch the old root key never gets).
+    fn adopt(&self, new: &AccountKeys, link: &IdentityLink) -> Result<(), Error> {
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.adopt_identity(&mut store, new, link)?;
+        }
+        self.retired.store(true, Ordering::Relaxed);
+        self.on.store(false, Ordering::Relaxed);
+        let _ = self.cmds.send(Cmd::Stop);
+        Ok(())
+    }
+
     /// Moves the account to a new box key that only its active devices get, then rekeys every private space
     /// whose log names an older one. With `rotate` false, only finishes what is pending.
     pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
         let _one = self.rekeying.lock().await;
+        self.rekey_locked(rotate).await
+    }
+
+    /// [`Keys::rekey`], with `rekeying` held by the caller.
+    async fn rekey_locked(&self, rotate: bool) -> Result<(), Error> {
         if rotate {
             self.sync_box().await?;
         }
@@ -378,6 +540,46 @@ impl Keys {
 
     async fn active_boxes(&self) -> Result<Vec<(DeviceId, Recipient)>, Error> {
         Ok(self.devices().await?.into_iter().filter(|d| d.revoked_ms.is_none()).map(|d| (d.device, d.to)).collect())
+    }
+
+    /// Moves the account's keys on ([`Keys::rekey`]) when a device the server lists as removed (by the app's
+    /// backend, say, or a revoke this device didn't make) can still open the account box: the box is still the one
+    /// the root key derives, or the current random box has a grant for it. Once moved, the new box leaves it out,
+    /// so this runs once per removal; another device doing the same at once is settled by `publish_or_adopt`. A
+    /// device behind on the box (a new one waiting for its grant) leaves it to the others.
+    /// Returns `false` when there was nothing to check yet: the account's box is the root-derived one and this
+    /// device is in no private space, so nothing sealed is at stake (the check waits for one).
+    async fn drop_removed(&self) -> Result<bool, Error> {
+        if self.ring.box_generation() == 0 && !self.ring.in_private_space() {
+            return Ok(false);
+        }
+        // Held throughout: a revoke this device is making settles first, and is seen as done.
+        let _one = self.rekeying.lock().await;
+        let me = self.ring.device_id();
+        let removed: Vec<DeviceId> = self
+            .listed()
+            .await?
+            .into_iter()
+            .filter(|(d, _)| d.revoked_ms.is_some() && d.device != me)
+            .map(|(d, _)| d.device)
+            .collect();
+        if removed.is_empty() {
+            return Ok(true);
+        }
+        let stale = match self.fetch_box().await? {
+            // No random box yet: every device, the removed one too, derives the box key from the root key.
+            None => self.ring.box_generation() == 0,
+            Some(current) if current.generation() == self.ring.box_generation() => {
+                removed.iter().any(|d| current.hybrid_for(*d).is_some())
+            }
+            // Another generation: this device isn't on the newest box yet (`sync_box` catches up first), or it is
+            // ahead of what the server holds (its own publish is pending).
+            Some(_) => false,
+        };
+        if stale {
+            self.rekey_locked(true).await?;
+        }
+        Ok(true)
     }
 
     /// Grants the account box to active devices of the account that have no grant yet (they joined after the box
@@ -435,6 +637,11 @@ impl Keys {
                     status_open = live;
                     if live {
                         failures = 0;
+                        if let Some(k) = keys.upgrade() {
+                            k.start_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                            k.policy_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
+                            k.check_devices.store(true, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -452,6 +659,9 @@ impl Keys {
     }
 
     async fn announce(&self) -> Result<(), Error> {
+        if self.retired.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         self.ensure_registered().await?;
         if self.ring.box_pending() || !self.ring.stale_spaces().is_empty() {
             self.rekey(false).await?;
@@ -473,18 +683,37 @@ impl Keys {
                 *self.box_retry.lock().unwrap_or_else(PoisonError::into_inner) = (std::time::Instant::now(), BOX_RETRY);
             }
         }
+        if self.check_devices.swap(false, Ordering::Relaxed) {
+            match self.drop_removed().await {
+                Ok(true) => {}
+                Ok(false) => self.check_devices.store(true, Ordering::Relaxed),
+                Err(e) => {
+                    self.check_devices.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
         if self.ring.take_top_up()
             && let Err(e) = self.top_up().await
         {
             self.ring.want_top_up();
             return Err(e);
         }
-        // Someone left (or was removed without a rotation): start the next epoch, so they get nothing new. Another
-        // member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
+        // Someone left (or was removed without a rotation), here or in the space's parent: start the next epoch, so
+        // they get nothing new. Another member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
         for space in self.ring.pending_rotations() {
             let Some(events) = self.ring.rotate_events(space).map_err(Error::Keys)? else { continue };
             match self.post(space, events).await {
-                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
+                // Refused for good: this account left the space's parent, say, and hasn't heard yet.
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // A member of the parent started an epoch: an admin gives its key to the space's own members outside the parent.
+        for space in self.ring.pending_hand_outs() {
+            let Some(events) = self.ring.hand_out_events(space).map_err(Error::Keys)? else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -505,11 +734,34 @@ impl Keys {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             self.ring.drop_claim(&mut store, space, claim.id).map_err(Error::Keys)?;
         }
+        // An admin signs the rules policy each epoch owes (design §7.3): a new epoch someone else started, an older one
+        // without one, or rules this app made newer. Another admin's device may post first: its conflict needs nothing.
+        for space in self.ring.admin_spaces() {
+            if self.policy_refused.lock().unwrap_or_else(PoisonError::into_inner).contains(&space) {
+                continue;
+            }
+            let kind = self.store.lock().unwrap_or_else(PoisonError::into_inner).space_kind(space)?;
+            if let Some(kind) = kind {
+                self.ring.note_kind(space, &kind);
+            }
+            let Some(events) = self.ring.policy_events(space).map_err(Error::Keys)? else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
+                Err(Error::Server { status: 400..=499, .. }) => {
+                    self.policy_refused.lock().unwrap_or_else(PoisonError::into_inner).insert(space);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         for space in self.ring.unannounced() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
-            self.post(space, vec![event]).await?;
+            match self.post(space, vec![event]).await {
+                // Out of the space by now (out of its parent, say), and this device hasn't heard yet.
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
+                Err(e) => return Err(e),
+            }
         }
-        Ok(())
+        self.resume_starts().await
     }
 
     /// Runs a membership change built from this device's copy of a space's log (`attempt` builds and posts it). When
@@ -545,7 +797,27 @@ impl Keys {
         space: SpaceId,
         build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
     ) -> Result<(), Error> {
-        self.caught_up(|| async { self.post(space, build()?).await }).await
+        self.caught_up(|| async {
+            self.settled(space).await;
+            self.post(space, build()?).await
+        })
+        .await
+    }
+
+    /// Waits (up to [`CATCH_UP`]) until this device applied the key events it posted to `space` itself. A change
+    /// built before then would miss them: an add after a remove would wrap the epochs before the remove's
+    /// rotation, and the new member couldn't read what is sealed with the new one.
+    async fn settled(&self, space: SpaceId) {
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        loop {
+            let mut moved = self.received.subscribe();
+            if !self.ring.holding(space) {
+                return;
+            }
+            if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                return;
+            }
+        }
     }
 
     /// Posts key events to `space` and applies them here at once when nothing came between (the server relays
@@ -655,7 +927,12 @@ impl Keys {
         let body = json!({ "card": hex(&card), "mac": hex(&key.mac(&id, &card)) });
         let url = format!("{}/v1/invites/{}/claim", self.url, hex(&id));
         let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
-        let bad = || Error::Server { status: 502, message: "the server sent no offer".into(), kind: None };
+        let bad = || Error::Server {
+            status: 502,
+            message: "the server sent no offer".into(),
+            kind: None,
+            retry_after_ms: None,
+        };
         let sealed = out.get("offer").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(bad)?;
         let offer = key.open_offer(&id, &sealed).map_err(keys_err)?;
         Ok(RedeemedInvite { space: offer.space, role: offer.role, history: offer.history })
@@ -668,6 +945,65 @@ impl Keys {
         json(self.http.post(format!("{}/v1/spaces", self.url)).bearer_auth(self.token()).json(&body).send().await)
             .await?;
         Ok(())
+    }
+
+    /// Opens `space` as private here (see [`Client::open_private_space`](crate::Client::open_private_space)) and
+    /// wakes the background task, which starts its key log when it can.
+    pub(crate) fn open_space(&self, space: SpaceId) -> Result<(), Error> {
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.grants()?.iter().any(|g| g.space == space && g.mode != SpaceMode::Private) {
+                return Err(Error::Keys(teisync_client::KeysError::Membership(
+                    "the server keeps this space readable, and a space's mode is fixed: create a private space instead",
+                )));
+            }
+            self.ring.open_private(&mut store, space)?;
+        }
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Finishes the pending starts of spaces opened private here: forgets those whose key log reached this device,
+    /// and posts the first key events of the others once the last handshake listed them as private with this
+    /// account as admin. A conflict (another device of the account started the log first; it comes on the sync
+    /// connection) or another refusal (the space changed on the server since) isn't posted again until the next
+    /// connection. A failure in one space doesn't hold up the others; the first comes back, so the pass is retried.
+    async fn resume_starts(&self) -> Result<(), Error> {
+        let pending = self.ring.pending_starts();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let grants = self.store.lock().unwrap_or_else(PoisonError::into_inner).grants()?;
+        let mut first = None;
+        for (space, started) in pending {
+            if started {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.drop_start(&mut store, space)?;
+                continue;
+            }
+            let admin = grants
+                .iter()
+                .any(|g| g.space == space && g.mode == SpaceMode::Private && g.role == u32::from(ROLE_ADMIN));
+            let refused = self.start_refused.lock().unwrap_or_else(PoisonError::into_inner).contains(&space);
+            // Holding: posted already, and waiting for the events to come back.
+            if !admin || refused || self.ring.holding(space) {
+                continue;
+            }
+            let posted = match self.ring.create_events(space, self.clock.now_ms()) {
+                Ok(events) => self.post(space, events).await,
+                Err(e) => Err(Error::Keys(e)),
+            };
+            match posted {
+                Ok(()) => {}
+                Err(Error::Server { status: 400..=499, .. }) => {
+                    self.start_refused.lock().unwrap_or_else(PoisonError::into_inner).insert(space);
+                }
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Marks the space private here and posts its first key events.
@@ -731,6 +1067,7 @@ impl Keys {
             status: 502,
             message: "the server sent no card".into(),
             kind: None,
+            retry_after_ms: None,
         })?;
         AccountCard::from_bytes(&bytes).map_err(keys_err)
     }
@@ -755,7 +1092,7 @@ async fn reconnected(status: &mut watch::Receiver<SyncStatus>) -> bool {
 }
 
 fn no_field(what: &str) -> Error {
-    Error::Server { status: 502, message: format!("the server sent no {what}"), kind: None }
+    Error::Server { status: 502, message: format!("the server sent no {what}"), kind: None, retry_after_ms: None }
 }
 
 /// Gets an account back with a passkey: fetches the wrap for `credential_id` and opens it with `prf`.
@@ -776,6 +1113,16 @@ fn keys_err(e: teisync_crypto::CryptoError) -> Error {
     Error::Keys(teisync_client::KeysError::Crypto(e))
 }
 
+/// Starts the signed-in account fresh (see [`crate::reset_account`]).
+pub(crate) async fn reset_account(url: &str, token: &str) -> Result<AccountKeys, Error> {
+    let keys = AccountKeys::generate().map_err(keys_err)?;
+    let card = AccountCard::new(&keys).and_then(|c| c.to_bytes()).map_err(keys_err)?;
+    let http = crate::http::client()?;
+    let url = format!("{}/v1/account/reset", url.trim_end_matches('/'));
+    json(http.put(url).bearer_auth(token).json(&json!({ "card": hex(&card) })).send().await).await?;
+    Ok(keys)
+}
+
 /// The recovery method name of a recovery code.
 const RECOVERY_CODE: &str = "code";
 
@@ -788,6 +1135,7 @@ pub(crate) async fn account_has_keys(url: &str, token: &str) -> Result<bool, Err
         status: 502,
         message: "the server sent no answer".into(),
         kind: None,
+        retry_after_ms: None,
     })
 }
 
@@ -804,6 +1152,7 @@ pub(crate) async fn recover(
         status: 502,
         message: "the server sent no envelope".into(),
         kind: None,
+        retry_after_ms: None,
     })?;
     Envelope::from_bytes(&bytes).and_then(|e| e.open(code)).map_err(keys_err)
 }
@@ -846,7 +1195,7 @@ mod tests {
     }
 
     fn conflict() -> Error {
-        Error::Server { status: 409, message: "the membership log moved on".into(), kind: None }
+        Error::Server { status: 409, message: "the membership log moved on".into(), kind: None, retry_after_ms: None }
     }
 
     #[tokio::test(start_paused = true)]
@@ -903,7 +1252,7 @@ mod tests {
         let r = keys
             .caught_up(|| async {
                 tries.fetch_add(1, Ordering::Relaxed);
-                Err(Error::Server { status: 403, message: "not an admin".into(), kind: None })
+                Err(Error::Server { status: 403, message: "not an admin".into(), kind: None, retry_after_ms: None })
             })
             .await;
         assert!(matches!(r, Err(Error::Server { status: 403, .. })));

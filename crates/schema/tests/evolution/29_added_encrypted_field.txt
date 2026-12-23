@@ -1,0 +1,27 @@
+# The first encrypted fields, in an existing collection and a new one: field keys come first.
+=== old
+version = 1
+[collections.profile]
+id = 1
+fields = { name = { tag = 1, type = "text" } }
+=== new
+version = 2
+[collections.profile]
+id = 1
+fields = { name = { tag = 1, type = "text" }, ssn = { tag = 2, type = "text", class = "c3", server_encrypt = "space_key" } }
+[collections.medical]
+id = 2
+fields = { note = { tag = 1, type = "text", server_encrypt = "space_key" } }
+=== report
+schema 1 -> 2: 0 breaking, 2 needing care, 0 compatible
+
+needs care [field_added] profile.ssn: added (tag 2, text, server_encrypt space_key)
+  Every node needs `[field_keys]` first: a node without it refuses writes to encrypted fields, and can't open what the others seal.
+
+needs care [collection_added] collection medical: added (table, id 2)
+  Every node needs `[field_keys]` first: a node without it refuses writes to encrypted fields, and can't open what the others seal.
+
+rollout:
+1. (before) Configure `[field_keys]` on every server node and roll that out first (docs/operations.md, "Turning `server_encrypt` on").
+2. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+3. (after) Release the apps built with the new schema.

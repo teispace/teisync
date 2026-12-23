@@ -7,8 +7,8 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
- * member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+ * Leaves a private space. The account stops receiving it at once, and its devices drop the space
+ * (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
  * admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
  * (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
  * </pre>
@@ -148,8 +148,8 @@ public  final class LeaveRequest extends
 
   /**
    * <pre>
-   * Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
-   * member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+   * Leaves a private space. The account stops receiving it at once, and its devices drop the space
+   * (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
    * admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
    * (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
    * </pre>

@@ -1,0 +1,15 @@
+# Amazon Cognito user pools: access tokens. The issuer is per pool; access tokens carry no `aud` but name the app
+# client in `client_id`, and mark themselves with `token_use`. Copy this entry into teisync.toml and replace the
+# region, pool id and app client id. Tested against a mock issuer of this shape
+# (server/bin/src/config/issuer_examples.rs).
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://cognito-idp.eu-west-1.amazonaws.com/eu-west-1_AbCdEf123"   # https://cognito-idp.<region>.amazonaws.com/<pool id>
+audiences = ["1example23456789abcdefghij"]    # the app client id(s)
+audience_claim = "client_id"                   # access tokens name the client here, not in `aud`
+claim_values = { token_use = "access" }        # refuses ID tokens
+# To accept ID tokens instead: leave audience_claim out (their `aud` is the client id) and set token_use = "id".
+discovery = true                               # or jwks_url = "<issuer>/.well-known/jwks.json"
+algorithms = ["RS256"]
+require_kid = true
+roles_claim = "cognito:groups"

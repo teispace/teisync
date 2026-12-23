@@ -38,17 +38,35 @@
 //! the protocol's 16 MiB are refused; [`Client::changes`] and [`Client::ephemeral`] keep at most
 //! [`EVENT_BUFFER`] events for a receiver that doesn't read (it then sees `Lagged`), and none without receivers.
 
+#[cfg(feature = "http")]
+mod authors;
+#[cfg(feature = "private")]
+mod contacts;
 mod driver;
 mod ephemeral;
+#[cfg(feature = "export")]
+mod export;
 #[cfg(feature = "files")]
 mod files;
 #[cfg(feature = "http")]
 mod http;
+mod leave_with;
 #[cfg(feature = "private")]
 mod link;
 mod mailbox;
 #[cfg(feature = "private")]
 mod private;
+#[cfg(feature = "http")]
+mod push;
+#[cfg(feature = "http")]
+mod scheduled;
+#[cfg(feature = "share")]
+mod share;
+#[cfg(feature = "share")]
+mod share_live;
+mod signout;
+#[cfg(feature = "http")]
+mod support;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
 mod transport;
@@ -56,22 +74,43 @@ mod transport;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-pub use ephemeral::Ephemeral;
+#[cfg(feature = "private")]
+pub use contacts::{AskApproval, ContactRecovery, PendingAsk, RecoveryContacts};
+pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
+#[cfg(feature = "export")]
+pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
 pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
+pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
-pub use private::{AccountDevice, CreatedInvite, OpenInvite, RedeemedInvite};
+pub use private::{AccountDevice, CreatedInvite, OpenInvite, PrivateState, RedeemedInvite};
+#[cfg(feature = "http")]
+pub use push::{
+    MAX_BUNDLE_EPOCHS, MAX_BUNDLE_SPACES, MAX_PUSH_TARGET_ID, NoticeBundle, Notified, PushKind, PushNotice,
+    PushPlatform, PushTarget, PushTargetInfo, open_push,
+};
+#[cfg(feature = "http")]
+pub use scheduled::{FireWhen, MAX_SCHEDULED_NAME, Notice, NotifyClass, NotifyTo, Scheduled};
+#[cfg(feature = "share")]
+pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_share};
+#[cfg(feature = "share")]
+pub use share_live::{LiveEvent, LiveFollow, LiveMessage, LiveShare, follow_share};
+pub use signout::Unsynced;
+#[cfg(feature = "http")]
+pub use support::{SupportRequest, SupportStatus};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
     SpaceId, SpaceMode, SpaceStatus, SystemClock, TenantId, Value,
 };
 pub use teisync_schema::Schema;
+pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    ChangeTags, CopyFilter, Franked, LocalSpace, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError,
-    UploadState, Window, Writer,
+    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
+    PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit,
+    SeriesPart, SeriesRange, SeriesRead, Snippet, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -92,7 +131,7 @@ pub mod franking {
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
-    pub use teisync_client::{Invitation, Unsealed};
+    pub use teisync_client::{IdentityMove, Invitation, Unsealed};
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
     pub use teisync_crypto::membership::{Member, ROLE_ADMIN};
@@ -114,6 +153,20 @@ pub mod keys {
 #[cfg(feature = "private")]
 pub async fn recover(url: &str, token: &str, code: &keys::RecoveryCode) -> Result<keys::AccountKeys, Error> {
     private::recover(url, token, code).await
+}
+
+/// Starts the signed-in account fresh ("start fresh", design §7.3) when every device and the recovery code are
+/// lost: makes a new root key and has the server at `url` re-pin the account to it on the app's `token` alone.
+/// Every device of the account is removed and every recovery envelope and passkey wrap deleted; each private space
+/// the account is in gets a notice its members see ([`Client::identity_changes`], `signed` false). The new keys
+/// open nothing sealed before: the account rejoins a space when an admin there adds its new card, and gets the
+/// space's history then only if the space hands history to new members. Ask the
+/// identity provider for a step-up first: the sign-in is all the server checks. Returns the new keys: keep the
+/// root key in the host's key store, open the client with them ([`Config::account`]), and save a new recovery
+/// code. Fails with a 404 [`Error::Server`] when the account has no keys yet (create them instead).
+#[cfg(feature = "private")]
+pub async fn reset_account(url: &str, token: &str) -> Result<keys::AccountKeys, Error> {
+    private::reset_account(url, token).await
 }
 
 /// Gets an account back on a new device with a passkey (design §7.4): fetches the signed-in account's wrap for
@@ -150,6 +203,15 @@ pub async fn link_request(url: &str, token: &str) -> Result<LinkRequest, Error> 
     link::request(url, token).await
 }
 
+/// Starts getting the signed-in account's keys back from its recovery contacts (design §7.4), on a new device with
+/// no key: fetches the account's contact set from `url` with the app's `token`. Ask enough contacts
+/// ([`ContactRecovery::ask`], [`ContactRecovery::code`], [`ContactRecovery::collect`]), then
+/// [`ContactRecovery::finish`]. Fails with a 404 [`Error::Server`] when the account keeps no recovery contacts.
+#[cfg(feature = "private")]
+pub async fn contact_recovery(url: &str, token: &str) -> Result<ContactRecovery, Error> {
+    contacts::start(url, token).await
+}
+
 /// What went wrong.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -175,10 +237,17 @@ pub enum Error {
         message: String,
         /// The kind the server named (a `403` may be `quota`, say), when it named one.
         kind: Option<ErrorKind>,
+        /// How long the server asked to wait before trying again, in milliseconds, when it said (a rate limit's
+        /// `429` does: its body's `retry_after_ms`, else its `Retry-After` header).
+        retry_after_ms: Option<u64>,
     },
     /// The client isn't set up for this: private spaces need [`Config::account`] and [`Config::server`].
     #[error("{0}")]
     NotConfigured(&'static str),
+    /// A file a blob field's upload policy refuses: larger than its `max_bytes`, or of a type its `types` don't
+    /// name.
+    #[error(transparent)]
+    File(#[from] teisync_schema::FileRefusal),
 }
 
 impl Error {
@@ -190,7 +259,8 @@ impl Error {
             Self::Keys(KeysError::Crypto(e)) => e.kind(),
             Self::Keys(KeysError::OtherAccount | KeysError::NotMember) => ErrorKind::Forbidden,
             Self::Keys(KeysError::NoKey) => ErrorKind::NotFound,
-            Self::Keys(_) | Self::NotConfigured(_) => ErrorKind::Invalid,
+            Self::File(teisync_schema::FileRefusal::TooLarge { .. }) => ErrorKind::TooLarge,
+            Self::Keys(_) | Self::NotConfigured(_) | Self::File(_) => ErrorKind::Invalid,
             Self::Network(_) => ErrorKind::Retry,
             Self::Server { kind: Some(kind), .. } => *kind,
             Self::Server { status, .. } => match status {
@@ -204,6 +274,15 @@ impl Error {
             },
         }
     }
+
+    /// How long the server asked to wait before trying again, when it said: a rate-limited request's refusal names
+    /// it. `None` for every other error, and for a refusal that named no wait.
+    pub fn retry_after(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Server { retry_after_ms: Some(ms), .. } => Some(std::time::Duration::from_millis(*ms)),
+            _ => None,
+        }
+    }
 }
 
 /// How to open a client.
@@ -211,6 +290,7 @@ impl Error {
 pub struct Config {
     schema: Arc<Schema>,
     path: Option<PathBuf>,
+    store_key: Option<StoreKey>,
     token: String,
     build: String,
     clock: Arc<dyn Clock>,
@@ -233,6 +313,7 @@ impl Config {
         Self {
             schema,
             path: None,
+            store_key: None,
             token: String::new(),
             build: concat!("teisync-rust/", env!("CARGO_PKG_VERSION")).into(),
             clock: Arc::new(SystemClock),
@@ -282,6 +363,19 @@ impl Config {
         self
     }
 
+    /// Encrypts the database file at rest under this raw 32-byte key (design §7.5), applied before any other
+    /// statement. The host keeps it in the platform's key store (Keychain, Keystore) and passes it at every open; the
+    /// SDK keeps it in memory only and never prints it. The codec comes from the SQLite linked into the build:
+    /// SQLCipher (`rusqlite`'s `bundled-sqlcipher` feature in the app's own crate, or a system SQLCipher with
+    /// `bundled-sqlite` off) or SQLite3 Multiple Ciphers, which is switched to SQLCipher v4's scheme. Without one,
+    /// [`Client::open`] fails with `unsupported` rather than write in the clear; a wrong key fails with `invalid`.
+    /// Ignored for an in-memory database.
+    #[must_use]
+    pub fn store_key(mut self, key: [u8; 32]) -> Self {
+        self.store_key = Some(StoreKey::from_bytes(key));
+        self
+    }
+
     /// The sign-in token sent in the handshake.
     #[must_use]
     pub fn token(mut self, token: impl Into<String>) -> Self {
@@ -323,6 +417,8 @@ pub(crate) enum Cmd {
     Unsubscribed(u64),
     #[cfg_attr(not(feature = "private"), allow(dead_code))]
     KeysChanged,
+    Watch(SpaceId, String),
+    Unwatch(SpaceId, String),
 }
 
 /// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).
@@ -350,6 +446,15 @@ impl teisync_client::Keyring for Ring {
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<keys::SignPublic> {
         self.inner.device_public(space, device)
     }
+    fn may_write(&self, space: SpaceId, device: DeviceId, epoch: u32, roles: &dyn Fn(u16) -> bool) -> bool {
+        self.inner.may_write(space, device, epoch, roles)
+    }
+    fn own_role(&self, space: SpaceId) -> Option<u16> {
+        self.inner.own_role(space)
+    }
+    fn min_rules(&self, space: SpaceId) -> u32 {
+        self.inner.min_rules(space)
+    }
     fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
         self.inner.key_cursor(space)
     }
@@ -360,6 +465,17 @@ impl teisync_client::Keyring for Ring {
         }
         self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
+    }
+    /// Wakes the keys task when it learns a private space's kind: an admin's device may owe it a rules policy.
+    fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
+        let learns = grants
+            .iter()
+            .any(|g| g.mode == SpaceMode::Private && self.inner.kind_of(g.space).as_deref() != Some(g.kind.as_str()));
+        self.inner.granted(store, grants)?;
+        if learns {
+            self.changed.notify_one();
+        }
+        Ok(())
     }
 }
 
@@ -373,12 +489,34 @@ pub struct Client {
     changes: broadcast::Sender<ChangeTags>,
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: ephemeral::Presence,
+    watches: ephemeral::Watches,
+    seqs: ephemeral::Seqs,
     clock: ephemeral::Now,
     #[cfg(feature = "files")]
     files: Option<Arc<files::Files>>,
     ring: Option<Arc<teisync_client::StoreKeyring>>,
     #[cfg(feature = "private")]
     keys: Option<Arc<private::Keys>>,
+    #[cfg(feature = "http")]
+    http: Option<Arc<ephemeral::Http>>,
+    /// The share links this device seals live copies for.
+    #[cfg(feature = "share")]
+    live: Arc<share_live::LiveLinks>,
+}
+
+/// The server's HTTP API, when the config names a server, and the task that names authors through it.
+#[cfg(feature = "http")]
+fn open_http(
+    server: Option<&str>,
+    token: &str,
+    rt: &tokio::runtime::Handle,
+    store: &Arc<Mutex<Store>>,
+    changes: &broadcast::Sender<ChangeTags>,
+) -> Result<Option<Arc<ephemeral::Http>>, Error> {
+    let Some(url) = server else { return Ok(None) };
+    let http = Arc::new(ephemeral::Http::new(url, token)?);
+    authors::spawn(rt, http.clone(), store, changes.subscribe());
+    Ok(Some(http))
 }
 
 impl Client {
@@ -388,7 +526,10 @@ impl Client {
     pub fn open(config: Config, transport: impl Transport) -> Result<Self, Error> {
         let rt = tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
         let mut store = match &config.path {
-            Some(p) => Store::open(p, config.schema.clone(), config.clock.clone())?,
+            Some(p) => match &config.store_key {
+                Some(key) => Store::open_keyed(p, key, config.schema.clone(), config.clock.clone())?,
+                None => Store::open(p, config.schema.clone(), config.clock.clone())?,
+            },
             None => Store::open_in_memory(config.schema.clone(), config.clock.clone())?,
         };
         store.set_window_ttl(u64::try_from(config.window_ttl.as_millis()).unwrap_or(u64::MAX));
@@ -454,15 +595,22 @@ impl Client {
             }
             None => None,
         };
+        #[cfg(feature = "http")]
+        let http = open_http(config.server.as_deref(), &config.token, &rt, &store, &changes)?;
+        let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
         Ok(Self {
+            #[cfg(feature = "share")]
+            live: share_live::LiveLinks::open(&store)?,
             store,
+            watches: ephemeral::Watches::new(&cmds),
             cmds,
             mailbox,
             status,
             changes,
             ephemeral: eph_tx,
+            seqs,
             presence,
             clock: ephemeral::Now(config.clock.clone()),
             #[cfg(feature = "files")]
@@ -470,6 +618,8 @@ impl Client {
             ring,
             #[cfg(feature = "private")]
             keys,
+            #[cfg(feature = "http")]
+            http,
         })
     }
 
@@ -512,6 +662,10 @@ impl Client {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move { k.set_token(&t).await });
             }
+        }
+        #[cfg(feature = "http")]
+        if let Some(h) = &self.http {
+            h.set_token(&token);
         }
         let _ = self.cmds.send(Cmd::Token(token));
     }
@@ -593,9 +747,21 @@ impl Client {
         self.read(Store::local_spaces)
     }
 
-    /// Deletes a local space and everything in it. Fails with an `invalid` error for a space that syncs.
+    /// Deletes a local space and everything in it, its files' bytes on this device too. Fails with an `invalid`
+    /// error for a space that syncs.
     pub fn delete_local_space(&self, space: SpaceId) -> Result<(), Error> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner).delete_local_space(space)?;
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        // A local space's files live only in this device's staging: they go with it.
+        #[cfg(feature = "files")]
+        let held = match &self.files {
+            Some(_) if store.is_local_space(space)? => files::blob_ids(&store, space)?,
+            _ => std::collections::BTreeSet::new(),
+        };
+        store.delete_local_space(space)?;
+        #[cfg(feature = "files")]
+        if let Some(f) = &self.files {
+            f.forget_local(&store, space, held)?;
+        }
         Ok(())
     }
 
@@ -606,15 +772,77 @@ impl Client {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_to_local(target, filter)?)
     }
 
+    /// Imports the local space `from` into the synced space `into` (guest data at sign-in, `space.import@1`): each
+    /// record merges by id and stamp, kv entries by stamp, and series chunks the target lacks are appended. The
+    /// writes sync like any other. Idempotent. Reports likely duplicates (the same values under another id) for the
+    /// app to merge or keep. A batch move is this followed by [`Client::delete_local_space`].
+    pub fn import_local(&self, from: SpaceId, into: SpaceId) -> Result<Imported, Error> {
+        let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).import_local(from, into)?;
+        self.mailbox.wrote(into);
+        Ok(out)
+    }
+
     /// The spaces this account belongs to, with kind, mode, status and role, as of the last connection; offline too.
     /// Refreshed at every handshake: read it again when [`Client::status`] turns live.
     pub fn spaces(&self) -> Result<Vec<SpaceGrant>, Error> {
         self.read(Store::grants)
     }
 
+    /// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or
+    /// the space was deleted), oldest first, so the app can tell the person: each with its kind, when, and how many
+    /// changes made here went to "Couldn't sync" with it. [`Client::changes`] names them in [`ChangeTags::left`] as it
+    /// happens; this list keeps them until [`Client::dismiss_left_spaces`], or until the account is back in the space
+    /// (which then syncs from the start). A space that is only read-only, frozen or archived is still the account's
+    /// and keeps its data.
+    pub fn left_spaces(&self) -> Result<Vec<LeftSpace>, Error> {
+        self.read(Store::left_spaces)
+    }
+
+    /// Searches the records of table collection `collection` on this device, in `space` or in every space, for `text`
+    /// (design §14.2 B6): records whose `fts` fields hold every word, the last one as a prefix unless the text ends
+    /// with a space, best first, at most `limit` (0 takes [`SEARCH_DEFAULT_LIMIT`]). It reads the device's own index
+    /// only, so it works offline and a search in a private space never reaches the server. See [`Store::search`].
+    pub fn search(
+        &self,
+        space: Option<SpaceId>,
+        collection: &str,
+        text: &str,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, Error> {
+        self.read(|s| s.search(space, collection, text, limit, None))
+    }
+
+    /// [`Client::search`], with an excerpt of the best-matching field of each hit, marked up as `snippet` says.
+    pub fn search_snippets(
+        &self,
+        space: Option<SpaceId>,
+        collection: &str,
+        text: &str,
+        limit: u32,
+        snippet: &Snippet,
+    ) -> Result<Vec<SearchHit>, Error> {
+        self.read(|s| s.search(space, collection, text, limit, Some(snippet)))
+    }
+
+    /// Takes spaces off [`Client::left_spaces`] once the app has told the person.
+    pub fn dismiss_left_spaces(&self, spaces: &[SpaceId]) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
+    }
+
     /// The signed-in account, once the server has told it (after the first connection).
     pub fn account(&self) -> Result<Option<AccountId>, Error> {
         self.read(Store::account)
+    }
+
+    /// Asks the server now which accounts wrote the records of readable and server spaces whose authors this device
+    /// doesn't know yet (design §14.1, G1; [`Row::created_by`], [`Row::updated_by`]), and returns how many devices
+    /// it named. A background task does the same after changes arrive; this is for an app that wants the names
+    /// before it shows a list. Private spaces need no asking: their authors come from the device certificates.
+    /// Needs the network.
+    #[cfg(feature = "http")]
+    pub async fn refresh_authors(&self) -> Result<usize, Error> {
+        let http = self.http.clone().ok_or(Error::NotConfigured("naming authors needs Config::server"))?;
+        authors::refresh(&http, &Arc::downgrade(&self.store)).await
     }
 
     /// Subscribes to a server stream, such as a ranked feed or a post's comments (design §6.4). The window is kept
@@ -623,6 +851,29 @@ impl Client {
         let id = self.store.lock().unwrap_or_else(PoisonError::into_inner).subscribe(stream, params)?;
         let _ = self.cmds.send(Cmd::Subscribed(id));
         Ok(id)
+    }
+
+    /// Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most `limit`
+    /// records (1 to 1000; 0: 50), the first page with an empty `cursor`, the next with the [`Window::next_cursor`] of the
+    /// page before. Each page is a subscription of its own (the same stream, params, limit and cursor give the same
+    /// id), kept on this device as a window and read with [`Client::window`], offline too; unsubscribe from the pages
+    /// the app no longer shows, and their records go after the window TTL.
+    pub fn subscribe_page(
+        &self,
+        stream: &str,
+        params: &std::collections::BTreeMap<String, Value>,
+        limit: u32,
+        cursor: &[u8],
+    ) -> Result<u64, Error> {
+        let mut params = params.clone();
+        let limit = if limit == 0 { teisync_client::DEFAULT_PAGE } else { limit };
+        params.insert(teisync_client::LIMIT_PARAM.into(), Value::I64(i64::from(limit)));
+        if cursor.is_empty() {
+            params.remove(teisync_client::CURSOR_PARAM);
+        } else {
+            params.insert(teisync_client::CURSOR_PARAM.into(), Value::Bytes(cursor.to_vec()));
+        }
+        self.subscribe(stream, &params)
     }
 
     /// Asks the server for the subscription's window again (pull to refresh).
@@ -658,8 +909,336 @@ impl Client {
     /// `ttl_ms` 0 uses the channel's own. The server enforces the channel's size and rate. A message still waiting
     /// to go (a slow connection) is replaced by the next one on the same channel.
     pub fn send(&self, space: SpaceId, channel: &str, value: Value, ttl_ms: u32) {
+        let seq = self.seq(0);
+        let links = self.live_copies(space, channel, (seq, 0), &value);
         let payload = ephemeral::encode(value);
-        self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms });
+        self.mailbox.ephemeral(mailbox::Waiting { space, channel: channel.to_owned(), payload, ttl_ms, seq, links });
+    }
+
+    /// Copies of a message (its `seq`, and when the app made it: `at_ms`, 0 for now) for the share links that follow
+    /// its channel (#173): none without a live link.
+    #[allow(clippy::unused_self)] // without share links
+    fn live_copies(&self, space: SpaceId, channel: &str, (seq, at_ms): (u64, u64), value: &Value) -> ephemeral::Copies {
+        #[cfg(feature = "share")]
+        {
+            let now = self.clock.0.now_ms();
+            if self.live.any(space, channel, now) {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                let (device, schema) = (store.device_id(), store.schema());
+                let Some(max_bytes) = schema.channels.get(channel).map(|c| c.max_bytes) else { return Vec::new() };
+                let at_ms = if at_ms == 0 { now } else { at_ms };
+                return self.live.copies((space, channel, max_bytes), (device, seq, at_ms, now), value);
+            }
+        }
+        #[cfg(not(feature = "share"))]
+        let _ = (space, channel, seq, at_ms, value);
+        Vec::new()
+    }
+
+    /// Asks to join `space`, a readable or server space (a club, a team): the app's backend decides, through the admin
+    /// API, and the space syncs once the membership is active. `true` when the request is stored, `false` when this
+    /// account is in the space already. Fails with `forbidden` for an account the space banned and `invalid` for a
+    /// private space (those take invitations). Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn ask_to_join(&self, space: SpaceId) -> Result<bool, Error> {
+        let http = self.http.clone().ok_or(Error::NotConfigured("asking to join needs Config::server"))?;
+        http.ask_to_join(space).await
+    }
+
+    /// Sends a batch of ephemeral messages over HTTP (`POST /v1/ephemeral`), for an app the system keeps in the
+    /// background, where it can't hold the connection open (live location from a phone in a pocket). Needs
+    /// [`Config::server`] and a token bound to this device (a server-issued session's). Messages in a private space
+    /// are sealed here, as on the connection; one this device has no key for yet is refused without being sent.
+    /// Only the newest message per space and channel goes (the others are [`Delivery::Superseded`]) and counts
+    /// against the channel's rate. Answers one [`Published`] per message, in order; `Err` when the request as a
+    /// whole failed (the network, the token), so the caller may send the batch again.
+    #[cfg(feature = "http")]
+    pub async fn send_ephemeral_http(&self, messages: Vec<EphemeralOut>) -> Result<Vec<Published>, Error> {
+        use teisync_client::Keyring;
+        let http = self.http.clone().ok_or(Error::NotConfigured("ephemeral messages over HTTP need Config::server"))?;
+        let device = self.store.lock().unwrap_or_else(PoisonError::into_inner).device_id();
+        let out: Vec<_> = messages
+            .into_iter()
+            .map(|m| {
+                let seq = self.seq(m.at_ms);
+                let links = self.live_copies(m.space, &m.channel, (seq, m.at_ms), &m.value);
+                let payload = ephemeral::encode(m.value.clone());
+                let payload = match self.ring.as_deref() {
+                    Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
+                        Some(key) => {
+                            teisync_crypto::ephemeral::seal_ephemeral_at(&key, &m.channel, device, seq, &payload)
+                                .map_err(|e| {
+                                    Published::new(Delivery::Refused { kind: e.kind(), message: e.to_string() })
+                                })
+                        }
+                        None => Err(Published::new(Delivery::Refused {
+                            kind: ErrorKind::NotFound,
+                            message: "no key for this space on this device yet".into(),
+                        })),
+                    },
+                    _ => Ok(payload),
+                };
+                (m, seq, payload, links)
+            })
+            .collect();
+        let keys: Vec<(SpaceId, String)> = out.iter().map(|(m, _, _, _)| (m.space, m.channel.clone())).collect();
+        let results = http.post(out).await?;
+        // While live the connection says when a count changes; an answer here would only go stale under it.
+        if *self.status.borrow() != SyncStatus::Live {
+            for ((space, channel), p) in keys.into_iter().zip(&results) {
+                if let Some(n) = p.watchers {
+                    self.presence.told(space, channel, n);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Arms, or re-arms, the account's scheduled notification `name` (1 to 64 letters, digits, `-`, `_` or `.`,
+    /// chosen by the app) for the members of `space`: the server sends `notice` at a set time, or once the account's
+    /// devices stop calling [`Client::extend_scheduled`] for the given silence (a dead-man's switch), even when this
+    /// device has died. Arming the same name again replaces it, so a call whose answer was lost can be repeated.
+    /// Answers when it is due (Unix milliseconds, the server's clock). Needs [`Config::server`] and the network.
+    ///
+    /// The payload is sealed here in a private space ([`Notice::payload`]): fails with [`ErrorKind::NotFound`]
+    /// while this device holds no key for it, or doesn't know the space yet (before it first synced). The server
+    /// checks the notification as one sent at once: the sender and recipients are active members, the payload and
+    /// disclosed fields fit, the account's notify rate. At most 16 armed per account ([`ErrorKind::Conflict`] past
+    /// that); [`ErrorKind::Unsupported`] when the server sends no notifications.
+    #[cfg(feature = "http")]
+    pub async fn schedule_notify(
+        &self,
+        name: &str,
+        space: SpaceId,
+        when: FireWhen,
+        notice: &Notice,
+    ) -> Result<u64, Error> {
+        let api = self.scheduled_api()?;
+        scheduled::check_name(name)?;
+        let payload = self.notice_payload(space, notice)?;
+        api.arm(name, &scheduled::arm_body(space, when, notice, &payload)?).await
+    }
+
+    /// Whether a payload for `space` must be sealed: the keyring or the space's grant says it is private. Fails when
+    /// this device knows neither yet, so nothing goes plain by mistake.
+    #[cfg(feature = "http")]
+    fn space_is_private(&self, space: SpaceId) -> Result<bool, Error> {
+        use teisync_client::Keyring as _;
+        if self.ring.as_deref().is_some_and(|r| r.is_private(space)) {
+            return Ok(true);
+        }
+        match self.spaces()?.into_iter().find(|g| g.space == space) {
+            Some(g) => Ok(g.mode == SpaceMode::Private),
+            None => Err(Error::Keys(KeysError::NoKey)),
+        }
+    }
+
+    /// The heartbeat of the account's scheduled notification `name`: a silence timer becomes due its silence from
+    /// now, or either kind moves to `fire_at_ms` when given (a set time needs one). Answers when it is due. Fails
+    /// with [`ErrorKind::NotFound`] once it fired or was cancelled: the alert went, or never will. Any of the
+    /// account's devices may extend it. Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn extend_scheduled(&self, name: &str, fire_at_ms: Option<u64>) -> Result<u64, Error> {
+        self.scheduled_api()?.extend(name, fire_at_ms).await
+    }
+
+    /// Cancels the account's scheduled notification `name`, so it never goes out. Answers whether it was still
+    /// armed (`false`: it already fired, or was cancelled). Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn cancel_scheduled(&self, name: &str) -> Result<bool, Error> {
+        self.scheduled_api()?.cancel(name).await
+    }
+
+    /// The account's armed scheduled notifications, whichever of its devices armed them, without what they send.
+    /// Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn scheduled(&self) -> Result<Vec<Scheduled>, Error> {
+        self.scheduled_api()?.list().await
+    }
+
+    /// Support operators' requests to act for this account (#191), newest first: pending ones to decide, and past
+    /// ones with when their access was last used. Needs [`Config::server`], the network and the person's own
+    /// sign-in ([`ErrorKind::Forbidden`] with an API key or support access).
+    #[cfg(feature = "http")]
+    pub async fn support_requests(&self) -> Result<Vec<SupportRequest>, Error> {
+        self.support_api()?.support_requests().await
+    }
+
+    /// Approves a pending support request: its operator may then act for this account, read-only unless the request
+    /// said otherwise, until [`SupportRequest::ends_ms`]. Show the user who asks, why and for how long first. Fails
+    /// with [`ErrorKind::NotFound`] for another account's request and [`ErrorKind::Conflict`] once decided or lapsed.
+    #[cfg(feature = "http")]
+    pub async fn approve_support(&self, id: &str) -> Result<(), Error> {
+        self.support_api()?.support_decide(id, "approve").await
+    }
+
+    /// Turns a pending support request down.
+    #[cfg(feature = "http")]
+    pub async fn deny_support(&self, id: &str) -> Result<(), Error> {
+        self.support_api()?.support_decide(id, "deny").await
+    }
+
+    /// Ends a pending or active support request: its access is refused at once and its connections close.
+    #[cfg(feature = "http")]
+    pub async fn revoke_support(&self, id: &str) -> Result<(), Error> {
+        self.support_api()?.support_decide(id, "revoke").await
+    }
+
+    #[cfg(feature = "http")]
+    fn support_api(&self) -> Result<scheduled::Api, Error> {
+        let http = self.http.as_deref().ok_or(Error::NotConfigured("support access needs Config::server"))?;
+        Ok(http.api())
+    }
+
+    #[cfg(feature = "http")]
+    fn scheduled_api(&self) -> Result<scheduled::Api, Error> {
+        let http = self.http.as_deref().ok_or(Error::NotConfigured("scheduled notifications need Config::server"))?;
+        Ok(http.api())
+    }
+
+    /// Registers where notifications reach this device, or updates it: the push target `id` (1 to 64 letters,
+    /// digits, `-`, `_` or `.`, chosen by the app: one per service and kind, such as `apns` and `live-1`). Setting
+    /// the same id again replaces it, so call it whenever the platform hands the app a new token. A device holds at
+    /// most 8 targets ([`ErrorKind::Conflict`] past that). Removing the device or erasing the account removes its
+    /// targets. Needs [`Config::server`] and the network; the device must be registered (a private-space account
+    /// or a server-issued session does that).
+    #[cfg(feature = "http")]
+    pub async fn set_push_target(&self, id: &str, target: &PushTarget) -> Result<(), Error> {
+        let device = self.device_id()?;
+        self.push_api()?.set_target(device, id, target).await
+    }
+
+    /// Removes this device's push target `id`. Answers whether it was there. Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn remove_push_target(&self, id: &str) -> Result<bool, Error> {
+        let device = self.device_id()?;
+        self.push_api()?.remove_target(device, id).await
+    }
+
+    /// This device's push targets, without their tokens. Needs [`Config::server`] and the network.
+    #[cfg(feature = "http")]
+    pub async fn push_targets(&self) -> Result<Vec<PushTargetInfo>, Error> {
+        let device = self.device_id()?;
+        self.push_api()?.targets(device).await
+    }
+
+    /// Notifies members of `space` now: the server pushes `notice` to every push target of each recipient's devices,
+    /// retrying what fails, and never reads a sealed payload. Answers the notification's id and how many accounts it
+    /// goes to. Needs [`Config::server`] and the network.
+    ///
+    /// The payload is sealed here in a private space, as [`Client::schedule_notify`] seals it; the recipients open
+    /// the push with [`Client::open_push`] or, in a notification extension, [`open_push`]. Fails with
+    /// [`ErrorKind::NotFound`] while this device holds no key for the space or doesn't know it yet,
+    /// [`ErrorKind::Forbidden`] when this account or a recipient isn't an active member, [`ErrorKind::Retry`] over
+    /// the account's notify rate, and [`ErrorKind::Unsupported`] when the server sends no notifications.
+    #[cfg(feature = "http")]
+    pub async fn notify(&self, space: SpaceId, notice: &Notice) -> Result<Notified, Error> {
+        let api = self.push_api()?;
+        let payload = self.notice_payload(space, notice)?;
+        api.notify(space, &scheduled::notify_body(notice, &payload)?).await
+    }
+
+    /// A notice's payload as it goes: sealed for the members of a private space, as given elsewhere.
+    #[cfg(feature = "http")]
+    fn notice_payload(&self, space: SpaceId, notice: &Notice) -> Result<Vec<u8>, Error> {
+        if notice.payload.is_empty() || !self.space_is_private(space)? {
+            return Ok(notice.payload.clone());
+        }
+        let purpose = keys::SealPurpose::new(&notice.label);
+        let purpose = if notice.sign_label.is_empty() { purpose } else { purpose.signed_as(&notice.sign_label) };
+        self.seal_for_space(space, &purpose, &notice.context, &notice.payload)
+    }
+
+    /// Opens a push that arrived for this account, with this device's keys: `push` is the push as JSON (the APNs
+    /// `userInfo`, the FCM `data` map, or a Web Push body), and `purpose` and `context` the sender's, as for
+    /// [`Client::open_sealed`]. In a private space the sender must be a member now, by the membership log on this
+    /// device; in any other space the payload is as the sender gave it. Local: no network.
+    ///
+    /// Fails as [`open_push`] does, and with [`ErrorKind::NotFound`] for a space this device doesn't know.
+    #[cfg(feature = "http")]
+    pub fn open_push(&self, push: &[u8], purpose: &keys::SealPurpose<'_>, context: &[u8]) -> Result<PushNotice, Error> {
+        let push::Arrived { mut notice, sealed } = push::parse(push)?;
+        if sealed.is_empty() || !self.space_is_private(notice.space)? {
+            notice.payload = sealed;
+            return Ok(notice);
+        }
+        let opened = self.open_sealed(notice.space, purpose, context, &sealed)?;
+        notice.payload = opened.plaintext;
+        notice.sender = Some(opened.sender);
+        notice.epoch = Some(opened.epoch);
+        Ok(notice)
+    }
+
+    /// What a notification extension needs to open pushes for `spaces` with [`open_push`], without this client:
+    /// for each private space, the notice keys of the newest `max_epochs` epochs this device holds (1 to
+    /// [`MAX_BUNDLE_EPOCHS`]) and the account identities whose notices [`Client::open_push`] accepts now; for any
+    /// other space, that its pushes carry their payload as given. Nothing else of the spaces: a notice key opens
+    /// notices and nothing more (design §6.7).
+    ///
+    /// Export it again after the device syncs, when the space's keys or members may have changed, and keep the bytes
+    /// ([`NoticeBundle::to_bytes`]) only where the app and its extensions read them (a shared keychain group).
+    /// Fails with [`ErrorKind::NotFound`] for a space this device doesn't know yet, and [`ErrorKind::Invalid`] past
+    /// [`MAX_BUNDLE_SPACES`] spaces or for `max_epochs` out of range. A private space whose key hasn't arrived yet
+    /// is in it without keys, so its pushes fail with [`ErrorKind::NotFound`] until the next export. Local.
+    #[cfg(feature = "http")]
+    pub fn notice_bundle(&self, spaces: &[SpaceId], max_epochs: usize) -> Result<NoticeBundle, Error> {
+        if !(1..=MAX_BUNDLE_EPOCHS).contains(&max_epochs) {
+            return Err(Error::NotConfigured("a notice bundle keeps 1 to 16 epochs per space"));
+        }
+        if spaces.len() > MAX_BUNDLE_SPACES {
+            return Err(Error::NotConfigured("a notice bundle holds at most 1024 spaces"));
+        }
+        let mut bundle = NoticeBundle::default();
+        for &space in spaces {
+            if bundle.spaces().contains(&space) {
+                continue;
+            }
+            if self.space_is_private(space)? {
+                let ring = self.ring()?;
+                bundle.add_private(space, ring.notice_keys(space, max_epochs), ring.notice_senders(space));
+            } else {
+                bundle.add_plain(space);
+            }
+        }
+        Ok(bundle)
+    }
+
+    #[cfg(feature = "http")]
+    fn push_api(&self) -> Result<scheduled::Api, Error> {
+        let http = self.http.as_deref().ok_or(Error::NotConfigured("push notifications need Config::server"))?;
+        Ok(http.api())
+    }
+
+    #[cfg(feature = "http")]
+    fn device_id(&self) -> Result<DeviceId, Error> {
+        self.read(|s| Ok(s.device_id()))
+    }
+
+    /// Watches an ephemeral channel while the guard is held (a map that is open): the devices sending on it learn
+    /// someone watches, through [`Client::watchers`] on theirs, and can send more often. Told to the server now and
+    /// on every connection; dropping the last guard for the channel stops. Watching doesn't change what this device
+    /// hears: that is [`Client::ephemeral`] and [`Client::presence`].
+    pub fn watch(&self, space: SpaceId, channel: &str) -> Watching {
+        self.watches.hold(space, channel)
+    }
+
+    /// How many other devices watch `channel` in `space` ([`Client::watch`]), as the server last told this device
+    /// after it sent there: on the connection while live (a change arrives within a few seconds), else in
+    /// [`Client::send_ephemeral_http`]'s answers; `None` before that, and again when the connection drops. Lets a
+    /// phone send its location less often while nobody looks.
+    pub fn watchers(&self, space: SpaceId, channel: &str) -> Option<u32> {
+        self.presence.watchers(space, channel)
+    }
+
+    /// The order of a message the app made at `at_ms` (0: now); stores a new floor when the seqs reach it, so they
+    /// keep rising across restarts.
+    fn seq(&self, at_ms: u64) -> u64 {
+        let (seq, floor) = self.seqs.next(at_ms, self.clock.0.now_ms());
+        if let Some(floor) = floor {
+            // Not stored: a restart may start below this seq, and receivers drop those messages until it lapses.
+            let _ = self.store.lock().unwrap_or_else(PoisonError::into_inner).set_ephemeral_floor(floor);
+        }
+        seq
     }
 
     /// Other devices' ephemeral messages as they arrive (a `None` value: that device left). A receiver more than
@@ -684,7 +1263,8 @@ impl Client {
         Ok(self.ring()?.card()?)
     }
 
-    /// The members of a private space and their roles, from its membership log on this device.
+    /// The members of a private space and their roles, from its membership log on this device. The members of its parent
+    /// count, when this account is one of them.
     pub fn members(&self, space: SpaceId) -> Result<Vec<(keys::SignPublic, keys::Member)>, Error> {
         Ok(self.ring()?.members(space))
     }
@@ -804,6 +1384,34 @@ impl Client {
         self.keys()?.start_space(space).await
     }
 
+    /// Opens a space the server already created private, such as the personal space
+    /// ([`SpaceId::personal`]) of a server with `[personal_space] mode = "private"`, or a private space the app's
+    /// backend created with this account as its admin. Local and offline: call it before the first write, even
+    /// before the first connection. The space is private on this device from now on: writes wait here and are
+    /// sealed once its first key exists, never sent plain. The background task starts its key log (the first epoch
+    /// key and this account as the log's admin) once a handshake lists the space as private with this account as
+    /// admin, or takes the log another device of the account started. The pending start is stored and resumed when
+    /// the client opens again; calling this again changes nothing. Follow it with [`Client::private_state`].
+    ///
+    /// A space's mode is fixed: this never migrates a readable space. It fails (invalid) when the last handshake
+    /// listed the space as readable or server mode. A space opened before the device knew is plain again at the
+    /// handshake that tells ([`PrivateState::NotPrivateOnServer`]), unless writes made while it was private here
+    /// wait: those never go up plain. To move data into end-to-end encryption, create a private space and copy the
+    /// records across.
+    #[cfg(feature = "private")]
+    pub fn open_private_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.keys()?.open_space(space)
+    }
+
+    /// How far `space` is on this device as a private space (see [`PrivateState`]): not opened, waiting for its
+    /// first key, private, or failed. Local and offline; poll it while the UI shows it.
+    #[cfg(feature = "private")]
+    pub fn private_state(&self, space: SpaceId) -> Result<PrivateState, Error> {
+        let ring = self.ring()?;
+        let (grants, listed, schema) = self.read(|s| Ok((s.grants()?, s.account()?.is_some(), s.schema().version)))?;
+        Ok(PrivateState::of(ring, &grants, listed, space, schema))
+    }
+
     /// The card of an account, from the server (checked: signed by the account's identity).
     #[cfg(feature = "private")]
     pub async fn card_of(&self, account: AccountId) -> Result<keys::AccountCard, Error> {
@@ -828,7 +1436,8 @@ impl Client {
     }
 
     /// Removes a member (by its identity key) and moves the space to a new key epoch that only the remaining
-    /// members receive. The removed account keeps what it could already read, and can't read anything new.
+    /// members receive. The removed account can't read anything new, and its devices drop the space
+    /// ([`Client::left_spaces`]).
     #[cfg(feature = "private")]
     pub async fn remove_member(&self, space: SpaceId, member: keys::SignPublic) -> Result<(), Error> {
         let ring = self.ring()?;
@@ -915,6 +1524,89 @@ impl Client {
         self.keys()?.redeem(code).await
     }
 
+    /// Makes a share link for `space` (admins only, any space mode): seals `content` under a new random secret,
+    /// posts the sealed body, and returns a URL with the secret in its fragment. Anyone holding the URL opens it in
+    /// a browser without an account, within `options` (expiry, opens, PIN); the server never sees the secret or the
+    /// content. Hand out a PIN apart from the link. Needs [`Config::server`] and [`Config::account`], and the
+    /// network.
+    #[cfg(feature = "share")]
+    pub async fn create_share(
+        &self,
+        space: SpaceId,
+        content: &ShareContent,
+        options: &ShareOptions,
+    ) -> Result<CreatedShare, Error> {
+        let k = self.keys()?;
+        let (http, url, token) = k.http_parts();
+        let (made, secret) = share::create(&http, &url, &token, space, content, options, k.now_ms()).await?;
+        if let Some(channel) = &options.live {
+            let share = LiveShare {
+                id: made.id,
+                space,
+                channel: channel.clone(),
+                expires_ms: u64::try_from(made.expires_ms).unwrap_or(0),
+            };
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.live.add(&mut store, share, &secret)?;
+        }
+        Ok(made)
+    }
+
+    /// Seals copies for another device's share link with a live part from now on: what this device sends on
+    /// `channel` in `space` reaches the link's holders too, until the link lapses (a group's spectator link, which
+    /// every rider's phone feeds). `link` is the URL the app got from the device that made it (over the space, say),
+    /// and `channel` the one the link follows (the server doesn't say which to anyone; copies on another channel
+    /// reach nobody). Its expiry comes from the server, which counts nothing for asking. `NotFound` when the link
+    /// doesn't stand or has no live part. Needs the network.
+    #[cfg(feature = "share")]
+    pub async fn add_live_share(&self, space: SpaceId, channel: &str, link: &str) -> Result<LiveShare, Error> {
+        let p = share_live::parse(link)?;
+        let expires_ms = share_live::status(&p).await?;
+        let share = LiveShare { id: p.id, space, channel: channel.to_owned(), expires_ms };
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.add(&mut store, share.clone(), &p.secret)?;
+        Ok(share)
+    }
+
+    /// The share links this device seals live copies for, without their secrets; lapsed ones are dropped first.
+    #[cfg(feature = "share")]
+    pub fn live_shares(&self) -> Result<Vec<LiveShare>, Error> {
+        let now = self.clock.0.now_ms();
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.expires_ms <= now)?;
+        Ok(self.live.list())
+    }
+
+    /// Stops sealing copies for share link `id` on this device (the link itself stays; see
+    /// [`Client::revoke_share`]). `false` when this device didn't seal for it.
+    #[cfg(feature = "share")]
+    pub fn drop_live_share(&self, id: [u8; 16]) -> Result<bool, Error> {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.id == id)
+    }
+
+    /// The live share links of `space`, oldest first (admins only). This device stops sealing copies for the
+    /// space's links that aren't listed (revoked or lapsed). Needs the network.
+    #[cfg(feature = "share")]
+    pub async fn shares(&self, space: SpaceId) -> Result<Vec<ShareLinkInfo>, Error> {
+        let (http, url, token) = self.keys()?.http_parts();
+        let list = share::list(&http, &url, &token, space).await?;
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.space == space && !list.iter().any(|s| s.id == l.id))?;
+        Ok(list)
+    }
+
+    /// Revokes a share link by its id ([`CreatedShare::id`], [`ShareLinkInfo::id`]): its next open fails (admins
+    /// only). Needs the network.
+    #[cfg(feature = "share")]
+    pub async fn revoke_share(&self, space: SpaceId, id: [u8; 16]) -> Result<(), Error> {
+        let (http, url, token) = self.keys()?.http_parts();
+        share::revoke(&http, &url, &token, space, id).await?;
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live.drop_where(&mut store, |l| l.id == id)?;
+        Ok(())
+    }
+
     /// Declines the invitation to `space`. Needs the network.
     #[cfg(feature = "private")]
     pub async fn decline(&self, space: SpaceId) -> Result<(), Error> {
@@ -945,10 +1637,108 @@ impl Client {
         self.keys()?.revoke(device).await
     }
 
+    /// Locks everything (design §7.3): moves this account to a new root key, so a lost or revoked device that kept
+    /// the old one can no longer act as the account or read anything written from now on. Ask the user to prove who
+    /// they are first (the identity provider's step-up), and revoke the old root key's sessions there too.
+    ///
+    /// - A new root key (identity, box and vault keys) is made here.
+    /// - The devices in `keep` (active devices of this account, from [`Client::devices`]) get it, sealed to each
+    ///   one's own box key; they take it with [`Client::adopt_account_change`]. This device is always kept.
+    /// - The server re-pins the account to the new identity (the old one signs the move), removes every other
+    ///   device and deletes every recovery envelope and passkey wrap: each sealed the old root key.
+    /// - This device's keys move to the new root key; then each private space the account is in hears of the move
+    ///   (a `Repin` entry members see in [`Client::identity_changes`]) and starts a new epoch the old key never gets.
+    ///
+    /// Returns the new keys: keep them in the host's key store, then open the client again with them
+    /// ([`Config::account`]); this client stops and does no more key work. Save a new recovery code
+    /// ([`Client::save_recovery`]) and passkey wraps afterwards. Data sealed before stays readable on the devices
+    /// kept. Needs the network. If this device stops after the server took the move, [`Client::adopt_account_change`]
+    /// finishes it.
+    #[cfg(feature = "private")]
+    pub async fn rotate_account(&self, keep: &[DeviceId]) -> Result<keys::AccountKeys, Error> {
+        let keys = self.keys()?.rotate_account(keep).await?;
+        self.stop();
+        Ok(keys)
+    }
+
+    /// Takes this account's new root key when another of its devices locked everything ([`Client::rotate_account`])
+    /// and kept this one, or finishes a move this device started: `None` when the account's newest identity change
+    /// doesn't start at this device's identity (nothing to take). Like [`Client::rotate_account`], this client then
+    /// stops: keep the returned keys in the host's key store and open the client again with them. Call it when the
+    /// app starts, or when the server refuses this device's keys. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn adopt_account_change(&self) -> Result<Option<keys::AccountKeys>, Error> {
+        let keys = self.keys()?.adopt_change().await?;
+        if keys.is_some() {
+            self.stop();
+        }
+        Ok(keys)
+    }
+
+    /// The identity changes of `space`'s members (the account is the same, its keys are new): show each as a
+    /// key-change notice. First the moves its membership log took (an account locked everything, [`Client::rotate_account`],
+    /// signed by its old identity: the space moved it with its role), then the fresh starts the server reported
+    /// ([`reset_account`]: `signed` false). Nothing signed by the old identity backs a fresh start, so the space still
+    /// names the old identity: an admin who confirmed the change with the account's owner (not through the app)
+    /// removes it ([`Client::remove_member`]) and adds the new `card` ([`Client::add_member`]).
+    pub fn identity_changes(&self, space: SpaceId) -> Result<Vec<keys::IdentityMove>, Error> {
+        Ok(self.ring()?.identity_changes(space))
+    }
+
     /// The open requests to link a new device to this account, oldest first (see [`link_request`]).
     #[cfg(feature = "private")]
     pub async fn link_requests(&self) -> Result<Vec<PendingLink>, Error> {
         self.keys()?.link_requests().await
+    }
+
+    /// Splits this account's root key among recovery contacts (design §7.4): `cards` of accounts the user trusts
+    /// (each from [`Client::card_of`]; at most 8), any `threshold` of whom (at least 2) give the key back to a new
+    /// device of this account when every device and the recovery code are lost; fewer learn nothing. Each share is
+    /// sealed to its contact, and the server keeps the set and opens none. Replaces the contacts saved before.
+    /// Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn save_recovery_contacts(&self, cards: &[keys::AccountCard], threshold: u8) -> Result<(), Error> {
+        self.keys()?.save_recovery_contacts(cards, threshold).await
+    }
+
+    /// This account's recovery contacts, as saved; `None` when it keeps none. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn recovery_contacts(&self) -> Result<Option<RecoveryContacts>, Error> {
+        self.keys()?.recovery_contacts().await
+    }
+
+    /// Forgets this account's recovery contacts; `false` when it kept none. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn delete_recovery_contacts(&self) -> Result<bool, Error> {
+        self.keys()?.delete_recovery_contacts().await
+    }
+
+    /// The open asks to this account as another account's recovery contact.
+    #[cfg(feature = "private")]
+    pub async fn recovery_asks(&self) -> Result<Vec<PendingAsk>, Error> {
+        self.keys()?.recovery_asks().await
+    }
+
+    /// Begins answering an ask ([`Client::recovery_asks`]): waits for the asking device, then returns the six
+    /// digits. Approve ([`Client::recovery_ask_approve`]) only when the account's owner, on a call with this user
+    /// (never through the app), reads the same digits from their new device; otherwise deny it. Fails with a 409
+    /// when this account began answering it already.
+    #[cfg(feature = "private")]
+    pub async fn recovery_ask_begin(&self, id: &str) -> Result<AskApproval, Error> {
+        self.keys()?.recovery_ask_begin(id).await
+    }
+
+    /// Hands this account's share to the asking device, sealed to it and signed by this account, after the user
+    /// confirmed the codes match.
+    #[cfg(feature = "private")]
+    pub async fn recovery_ask_approve(&self, approval: &AskApproval) -> Result<(), Error> {
+        self.keys()?.recovery_ask_approve(approval).await
+    }
+
+    /// Turns an ask down: it ends, and the asking device gets nothing from this account.
+    #[cfg(feature = "private")]
+    pub async fn recovery_ask_deny(&self, id: &str) -> Result<(), Error> {
+        self.keys()?.recovery_ask_deny(id).await
     }
 
     /// Begins answering a link request: `request` is its id from [`Client::link_requests`], or the payload scanned
@@ -982,7 +1772,8 @@ impl Client {
         self.remove_member(space, card.identity()).await
     }
 
-    /// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a
+    /// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+    /// ([`Client::left_spaces`]); a
     /// remaining member's device starts a new key epoch on its own, so the account reads nothing written after.
     /// The space keeps an admin: its last admin hands the role over first ([`Client::set_role`]), and its last
     /// member deletes it instead ([`Client::delete_private_space`]). Needs the network.
@@ -998,12 +1789,39 @@ impl Client {
         self.keys()?.change(space, || Ok(ring.leave_events(space)?)).await
     }
 
+    /// Puts the private `space` under `parent`, another private space: the parent's members become members of it, with
+    /// their role there, and read all of it. One key wrap per epoch serves them all, so whoever joins the parent later
+    /// opens every space under it too (a family and its bikes). When someone leaves the parent, its spaces start new
+    /// epochs on their own. The space's own members and admins stay, and only its admins change it. This account must
+    /// be an admin of `space` and a member of `parent` who may write there. A parent can't have a parent itself.
+    /// Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn attach_space(&self, space: SpaceId, parent: SpaceId) -> Result<(), Error> {
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.attach_events(space, parent)?)).await
+    }
+
+    /// Takes the private `space` out of its parent and starts a new epoch (a bike is sold): the parent's members stop
+    /// receiving it at once, keep what they could already read and read nothing written after. Only the space's own
+    /// members are left. Only an admin of the space can. Needs the network.
+    #[cfg(feature = "private")]
+    pub async fn detach_space(&self, space: SpaceId) -> Result<(), Error> {
+        let ring = self.ring()?;
+        self.keys()?.change(space, || Ok(ring.detach_events(space)?)).await
+    }
+
     /// Gives a member (by its identity key) a new role: hands the admin role over ([`keys::ROLE_ADMIN`]), or
     /// changes a writer to a reader. Only an admin can, and the space must keep an admin. Needs the network.
+    ///
+    /// A change that takes a right away (writing, by the space kind's `write_roles` in the schema, or anything a
+    /// collection's or field group's table grants) also moves the space to a new key epoch, as a removal does:
+    /// members' devices then refuse the member's changes sealed under it that need the right.
     #[cfg(feature = "private")]
     pub async fn set_role(&self, space: SpaceId, member: keys::SignPublic, role: u16) -> Result<(), Error> {
         let ring = self.ring()?;
-        self.keys()?.change(space, || Ok(ring.set_role_events(space, member, role)?)).await
+        let (schema, kind) = self.read(|s| Ok((s.shared_schema(), s.space_kind(space)?)))?;
+        let writers = schema.kind_rules(kind.as_deref());
+        self.keys()?.change(space, || Ok(ring.set_role_events(space, member, role, &writers)?)).await
     }
 
     /// Gives a member (by its account id) a new role (see [`Client::set_role`]).
@@ -1032,7 +1850,38 @@ impl Client {
         media_type: &str,
         name: Option<String>,
     ) -> Result<Value, Error> {
-        self.files()?.attach(space, bytes, mode, media_type, name)
+        self.files()?.attach(space, bytes, mode, media_type, name, None)
+    }
+
+    /// Attaches a file for the blob field `collection`.`field`, like [`Client::attach`]: stored the way the field's
+    /// `upload` says, and refused at once ([`Error::File`]) when it is larger than the field's `max_bytes` or of a
+    /// media type its `types` don't name. The upload names the field, so the server applies the same policy.
+    #[cfg(feature = "files")]
+    pub fn attach_field(
+        &self,
+        space: SpaceId,
+        collection: &str,
+        field: &str,
+        bytes: &[u8],
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach(space, bytes, FileMode::Sealed, media_type, name, Some((collection, field)))
+    }
+
+    /// Attaches the file at `path` for a blob field, like [`Client::attach_field`], without reading it into memory
+    /// (as [`Client::attach_path`]); its size is checked before anything is staged.
+    #[cfg(feature = "files")]
+    pub fn attach_field_path(
+        &self,
+        space: SpaceId,
+        collection: &str,
+        field: &str,
+        path: &std::path::Path,
+        media_type: &str,
+        name: Option<String>,
+    ) -> Result<Value, Error> {
+        self.files()?.attach_path(space, path, FileMode::Sealed, media_type, name, Some((collection, field)))
     }
 
     /// Attaches the file at `path` like [`Client::attach`], without reading it into memory: it is sealed and
@@ -1047,7 +1896,7 @@ impl Client {
         media_type: &str,
         name: Option<String>,
     ) -> Result<Value, Error> {
-        self.files()?.attach_path(space, path, mode, media_type, name)
+        self.files()?.attach_path(space, path, mode, media_type, name, None)
     }
 
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.

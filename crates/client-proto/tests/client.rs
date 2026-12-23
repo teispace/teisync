@@ -84,10 +84,37 @@ fn method_ids_are_frozen() {
         (Method::Franking, 74),
         (Method::FrankingOpeningKey, 75),
         (Method::FrankingCommitment, 76),
-        (Method::Pin, 98),
-        (Method::Unpin, 99),
-        (Method::Pinned, 100),
-        (Method::Offload, 101),
+        (Method::OpenPrivateSpace, 160),
+        (Method::PrivateState, 161),
+        (Method::ExportSpace, 190),
+        (Method::ImportSpace, 191),
+        (Method::CreateShare, 200),
+        (Method::Shares, 201),
+        (Method::RevokeShare, 202),
+        (Method::ReadShare, 203),
+        (Method::ScheduleNotify, 260),
+        (Method::ExtendScheduled, 261),
+        (Method::CancelScheduled, 262),
+        (Method::Scheduled, 263),
+        (Method::SetPushTarget, 290),
+        (Method::RemovePushTarget, 291),
+        (Method::PushTargets, 292),
+        (Method::Notify, 293),
+        (Method::NoticeBundle, 294),
+        (Method::OpenPush, 295),
+        (Method::AddLiveShare, 300),
+        (Method::LiveShares, 301),
+        (Method::DropLiveShare, 302),
+        (Method::SendEphemeralHttp, 220),
+        (Method::Watch, 221),
+        (Method::Unwatch, 222),
+        (Method::Watchers, 223),
+        (Method::Pin, 410),
+        (Method::Unpin, 411),
+        (Method::Pinned, 412),
+        (Method::Offload, 413),
+        (Method::OpenRecord, 414),
+        (Method::Evicted, 415),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");
@@ -118,4 +145,15 @@ fn roles_are_the_membership_logs() {
     assert_eq!(pb::Role::Admin as i32, 1);
     assert_eq!(pb::Role::Writer as i32, 2);
     assert_eq!(pb::Role::Reader as i32, 3);
+}
+
+#[test]
+fn an_error_carries_the_servers_wait() {
+    let plain = pb::Error::new(ErrorKind::Quota, "slow down");
+    assert_eq!(plain.retry_after_ms, 0);
+    let e = plain.with_retry_after_ms(1500);
+    let back = pb::Error::decode(e.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(back.retry_after_ms, 1500);
+    assert_eq!(back.code(), ErrorCode::Quota);
+    assert_eq!(back.message, "slow down");
 }

@@ -12,8 +12,10 @@
 //! Values follow the field's type: UUID text for ids and references, base64 is not used (bytes are arrays of
 //! numbers), lists and sets are arrays.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::Value as Json;
-use teisync_foundation::{ErrorKind, RecordId, Value};
+use teisync_foundation::{CollectionId, ErrorKind, FieldTag, RecordId, Value};
 use teisync_merge::Op;
 use teisync_schema::{Collection, FieldType, Schema};
 
@@ -83,16 +85,42 @@ fn str_of<'a>(o: &'a serde_json::Map<String, Json>, k: &str) -> Result<&'a str, 
     o.get(k).and_then(Json::as_str).ok_or_else(|| bad(format!("\"{k}\" is required")))
 }
 
-/// Ops from their JSON form.
+/// Ops from their JSON form. A request that writes part of a merge group (design §4.2) on a record writes all of
+/// it: the server holds no device's view to fill in the rest from.
 pub fn ops_from_json(schema: &Schema, j: &Json) -> Result<Vec<Op>, (ErrorKind, String)> {
     let list = j.as_array().ok_or_else(|| bad("expected an array of ops"))?;
+    let ops = parse_ops(schema, list)?;
+    let mut written: BTreeMap<(CollectionId, RecordId), BTreeSet<FieldTag>> = BTreeMap::new();
+    for op in &ops {
+        let tags: Vec<FieldTag> = match op {
+            Op::Set { tag, .. } => vec![*tag],
+            Op::Create { fields, .. } => fields.iter().map(|(t, _)| *t).collect(),
+            _ => continue,
+        };
+        if let Some(rec) = op.record() {
+            written.entry((op.collection(), rec)).or_default().extend(tags);
+        }
+    }
+    for ((coll, _), tags) in &written {
+        let Some(c) = schema.by_id(*coll) else { continue };
+        let rest = c.merge_group_rest(tags);
+        if !rest.is_empty() {
+            let names: Vec<&str> = rest.iter().filter_map(|t| c.field_by_tag(*t)).map(|f| f.name.as_str()).collect();
+            return Err(bad(format!("write the rest of the merge group too: {}.{}", c.name, names.join(", "))));
+        }
+    }
+    Ok(ops)
+}
+
+fn parse_ops(schema: &Schema, list: &[Json]) -> Result<Vec<Op>, (ErrorKind, String)> {
     list.iter()
         .map(|item| {
             let o = item.as_object().ok_or_else(|| bad("each op is an object"))?;
             let coll: &Collection =
                 schema.collection(str_of(o, "collection")?).ok_or_else(|| bad("unknown collection"))?;
             let rec: RecordId = str_of(o, "id")?.parse().map_err(|_| bad("bad record id"))?;
-            let field = |name: &str| coll.fields.get(name).ok_or_else(|| bad(format!("unknown field {name}")));
+            // A backend may still name a renamed field by its old name (an alias).
+            let field = |name: &str| coll.field_named(name).ok_or_else(|| bad(format!("unknown field {name}")));
             let named = || -> Result<_, (ErrorKind, String)> { field(str_of(o, "field")?) };
             let c = coll.id;
             Ok(match str_of(o, "op")? {
@@ -190,6 +218,18 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
         let v = Value::List(vec![Value::Null, Value::F64(f64::NAN), Value::Bytes(vec![1, 2]), Value::Uuid([0; 16])]);
         assert_eq!(value_json(&v), serde_json::json!([null, null, [1, 2], "00000000-0000-0000-0000-000000000000"]));
 
+        let renamed = Schema::from_toml(
+            "version = 2\n[collections.post]\nid = 1\nfields = { text = { tag = 3, type = \"text\", aliases = [\"body\"] } }",
+        )
+        .unwrap();
+        let old_name = serde_json::json!([
+            {"op": "create", "collection": "post", "id": id, "fields": {"body": "hi"}},
+            {"op": "set", "collection": "post", "id": id, "field": "body", "value": "edited"}
+        ]);
+        let ops = ops_from_json(&renamed, &old_name).unwrap();
+        assert!(matches!(&ops[0], Op::Create { fields, .. } if fields == &vec![(FieldTag(3), Value::from("hi"))]));
+        assert!(matches!(ops[1], Op::Set { tag: FieldTag(3), .. }), "a backend may name a field by its alias");
+
         for bad in [
             serde_json::json!([{"op": "set", "collection": "nope", "id": id, "field": "body", "value": "x"}]),
             serde_json::json!([{"op": "set", "collection": "post", "id": id, "field": "body", "value": 3}]),
@@ -199,5 +239,23 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
         ] {
             assert!(ops_from_json(&schema, &bad).is_err(), "{bad}");
         }
+    }
+
+    /// A backend writes a merge group whole (design §4.2): the server has no device's view to fill in the rest.
+    #[test]
+    fn a_merge_group_is_written_whole() {
+        let schema = Schema::from_toml(
+            "version = 1\n[collections.p]\nid = 1\nfields = { lat = { tag = 1, type = \"f64\", merge_group = \"at\" }, \
+             lon = { tag = 2, type = \"f64\", merge_group = \"at\" } }",
+        )
+        .unwrap();
+        let id = "0193a1b2-0000-7000-8000-000000000001";
+        let set = |f: &str| serde_json::json!({"op": "set", "collection": "p", "id": id, "field": f, "value": 1.0});
+        let e = ops_from_json(&schema, &serde_json::json!([set("lat")])).unwrap_err();
+        assert!(e.1.contains("p.lon"), "{e:?}");
+        assert_eq!(ops_from_json(&schema, &serde_json::json!([set("lat"), set("lon")])).unwrap().len(), 2);
+        let create = serde_json::json!({"op": "create", "collection": "p", "id": id, "fields": {"lon": 2.0}});
+        assert!(ops_from_json(&schema, &serde_json::json!([create.clone()])).is_err());
+        assert_eq!(ops_from_json(&schema, &serde_json::json!([create, set("lat")])).unwrap().len(), 2);
     }
 }

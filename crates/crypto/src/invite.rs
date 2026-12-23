@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use teisync_foundation::SpaceId;
 
 use crate::CryptoError;
+use crate::code;
 use crate::delivery::{AccountCard, open_at_rest, seal_at_rest};
 use crate::keys::EpochKey;
-use crate::prim::{Secret32, derive, hmac16, open, random, seal, sha256};
+use crate::prim::{Secret32, derive, hmac16, open_framed, seal_framed, sha256};
 
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// How a claim stored in a key log starts: claims aren't `KeyPayload`s (only the server writes them).
 const CLAIM_TAG: &[u8] = b"teisync/v1/invite-claim\0";
 
@@ -32,57 +32,19 @@ pub type InviteId = [u8; 16];
 /// An invite code. Zeroised on drop; printed only through [`InviteCode::display`].
 pub struct InviteCode([u8; 10]);
 
-impl Drop for InviteCode {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.0);
-    }
-}
-
-impl std::fmt::Debug for InviteCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("InviteCode(…)")
-    }
-}
+code::secret_code!(InviteCode, 10);
 
 impl InviteCode {
-    /// A new random code.
-    pub fn generate() -> Result<Self, CryptoError> {
-        random::<10>().map(Self)
-    }
-
     /// The code as people share it: `XXXX-XXXX-XXXX-XXXX`.
     pub fn display(&self) -> String {
         let mut b = [0u8; 16];
         b[6..].copy_from_slice(&self.0);
-        let mut bits = u128::from_be_bytes(b);
-        let mut chars = [b'0'; 16];
-        for c in chars.iter_mut().rev() {
-            *c = ALPHABET[(bits & 31) as usize];
-            bits >>= 5;
-        }
-        chars.chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect::<Vec<_>>().join("-")
+        code::display(u128::from_be_bytes(b), 16)
     }
 
     /// Reads a typed code: case, spaces and dashes don't matter; I and L read as 1, O as 0.
     pub fn parse(s: &str) -> Result<Self, CryptoError> {
-        let mut bits: u128 = 0;
-        let mut n = 0;
-        for ch in s.chars().filter(|c| !matches!(c, '-' | ' ')) {
-            let c = match ch.to_ascii_uppercase() {
-                'I' | 'L' => '1',
-                'O' => '0',
-                c => c,
-            };
-            let v = ALPHABET.iter().position(|a| *a as char == c).ok_or(CryptoError::Malformed("invite code"))?;
-            bits = (bits << 5) | v as u128;
-            n += 1;
-            if n > 16 {
-                return Err(CryptoError::Malformed("invite code"));
-            }
-        }
-        if n != 16 {
-            return Err(CryptoError::Malformed("invite code"));
-        }
+        let bits = code::parse(s, 16, 80, "invite code")?;
         let mut out = [0u8; 10];
         out.copy_from_slice(&bits.to_be_bytes()[6..]);
         Ok(Self(out))
@@ -129,14 +91,12 @@ impl InviteKey {
     /// Seals `offer` for invitation `id`: `nonce ‖ ciphertext`.
     pub fn seal_offer(&self, id: &InviteId, offer: &Offer) -> Result<Vec<u8>, CryptoError> {
         let msg = postcard::to_stdvec(offer).map_err(|_| CryptoError::Malformed("offer"))?;
-        let nonce = random::<24>()?;
-        Ok([nonce.as_slice(), &seal(&self.0, &nonce, &aad("offer", id), &msg)?].concat())
+        seal_framed(&self.0, &aad("offer", id), &msg)
     }
 
     /// Opens [`InviteKey::seal_offer`].
     pub fn open_offer(&self, id: &InviteId, sealed: &[u8]) -> Result<Offer, CryptoError> {
-        let (nonce, ct) = sealed.split_first_chunk::<24>().ok_or(CryptoError::Malformed("offer"))?;
-        let msg = open(&self.0, nonce, &aad("offer", id), ct)?;
+        let msg = open_framed(&self.0, &aad("offer", id), sealed, "offer")?;
         postcard::from_bytes(&msg).map_err(|_| CryptoError::Malformed("offer"))
     }
 

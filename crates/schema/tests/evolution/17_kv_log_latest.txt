@@ -1,0 +1,59 @@
+# Switching a kv collection to keep only its latest entries (#299, #309).
+=== old
+version = 1
+[collections.position]
+id = 1
+kind = "kv"
+[collections.status]
+id = 2
+kind = "kv"
+log = "latest"
+ttl_ms = 600000
+[collections.seen]
+id = 3
+kind = "kv"
+log = "latest"
+[collections.cache]
+id = 4
+kind = "kv"
+log = "latest"
+ttl_ms = 60000
+=== new
+version = 2
+[collections.position]
+id = 1
+kind = "kv"
+log = "latest"
+ttl_ms = 86400000
+[collections.status]
+id = 2
+kind = "kv"
+log = "latest"
+ttl_ms = 60000
+[collections.seen]
+id = 3
+kind = "kv"
+[collections.cache]
+id = 4
+kind = "kv"
+log = "latest"
+=== report
+schema 1 -> 2: 0 breaking, 3 needing care, 1 compatible
+
+needs care [kv_log_latest] collection position: log history -> latest
+  The server and devices on the new schema refuse a change that writes several keys of it, or other ops with one (`invalid`). Keys last written before the switch in such a change leave bootstraps and exports once the history window passes them (#309).
+
+needs care [kv_ttl_changed] collection status: ttl_ms 600000 -> 60000
+  Entries lapse sooner: devices on the new schema hide them, and the server drops them, while devices on the old one show them until their own TTL.
+
+needs care [kv_log_history] collection seen: log latest -> history
+  The server keeps every write again from now on, and a schema with a history kv collection keeps its spaces' logs whole; entries it already dropped don't come back.
+
+compatible [kv_ttl_changed] collection cache: ttl_ms 60000 -> none
+  Entries the server already dropped don't come back.
+
+rollout:
+1. (before) Release app versions that write `position` one key per change, with nothing else in the change, and wait until older versions are gone: the server refuses their other writes to it once it runs the new schema.
+2. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+3. (after) Release the apps built with the new schema.
+4. (after) Write again the keys of `position` last written in a change that wrote several keys or other ops (or keep `[retention] history_days = 0`), so bootstraps and exports keep them.

@@ -684,36 +684,458 @@ public enum Method
   METHOD_PASSKEY_REF(82),
   /**
    * <pre>
-   * PinRequest -&gt; PinReply. Time never evicts the record from this device. Local.
+   * RotateAccountRequest -&gt; RecoverReply. Locks everything: moves the account to a new root key (design §7.3).
+   * Needs the network, OpenRequest.account_root and api_url. The client stops: open it again with the new key.
    * </pre>
    *
-   * <code>METHOD_PIN = 98;</code>
+   * <code>METHOD_ROTATE_ACCOUNT = 83;</code>
    */
-  METHOD_PIN(98),
+  METHOD_ROTATE_ACCOUNT(83),
   /**
    * <pre>
-   * UnpinRequest -&gt; UnpinReply. Local.
+   * AdoptAccountChangeRequest -&gt; AdoptAccountChangeReply. Takes the new root key another device of the account
+   * moved it to. Needs the network, OpenRequest.account_root and api_url.
    * </pre>
    *
-   * <code>METHOD_UNPIN = 99;</code>
+   * <code>METHOD_ADOPT_ACCOUNT_CHANGE = 84;</code>
    */
-  METHOD_UNPIN(99),
+  METHOD_ADOPT_ACCOUNT_CHANGE(84),
   /**
    * <pre>
-   * PinnedRequest -&gt; PinnedReply. The records pinned in a space. Local.
+   * IdentityChangesRequest -&gt; IdentityChangesReply. Members' identity changes in a private space. Local.
    * </pre>
    *
-   * <code>METHOD_PINNED = 100;</code>
+   * <code>METHOD_IDENTITY_CHANGES = 85;</code>
    */
-  METHOD_PINNED(100),
+  METHOD_IDENTITY_CHANGES(85),
   /**
    * <pre>
-   * OffloadRequest -&gt; OffloadReply. Drops this device's cached copy of a file; FETCH downloads it again. Local.
+   * ResetAccountRequest -&gt; RecoverReply. Starts the account fresh with a new root key on its sign-in alone
+   * (design §7.3). Needs the network.
    * </pre>
    *
-   * <code>METHOD_OFFLOAD = 101;</code>
+   * <code>METHOD_RESET_ACCOUNT = 86;</code>
    */
-  METHOD_OFFLOAD(101),
+  METHOD_RESET_ACCOUNT(86),
+  /**
+   * <pre>
+   * OpenPrivateSpaceRequest -&gt; OpenPrivateSpaceReply. Opens a space the server already created private (a private
+   * personal space): local, before the first connection too; its key log starts in the background. Needs
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PRIVATE_SPACE = 160;</code>
+   */
+  METHOD_OPEN_PRIVATE_SPACE(160),
+  /**
+   * <pre>
+   * PrivateStateRequest -&gt; PrivateStateReply. How far a space opened with METHOD_OPEN_PRIVATE_SPACE is. Local.
+   * </pre>
+   *
+   * <code>METHOD_PRIVATE_STATE = 161;</code>
+   */
+  METHOD_PRIVATE_STATE(161),
+  /**
+   * <pre>
+   * ExportSpaceRequest -&gt; ExportSpaceReply. Writes a space as a zip of JSON lines and its files (design §8b).
+   * Downloads the files this device doesn't have.
+   * </pre>
+   *
+   * <code>METHOD_EXPORT_SPACE = 190;</code>
+   */
+  METHOD_EXPORT_SPACE(190),
+  /**
+   * <pre>
+   * ImportSpaceRequest -&gt; ImportSpaceReply. Reads such a zip into a new local space. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_SPACE = 191;</code>
+   */
+  METHOD_IMPORT_SPACE(191),
+  /**
+   * <pre>
+   * CreateShareRequest -&gt; CreateShareReply. Makes a share link: the content sealed under a new secret that only the
+   * returned URL's fragment carries (#173). Admins only. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_SHARE = 200;</code>
+   */
+  METHOD_CREATE_SHARE(200),
+  /**
+   * <pre>
+   * SharesRequest -&gt; SharesReply. A space's live share links (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SHARES = 201;</code>
+   */
+  METHOD_SHARES(201),
+  /**
+   * <pre>
+   * RevokeShareRequest -&gt; RevokeShareReply. Revokes a share link; its next open fails. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SHARE = 202;</code>
+   */
+  METHOD_REVOKE_SHARE(202),
+  /**
+   * <pre>
+   * ReadShareRequest -&gt; ReadShareReply. Opens a share link from its URL, as the browser reader does, and counts one
+   * open. Needs no account; needs the network.
+   * </pre>
+   *
+   * <code>METHOD_READ_SHARE = 203;</code>
+   */
+  METHOD_READ_SHARE(203),
+  /**
+   * <pre>
+   * SendEphemeralHttpRequest -&gt; SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+   * §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+   * </pre>
+   *
+   * <code>METHOD_SEND_EPHEMERAL_HTTP = 220;</code>
+   */
+  METHOD_SEND_EPHEMERAL_HTTP(220),
+  /**
+   * <pre>
+   * WatchRequest -&gt; WatchReply. This device shows an ephemeral channel (a map that is open), so the devices sending
+   * on it learn someone watches. Counted per call: each WATCH is ended by one UNWATCH. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCH = 221;</code>
+   */
+  METHOD_WATCH(221),
+  /**
+   * <pre>
+   * UnwatchRequest -&gt; UnwatchReply. Ends one WATCH of the channel; the last one stops watching. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNWATCH = 222;</code>
+   */
+  METHOD_UNWATCH(222),
+  /**
+   * <pre>
+   * WatchersRequest -&gt; WatchersReply. How many other devices watch a channel this device sends on. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCHERS = 223;</code>
+   */
+  METHOD_WATCHERS(223),
+  /**
+   * <pre>
+   * 83 to 86: account key rotation (#151).
+   * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_RECOVERY_CONTACTS = 87;</code>
+   */
+  METHOD_SAVE_RECOVERY_CONTACTS(87),
+  /**
+   * <pre>
+   * RecoveryContactsRequest -&gt; RecoveryContactsReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_CONTACTS = 88;</code>
+   */
+  METHOD_RECOVERY_CONTACTS(88),
+  /**
+   * <pre>
+   * DeleteRecoveryContactsRequest -&gt; DeleteRecoveryContactsReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_RECOVERY_CONTACTS = 89;</code>
+   */
+  METHOD_DELETE_RECOVERY_CONTACTS(89),
+  /**
+   * <pre>
+   * RecoveryAsksRequest -&gt; RecoveryAsksReply. Asks to this account as a recovery contact. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASKS = 90;</code>
+   */
+  METHOD_RECOVERY_ASKS(90),
+  /**
+   * <pre>
+   * RecoveryAskBeginRequest -&gt; RecoveryAskBeginReply. As a contact: waits for the asking device; the code to compare.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_BEGIN = 91;</code>
+   */
+  METHOD_RECOVERY_ASK_BEGIN(91),
+  /**
+   * <pre>
+   * RecoveryAskApproveRequest -&gt; RecoveryAskApproveReply. As a contact, after the owner read the same code.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_APPROVE = 92;</code>
+   */
+  METHOD_RECOVERY_ASK_APPROVE(92),
+  /**
+   * <pre>
+   * RecoveryAskDenyRequest -&gt; RecoveryAskDenyReply. As a contact.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_DENY = 93;</code>
+   */
+  METHOD_RECOVERY_ASK_DENY(93),
+  /**
+   * <pre>
+   * ContactRecoveryStartRequest -&gt; ContactRecoveryStartReply. On a new device with no key. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_START = 94;</code>
+   */
+  METHOD_CONTACT_RECOVERY_START(94),
+  /**
+   * <pre>
+   * ContactRecoveryAskRequest -&gt; ContactRecoveryAskReply. Asks one contact for its share.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_ASK = 95;</code>
+   */
+  METHOD_CONTACT_RECOVERY_ASK(95),
+  /**
+   * <pre>
+   * ContactRecoveryCodeRequest -&gt; ContactRecoveryCodeReply. Waits for the contact; the code to read to it.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CODE = 96;</code>
+   */
+  METHOD_CONTACT_RECOVERY_CODE(96),
+  /**
+   * <pre>
+   * ContactRecoveryCollectRequest -&gt; ContactRecoveryCollectReply. Waits for the contact's approval.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_COLLECT = 97;</code>
+   */
+  METHOD_CONTACT_RECOVERY_COLLECT(97),
+  /**
+   * <pre>
+   * ContactRecoveryFinishRequest -&gt; RecoverReply. The account root key, from the threshold of shares.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_FINISH = 98;</code>
+   */
+  METHOD_CONTACT_RECOVERY_FINISH(98),
+  /**
+   * <pre>
+   * ContactRecoveryCancelRequest -&gt; ContactRecoveryCancelReply. Ends the asks still open.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
+   */
+  METHOD_CONTACT_RECOVERY_CANCEL(99),
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  METHOD_ATTACH_SPACE(230),
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  METHOD_DETACH_SPACE(231),
+  /**
+   * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  METHOD_ASK_TO_JOIN(232),
+  /**
+   * <pre>
+   * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+   * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+   * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULE_NOTIFY = 260;</code>
+   */
+  METHOD_SCHEDULE_NOTIFY(260),
+  /**
+   * <pre>
+   * ExtendScheduledRequest -&gt; ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_EXTEND_SCHEDULED = 261;</code>
+   */
+  METHOD_EXTEND_SCHEDULED(261),
+  /**
+   * <pre>
+   * CancelScheduledRequest -&gt; CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CANCEL_SCHEDULED = 262;</code>
+   */
+  METHOD_CANCEL_SCHEDULED(262),
+  /**
+   * <pre>
+   * ScheduledRequest -&gt; ScheduledReply. The account's armed scheduled notifications. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULED = 263;</code>
+   */
+  METHOD_SCHEDULED(263),
+  /**
+   * <pre>
+   * LeftSpacesRequest -&gt; LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LEFT_SPACES = 280;</code>
+   */
+  METHOD_LEFT_SPACES(280),
+  /**
+   * <pre>
+   * DismissLeftSpacesRequest -&gt; DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
+   */
+  METHOD_DISMISS_LEFT_SPACES(281),
+  /**
+   * <pre>
+   * SetPushTargetRequest -&gt; SetPushTargetReply. Registers, or updates, where notifications reach this device (#180).
+   * Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SET_PUSH_TARGET = 290;</code>
+   */
+  METHOD_SET_PUSH_TARGET(290),
+  /**
+   * <pre>
+   * RemovePushTargetRequest -&gt; RemovePushTargetReply. Removes one of this device's push targets. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REMOVE_PUSH_TARGET = 291;</code>
+   */
+  METHOD_REMOVE_PUSH_TARGET(291),
+  /**
+   * <pre>
+   * PushTargetsRequest -&gt; PushTargetsReply. This device's push targets, without their tokens. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_PUSH_TARGETS = 292;</code>
+   */
+  METHOD_PUSH_TARGETS(292),
+  /**
+   * <pre>
+   * NotifyRequest -&gt; NotifyReply. Notifies members of a space now; the payload is sealed on this device in a private
+   * space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_NOTIFY = 293;</code>
+   */
+  METHOD_NOTIFY(293),
+  /**
+   * <pre>
+   * NoticeBundleRequest -&gt; NoticeBundleReply. What a notification extension needs to open pushes for some spaces
+   * (METHOD_OPEN_PUSH with a bundle), and nothing else of them. Local.
+   * </pre>
+   *
+   * <code>METHOD_NOTICE_BUNDLE = 294;</code>
+   */
+  METHOD_NOTICE_BUNDLE(294),
+  /**
+   * <pre>
+   * OpenPushRequest -&gt; OpenPushReply. Opens a push that arrived, with this device's keys or with a bundle from
+   * METHOD_NOTICE_BUNDLE. Local: no network; with a bundle, the database isn't read either.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PUSH = 295;</code>
+   */
+  METHOD_OPEN_PUSH(295),
+  /**
+   * <pre>
+   * AddLiveShareRequest -&gt; AddLiveShareReply. Seals copies of what this device sends on a share link's live channel
+   * for the link's holders from now on (another device made the link; #173). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ADD_LIVE_SHARE = 300;</code>
+   */
+  METHOD_ADD_LIVE_SHARE(300),
+  /**
+   * <pre>
+   * LiveSharesRequest -&gt; LiveSharesReply. The share links this device seals live copies for, without their secrets.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LIVE_SHARES = 301;</code>
+   */
+  METHOD_LIVE_SHARES(301),
+  /**
+   * <pre>
+   * DropLiveShareRequest -&gt; DropLiveShareReply. Stops sealing live copies for a share link on this device (the link
+   * stays). Local.
+   * </pre>
+   *
+   * <code>METHOD_DROP_LIVE_SHARE = 302;</code>
+   */
+  METHOD_DROP_LIVE_SHARE(302),
+  /**
+   * <pre>
+   * SupportRequestsRequest -&gt; SupportRequestsReply. Support operators' requests to act for this account (#191),
+   * newest first, pending and past. Needs the network and the person's own sign-in.
+   * </pre>
+   *
+   * <code>METHOD_SUPPORT_REQUESTS = 320;</code>
+   */
+  METHOD_SUPPORT_REQUESTS(320),
+  /**
+   * <pre>
+   * ApproveSupportRequest -&gt; ApproveSupportReply. Approves a pending support request: its operator may act for this
+   * account, read-only unless it said otherwise, until it ends. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_APPROVE_SUPPORT = 321;</code>
+   */
+  METHOD_APPROVE_SUPPORT(321),
+  /**
+   * <pre>
+   * DenySupportRequest -&gt; DenySupportReply. Turns a pending support request down. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DENY_SUPPORT = 322;</code>
+   */
+  METHOD_DENY_SUPPORT(322),
+  /**
+   * <pre>
+   * RevokeSupportRequest -&gt; RevokeSupportReply. Ends a pending or active support request: its access is refused at
+   * once. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SUPPORT = 323;</code>
+   */
+  METHOD_REVOKE_SUPPORT(323),
+  /**
+   * <pre>
+   * LeaveWithRequest -&gt; LeaveWithReply. Moves the records this account created in a space to another space, then
+   * leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
+   * </pre>
+   *
+   * <code>METHOD_LEAVE_WITH = 330;</code>
+   */
+  METHOD_LEAVE_WITH(330),
+  /**
+   * <pre>
+   * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+   * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+   * </pre>
+   *
+   * <code>METHOD_SEARCH = 350;</code>
+   */
+  METHOD_SEARCH(350),
   UNRECOGNIZED(-1),
   ;
 
@@ -1385,36 +1807,458 @@ public enum Method
   public static final int METHOD_PASSKEY_REF_VALUE = 82;
   /**
    * <pre>
-   * PinRequest -&gt; PinReply. Time never evicts the record from this device. Local.
+   * RotateAccountRequest -&gt; RecoverReply. Locks everything: moves the account to a new root key (design §7.3).
+   * Needs the network, OpenRequest.account_root and api_url. The client stops: open it again with the new key.
    * </pre>
    *
-   * <code>METHOD_PIN = 98;</code>
+   * <code>METHOD_ROTATE_ACCOUNT = 83;</code>
    */
-  public static final int METHOD_PIN_VALUE = 98;
+  public static final int METHOD_ROTATE_ACCOUNT_VALUE = 83;
   /**
    * <pre>
-   * UnpinRequest -&gt; UnpinReply. Local.
+   * AdoptAccountChangeRequest -&gt; AdoptAccountChangeReply. Takes the new root key another device of the account
+   * moved it to. Needs the network, OpenRequest.account_root and api_url.
    * </pre>
    *
-   * <code>METHOD_UNPIN = 99;</code>
+   * <code>METHOD_ADOPT_ACCOUNT_CHANGE = 84;</code>
    */
-  public static final int METHOD_UNPIN_VALUE = 99;
+  public static final int METHOD_ADOPT_ACCOUNT_CHANGE_VALUE = 84;
   /**
    * <pre>
-   * PinnedRequest -&gt; PinnedReply. The records pinned in a space. Local.
+   * IdentityChangesRequest -&gt; IdentityChangesReply. Members' identity changes in a private space. Local.
    * </pre>
    *
-   * <code>METHOD_PINNED = 100;</code>
+   * <code>METHOD_IDENTITY_CHANGES = 85;</code>
    */
-  public static final int METHOD_PINNED_VALUE = 100;
+  public static final int METHOD_IDENTITY_CHANGES_VALUE = 85;
   /**
    * <pre>
-   * OffloadRequest -&gt; OffloadReply. Drops this device's cached copy of a file; FETCH downloads it again. Local.
+   * ResetAccountRequest -&gt; RecoverReply. Starts the account fresh with a new root key on its sign-in alone
+   * (design §7.3). Needs the network.
    * </pre>
    *
-   * <code>METHOD_OFFLOAD = 101;</code>
+   * <code>METHOD_RESET_ACCOUNT = 86;</code>
    */
-  public static final int METHOD_OFFLOAD_VALUE = 101;
+  public static final int METHOD_RESET_ACCOUNT_VALUE = 86;
+  /**
+   * <pre>
+   * OpenPrivateSpaceRequest -&gt; OpenPrivateSpaceReply. Opens a space the server already created private (a private
+   * personal space): local, before the first connection too; its key log starts in the background. Needs
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PRIVATE_SPACE = 160;</code>
+   */
+  public static final int METHOD_OPEN_PRIVATE_SPACE_VALUE = 160;
+  /**
+   * <pre>
+   * PrivateStateRequest -&gt; PrivateStateReply. How far a space opened with METHOD_OPEN_PRIVATE_SPACE is. Local.
+   * </pre>
+   *
+   * <code>METHOD_PRIVATE_STATE = 161;</code>
+   */
+  public static final int METHOD_PRIVATE_STATE_VALUE = 161;
+  /**
+   * <pre>
+   * ExportSpaceRequest -&gt; ExportSpaceReply. Writes a space as a zip of JSON lines and its files (design §8b).
+   * Downloads the files this device doesn't have.
+   * </pre>
+   *
+   * <code>METHOD_EXPORT_SPACE = 190;</code>
+   */
+  public static final int METHOD_EXPORT_SPACE_VALUE = 190;
+  /**
+   * <pre>
+   * ImportSpaceRequest -&gt; ImportSpaceReply. Reads such a zip into a new local space. Local: no network.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_SPACE = 191;</code>
+   */
+  public static final int METHOD_IMPORT_SPACE_VALUE = 191;
+  /**
+   * <pre>
+   * CreateShareRequest -&gt; CreateShareReply. Makes a share link: the content sealed under a new secret that only the
+   * returned URL's fragment carries (#173). Admins only. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_SHARE = 200;</code>
+   */
+  public static final int METHOD_CREATE_SHARE_VALUE = 200;
+  /**
+   * <pre>
+   * SharesRequest -&gt; SharesReply. A space's live share links (admins only). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SHARES = 201;</code>
+   */
+  public static final int METHOD_SHARES_VALUE = 201;
+  /**
+   * <pre>
+   * RevokeShareRequest -&gt; RevokeShareReply. Revokes a share link; its next open fails. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SHARE = 202;</code>
+   */
+  public static final int METHOD_REVOKE_SHARE_VALUE = 202;
+  /**
+   * <pre>
+   * ReadShareRequest -&gt; ReadShareReply. Opens a share link from its URL, as the browser reader does, and counts one
+   * open. Needs no account; needs the network.
+   * </pre>
+   *
+   * <code>METHOD_READ_SHARE = 203;</code>
+   */
+  public static final int METHOD_READ_SHARE_VALUE = 203;
+  /**
+   * <pre>
+   * SendEphemeralHttpRequest -&gt; SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+   * §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+   * </pre>
+   *
+   * <code>METHOD_SEND_EPHEMERAL_HTTP = 220;</code>
+   */
+  public static final int METHOD_SEND_EPHEMERAL_HTTP_VALUE = 220;
+  /**
+   * <pre>
+   * WatchRequest -&gt; WatchReply. This device shows an ephemeral channel (a map that is open), so the devices sending
+   * on it learn someone watches. Counted per call: each WATCH is ended by one UNWATCH. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCH = 221;</code>
+   */
+  public static final int METHOD_WATCH_VALUE = 221;
+  /**
+   * <pre>
+   * UnwatchRequest -&gt; UnwatchReply. Ends one WATCH of the channel; the last one stops watching. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNWATCH = 222;</code>
+   */
+  public static final int METHOD_UNWATCH_VALUE = 222;
+  /**
+   * <pre>
+   * WatchersRequest -&gt; WatchersReply. How many other devices watch a channel this device sends on. Local.
+   * </pre>
+   *
+   * <code>METHOD_WATCHERS = 223;</code>
+   */
+  public static final int METHOD_WATCHERS_VALUE = 223;
+  /**
+   * <pre>
+   * 83 to 86: account key rotation (#151).
+   * SaveRecoveryContactsRequest -&gt; SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
+   * OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_SAVE_RECOVERY_CONTACTS = 87;</code>
+   */
+  public static final int METHOD_SAVE_RECOVERY_CONTACTS_VALUE = 87;
+  /**
+   * <pre>
+   * RecoveryContactsRequest -&gt; RecoveryContactsReply. Needs the network, OpenRequest.account_root and api_url.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_CONTACTS = 88;</code>
+   */
+  public static final int METHOD_RECOVERY_CONTACTS_VALUE = 88;
+  /**
+   * <pre>
+   * DeleteRecoveryContactsRequest -&gt; DeleteRecoveryContactsReply. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_RECOVERY_CONTACTS = 89;</code>
+   */
+  public static final int METHOD_DELETE_RECOVERY_CONTACTS_VALUE = 89;
+  /**
+   * <pre>
+   * RecoveryAsksRequest -&gt; RecoveryAsksReply. Asks to this account as a recovery contact. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASKS = 90;</code>
+   */
+  public static final int METHOD_RECOVERY_ASKS_VALUE = 90;
+  /**
+   * <pre>
+   * RecoveryAskBeginRequest -&gt; RecoveryAskBeginReply. As a contact: waits for the asking device; the code to compare.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_BEGIN = 91;</code>
+   */
+  public static final int METHOD_RECOVERY_ASK_BEGIN_VALUE = 91;
+  /**
+   * <pre>
+   * RecoveryAskApproveRequest -&gt; RecoveryAskApproveReply. As a contact, after the owner read the same code.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_APPROVE = 92;</code>
+   */
+  public static final int METHOD_RECOVERY_ASK_APPROVE_VALUE = 92;
+  /**
+   * <pre>
+   * RecoveryAskDenyRequest -&gt; RecoveryAskDenyReply. As a contact.
+   * </pre>
+   *
+   * <code>METHOD_RECOVERY_ASK_DENY = 93;</code>
+   */
+  public static final int METHOD_RECOVERY_ASK_DENY_VALUE = 93;
+  /**
+   * <pre>
+   * ContactRecoveryStartRequest -&gt; ContactRecoveryStartReply. On a new device with no key. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_START = 94;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_START_VALUE = 94;
+  /**
+   * <pre>
+   * ContactRecoveryAskRequest -&gt; ContactRecoveryAskReply. Asks one contact for its share.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_ASK = 95;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_ASK_VALUE = 95;
+  /**
+   * <pre>
+   * ContactRecoveryCodeRequest -&gt; ContactRecoveryCodeReply. Waits for the contact; the code to read to it.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CODE = 96;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_CODE_VALUE = 96;
+  /**
+   * <pre>
+   * ContactRecoveryCollectRequest -&gt; ContactRecoveryCollectReply. Waits for the contact's approval.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_COLLECT = 97;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_COLLECT_VALUE = 97;
+  /**
+   * <pre>
+   * ContactRecoveryFinishRequest -&gt; RecoverReply. The account root key, from the threshold of shares.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_FINISH = 98;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_FINISH_VALUE = 98;
+  /**
+   * <pre>
+   * ContactRecoveryCancelRequest -&gt; ContactRecoveryCancelReply. Ends the asks still open.
+   * </pre>
+   *
+   * <code>METHOD_CONTACT_RECOVERY_CANCEL = 99;</code>
+   */
+  public static final int METHOD_CONTACT_RECOVERY_CANCEL_VALUE = 99;
+  /**
+   * <pre>
+   * AttachSpaceRequest -&gt; AttachSpaceReply. Puts a private space under a parent space, whose members become members
+   * of it. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ATTACH_SPACE = 230;</code>
+   */
+  public static final int METHOD_ATTACH_SPACE_VALUE = 230;
+  /**
+   * <pre>
+   * DetachSpaceRequest -&gt; DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+   * the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_DETACH_SPACE = 231;</code>
+   */
+  public static final int METHOD_DETACH_SPACE_VALUE = 231;
+  /**
+   * <pre>
+   * AskToJoinRequest -&gt; AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+   * network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_ASK_TO_JOIN = 232;</code>
+   */
+  public static final int METHOD_ASK_TO_JOIN_VALUE = 232;
+  /**
+   * <pre>
+   * ScheduleNotifyRequest -&gt; ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+   * (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+   * switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULE_NOTIFY = 260;</code>
+   */
+  public static final int METHOD_SCHEDULE_NOTIFY_VALUE = 260;
+  /**
+   * <pre>
+   * ExtendScheduledRequest -&gt; ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_EXTEND_SCHEDULED = 261;</code>
+   */
+  public static final int METHOD_EXTEND_SCHEDULED_VALUE = 261;
+  /**
+   * <pre>
+   * CancelScheduledRequest -&gt; CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_CANCEL_SCHEDULED = 262;</code>
+   */
+  public static final int METHOD_CANCEL_SCHEDULED_VALUE = 262;
+  /**
+   * <pre>
+   * ScheduledRequest -&gt; ScheduledReply. The account's armed scheduled notifications. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_SCHEDULED = 263;</code>
+   */
+  public static final int METHOD_SCHEDULED_VALUE = 263;
+  /**
+   * <pre>
+   * LeftSpacesRequest -&gt; LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LEFT_SPACES = 280;</code>
+   */
+  public static final int METHOD_LEFT_SPACES_VALUE = 280;
+  /**
+   * <pre>
+   * DismissLeftSpacesRequest -&gt; DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LEFT_SPACES = 281;</code>
+   */
+  public static final int METHOD_DISMISS_LEFT_SPACES_VALUE = 281;
+  /**
+   * <pre>
+   * SetPushTargetRequest -&gt; SetPushTargetReply. Registers, or updates, where notifications reach this device (#180).
+   * Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_SET_PUSH_TARGET = 290;</code>
+   */
+  public static final int METHOD_SET_PUSH_TARGET_VALUE = 290;
+  /**
+   * <pre>
+   * RemovePushTargetRequest -&gt; RemovePushTargetReply. Removes one of this device's push targets. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REMOVE_PUSH_TARGET = 291;</code>
+   */
+  public static final int METHOD_REMOVE_PUSH_TARGET_VALUE = 291;
+  /**
+   * <pre>
+   * PushTargetsRequest -&gt; PushTargetsReply. This device's push targets, without their tokens. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_PUSH_TARGETS = 292;</code>
+   */
+  public static final int METHOD_PUSH_TARGETS_VALUE = 292;
+  /**
+   * <pre>
+   * NotifyRequest -&gt; NotifyReply. Notifies members of a space now; the payload is sealed on this device in a private
+   * space. Needs the network and OpenRequest.api_url.
+   * </pre>
+   *
+   * <code>METHOD_NOTIFY = 293;</code>
+   */
+  public static final int METHOD_NOTIFY_VALUE = 293;
+  /**
+   * <pre>
+   * NoticeBundleRequest -&gt; NoticeBundleReply. What a notification extension needs to open pushes for some spaces
+   * (METHOD_OPEN_PUSH with a bundle), and nothing else of them. Local.
+   * </pre>
+   *
+   * <code>METHOD_NOTICE_BUNDLE = 294;</code>
+   */
+  public static final int METHOD_NOTICE_BUNDLE_VALUE = 294;
+  /**
+   * <pre>
+   * OpenPushRequest -&gt; OpenPushReply. Opens a push that arrived, with this device's keys or with a bundle from
+   * METHOD_NOTICE_BUNDLE. Local: no network; with a bundle, the database isn't read either.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_PUSH = 295;</code>
+   */
+  public static final int METHOD_OPEN_PUSH_VALUE = 295;
+  /**
+   * <pre>
+   * AddLiveShareRequest -&gt; AddLiveShareReply. Seals copies of what this device sends on a share link's live channel
+   * for the link's holders from now on (another device made the link; #173). Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_ADD_LIVE_SHARE = 300;</code>
+   */
+  public static final int METHOD_ADD_LIVE_SHARE_VALUE = 300;
+  /**
+   * <pre>
+   * LiveSharesRequest -&gt; LiveSharesReply. The share links this device seals live copies for, without their secrets.
+   * Local.
+   * </pre>
+   *
+   * <code>METHOD_LIVE_SHARES = 301;</code>
+   */
+  public static final int METHOD_LIVE_SHARES_VALUE = 301;
+  /**
+   * <pre>
+   * DropLiveShareRequest -&gt; DropLiveShareReply. Stops sealing live copies for a share link on this device (the link
+   * stays). Local.
+   * </pre>
+   *
+   * <code>METHOD_DROP_LIVE_SHARE = 302;</code>
+   */
+  public static final int METHOD_DROP_LIVE_SHARE_VALUE = 302;
+  /**
+   * <pre>
+   * SupportRequestsRequest -&gt; SupportRequestsReply. Support operators' requests to act for this account (#191),
+   * newest first, pending and past. Needs the network and the person's own sign-in.
+   * </pre>
+   *
+   * <code>METHOD_SUPPORT_REQUESTS = 320;</code>
+   */
+  public static final int METHOD_SUPPORT_REQUESTS_VALUE = 320;
+  /**
+   * <pre>
+   * ApproveSupportRequest -&gt; ApproveSupportReply. Approves a pending support request: its operator may act for this
+   * account, read-only unless it said otherwise, until it ends. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_APPROVE_SUPPORT = 321;</code>
+   */
+  public static final int METHOD_APPROVE_SUPPORT_VALUE = 321;
+  /**
+   * <pre>
+   * DenySupportRequest -&gt; DenySupportReply. Turns a pending support request down. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_DENY_SUPPORT = 322;</code>
+   */
+  public static final int METHOD_DENY_SUPPORT_VALUE = 322;
+  /**
+   * <pre>
+   * RevokeSupportRequest -&gt; RevokeSupportReply. Ends a pending or active support request: its access is refused at
+   * once. Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_REVOKE_SUPPORT = 323;</code>
+   */
+  public static final int METHOD_REVOKE_SUPPORT_VALUE = 323;
+  /**
+   * <pre>
+   * LeaveWithRequest -&gt; LeaveWithReply. Moves the records this account created in a space to another space, then
+   * leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
+   * </pre>
+   *
+   * <code>METHOD_LEAVE_WITH = 330;</code>
+   */
+  public static final int METHOD_LEAVE_WITH_VALUE = 330;
+  /**
+   * <pre>
+   * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+   * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+   * </pre>
+   *
+   * <code>METHOD_SEARCH = 350;</code>
+   */
+  public static final int METHOD_SEARCH_VALUE = 350;
 
 
   @java.lang.Override
@@ -1520,10 +2364,59 @@ public enum Method
       case 80: return METHOD_RECOVER_WITH_PASSKEY;
       case 81: return METHOD_PASSKEY_PRF_INPUT;
       case 82: return METHOD_PASSKEY_REF;
-      case 98: return METHOD_PIN;
-      case 99: return METHOD_UNPIN;
-      case 100: return METHOD_PINNED;
-      case 101: return METHOD_OFFLOAD;
+      case 83: return METHOD_ROTATE_ACCOUNT;
+      case 84: return METHOD_ADOPT_ACCOUNT_CHANGE;
+      case 85: return METHOD_IDENTITY_CHANGES;
+      case 86: return METHOD_RESET_ACCOUNT;
+      case 160: return METHOD_OPEN_PRIVATE_SPACE;
+      case 161: return METHOD_PRIVATE_STATE;
+      case 190: return METHOD_EXPORT_SPACE;
+      case 191: return METHOD_IMPORT_SPACE;
+      case 200: return METHOD_CREATE_SHARE;
+      case 201: return METHOD_SHARES;
+      case 202: return METHOD_REVOKE_SHARE;
+      case 203: return METHOD_READ_SHARE;
+      case 220: return METHOD_SEND_EPHEMERAL_HTTP;
+      case 221: return METHOD_WATCH;
+      case 222: return METHOD_UNWATCH;
+      case 223: return METHOD_WATCHERS;
+      case 87: return METHOD_SAVE_RECOVERY_CONTACTS;
+      case 88: return METHOD_RECOVERY_CONTACTS;
+      case 89: return METHOD_DELETE_RECOVERY_CONTACTS;
+      case 90: return METHOD_RECOVERY_ASKS;
+      case 91: return METHOD_RECOVERY_ASK_BEGIN;
+      case 92: return METHOD_RECOVERY_ASK_APPROVE;
+      case 93: return METHOD_RECOVERY_ASK_DENY;
+      case 94: return METHOD_CONTACT_RECOVERY_START;
+      case 95: return METHOD_CONTACT_RECOVERY_ASK;
+      case 96: return METHOD_CONTACT_RECOVERY_CODE;
+      case 97: return METHOD_CONTACT_RECOVERY_COLLECT;
+      case 98: return METHOD_CONTACT_RECOVERY_FINISH;
+      case 99: return METHOD_CONTACT_RECOVERY_CANCEL;
+      case 230: return METHOD_ATTACH_SPACE;
+      case 231: return METHOD_DETACH_SPACE;
+      case 232: return METHOD_ASK_TO_JOIN;
+      case 260: return METHOD_SCHEDULE_NOTIFY;
+      case 261: return METHOD_EXTEND_SCHEDULED;
+      case 262: return METHOD_CANCEL_SCHEDULED;
+      case 263: return METHOD_SCHEDULED;
+      case 280: return METHOD_LEFT_SPACES;
+      case 281: return METHOD_DISMISS_LEFT_SPACES;
+      case 290: return METHOD_SET_PUSH_TARGET;
+      case 291: return METHOD_REMOVE_PUSH_TARGET;
+      case 292: return METHOD_PUSH_TARGETS;
+      case 293: return METHOD_NOTIFY;
+      case 294: return METHOD_NOTICE_BUNDLE;
+      case 295: return METHOD_OPEN_PUSH;
+      case 300: return METHOD_ADD_LIVE_SHARE;
+      case 301: return METHOD_LIVE_SHARES;
+      case 302: return METHOD_DROP_LIVE_SHARE;
+      case 320: return METHOD_SUPPORT_REQUESTS;
+      case 321: return METHOD_APPROVE_SUPPORT;
+      case 322: return METHOD_DENY_SUPPORT;
+      case 323: return METHOD_REVOKE_SUPPORT;
+      case 330: return METHOD_LEAVE_WITH;
+      case 350: return METHOD_SEARCH;
       default: return null;
     }
   }

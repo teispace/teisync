@@ -16,12 +16,13 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::{BlobStore, BlobStoreError, Presigned, check_key, now_ms};
+use crate::{BlobStore, BlobStoreError, ObjectStream, Presigned, PutLimits, check_key, now_ms};
 
 /// The route [`fs_routes`] serves; presigned URLs point here.
 const ROUTE: &str = "/v1/fs";
 
-/// A directory of objects. URLs are `{base_url}/v1/fs/{key}?m=…&e=…&n=…&s=…`, signed with a server secret.
+/// A directory of objects. URLs are `{base_url}/v1/fs/{key}?m=…&e=…&n=…[&t=…]&s=…`, signed with a server secret;
+/// an upload URL holds the most bytes (`n`) and, when it names one, the `Content-Type` the upload must carry (`t`).
 pub struct FsBlobStore {
     root: PathBuf,
     base_url: String,
@@ -45,6 +46,9 @@ pub(crate) struct Sig {
     e: u64,
     /// Most bytes (PUT) or 0.
     n: u64,
+    /// The `Content-Type` a PUT must carry, when signed.
+    #[serde(default)]
+    t: Option<String>,
     /// Hex HMAC.
     s: String,
 }
@@ -55,25 +59,42 @@ impl FsBlobStore {
         Self { root: root.into(), base_url: base_url.into().trim_end_matches('/').to_owned(), secret }
     }
 
-    fn mac(&self, method: &str, key: &str, exp: u64, size: u64) -> Hmac<Sha256> {
+    fn mac(&self, method: &str, key: &str, exp: u64, size: u64, ty: Option<&str>) -> Hmac<Sha256> {
         // A 32-byte key always fits HMAC-SHA256.
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.secret).unwrap_or_else(|_| unreachable!());
         mac.update(format!("teisync/v1/fs\n{method}\n{key}\n{exp}\n{size}").as_bytes());
+        if let Some(ty) = ty {
+            // A line of its own, so a URL without a type signs as it always did.
+            mac.update(format!("\n{ty}").as_bytes());
+        }
         mac
     }
 
-    fn sign(&self, method: &'static str, key: &str, size: u64, ttl: Duration) -> Result<Presigned, BlobStoreError> {
+    fn sign(
+        &self,
+        method: &'static str,
+        key: &str,
+        limits: PutLimits<'_>,
+        ttl: Duration,
+    ) -> Result<Presigned, BlobStoreError> {
         check_key(key)?;
-        let exp = now_ms() + ttl.as_millis() as u64;
-        let sig = self.mac(method, key, exp, size).finalize().into_bytes().iter().fold(String::new(), |mut out, b| {
-            use std::fmt::Write;
-            let _ = write!(out, "{b:02x}");
-            out
-        });
+        let ty = limits.content_type;
+        if ty.is_some_and(|t| t.is_empty() || t.len() > 255 || !t.bytes().all(|b| b == b' ' || b.is_ascii_graphic())) {
+            return Err(BlobStoreError::BadContentType);
+        }
+        let (size, exp) = (limits.max_bytes, now_ms() + ttl.as_millis() as u64);
+        let sig =
+            self.mac(method, key, exp, size, ty).finalize().into_bytes().iter().fold(String::new(), |mut out, b| {
+                use std::fmt::Write;
+                let _ = write!(out, "{b:02x}");
+                out
+            });
+        let t = ty.map(|t| format!("&t={}", pct(t))).unwrap_or_default();
         Ok(Presigned {
             method,
-            url: format!("{}{ROUTE}/{key}?m={method}&e={exp}&n={size}&s={sig}", self.base_url),
-            headers: Vec::new(),
+            url: format!("{}{ROUTE}/{key}?m={method}&e={exp}&n={size}{t}&s={sig}", self.base_url),
+            headers: ty.map(|t| vec![("content-type".to_owned(), t.to_owned())]).unwrap_or_default(),
+            fields: Vec::new(),
             expires_at_ms: exp,
         })
     }
@@ -83,12 +104,25 @@ impl FsBlobStore {
         q.m == method
             && q.e >= now_ms()
             && check_key(key).is_ok()
-            && self.mac(method, key, q.e, q.n).verify_slice(&sig).is_ok()
+            && self.mac(method, key, q.e, q.n, q.t.as_deref()).verify_slice(&sig).is_ok()
     }
 
     fn path(&self, key: &str) -> PathBuf {
         self.root.join(key)
     }
+}
+
+/// Percent-encodes all but RFC 3986 unreserved characters, for a query value.
+fn pct(s: &str) -> String {
+    use std::fmt::Write;
+    s.bytes().fold(String::with_capacity(s.len()), |mut out, b| {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+        out
+    })
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -106,14 +140,25 @@ impl BlobStore for FsBlobStore {
     fn presign_put(
         &self,
         key: &str,
-        size: u64,
+        limits: PutLimits<'_>,
         ttl: Duration,
     ) -> impl Future<Output = Result<Presigned, BlobStoreError>> + Send {
-        std::future::ready(self.sign("PUT", key, size, ttl))
+        std::future::ready(self.sign("PUT", key, limits, ttl))
     }
 
     fn presign_get(&self, key: &str, ttl: Duration) -> impl Future<Output = Result<Presigned, BlobStoreError>> + Send {
-        std::future::ready(self.sign("GET", key, 0, ttl))
+        std::future::ready(self.sign("GET", key, PutLimits::bytes(0), ttl))
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<ObjectStream>, BlobStoreError> {
+        check_key(key)?;
+        let file = match tokio::fs::File::open(self.path(key)).await {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io(&e)),
+        };
+        let len = file.metadata().await.map_err(|e| io(&e))?.len();
+        Ok(Some(pieces(file, len).map(|r| r.map(bytes::Bytes::from).map_err(|e| io(&e))).boxed()))
     }
 
     async fn head(&self, key: &str) -> Result<Option<u64>, BlobStoreError> {
@@ -159,6 +204,28 @@ impl BlobStore for FsBlobStore {
     }
 }
 
+/// `left` bytes of `file` from where it stands, a piece at a time: an object of any size costs one piece of memory,
+/// and a slow reader holds no more.
+fn pieces(
+    file: tokio::fs::File,
+    left: u64,
+) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static {
+    futures_util::stream::unfold((file, left), |(mut file, left)| async move {
+        if left == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; DOWNLOAD_PIECE.min(usize::try_from(left).unwrap_or(DOWNLOAD_PIECE))];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(buf), (file, left - n as u64)))
+            }
+            Err(e) => Some((Err(e), (file, 0))),
+        }
+    })
+}
+
 /// The routes the store's URLs point at: `GET` and `PUT /v1/fs/{key}`.
 pub fn fs_routes(store: Arc<FsBlobStore>) -> Router {
     Router::new().route(&format!("{ROUTE}/{{*key}}"), get(download).put(upload)).with_state(store)
@@ -194,22 +261,7 @@ async fn download(
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    // Streamed a piece at a time: an object of any size costs one piece of memory, and a slow reader holds no more.
-    let pieces = futures_util::stream::unfold((file, end - start), |(mut file, left)| async move {
-        if left == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; DOWNLOAD_PIECE.min(usize::try_from(left).unwrap_or(DOWNLOAD_PIECE))];
-        match file.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok(buf), (file, left - n as u64)))
-            }
-            Err(e) => Some((Err(e), (file, 0))),
-        }
-    });
-    let body = Body::from_stream(pieces);
+    let body = Body::from_stream(pieces(file, end - start));
     let mut res = ([(header::CONTENT_LENGTH, end - start)], body).into_response();
     res.headers_mut().insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
     if range.is_some() {
@@ -244,10 +296,23 @@ async fn upload(
     State(st): State<Arc<FsBlobStore>>,
     Path(key): Path<String>,
     Query(q): Query<Sig>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
     if !st.verify("PUT", &key, &q) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    // The URL names the type the upload may have, as an S3 POST policy's `Content-Type` condition does.
+    if let Some(want) = &q.t {
+        let sent = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !sent.eq_ignore_ascii_case(want) {
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        }
+    }
+    // Refused before a byte is read when the length says it is too large.
+    let len = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if len.is_some_and(|n| n > q.n) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     match save(&st, &key, q.n, body).await {
         Ok(()) => StatusCode::OK.into_response(),

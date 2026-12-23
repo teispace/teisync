@@ -8,6 +8,7 @@
 //! start with [`TAG`], so the two never mix up.
 
 use bytes::Bytes;
+use teisync_bus::{BusEvent, Delivery};
 use teisync_foundation::{AccountId, DeviceId, SpaceId};
 
 /// The first byte of every signal.
@@ -16,20 +17,27 @@ const JOINED: u8 = 1;
 const LEFT: u8 = 2;
 const DEVICE_REMOVED: u8 = 3;
 const ACCOUNT_ERASED: u8 = 4;
+const GRANTS: u8 = 5;
+const REAUTH: u8 = 6;
 const LEN: usize = 2 + 16;
 
 /// What changed for an account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Signal {
-    /// The account is an active member of the space now: its connections follow the space.
+    /// The account's membership of the space, or the space's parent, changed and it may be in: its connections follow
+    /// exactly the spaces it is in now.
     Joined(SpaceId),
     /// The account is no longer an active member (removed, left, invited again): its connections stop following
-    /// the space at once.
+    /// the space at once, and then follow exactly the spaces it is in.
     Left(SpaceId),
     /// The device was removed: its connections close.
     DeviceRemoved(DeviceId),
     /// The account was erased: all its connections close.
     AccountErased(AccountId),
+    /// Something about the space changed for its members (its status): devices get their list of spaces again.
+    Regranted(SpaceId),
+    /// The device's credential was revoked or rotated (an API key, #191): its connections close and sign in again.
+    Reauthenticate(DeviceId),
 }
 
 impl Signal {
@@ -40,6 +48,8 @@ impl Signal {
             Self::Left(s) => (LEFT, *s.as_bytes()),
             Self::DeviceRemoved(d) => (DEVICE_REMOVED, *d.as_bytes()),
             Self::AccountErased(a) => (ACCOUNT_ERASED, *a.as_bytes()),
+            Self::Regranted(s) => (GRANTS, *s.as_bytes()),
+            Self::Reauthenticate(d) => (REAUTH, *d.as_bytes()),
         };
         let mut out = Vec::with_capacity(LEN);
         out.extend_from_slice(&[TAG, kind]);
@@ -56,6 +66,8 @@ impl Signal {
             LEFT => Some(Self::Left(SpaceId::from_bytes(id))),
             DEVICE_REMOVED => Some(Self::DeviceRemoved(DeviceId::from_bytes(id))),
             ACCOUNT_ERASED => Some(Self::AccountErased(AccountId::from_bytes(id))),
+            GRANTS => Some(Self::Regranted(SpaceId::from_bytes(id))),
+            REAUTH => Some(Self::Reauthenticate(DeviceId::from_bytes(id))),
             _ => None,
         }
     }
@@ -63,6 +75,17 @@ impl Signal {
     /// Whether the payload is a signal at all (known or not), so it is never sent to a device as a frame.
     pub(crate) fn is_signal(b: &[u8]) -> bool {
         b.first() == Some(&TAG)
+    }
+}
+
+/// Whether a delivery on the account's topic may have changed what its devices know of its spaces: which there are,
+/// the account's role, or a space's status. A lost event counts.
+pub(crate) fn changes_grants(d: &Delivery) -> bool {
+    match d {
+        Delivery::Event(BusEvent { payload: Some(p), .. }) => {
+            matches!(Signal::decode(p), Some(Signal::Joined(_) | Signal::Left(_) | Signal::Regranted(_)))
+        }
+        _ => true,
     }
 }
 
@@ -75,7 +98,14 @@ mod tests {
     fn signals_round_trip_and_frames_are_not_signals() {
         let (s, d) = (SpaceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
         let a = AccountId::from_bytes([5; 16]);
-        for sig in [Signal::Joined(s), Signal::Left(s), Signal::DeviceRemoved(d), Signal::AccountErased(a)] {
+        for sig in [
+            Signal::Joined(s),
+            Signal::Left(s),
+            Signal::DeviceRemoved(d),
+            Signal::AccountErased(a),
+            Signal::Regranted(s),
+            Signal::Reauthenticate(d),
+        ] {
             let b = sig.encode();
             assert_eq!(b.len(), LEN);
             assert!(Signal::is_signal(&b));

@@ -1,0 +1,35 @@
+# Full-text search fields come and go freely: devices rebuild their index when they open with the new schema. A
+# renamed field in the list doesn't change it.
+=== old
+version = 1
+[collections.note]
+id = 1
+fields = { title = { tag = 1, type = "text" }, body = { tag = 2, type = "text" }, tags = { tag = 3, type = "set<text>" } }
+fts = ["title"]
+[collections.task]
+id = 2
+fields = { name = { tag = 1, type = "text" } }
+fts = ["name"]
+=== new
+version = 2
+[collections.note]
+id = 1
+fields = { title = { tag = 1, type = "text" }, body = { tag = 2, type = "text" }, tags = { tag = 3, type = "set<text>" } }
+fts = ["title", "body", "tags"]
+[collections.task]
+id = 2
+fields = { label = { tag = 1, type = "text", aliases = ["name"] } }
+fts = ["label"]
+=== report
+schema 1 -> 2: 0 breaking, 1 needing care, 1 compatible
+
+needs care [field_renamed] task.label: renamed from `name` (tag 1), which stays an alias
+  Backends and device writes may still use the old name, devices rename its column when they open, and generated code keeps deprecated accessors under it. What the server sends out names it by the new name from the deploy on: events, the read API and exports.
+
+compatible [fts_changed] collection note: fts [title] -> [title, body, tags]
+  Each device rebuilds the collection's search index from the records it holds when it first opens with the new schema.
+
+rollout:
+1. (before) Update the backends that read `task.name` from events, the read API or exports to take `label` as well.
+2. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+3. (after) Release the apps built with the new schema.
