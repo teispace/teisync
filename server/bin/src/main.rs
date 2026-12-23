@@ -34,6 +34,7 @@ mod scheduled;
 mod share_sweep;
 mod storage_size;
 mod support;
+mod window_provider;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -433,9 +434,10 @@ async fn serve<S: SyncStore, B: Bus>(
     let core = config.core()?;
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
-    let due = ledger::due_with(&*store, config.files.is_some()).await?; // before any task writes (ledger.rs)
-    let feeds = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
-    let server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
+    let (feeds, due) = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
+    let provider = window_provider::WebhookProvider::from_config(&config, schema.as_ref())?;
+    let mut server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
+    server = provider.into_iter().fold(server, Server::with_window_provider);
     let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);
     if let Some(n) = &config.notify {
@@ -497,7 +499,6 @@ async fn serve<S: SyncStore, B: Bus>(
         }
         None => info!("files API off (no [files])"),
     }
-    // The deletion ledger: applied again after a restore, before serving, then written on (design §6.5).
     ledger::at_start(&store, &gw, issuers.clone(), (blob_store.as_ref(), due), &clock).await?;
     if let Some(a) = admin_state(&config, store, gw.clone(), issuers, blob_store)? {
         app = app.merge(admin::routes(Arc::new(a)));

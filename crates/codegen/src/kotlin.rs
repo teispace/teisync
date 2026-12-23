@@ -126,18 +126,20 @@ fn field_ops(f: &Field, upper: &str, attr: &str, out: &mut String) {
                 format!("TeisyncOps.setRemove(COLLECTION, id, \"{name}\", {e})"),
             );
         }
-        Writes::Map => {
+        Writes::Map { del } => {
             let (t, e) = (ty(&elem), encode(&elem, "value", 0));
             op(
                 format!("Puts [key] in `{name}`."),
                 format!("put{upper}({id}, key: String, value: {t})"),
                 format!("TeisyncOps.put(COLLECTION, id, \"{name}\", key, {e})"),
             );
-            op(
-                format!("Deletes [key] from `{name}`."),
-                format!("del{upper}({id}, key: String)"),
-                format!("TeisyncOps.del(COLLECTION, id, \"{name}\", key)"),
-            );
+            if del {
+                op(
+                    format!("Deletes [key] from `{name}`."),
+                    format!("del{upper}({id}, key: String)"),
+                    format!("TeisyncOps.del(COLLECTION, id, \"{name}\", key)"),
+                );
+            }
         }
     }
 }

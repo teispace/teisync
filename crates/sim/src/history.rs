@@ -7,7 +7,7 @@
 //! `teisync_merge`: the highest stamp for `lww` (the first write when one change writes a field twice), the lowest
 //! for `immutable`, the largest value for `max`, the sum of every contribution for `counter`, an observed-remove set
 //! from the removes' observed adds, the highest stamp per key for `map` (the last write within a change) and for kv
-//! entries (the first), the delete register, and who created and last wrote each record. Then:
+//! entries (the first), the largest (smallest) integer per key for `map<max>` (`map<min>`), the delete register, and who created and last wrote each record. Then:
 //!
 //! - **no accepted write lost, no phantom value:** the converged state equals that model, field by field, so a write
 //!   the server acknowledged that went missing, one counted twice, or a value nobody wrote all show up;
@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
 use teisync_merge::{ChangeSet, DeletePolicy, FieldState, KvEntry, MergeKind, Op, Record};
-use teisync_schema::Schema;
+use teisync_schema::{Schema, merge_name};
 
 type R<T> = Result<T, String>;
 
@@ -192,6 +192,31 @@ impl History {
                         }
                     }
                 }
+                (kind @ (MergeKind::MapMax | MergeKind::MapMin), FieldState::Map(a), FieldState::Map(b)) => {
+                    // A key's value only moves one way; its stamp may go back (a larger, older write).
+                    for (key, (_, va)) in a {
+                        let (old, new) =
+                            (va.as_ref().and_then(int), b.get(key).and_then(|(_, v)| v.as_ref()).and_then(int));
+                        let back = match (old, new) {
+                            (Some(was), Some(now)) => {
+                                if kind == MergeKind::MapMax {
+                                    now < was
+                                } else {
+                                    now > was
+                                }
+                            }
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if back {
+                            return Err(format!(
+                                "{} field {} key {key:?} went from {old:?} to {new:?}",
+                                merge_name(kind),
+                                tag.0
+                            ));
+                        }
+                    }
+                }
                 (_, FieldState::Map(a), FieldState::Map(b)) => {
                     for (k, (sa, _)) in a {
                         match b.get(k) {
@@ -339,7 +364,12 @@ impl History {
                 edit(w);
             }
             Op::Put { tag, key, value, .. } => {
-                map_merge(w.maps.entry(*tag).or_default(), key, stamp, Some(value.clone()));
+                match self.kind(coll, *tag) {
+                    k @ (MergeKind::MapMax | MergeKind::MapMin) => {
+                        extreme_merge(w.maps.entry(*tag).or_default(), k == MergeKind::MapMax, key, stamp, value);
+                    }
+                    _ => map_merge(w.maps.entry(*tag).or_default(), key, stamp, Some(value.clone())),
+                }
                 edit(w);
             }
             Op::Del { tag, key, .. } => {
@@ -370,11 +400,15 @@ impl History {
                     }
                 }
             }
-            MergeKind::Map => {
+            kind @ (MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin) => {
                 if let Value::Map(kv) = value {
                     let m = w.maps.entry(tag).or_default();
                     for (k, v) in kv {
-                        map_merge(m, k, stamp, Some(v.clone()));
+                        if kind == MergeKind::Map {
+                            map_merge(m, k, stamp, Some(v.clone()));
+                        } else {
+                            extreme_merge(m, kind == MergeKind::MapMax, k, stamp, v);
+                        }
                     }
                 }
             }
@@ -481,7 +515,7 @@ impl History {
                         _ => false,
                     }
                 }
-                MergeKind::Map => match (have, w.maps.get(&tag)) {
+                MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin => match (have, w.maps.get(&tag)) {
                     (Some(FieldState::Map(m)), Some(want)) => m == want,
                     (Some(FieldState::Map(m)), None) => m.is_empty(),
                     (None, want) => want.is_none_or(BTreeMap::is_empty),
@@ -527,7 +561,7 @@ impl History {
             MergeKind::Counter => format!("a sum of {:?}", w.counters.get(&tag)),
             MergeKind::Max | MergeKind::Min => format!("{:?}", w.extremes.get(&tag)),
             MergeKind::Set => format!("{:?}", w.sets.get(&tag)),
-            MergeKind::Map => format!("{:?}", w.maps.get(&tag)),
+            MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin => format!("{:?}", w.maps.get(&tag)),
             _ => format!("{:?}", w.registers.get(&tag)),
         }
     }
@@ -551,6 +585,18 @@ fn map_merge(m: &mut BTreeMap<String, (Stamp, Option<Value>)>, key: &str, stamp:
         _ => {
             m.insert(key.to_owned(), (stamp, value));
         }
+    }
+}
+
+/// A `map<max>` (`map<min>`) key, over integers: the largest (smallest) value wins, an equal one at the higher stamp.
+fn extreme_merge(m: &mut BTreeMap<String, (Stamp, Option<Value>)>, max: bool, key: &str, stamp: Stamp, value: &Value) {
+    let Some(v) = int(value) else { return };
+    let wins = match m.get(key).and_then(|(s, cur)| Some((*s, int(cur.as_ref()?)?))) {
+        None => true,
+        Some((s, cur)) => (if max { v.cmp(&cur) } else { cur.cmp(&v) }).then(stamp.cmp(&s)).is_gt(),
+    };
+    if wins {
+        m.insert(key.to_owned(), (stamp, Some(value.clone())));
     }
 }
 

@@ -102,7 +102,7 @@ fn standard_key(secret: &str) -> Vec<u8> {
 
 /// The Standard Webhooks signature header's value: `v1,<base64 HMAC-SHA256 of "<id>.<t>.<body>">` for each
 /// secret, space-separated, in order.
-fn standard_sign(secrets: &[&str], id: &str, t: u64, body: &[u8]) -> String {
+pub(crate) fn standard_sign(secrets: &[&str], id: &str, t: u64, body: &[u8]) -> String {
     use base64::Engine;
     let one = |secret: &str| {
         let key = standard_key(secret);
@@ -191,18 +191,21 @@ pub(crate) async fn load<S: SyncStore>(store: &S, events: &Events) -> Result<Vec
 }
 
 /// Registers the configured feeds, loads every feed into the core and starts the worker.
+/// With the deletion ledger on, also the ledger replay a restore calls for, read before the worker can purge
+/// anything (`ledger::due`).
 pub(crate) async fn start<S: SyncStore>(
     store: &Arc<S>,
     config: &EventsConfig,
     ledger: bool,
     clock: &Arc<dyn Clock>,
-) -> Result<Arc<Events>, BoxError> {
+) -> Result<(Arc<Events>, Option<crate::ledger::Due>), BoxError> {
+    let due = crate::ledger::due_with(&**store, ledger).await?;
     let events = open(store, config, ledger, clock).await?;
     if !events.is_empty() {
         info!(feeds = events.feeds().len(), "event feeds on");
     }
     Worker::spawn(store.clone(), events.clone(), clock.clone(), config.into())?;
-    Ok(events)
+    Ok((events, due))
 }
 
 /// The feeds, registered and loaded, with no worker delivering them (a maintenance command writes events to the

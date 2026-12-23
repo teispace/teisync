@@ -41,6 +41,7 @@ mod materialise;
 mod membership;
 pub mod notify;
 mod policy;
+mod provider;
 mod read;
 mod record_limits;
 use policy::Policies;
@@ -86,6 +87,9 @@ pub use limits::{
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use membership::{Asked, EXPIRED};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};
+pub use provider::{
+    MAX_PROVIDER_CURSOR, MAX_PROVIDER_IDS, PROVIDED_VERSION, Provided, ProvidedWindow, WindowAsk, WindowProvider,
+};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
@@ -248,6 +252,8 @@ pub struct Server<S> {
     heard: Arc<heard::Heard>,
     /// Private spaces' rules policies as this node read them (design §7.3).
     policy_cache: Arc<policy::PolicyCache>,
+    /// Ranks the streams the app's backend didn't publish a window of (design §6.4).
+    window_provider: Option<Arc<dyn WindowProvider>>,
     /// Pushes waiting for their space's write lock, to commit together (design §4.5).
     lanes: Arc<group::Lanes>,
 }
@@ -325,8 +331,17 @@ impl<S: SyncStore> Server<S> {
             field_keys: None,
             heard: Arc::default(),
             policy_cache: Arc::default(),
+            window_provider: None,
             lanes: Arc::default(),
         }
+    }
+
+    /// Sets the window provider (design §6.4): it ranks a stream for a subscriber when the app's backend published
+    /// no window of it for them.
+    #[must_use]
+    pub fn with_window_provider(mut self, provider: Arc<dyn WindowProvider>) -> Self {
+        self.window_provider = Some(provider);
+        self
     }
 
     /// Sets the event feeds (design §8.4): every write then emits its events to the outbox in its transaction.
@@ -642,8 +657,8 @@ impl<S: SyncStore> Server<S> {
         Ok(self.store.window_put(tenant, stream, key, space, ids, now).await?)
     }
 
-    /// Answers a subscription with its window: the `key` parameter's window, else the account's, else everyone's.
-    /// Records the device holds in that exact version ([`Have`]) are named but not sent. The window carries the
+    /// Answers a subscription with its window: the `key` parameter's window, else the account's, else everyone's,
+    /// else the window provider's when one ranks the stream. Records the device holds in that exact version ([`Have`]) are named but not sent. The window carries the
     /// sum of every listed record's fingerprint, so a device that was wrongly skipped (a filter's false positive)
     /// notices. Also returns those fingerprints: what the device holds once it takes the window.
     pub async fn subscribe(
@@ -654,6 +669,32 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
         have: &Have,
     ) -> Result<(Incoming, Vec<u64>), CoreError> {
+        if let Some(published) = self.published_window(session, id, stream, params, have).await? {
+            return Ok(published);
+        }
+        if let Some(p) = self.window_provider.as_deref().filter(|p| p.ranks(stream)) {
+            return self.provided_window(p, session, id, stream, params, have).await;
+        }
+        let missing = Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
+        Ok((missing, Vec::new()))
+    }
+
+    /// Whether the window provider ranks `stream`: subscribing to it may wait for the app's backend.
+    pub fn provides(&self, stream: &str) -> bool {
+        self.window_provider.as_deref().is_some_and(|p| p.ranks(stream))
+    }
+
+    /// [`Server::subscribe`] with published windows only, never asking the provider: `None` when none applies. For
+    /// sending a window again after a publish or a membership change, which shouldn't call the app's backend once
+    /// per connection.
+    pub async fn published_window(
+        &self,
+        session: &Session,
+        id: u64,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+        have: &Have,
+    ) -> Result<Option<(Incoming, Vec<u64>)>, CoreError> {
         let mut keys = Vec::with_capacity(3);
         if let Some(Value::Text(k)) = params.get("key") {
             keys.push(k.clone());
@@ -667,23 +708,85 @@ impl<S: SyncStore> Server<S> {
                 break;
             }
         }
-        let Some(w) = found else {
-            let missing =
-                Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
-            return Ok((missing, Vec::new()));
-        };
+        let Some(w) = found else { return Ok(None) };
         let (listed_ids, next_cursor) = match window_page(&w.ids, w.version, params) {
             Ok(page) => page,
-            Err((kind, message)) => return Ok((Incoming::StreamError { id, kind, message }, Vec::new())),
+            Err((kind, message)) => return Ok(Some((Incoming::StreamError { id, kind, message }, Vec::new()))),
         };
-        let rows = self.store.records(session.tenant, w.space, listed_ids).await?;
+        self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await.map(Some)
+    }
+
+    /// A window the provider ranks (design §6.4): asked with the subscription's parameters and page, checked, and
+    /// delivered like a published one.
+    async fn provided_window(
+        &self,
+        p: &dyn WindowProvider,
+        session: &Session,
+        id: u64,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+        have: &Have,
+    ) -> Result<(Incoming, Vec<u64>), CoreError> {
+        let refuse = |kind, message: String| Ok((Incoming::StreamError { id, kind, message }, Vec::new()));
+        let max = teisync_client::MAX_PAGE;
+        let limit = match params.get(teisync_client::LIMIT_PARAM) {
+            None => None,
+            Some(Value::I64(n)) if (1..=i64::from(max)).contains(n) => u32::try_from(*n).ok(),
+            Some(_) => return refuse(ErrorKind::Invalid, format!("`@limit` is a number from 1 to {max}")),
+        };
+        let cursor = match params.get(teisync_client::CURSOR_PARAM) {
+            None => None,
+            Some(Value::Bytes(b)) if b.len() <= MAX_PROVIDER_CURSOR => Some(b.as_slice()),
+            Some(_) => return refuse(ErrorKind::Invalid, "`@cursor` isn't one this stream gave".into()),
+        };
+        let own: BTreeMap<String, Value> =
+            params.iter().filter(|(k, _)| !k.starts_with('@')).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let ask = WindowAsk { tenant: session.tenant, account: session.account, stream, params: &own, limit, cursor };
+        let answer = match p.window(ask).await {
+            Ok(Some(a)) => a,
+            Ok(None) => return refuse(ErrorKind::NotFound, format!("no stream {stream}")),
+            Err(why) => {
+                tracing::warn!(stream, "the window provider didn't answer: {why}");
+                return refuse(ErrorKind::Retry, format!("the app's backend didn't rank {stream}; try again later"));
+            }
+        };
+        let most = limit.map_or(MAX_PROVIDER_IDS, |l| (l as usize).min(MAX_PROVIDER_IDS));
+        if answer.ids.len() > most || answer.next_cursor.len() > MAX_PROVIDER_CURSOR {
+            tracing::warn!(stream, "the window provider's answer is over the limits");
+            return refuse(ErrorKind::Retry, format!("the app's backend didn't rank {stream}; try again later"));
+        }
+        // The answer grants what it lists, as a published window does, but only in the tenant's readable and server
+        // spaces: a private space's records are sealed.
+        match self.store.space(session.tenant, answer.space).await? {
+            Some(info) if info.mode != SpaceMode::Private => {}
+            _ => {
+                tracing::warn!(stream, "the window provider named a space that is missing or private");
+                return refuse(ErrorKind::Retry, format!("the app's backend didn't rank {stream}; try again later"));
+            }
+        }
+        self.window_reply(session, id, answer.space, PROVIDED_VERSION, &answer.ids, answer.next_cursor, have).await
+    }
+
+    /// A window of `listed_ids` in `space` for the session's device, as [`Server::subscribe`] answers.
+    #[allow(clippy::too_many_arguments)]
+    async fn window_reply(
+        &self,
+        session: &Session,
+        id: u64,
+        space: SpaceId,
+        version: u64,
+        listed_ids: &[RecordKey],
+        next_cursor: Vec<u8>,
+        have: &Have,
+    ) -> Result<(Incoming, Vec<u64>), CoreError> {
+        let rows = self.store.records(session.tenant, space, listed_ids).await?;
         // Records of restricted collections (design §6.3.2) are listed only to members who see them, cut to the
         // fields they see; the window grants nothing past that.
         let restricted =
             |k: &RecordKey| self.schema.as_deref().and_then(|s| s.by_id(k.coll)).filter(|c| c.restricted());
         let reader = if listed_ids.iter().any(|k| restricted(k).is_some()) {
             self.store
-                .membership(session.tenant, w.space, session.account)
+                .membership(session.tenant, space, session.account)
                 .await?
                 .filter(|m| m.state == MemberState::Active)
                 .map(|m| teisync_schema::Reader { role: m.role, account: session.account })
@@ -704,7 +807,7 @@ impl<S: SyncStore> Server<S> {
                 (teisync_foundation::fingerprint(&row.body), None)
             } else {
                 let mut rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
-                self.open_records(session.tenant, w.space, std::slice::from_mut(&mut rec)).await?;
+                self.open_records(session.tenant, space, std::slice::from_mut(&mut rec)).await?;
                 let seen = match cut {
                     Some(c) => reader.and_then(|r| c.view(r, rec)),
                     None => Some(rec),
@@ -724,10 +827,7 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
-        Ok((
-            Incoming::Window { id, space: w.space, list_version: w.version, ids, records, checksum, next_cursor },
-            listed,
-        ))
+        Ok((Incoming::Window { id, space, list_version: version, ids, records, checksum, next_cursor }, listed))
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
