@@ -467,6 +467,22 @@ impl teisync_client::Keyring for Ring {
         self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
     }
+    fn restore(&self, store: &mut Store) -> Result<(), StoreError> {
+        self.inner.restore(store)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+    fn resyncing(&self) -> Vec<SpaceId> {
+        self.inner.resyncing()
+    }
+    /// Wakes the keys task when a space read again after a restore settles: it has entries to post again.
+    fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<teisync_client::CaughtUp, StoreError> {
+        let step = self.inner.caught_up(store, space)?;
+        if step == teisync_client::CaughtUp::Changed {
+            self.changed.notify_one();
+        }
+        Ok(step)
+    }
     /// Wakes the keys task when it learns a private space's kind: an admin's device may owe it a rules policy.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
         let learns = grants

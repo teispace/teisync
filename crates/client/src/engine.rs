@@ -8,7 +8,7 @@ use teisync_merge::{ChangeSet, Record};
 use teisync_store::{FeedList, Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
-use crate::seal::{Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
+use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -425,6 +425,15 @@ impl SyncEngine {
                 self.pull_keys(space, have, Seq::ZERO, out);
             } else {
                 self.key_wanted.remove(&space);
+                // Read again after a restore up to the server's head: it settles, or reads once more on a fork.
+                match self.keyring.caught_up(store, space)? {
+                    CaughtUp::Reread => {
+                        self.pull_keys(space, Seq::ZERO, Seq::ZERO, out);
+                        return Ok(());
+                    }
+                    CaughtUp::Changed => self.keys_changed(store, out)?,
+                    _ => {}
+                }
                 if self.key_gate.remove(&space) {
                     self.push_next(store, space, out)?;
                 }
@@ -781,6 +790,13 @@ impl SyncEngine {
                 }
             }
         }
+        // Key logs being read again after a restore (this handshake's, or one cut short before): their writes wait.
+        for s in self.keyring.resyncing() {
+            self.spaces.insert(s);
+            self.key_gate.insert(s);
+            let have = self.keyring.key_cursor(s).unwrap_or(Seq::ZERO);
+            self.pull_keys(s, have, Seq::ZERO, out);
+        }
         for s in spaces {
             self.push_next(store, s, out)?;
         }
@@ -1016,6 +1032,10 @@ impl SyncEngine {
             self.pulling.clear();
             self.resnapshot.clear();
             self.exact_windows.clear();
+            // Private spaces' key logs too: read again from the start, nothing sealed until they settle.
+            self.key_pulls.clear();
+            self.key_wanted.clear();
+            self.keyring.restore(store)?;
         }
         Ok(restored)
     }

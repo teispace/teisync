@@ -52,6 +52,7 @@ use teisync_store::{KeyringUpdate, Store, StoreError};
 use zeroize::Zeroizing;
 
 use crate::policy::{MAX_POLICY_BATCH, SpacePolicy};
+use crate::resync::{CaughtUp, Phase, Resync};
 use crate::seal::{Keyring, Writers};
 
 /// Why a keyring operation failed.
@@ -139,6 +140,11 @@ struct State {
     policies: BTreeMap<SpaceId, SpacePolicy>,
     /// Each private space's kind, from the handshakes: an admin's device makes the space's rules policy from it.
     kinds: BTreeMap<SpaceId, String>,
+    /// Private spaces bringing their key log back in step with a restored server ([`crate::resync`]): nothing is
+    /// sealed there meanwhile.
+    resync: BTreeMap<SpaceId, Resync>,
+    /// Spaces where this device's certificate goes to the server again after a restore.
+    recert: BTreeSet<SpaceId>,
 }
 
 /// A member's move to a new identity in a private space ([`StoreKeyring::identity_changes`]): the same account,
@@ -220,6 +226,8 @@ const REMOVALS: &str = "removal-requests";
 const STARTS: &str = "starts";
 const CHILDREN: &str = "parked-children";
 const POLICIES: &str = "rules-policies";
+const RESYNC: &str = "restore-resync";
+const RECERT: &str = "restore-recert";
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
 /// The most wraps of spaces with a parent kept waiting for the parent's key; the oldest go first.
@@ -358,6 +366,12 @@ impl StoreKeyring {
             st.chain = chain_from_bytes(&b)?;
         }
         Self::load_policies(store, &mut st)?;
+        if let Some(b) = store.keyring_secret(RESYNC)? {
+            st.resync = crate::resync::from_bytes(&b).ok_or(KeysError::Crypto(CryptoError::Malformed("resync")))?;
+        }
+        if let Some(b) = store.keyring_secret(RECERT)? {
+            st.recert = spaces_from(&b)?;
+        }
         st.top_up = !st.boxes.is_empty();
         Ok(Self {
             account,
@@ -1414,13 +1428,379 @@ impl StoreKeyring {
     pub fn removal_requests(&self) -> Vec<(SpaceId, SignPublic)> {
         let pending: Vec<(SpaceId, SignPublic)> = self
             .read(|s| {
-                s.removals
+                let mut all: Vec<(SpaceId, SignPublic)> = s
+                    .removals
                     .iter()
                     .flat_map(|(sp, _)| waiting_removals(s, *sp).into_iter().map(|who| (*sp, who)))
-                    .collect()
+                    .collect();
+                // Removals this account made after a restore point, which the restored server doesn't have.
+                for (space, r) in s.resync.iter().filter(|(_, r)| r.phase == Phase::Redo) {
+                    all.extend(r.redo.iter().map(|who| (*space, *who)));
+                }
+                all
             })
             .unwrap_or_default();
         pending.into_iter().filter(|(space, _)| self.admin_log(*space).is_ok()).collect()
+    }
+
+    fn save_resync(&self, store: &mut Store) -> Result<(), StoreError> {
+        let (resync, recert) =
+            self.read(|s| (crate::resync::to_bytes(&s.resync), spaces_bytes(&s.recert))).unwrap_or_default();
+        store.set_keyring_secret(RESYNC, &resync)?;
+        store.set_keyring_secret(RECERT, &recert)
+    }
+
+    /// After a server restore (design §6.5, [`crate::resync`]): every private space's key log is read again from
+    /// the start, and this device's certificate goes again to each. Nothing is sealed in them until they settle. A
+    /// space already settling keeps the entries it was going to post again.
+    pub fn restore(&self, store: &mut Store) -> Result<Vec<SpaceId>, StoreError> {
+        let spaces: Vec<SpaceId> = self
+            .read(|s| {
+                let mut all: BTreeSet<SpaceId> = s.logs.keys().copied().collect();
+                all.extend(s.private.iter().copied().filter(|sp| s.cursors.contains_key(sp)));
+                all.into_iter().collect()
+            })
+            .unwrap_or_default();
+        for &space in &spaces {
+            store.keyring_rewind(space, Seq::ZERO, None, &[])?;
+        }
+        self.write(|s| {
+            for &space in &spaces {
+                s.cursors.insert(space, Seq::ZERO);
+                s.holds.remove(&space);
+                let carried = s.resync.remove(&space);
+                let mut r = Resync::reading();
+                if let Some(c) = carried {
+                    (r.queue, r.redo) = (c.queue, c.redo);
+                }
+                s.resync.insert(space, r);
+                s.recert.insert(space);
+            }
+        });
+        self.save_resync(store)?;
+        Ok(spaces)
+    }
+
+    /// The private spaces reading their key log again after a restore.
+    pub fn resyncing(&self) -> Vec<SpaceId> {
+        self.read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Reading).map(|(sp, _)| *sp).collect())
+            .unwrap_or_default()
+    }
+
+    /// A pull of `space`'s key log reached the server's head. A space read again after a restore settles: its log
+    /// goes back to what the server has, this account's entries right after that are queued to be posted again
+    /// ([`Self::resync_events`]), removals that can't be are queued to be made again
+    /// ([`Self::removal_requests`]), and the keys of epochs the server lost and won't get back are dropped. On a
+    /// fork the space reads the server's log again from the start.
+    pub fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<CaughtUp, StoreError> {
+        let Some(r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Ok(CaughtUp::Nothing) };
+        if r.phase != Phase::Reading {
+            return Ok(CaughtUp::Nothing);
+        }
+        let me = self.account.identity_public();
+        let entries: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
+        // The server has the first `k` entries as this device has them.
+        let k =
+            usize::try_from(r.fork.map_or(r.matched, |f| f.min(r.matched))).unwrap_or(usize::MAX).min(entries.len());
+        let mut lost: Vec<Entry> = entries[k..].to_vec();
+        // Entries this device was posting again when another restore came.
+        for b in &r.queue {
+            if let Ok(KeyPayload::Member(e)) = KeyPayload::from_bytes(b)
+                && e.index() == (k + lost.len()) as u64
+            {
+                lost.push(e);
+            }
+        }
+        let forked = r.fork.is_some();
+        // Only a run of this account's own entries right after what the server has can follow it, as they were.
+        let own: Vec<Entry> =
+            if forked { Vec::new() } else { lost.iter().take_while(|e| e.author() == me).cloned().collect() };
+        let mut redo = r.redo.clone();
+        for e in lost[own.len()..].iter().filter(|e| e.author() == me) {
+            if let Action::Remove { account } = e.action()
+                && !redo.contains(account)
+            {
+                redo.push(*account);
+            }
+        }
+        let kept = Log::replay(space, entries[..k].iter().cloned())
+            .map_err(|_| StoreError::Corrupt("membership log".into()))?;
+        let started: BTreeSet<u32> = own.iter().filter_map(|e| started_epoch(e.action())).collect();
+        let base = kept.epoch();
+        let drop: Vec<u32> = self
+            .read(|s| {
+                s.epochs
+                    .range((space, 0)..=(space, u32::MAX))
+                    .map(|((_, e), _)| *e)
+                    .filter(|e| *e > base && !started.contains(e))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cursor = if forked { Seq::ZERO } else { self.key_cursor(space).unwrap_or(Seq::ZERO) };
+        store.keyring_rewind(space, cursor, Some(k as u64), &drop)?;
+        let policies = self.write_policies(|all| {
+            if let Some(p) = all.get_mut(&space) {
+                p.epochs.retain(|e, _| *e <= base);
+            }
+        });
+        store.set_keyring_secret(POLICIES, &crate::policy::to_bytes(&policies))?;
+        let next = if forked {
+            Some(Resync { phase: Phase::Reading, matched: k as u64, fork: None, queue: Vec::new(), redo })
+        } else if !own.is_empty() {
+            let queue = own.iter().filter_map(|e| KeyPayload::Member(e.clone()).to_bytes().ok()).collect();
+            Some(Resync { phase: Phase::Posting, matched: k as u64, fork: None, queue, redo })
+        } else {
+            redo.retain(|who| kept.member(who).is_some() || kept.invitation(who).is_some());
+            (!redo.is_empty()).then(|| Resync {
+                phase: Phase::Redo,
+                matched: k as u64,
+                fork: None,
+                queue: Vec::new(),
+                redo,
+            })
+        };
+        self.write(|s| {
+            s.logs.insert(space, kept);
+            s.cursors.insert(space, cursor);
+            for e in &drop {
+                s.epochs.remove(&(space, *e));
+            }
+            match next {
+                Some(n) => {
+                    s.resync.insert(space, n);
+                }
+                None => {
+                    s.resync.remove(&space);
+                }
+            }
+        });
+        self.save_resync(store)?;
+        Ok(if forked { CaughtUp::Reread } else { CaughtUp::Changed })
+    }
+
+    /// What a key event does to `space`'s settling with a restored server, if anything.
+    fn resync_step(&self, space: SpaceId, payload: &[u8], applied: Option<&Applied>) -> Option<Step> {
+        let e = entry_of(payload)?;
+        let now = match applied {
+            Some(Applied::Member(_, _, log)) => Some(log),
+            _ => None,
+        };
+        let idx = e.index();
+        self.read(|s| {
+            let mut r = s.resync.get(&space)?.clone();
+            match r.phase {
+                Phase::Reading => {
+                    let local = s.logs.get(&space);
+                    if idx < local.map_or(0, |l| l.len() as u64) {
+                        if local.and_then(|l| l.entries().get(usize::try_from(idx).ok()?)) == Some(&e) {
+                            if idx == r.matched {
+                                r.matched += 1;
+                            }
+                        } else {
+                            r.fork = Some(r.fork.map_or(idx, |f| f.min(idx)));
+                        }
+                    } else if now.is_some() && r.fork.is_none() {
+                        r.matched = idx + 1;
+                    } else {
+                        return None;
+                    }
+                    Some(Step::Set(r))
+                }
+                Phase::Posting => {
+                    let log = now?;
+                    let head = r.queue.first().and_then(|b| entry_of(b))?;
+                    if head.index() != idx {
+                        return None;
+                    }
+                    if head != e {
+                        // Another entry got that place first: this account's can't follow it.
+                        let entries = r.queue.iter().filter_map(|b| entry_of(b)).collect();
+                        return Some(Step::LetGo(entries, r.redo));
+                    }
+                    r.queue.remove(0);
+                    if !r.queue.is_empty() {
+                        return Some(Step::Set(r));
+                    }
+                    r.redo.retain(|who| log.member(who).is_some() || log.invitation(who).is_some());
+                    if r.redo.is_empty() {
+                        return Some(Step::Done);
+                    }
+                    r.phase = Phase::Redo;
+                    Some(Step::Set(r))
+                }
+                Phase::Redo => {
+                    let log = now?;
+                    r.redo.retain(|who| log.member(who).is_some() || log.invitation(who).is_some());
+                    Some(if r.redo.is_empty() { Step::Done } else { Step::Set(r) })
+                }
+            }
+        })
+        .flatten()
+    }
+
+    /// The rules policies, changed by `f`, as they now are.
+    fn write_policies(&self, f: impl FnOnce(&mut BTreeMap<SpaceId, SpacePolicy>)) -> BTreeMap<SpaceId, SpacePolicy> {
+        let mut out = BTreeMap::new();
+        self.write(|s| {
+            f(&mut s.policies);
+            out = s.policies.clone();
+        });
+        out
+    }
+
+    /// The spaces with this account's entries to post again after a restore, now that the server's log reached
+    /// them: post [`Self::resync_events`] to each.
+    pub fn resync_spaces(&self) -> Vec<SpaceId> {
+        self.read(|s| {
+            s.resync
+                .iter()
+                .filter(|(space, r)| {
+                    r.phase == Phase::Posting
+                        && r.queue.first().and_then(|b| entry_of(b)).map(|e| e.index())
+                            == s.logs.get(space).map(|l| l.len() as u64)
+                })
+                .map(|(space, _)| *space)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The events that put back this account's entries a restored server lost ([`Self::resync_spaces`]): the entries
+    /// as they were, the keys of the epochs they start wrapped to every member again (sealed for the parent's
+    /// members too under a parent), and the space's keys for the accounts they add with history. `None` when
+    /// nothing is due.
+    pub fn resync_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        if !self.resync_spaces().contains(&space) {
+            return Ok(None);
+        }
+        let queue = self.read(|s| s.resync.get(&space).map(|r| r.queue.clone())).flatten().unwrap_or_default();
+        let entries: Vec<Entry> = queue.iter().filter_map(|b| entry_of(b)).collect();
+        let Some(mut log) = self.log(space) else { return Ok(None) };
+        let me = self.account.identity_public();
+        let mut out = Vec::new();
+        let (mut started, mut history) = (Vec::new(), Vec::new());
+        for (i, e) in entries.iter().enumerate() {
+            if log.apply(e.clone()).is_err() {
+                return Ok(None);
+            }
+            out.push(KeyPayload::Member(e.clone()).to_bytes()?);
+            match e.action() {
+                Action::Add { account, .. } => history.push(*account),
+                // An invitation without history started an epoch right after it (its binding aside): the invitee
+                // gets only that epoch's key.
+                Action::Invite { account, .. } => {
+                    let fresh = entries[i + 1..]
+                        .iter()
+                        .find(|n| !matches!(n.action(), Action::BindPq { .. }))
+                        .is_some_and(|n| started_epoch(n.action()).is_some());
+                    if !fresh {
+                        history.push(*account);
+                    }
+                }
+                Action::Attach { parent, parent_epoch } => {
+                    // The batch that puts the space under a parent seals its current key for the parent's members.
+                    if let (Some(key), Some(under)) =
+                        (self.epoch(space, log.epoch()), self.epoch(*parent, *parent_epoch))
+                    {
+                        out.push(KeyPayload::Child(ChildWrap::new(&self.account, &key, &under)?).to_bytes()?);
+                    }
+                }
+                action => {
+                    if let Some(epoch) = started_epoch(action) {
+                        started.push((epoch, action.clone()));
+                    }
+                }
+            }
+        }
+        for (epoch, action) in &started {
+            let Some(key) = self.epoch(space, *epoch) else { continue };
+            if let Action::Follow { parent_epoch, .. } = action
+                && let Some(under) = log.parent().and_then(|p| self.epoch(p, *parent_epoch))
+            {
+                out.push(KeyPayload::Child(ChildWrap::new(&self.account, &key, &under)?).to_bytes()?);
+            }
+            if log.member(&me).is_some() && log.may_wrap(&me, *epoch) {
+                out.extend(self.wrap_to_all(&log, &key)?);
+            }
+        }
+        let held: Vec<EpochKey> = self
+            .read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).map(|(_, k)| k.clone()).collect())
+            .unwrap_or_default();
+        for who in history {
+            let Some(to) = log.recipient(&who) else { continue };
+            for k in held.iter().filter(|k| k.epoch <= log.epoch() && log.may_wrap(&me, k.epoch)) {
+                if started.iter().any(|(e, _)| *e == k.epoch) {
+                    continue;
+                }
+                out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, k, who, &to)?).to_bytes()?);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The server refused this account's entries to post again for good (it isn't a member there any more, say):
+    /// they are let go of, and so are the keys of the epochs they started; removals among them are made again.
+    pub fn resync_refused(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        let Some(r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Ok(()) };
+        if r.phase != Phase::Posting {
+            return Ok(());
+        }
+        let entries: Vec<Entry> = r.queue.iter().filter_map(|b| entry_of(b)).collect();
+        self.let_go(store, space, &entries, r.redo)
+    }
+
+    /// Ends `space`'s posting phase without `entries` (this account's, not taken): their removals are made again,
+    /// and keys of epochs past the log's go.
+    fn let_go(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        entries: &[Entry],
+        mut redo: Vec<SignPublic>,
+    ) -> Result<(), StoreError> {
+        for e in entries {
+            if let Action::Remove { account } = e.action()
+                && !redo.contains(account)
+            {
+                redo.push(*account);
+            }
+        }
+        let log = self.log(space).unwrap_or_default();
+        redo.retain(|who| log.member(who).is_some() || log.invitation(who).is_some());
+        let base = log.epoch();
+        let drop: Vec<u32> = self
+            .read(|s| s.epochs.range((space, base + 1)..=(space, u32::MAX)).map(|((_, e), _)| *e).collect())
+            .unwrap_or_default();
+        let cursor = self.key_cursor(space).unwrap_or(Seq::ZERO);
+        store.keyring_rewind(space, cursor, None, &drop)?;
+        self.write(|s| {
+            for e in &drop {
+                s.epochs.remove(&(space, *e));
+            }
+            if redo.is_empty() {
+                s.resync.remove(&space);
+            } else {
+                s.resync.insert(
+                    space,
+                    Resync { phase: Phase::Redo, matched: log.len() as u64, fork: None, queue: Vec::new(), redo },
+                );
+            }
+        });
+        self.save_resync(store)
+    }
+
+    /// The spaces where this device's certificate goes to the server again after a restore, once the space is back
+    /// in step: post [`Self::device_event`] to each, then [`Self::recert_done`].
+    pub fn recert_spaces(&self) -> Vec<SpaceId> {
+        self.read(|s| s.recert.iter().copied().filter(|sp| !s.resync.contains_key(sp)).collect()).unwrap_or_default()
+    }
+
+    /// The certificate went to `space` (or the server refused it for good).
+    pub fn recert_done(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.write(|s| {
+            s.recert.remove(&space);
+        });
+        self.save_resync(store)
     }
 
     /// The claims of invite codes this device holds and hasn't acted on, oldest first.
@@ -1812,6 +2192,16 @@ enum Child {
     Refused,
 }
 
+/// What a key event does to a space settling with a restored server ([`StoreKeyring::resync_step`]).
+enum Step {
+    /// Its state moves on.
+    Set(Resync),
+    /// It is back in step.
+    Done,
+    /// This account's entries to post again lost their place: let them go.
+    LetGo(Vec<Entry>, Vec<SignPublic>),
+}
+
 enum Applied {
     Member(u64, Vec<u8>, Log),
     Device(DeviceId, SignPublic, SignPublic),
@@ -1826,6 +2216,22 @@ enum Applied {
     /// A removal request with the log's length when it came.
     Removal(Vec<u8>),
     Policy(Policy),
+}
+
+/// The epoch an entry starts, if it starts one.
+fn started_epoch(action: &Action) -> Option<u32> {
+    match action {
+        Action::Rotate { epoch } | Action::Follow { epoch, .. } => Some(*epoch),
+        _ => None,
+    }
+}
+
+/// A membership entry from its key event bytes.
+fn entry_of(b: &[u8]) -> Option<Entry> {
+    match KeyPayload::from_bytes(b) {
+        Ok(KeyPayload::Member(e)) => Some(e),
+        _ => None,
+    }
 }
 
 /// `who`, then each identity it moved to in `log` (`Repin`), in order.
@@ -1874,6 +2280,10 @@ impl Keyring for StoreKeyring {
 
     fn current(&self, space: SpaceId) -> Option<EpochKey> {
         self.read(|s| {
+            // Back in step with a restored server first: an epoch it lost may not seal anything before it has it again.
+            if s.resync.contains_key(&space) {
+                return None;
+            }
             let cursor = s.cursors.get(&space).copied().unwrap_or(Seq::ZERO);
             if s.holds.get(&space).is_some_and(|&upto| cursor < upto) {
                 return None;
@@ -1977,6 +2387,18 @@ impl Keyring for StoreKeyring {
         Some(self.read(|s| s.cursors.get(&space).copied()).flatten().unwrap_or(Seq::ZERO))
     }
 
+    fn restore(&self, store: &mut Store) -> Result<(), StoreError> {
+        StoreKeyring::restore(self, store).map(drop)
+    }
+
+    fn resyncing(&self) -> Vec<SpaceId> {
+        StoreKeyring::resyncing(self)
+    }
+
+    fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<CaughtUp, StoreError> {
+        StoreKeyring::caught_up(self, store, space)
+    }
+
     /// A space opened private ahead of time ([`Self::open_private`]) that the server keeps readable (or server mode),
     /// and of which this device has no key and no log: a space's mode is fixed, so it is plain here again, and the
     /// changes that arrive for it open. Unless writes wait in it: made while it was private here, they never go up
@@ -2050,6 +2472,8 @@ impl Keyring for StoreKeyring {
                 Err(_) => None,
             }
         };
+        // A space settling with a restored server: how its log compares with this device's ([`crate::resync`]).
+        let step = self.resync_step(space, payload, applied.as_ref());
         let mut u = KeyringUpdate { cursor: Some(seq), ..KeyringUpdate::default() };
         match &applied {
             Some(Applied::Member(i, bytes, _)) => {
@@ -2142,6 +2566,26 @@ impl Keyring for StoreKeyring {
                 Some(Applied::Child(_)) | None => {}
             }
         });
+        match step {
+            None => {}
+            Some(Step::Set(r)) => {
+                self.write(|s| {
+                    s.resync.insert(space, r);
+                });
+                self.save_resync(store)?;
+            }
+            Some(Step::Done) => {
+                self.write(|s| {
+                    s.resync.remove(&space);
+                });
+                self.save_resync(store)?;
+                changed = true;
+            }
+            Some(Step::LetGo(entries, redo)) => {
+                self.let_go(store, space, &entries, redo)?;
+                changed = true;
+            }
+        }
         // The key or the log of a parent: what waited for it may open now.
         if opens && self.read(|s| !s.children.is_empty()).unwrap_or(false) {
             changed |= self.open_children(store)?;
