@@ -143,10 +143,12 @@ async fn devices_push_again_what_a_restore_lost_and_sync_on() {
     let all = ["after a", "after b", "first", "offline", "third"];
     assert!(eventually(|| [&a, &b, &r].iter().all(|c| synced(c, &all))).await, "{:?}", bodies(&r, space));
     assert!(eventually(|| [&a, &b, &r].iter().all(|c| stars(c) == Some(Value::I64(5)))).await, "{:?}", stars(&r));
+    // The push queue, re-pushes included: a re-push leaves it on its answer, which can come after the stream has
+    // brought the change back and the outbox emptied.
     for c in [&a, &b] {
-        assert!(eventually(|| c.read(Store::pending_spaces).unwrap().is_empty()).await, "nothing stuck");
-        // The pending list is what never synced: the kept changes going again may still be on their way.
-        assert!(eventually(|| c.read(Store::repush_count).unwrap() == 0).await, "the kept changes all went");
+        assert!(eventually(|| c.read(Store::push_spaces).unwrap().is_empty()).await, "nothing stuck");
+        assert_eq!(c.read(Store::repush_count).unwrap(), 0, "the kept changes all went");
+        assert_eq!(c.read(Store::pending_spaces).unwrap(), vec![]);
         assert_eq!(c.read(Store::couldnt_sync).unwrap().len(), 0);
     }
 
