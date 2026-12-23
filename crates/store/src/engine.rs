@@ -44,6 +44,10 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_own (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
+    // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
+    // behind them is pulled, after a restart too.
+    "CREATE TABLE IF NOT EXISTS _ts_head (space BLOB PRIMARY KEY NOT NULL, head INTEGER NOT NULL, keys INTEGER NOT NULL) \
+     WITHOUT ROWID",
     // The account's spaces at the last handshake.
     "CREATE TABLE IF NOT EXISTS _ts_grant (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, \
      status INTEGER NOT NULL, role INTEGER NOT NULL, parent BLOB) WITHOUT ROWID",

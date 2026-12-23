@@ -66,7 +66,7 @@ async fn an_offline_like_lands_once() {
 
     // A reader's device gets the post.
     let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
     let (session, out) = server.hello(tenant, account, &hello).await.unwrap();
     let Some(Incoming::Changes { changes, .. }) = out.into_iter().find(|m| matches!(m, Incoming::Changes { .. }))
     else {
@@ -110,7 +110,7 @@ async fn an_offline_like_lands_once() {
     // A feed reader who isn't a member can like too (the handler decides), but can't write plainly.
     let stranger = AccountId::new_random();
     let mut other = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: other.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: other.device_id(), schema: 1, cursors: vec![], account: None };
     let (s2, _) = server.hello(tenant, stranger, &hello).await.unwrap();
     other
         .write(space, |w| {
