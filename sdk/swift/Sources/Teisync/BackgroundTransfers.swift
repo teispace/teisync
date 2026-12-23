@@ -50,6 +50,9 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
     private var eventsDelivered = false
     /// Downloads whose file couldn't be put at the task's path, by task identifier.
     private var moveFailures: [Int: String] = [:]
+    /// Finished tasks the engine couldn't be told about yet (the client was closing, say), sent again with the next
+    /// hand-off, download or launch event.
+    private var unreported: [UInt64: String?] = [:]
 
     /// A helper on a background session named `identifier` (the same every launch). `onReport` hears each report's
     /// outcome (on any thread), so the app can refresh what it shows.
@@ -83,9 +86,11 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
     /// file whose URLs can't be had stays in the engine's queue.
     @discardableResult
     public func handOffUploads(maxFiles: Int = 8) async throws -> Int {
+        // Nothing to run them in: leave the files in the engine's queue rather than leased to no one.
+        guard locked({ session }) != nil else { return 0 }
+        retryUnreported()
         let plan = try await client.planUploads(maxFiles: maxFiles)
-        start(plan)
-        return plan.tasks.count
+        return start(plan)
     }
 
     /// Downloads a file (a `blob` field's value) to `path` in the session; it appears there once the engine has
@@ -93,6 +98,7 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
     /// `path` now.
     @discardableResult
     public func download(_ value: Value, to path: String) async throws -> Bool {
+        retryUnreported()
         let plan = try await client.planDownload(value, to: path)
         start(plan)
         return plan.tasks.isEmpty
@@ -105,10 +111,13 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
         forBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void
     ) -> Bool {
         guard identifier == self.identifier else { return false }
-        locked {
+        // The session may have delivered everything before the app delegate got here (the helper made at launch).
+        let done = locked { () -> Handler? in
             finishEvents = Handler(call: completionHandler)
-            eventsDelivered = false
+            return takeFinishEvents()
         }
+        if let done { DispatchQueue.main.async { done.call() } }
+        retryUnreported()
         return true
     }
 
@@ -127,8 +136,18 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
         return try body()
     }
 
-    private func start(_ plan: TransferPlan) {
-        guard let session = locked({ session }) else { return }
+    /// Starts the plan's requests; returns how many. Without a session (invalidated) each is reported failed, so its
+    /// file goes back to the engine's queue.
+    @discardableResult
+    private func start(_ plan: TransferPlan) -> Int {
+        guard let session = locked({ () -> URLSession? in
+            // A new round of events: an earlier "all delivered" doesn't cover it.
+            if !plan.tasks.isEmpty { eventsDelivered = false }
+            return session
+        }) else {
+            for t in plan.tasks { report(t.id, error: "the session was invalidated") }
+            return 0
+        }
         for t in plan.tasks {
             guard let url = URL(string: t.url) else {
                 report(t.id, error: "not a URL: \(t.url)")
@@ -151,6 +170,7 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
             task.taskDescription = Self.describe(t)
             task.resume()
         }
+        return plan.tasks.count
     }
 
     /// What a task carries across launches: `<id> <u|d> <path>`.
@@ -178,11 +198,15 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
         return (200..<300).contains(status) ? nil : "HTTP \(status)"
     }
 
-    private func report(_ id: UInt64, error: String?) {
+    private func report(_ id: UInt64, error failure: String?) {
         locked { reporting += 1 }
         Task {
-            if let r = try? await client.reportTransfer(task: id, error: error) {
+            do {
+                let r = try await client.reportTransfer(task: id, error: failure)
                 onReport?(id, r)
+            } catch {
+                // Kept for the next try; past that, the engine's day-long lease gives the file back.
+                locked { unreported[id] = .some(failure) }
             }
             let done = locked { () -> Handler? in
                 reporting -= 1
@@ -190,6 +214,15 @@ public final class BackgroundTransfers: NSObject, @unchecked Sendable {
             }
             if let done { DispatchQueue.main.async { done.call() } }
         }
+    }
+
+    /// Sends the reports that couldn't reach the engine before.
+    private func retryUnreported() {
+        let pending = locked { () -> [UInt64: String?] in
+            defer { unreported = [:] }
+            return unreported
+        }
+        for (id, error) in pending { report(id, error: error) }
     }
 
     /// The system's handler, once its events are delivered and reported (call it holding the lock).
@@ -226,7 +259,11 @@ extension BackgroundTransfers: URLSessionDownloadDelegate {
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let planned = Self.parse(task.taskDescription) else { return }
-        let moved = locked { moveFailures.removeValue(forKey: task.taskIdentifier) }
+        let moved = locked { () -> String? in
+            // More events: "all delivered" waits for the session to say so again.
+            eventsDelivered = false
+            return moveFailures.removeValue(forKey: task.taskIdentifier)
+        }
         let status = (task.response as? HTTPURLResponse)?.statusCode
         report(planned.id, error: Self.failure(status: status, error: error, moveFailure: moved))
     }
