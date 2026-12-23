@@ -1,0 +1,2 @@
+change: §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries
+why: A reader who couldn't see a record gets it once it is visible to them (#275)
