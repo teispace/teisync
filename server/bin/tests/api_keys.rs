@@ -116,6 +116,25 @@ async fn a_server_device_signs_in_with_an_api_key() {
     }
     assert_eq!(seen, Ok(1), "the key reads over HTTP what its device pushed");
 
+    // A full key still isn't the person: it can't reset or change the account's identity, its recovery material or
+    // its devices (#188), so a leaked key can't take the account over or wipe it.
+    let other_device = format!("/v1/devices/{}", uuid::Uuid::new_v4());
+    let credential = format!("/v1/recovery/passkeys/{}", "ab".repeat(32));
+    for (method, path, body) in [
+        ("PUT", "/v1/account/reset", r#"{"card":"00"}"#),
+        ("PUT", "/v1/account/identity", r#"{"change":"00","card":"00","device":"00"}"#),
+        ("PUT", "/v1/recovery/code", r#"{"envelope":"00"}"#),
+        ("PUT", credential.as_str(), r#"{"wrap":"00"}"#),
+        ("DELETE", credential.as_str(), ""),
+        ("PUT", "/v1/recovery/contacts", r#"{"contacts":"00"}"#),
+        ("DELETE", "/v1/recovery/contacts", ""),
+        ("DELETE", other_device.as_str(), ""),
+    ] {
+        let (status, out) = http(&addr, method, path, &key, body).await;
+        assert_eq!(status, 403, "{method} {path}: {out}");
+        assert!(out.contains("own sign-in"), "{method} {path}: {out}");
+    }
+
     let elsewhere = make_key(&addr, &svc, &uuid::Uuid::new_v4().to_string(), false).await;
 
     // A read-only key reads on HTTP and sync but writes nowhere.

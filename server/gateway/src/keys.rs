@@ -66,7 +66,7 @@ use teisync_storage::{Member, MemberState, StoreError, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, fail_kind, hex, principal, principal_read, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, person, principal, principal_read, unhex_vec};
 
 /// A new private space.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -525,7 +525,7 @@ async fn put_identity<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<IdentityIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -574,7 +574,7 @@ async fn put_reset<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<ResetIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -675,7 +675,7 @@ async fn put_recovery<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<EnvelopeIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -748,7 +748,7 @@ async fn put_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<WrapIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -820,7 +820,7 @@ async fn delete_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     Path(cred): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

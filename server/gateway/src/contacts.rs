@@ -35,7 +35,7 @@ use teisync_storage::{ContactAsk, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, fail_kind, hex, principal, unhex, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, person, principal, unhex, unhex_vec};
 
 /// The caller's recovery contact set.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -204,6 +204,15 @@ fn ask_json(a: &ContactAsk) -> serde_json::Value {
     })
 }
 
+macro_rules! person_or_return {
+    ($gw:expr, $headers:expr) => {
+        match person(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
+            Ok(p) => p,
+            Err(r) => return r,
+        }
+    };
+}
+
 macro_rules! principal_or_return {
     ($gw:expr, $headers:expr) => {
         match principal(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
@@ -242,7 +251,7 @@ async fn put_set<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<SetIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let Some(set) = unhex_vec(&body.contacts) else { return fail(StatusCode::BAD_REQUEST, "contacts must be hex") };
     match gw.server.set_recovery_contacts(p.tenant, p.account, &set).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -294,7 +303,7 @@ async fn delete_set<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     match gw.server.delete_recovery_contacts(p.tenant, p.account).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => fail(StatusCode::NOT_FOUND, "the account keeps no recovery contacts"),
