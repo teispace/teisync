@@ -117,6 +117,8 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // The blob field a queued upload is for and its media type (design §9, upload policies).
     ("_ts_blob", "field", "TEXT"),
     ("_ts_blob", "media_type", "TEXT"),
+    // A query stream's next page (design §6.4).
+    ("_ts_sub", "next_cursor", "BLOB"),
 ];
 
 /// The columns `table` has.

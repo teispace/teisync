@@ -773,8 +773,8 @@ impl SyncEngine {
                     out.push(Action::Watchers { space, channel, watchers });
                 }
             }
-            Incoming::Window { id, space, list_version, ids, records, checksum } => {
-                store.apply_window(id, space, list_version, &ids, &records)?;
+            Incoming::Window { id, space, list_version, ids, records, checksum, next_cursor } => {
+                store.apply_window_page(id, space, list_version, &ids, &records, &next_cursor)?;
                 // The server skipped a record the device's filter wrongly claimed (or a version changed in
                 // between): ask once more with exact fingerprints, which can't be wrong that way.
                 if checksum != 0 && store.window_checksum(id)? != checksum && self.exact_windows.insert(id) {

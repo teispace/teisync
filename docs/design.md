@@ -687,6 +687,21 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   `Window` carries a checksum, the wrapping sum of the listed records' fingerprints: a device whose own sum differs
   asks once more with exact fingerprints, which can't be wrong that way. A mismatch costs a resend, never a stale
   record.
+- **Queries** (`Query { stream, params, cursor }`, #164 part 2): a long list goes a page at a time. A page is a
+  `Subscribe` whose parameters carry `@limit` (1 to 1000) and, after the first page, `@cursor`: the bytes of the
+  page before's `Window.next_cursor` (proto field 8, empty on the last page). Parameter names starting with `@` are
+  the protocol's. So each page is a subscription of its own, kept on the device as a window like any other: its
+  records are cached under the same eviction class (`cache`, kept while a window lists them, then for the window
+  TTL), it reads offline, its existence filter and checksum work as above, and pull to refresh asks for the same
+  page again. A subscription without `@limit` or `@cursor` gets the whole list, as before. The server pages the
+  windows the app's backend publishes: a cursor names the list version, the offset and the last record the page
+  before listed (opaque to devices), so when the list is published again between two pages the next page goes on
+  after that record, and when that record left the list the page is refused with `conflict` and the app loads the
+  list from the first page. Sync-rule streams have no pages (refused `invalid`): they are read whole, by bucket. SDK: `Client::subscribe_page(stream, params,
+  limit, cursor)` and `Window::next_cursor`; C ABI: `SubscribeRequest.limit`/`cursor` (fields 3, 4) and
+  `Window.next_cursor` (9); Swift `subscribePage`, Kotlin `subscribePage`. Search over server spaces for members
+  stays on the read API (`/v1/spaces/{space}/search/{collection}`, §8.1): a member's device already holds the
+  spaces it reads in full and searches them itself (§14.2 B6).
 - **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
   optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
   double-count, because writes are idempotent by `change_id`.
@@ -2864,3 +2879,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
+| 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |

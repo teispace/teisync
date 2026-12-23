@@ -377,6 +377,33 @@ public object WindowKt {
     public fun com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.Row, RowsProxy>.clear() {
       _builder.clearRows()
     }
+
+    /**
+     * ```
+     * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+     * more pages, or a stream that isn't paged.
+     * ```
+     *
+     * `bytes next_cursor = 9;`
+     */
+    public var nextCursor: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getNextCursor")
+        get() = _builder.nextCursor
+      @kotlin.jvm.JvmName("setNextCursor")
+        set(value) {
+        _builder.nextCursor = value
+      }
+    /**
+     * ```
+     * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+     * more pages, or a stream that isn't paged.
+     * ```
+     *
+     * `bytes next_cursor = 9;`
+     */
+    public fun clearNextCursor() {
+      _builder.clearNextCursor()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.Window.copy(block: `com.teispace.teisync.proto.client.v1`.WindowKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.Window =
