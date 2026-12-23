@@ -23,7 +23,9 @@ mod seal;
 
 pub use engine::{Action, Event, PUSH_BATCH, PUSH_BATCH_BYTES, SyncEngine, SyncStatus};
 pub use keys::{IdentityMove, Invitation, KeysError, NewInvite, StoreKeyring, Unsealed};
-pub use msg::{About, CURSOR_PARAM, DEFAULT_PAGE, Incoming, LIMIT_PARAM, MAX_PAGE, Outgoing, PushOutcome, SnapshotPos};
+pub use msg::{
+    About, CURSOR_PARAM, DEFAULT_PAGE, Incoming, LIMIT_PARAM, MAX_PAGE, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed,
+};
 pub use seal::{
     Envelope, HeldRules, Keyring, MemoryKeyring, NoKeys, SealError, Writers, franked, franking_of, open, seal,
 };

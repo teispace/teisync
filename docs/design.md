@@ -52,8 +52,12 @@ tenant (an app or organisation using one server)
   sequence, the history window and quotas. A personal space is a space with one member, so there's no special case.
   Its id is derived, `SpaceId::personal(tenant, account)` = the first 16 bytes of
   `SHA-256("teisync/v1/personal" ‖ tenant ‖ account)` **[frozen]**, so a new install writes into it before it ever
-  connects; a server with `personal_space` set creates it at the account's first handshake. Devices derive the
-  account id the way the server does (`AccountId::derived(tenant, issuer, subject)`, **[frozen]**).
+  connects; a server with `personal_space` set creates it at the account's first handshake. The one space of a kind
+  two accounts share (a direct-message thread, a shared ride) has a derived id too, `SpaceId::direct(tenant, kind,
+  a, b)` = the first 16 bytes of `SHA-256("teisync/v1/direct" ‖ tenant ‖ kind ‖ 0 ‖ min(a, b) ‖ max(a, b))`
+  **[frozen]**, so both sides name it without asking the server and two devices that open it at once meet in one
+  space. Devices derive the account id the way the server does (`AccountId::derived(tenant, issuer, subject)`,
+  **[frozen]**).
   Records can move between spaces (a project handed to another team); this is an engine operation (§4.6).
 - **Space mode [frozen per space]:**
 
@@ -203,6 +207,22 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
    - assign `seq = head + 1`;
    - write the change row, the materialised records (readable and server spaces), the dedupe row and outbox events.
 3. Commit, then publish on the bus: the change itself when under 4 KB, otherwise a `Poke`.
+
+**Today** (#164 part 1): group commit is per node. Each push joins its space's queue on the node it reached; whoever
+takes the queue's turn runs every push waiting there (up to `[sync] max_push_changes` changes) as one pass under one
+lock and one commit, judging each push as if it had taken the lock after the one before (its own device, membership,
+rules policy and author binding), and answers each with its own results. A group holds one push per device (the
+leader's own first), so a device's pushes keep their order and a change sent twice is judged against its first
+answer. A change that waits for a field key, or doesn't fit the space's or account's bytes, holds back the rest of
+its own push only. One push of the group carries the commit's changes in seq order, so the commit
+is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
+the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
+take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
+`teisync_push_group` (pushes that shared each push's commit). Many devices liking one post no longer wait for a
+lock take and a commit each: on SQLite the space took 145,000 to 234,000 likes a minute from 500 devices with a
+mean lock wait under 0.2 ms, against 55,000 to 100,000 and 260 to 480 ms without it (`docs/benchmarks.md`). Ordering
+per bucket (G8, §14.2) is not built: one post is one bucket, so it wouldn't help the hottest case, and the log's
+single order is what devices' positions, checkpoints and checksums rely on.
 
 ### 4.6 Moving records between spaces
 
@@ -507,8 +527,8 @@ since the server opens old values by it.
 
 | Direction | Message | Purpose |
 |---|---|---|
-| C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors |
-| S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles |
+| C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors; or the account feed's cursor (§6.3) |
+| S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles; for the account feed, each space's heads, the next cursor, whether the list is partial, spaces left and a digest of the whole list (§6.3) |
 | C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
 | S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
 | C→S | `Push` | change sets, ordered per space |
@@ -558,8 +578,9 @@ since the server opens old values by it.
   - **Merging.** A change to an evicted record is not applied: the server holds it, and the fetch brings the
     record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
     device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
-    again), so nothing that arrived during a fetch is lost, and a change applied twice changes nothing (§4.2). A
-    write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
+    again), so nothing that arrived during a fetch is lost, and a change applied twice changes nothing (§4.2). After
+    a server restore (§6.5) the seqs skipped are of the old log and are forgotten; the new log's count from then on.
+    A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
     arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
     window, widens it or dates by another field; a space whose fetch fails waits for the next change, the others go
@@ -569,6 +590,37 @@ since the server opens old values by it.
     applied (`_ts_applied`, kept for every change). A simulated five-year account (a ride a day with a 300-point
     track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after five, against 0.82 MB and
     3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB.
+- **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays the same size with hundreds
+  of them, and archived spaces sleep.
+  - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status or
+    parent change, key append and membership change, from the database's clock (not a trigger: MySQL triggers need
+    extra privileges). `SyncStore::account_spaces_since(tenant, account, since)` lists the spaces that moved for the
+    account: its own memberships (any state) whose row or space changed, the children of their spaces whose row or
+    parent membership changed, and `space_departures`: who lost a space that was deleted, or a child that left its
+    parent, which no row says any more (kept eight days). Its default keeps no feed, and the server answers as before.
+  - `Hello.account_feed` asks for it with `Hello.account_cursor` (empty the first time) and no positions. `Welcome`
+    then lists only the spaces that moved since the cursor (`partial`), each with the heads of its log and key log
+    (`SpaceGrant.head_seq`, `key_seq`), the spaces the account left (`left`), the digest of its whole list
+    (`spaces_digest`: the first 16 bytes of SHA-256 over its space ids in order, **[frozen]**) and the next cursor
+    (`account_cursor`). The server sends no changes and no pokes for them; invitations that moved get a `KeyPoke`.
+    A device without a cursor (its first handshake) sends its positions as before and gets the whole list, with
+    heads and a cursor, and its changes after it (archived spaces excepted). A cursor of another database or account,
+    or older than seven days, gets the whole list with heads and no changes: the device forgets it and connects
+    again with positions. A `Welcome` sent again on an open session without the feed is a whole list.
+  - The cursor is opaque to the device: version, `backend_epoch`, account, and the database's time at the handshake.
+    The server reads from five minutes before it, so a commit still in flight at a handshake is listed next time.
+  - The device merges a partial list into the grants it holds (the spaces left go, as any space the account lost,
+    §8b), and in the same transaction notes the heads and keeps the cursor; then it pulls each space it is behind on,
+    after a restart too. When the merged list doesn't match the digest, it forgets the cursor and connects again for
+    the whole list. A device without a cursor (the first time, or after a server answered without the feed) says
+    where it is in each space, as before.
+  - Once connected, the server sends what moved between its reads and the connection's subscriptions as another
+    partial `Welcome`, and on an open session the list sent again after a membership or status change is partial too.
+  - **Archived spaces sleep:** a device doesn't pull them from a whole list, and the connection doesn't follow them
+    live (they take no writes). A partial list that names one (it moved) has it pulled; `Client::wake_space` pulls one
+    the app opens.
+  - Measured (`server/bin/tests/feed_load.rs`, `docs/benchmarks.md`): with 500 spaces and 5 moved, `Hello` goes from
+    5.9 KB to 373 B (the token and the cursor, the same for any count) and the reconnect from 32 KiB received to 1 KiB.
 
 #### 6.3.1 Sync rules (partial replication)
 
@@ -745,13 +797,48 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 ### 6.5 Bootstrap, checkpoints, compaction
 
 - **Bootstrap = snapshot + tail:** snapshot pages at seq S, hot data first by priority, then the log from S. Pages are
-  immutable, so they can be cached by a CDN for server spaces.
+  immutable, so they can be cached by a CDN for server spaces. A server-built SQLite file for new devices of large
+  readable spaces (#164) is not built: devices apply 60,000 to 110,000 records a second, the device database is four
+  to five times the records' size (so the file would send more bytes than the pages), and it would tie the server
+  to the device store's private layout, its migrations and each reader's visibility (`docs/benchmarks.md`, "A new
+  device brings down a large space"). What costs a phone is a pull's round trip per page, which pipelining or larger
+  pages for a device far behind would cut.
 - **Checkpoints:** the UI shows remote data only at checkpoint boundaries, never half a space. A device's own writes
   show at once.
 - **Checksums** are additive 64-bit sums per space and bucket. In private spaces they cover ciphertext hashes, so a
   blind server still detects divergence.
 - **`backend_epoch`:** a random id created with the server database. If it changes (a restore from backup), devices
-  re-push everything the server lost.
+  re-push everything the server lost. **Today** (#184):
+  - **Server:** after a restore, `teisync-server new-epoch` (with every node stopped) gives the database a new epoch
+    and marks every stored device sequence as restored (`device_seqs.restored`, and `restored_ms` in `meta`);
+    `migrate` does the same when it finds a database that holds device sequences and no epoch (one whose
+    `backend_epoch` row was deleted). The database lost the changes pushed after its
+    restore point, so it may expect a device seq the device no longer holds: a marked device's first change past
+    its stored seq may skip the gap, once (`SpaceWrite::restored`, `CommitBatch::restored`); a device with no
+    sequence in the space may too within 14 days of the restore. Its commit clears the mark. Changes at or below the stored seq are
+    answered `duplicate`, by change id while the dedupe row is there and by device seq after.
+  - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
+    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
+    epoch from every `Welcome`. When it changes, the device:
+    - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
+      it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
+      is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
+      private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
+    - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
+      each sync-rule subscription reads its buckets again with a reset (what it held shows again as its pages come). From the log, what it holds stays and
+      merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
+      each add once and a delete it saw stays. Below the restored server's floor the space comes as a snapshot,
+      which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
+      other devices push again applies once more on top, and its own queued changes show on top of the snapshot
+      until the server takes them (an accepted one goes into the confirmed state, a `duplicate` is in it already);
+    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
+      log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
+      with other ops has those ops applied on top.
+  - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
+    device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
+    own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
+    #184 part 2) re-applies. Membership and key-log events after the restore point (private spaces) are part 2 too.
+    The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -1503,7 +1590,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
   labels. Today: `/metrics` (OpenMetrics text) on a separate listener; `/healthz` (process) and `/readyz` (storage
-  and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
+  answers and not draining; the bus is reported, not required, so a Valkey outage takes no node out of its load
+  balancer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
   sent to clients by kind, HTTP requests by route template, file transfers, the database's size (sampled
@@ -1914,6 +2002,7 @@ buffers.
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
 | A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
@@ -2578,7 +2667,7 @@ lines each.
 | Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
 | Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
 | New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
-| Server restored from backup | `backend_epoch` changes; devices re-push what the server lost |
+| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap (§6.5) |
 | Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |
@@ -2637,7 +2726,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - history and undo built from the change log.
 - **B2 (server):**
   - Server spaces are ordered **per bucket**, not by one lock (G8). Social uses one profile space per author, and comments are bucketed per post.
-  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22).
+  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22; built, §6.3).
   - The outbox feed, with webhooks as one consumer.
   - Three tiers of server mutations (G11):
     - generic schema ops;
@@ -2920,6 +3009,11 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
+| 2026-12-22 | §8.1: `/readyz` requires storage only (the bus is reported in its body); a bus subscription asked for while Valkey reconnects is taken at once and joins the resubscription (then lags, so the subscriber re-reads storage); a subscribe that fails or times out on a live connection reconnects it the same way; an account topic that lags or pokes re-reads the account's devices and closes the connection as a lost signal would have (this device removed, the account erased, another device removed since the connection opened) | A Valkey outage took every node out of its load balancer and refused new connections although storage could serve them, and a device removed while the bus was away stayed connected (#195) |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
 | 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |
-| 2026-12-23 | §5, §6.3, §8.1, §9: load by recency (#175 part 1, from Krishna Adhikari's `feat/175-pin-offload`): `load = { instant_within, by, else = "lazy" }` on table collections (`Load::Recent`, `collection_load_changed` explains it); devices evict records past the window in readable and server spaces synced in full (`_ts_evicted`), skip changes to them, and take them back whole from `POST /v1/spaces/{space}/fetch` (records by id with their merge state, `snapshot_seq`, series chunk changes) when opened (`Client::open_record`, C ABI 414) or due (a change to `by`, a pin, a schema); `Client::evicted` (415); `pin`, `unpin`, `pinned` (410 to 412) keep a record through every time-based eviction; `offload` (413) drops a file's cached copy. Private spaces keep every record until part 2 |
+| 2026-12-23 | §6.5: a server-built SQLite file to bootstrap large readable spaces (#164 part 4) is deferred, with measurements (`load_bootstrap`): applying isn't the cost, the file would be larger than the pages, and it would bind the server to the device store's layout; round trips per page are the cost to cut | A new device of a large space must be quick without a second bootstrap format |
+| 2026-12-23 | §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot` | 10k likes a minute on one post must not serialise on the space lock |
+| 2026-12-23 | §2, §6.2, §6.3, §8.4: account feed (#183): `changed_ms` on spaces and members and the `space_departures` table (Postgres/SQLite 0041, MySQL 0037; `members_by_account` on Postgres and SQLite) and `SyncStore::account_spaces_since` on all three backends; `Hello.account_feed`/`account_cursor` (10, 11), `Welcome.account_cursor`/`partial`/`left`/`spaces_digest` (8 to 11), `SpaceGrant.head_seq` filled and `key_seq` (9), all additive; a partial `Welcome` after the handshake and on regrants for feed sessions; archived spaces sleep (not pulled from a whole list, not followed live), `Client::wake_space`, C ABI `METHOD_WAKE_SPACE` (400), Swift `wakeSpace`, Kotlin `wakeSpace`; device table `_ts_head`; `[sync] feed_margin_ms`; `spaces_digest` and `SpaceId::direct` **[frozen]** (C ABI `DeriveIdRequest.direct_space`, Swift `directSpace`, Kotlin `directSpace`) | A rider with hundreds of spaces reconnects with one cursor instead of a position per space, and hears only of the few that moved |
+| 2026-12-23 | §6.5, §12: restore safety (#184 part 1): `teisync-server new-epoch` (and `migrate` on a database whose `backend_epoch` row was deleted) gives a restored database a new epoch and marks every device sequence (`device_seqs.restored`, migrations 0043/0043/0039 on SQLite/Postgres/MySQL); a marked device's first change past its stored seq may skip the gap once (`SpaceWrite::restored`, `CommitBatch::restored`); devices keep accepted change sets 14 days / 32 MiB (`_ts_acked`), and on a new epoch in `Welcome` push them again ahead of the outbox and read every space from the start. No wire change | After a point-in-time restore to an earlier time, devices that wrote after the target were stuck on a device sequence gap and devices past the restored head pulled nothing (the rehearsal of #376) |
+| 2026-12-23 | §5, §6.3, §8.1, §9: load by recency (#175 part 1, from Krishna Adhikari's `feat/175-pin-offload`): `load = { instant_within, by, else = "lazy" }` on table collections (`Load::Recent`, `collection_load_changed` explains it); devices evict records past the window in readable and server spaces synced in full (`_ts_evicted`), skip changes to them, and take them back whole from `POST /v1/spaces/{space}/fetch` (records by id with their merge state, `snapshot_seq`, series chunk changes) when opened (`Client::open_record`, C ABI 414) or due (a change to `by`, a pin, a schema); `Client::evicted` (415); `pin`, `unpin`, `pinned` (410 to 412) keep a record through every time-based eviction; `offload` (413) drops a file's cached copy. Private spaces keep every record until part 2 | Years of chats or rides must not fill a phone, yet an old record still opens when asked for |

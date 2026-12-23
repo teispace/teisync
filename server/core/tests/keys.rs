@@ -172,7 +172,7 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
     assert_eq!(posted.members, vec![m], "bob's open connections leave the space");
 
     // Pulls: everything for the account after its cursor, closed by an empty event at the head.
-    let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![] };
+    let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![], account: None };
     let (sa, welcome) = server.hello(tenant, alice.account, &hello(DeviceId::new_random())).await.unwrap();
     assert!(welcome.contains(&Incoming::KeyPoke { space, seq: Seq(10) }));
     let pulled = server.pull_keys(&sa, space, Seq(3)).await.unwrap();

@@ -79,6 +79,11 @@ pub fn session_owner(account: &[u8], device: Option<&[u8]>) -> Result<(AccountId
     Ok((account, device))
 }
 
+/// A session's family, as stored.
+pub fn session_family(family: &[u8]) -> Result<[u8; 16], StoreError> {
+    family.try_into().map_err(|_| corrupt("session family"))
+}
+
 /// The columns [`space_at`] reads, in its order (without the space id).
 pub const SPACE_COLUMNS: &str = "kind, mode, status, parent, seq, floor, created, bytes, account_id";
 

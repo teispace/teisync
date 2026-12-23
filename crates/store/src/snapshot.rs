@@ -71,6 +71,13 @@ impl Store {
         let s = space.as_bytes().as_slice();
         let tx = self.conn.transaction()?;
         if start {
+            // Read again after a server restore (design §6.5): the snapshot replaces the confirmed state, so what
+            // other devices push again of what the server lost must apply once more on top of it; the changes this
+            // device has queued to go again are applied when the server takes them.
+            tx.exec(
+                "DELETE FROM _ts_applied WHERE space = ?1 AND EXISTS (SELECT 1 FROM _ts_restored WHERE space = ?1)",
+                [s],
+            )?;
             tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
             tx.exec(
                 "INSERT INTO _ts_boot (space, upto, pos) VALUES (?1, ?2, ?3) \
@@ -147,6 +154,7 @@ impl Store {
             tx.exec("DELETE FROM _ts_boot WHERE space = ?1", [s])?;
             // Whichever snapshot it was, the space has every record now.
             tx.exec("DELETE FROM _ts_resnap WHERE space = ?1", [s])?;
+            tx.exec("DELETE FROM _ts_restored WHERE space = ?1", [s])?;
             advance_seq(&tx, space, upto)?;
             SnapshotTook::Done
         };

@@ -1138,6 +1138,15 @@ public enum Method
   METHOD_SEARCH(350),
   /**
    * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  METHOD_WAKE_SPACE(400),
+  /**
+   * <pre>
    * PinRequest -&gt; PinReply. Keeps a record on this device: time never evicts it (load by recency, a feed window's
    * TTL, a stream's `since` window). Local. 410 to 419 are load by recency's (#175).
    * </pre>
@@ -2312,6 +2321,15 @@ public enum Method
   public static final int METHOD_SEARCH_VALUE = 350;
   /**
    * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  public static final int METHOD_WAKE_SPACE_VALUE = 400;
+  /**
+   * <pre>
    * PinRequest -&gt; PinReply. Keeps a record on this device: time never evicts it (load by recency, a feed window's
    * TTL, a stream's `since` window). Local. 410 to 419 are load by recency's (#175).
    * </pre>
@@ -2519,6 +2537,7 @@ public enum Method
       case 323: return METHOD_REVOKE_SUPPORT;
       case 330: return METHOD_LEAVE_WITH;
       case 350: return METHOD_SEARCH;
+      case 400: return METHOD_WAKE_SPACE;
       case 410: return METHOD_PIN;
       case 411: return METHOD_UNPIN;
       case 412: return METHOD_PINNED;

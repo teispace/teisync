@@ -628,6 +628,10 @@ class TeisyncClientTest {
             val personal = client.personalSpace(tenant, account)
             assertEquals(16, personal.size())
             assertFalse(personal == account)
+            val other = client.accountId(tenant, "https://auth.test", "user-2")
+            val dm = client.directSpace(tenant, "dm", account, other)
+            assertEquals(16, dm.size())
+            assertEquals(dm, client.directSpace(tenant, "dm", other, account))
             assertEquals(16, client.recordId(space, "card", ByteString.copyFromUtf8("settings")).size())
             // Leaving with one's records (#156) needs another space, and an account the server has named.
             assertInvalid { client.leaveWith(space, space, 0) }
@@ -805,6 +809,9 @@ class TeisyncClientTest {
                 assertTrue("no handshake yet: nothing dropped", client.leftSpaces().isEmpty())
                 client.dismissLeftSpaces(listOf(space))
                 assertInvalid { client.dismissLeftSpaces(listOf(ByteString.copyFrom(byteArrayOf(1, 2, 3)))) }
+                // Waking a space is a request to pull it, offline too.
+                client.wakeSpace(space)
+                assertInvalid { client.wakeSpace(ByteString.copyFrom(byteArrayOf(1, 2, 3))) }
 
                 val clip = ByteArray(120_000) { (it % 249).toByte() }
                 val file = File(dir, "clip.bin").apply { writeBytes(clip) }

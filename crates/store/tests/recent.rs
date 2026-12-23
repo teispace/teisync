@@ -370,3 +370,35 @@ fn a_schema_that_dates_records_by_another_field_makes_them_due() {
     s.evict_old().unwrap();
     assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
 }
+
+#[test]
+fn after_a_server_restore_a_fetch_is_judged_against_the_new_log() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let old = RecordId::new_v7(1);
+    let c = server.change(space, start, vec![ride(old, "old ride", start)]);
+    s.apply_remote(space, &[c]).unwrap();
+    let later = start + 100 * DAY;
+    wall.0.store(later, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap());
+
+    // The old server's log goes on to seq 5, the last change a like this device skips.
+    let restored = server.records[&old].clone();
+    let mut changes = Vec::new();
+    for n in 2..5 {
+        changes.push(server.change(space, later, vec![ride(RecordId::new_v7(n), "new ride", later)]));
+    }
+    changes.push(server.change(space, later, vec![Op::Add { coll: RIDE, rec: old, tag: FieldTag(3), delta: 1 }]));
+    s.apply_remote(space, &changes).unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap());
+
+    // The server is restored to seq 1, losing the like: its answer as of seq 1 is all there is, and is taken,
+    // although the old log's seq 5 is higher.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    s.fetched(space, Seq(1), &[restored], &[], &[], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", old).unwrap());
+    assert_eq!(title(&s, space, old), Some(Value::from("old ride")));
+}
