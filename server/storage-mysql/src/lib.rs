@@ -3161,6 +3161,14 @@ impl SyncStore for MyStore {
             .await
             .my()?;
             n += tx.affected_rows();
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            tx.exec_drop(
+                "UPDATE blob_uploaders SET account_id = ? WHERE tenant_id = ? AND account_id = ?",
+                (b(AccountId::nil().as_bytes()), b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            n += tx.affected_rows();
             if n > 0 {
                 insert_events(&mut tx, t, SpaceId::nil(), &events, |_| Seq::ZERO).await?;
             }

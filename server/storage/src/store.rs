@@ -396,8 +396,8 @@ pub trait SyncStore: Send + Sync + 'static {
     /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
     /// Its devices' bindings to spaces name the nil account from then on (records it wrote name no author), and stay,
     /// so no other account can take its device ids.
-    /// Files it committed that spaces still hold no longer name it, and files it uploaded that no space holds yet are
-    /// bound to no account. Its spaces and memberships are the caller's to delete or end first; `existed` says the
+    /// Files it committed that spaces still hold no longer name it, and files it uploaded that no space holds yet stay
+    /// bound, to the nil account ([`Self::blob_claim`]), so nobody takes their bytes before they are collected. Its spaces and memberships are the caller's to delete or end first; `existed` says the
     /// caller found some. Returns whether the account existed (`existed`, or any row here), and only then writes
     /// `events` (about no space, seq 0).
     fn account_erase(

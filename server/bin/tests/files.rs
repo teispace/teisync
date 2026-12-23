@@ -369,18 +369,19 @@ async fn a_file_still_uploading_is_its_uploaders_alone() {
     };
     let (owner_token, eve_token) = (token(&owner), token(&eve));
 
+    // A refused request binds nothing: eve's commit of objects nobody uploaded yet doesn't take the file.
+    let (status, out) = http(&addr, "POST", "/v1/files/commit", &eve_token, &commit(evil)).await;
+    assert_eq!(status, 409, "{out}");
     // The owner asks to upload first: the file is bound to the owner's account.
     let (status, urls) = http(&addr, "POST", "/v1/files/batch", &owner_token, &upload(shared)).await;
     assert_eq!(status, 200, "{urls}");
-    // Before the owner commits, eve gets no upload URLs and commits it nowhere.
+    // Eve gets no upload URLs for it, in her space or the shared one.
     for s in [evil, shared] {
         let (status, out) = http(&addr, "POST", "/v1/files/batch", &eve_token, &upload(s)).await;
         assert_eq!(status, 403, "eve uploads into the owner's file: {out}");
-        let (status, out) = http(&addr, "POST", "/v1/files/commit", &eve_token, &commit(s)).await;
-        assert_eq!(status, 403, "eve commits the owner's file: {out}");
     }
 
-    // The owner uploads the bytes and commits.
+    // The owner uploads the bytes.
     let urls: serde_json::Value = serde_json::from_str(&urls).unwrap();
     let action = &urls["objects"][0]["action"];
     let method = reqwest::Method::from_bytes(action["method"].as_str().unwrap().as_bytes()).unwrap();
@@ -390,6 +391,11 @@ async fn a_file_still_uploading_is_its_uploaders_alone() {
     }
     let sent = put.send().await.unwrap();
     assert!(sent.status().is_success(), "{:?}", sent.text().await);
+    // Every object is stored, and still eve commits it nowhere before the owner does.
+    for s in [evil, shared] {
+        let (status, out) = http(&addr, "POST", "/v1/files/commit", &eve_token, &commit(s)).await;
+        assert_eq!(status, 403, "eve commits the owner's file: {out}");
+    }
     let (status, out) = http(&addr, "POST", "/v1/files/commit", &owner_token, &commit(shared)).await;
     assert_eq!(status, 204, "{out}");
 

@@ -924,9 +924,9 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
 
 /// A file no space holds is bound to the first account that asks to upload it (#188): only that account attaches it
 /// then, another is refused in the attach's own transaction with nothing written. The binding goes once a space holds
-/// the file (who may add it is the gateway's read check from then), when garbage collection is done with it unless a
-/// new upload moved its schedule, and with its account. Tenants don't share bindings, and a file with none attaches as
-/// before.
+/// the file (who may add it is the gateway's read check from then), and when garbage collection is done with it
+/// unless a new upload moved its schedule; an erased account's bindings name the nil account until then. Tenants
+/// don't share bindings, and a file with none attaches as before.
 pub async fn blob_uploads_bind_to_their_first_uploader<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
     let other = new_space(SpaceMode::Private, vec![]);
@@ -972,9 +972,13 @@ pub async fn blob_uploads_bind_to_their_first_uploader<S: SyncStore>(store: &S) 
     assert_eq!(store.blob_claim(t, gone, b, due).await.unwrap(), Some(b), "collected: the next upload binds it");
     assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(a), "still uploading: the binding stays");
 
-    // Erasing an account forgets its bindings.
+    // Erasing an account leaves its uploads bound to no account: nobody takes their bytes before collection.
     store.account_erase(t, a, format!("uploads-{a}"), true, vec![]).await.unwrap();
-    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(b));
+    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(AccountId::nil()));
+    let e = store.blob_attach(t, s2, moved, 10, b, NOW_MS, None, vec![]).await.unwrap_err();
+    assert!(matches!(e, StoreError::BlobTaken), "{e:?}");
+    store.blob_gc_done(t, moved, due + 1_000).await.unwrap();
+    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(b), "collected: the next upload binds it");
 }
 
 /// Files are released, collected after their grace period, counted per account, and report events only when

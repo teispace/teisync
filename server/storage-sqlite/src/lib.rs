@@ -1355,6 +1355,13 @@ impl SyncStore for SqliteStore {
                     params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
                 )
                 .db()?;
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            n += tx
+                .execute(
+                    "UPDATE blob_uploaders SET account_id = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
+                )
+                .db()?;
             if n > 0 {
                 insert_events(&tx, t, SpaceId::nil(), &events, |_| Seq::ZERO)?;
             }
