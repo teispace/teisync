@@ -17,7 +17,7 @@ use teisync_foundation::{
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
     OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest,
-    session_owner, sql_u64,
+    session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
@@ -76,7 +76,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0037_space_authors.sql"),
     include_str!("0038_blob_retention.sql"),
     include_str!("0039_record_search.sql"),
-    include_str!("0041_restore_marks.sql"),
+    include_str!("0040_blob_uploaders.sql"),
+    include_str!("0043_restore_marks.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -305,6 +306,31 @@ fn gc_schedule(conn: &Connection, t: TenantId, blob: [u8; 16], due_ms: i64) -> R
     .execute(params![t.as_bytes(), blob, due_ms])
     .db()?;
     Ok(())
+}
+
+/// Whether some space holds `blob` (a hold, released or not).
+fn blob_held(conn: &Connection, t: TenantId, blob: [u8; 16]) -> Result<bool, StoreError> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2)")
+        .db()?
+        .query_row(params![t.as_bytes(), blob], |r| r.get(0))
+        .db()
+}
+
+/// Binds `blob` to `a` unless an account is bound to it already; returns the account bound to it.
+fn blob_bind(conn: &Connection, t: TenantId, blob: [u8; 16], a: AccountId) -> Result<AccountId, StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO blob_uploaders (tenant_id, blob_id, account_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT (tenant_id, blob_id) DO NOTHING",
+    )
+    .db()?
+    .execute(params![t.as_bytes(), blob, a.as_bytes()])
+    .db()?;
+    let owner: Vec<u8> = conn
+        .prepare_cached("SELECT account_id FROM blob_uploaders WHERE tenant_id = ?1 AND blob_id = ?2")
+        .db()?
+        .query_row(params![t.as_bytes(), blob], |r| r.get(0))
+        .db()?;
+    id(&owner, AccountId::from_slice, "account id")
 }
 
 /// The pending events of a feed (`?1`) due at `?2` with no earlier pending event of their space that isn't due,
@@ -858,6 +884,10 @@ impl SyncStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            // A file no space holds goes only to the account its upload is bound to (`blob_claim`).
+            if !blob_held(&tx, t, blob)? && blob_bind(&tx, t, blob, a)? != a {
+                return Err(StoreError::BlobTaken);
+            }
             let prior: Option<(Option<i64>, Option<i64>)> = tx
                 .prepare_cached(
                     "SELECT released_ms, expires_ms FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3",
@@ -898,8 +928,28 @@ impl SyncStore for SqliteStore {
                 let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&tx, t, s, &events, |_| head)?;
             }
+            // A space holds it now: the upload's binding has done its work.
+            tx.execute("DELETE FROM blob_uploaders WHERE tenant_id = ?1 AND blob_id = ?2", params![t.as_bytes(), blob])
+                .db()?;
             tx.commit().db()?;
             Ok(added)
+        })
+        .await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            gc_schedule(&tx, t, blob, gc_due_ms)?;
+            let owner = if blob_held(&tx, t, blob)? { None } else { Some(blob_bind(&tx, t, blob, a)?) };
+            tx.commit().db()?;
+            Ok(owner)
         })
         .await
     }
@@ -1051,11 +1101,20 @@ impl SyncStore for SqliteStore {
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
         call(&self.writer, move |conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            tx.execute(
                 "DELETE FROM blob_gc WHERE tenant_id = ?1 AND blob_id = ?2 AND due_ms <= ?3",
                 params![t.as_bytes(), blob, leased_until_ms],
             )
             .db()?;
+            // Unless a new upload moved the schedule, the upload's binding goes with it.
+            tx.execute(
+                "DELETE FROM blob_uploaders WHERE tenant_id = ?1 AND blob_id = ?2
+                 AND NOT EXISTS (SELECT 1 FROM blob_gc WHERE tenant_id = ?1 AND blob_id = ?2)",
+                params![t.as_bytes(), blob],
+            )
+            .db()?;
+            tx.commit().db()?;
             Ok(())
         })
         .await
@@ -1324,6 +1383,13 @@ impl SyncStore for SqliteStore {
             n += tx
                 .execute(
                     "UPDATE space_authors SET account_id = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
+                )
+                .db()?;
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            n += tx
+                .execute(
+                    "UPDATE blob_uploaders SET account_id = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
                     params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
                 )
                 .db()?;
@@ -1960,6 +2026,7 @@ impl SyncStore for SqliteStore {
                 if let Some(expires) = successor {
                     let (account, device) = session_owner(&account, device.as_deref())?;
                     return Ok(SessionRotation::Repeated {
+                        family: session_family(&family)?,
                         account,
                         device,
                         expires_at_ms: u64::try_from(expires).unwrap_or(0),
@@ -1987,7 +2054,20 @@ impl SyncStore for SqliteStore {
             .db()?;
             tx.commit().db()?;
             let (account, device) = session_owner(&account, device.as_deref())?;
-            Ok(SessionRotation::Rotated { account, device })
+            Ok(SessionRotation::Rotated { account, device, family: session_family(&family)? })
+        })
+        .await
+    }
+
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = ?1 AND account_id = ?2 AND (NOT ?3 OR device_id IS NULL)",
+                    params![t.as_bytes(), a.as_bytes(), unbound_only],
+                )
+                .db()?;
+            Ok(n as u64)
         })
         .await
     }

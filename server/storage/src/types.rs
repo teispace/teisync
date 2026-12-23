@@ -1886,6 +1886,8 @@ pub enum SessionRotation {
         account: AccountId,
         /// The device it was issued to.
         device: Option<DeviceId>,
+        /// The sign-in it descends from.
+        family: [u8; 16],
     },
     /// The token was rotated to this same `next` within the grace window, and `next` is still unused: the device
     /// lost the answer and asks again. Nothing changes; the device gets the pair it missed.
@@ -1894,6 +1896,8 @@ pub enum SessionRotation {
         account: AccountId,
         /// The device it was issued to.
         device: Option<DeviceId>,
+        /// The sign-in it descends from.
+        family: [u8; 16],
         /// When `next` expires (Unix milliseconds), as stored at the rotation.
         expires_at_ms: u64,
     },
