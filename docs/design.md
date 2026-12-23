@@ -802,8 +802,22 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
     own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
-    #184 part 2) re-applies. Membership and key-log events after the restore point (private spaces) are part 2 too.
+    #184 part 2) re-applies. Private spaces' key logs below.
     The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
+  - **Private spaces' key logs** (#184 part 2b, `crate::resync` in `teisync-client`): on the new epoch each private
+    space's key log is read again from 0, every membership entry the device holds compared with the server's (the
+    common start, and the first index where the server has another entry: a fork). Once the read reaches the
+    server's head the device's log goes back to the common start; the run of this account's own entries right after
+    it is posted again exactly as it was (signed and chained, checked by the server as the first time), with the key
+    of each epoch it starts wrapped to every member again (sealed for a parent's members under a parent) and the
+    space's keys for accounts it added with history; then the device's certificate. Each entry leaves the queue when
+    the server relays it back. On a fork, or for own entries after another account's lost one, they are let go of,
+    the keys of epochs the server lacks are dropped, and removals among them are made again as new entries (with a new
+    epoch), so an account removed after the restore point stays out. Nothing is sealed in the space until it
+    settles; and a whole handshake list that leaves out a space still reading its key log doesn't drop it, as the
+    account's membership may be on its way back. Limits: an account with no device left, entries after another's
+    lost entry that nobody posts again, wraps of epochs whose rotator doesn't come back, and the account box (outside
+    the key log).
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2973,3 +2987,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-23 | §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot` | 10k likes a minute on one post must not serialise on the space lock |
 | 2026-12-23 | §2, §6.2, §6.3, §8.4: account feed (#183): `changed_ms` on spaces and members and the `space_departures` table (Postgres/SQLite 0041, MySQL 0037; `members_by_account` on Postgres and SQLite) and `SyncStore::account_spaces_since` on all three backends; `Hello.account_feed`/`account_cursor` (10, 11), `Welcome.account_cursor`/`partial`/`left`/`spaces_digest` (8 to 11), `SpaceGrant.head_seq` filled and `key_seq` (9), all additive; a partial `Welcome` after the handshake and on regrants for feed sessions; archived spaces sleep (not pulled from a whole list, not followed live), `Client::wake_space`, C ABI `METHOD_WAKE_SPACE` (400), Swift `wakeSpace`, Kotlin `wakeSpace`; device table `_ts_head`; `[sync] feed_margin_ms`; `spaces_digest` and `SpaceId::direct` **[frozen]** (C ABI `DeriveIdRequest.direct_space`, Swift `directSpace`, Kotlin `directSpace`) | A rider with hundreds of spaces reconnects with one cursor instead of a position per space, and hears only of the few that moved |
 | 2026-12-23 | §6.5, §12: restore safety (#184 part 1): `teisync-server new-epoch` (and `migrate` on a database whose `backend_epoch` row was deleted) gives a restored database a new epoch and marks every device sequence (`device_seqs.restored`, migrations 0043/0043/0039 on SQLite/Postgres/MySQL); a marked device's first change past its stored seq may skip the gap once (`SpaceWrite::restored`, `CommitBatch::restored`); devices keep accepted change sets 14 days / 32 MiB (`_ts_acked`), and on a new epoch in `Welcome` push them again ahead of the outbox and read every space from the start. No wire change | After a point-in-time restore to an earlier time, devices that wrote after the target were stuck on a device sequence gap and devices past the restored head pulled nothing (the rehearsal of #376) |
+| 2026-12-23 | §6.5, §7.3: private spaces' key logs after a restore (#184 part 2b): on a new backend epoch each private space's key log is read again from 0 and compared with the device's; the device's log goes back to the server's, its own lost entries are posted again as they were with the keys of the epochs they start wrapped again, removals that can't follow are made again, nothing is sealed until it settles, and a space still reading isn't dropped from the grants meanwhile. `Keyring::restore`, `resyncing`, `caught_up`; `StoreKeyring::resync_events`, `resync_refused`, `recert_spaces`; `Store::keyring_rewind`. No wire or server storage change | A restore lost membership entries, epoch keys and certificates; a member removed after the restore point was back on the server, and devices ahead of the restored key log missed what came after |

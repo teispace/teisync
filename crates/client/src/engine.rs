@@ -742,6 +742,10 @@ impl SyncEngine {
         // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
         // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
         // With the account feed the list may be only the spaces that moved: the store merges it into the whole list.
+        // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
+        let restored = self.restored(store, backend_epoch)?;
+        let settling = self.settling_grants(store, spaces, feed)?;
+        let spaces = settling.as_slice();
         let (dropped, whole, matches) = granted(store, account, spaces, feed, handshake)?;
         let listed: BTreeSet<SpaceId> = spaces.iter().map(|g| g.space).collect();
         let spaces = whole.as_deref().unwrap_or(spaces);
@@ -789,8 +793,6 @@ impl SyncEngine {
             self.retry.remove(open);
         }
         self.closed = closed;
-        // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
-        let restored = self.restored(store, backend_epoch)?;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         if opened {
             self.gate_on_keys(store, &spaces, out)?;
@@ -1027,6 +1029,24 @@ impl SyncEngine {
         let (have, have_filter) = sub.have(self.exact_windows.contains(&sub.id));
         let positions = sub.positions;
         Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter, positions }
+    }
+
+    /// The handshake's list, plus the private spaces still reading their key log after a restore that a whole list
+    /// leaves out: those aren't dropped yet, as the restore may have lost the account's membership, which an admin's
+    /// device is about to post again (design §6.5).
+    fn settling_grants(
+        &self,
+        store: &Store,
+        spaces: &[SpaceGrant],
+        feed: Option<&WelcomeFeed>,
+    ) -> Result<Vec<SpaceGrant>, StoreError> {
+        let mut out = spaces.to_vec();
+        if feed.is_none_or(|f| !f.partial) {
+            let settling = self.keyring.resyncing();
+            let held = store.grants()?.into_iter();
+            out.extend(held.filter(|g| settling.contains(&g.space) && !spaces.iter().any(|l| l.space == g.space)));
+        }
+        Ok(out)
     }
 
     /// Notes the server's database id from a handshake; `true` when it changed (a restore, design §6.5), and then

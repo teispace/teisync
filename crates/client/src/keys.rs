@@ -1481,6 +1481,12 @@ impl StoreKeyring {
         Ok(spaces)
     }
 
+    /// Whether a private space is still settling with a restored server, or this device's certificate is still to go
+    /// to one ([`Self::restore`]).
+    pub fn settling(&self) -> bool {
+        self.read(|s| !s.resync.is_empty() || !s.recert.is_empty()).unwrap_or(false)
+    }
+
     /// The private spaces reading their key log again after a restore.
     pub fn resyncing(&self) -> Vec<SpaceId> {
         self.read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Reading).map(|(sp, _)| *sp).collect())
@@ -2625,6 +2631,120 @@ mod tests {
             k.receive(store, space, Seq(seq), e).unwrap();
         }
         seq
+    }
+
+    /// A restored server lost Alice's addition of Carol and removal of Bob (and the epoch without him). Alice's
+    /// device reads the space's key log again, settles on what the server has, posts its lost entries again as they
+    /// were with the new epoch's key wrapped to every member, and seals again once they are back. Bob's device, which
+    /// saw its removal, goes back to the server's log, and gets nothing of the new epoch.
+    #[test]
+    fn a_restored_key_log_gets_its_entries_back() {
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        // The server's key log: before the backup, then after it.
+        let mut log: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        feed(&alice, &mut sa, space, &log, 0);
+        let add_bob = alice.add_events(space, &bob.card().unwrap(), 2).unwrap();
+        feed(&alice, &mut sa, space, &add_bob, log.len() as u64);
+        log.extend(add_bob);
+        let backup = log.clone();
+        let add_carol = alice.add_events(space, &carol.card().unwrap(), 2).unwrap();
+        feed(&alice, &mut sa, space, &add_carol, log.len() as u64);
+        log.extend(add_carol);
+        let remove = alice.remove_events(space, bob.account.identity_public()).unwrap();
+        feed(&alice, &mut sa, space, &remove, log.len() as u64);
+        log.extend(remove);
+        catch_up(&bob, &mut sb, space, &log);
+        let epoch = alice.current(space).unwrap().epoch;
+        assert_eq!(epoch, 1);
+        assert!(bob.log(space).unwrap().member(&bob.account.identity_public()).is_none());
+
+        // The restore: the server has `backup`. Alice reads it again, and settles.
+        for (k, st) in [(&alice, &mut sa), (&bob, &mut sb)] {
+            assert_eq!(k.restore(st).unwrap(), vec![space]);
+            assert!(k.current(space).is_none(), "nothing sealed until it settles");
+            assert_eq!(k.resyncing(), vec![space]);
+            feed(k, st, space, &backup, 0);
+            assert_eq!(k.caught_up(st, space).unwrap(), CaughtUp::Changed);
+        }
+        let members = |k: &StoreKeyring| k.log(space).unwrap().members().count();
+        assert_eq!(members(&alice), 2, "back to what the server has: Alice and Bob");
+        assert!(alice.current(space).is_none(), "its entries go first");
+        assert!(alice.epoch(space, epoch).is_some(), "the key of the epoch it starts again stays");
+        assert_eq!(bob.epoch(space, epoch).map(|k| k.epoch), None, "never had it");
+        assert!(bob.resync_spaces().is_empty(), "Bob signed nothing it lost");
+        assert_eq!(alice.resync_spaces(), vec![space]);
+
+        // Alice posts them again; the server relays them back to everyone.
+        let again = alice.resync_events(space).unwrap().unwrap();
+        assert!(again.len() > 4, "the entries, the new epoch's key for each member, Carol's history");
+        let mut server = backup.clone();
+        server.extend(again);
+        for (k, st) in [(&alice, &mut sa), (&bob, &mut sb), (&carol, &mut sc)] {
+            catch_up(k, st, space, &server);
+        }
+        assert_eq!(alice.resync_spaces(), vec![]);
+        assert_eq!(alice.recert_spaces(), vec![space], "its certificate goes again too");
+        assert_eq!(alice.current(space).unwrap().epoch, epoch, "sealing again, under the epoch Bob doesn't hold");
+        assert_eq!(members(&alice), 2, "Alice and Carol");
+        assert_eq!(carol.current(space).unwrap().epoch, epoch, "Carol has the keys again, from the server's log");
+        assert!(carol.epoch(space, 0).is_some(), "with the history she was added with");
+        assert!(bob.log(space).unwrap().member(&bob.account.identity_public()).is_none(), "Bob is out again");
+        assert!(bob.epoch(space, epoch).is_none());
+        alice.recert_done(&mut sa, space).unwrap();
+        bob.recert_done(&mut sb, space).unwrap();
+        assert!(!alice.settling() && !bob.settling());
+    }
+
+    /// Another member got the place of this account's lost entries first: they are let go of, and a removal among
+    /// them is made again as a new entry.
+    #[test]
+    fn a_fork_lets_lost_entries_go_and_removes_again() {
+        let (mut sa, mut sd) = (store(), store());
+        let keys = Arc::new(AccountKeys::generate().unwrap());
+        let alice = StoreKeyring::open(&mut sa, keys.clone()).unwrap();
+        let dan = StoreKeyring::open(&mut sd, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = AccountKeys::generate().unwrap();
+        let bob_card = AccountCard::new(&bob).unwrap();
+        let space = SpaceId::new_v7(2);
+        let mut log: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        feed(&alice, &mut sa, space, &log, 0);
+        for card in [dan.card().unwrap(), bob_card] {
+            let add = alice.add_events(space, &card, ROLE_ADMIN).unwrap();
+            feed(&alice, &mut sa, space, &add, log.len() as u64);
+            log.extend(add);
+        }
+        catch_up(&dan, &mut sd, space, &log);
+        let backup = log.clone();
+        // Lost: Alice removes Bob.
+        let remove = alice.remove_events(space, bob.identity_public()).unwrap();
+        feed(&alice, &mut sa, space, &remove, log.len() as u64);
+        // After the restore, Dan rotates first on the server's log (the same place).
+        let dan_first = dan.rotate_events(space).ok().flatten().unwrap_or_else(|| {
+            let mut l = dan.log(space).unwrap();
+            let e = l.sign(&dan.account, Action::Rotate { epoch: l.epoch() + 1 }).unwrap();
+            l.apply(e.clone()).unwrap();
+            vec![KeyPayload::Member(e).to_bytes().unwrap()]
+        });
+        let mut server = backup.clone();
+        server.extend(dan_first);
+        alice.restore(&mut sa).unwrap();
+        feed(&alice, &mut sa, space, &server, 0);
+        assert_eq!(alice.caught_up(&mut sa, space).unwrap(), CaughtUp::Reread, "the server forked from here");
+        feed(&alice, &mut sa, space, &server, 0);
+        assert_eq!(alice.caught_up(&mut sa, space).unwrap(), CaughtUp::Changed);
+        assert!(alice.resync_spaces().is_empty(), "its removal can't follow Dan's entry");
+        assert_eq!(alice.removal_requests(), vec![(space, bob.identity_public())], "it is made again");
+        assert!(alice.current(space).is_none(), "nothing sealed while Bob is still in");
+        let again = alice.remove_events(space, bob.identity_public()).unwrap();
+        server.extend(again);
+        catch_up(&alice, &mut sa, space, &server);
+        assert!(
+            alice.removal_requests().is_empty() && alice.log(space).unwrap().member(&bob.identity_public()).is_none()
+        );
     }
 
     #[test]
