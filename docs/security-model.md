@@ -361,7 +361,7 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   §5.4).
 - **R8. Recovery contacts are social.** A threshold of colluding contacts, with the asking device's code each time,
   can recover the account. Owners choose the threshold.
-- **R9. External audit.** Not yet done (#188). The internal review is `docs/security-review-2026-12.md`.
+- **R9. External audit.** Not yet done (#399). The internal review is `docs/security-review-2026-12.md`.
 - **R10. A member of a child space who isn't in its parent trusts the server for who in the parent may write.** It
   doesn't see the parent's log, on purpose. With a colluding server, an account that holds the child's current epoch
   key could add changes that only such a member's devices take (#282). It can't give them an epoch key.

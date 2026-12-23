@@ -1,7 +1,7 @@
 # Internal security review, December 2026 (#188)
 
-Status: done on `main` at 654a7d91 (2026-12-23), with the fixes listed below. The external audit (#188's last part) is
-a separate step; §6 says what it should look at first. The threat model this review checked against is
+Status: done on `main` at 654a7d91 (2026-12-23), with the fixes listed below. The external audit is a separate
+step, tracked in #399; §6 says what it should look at first. The threat model this review checked against is
 `docs/security-model.md`.
 
 ## 1. Scope
@@ -167,7 +167,7 @@ needs a colluding server.
   - the Docker and Kubernetes deployment files.
 - **Accepted by design** (`docs/security-model.md` §7): R1 to R10, including the absence of key transparency (R3)
   and metadata (R4).
-- **The external audit.**
+- **The external audit** (#399).
 
 ## 6. What the external audit should look at first
 
