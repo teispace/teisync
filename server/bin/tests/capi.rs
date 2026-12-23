@@ -192,7 +192,10 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
 
     // Windows: subscribe, read the feed in order, refresh, unsubscribe.
     let id = alice
-        .ok::<pb::SubscribeReply>(Method::Subscribe, &pb::SubscribeRequest { stream: "feed".into(), params: [].into() })
+        .ok::<pb::SubscribeReply>(
+            Method::Subscribe,
+            &pb::SubscribeRequest { stream: "feed".into(), ..Default::default() },
+        )
         .id;
     let bodies = |e: &Engine| -> Vec<Value> {
         let w = e.ok::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).window;
