@@ -1,0 +1,17 @@
+# The getting-started server without Docker, on SQLite (docs/getting-started/server.md); run from the repository root:
+#   TEISYNC_ALLOW_DEV_SECRETS=1 cargo run -p teisync-server -- examples/quickstart/teisync.local.toml
+# The same tenant and secret as teisync.toml. CI runs the Rust quickstart against this file.
+listen = "127.0.0.1:8080"
+schema = "examples/quickstart/schema.toml"
+
+[storage]
+url = "sqlite:target/quickstart.db"
+
+[personal_space]
+mode = "readable"
+
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://auth.quickstart.test"
+audiences = ["teisync"]
+hs256_dev_secret = "a development secret of at least thirty-two bytes"

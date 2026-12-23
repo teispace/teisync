@@ -1,0 +1,2 @@
+change: §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`)
+why: Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1)
