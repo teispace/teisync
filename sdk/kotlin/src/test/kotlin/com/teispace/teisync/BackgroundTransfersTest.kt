@@ -47,14 +47,14 @@ class BackgroundTransfersTest {
     @Test
     fun theNextRunIsWhenTheEngineSaysTheNextUploadIsDue() {
         val due = System.currentTimeMillis() + 60_000
-        BackgroundTransfers.scheduleNext(context, UploadRun(due, onMetered = true, onLowPower = true, sent = 4), self = false)
+        BackgroundTransfers.scheduleNext(context, UploadRun(due, onMetered = true, onLowPower = true, sent = 4))
         val info = work.getWorkInfosForUniqueWork(BackgroundTransfers.RETRY).get().single()
         assertTrue("${info.initialDelayMillis}", info.initialDelayMillis in 50_000..60_000)
         assertEquals(NetworkType.CONNECTED, info.constraints.requiredNetworkType)
         assertFalse(info.constraints.requiresBatteryNotLow())
         assertTrue(BackgroundTransfers.RETRY in info.tags)
         // Nothing waits: nothing is scheduled.
-        BackgroundTransfers.scheduleNext(context, UploadRun(0, onMetered = true, onLowPower = false, sent = 0), self = false)
+        BackgroundTransfers.scheduleNext(context, UploadRun(0, onMetered = true, onLowPower = false, sent = 0))
         assertEquals(1, work.getWorkInfosForUniqueWork(BackgroundTransfers.RETRY).get().size)
     }
 

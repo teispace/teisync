@@ -145,11 +145,23 @@ class TransferRunnerTest {
             val value = a.attach(newSpace(), ByteString.copyFrom(ByteArray(9_000_000) { it.toByte() }), "video/mp4")
             val calls = AtomicInteger()
             // The first request goes, the second hangs until WorkManager stops the worker.
-            val runner = TransferRunner(a) { _ -> if (calls.getAndIncrement() == 0) null else { Thread.sleep(20_000); null } }
+            val runner = TransferRunner(a) { _, abort ->
+                if (calls.getAndIncrement() == 0) {
+                    null
+                } else {
+                    // A socket blocked in a write ignores interrupts: closing it is what ends the request.
+                    val gone = java.util.concurrent.CountDownLatch(1)
+                    abort { gone.countDown() }
+                    gone.await(20, java.util.concurrent.TimeUnit.SECONDS)
+                    "closed"
+                }
+            }
             val job = launch { runner.runUploads() }
             while (calls.get() < 2) delay(20)
+            val stopped = System.nanoTime()
             job.cancel()
             job.join()
+            assertTrue("closed, not waited out", System.nanoTime() - stopped < 10_000_000_000L)
             // Back in the queue with backoff, not leased for a day.
             assertEquals(1, a.uploadState(value)?.attempts)
             assertEquals(UploadPhase.UPLOAD_PHASE_QUEUED, a.uploadState(value)?.phase)

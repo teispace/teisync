@@ -13,17 +13,22 @@ import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.google.protobuf.InvalidProtocolBufferException
 import com.teispace.teisync.proto.sync.v1.ValueMsg
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
@@ -59,7 +64,8 @@ public data class UploadRun(
  */
 public class TransferRunner internal constructor(
     private val client: TeisyncClient,
-    private val send: (TransferTask) -> String?,
+    /** Runs one request: null when it succeeded, else why not. It hands `abort` what stops it mid-way. */
+    private val send: (task: TransferTask, abort: (() -> Unit) -> Unit) -> String?,
 ) {
     public constructor(client: TeisyncClient) : this(client, HttpTransfer::run)
 
@@ -81,7 +87,10 @@ public class TransferRunner internal constructor(
             if (bytes >= LARGE_BYTES) beforeLarge(bytes)
             run(plan.tasksList)
             sent += plan.tasksCount
-            if (round++ >= rounds) break
+            if (round++ >= rounds) {
+                // More may be due: the next run goes at once rather than wait for a time this plan doesn't know.
+                return UploadRun(System.currentTimeMillis(), plan.onMetered, plan.onLowPower, sent)
+            }
             plan = client.planUploads(maxFiles)
         }
         return UploadRun(plan.nextAtMs, plan.onMetered, plan.onLowPower, sent)
@@ -101,30 +110,44 @@ public class TransferRunner internal constructor(
         return done
     }
 
-    /** Runs [tasks] in order, reporting each. Stopped (WorkManager's constraints went), it reports the rest as failed. */
+    /**
+     * Runs [tasks] in order, reporting each. Stopped (WorkManager's constraints went) or failed on the way, it reports
+     * the rest as failed, so their files go back to the engine's queue now rather than when the day's lease runs out.
+     */
     private suspend fun run(tasks: List<TransferTask>): List<TransferReport> {
         val reports = ArrayList<TransferReport>(tasks.size)
         var i = 0
         try {
             while (i < tasks.size) {
                 val t = tasks[i]
-                val error = runInterruptible(Dispatchers.IO) { send(t) }
-                reports += client.reportTransfer(t.id, error)
+                reports += client.reportTransfer(t.id, sendCancellably(t))
                 i++
             }
-        } catch (e: CancellationException) {
-            // Back to the engine's queue now, rather than when the day's lease runs out.
-            withContext(NonCancellable) {
-                for (t in tasks.drop(i)) {
-                    try {
-                        client.reportTransfer(t.id, "stopped")
-                    } catch (_: TeisyncException) {
+        } finally {
+            if (i < tasks.size) {
+                withContext(NonCancellable) {
+                    for (t in tasks.drop(i)) {
+                        try {
+                            client.reportTransfer(t.id, "stopped")
+                        } catch (_: TeisyncException) {
+                        }
                     }
                 }
             }
-            throw e
         }
         return reports
+    }
+
+    /** One request on the IO threads; cancelled, its connection is closed, since a blocked socket ignores interrupts. */
+    private suspend fun sendCancellably(t: TransferTask): String? = coroutineScope {
+        val abort = AtomicReference<(() -> Unit)?>(null)
+        val request = async(Dispatchers.IO) { runInterruptible { send(t) { abort.set(it) } } }
+        try {
+            request.await()
+        } catch (e: CancellationException) {
+            abort.get()?.invoke()
+            throw e
+        }
     }
 
     public companion object {
@@ -135,12 +158,13 @@ public class TransferRunner internal constructor(
 
 /** One planned request over HttpURLConnection: the staged file streamed with its length, or the body to the path. */
 internal object HttpTransfer {
-    fun run(t: TransferTask): String? {
+    fun run(t: TransferTask, abort: (() -> Unit) -> Unit): String? {
         val conn = try {
             URL(t.url).openConnection() as HttpURLConnection
         } catch (e: IOException) {
             return e.toString()
         }
+        abort { conn.disconnect() }
         return try {
             conn.requestMethod = t.method
             conn.connectTimeout = 30_000
@@ -173,6 +197,9 @@ internal object HttpTransfer {
             null
         } catch (e: IOException) {
             e.toString()
+        } catch (e: RuntimeException) {
+            // A header or method HttpURLConnection refuses: a failed request, not a crashed worker.
+            e.toString()
         } finally {
             conn.disconnect()
         }
@@ -191,7 +218,12 @@ public class TransferWorker(context: Context, params: WorkerParameters) : Corout
             val value = inputData.getByteArray(BackgroundTransfers.KEY_VALUE)
             val path = inputData.getString(BackgroundTransfers.KEY_PATH)
             if (value != null && path != null) {
-                if (runner.runDownload(ValueMsg.parseFrom(value), path)) Result.success() else Result.retry()
+                when {
+                    runner.runDownload(ValueMsg.parseFrom(value), path) -> Result.success()
+                    // Gone from the server, say: not forever.
+                    runAttemptCount + 1 >= MAX_DOWNLOAD_ATTEMPTS -> Result.failure()
+                    else -> Result.retry()
+                }
             } else {
                 val run = runner.runUploads(beforeLarge = { bytes ->
                     provider.transferForegroundInfo(applicationContext, bytes)?.let { info ->
@@ -202,12 +234,24 @@ public class TransferWorker(context: Context, params: WorkerParameters) : Corout
                         }
                     }
                 })
-                BackgroundTransfers.scheduleNext(applicationContext, run, BackgroundTransfers.RETRY in tags)
+                BackgroundTransfers.scheduleNext(applicationContext, run)
                 Result.success()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: TeisyncException) {
             if (e.code == ErrorCode.ERROR_CODE_RETRY) Result.retry() else Result.failure()
+        } catch (_: InvalidProtocolBufferException) {
+            Result.failure()
+        } catch (_: Exception) {
+            // The app couldn't open its client (a full disk, say): WorkManager's backoff.
+            Result.retry()
         }
+    }
+
+    private companion object {
+        /** Tries of one download before it fails for good. */
+        const val MAX_DOWNLOAD_ATTEMPTS = 8
     }
 }
 
@@ -250,14 +294,20 @@ public object BackgroundTransfers {
         WorkManager.getInstance(context).enqueueUniqueWork("teisync-download:$path", ExistingWorkPolicy.REPLACE, request)
     }
 
-    /** After a run: the next one when the engine says an upload is due again ([self]: called from that very work). */
-    internal fun scheduleNext(context: Context, run: UploadRun, self: Boolean) {
+    /** After a run: the next one when the engine says an upload is due again. */
+    internal fun scheduleNext(context: Context, run: UploadRun) {
         if (run.nextAtMs <= 0) return
         val delay = (run.nextAtMs - System.currentTimeMillis()).coerceAtLeast(0)
-        // Replacing the running work would cancel it: from itself, the next one goes after it.
-        val policy = if (self) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
-        WorkManager.getInstance(context)
-            .enqueueUniqueWork(RETRY, policy, uploads(run.onMetered, run.onLowPower, delay, RETRY))
+        val work = WorkManager.getInstance(context)
+        // Replacing a running retry (this very worker, or one moving a large file) would cancel it: then the next one
+        // goes after it.
+        val running = try {
+            work.getWorkInfosForUniqueWork(RETRY).get().any { it.state == WorkInfo.State.RUNNING }
+        } catch (_: Exception) {
+            true
+        }
+        val policy = if (running) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
+        work.enqueueUniqueWork(RETRY, policy, uploads(run.onMetered, run.onLowPower, delay, RETRY))
     }
 
     internal fun constraints(onMetered: Boolean, onLowPower: Boolean): Constraints =
