@@ -2955,7 +2955,7 @@ pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
     let before: Vec<_> = [change(a, 1, vec![1]), change(a, 2, vec![2]), change(kept, 1, vec![3])].into();
     commit(store, t, s, accepts(&before)).await.unwrap();
     let mut w = store.begin_write(t, s).await.unwrap();
-    assert!(!w.restored(a).await.unwrap(), "no restore since its last commit");
+    assert!(!w.restored(a, NOW_MS).await.unwrap(), "no restore since its last commit");
     drop(w);
 
     let old = store.backend_epoch().await.unwrap();
@@ -2963,8 +2963,9 @@ pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
     assert_ne!(epoch, old);
     assert_ne!(epoch.0, [0; 16]);
     let mut w = store.begin_write(t, s).await.unwrap();
-    assert!(w.restored(a).await.unwrap());
-    assert!(w.restored(b).await.unwrap(), "no sequence in a restored database");
+    assert!(w.restored(a, NOW_MS).await.unwrap());
+    assert!(w.restored(b, NOW_MS).await.unwrap(), "no sequence in a database restored since");
+    assert!(!w.restored(b, NOW_MS + 1).await.unwrap(), "not after its grace");
     assert_eq!(w.device_seqs(&[a]).await.unwrap(), vec![(a, DeviceSeq(2))], "the sequence itself stays");
     drop(w);
 
@@ -2980,8 +2981,8 @@ pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
     assert_eq!(out.seqs, vec![Some(Seq(4)), Some(Seq(5))]);
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(w.device_seqs(&[a]).await.unwrap(), vec![(a, DeviceSeq(7))]);
-    assert!(!w.restored(a).await.unwrap(), "its commit cleared the mark");
-    assert!(w.restored(kept).await.unwrap(), "the others keep theirs");
+    assert!(!w.restored(a, NOW_MS).await.unwrap(), "its commit cleared the mark");
+    assert!(w.restored(kept, NOW_MS).await.unwrap(), "the others keep theirs");
     drop(w);
     let e = commit(store, t, s, accepts(&[change(a, 9, vec![])])).await.unwrap_err();
     assert!(matches!(e, StoreError::DeviceSeqGap { expected: DeviceSeq(8), .. }), "{e:?}");
@@ -2993,7 +2994,7 @@ pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
     // and changes nothing.
     store.migrate().await.unwrap();
     let mut w = store.begin_write(t, s).await.unwrap();
-    assert!(!w.restored(a).await.unwrap());
+    assert!(!w.restored(a, NOW_MS).await.unwrap());
 }
 
 /// Spaces and members list in id order, a page at a time, per tenant.

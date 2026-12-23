@@ -5175,19 +5175,23 @@ impl SpaceWrite for PgWrite {
             .collect()
     }
 
-    async fn restored(&mut self, device: DeviceId) -> Result<bool, StoreError> {
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
         let c = self.tx.conn()?;
         let (t, s) = self.key();
         let stmt = c
             .prepare_cached(
-                "SELECT coalesce((SELECT restored FROM device_seqs
-                                  WHERE tenant_id = $1 AND space_id = $2 AND device_id = $3),
-                                 EXISTS (SELECT 1 FROM meta WHERE key = 'restored_ms'))",
+                "SELECT (SELECT restored FROM device_seqs WHERE tenant_id = $1 AND space_id = $2 AND device_id = $3),
+                        (SELECT value FROM meta WHERE key = 'restored_ms')",
             )
             .await
             .pg()?;
         let row = c.query_one(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&device.as_bytes()[..]]).await.pg()?;
-        get(&row, 0)
+        Ok(match get::<Option<bool>>(&row, 0)? {
+            Some(mark) => mark,
+            None => get::<Option<&[u8]>>(&row, 1)?
+                .and_then(|v| <[u8; 8]>::try_from(v).ok())
+                .is_some_and(|v| i64::from_be_bytes(v) >= since_ms),
+        })
     }
 
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {

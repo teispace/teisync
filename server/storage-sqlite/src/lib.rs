@@ -4334,6 +4334,11 @@ fn mark_restored(tx: &Connection, now_ms: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether the stored `restored_ms` (8 bytes, big-endian) is at or after `since_ms`.
+fn restored_since(at: Option<&[u8]>, since_ms: i64) -> bool {
+    at.and_then(|v| <[u8; 8]>::try_from(v).ok()).is_some_and(|v| i64::from_be_bytes(v) >= since_ms)
+}
+
 /// The wall clock, for a restore `migrate` finds.
 fn wall_ms() -> i64 {
     std::time::SystemTime::now()
@@ -4862,7 +4867,7 @@ impl SpaceWrite for SqliteWrite {
         .await
     }
 
-    async fn restored(&mut self, device: DeviceId) -> Result<bool, StoreError> {
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
         self.run(move |conn| {
             let mark: Option<bool> = conn
@@ -4873,12 +4878,12 @@ impl SpaceWrite for SqliteWrite {
                 .query_row(params![t.as_bytes(), s.as_bytes(), device.as_bytes()], |r| r.get(0))
                 .optional()
                 .db()?;
-            match mark {
-                Some(mark) => Ok(mark),
-                None => conn
-                    .query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'restored_ms')", [], |r| r.get(0))
-                    .db(),
+            if let Some(mark) = mark {
+                return Ok(mark);
             }
+            let at: Option<Vec<u8>> =
+                conn.query_row("SELECT value FROM meta WHERE key = 'restored_ms'", [], |r| r.get(0)).optional().db()?;
+            Ok(restored_since(at.as_deref(), since_ms))
         })
         .await
     }

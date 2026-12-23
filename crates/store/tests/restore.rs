@@ -5,9 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_foundation::{Clock, Seq, SpaceId};
+use teisync_foundation::{Clock, Seq, SpaceId, Value};
+use teisync_merge::Record;
 use teisync_schema::Schema;
-use teisync_store::{ACKED_RETAIN_MS, Store};
+use teisync_store::{ACKED_RETAIN_MS, SnapshotTook, Store};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -49,9 +50,12 @@ fn a_new_backend_epoch_queues_recent_changes_again() {
     assert!(s.note_backend_epoch([2; 16]).unwrap());
     assert!(!s.note_backend_epoch([2; 16]).unwrap(), "once");
     assert_eq!(s.repush_count().unwrap(), 2);
+    let queue: Vec<_> = s.pending_within(space, 10, usize::MAX).unwrap().into_iter().map(|cs| cs.change_id).collect();
+    assert_eq!(queue, vec![ids[1], ids[2], waiting.unwrap()]);
+    assert_eq!(s.push_spaces().unwrap(), vec![space]);
+    // What the app sees as unsynced is only what never synced.
     let pending: Vec<_> = s.pending(space, 10).unwrap().into_iter().map(|cs| cs.change_id).collect();
-    assert_eq!(pending, vec![ids[1], ids[2], waiting.unwrap()]);
-    assert_eq!(s.pending_spaces().unwrap(), vec![space]);
+    assert_eq!(pending, vec![waiting.unwrap()]);
 
     // The server takes one back and refuses the other; neither changes what the device shows.
     s.ack(ids[1], Seq(2)).unwrap();
@@ -61,4 +65,70 @@ fn a_new_backend_epoch_queues_recent_changes_again() {
     assert_eq!(s.list(space, "note", false).unwrap().len(), 4, "nothing undone");
     let pending: Vec<_> = s.pending(space, 10).unwrap().into_iter().map(|cs| cs.change_id).collect();
     assert_eq!(pending, vec![waiting.unwrap()]);
+}
+
+const COUNTED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, stars = { tag = 2, type = "i64", merge = "counter" } }
+"#;
+
+/// After a restore whose read comes as a snapshot (the restored server's log starts above where the device is): the
+/// snapshot replaces the confirmed state; the device's own changes queued to go again stay on top until the server
+/// takes them; one the server already had isn't counted twice; and another device's change the server lost applies
+/// once more when its author pushes it again.
+#[test]
+fn a_snapshot_read_after_a_restore_keeps_queued_changes_and_counts_once() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let schema = Arc::new(Schema::from_toml(COUNTED).unwrap());
+    let mut s = Store::open_in_memory(schema.clone(), wall.clone()).unwrap();
+    let mut other = Store::open_in_memory(schema.clone(), wall.clone()).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let sent = |s: &mut Store, body: &str| {
+        let (id, change) = s
+            .write(space, |w| {
+                let id = w.create("note", [("body", body.into())])?;
+                w.add("note", id, "stars", 1)?;
+                Ok(id)
+            })
+            .unwrap();
+        let cs = s.pending(space, 10).unwrap().into_iter().find(|cs| Some(cs.change_id) == change).unwrap();
+        (id, cs)
+    };
+    let (a, cs_a) = sent(&mut s, "a");
+    s.ack(cs_a.change_id, Seq(1)).unwrap();
+    let (b, cs_b) = sent(&mut s, "b");
+    s.ack(cs_b.change_id, Seq(2)).unwrap();
+    let (c, cs_c) = sent(&mut other, "c");
+    s.apply_remote(space, &[(Seq(3), cs_c.clone())]).unwrap();
+    let shown = |s: &Store| {
+        let mut rows: Vec<_> =
+            s.list(space, "note", false).unwrap().into_iter().map(|r| (r.id, r.get("stars"))).collect();
+        rows.sort_by_key(|(id, _)| *id);
+        rows
+    };
+    let one = Value::I64(1);
+    let mut all = vec![(a, one.clone()), (b, one.clone()), (c, one.clone())];
+    all.sort_by_key(|(id, _)| *id);
+    assert_eq!(shown(&s), all);
+
+    // The server is restored to just after `a`, and its log starts above 0: the space comes back as a snapshot.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    let coll = schema.by_id(teisync_foundation::CollectionId(1)).unwrap();
+    let mut rec = Record::new(coll.id, a);
+    rec.apply_change(&cs_a, &|t| coll.merge_kind(t), coll.delete);
+    assert_eq!(s.apply_snapshot(space, Seq(1), true, b"", b"end", &[rec], false).unwrap(), SnapshotTook::Done);
+    let mut kept = vec![(a, one.clone()), (b, one.clone())];
+    kept.sort_by_key(|(id, _)| *id);
+    assert_eq!(shown(&s), kept, "b goes again and shows meanwhile; c is gone with the server's copy");
+
+    // The server had `a` (duplicate) and takes `b` back; `c` comes back from its author.
+    s.ack_duplicate(cs_a.change_id, Seq(1)).unwrap();
+    s.ack(cs_b.change_id, Seq(2)).unwrap();
+    assert_eq!(s.repush_count().unwrap(), 0);
+    assert_eq!(shown(&s), kept, "counted once each");
+    s.apply_remote(space, &[(Seq(2), cs_b), (Seq(3), cs_c)]).unwrap();
+    assert_eq!(shown(&s), all, "c applies again, b isn't counted twice");
 }

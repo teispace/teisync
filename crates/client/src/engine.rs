@@ -272,7 +272,7 @@ impl SyncEngine {
                     self.conn = Conn::Handshaking;
                     self.last_heard_ms = now_ms;
                     self.last_ping_ms = now_ms;
-                    self.spaces.extend(store.pending_spaces()?);
+                    self.spaces.extend(store.push_spaces()?);
                     // Spaces that sync by rules have no log position: their buckets come through subscriptions.
                     let mut cursors = Vec::with_capacity(self.spaces.len());
                     for s in &self.spaces {
@@ -374,7 +374,7 @@ impl SyncEngine {
     fn keys_changed(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
         self.reopen_quarantined(store)?;
         if self.conn == Conn::Live {
-            self.spaces.extend(store.pending_spaces()?);
+            self.spaces.extend(store.push_spaces()?);
             let spaces: Vec<_> = self.spaces.iter().copied().collect();
             for s in spaces {
                 self.push_next(store, s, out)?;
@@ -439,7 +439,7 @@ impl SyncEngine {
             About::Push(space) => {
                 // The batch in flight goes to "Couldn't sync" with the reason; later changes follow their own fate.
                 let n = self.in_flight.remove(&space).unwrap_or(0);
-                for cs in store.pending(space, n)? {
+                for cs in store.pending_within(space, n, usize::MAX)? {
                     store.reject(cs.change_id, kind.code(), message)?;
                 }
                 self.push_next(store, space, out)?;
@@ -581,9 +581,13 @@ impl SyncEngine {
         let mut progress = false;
         for (change, outcome) in results {
             match outcome {
-                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => {
+                PushOutcome::Accepted(seq) => {
                     progress = true;
                     store.ack(change, seq)?;
+                }
+                PushOutcome::Duplicate(seq) => {
+                    progress = true;
+                    store.ack_duplicate(change, seq)?;
                 }
                 PushOutcome::Rewritten(seq, ops) => {
                     progress = true;
@@ -700,7 +704,7 @@ impl SyncEngine {
             self.key_pulls.remove(&space);
             self.key_wanted.remove(&space);
             self.retry.remove(&space);
-            if store.pending(space, 1)?.is_empty() {
+            if store.pending_within(space, 1, usize::MAX)?.is_empty() {
                 self.spaces.remove(&space);
             }
         }

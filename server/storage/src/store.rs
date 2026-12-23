@@ -1481,8 +1481,9 @@ pub trait SpaceWrite {
 
     /// Whether `device`'s sequence in the space may go on past a gap ([`CommitBatch::restored`]): its last stored
     /// seq was marked by a restore ([`SyncStore::new_epoch`]) and nothing of it was committed since, or it has
-    /// none in the space and the database was restored. Read only when a push leaves a gap.
-    fn restored(&mut self, device: DeviceId) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// none in the space and the database was last restored at or after `since_ms`. Read only when a push leaves a
+    /// gap.
+    fn restored(&mut self, device: DeviceId, since_ms: i64) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// The accounts `devices` write for in the space, read under the lock (any order; devices that never wrote
     /// there are left out). A device of an erased account names the nil account.

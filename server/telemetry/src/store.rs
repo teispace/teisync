@@ -71,8 +71,8 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
         timed("device_seqs", self.0.device_seqs(devices)).await
     }
 
-    async fn restored(&mut self, device: DeviceId) -> Result<bool, StoreError> {
-        timed("restored", self.0.restored(device)).await
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
+        timed("restored", self.0.restored(device, since_ms)).await
     }
 
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {

@@ -5264,19 +5264,25 @@ impl SpaceWrite for MyWrite {
         Ok(device_seqs(self.tx()?, t, s, devices).await?.into_iter().collect())
     }
 
-    async fn restored(&mut self, device: DeviceId) -> Result<bool, StoreError> {
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
-        let mark: Option<i64> = self
+        let row: Option<(Option<i64>, Option<Vec<u8>>)> = self
             .tx()?
             .exec_first(
-                "SELECT CAST(coalesce((SELECT restored FROM device_seqs
-                                       WHERE tenant_id = ? AND space_id = ? AND device_id = ?),
-                                      EXISTS (SELECT 1 FROM meta WHERE `key` = 'restored_ms')) AS SIGNED)",
+                "SELECT (SELECT CAST(restored AS SIGNED) FROM device_seqs
+                         WHERE tenant_id = ? AND space_id = ? AND device_id = ?),
+                        (SELECT value FROM meta WHERE `key` = 'restored_ms')",
                 (b(t.as_bytes()), b(s.as_bytes()), b(device.as_bytes())),
             )
             .await
             .my()?;
-        Ok(mark == Some(1))
+        let (mark, at) = row.unwrap_or_default();
+        Ok(match mark {
+            Some(mark) => mark != 0,
+            None => at
+                .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+                .is_some_and(|v| i64::from_be_bytes(v) >= since_ms),
+        })
     }
 
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {

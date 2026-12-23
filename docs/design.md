@@ -724,20 +724,25 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     `backend_epoch` row was deleted). The database lost the changes pushed after its
     restore point, so it may expect a device seq the device no longer holds: a marked device's first change past
     its stored seq may skip the gap, once (`SpaceWrite::restored`, `CommitBatch::restored`); a device with no
-    sequence in a restored database may too. Its commit clears the mark. Changes at or below the stored seq are
+    sequence in the space may too within 14 days of the restore. Its commit clears the mark. Changes at or below the stored seq are
     answered `duplicate`, by change id while the dedupe row is there and by device seq after.
   - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
     (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
     epoch from every `Welcome`. When it changes, the device:
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
-      it reads. The server answers `duplicate` for those it still has and takes the rest back; private ones are
-      sealed again with the current key (the server checks the writer's signature, not the epoch). A refusal lists
-      the change in "Couldn't sync" without undoing it;
-    - reads every space again from the start: its applied seqs go to 0, and bucket positions and snapshots in
-      progress are forgotten. What it holds stays and merges with what comes, and changes it has already applied
-      are skipped by change id, so a counter counts each add once and a delete it saw stays. Below the server's
-      floor the space comes as a snapshot, which replaces its confirmed base until the re-pushed changes come
-      back through the log.
+      it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
+      is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
+      private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
+    - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
+      each sync-rule subscription reads its buckets again with a reset. From the log, what it holds stays and
+      merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
+      each add once and a delete it saw stays. Below the restored server's floor the space comes as a snapshot,
+      which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
+      other devices push again applies once more on top, and its own queued changes show on top of the snapshot
+      until the server takes them (an accepted one goes into the confirmed state, a `duplicate` is in it already);
+    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
+      log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
+      with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
     own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,

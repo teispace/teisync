@@ -120,6 +120,7 @@ pub(crate) fn drop_left(
         "_ts_author",
         "_ts_acked",
         "_ts_repush",
+        "_ts_restored",
     ] {
         tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
     }

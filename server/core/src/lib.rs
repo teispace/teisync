@@ -776,7 +776,8 @@ impl<S: SyncStore> Server<S> {
         };
         let info = w.space().clone();
 
-        let (known, mut last, skips) = sequences(&mut w, session.device, &changes).await?;
+        let since = self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS);
+        let (known, mut last, skips) = sequences(&mut w, session.device, &changes, since).await?;
         let wrote_here = last.contains_key(&session.device);
 
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
@@ -1876,6 +1877,10 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
     out
 }
 
+/// How long after a restore a device with no sequence in a space may start past a gap: as long as devices keep
+/// what they pushed (14 days, `teisync_store::ACKED_RETAIN_MS`). A marked sequence may skip once at any time.
+const RESTORE_GRACE_MS: u64 = 14 * 86_400_000;
+
 /// What a push's space knows of its changes, and of the pushing device's sequence: the changes it has seen; the
 /// device's last stored device seq; and whether its sequence may go on past a gap. After a restore the database can
 /// expect a device seq the device no longer holds (pushed after the restore point, let go of since): then the first
@@ -1884,6 +1889,7 @@ async fn sequences<W: SpaceWrite + Send>(
     w: &mut W,
     device: DeviceId,
     changes: &[Envelope],
+    since_ms: u64,
 ) -> Result<(HashMap<ChangeId, KnownOutcome>, HashMap<DeviceId, DeviceSeq>, bool), CoreError> {
     let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
     let known: HashMap<ChangeId, KnownOutcome> =
@@ -1894,7 +1900,7 @@ async fn sequences<W: SpaceWrite + Send>(
         .iter()
         .find(|e| !known.contains_key(&e.change_id()) && e.device() == device && e.device_seq() > prev)
         .is_some_and(|e| e.device_seq() != prev.next());
-    let skips = gap && w.restored(device).await?;
+    let skips = gap && w.restored(device, i64::try_from(since_ms).unwrap_or(i64::MAX)).await?;
     Ok((known, last, skips))
 }
 

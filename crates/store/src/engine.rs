@@ -70,6 +70,8 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS _ts_acked_at ON _ts_acked (acked_ms)",
     "CREATE TABLE IF NOT EXISTS _ts_repush (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      device_seq INTEGER NOT NULL, body BLOB NOT NULL) WITHOUT ROWID",
+    // Spaces read again after a server restore: a snapshot that reads one forgets which changes it had applied.
+    "CREATE TABLE IF NOT EXISTS _ts_restored (space BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID",
     // Confirmed merge state of each record (only for records the server has confirmed changes to).
     "CREATE TABLE IF NOT EXISTS _ts_base (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      state BLOB NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
