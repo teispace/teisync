@@ -1,0 +1,196 @@
+//! Restore safety (design §6.5): a server restored from a backup (or to a point in time) has lost the changes it
+//! accepted after that point, and its database has a new `backend_epoch`. A device keeps its own accepted change
+//! sets for [`ACKED_RETAIN_MS`] (at most [`ACKED_RETAIN_BYTES`] of them) and, when it sees a new epoch, reads every
+//! space again from the start and pushes them again ahead of its outbox. The server takes back what it lost and
+//! answers `duplicate` for the rest; past what the device kept, the server lets its sequence go on past the gap.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use teisync_foundation::{ChangeId, Seq, SpaceId, Stamp};
+use teisync_merge::{ChangeSet, Op};
+use teisync_schema::{Schema, SyncMode};
+
+use crate::codec::{dec, enc};
+use crate::rules::sync_of;
+use crate::sql::Cached;
+use crate::store::{CountedIn, apply_base, mark_applied, meta, rebuild, set_meta};
+use crate::{ChangeTags, Store, StoreError};
+
+/// How long a device keeps a change set the server accepted, to push it again after a server restore: 14 days.
+pub const ACKED_RETAIN_MS: u64 = 14 * 86_400_000;
+
+/// How many bytes of accepted change sets a device keeps at most, newest first: 32 MiB. Checked once an hour.
+pub const ACKED_RETAIN_BYTES: u64 = 32 << 20;
+
+/// The meta key of the last server database id this device synced with.
+const EPOCH: &str = "backend_epoch";
+
+/// The meta key of when the kept change sets were last trimmed to [`ACKED_RETAIN_BYTES`].
+const TRIMMED: &str = "acked_trimmed_ms";
+
+/// How often the kept change sets are trimmed to [`ACKED_RETAIN_BYTES`].
+const TRIM_EVERY_MS: u64 = 3_600_000;
+
+impl Store {
+    /// Notes the server database id (`backend_epoch`) from a handshake. Returns `true` when it differs from the last
+    /// one seen: the server was restored. Every space is then read again from the start (bucket positions and
+    /// snapshots in progress are forgotten; what the device holds stays and merges with what comes), and the
+    /// change sets this device had pushed in the last [`ACKED_RETAIN_MS`] are queued to go again before the outbox.
+    /// A space whose read comes as a snapshot (the restored server's log starts above it) forgets which changes it
+    /// applied when the snapshot starts, so what other devices push again is applied once more onto the snapshot;
+    /// its own queued changes stay on top until the server takes them.
+    /// The first id seen, or an all-zero one (a server that sends none), is only noted.
+    pub fn note_backend_epoch(&mut self, epoch: [u8; 16]) -> Result<bool, StoreError> {
+        if epoch == [0; 16] {
+            return Ok(false);
+        }
+        let since = i64::try_from(self.now_ms().saturating_sub(ACKED_RETAIN_MS)).unwrap_or(i64::MAX);
+        let tx = self.conn.transaction()?;
+        let known = meta(&tx, EPOCH)?;
+        if known.as_deref() == Some(epoch.as_slice()) {
+            return Ok(false);
+        }
+        set_meta(&tx, EPOCH, &epoch)?;
+        let restored = known.is_some();
+        if restored {
+            tx.exec("UPDATE _ts_space SET applied_seq = 0", [])?;
+            // Spaces read from their log, which may come as a snapshot (not those that sync by rules: they read
+            // buckets).
+            let spaces: Vec<Vec<u8>> = {
+                let mut st = tx.prepare("SELECT space FROM _ts_space")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for s in spaces {
+                let space = SpaceId::from_slice(&s).ok_or_else(|| StoreError::Corrupt("space id".into()))?;
+                if sync_of(&tx, &self.schema, space)? != Some(SyncMode::Rules) {
+                    tx.exec("INSERT OR IGNORE INTO _ts_restored (space) VALUES (?1)", [s])?;
+                }
+            }
+            // A bucket no server makes: each subscription is read again from the start with a reset, which lets go
+            // of what its old positions held and the restored server no longer selects.
+            tx.exec("UPDATE _ts_rule_pos SET bucket = zeroblob(16)", [])?;
+            for t in ["_ts_boot", "_ts_boot_seen"] {
+                tx.exec(&format!("DELETE FROM {t}"), [])?;
+            }
+            tx.exec(
+                "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
+                 SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
+                [since],
+            )?;
+        }
+        tx.commit()?;
+        Ok(restored)
+    }
+
+    /// Change sets queued to go again after a server restore, in all spaces.
+    pub fn repush_count(&self) -> Result<u64, StoreError> {
+        let n: i64 = self.conn.row("SELECT count(*) FROM _ts_repush", [], |r| r.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+}
+
+/// Keeps an own change set the server accepted, for [`ACKED_RETAIN_MS`]; drops those kept longer.
+pub(crate) fn keep_acked(conn: &Connection, space: SpaceId, cs: &ChangeSet, now_ms: u64) -> Result<(), StoreError> {
+    let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    conn.exec(
+        "INSERT OR IGNORE INTO _ts_acked (change_id, space, device_seq, body, acked_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            cs.change_id.as_bytes(),
+            space.as_bytes(),
+            i64::try_from(cs.device_seq.0).unwrap_or(i64::MAX),
+            enc(cs)?,
+            now
+        ],
+    )?;
+    let cutoff = now.saturating_sub(i64::try_from(ACKED_RETAIN_MS).unwrap_or(i64::MAX));
+    conn.exec("DELETE FROM _ts_acked WHERE acked_ms < ?1", [cutoff])?;
+    let trimmed =
+        meta(conn, TRIMMED)?.and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok()).map_or(0, u64::from_be_bytes);
+    if now_ms.saturating_sub(trimmed) >= TRIM_EVERY_MS {
+        // The newest first, up to the byte budget; the older ones go.
+        conn.exec(
+            "DELETE FROM _ts_acked WHERE acked_ms <= (SELECT acked_ms FROM (SELECT acked_ms, \
+             sum(length(body)) OVER (ORDER BY acked_ms DESC, change_id) AS total FROM _ts_acked) \
+             WHERE total > ?1 ORDER BY acked_ms DESC LIMIT 1)",
+            [i64::try_from(ACKED_RETAIN_BYTES).unwrap_or(i64::MAX)],
+        )?;
+        set_meta(conn, TRIMMED, &now_ms.to_be_bytes())?;
+    }
+    Ok(())
+}
+
+/// A change queued to go again after a restore, as it was pushed (with the ops of restricted collections).
+pub(crate) fn queued(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
+    let body: Option<Vec<u8>> =
+        conn.row("SELECT body FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
+    body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
+}
+
+/// A change queued to go again after a restore, taken off the queue: its space, the change set, and whether its
+/// effects are in the confirmed state (it is marked applied: no snapshot replaced that state since).
+fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet, bool)>, StoreError> {
+    let body: Option<Vec<u8>> =
+        conn.row("SELECT body FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
+    let Some(body) = body else { return Ok(None) };
+    conn.exec("DELETE FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()])?;
+    let cs: ChangeSet = dec(&body)?;
+    let applied: bool =
+        conn.row("SELECT EXISTS (SELECT 1 FROM _ts_applied WHERE change_id = ?1)", [change.as_bytes()], |r| r.get(0))?;
+    Ok(Some((cs.space_id, cs, applied)))
+}
+
+/// The server took a change queued to go again at `seq`, with `ops` when it re-ran a mutation and wrote its own.
+/// Its effects go into the confirmed state unless they are there already; the server's own ops go there either
+/// way, on top (with the change's id and stamp, so a counter it already counted doesn't count again). Nothing
+/// happens for a change that isn't queued.
+///
+/// During a snapshot read the answer to a push comes before any page the server read after taking it (one
+/// connection, in order): a page read before it lacks the change and this adds it; one read after overwrites the
+/// record with the server's state, which has it.
+pub(crate) fn repush_taken(
+    conn: &Connection,
+    schema: &Schema,
+    change: ChangeId,
+    seq: Seq,
+    ops: Option<Vec<Op>>,
+) -> Result<ChangeTags, StoreError> {
+    let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    let mut touched = cs.ops.clone();
+    let apply = match ops {
+        Some(ops) => ops,
+        None if applied => Vec::new(),
+        None => cs.ops,
+    };
+    let (stamp, mut counted) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new());
+    for op in &apply {
+        apply_base(conn, schema, space, op, stamp, change, &mut counted)?;
+    }
+    mark_applied(conn, space, change, seq, false)?;
+    touched.extend(apply);
+    rebuild(conn, schema, space, &touched)
+}
+
+/// The server already had a change queued to go again: it leaves the queue, and the confirmed state stays as it is
+/// (it holds the change, or will once the snapshot or the log brings it).
+pub(crate) fn repush_held(conn: &Connection, schema: &Schema, change: ChangeId) -> Result<ChangeTags, StoreError> {
+    let Some((space, cs, _)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    rebuild(conn, schema, space, &cs.ops)
+}
+
+/// The server refused a change queued to go again: it is listed in "Couldn't sync" with the code. When a snapshot
+/// replaced the confirmed state since, its effects leave with it (the device shows what the server has); otherwise
+/// they stay in the confirmed state, where the server accepted them once.
+pub(crate) fn repush_refused(
+    conn: &Connection,
+    schema: &Schema,
+    change: ChangeId,
+    code: &str,
+    message: &str,
+) -> Result<ChangeTags, StoreError> {
+    let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    conn.exec(
+        "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
+    )?;
+    if applied { Ok(ChangeTags::default()) } else { rebuild(conn, schema, space, &cs.ops) }
+}

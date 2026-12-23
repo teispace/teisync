@@ -1,0 +1,2 @@
+change: §14.2 B6: per-tenant push credentials: `[[notify.tenant]]` (`id`, a configured tenant listed once; optional `apns`, `fcm`, `webpush`, `relay` tables shaped like the server's, and `placeholder`); for each platform the tenant's own adapter when it gives one, else the server's, then the tenant's relay, else the server's; checked at start; metrics labels stay the kind of sender, never the tenant; polling and retries stay server-wide
+why: Multi-tenancy (#198, per-tenant push credentials)

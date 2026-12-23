@@ -8,8 +8,8 @@
 //!   link (its page, its snapshot and its live location) as someone without an account would.
 //! - `seed`, `kept`, `lost`, `offline`, `after-restore`: the restore rehearsal around `deploy/pitr.sh`. The devices
 //!   write a batch before the base backup (`seed`), one before the restore point (`kept`), one after it (`lost`),
-//!   and one while the server is down for the restore (`offline`); `after-restore` reopens them and records what
-//!   they do. The devices' databases stay in `TEISYNC_REHEARSAL_DIR` between phases.
+//!   and one while the server is down for the restore (`offline`); `after-restore` reopens them, records what
+//!   they do and checks it (#184). The devices' databases stay in `TEISYNC_REHEARSAL_DIR` between phases.
 //!
 //! What each phase saw goes to `TEISYNC_REHEARSAL_REPORT` (Markdown, for the job summary).
 //!
@@ -418,8 +418,9 @@ impl Rehearsal {
 
     /// After the restore: what the server kept, what the devices hold, what they push again, and whether writes made
     /// after the restore reach the server and the other device, live and after being offline. Each finding goes to
-    /// the report as it is made; only what a restore must give (everything up to its target, devices that reconnect)
-    /// fails the phase.
+    /// the report as it is made; then the phase fails on any that falls short of what a restore must give (#184):
+    /// everything up to its target, devices that reconnect, the writes after the target pushed again, and every
+    /// write after the restore reaching every device.
     async fn after_restore(&self) {
         let (mut state, space) = self.state();
         let batch = |name: &str| -> Vec<String> {
@@ -457,17 +458,24 @@ impl Rehearsal {
 
         // The outboxes: notes written while the server was down go up on reconnect. What the server accepted and
         // then lost to the restore is no longer in an outbox.
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        let later = self.server_records(space).await;
-        let (l2, o2) = (count(&later, &lost), count(&later, &offline));
+        let start = Instant::now();
+        let (l2, o2) = loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let later = self.server_records(space).await;
+            let (l2, o2) = (count(&later, &lost), count(&later, &offline));
+            if (l2, o2) == (10, 10) || start.elapsed() > Duration::from_secs(30) {
+                break (l2, o2);
+            }
+        };
         let again = match l2 {
             10 => "pushed again",
             0 => "not pushed again",
             _ => "partly pushed again",
         };
         self.note(&format!(
-            "- 15 s later the server holds `offline` {o2}/10 (written while it was down, in the outboxes) and `lost` \
-             {l2}/10 (accepted before the restore, after its target: {again})."
+            "- Within {:.0} s the server holds `offline` {o2}/10 (written while it was down, in the outboxes) and \
+             `lost` {l2}/10 (accepted before the restore, after its target: {again}).",
+            start.elapsed().as_secs_f64()
         ));
 
         // Cara's device wrote nothing after the target, but had pulled up to the end of the lost batch: does it push,
@@ -543,6 +551,13 @@ impl Rehearsal {
             "live_taken": taken, "live_seen": live_seen,
             "away_taken": taken_away, "caught_up": caught_up });
         self.save(&state);
+
+        // What a restore must give, with #184: checked once the report has the numbers.
+        assert_eq!((l2, o2), (10, 10), "the writes after the target were pushed again, and the offline ones went up");
+        assert!(cara_taken == 1 && ann_sees_cara, "a device that read past the target pushes, and is seen");
+        assert!(cara_sees_backend && ann_sees_backend, "the backend's write after the restore reaches every device");
+        assert!(taken == 1 && live_seen, "a write after the restore reaches the other device live");
+        assert_eq!((taken_away, caught_up), (3, 3), "a device that was away catches up");
     }
 
     /// How many of `ids` the server holds within 30 s, and when the last arrived.

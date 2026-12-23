@@ -77,6 +77,7 @@ impl<S: SyncStore> Server<S> {
                 digest: partial.then(|| spaces_digest(ids.iter().copied())),
                 heads,
             })),
+            backend_epoch: epoch,
         };
         let mut out = vec![welcome];
         // Open invitations that moved: the device pulls their key logs to learn of them (no data until it accepts).
