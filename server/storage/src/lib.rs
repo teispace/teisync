@@ -85,7 +85,7 @@ pub use types::{
     FeedStats, FeedStep, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatest, KvLatestRow, KvPage, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity,
     NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection,
+    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, RestoreState,
     SUPPORT_USED_EVERY_MS, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey,
     SessionRotation, ShareGate, ShareLink, ShareLive, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
     SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice,

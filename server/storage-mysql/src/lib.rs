@@ -33,12 +33,12 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
     NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
-    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
-    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
+    ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
+    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -934,6 +934,31 @@ impl SyncStore for MyStore {
         mark_restored(&mut tx, now_ms).await?;
         tx.commit().await.my()?;
         Ok(BackendEpoch(fresh))
+    }
+
+    async fn restore_state(&self) -> Result<RestoreState, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<(String, Vec<u8>)> =
+            c.query("SELECT `key`, value FROM meta WHERE `key` IN ('restored_ms', 'ledger_replayed_ms')").await.my()?;
+        let mut out = RestoreState::default();
+        for (k, v) in rows {
+            let v = <[u8; 8]>::try_from(v.as_slice()).ok().map(i64::from_be_bytes);
+            match k.as_str() {
+                "restored_ms" => out.restored_ms = v,
+                _ => out.replayed_ms = v,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_ledger_replayed(&self, restored_ms: i64) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "INSERT INTO meta (`key`, value) VALUES ('ledger_replayed_ms', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
+            (b(&restored_ms.to_be_bytes()),),
+        )
+        .await
+        .my()
     }
 
     async fn create_space_with(

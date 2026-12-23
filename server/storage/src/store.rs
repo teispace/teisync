@@ -11,6 +11,7 @@ use teisync_foundation::{
 };
 
 use crate::error::StoreError;
+use crate::types::RestoreState;
 use crate::types::{
     AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
@@ -49,6 +50,12 @@ pub trait SyncStore: Send + Sync + 'static {
     /// does the same when it finds a database with device sequences and no epoch (one whose `backend_epoch` row was
     /// deleted after a restore). Run it with every node stopped: running nodes keep the epoch they read.
     fn new_epoch(&self, now_ms: i64) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
+
+    /// When the database was last restored, and the restore the deletion ledger was last replayed for.
+    fn restore_state(&self) -> impl Future<Output = Result<RestoreState, StoreError>> + Send;
+
+    /// Notes that the deletion ledger was replayed for the restore marked at `restored_ms`.
+    fn set_ledger_replayed(&self, restored_ms: i64) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Creates a space with its first members. Fails with [`StoreError::SpaceExists`] if the id is taken.
     fn create_space(&self, tenant: TenantId, space: NewSpace) -> impl Future<Output = Result<(), StoreError>> + Send {

@@ -72,6 +72,11 @@ pub(crate) struct Issuer {
 /// Object storage as the admin API needs it: deleting a file's objects, and reading them for an export.
 pub(crate) trait Objects: Send + Sync {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>>;
+    /// Stores `bytes` at `key` (the deletion ledger's objects).
+    fn put<'a>(&'a self, key: &'a str, bytes: Vec<u8>)
+    -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+    /// The keys under `prefix`, sorted.
+    fn list<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
     /// The object's bytes, a piece at a time (`None`: not stored).
     fn get<'a>(
         &'a self,
@@ -82,6 +87,18 @@ pub(crate) trait Objects: Send + Sync {
 impl<T: BlobStore> Objects for T {
     fn delete_prefix<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<u64, String>> + Send + 'a>> {
         Box::pin(async move { BlobStore::delete_prefix(self, prefix).await.map_err(|e| e.to_string()) })
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move { BlobStore::put(self, key, bytes).await.map_err(|e| e.to_string()) })
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
+        Box::pin(async move { BlobStore::list(self, prefix).await.map_err(|e| e.to_string()) })
     }
 
     fn get<'a>(
@@ -687,7 +704,7 @@ impl<S, A, B> Admin<S, A, B> {
 
 impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
     /// Deletes a space and everything in it, then its files; open connections leave it at once. Returns what went.
-    async fn remove_space(
+    pub(crate) async fn remove_space(
         &self,
         tenant: TenantId,
         info: &SpaceInfo,
@@ -816,7 +833,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
     }
 
     /// Erases one tenant's account (see [`erase_account`]). `None` when there was nothing to erase.
-    async fn erase(
+    pub(crate) async fn erase(
         &self,
         tenant: TenantId,
         account: AccountId,

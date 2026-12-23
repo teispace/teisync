@@ -26,12 +26,12 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
     NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
-    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
-    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
+    ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
+    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -544,6 +544,31 @@ impl SyncStore for SqliteStore {
             mark_restored(&tx, now_ms)?;
             tx.commit().db()?;
             Ok(BackendEpoch(fresh))
+        })
+        .await
+    }
+
+    async fn restore_state(&self) -> Result<RestoreState, StoreError> {
+        call(&self.reader, |conn| {
+            let at = |k: &str| -> Result<Option<i64>, StoreError> {
+                let v: Option<Vec<u8>> =
+                    conn.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get(0)).optional().db()?;
+                Ok(v.and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok()).map(i64::from_be_bytes))
+            };
+            Ok(RestoreState { restored_ms: at("restored_ms")?, replayed_ms: at("ledger_replayed_ms")? })
+        })
+        .await
+    }
+
+    async fn set_ledger_replayed(&self, restored_ms: i64) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('ledger_replayed_ms', ?1) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![restored_ms.to_be_bytes()],
+            )
+            .db()
+            .map(drop)
         })
         .await
     }

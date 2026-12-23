@@ -29,12 +29,12 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
     NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
-    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
-    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
+    ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
+    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -868,6 +868,36 @@ impl SyncStore for PgStore {
         mark_restored(&tx, now_ms).await?;
         tx.commit().await.pg()?;
         Ok(BackendEpoch(fresh))
+    }
+
+    async fn restore_state(&self) -> Result<RestoreState, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query("SELECT key, value FROM meta WHERE key IN ('restored_ms', 'ledger_replayed_ms')", &[])
+            .await
+            .pg()?;
+        let mut out = RestoreState::default();
+        for r in &rows {
+            let v = <[u8; 8]>::try_from(get::<&[u8]>(r, 1)?).ok().map(i64::from_be_bytes);
+            match get::<&str>(r, 0)? {
+                "restored_ms" => out.restored_ms = v,
+                _ => out.replayed_ms = v,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_ledger_replayed(&self, restored_ms: i64) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('ledger_replayed_ms', $1) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                &[&&restored_ms.to_be_bytes()[..]],
+            )
+            .await
+            .pg()
+            .map(drop)
     }
 
     async fn create_space_with(

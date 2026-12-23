@@ -41,6 +41,17 @@ impl Default for StoreCaps {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BackendEpoch(pub [u8; 16]);
 
+/// What the database knows of restores (design §6.5): when it was last given a new epoch after one, and the last
+/// restore the deletion ledger was replayed for (both Unix milliseconds).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct RestoreState {
+    /// When [`SyncStore::new_epoch`](crate::SyncStore::new_epoch) (or `migrate` finding a deleted epoch row) last
+    /// marked a restore; `None`: never restored.
+    pub restored_ms: Option<i64>,
+    /// The `restored_ms` the deletion ledger was last replayed for.
+    pub replayed_ms: Option<i64>,
+}
+
 impl fmt::Debug for BackendEpoch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("BackendEpoch(")?;

@@ -22,6 +22,7 @@ mod config;
 mod events;
 mod export;
 mod export_zip;
+mod ledger;
 mod member_expiry;
 mod notify;
 mod openapi;
@@ -356,7 +357,7 @@ async fn repair_members<S: SyncStore, B: Bus>(
     let issuers = issuers(&tenants);
     let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
-    let events = events::open(&store, &config.events, &clock).await?;
+    let events = events::open(&store, &config.events, config.files.is_some(), &clock).await?;
     let server = Server::new(store.clone(), schema, clock.clone()).with_config(config.core()?).with_events(events);
     let gw = Arc::new(Gateway::new(Arc::new(server), auth, Arc::new(bus), clock));
     let admin = admin::Admin {
@@ -432,7 +433,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let core = config.core()?;
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
-    let feeds = events::start(&store, &config.events, &clock).await?;
+    let feeds = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
     let server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
     let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);
@@ -494,6 +495,11 @@ async fn serve<S: SyncStore, B: Bus>(
             blob_store = Some(s3);
         }
         None => info!("files API off (no [files])"),
+    }
+    // After a restore, the deletion ledger in the file store applies again what the database lost, before serving;
+    // then its worker keeps writing it (design §6.5).
+    if let Some(objects) = &blob_store {
+        ledger::at_start(&store, &gw, issuers.clone(), objects, &clock).await?;
     }
     if let Some(a) = admin_state(&config, store, gw.clone(), issuers, blob_store)? {
         app = app.merge(admin::routes(Arc::new(a)));

@@ -119,6 +119,23 @@ async fn delete_prefix_removes_whole_segments() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn put_and_list_whole_segments() {
+    let dir = std::env::temp_dir().join(format!("teisync-fs-{}", uuid::Uuid::new_v4()));
+    let store = FsBlobStore::new(&dir, "http://unused", [3; 32]);
+    for key in ["ledger/e/2.jsonl", "ledger/e/1.jsonl", "ledger/f/3.jsonl", "ledgers/x"] {
+        store.put(key, key.as_bytes().to_vec()).await.unwrap();
+    }
+    store.put("ledger/e/1.jsonl", b"again".to_vec()).await.unwrap();
+    assert_eq!(store.list("ledger").await.unwrap(), ["ledger/e/1.jsonl", "ledger/e/2.jsonl", "ledger/f/3.jsonl"]);
+    assert_eq!(store.list("nothing").await.unwrap(), Vec::<String>::new());
+    let parts: Vec<_> = store.get("ledger/e/1.jsonl").await.unwrap().unwrap().try_collect().await.unwrap();
+    let body: Vec<u8> = parts.concat();
+    assert_eq!(body, b"again", "a put replaces");
+    assert!(store.put("../x", vec![]).await.is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_objects_stream_back_whole_with_their_length() {
     let dir = std::env::temp_dir().join(format!("teisync-fs-{}", uuid::Uuid::new_v4()));
