@@ -67,5 +67,24 @@ public interface DeriveIdRequestOrBuilder extends
    */
   com.teispace.teisync.proto.client.v1.DeriveIdRequest.RecordOf getRecord();
 
+  /**
+   * <pre>
+   * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+   * @return Whether the directSpace field is set.
+   */
+  boolean hasDirectSpace();
+  /**
+   * <pre>
+   * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+   * @return The directSpace.
+   */
+  com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf getDirectSpace();
+
   public com.teispace.teisync.proto.client.v1.DeriveIdRequest.KindCase getKindCase();
 }

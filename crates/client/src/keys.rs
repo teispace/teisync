@@ -39,7 +39,7 @@ use std::sync::{Arc, RwLock};
 use teisync_crypto::CryptoError;
 use teisync_crypto::child::ChildWrap;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, open_at_rest, seal_at_rest};
-use teisync_crypto::identity::{IdentityLink, ResetNotice, chain_from_bytes, chain_to_bytes};
+use teisync_crypto::identity::{IdentityLink, RemovalRequest, ResetNotice, chain_from_bytes, chain_to_bytes};
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
 use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
@@ -115,10 +115,17 @@ struct State {
     /// The server has this device's certificate with its ML-KEM key: a classic grant of the account box to it
     /// is a downgrade from now on.
     pq_registered: bool,
-    /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet.
+    /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet: the log's
+    /// length when each came (8 bytes, big-endian), then the claim (claims kept before #188: the claim alone).
     claims: Vec<(SpaceId, Vec<u8>)>,
+    /// The invite ids of every claim this device saw in each space, oldest first: a claim acts once, so the same
+    /// invite's claim put in the log again is dropped (#188).
+    claim_ids: Vec<(SpaceId, Vec<u8>)>,
     /// Checked notices of members that started fresh ([`ResetNotice`]), in the order they arrived.
     resets: Vec<(SpaceId, Vec<u8>)>,
+    /// The newest request of each space to remove accounts the app's backend removed ([`RemovalRequest`]): it lists
+    /// every account still waiting, and one is settled once an entry of the log from the request on names it.
+    removals: Vec<(SpaceId, Vec<u8>)>,
     /// The account's earlier root keys, oldest first (it moved to a new identity): wraps made to them before a
     /// space heard of the move still open here.
     previous: Vec<AccountKeys>,
@@ -203,11 +210,13 @@ const PARKED: &str = "parked";
 const BOX_PENDING: &str = "box-pending";
 const PQ_REGISTERED: &str = "pq-registered";
 const CLAIMS: &str = "claims";
+const CLAIM_IDS: &str = "claim-ids";
 const PREVIOUS_ROOTS: &str = "previous-roots";
 const PREVIOUS_BOXES: &str = "previous-boxes";
 const IDENTITY_CHAIN: &str = "identity-chain";
 const PENDING_ROOT: &str = "pending-root";
 const RESETS: &str = "resets";
+const REMOVALS: &str = "removal-requests";
 const STARTS: &str = "starts";
 const CHILDREN: &str = "parked-children";
 const POLICIES: &str = "rules-policies";
@@ -215,6 +224,8 @@ const POLICIES: &str = "rules-policies";
 const MAX_PARKED: usize = 4096;
 /// The most wraps of spaces with a parent kept waiting for the parent's key; the oldest go first.
 const MAX_CHILDREN: usize = 1024;
+/// The most invite ids of claims remembered (the oldest go first).
+const MAX_CLAIM_IDS: usize = 4096;
 /// The most invite claims kept waiting for this device to act on them.
 const MAX_CLAIMS: usize = 256;
 /// The most fresh-start notices kept.
@@ -319,18 +330,11 @@ impl StoreKeyring {
             let seeds = open_at_rest(&vault, "account-boxes", &[], &sealed).map_err(|_| KeysError::OtherAccount)?;
             st.boxes = seeds.chunks(32).map(|c| secret32(c).map(BoxKeys::from_seed)).collect::<Result<_, _>>()?;
         }
-        if let Some(b) = store.keyring_secret(PARKED)? {
-            st.parked = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(CHILDREN)? {
-            st.children = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(CLAIMS)? {
-            st.claims = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(RESETS)? {
-            st.resets = parked_from(&b)?;
-        }
+        let kept = |name: &str| -> Result<Vec<(SpaceId, Vec<u8>)>, KeysError> {
+            store.keyring_secret(name)?.map_or(Ok(Vec::new()), |b| parked_from(&b))
+        };
+        (st.parked, st.children, st.claims) = (kept(PARKED)?, kept(CHILDREN)?, kept(CLAIMS)?);
+        (st.claim_ids, st.resets, st.removals) = (kept(CLAIM_IDS)?, kept(RESETS)?, kept(REMOVALS)?);
         if let Some(b) = store.keyring_secret(STARTS)? {
             st.starts = spaces_from(&b)?;
         }
@@ -1304,7 +1308,8 @@ impl StoreKeyring {
     /// had, so it can still read what was written before, but nothing after.
     pub fn remove_events(&self, space: SpaceId, member: SignPublic) -> Result<Vec<Vec<u8>>, KeysError> {
         let mut log = self.admin_log(space)?;
-        if log.member(&member).is_none() {
+        // A member, or an invitation taken back (an invitee may hold the current key already).
+        if log.member(&member).is_none() && log.invitation(&member).is_none() {
             return Err(KeysError::Membership("not a member"));
         }
         let remove = log.sign(&self.account, Action::Remove { account: member })?;
@@ -1390,34 +1395,63 @@ impl StoreKeyring {
 
     /// Checks a claim from the key log of `space`: this account is an admin there, this device holds the epoch
     /// key of its escrow, it verifies, and the card isn't in the space already.
-    fn checked_claim(&self, space: SpaceId, claim: &InviteClaim) -> Option<(Offer, AccountCard)> {
+    fn checked_claim(&self, space: SpaceId, claim: &InviteClaim, since: Option<usize>) -> Option<(Offer, AccountCard)> {
         let log = self.admin_log(space).ok()?;
         let key = self.epoch(space, claim.epoch)?;
         let (offer, card) = claim.check(space, &key).ok()?;
         card.verify().ok()?;
         let who = card.identity();
-        (log.member(&who).is_none() && log.invitation(&who).is_none()).then_some((offer, card))
+        // A claim acts once (#188): not when an entry since it came names the claimant (it was invited, added, or
+        // removed or left since: a new device reads a used claim on its way through the log). A former member who
+        // claims a new code comes back.
+        let since = since.and_then(|at| log.entries().get(at..)).unwrap_or_default();
+        (log.member(&who).is_none() && log.invitation(&who).is_none() && !since.iter().any(|e| e.names(&who)))
+            .then_some((offer, card))
+    }
+
+    /// The accounts the app's backend removed that the log of a space this account administers still names, with
+    /// the space: post [`Self::remove_events`] for each. Until then nothing new is sealed in those spaces (#188).
+    pub fn removal_requests(&self) -> Vec<(SpaceId, SignPublic)> {
+        let pending: Vec<(SpaceId, SignPublic)> = self
+            .read(|s| {
+                s.removals
+                    .iter()
+                    .flat_map(|(sp, _)| waiting_removals(s, *sp).into_iter().map(|who| (*sp, who)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        pending.into_iter().filter(|(space, _)| self.admin_log(*space).is_ok()).collect()
     }
 
     /// The claims of invite codes this device holds and hasn't acted on, oldest first.
     pub fn claims(&self) -> Vec<(SpaceId, InviteClaim)> {
-        self.read(|s| {
-            s.claims.iter().filter_map(|(space, b)| Some((*space, InviteClaim::from_bytes(b)?))).collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+        self.read(|s| s.claims.iter().filter_map(|(space, b)| Some((*space, kept_claim(b)?.1))).collect::<Vec<_>>())
+            .unwrap_or_default()
     }
 
     /// The events that invite the claimant of `claim` as its offer says, or `None` when there is nothing to do
     /// (it is in the space already, or the claim no longer checks out here).
     pub fn claim_events(&self, space: SpaceId, claim: &InviteClaim) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
-        let Some((offer, card)) = self.checked_claim(space, claim) else { return Ok(None) };
+        // Only a claim this device keeps, from where it came in the log.
+        let kept = self
+            .read(|s| {
+                s.claims
+                    .iter()
+                    .filter(|(sp, _)| *sp == space)
+                    .filter_map(|(_, b)| kept_claim(b))
+                    .find(|(_, c)| c.id == claim.id)
+                    .map(|(at, _)| at)
+            })
+            .flatten();
+        let Some(since) = kept else { return Ok(None) };
+        let Some((offer, card)) = self.checked_claim(space, claim, since) else { return Ok(None) };
         self.invite_events(space, &card, offer.role, offer.history).map(Some)
     }
 
     /// Forgets a claim this device acted on (or that needs nothing more).
     pub fn drop_claim(&self, store: &mut Store, space: SpaceId, id: InviteId) -> Result<(), KeysError> {
         let mut claims = self.read(|s| s.claims.clone()).unwrap_or_default();
-        claims.retain(|(s, b)| !(*s == space && InviteClaim::from_bytes(b).is_some_and(|c| c.id == id)));
+        claims.retain(|(s, b)| !(*s == space && kept_claim(b).is_some_and(|(_, c)| c.id == id)));
         store.set_keyring_secret(CLAIMS, &parked_bytes(&claims))?;
         self.write(|s| s.claims = claims);
         Ok(())
@@ -1592,6 +1626,20 @@ impl StoreKeyring {
                 if log.member(&cert.account).is_none() && log.parents_since(0).next().is_none() {
                     return None;
                 }
+                // A device id another account certified here stays its: a member can't put its own key on someone
+                // else's device and have their changes refused, or its own taken as theirs (#188). Only the identity
+                // that account moved to (`Repin`, followed from it) certifies the device again; the id is free once
+                // neither it nor any identity it moved to is a member.
+                if let Some(prev) = st.certified_by.get(&(space, device))
+                    && *prev != cert.account
+                {
+                    let line = moved_from(log, *prev);
+                    if !line.contains(&cert.account)
+                        && (line.iter().any(|a| log.member(a).is_some()) || log.parents_since(0).next().is_some())
+                    {
+                        return None;
+                    }
+                }
                 Some(Applied::Device(device, public.sign, cert.account))
             }
             KeyPayload::Child(w) => {
@@ -1639,6 +1687,11 @@ impl StoreKeyring {
                     // Wrapped to a newer box key of this account: it waits for the account box.
                     return (st.parked.len() < MAX_PARKED).then(|| Applied::Parked(KeyPayload::Epoch(w)));
                 };
+                // An epoch has one key: the first that came stays. Another wrap of it with a different key (an
+                // admin's, or its rotator's) would split who reads what, and history under it would stop opening (#188).
+                if st.epochs.get(&(space, key.epoch)).is_some_and(|held| held.secret() != key.secret()) {
+                    return None;
+                }
                 Some(Applied::Epoch(self.seal_epoch(&key)?, key))
             }
             KeyPayload::Policy(p) => {
@@ -1770,7 +1823,44 @@ enum Applied {
     Child(Vec<u8>),
     Claim(Vec<u8>),
     Reset(Vec<u8>),
+    /// A removal request with the log's length when it came.
+    Removal(Vec<u8>),
     Policy(Policy),
+}
+
+/// `who`, then each identity it moved to in `log` (`Repin`), in order.
+fn moved_from(log: &Log, who: SignPublic) -> Vec<SignPublic> {
+    let moves = log.identity_changes();
+    let mut line = vec![who];
+    while line.len() <= moves.len() {
+        let Some(at) = line.last().copied() else { break };
+        match moves.iter().find(|(old, _)| *old == at) {
+            Some((_, new)) if !line.contains(new) => line.push(*new),
+            _ => break,
+        }
+    }
+    line
+}
+
+/// The accounts the newest removal request of `space` lists that its log hasn't settled.
+fn waiting_removals(s: &State, space: SpaceId) -> Vec<SignPublic> {
+    let Some(log) = s.logs.get(&space) else { return Vec::new() };
+    s.removals
+        .iter()
+        .find(|(sp, _)| *sp == space)
+        .and_then(|(_, b)| RemovalRequest::from_bytes(b))
+        .map(|r| r.waiting(log))
+        .unwrap_or_default()
+}
+
+/// A kept claim (`claims`): the log's length when it came, and the claim. A claim kept before positions were (it
+/// starts with the claim's tag) counts from the log as it is now.
+fn kept_claim(b: &[u8]) -> Option<(Option<usize>, InviteClaim)> {
+    if let Some(c) = InviteClaim::from_bytes(b) {
+        return Some((None, c));
+    }
+    let (at, claim) = b.split_first_chunk::<8>()?;
+    Some((usize::try_from(u64::from_be_bytes(*at)).ok(), InviteClaim::from_bytes(claim)?))
 }
 
 fn current_epoch(s: &State, space: SpaceId) -> Option<u32> {
@@ -1792,6 +1882,11 @@ impl Keyring for StoreKeyring {
             if s.logs.get(&space).is_some_and(|l| l.pending_rotation() || l.deleted()) {
                 return None;
             }
+            // The backend removed an account the log still names: an admin's device removes it, and writes wait for
+            // the epoch that starts then (#188).
+            if !waiting_removals(s, space).is_empty() {
+                return None;
+            }
             // The space hasn't heard this account moved to a new root key: the old one holds the current key.
             if s.logs.get(&space).is_some_and(|l| self.repin_chain(s, l).is_some()) {
                 return None;
@@ -1810,7 +1905,15 @@ impl Keyring for StoreKeyring {
                 // in, say): the log says which one counts.
                 return s.epochs.get(&(space, log.epoch())).cloned();
             }
-            s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone())
+            let newest = s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone());
+            // The log started an epoch whose key hasn't reached this device yet (a removal's rotation came, its wrap
+            // not yet): the newest key held is one a removed member may hold too. Writes wait for the new key.
+            if let (Some(k), Some(log)) = (&newest, s.logs.get(&space))
+                && k.epoch < log.epoch()
+            {
+                return None;
+            }
+            newest
         })
         .flatten()
     }
@@ -1893,7 +1996,7 @@ impl Keyring for StoreKeyring {
                     s.logs.contains_key(&space) || s.epochs.range((space, 0)..=(space, u32::MAX)).next().is_some()
                 })
                 .unwrap_or(true);
-            if known || !self.is_private(space) || !store.pending(space, 1)?.is_empty() {
+            if known || !self.is_private(space) || !store.pending_within(space, 1, usize::MAX)?.is_empty() {
                 continue;
             }
             store.keyring_unmark_private(space)?;
@@ -1917,10 +2020,30 @@ impl Keyring for StoreKeyring {
             self.read(|s| Self::checked_reset(s, space, &n, payload))
                 .unwrap_or(false)
                 .then(|| Applied::Reset(payload.to_vec()))
+        } else if RemovalRequest::from_bytes(payload).is_some() {
+            // The backend removed accounts the log names, as the server reports it: nothing new is sealed here until a
+            // new epoch starts without them, which an admin's device starts by removing them (#188). The newest request
+            // of a space lists every account still waiting: it replaces the one before.
+            self.read(|s| s.logs.contains_key(&space)).unwrap_or(false).then(|| Applied::Removal(payload.to_vec()))
         } else if let Some(claim) = InviteClaim::from_bytes(payload) {
-            // An invite code's claim, put in the log by the server: an admin device checks it and acts on it.
+            // An invite code's claim, put in the log by the server: an admin device checks it and acts on it, once.
+            // Every device remembers the ids it saw, so the same invite's claim put in the log again is dropped (#188).
+            let seen = self
+                .read(|s| s.claim_ids.iter().any(|(sp, id)| *sp == space && id.as_slice() == claim.id.as_slice()))
+                .unwrap_or(true);
+            // Only a claim whose MAC checks counts: a forged one under the same id can't use the invite up.
+            let genuine = self.epoch(space, claim.epoch).is_some_and(|k| claim.check(space, &k).is_ok());
+            if !seen && genuine {
+                let mut ids = self.read(|s| s.claim_ids.clone()).unwrap_or_default();
+                ids.push((space, claim.id.to_vec()));
+                ids.drain(..ids.len().saturating_sub(MAX_CLAIM_IDS));
+                store.set_keyring_secret(CLAIM_IDS, &parked_bytes(&ids))?;
+                self.write(|s| s.claim_ids = ids);
+            }
             let room = self.read(|s| s.claims.len() < MAX_CLAIMS).unwrap_or(false);
-            (room && self.checked_claim(space, &claim).is_some()).then(|| Applied::Claim(payload.to_vec()))
+            let at = self.read(|s| s.logs.get(&space).map(Log::len)).flatten().unwrap_or(0);
+            (!seen && room && self.checked_claim(space, &claim, Some(at)).is_some())
+                .then(|| Applied::Claim([&(at as u64).to_be_bytes()[..], payload].concat()))
         } else {
             match KeyPayload::from_bytes(payload) {
                 Ok(p) => self.read(|s| self.check(s, space, p)).flatten(),
@@ -1947,6 +2070,12 @@ impl Keyring for StoreKeyring {
                 let mut resets = self.read(|s| s.resets.clone()).unwrap_or_default();
                 resets.push((space, b.clone()));
                 store.set_keyring_secret(RESETS, &parked_bytes(&resets))?;
+            }
+            Some(Applied::Removal(b)) => {
+                let mut removals = self.read(|s| s.removals.clone()).unwrap_or_default();
+                removals.retain(|(sp, _)| *sp != space);
+                removals.push((space, b.clone()));
+                store.set_keyring_secret(REMOVALS, &parked_bytes(&removals))?;
             }
             Some(Applied::Parked(p)) => {
                 let mut parked = self.read(|s| s.parked.clone()).unwrap_or_default();
@@ -2004,6 +2133,10 @@ impl Keyring for StoreKeyring {
                 }
                 Some(Applied::Claim(b)) => s.claims.push((space, b)),
                 Some(Applied::Reset(b)) => s.resets.push((space, b)),
+                Some(Applied::Removal(b)) => {
+                    s.removals.retain(|(sp, _)| *sp != space);
+                    s.removals.push((space, b));
+                }
                 Some(Applied::Policy(p)) => s.policies.entry(space).or_default().take(&p),
                 // Kept above.
                 Some(Applied::Child(_)) | None => {}
@@ -2168,6 +2301,19 @@ mod tests {
         assert!(d3.epoch(space, 1).is_none(), "the old root opens nothing new");
         let m = bob.log(space).unwrap().member(&new.identity_public()).unwrap();
         assert_eq!(m.role, 2);
+
+        // Device certificates (#188): the new identity certifies Alice's device again, and can't take Bob's.
+        let certified = |id| bob.read(|s| s.certified_by.get(&(space, id)).copied()).flatten();
+        let bob_cert = bob.device_event(8).unwrap();
+        log.push(bob_cert);
+        catch_up(&bob, &mut sb, space, &log);
+        let again = d1.device_event(8).unwrap();
+        let taken = KeyPayload::Device(new.certify(sb.device_id(), &d1.device.public(), 8)).to_bytes().unwrap();
+        log.extend([again, taken]);
+        catch_up(&bob, &mut sb, space, &log);
+        assert_eq!(certified(s1.device_id()), Some(new.identity_public()), "the moved identity certifies its device");
+        assert_eq!(certified(sb.device_id()), Some(bob.account().identity_public()), "and takes no one else's");
+        assert_eq!(bob.device_public(space, sb.device_id()), Some(bob.device.public().sign));
     }
 
     #[test]
@@ -2209,14 +2355,15 @@ mod tests {
         assert_eq!(bob.current(space).unwrap().secret(), d1.current(space).unwrap().secret(), "bob gets it");
 
         // The device Alice kept waits for her box, then opens the new epoch; the revoked one never does.
-        assert!(d2.wants_box() && d2.current(space).unwrap().epoch == 0);
+        // Meanwhile it seals nothing: the key it holds, epoch 0's, is the revoked device's too (#188).
+        assert!(d2.wants_box() && d2.current(space).is_none() && d2.epoch(space, 0).is_some());
         assert!(d2.stale_spaces().is_empty() && d2.rekey_events(space).unwrap().is_none(), "behind, not stale");
         assert!(d2.add_box(&mut s2, &ab).unwrap());
         assert!(!d2.wants_box());
         assert_eq!(d2.current(space).unwrap().secret(), d1.current(space).unwrap().secret());
         assert!(d3.add_box(&mut s3, &ab).is_err(), "no grant for the revoked device");
-        assert_eq!(d3.current(space).unwrap().epoch, 0);
-        assert!(d3.epoch(space, 1).is_none());
+        assert!(d3.current(space).is_none(), "the revoked device seals nothing: its key is behind the log");
+        assert!(d3.epoch(space, 0).is_some() && d3.epoch(space, 1).is_none());
         // Old history stays readable on the devices that remain.
         assert_eq!(d2.epoch(space, 0).unwrap().secret(), old.secret());
 
@@ -2228,7 +2375,7 @@ mod tests {
             feed(k, st, space, &inv, from);
         }
         assert_eq!(d2.current(space).unwrap().epoch, 2);
-        assert_eq!(d3.current(space).unwrap().epoch, 0, "the revoked device can't open it either");
+        assert!(d3.epoch(space, 2).is_none(), "the revoked device can't open it either");
 
         // A restart keeps the box keys; a wrap waiting for a box survives one too.
         let again = StoreKeyring::open(&mut s2, alice.clone()).unwrap();
@@ -2393,6 +2540,7 @@ mod tests {
         alice2.drop_claim(&mut sa2, space, c.id).unwrap();
         assert_eq!(alice2.claims().len(), 0, "dropped");
         alice.drop_claim(&mut sa, space, c.id).unwrap();
+        let alice_keys_again = alice_keys.clone();
         assert_eq!(StoreKeyring::open(&mut sa, alice_keys).unwrap().claims().len(), 0, "dropped for good");
 
         // Bob sees the invitation and accepts it; he reads the new epoch only (no history).
@@ -2404,6 +2552,43 @@ mod tests {
         let epoch = bob.current(space).unwrap().epoch;
         assert_eq!(epoch, inv.epoch + 1);
         assert!(bob.epoch(space, inv.epoch).is_none(), "nothing from before the invitation");
+
+        // Alice removes Bob. His claim was used: neither the server putting it in the log again nor a new admin
+        // device reading the log from the start gets him invited back, or any key wrapped to him (#188).
+        catch_up(&alice, &mut sa, space, &log);
+        log.extend(alice.remove_events(space, me).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        let bob_card = bob.card().unwrap().to_bytes().unwrap();
+        let used = log.iter().find(|e| InviteClaim::from_bytes(e).is_some_and(|c| c.card == bob_card)).unwrap();
+        log.push(used.clone());
+        catch_up(&alice, &mut sa, space, &log);
+        assert!(alice.claims().is_empty(), "a claim put in the log again isn't kept");
+        assert!(alice.claim_events(space, c).unwrap().is_none(), "nor acted on");
+        let mut sa3 = store();
+        let alice3 = StoreKeyring::open(&mut sa3, alice_keys_again.clone()).unwrap();
+        feed(&alice3, &mut sa3, space, &log, 0);
+        assert_eq!(alice3.claims().len(), 1, "the first one, kept on the way through the log");
+        for (_, claim) in alice3.claims() {
+            assert!(alice3.claim_events(space, &claim).unwrap().is_none(), "a new device doesn't re-invite Bob");
+        }
+
+        // A new code Bob claims after his removal brings him back: a former member may come back by code.
+        let again = alice.new_invite(space, 2, false).unwrap();
+        let typed = InviteCode::parse(&again.code.display()).unwrap();
+        let mac = typed.key().mac(&again.id, &bob_card);
+        let fresh = InviteClaim {
+            id: again.id,
+            offer: again.offer.clone(),
+            escrow: again.escrow.clone(),
+            epoch: again.epoch,
+            card: bob_card.clone(),
+            mac,
+        };
+        log.push(fresh.to_bytes().unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        let claims = alice.claims();
+        assert_eq!(claims.len(), 1);
+        assert!(alice.claim_events(space, &claims[0].1).unwrap().is_some(), "bob is invited again");
     }
 
     #[test]
@@ -2543,7 +2728,8 @@ mod tests {
         feed(&bob, &mut sb, space, &remove, before);
         assert_eq!(alice.current(space).unwrap().epoch, 1);
         assert!(sa.key_holds().unwrap().is_empty(), "the hold is lifted and forgotten");
-        assert_eq!(bob.current(space).unwrap().epoch, 0, "bob never gets the new key");
+        assert!(bob.epoch(space, 0).is_some() && bob.epoch(space, 1).is_none(), "bob never gets the new key");
+        assert!(bob.current(space).is_none(), "and seals nothing under the old one: the log is past it");
         assert_eq!(alice.members(space).len(), 1);
 
         // A forged wrap (sealed to Alice but signed by a non-admin) is skipped; the cursor still moves.
@@ -2571,6 +2757,148 @@ mod tests {
             StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())),
             Err(KeysError::OtherAccount)
         ));
+
+        // A second wrap of an epoch the device holds, with another key, changes nothing, even from an admin (#188).
+        let held = alice.current(space).unwrap();
+        let other = KeyPayload::Epoch(
+            SignedWrap::new(
+                alice.account(),
+                &EpochKey::generate(space, held.epoch).unwrap(),
+                alice.account().identity_public(),
+                &alice.box_recipient(),
+            )
+            .unwrap(),
+        );
+        assert!(!alice.receive(&mut sa, space, Seq(seq + 2), &other.to_bytes().unwrap()).unwrap());
+        assert_eq!(alice.current(space).unwrap().secret(), held.secret(), "the first key of the epoch stays");
+    }
+
+    #[test]
+    fn a_remaining_member_seals_nothing_between_a_removals_new_epoch_and_its_key() {
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol_keys = Arc::new(AccountKeys::generate().unwrap());
+        let carol = StoreKeyring::open(&mut sc, carol_keys.clone()).unwrap();
+        let space = SpaceId::new_v7(1);
+
+        let mut log = alice.create_events(space, 1).unwrap();
+        let mut seq = feed(&alice, &mut sa, space, &log, 0);
+        for card in [bob.card().unwrap(), carol.card().unwrap()] {
+            let add = alice.add_events(space, &card, 2).unwrap();
+            seq = feed(&alice, &mut sa, space, &add, seq);
+            log.extend(add);
+        }
+        let bob_seq = feed(&bob, &mut sb, space, &log, 0);
+        assert_eq!(bob.current(space).unwrap().epoch, 0);
+
+        // Alice removes Carol: the removal, the new epoch, then its wraps. Bob's device takes the entries first.
+        let remove = alice.remove_events(space, carol_keys.identity_public()).unwrap();
+        feed(&alice, &mut sa, space, &remove, seq);
+        let is_entry = |e: &Vec<u8>| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_)));
+        let entries: Vec<_> = remove.iter().filter(|e| is_entry(e)).cloned().collect();
+        let wraps: Vec<_> = remove.iter().filter(|e| !is_entry(e)).cloned().collect();
+        assert_ne!(wraps.len(), 0, "the removal wraps the new epoch key");
+        let after = feed(&bob, &mut sb, space, &entries, bob_seq);
+        // The log is at epoch 1 and Bob holds only epoch 0's key, which Carol holds too: nothing is sealed with it.
+        assert!(bob.current(space).is_none(), "no sealing under the key the removed member holds");
+        feed(&bob, &mut sb, space, &wraps, after);
+        assert_eq!(bob.current(space).unwrap().epoch, 1, "the new epoch's key came: writes go on under it");
+        assert_eq!(bob.current(space).unwrap().secret(), alice.current(space).unwrap().secret());
+    }
+
+    #[test]
+    fn a_member_cannot_put_its_key_on_another_accounts_device() {
+        let (mut sa, mut sm) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let mallory = StoreKeyring::open(&mut sm, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        log.extend(alice.add_events(space, &mallory.card().unwrap(), 2).unwrap());
+        log.push(mallory.device_event(2).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&mallory, &mut sm, space, &log);
+        let alice_device = sa.device_id();
+        assert_eq!(mallory.device_public(space, alice_device), Some(alice.device.public().sign));
+
+        // Mallory certifies Alice's device id with her own device key.
+        let forged = mallory.account().certify(alice_device, &mallory.device.public(), 3);
+        log.push(KeyPayload::Device(forged).to_bytes().unwrap());
+        catch_up(&mallory, &mut sm, space, &log);
+        assert_eq!(
+            mallory.device_public(space, alice_device),
+            Some(alice.device.public().sign),
+            "the device stays Alice's"
+        );
+    }
+
+    #[test]
+    fn a_backend_removal_holds_writes_until_an_admin_device_removes_the_account() {
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol_keys = Arc::new(AccountKeys::generate().unwrap());
+        let carol = StoreKeyring::open(&mut sc, carol_keys.clone()).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        for card in [bob.card().unwrap(), carol.card().unwrap()] {
+            log.extend(alice.add_events(space, &card, 2).unwrap());
+            catch_up(&alice, &mut sa, space, &log);
+        }
+        catch_up(&bob, &mut sb, space, &log);
+        assert_eq!(bob.current(space).unwrap().epoch, 0);
+
+        let at = |k: &StoreKeyring| k.log(space).unwrap().len() as u64;
+        // A request about someone the log doesn't name, or about an admin (only another admin removes one), changes
+        // nothing.
+        let stranger = AccountKeys::generate().unwrap().identity_public();
+        let admin = alice.account().identity_public();
+        let odd = RemovalRequest { accounts: vec![stranger, admin], at: at(&alice), created_ms: 1 }.to_bytes().unwrap();
+        log.push(odd);
+        catch_up(&bob, &mut sb, space, &log);
+        catch_up(&alice, &mut sa, space, &log);
+        assert!(bob.current(space).is_some());
+        assert_eq!(alice.removal_requests(), Vec::new());
+
+        // The backend removed Carol: the server puts its request in the log. Nobody seals with epoch 0 any more.
+        let request = RemovalRequest { accounts: vec![carol_keys.identity_public()], at: at(&alice), created_ms: 2 }
+            .to_bytes()
+            .unwrap();
+        log.push(request.clone());
+        catch_up(&bob, &mut sb, space, &log);
+        catch_up(&alice, &mut sa, space, &log);
+        assert!(bob.current(space).is_none(), "bob's writes wait");
+        assert!(alice.current(space).is_none(), "alice's too");
+        assert_eq!(bob.removal_requests(), Vec::new(), "bob is no admin: nothing to act on");
+        assert_eq!(alice.removal_requests(), vec![(space, carol_keys.identity_public())]);
+        let reopened =
+            StoreKeyring::open(&mut sb, Arc::new(AccountKeys::from_root(bob.account().root().clone()))).unwrap();
+        assert!(reopened.current(space).is_none(), "kept across a restart");
+
+        // Alice's device removes Carol: a new epoch without her, and writes go on under it.
+        log.extend(alice.remove_events(space, carol_keys.identity_public()).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+        assert_eq!(bob.current(space).unwrap().epoch, 1);
+        assert_eq!(alice.current(space).unwrap().epoch, 1);
+        assert_eq!(alice.removal_requests(), Vec::new(), "done");
+
+        // The same request put in the log again asks for nothing: Carol is out.
+        log.push(request.clone());
+        catch_up(&bob, &mut sb, space, &log);
+        catch_up(&alice, &mut sa, space, &log);
+        assert_eq!(bob.current(space).unwrap().epoch, 1);
+        assert_eq!(alice.removal_requests(), Vec::new());
+
+        // Alice adds Carol back: the old request, put in the log again, is settled by the entries since it was made.
+        log.extend(alice.add_events(space, &carol.card().unwrap(), 2).unwrap());
+        log.push(request);
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+        assert!(bob.current(space).is_some(), "writes go on");
+        assert_eq!(alice.removal_requests(), Vec::new());
     }
 
     /// An empty change set written by the device of `store` in `space`.
@@ -3058,13 +3386,14 @@ title = { tag = 1, type = "text" }
         let before = seq;
         seq = feed(&alice, &mut sa, space, &remove, seq);
         feed(&bob, &mut sb, space, &remove, before);
-        assert_eq!((alice.current(space).unwrap().epoch, bob.current(space).unwrap().epoch), (1, 0));
+        assert_eq!(alice.current(space).unwrap().epoch, 1);
+        assert!(bob.current(space).is_none() && bob.epoch(space, 1).is_none(), "bob holds epoch 0's key only");
         let after = alice.seal_for_space(space, &alert, b"", b"new place").unwrap();
         assert!(matches!(bob.open_sealed(space, &alert, b"", &after), Err(KeysError::NoKey)));
-        // He knows he is out and seals nothing; one sealed with the old epoch's key doesn't open for Alice.
-        assert!(matches!(bob.seal_for_space(space, &alert, b"", b"x"), Err(KeysError::NotMember)));
+        // He seals nothing (his key is behind the log); one sealed with the old epoch's key doesn't open for Alice.
+        assert!(matches!(bob.seal_for_space(space, &alert, b"", b"x"), Err(KeysError::NoKey)));
         let old =
-            teisync_crypto::notice::seal_notice(&bob.current(space).unwrap(), &bob_keys, &alert, b"", b"x").unwrap();
+            teisync_crypto::notice::seal_notice(&bob.epoch(space, 0).unwrap(), &bob_keys, &alert, b"", b"x").unwrap();
         assert!(matches!(alice.open_sealed(space, &alert, b"", &old), Err(KeysError::NotMember)));
         // Alice still opens her own notices from before, under the epoch she keeps.
         assert_eq!(alice.open_sealed(space, &alert, b"sos\0r1", &s).unwrap().epoch, 0);

@@ -140,6 +140,42 @@ public object DeriveIdRequestKt {
     public fun hasRecord(): kotlin.Boolean {
       return _builder.hasRecord()
     }
+
+    /**
+     * ```
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * ```
+     *
+     * `.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;`
+     */
+    public var directSpace: com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf
+      @kotlin.jvm.JvmName("getDirectSpace")
+        get() = _builder.directSpace
+      @kotlin.jvm.JvmName("setDirectSpace")
+        set(value) {
+        _builder.directSpace = value
+      }
+    /**
+     * ```
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * ```
+     *
+     * `.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;`
+     */
+    public fun clearDirectSpace() {
+      _builder.clearDirectSpace()
+    }
+    /**
+     * ```
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * ```
+     *
+     * `.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;`
+     * @return Whether the directSpace field is set.
+     */
+    public fun hasDirectSpace(): kotlin.Boolean {
+      return _builder.hasDirectSpace()
+    }
     public val kindCase: com.teispace.teisync.proto.client.v1.DeriveIdRequest.KindCase
     @kotlin.jvm.JvmName("getKindCase")
       get() = _builder.kindCase
@@ -327,6 +363,133 @@ public object DeriveIdRequestKt {
       }
     }
   }
+  @kotlin.jvm.JvmName("-initializedirectSpaceOf")
+  public inline fun directSpaceOf(block: com.teispace.teisync.proto.client.v1.DeriveIdRequestKt.DirectSpaceOfKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf =
+    com.teispace.teisync.proto.client.v1.DeriveIdRequestKt.DirectSpaceOfKt.Dsl._create(com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.newBuilder()).apply { block() }._build()
+  /**
+   * ```
+   * The space of `kind` that accounts `a` and `b` share in `tenant` (the order of `a` and `b` doesn't matter).
+   * ```
+   *
+   * Protobuf type `teisync.client.v1.DeriveIdRequest.DirectSpaceOf`
+   */
+  public object DirectSpaceOfKt {
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    @com.google.protobuf.kotlin.ProtoDslMarker
+    public class Dsl private constructor(
+      private val _builder: com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.Builder
+    ) {
+      public companion object {
+        @kotlin.jvm.JvmSynthetic
+    @kotlin.PublishedApi
+        internal fun _create(builder: com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.Builder): Dsl = Dsl(builder)
+      }
+
+      @kotlin.jvm.JvmSynthetic
+  @kotlin.PublishedApi
+      internal fun _build(): com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf = _builder.build()
+
+      /**
+       * ```
+       * The tenant (16 bytes).
+       * ```
+       *
+       * `bytes tenant = 1;`
+       */
+      public var tenant: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getTenant")
+          get() = _builder.tenant
+        @kotlin.jvm.JvmName("setTenant")
+          set(value) {
+          _builder.tenant = value
+        }
+      /**
+       * ```
+       * The tenant (16 bytes).
+       * ```
+       *
+       * `bytes tenant = 1;`
+       */
+      public fun clearTenant() {
+        _builder.clearTenant()
+      }
+
+      /**
+       * ```
+       * The app's space kind.
+       * ```
+       *
+       * `string kind = 2;`
+       */
+      public var kind: kotlin.String
+        @kotlin.jvm.JvmName("getKind")
+          get() = _builder.kind
+        @kotlin.jvm.JvmName("setKind")
+          set(value) {
+          _builder.kind = value
+        }
+      /**
+       * ```
+       * The app's space kind.
+       * ```
+       *
+       * `string kind = 2;`
+       */
+      public fun clearKind() {
+        _builder.clearKind()
+      }
+
+      /**
+       * ```
+       * One account (16 bytes).
+       * ```
+       *
+       * `bytes a = 3;`
+       */
+      public var a: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getA")
+          get() = _builder.a
+        @kotlin.jvm.JvmName("setA")
+          set(value) {
+          _builder.a = value
+        }
+      /**
+       * ```
+       * One account (16 bytes).
+       * ```
+       *
+       * `bytes a = 3;`
+       */
+      public fun clearA() {
+        _builder.clearA()
+      }
+
+      /**
+       * ```
+       * The other account (16 bytes).
+       * ```
+       *
+       * `bytes b = 4;`
+       */
+      public var b: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getB")
+          get() = _builder.b
+        @kotlin.jvm.JvmName("setB")
+          set(value) {
+          _builder.b = value
+        }
+      /**
+       * ```
+       * The other account (16 bytes).
+       * ```
+       *
+       * `bytes b = 4;`
+       */
+      public fun clearB() {
+        _builder.clearB()
+      }
+    }
+  }
   @kotlin.jvm.JvmName("-initializerecordOf")
   public inline fun recordOf(block: com.teispace.teisync.proto.client.v1.DeriveIdRequestKt.RecordOfKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.DeriveIdRequest.RecordOf =
     com.teispace.teisync.proto.client.v1.DeriveIdRequestKt.RecordOfKt.Dsl._create(com.teispace.teisync.proto.client.v1.DeriveIdRequest.RecordOf.newBuilder()).apply { block() }._build()
@@ -439,6 +602,9 @@ public inline fun com.teispace.teisync.proto.client.v1.DeriveIdRequest.AccountOf
 public inline fun com.teispace.teisync.proto.client.v1.DeriveIdRequest.PersonalSpaceOf.copy(block: `com.teispace.teisync.proto.client.v1`.DeriveIdRequestKt.PersonalSpaceOfKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.DeriveIdRequest.PersonalSpaceOf =
   `com.teispace.teisync.proto.client.v1`.DeriveIdRequestKt.PersonalSpaceOfKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
+public inline fun com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.copy(block: `com.teispace.teisync.proto.client.v1`.DeriveIdRequestKt.DirectSpaceOfKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf =
+  `com.teispace.teisync.proto.client.v1`.DeriveIdRequestKt.DirectSpaceOfKt.Dsl._create(this.toBuilder()).apply { block() }._build()
+
 public inline fun com.teispace.teisync.proto.client.v1.DeriveIdRequest.RecordOf.copy(block: `com.teispace.teisync.proto.client.v1`.DeriveIdRequestKt.RecordOfKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.DeriveIdRequest.RecordOf =
   `com.teispace.teisync.proto.client.v1`.DeriveIdRequestKt.RecordOfKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
@@ -450,4 +616,7 @@ public val com.teispace.teisync.proto.client.v1.DeriveIdRequestOrBuilder.persona
 
 public val com.teispace.teisync.proto.client.v1.DeriveIdRequestOrBuilder.recordOrNull: com.teispace.teisync.proto.client.v1.DeriveIdRequest.RecordOf?
   get() = if (hasRecord()) getRecord() else null
+
+public val com.teispace.teisync.proto.client.v1.DeriveIdRequestOrBuilder.directSpaceOrNull: com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf?
+  get() = if (hasDirectSpace()) getDirectSpace() else null
 

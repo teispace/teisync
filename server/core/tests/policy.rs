@@ -132,7 +132,7 @@ impl World {
 
     /// Pushes one change from `m` on a session whose app has schema `schema`; the outcome.
     async fn push(&self, m: &Member, space: SpaceId, env: Envelope, schema: u32) -> Result<PushOutcome, CoreError> {
-        let hello = Outgoing::Hello { device: m.store.device_id(), schema, cursors: vec![] };
+        let hello = Outgoing::Hello { device: m.store.device_id(), schema, cursors: vec![], account: None };
         let (session, _) = self.server.hello(self.tenant, m.account, &hello).await?;
         let pushed = self.server.push(&session, space, vec![env]).await?;
         let Incoming::PushResult { results, .. } = pushed.reply else { panic!("a push result") };

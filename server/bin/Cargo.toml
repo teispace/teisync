@@ -71,7 +71,11 @@ teisync-merge.workspace = true
 teisync-wire.workspace = true
 teisync.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "process", "test-util"] }
-tokio-tungstenite = { workspace = true, features = ["connect"] }
+# The production rehearsal's devices (tests/rehearsal.rs): wss:// and HTTPS trusting Caddy's internal root, and
+# answers streamed through the HTTP bridge.
+reqwest = { workspace = true, features = ["stream"] }
+rustls.workspace = true
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 uuid.workspace = true
 
 [lints]

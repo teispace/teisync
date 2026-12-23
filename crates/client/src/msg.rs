@@ -110,6 +110,10 @@ pub enum Outgoing {
         schema: u32,
         /// The last seq applied per space.
         cursors: Vec<(SpaceId, Seq)>,
+        /// The account feed (design §6.3): `Some` asks for it, with the cursor from the last [`WelcomeFeed`] (empty
+        /// for none). The server then lists only the spaces that moved since, each with its heads, and sends no
+        /// changes; `cursors` can stay empty.
+        account: Option<Vec<u8>>,
     },
     /// Local change sets of one space, oldest first (sealed in private spaces).
     Push {
@@ -212,6 +216,23 @@ pub const MAX_PAGE: u32 = 1000;
 /// A page's size when a subscription pages without saying how many.
 pub const DEFAULT_PAGE: u32 = 50;
 
+/// What a `Welcome` says of the account feed (design §6.3).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct WelcomeFeed {
+    /// The cursor for the next `Hello` (opaque).
+    pub cursor: Vec<u8>,
+    /// The list holds only the spaces that moved since the `Hello`'s cursor: merge it into the grants held instead
+    /// of replacing them.
+    pub partial: bool,
+    /// With `partial`: the spaces the account no longer belongs to.
+    pub left: Vec<SpaceId>,
+    /// With `partial`: [`spaces_digest`](teisync_foundation::spaces_digest) of every space the account belongs to,
+    /// to check the merged list against.
+    pub digest: Option<[u8; 16]>,
+    /// Per listed space, in the list's order: the head of its log and of its key log.
+    pub heads: Vec<(Seq, Seq)>,
+}
+
 /// Server to client.
 #[derive(Clone, PartialEq, Debug)]
 #[non_exhaustive]
@@ -222,8 +243,14 @@ pub enum Incoming {
         server_ms: u64,
         /// The signed-in account.
         account: AccountId,
-        /// The spaces this account belongs to.
+        /// The spaces this account belongs to: all of them, or with a partial [`WelcomeFeed`] those that moved.
         spaces: Vec<SpaceGrant>,
+        /// The account feed, to a `Hello` that asked for it from a server that keeps one; `None` otherwise and on
+        /// every `Welcome` sent again on an open session (a full list).
+        feed: Option<Box<WelcomeFeed>>,
+        /// The server database's id (`backend_epoch`); all zeros if the server sent none. A new one means the
+        /// server was restored from a backup.
+        backend_epoch: [u8; 16],
     },
     /// Results for one `Push`, in the same order.
     PushResult {

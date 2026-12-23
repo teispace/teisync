@@ -30,7 +30,7 @@ async fn devices_register_once_per_identity_and_can_be_removed() {
     let (tenant, account) = (TenantId::new_random(), AccountId::new_random());
     let (me, thief) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
     let (d1, k1) = (DeviceId::new_random(), DeviceKeys::generate().unwrap());
-    let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![] };
+    let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![], account: None };
 
     let (s, _) = server.hello(tenant, account, &hello(d1)).await.unwrap();
     assert_eq!(s.sign_key, None, "not registered yet");

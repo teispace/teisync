@@ -1,8 +1,11 @@
 //! Operations: health and readiness probes, Prometheus metrics, and per-request observability for every HTTP route.
 //!
 //! - `GET /healthz`: the process is up (200 `ok`).
-//! - `GET /readyz`: storage and the bus answer within [`READY_TIMEOUT`] (200 `ready`; 503 with what failed, or
-//!   `draining` once shutdown has begun).
+//! - `GET /readyz`: storage answers within [`READY_TIMEOUT`] and the node isn't draining (200 `ready`; 503 with
+//!   what failed, or `draining` once shutdown has begun). The bus is reported, not required: 200 with
+//!   `{"storage": true, "bus": false}` while it doesn't answer within [`BUS_REPORT_TIMEOUT`]. Storage is the truth;
+//!   without the bus a node still accepts and serves every write, only live fan-out between nodes waits for it, so
+//!   a bus outage must not take every node out of its load balancer.
 //! - `GET /metrics`: the metrics in the OpenMetrics text format, on the separate metrics listener
 //!   ([`ops_router`]) so it is never exposed with the public API.
 //! - [`observe`], a middleware for every route: a request id (the client's `x-request-id` when it is sane, else a
@@ -29,8 +32,11 @@ use tracing::Instrument;
 
 use crate::Gateway;
 
-/// How long a readiness check waits for storage and the bus.
+/// How long a readiness check waits for storage.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a readiness check waits for the bus before reporting it down: short, so that a probe with a tight
+/// timeout of its own still gets its answer while the bus is unreachable.
+pub(crate) const BUS_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
 /// The request id header.
 pub const REQUEST_ID: &str = "x-request-id";
 
@@ -54,16 +60,21 @@ async fn ready<S: SyncStore, A: Authenticator, B: Bus>(State(gw): State<Arc<Gate
         return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(serde_json::json!({ "draining": true }))).into_response();
     }
     let store = tokio::time::timeout(READY_TIMEOUT, gw.server.store().ping());
-    let bus = tokio::time::timeout(READY_TIMEOUT, gw.bus.ping());
+    let bus = tokio::time::timeout(BUS_REPORT_TIMEOUT, gw.bus.ping());
     let (store, bus) = tokio::join!(store, bus);
     let store_ok = matches!(store, Ok(Ok(())));
     let bus_ok = matches!(bus, Ok(Ok(())));
     if store_ok && bus_ok {
         return (StatusCode::OK, "ready").into_response();
     }
+    let body = axum::Json(serde_json::json!({ "storage": store_ok, "bus": bus_ok }));
+    if store_ok {
+        // Ready without the bus: devices here sync from storage, and get what other nodes accept when it's back.
+        tracing::warn!("ready, but the bus doesn't answer: live updates between nodes wait for it");
+        return (StatusCode::OK, body).into_response();
+    }
     tracing::warn!(storage = store_ok, bus = bus_ok, "not ready");
-    let body = serde_json::json!({ "storage": store_ok, "bus": bus_ok });
-    (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response()
+    (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
 }
 
 /// The request's id, in the request's extensions for handlers that record it (the admin audit log).
