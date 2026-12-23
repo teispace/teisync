@@ -219,6 +219,7 @@ pub fn merge_name(m: MergeKind) -> &'static str {
 
 /// One field.
 #[derive(Clone, PartialEq, Debug)]
+#[allow(clippy::struct_excessive_bools)] // each is its own schema key
 pub struct Field {
     /// Its name.
     pub name: String,
@@ -268,6 +269,10 @@ pub struct Field {
     /// write of one of them writes them all with one stamp, so concurrent edits never mix halves of two writes. Not
     /// the `access` table's groups, which share permissions.
     pub merge_group: Option<String>,
+    /// Ref fields: strict (`strict = true`, design §4.2). In readable and server spaces the server refuses a write
+    /// that points it at no live record of the target collection (`missing_ref`); a record it points at may still be
+    /// deleted, which leaves the reference dangling as any `ref`.
+    pub strict: bool,
 }
 
 /// One collection.

@@ -1,0 +1,30 @@
+# Strict refs (design §4.2): turning strictness on needs care, turning it off is compatible.
+=== old
+version = 1
+[collections.event]
+id = 1
+[collections.rsvp]
+id = 2
+[collections.rsvp.fields]
+event = { tag = 1, type = "ref<event>" }
+host = { tag = 2, type = "ref<event>", strict = true }
+=== new
+version = 2
+[collections.event]
+id = 1
+[collections.rsvp]
+id = 2
+[collections.rsvp.fields]
+event = { tag = 1, type = "ref<event>", strict = true }
+host = { tag = 2, type = "ref<event>" }
+=== report
+schema 1 -> 2: 0 breaking, 1 needing care, 1 compatible
+
+needs care [field_strict_added] rsvp.event: strict no -> yes
+  In readable and server spaces the server refuses a write that points it at no live record (`missing_ref`), apps on the old schema too; references already stored stay as they are.
+
+compatible [field_strict_removed] rsvp.host: strict yes -> no
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

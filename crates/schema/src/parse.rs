@@ -172,6 +172,7 @@ enum RoleRef {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // each is its own schema key
 struct RawField {
     tag: u32,
     #[serde(rename = "type")]
@@ -210,6 +211,8 @@ struct RawField {
     deprecated: Option<RawDeprecated>,
     #[serde(default)]
     merge_group: Option<String>,
+    #[serde(default)]
+    strict: bool,
 }
 
 /// `deprecated = true`, or the reason.
@@ -953,6 +956,10 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             )));
         }
     }
+    // The server checks a strict ref's target in clear: not a value it seals.
+    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
+        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -973,6 +980,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         local: rf.local,
         aliases: rf.aliases.clone(),
         merge_group: rf.merge_group.clone(),
+        strict: rf.strict,
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
@@ -1350,6 +1358,22 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
         ] {
             let e = schema(&fields, &rest).unwrap_err().to_string();
             assert!(e.contains(want), "{fields} {rest}: {e}");
+        }
+    }
+
+    #[test]
+    fn strict_refs() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "ref<p>", strict = true"#).unwrap();
+        assert!(s.collection("p").unwrap().fields["x"].strict);
+        for bad in [
+            r#"type = "uuid", strict = true"#,
+            r#"type = "ref<p>", strict = true, local = true"#,
+            r#"type = "ref<p>", strict = true, server_encrypt = "space_key""#,
+        ] {
+            assert!(field(bad).unwrap_err().to_string().contains("strict"), "{bad}");
         }
     }
 

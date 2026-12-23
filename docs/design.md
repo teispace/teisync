@@ -125,7 +125,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `map<max>` / `map<min>` | `put(k, v)` | Per key, the larger or smaller value, compared as `max` and `min` compare (read receipts, each member's best). Keys are put, never deleted. Same op and state encoding as `map` |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
-| `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
+| `ref` | `set(id)` | LWW; dangling references tolerated and flagged. `strict = true`: in readable and server spaces the server refuses a write pointing it at no live record (`missing_ref`) |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
 | `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
 | `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
@@ -143,6 +143,16 @@ servers on older schemas converge with newer ones, and every existing kind's beh
 **Typed maps** (#158) add kinds without changing any: `map<max>` and `map<min>` reuse the `put` op and the `map`
 field state on the wire and in storage, and every existing kind's behaviour and bytes are unchanged. A device whose
 schema doesn't have the field keeps its state as it does any unknown tag's.
+
+**Strict refs** (`strict = true` on a ref field, #158) merge exactly as `ref`; only acceptance changes. In a readable
+or server space the server refuses a create or set (from a device or the backend) that points a strict ref at no live
+record of its target collection: `invalid`, with a message starting `missing_ref`. A target created earlier in the
+same push, or by the change itself, counts; one in Trash doesn't; null always goes through. Deleting a record strict
+refs point at is allowed, and those references dangle as any `ref` may: when a delete and a new reference race, the
+server's order decides which is refused. The server can't read private spaces, so there a strict ref is a `ref` (and a
+strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving records to another space (leaving with
+one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
+are unchanged.
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
