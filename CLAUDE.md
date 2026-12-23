@@ -35,8 +35,11 @@ generic and app logic stays in the apps.
 ## Checks: light on this Mac, heavy on GitHub
 
 The repository is public, so GitHub Actions is free: the full matrix (tests on Linux and macOS, Postgres, MySQL,
-Valkey, C ABI, Kotlin, Swift, fuzz, Docker, cargo-deny) runs there. Do not run `act`. Several agents share this
-Mac (10 cores, 16 GB), so locally run only what the change touches, with sccache and capped jobs:
+Valkey, C ABI, Kotlin, Swift, fuzz, Docker, cargo-deny) runs there. macOS runners are scarce, so on a pull request
+`test (macos-latest)` runs only when it changes `crates/`, `sdk/swift/`, `.github/workflows/`, `Cargo.toml`,
+`Cargo.lock` or `rust-toolchain.toml` (or is labelled `full-ci`); otherwise it shows as skipped, which counts as
+passing. It always runs on main. Do not run `act`. Several agents share this Mac (10 cores, 16 GB), so locally run
+only what the change touches, with sccache and capped jobs:
 
 ```sh
 export RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=3
