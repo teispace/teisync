@@ -324,6 +324,33 @@ TEISYNC_DATABASE_URL=postgres://… TEISYNC_R1_POOL=64 cargo test -p teisync-ser
 - The Mac is shared with other work (load average 13–20 during these runs), and the devices run on it too, so a real
   server node does better. Every connection stayed open in every run and no delivery was missed.
 
+### A new device brings down a large space (`server/bin/tests/load_bootstrap.rs`)
+
+For #164: would a server-built SQLite file serve new devices of large readable spaces better than the log and
+snapshot pages? The backend writes notes (a title, a 230-byte body and a counter) into one readable space; a new SDK
+device with a file database, the space's member, syncs until it holds them all. Server and device on this Mac, over
+localhost.
+
+```sh
+TEISYNC_BOOT_RECORDS=200000 TEISYNC_BOOT_BATCH=10 cargo test -p teisync-server --release --test load_bootstrap -- --ignored --nocapture
+```
+
+| Records | Records a change | Changes | Device has them all | Rate | Pulls | Device database |
+|---|---|---|---|---|---|---|
+| 20,000 | 10 | 2,000 | 0.18 s | 110,000/s | 5 | 30.6 MiB |
+| 200,000 | 10 | 20,000 | 1.9 s | 108,000/s | 52 | 270.7 MiB |
+| 50,000 | 1 | 50,000 | 0.84 s | 59,000/s | 99 | 74.2 MiB |
+
+- Applying is not the cost: the device takes 60,000 to 110,000 records a second here, so even a phone several times
+  slower takes seconds for 200,000.
+- The device database is four to five times the records' size (270.7 MiB for 200,000 notes of about 300 bytes: the
+  table, each record's merge state, the indexes). A prebuilt file would send more bytes than the pages, which
+  carry each record once.
+- The cost on a phone is round trips: a pull is a page of at most 500 changes (or 1 MiB), so a log of 200,000
+  one-record changes takes 400 sequential pulls, 40 s at 100 ms each before any byte is applied. Asking for the
+  next page before applying the last, or larger pages for a device that is far behind, would cut that; so would
+  serving the immutable snapshot pages from a CDN (§6.5).
+
 ### Rate limits under a flood (`server/bin/tests/load_limits.rs`)
 
 The acceptance test of #192: 500 honest devices (one account each, in groups of ten) push a note every second and
