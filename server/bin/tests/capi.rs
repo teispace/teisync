@@ -483,6 +483,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         max_opens: 3,
         pin: "2468".into(),
         live_channel: String::new(),
+        files: vec![],
     };
     let shared = alice.ok::<pb::CreateShareReply>(Method::CreateShare, &share);
     assert_eq!(shared.id.len(), 16);
@@ -501,6 +502,35 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let _: pb::RevokeShareReply =
         alice.ok(Method::RevokeShare, &pb::RevokeShareRequest { space: trip.clone(), id: shared.id });
     assert_eq!(bob.call::<pb::ReadShareReply>(Method::ReadShare, &read).unwrap_err().code(), ErrorCode::NotFound);
+    // Files in a link: Alice's engine copies a photo for it; someone with only the URL downloads and opens it.
+    let picture: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+    let attach = pb::AttachRequest {
+        space: trip.clone(),
+        data: picture.clone(),
+        mode: pb::FileMode::Sealed.into(),
+        media_type: "image/jpeg".into(),
+        name: Some("pass.jpg".into()),
+        ..Default::default()
+    };
+    let pic = alice.ok::<pb::AttachReply>(Method::Attach, &attach).value.unwrap();
+    eventually("the picture is uploaded", || {
+        let state =
+            alice.ok::<pb::UploadStateReply>(Method::UploadState, &pb::UploadStateRequest { value: Some(pic.clone()) });
+        state.state.is_some_and(|s| s.phase() == pb::UploadPhase::Done)
+    });
+    let file = pb::ShareFile { value: Some(pic), name: "the pass.jpg".into(), ..Default::default() };
+    let not_a_file = pb::ShareFile { value: Some(Value::from("text").into()), ..Default::default() };
+    let with = |f: pb::ShareFile| pb::CreateShareRequest { pin: String::new(), files: vec![f], ..share.clone() };
+    assert_eq!(
+        alice.call::<pb::CreateShareReply>(Method::CreateShare, &with(not_a_file)).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    let made = alice.ok::<pb::CreateShareReply>(Method::CreateShare, &with(file));
+    let (_, files) = rt.block_on(teisync::read_share_files(&made.url, None)).unwrap();
+    assert_eq!((files.len(), files[0].name.as_deref()), (1, Some("the pass.jpg")));
+    assert_eq!(files[0].body, picture, "the copy opens with the URL alone");
+    let _: pb::RevokeShareReply =
+        alice.ok(Method::RevokeShare, &pb::RevokeShareRequest { space: trip.clone(), id: made.id });
     // A live part: Alice's engine seals for it from now on, another engine can be handed the link to seal too, and
     // a revoke stops Alice's.
     let undeclared = pb::CreateShareRequest { live_channel: "nowhere".into(), ..share.clone() };

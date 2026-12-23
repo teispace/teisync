@@ -1057,7 +1057,7 @@
           "files"
         ],
         "summary": "Commits an uploaded file to a space.",
-        "description": "`POST /v1/files/commit`: checks the quotas and that every object is stored, then records that the space holds\nthe file (`file.added`). The account that commits it pays for it. Support access may commit.",
+        "description": "`POST /v1/files/commit`: checks the quotas and that every object is stored, then records that the space holds\nthe file (`file.added`). The account that commits it pays for it. Support access may commit. With `share`, the\nfile is a share link's copy (#173): the space holds it for that link alone until the link lapses, and only the\nlink serves it (no event); only the space's admins commit one.",
         "operationId": "commitFile",
         "requestBody": {
           "content": {
@@ -1074,13 +1074,30 @@
             "description": "Committed"
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest"
+            "description": "A share link's copy that isn't one direct object",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "No write access to the space",
+            "description": "No write access to the space; for a share link's copy, not an admin of the space, or (`kind: quota`) the link holds 100 files",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such share link in the space (`share`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1090,7 +1107,7 @@
             }
           },
           "409": {
-            "description": "An object isn't uploaded yet",
+            "description": "An object isn't uploaded yet, or a share link's copy has an id held already",
             "content": {
               "application/json": {
                 "schema": {
@@ -4497,6 +4514,122 @@
                 "description": "Seconds to wait before trying again"
               }
             },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/v1/shares/{tenant}/{id}/files/{blob}": {
+      "post": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Fetches one of a share link's file copies.",
+        "description": "`POST /v1/shares/{tenant}/{id}/files/{blob}`, with `{\"proof\": \"<hex32>\"}` (as JSON under any content type):\nthe copy's sealed bytes (`application/octet-stream`), streamed through this server, for anyone who opened the\nlink (the proof is `SHA-256(\"teisync/v1/link/live\" ‖ id ‖ sealed body)`). The link must still stand; its opens\nmay be spent. 403 for a wrong proof; 404 as for an open, or for a file the link doesn't hold. anyone holding the link may call it, without an account. Answers are `Cache-Control: no-store` and allow any origin. It has its own rate limit (`[limits.share]`): per link, and per tenant for links that exist.",
+        "operationId": "fetchShareFile",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "The tenant, from the link",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The link's id: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "blob",
+            "in": "path",
+            "description": "The copy's file id, from the link's sealed body: 16 bytes, hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShareFileFetch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The copy's sealed bytes",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/SealedCopy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No proof, or a malformed one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A wrong proof",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such share link, or no such file in it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "description": "Over the link's or the tenant's rate",
             "content": {
               "application/json": {
                 "schema": {
@@ -11723,6 +11856,13 @@
               "null"
             ],
             "description": "As in the upload request."
+          },
+          "share": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A share link of the space (its id: 16 bytes, hex) this file is a copy for (#173): the space holds it for the\nlink alone, until the link lapses (or the field's retention ends, if sooner), and only that link serves it.\nThe copy is one direct object (`d`) with an id no space holds; only the space's admins commit one."
           }
         },
         "additionalProperties": false
@@ -14013,6 +14153,11 @@
         "format": "binary",
         "description": "A share link's sealed body: bytes only its holders open."
       },
+      "SealedCopy": {
+        "type": "string",
+        "format": "binary",
+        "description": "A file copy's sealed bytes: only the link's holders open them."
+      },
       "SearchHit": {
         "type": "object",
         "description": "One record a search found.",
@@ -14346,6 +14491,20 @@
             "description": "The tenant, which goes in the link."
           }
         }
+      },
+      "ShareFileFetch": {
+        "type": "object",
+        "description": "A fetch of a link's file copy.",
+        "required": [
+          "proof"
+        ],
+        "properties": {
+          "proof": {
+            "type": "string",
+            "description": "The link's proof of an open (32 bytes, hex): `SHA-256(\"teisync/v1/link/live\" ‖ id ‖ sealed body)`."
+          }
+        },
+        "additionalProperties": false
       },
       "ShareFollow": {
         "type": "object",

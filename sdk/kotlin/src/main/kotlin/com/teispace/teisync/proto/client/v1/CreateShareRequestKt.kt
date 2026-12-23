@@ -236,6 +236,119 @@ public object CreateShareRequestKt {
     public fun clearLiveChannel() {
       _builder.clearLiveChannel()
     }
+
+    /**
+     * An uninstantiable, behaviorless type to represent the field in
+     * generics.
+     */
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    public class FilesProxy private constructor() : com.google.protobuf.kotlin.DslProxy()
+    /**
+     * ```
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * ```
+     *
+     * `repeated .teisync.client.v1.ShareFile files = 9;`
+     */
+     public val files: com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.ShareFile, FilesProxy>
+      @kotlin.jvm.JvmSynthetic
+  get() = com.google.protobuf.kotlin.DslList(
+        _builder.filesList
+      )
+    /**
+     * ```
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * ```
+     *
+     * `repeated .teisync.client.v1.ShareFile files = 9;`
+     * @param value The files to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("addFiles")
+    public fun com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.ShareFile, FilesProxy>.add(value: com.teispace.teisync.proto.client.v1.ShareFile) {
+      _builder.addFiles(value)
+    }
+    /**
+     * ```
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * ```
+     *
+     * `repeated .teisync.client.v1.ShareFile files = 9;`
+     * @param value The files to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("plusAssignFiles")
+    @Suppress("NOTHING_TO_INLINE")
+    public inline operator fun com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.ShareFile, FilesProxy>.plusAssign(value: com.teispace.teisync.proto.client.v1.ShareFile) {
+      add(value)
+    }
+    /**
+     * ```
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * ```
+     *
+     * `repeated .teisync.client.v1.ShareFile files = 9;`
+     * @param values The files to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("addAllFiles")
+    public fun com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.ShareFile, FilesProxy>.addAll(values: kotlin.collections.Iterable<com.teispace.teisync.proto.client.v1.ShareFile>) {
+      _builder.addAllFiles(values)
+    }
+    /**
+     * ```
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * ```
+     *
+     * `repeated .teisync.client.v1.ShareFile files = 9;`
+     * @param values The files to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("plusAssignAllFiles")
+    @Suppress("NOTHING_TO_INLINE")
+    public inline operator fun com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.ShareFile, FilesProxy>.plusAssign(values: kotlin.collections.Iterable<com.teispace.teisync.proto.client.v1.ShareFile>) {
+      addAll(values)
+    }
+    /**
+     * ```
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * ```
+     *
+     * `repeated .teisync.client.v1.ShareFile files = 9;`
+     * @param index The index to set the value at.
+     * @param value The files to set.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("setFiles")
+    public operator fun com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.ShareFile, FilesProxy>.set(index: kotlin.Int, value: com.teispace.teisync.proto.client.v1.ShareFile) {
+      _builder.setFiles(index, value)
+    }
+    /**
+     * ```
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * ```
+     *
+     * `repeated .teisync.client.v1.ShareFile files = 9;`
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("clearFiles")
+    public fun com.google.protobuf.kotlin.DslList<com.teispace.teisync.proto.client.v1.ShareFile, FilesProxy>.clear() {
+      _builder.clearFiles()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.CreateShareRequest.copy(block: `com.teispace.teisync.proto.client.v1`.CreateShareRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.CreateShareRequest =

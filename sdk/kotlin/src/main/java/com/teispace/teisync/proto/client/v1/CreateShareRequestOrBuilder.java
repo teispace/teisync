@@ -131,4 +131,36 @@ public interface CreateShareRequestOrBuilder extends
    */
   com.google.protobuf.ByteString
       getLiveChannelBytes();
+
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  java.util.List<com.teispace.teisync.proto.client.v1.ShareFile> 
+      getFilesList();
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  com.teispace.teisync.proto.client.v1.ShareFile getFiles(int index);
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  int getFilesCount();
 }
