@@ -547,7 +547,8 @@ fn plan_record(
             Some(r) if r.is_deleted() && expired(c, r, now_ms) => {
                 skipped.push(skip(None, SkipReason::Expired));
             }
-            Some(r) if r.is_deleted() => {
+            // Restored while the delete is still this change's: one deleted again since stays deleted.
+            Some(r) if r.is_deleted() && r.deleted.1 == stamp => {
                 plan.push((c.name.clone(), id, Inverse::Restore));
                 restoring = true;
             }

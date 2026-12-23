@@ -426,3 +426,16 @@ fn undoing_a_restore_with_an_edit_takes_back_both() {
     assert!(row.deleted);
     assert_eq!(row.get("body"), Value::from("a"));
 }
+
+#[test]
+fn an_old_delete_isnt_undone_over_a_later_one() {
+    let (mut s, _) = device_at(1_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let ((), first) = s.write(space, |w| w.delete("note", note)).unwrap();
+    s.write(space, |w| w.restore("note", note)).unwrap();
+    s.write(space, |w| w.delete("note", note)).unwrap();
+    let undone = s.undo(first.unwrap()).unwrap();
+    assert_eq!((undone.undone, undone.skipped[0].reason), (false, SkipReason::ChangedSince));
+    assert!(s.get(space, "note", note).unwrap().unwrap().deleted, "the later delete stands");
+}
