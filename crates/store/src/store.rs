@@ -425,6 +425,8 @@ impl Store {
         tx.commit()?;
         self.notify(&tags);
         let mut tags = tags;
+        let gone = self.evict_touched(&tags)?;
+        tags.merge(gone);
         tags.merge(self.evict_old_if_due()?);
         Ok(tags)
     }
@@ -491,7 +493,7 @@ impl Store {
         let stamp = Stamp::new(cs.hlc, cs.device_id);
         let mut counted = CountedIn::new();
         for op in &cs.ops {
-            if !recent::skip(&tx, &self.schema, space, op, seq)? {
+            if !recent::skip(&tx, &self.schema, space, op, seq, &mut tags)? {
                 apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
             }
         }
@@ -749,7 +751,7 @@ pub(crate) fn apply_one(
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
     for op in cs.ops.iter().chain(&hidden) {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
-        if recent::skip(conn, schema, space, op, seq)? {
+        if recent::skip(conn, schema, space, op, seq, &mut tags)? {
             continue;
         }
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;

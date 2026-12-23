@@ -39,15 +39,16 @@ impl Store {
     pub fn evict_old(&mut self) -> Result<ChangeTags, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
-        let tags = evict_old(&tx, &self.schema, now, self.window_ttl_ms)?;
+        let tags = evict_old(&tx, &self.schema, now, self.window_ttl_ms, None)?;
         set_meta(&tx, EVICTED_AT, &now.to_be_bytes())?;
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)
     }
 
-    /// [`Store::evict_old`] when it last ran [`EVICT_EVERY_MS`] or more ago (or the clock went back since).
-    pub(crate) fn evict_old_if_due(&mut self) -> Result<ChangeTags, StoreError> {
+    /// [`Store::evict_old`] when it last ran [`EVICT_EVERY_MS`] or more ago (or the clock went back since), and
+    /// something may go: a collection loads by recency, or records evicted under an older schema may be due.
+    pub fn evict_old_if_due(&mut self) -> Result<ChangeTags, StoreError> {
         if !self.schema.collections.values().any(|c| c.load.recent().is_some()) && !has_evicted(&self.conn)? {
             return Ok(ChangeTags::default());
         }
@@ -58,6 +59,21 @@ impl Store {
             return Ok(ChangeTags::default());
         }
         self.evict_old()
+    }
+
+    /// Lets go of those of `touched` (records changes just wrote) that are already past their window: a device
+    /// following a space's log from its start evicts as it goes, not an hour later.
+    pub(crate) fn evict_touched(&mut self, touched: &ChangeTags) -> Result<ChangeTags, StoreError> {
+        let recent = |c: &CollectionId| self.schema.by_id(*c).is_some_and(|c| c.load.recent().is_some());
+        if !touched.records.keys().any(|(_, c)| recent(c)) {
+            return Ok(ChangeTags::default());
+        }
+        let now = self.now_ms();
+        let tx = self.conn.transaction()?;
+        let tags = evict_old(&tx, &self.schema, now, self.window_ttl_ms, Some(touched))?;
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(tags)
     }
 
     /// Whether this device let go of record `id` of `coll` for its age.
@@ -207,8 +223,15 @@ fn unmark(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId) -
 
 /// The record an op of a remote or local change is about, when this device evicted it (a chunk: its series'
 /// parent): the op is not applied. Keeps the highest `seq` skipped (0 for a local write), and a write of `by` marks
-/// the record due with its new value.
-pub(crate) fn skip(conn: &Connection, schema: &Schema, space: SpaceId, op: &Op, seq: Seq) -> Result<bool, StoreError> {
+/// the record due with its new value and names it in `tags`, so whoever fetches due records hears of it.
+pub(crate) fn skip(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    op: &Op,
+    seq: Seq,
+    tags: &mut ChangeTags,
+) -> Result<bool, StoreError> {
     let (coll, id) = match op.series_chunk() {
         Some((key, _)) => {
             let parent =
@@ -242,6 +265,7 @@ pub(crate) fn skip(conn: &Connection, schema: &Schema, space: SpaceId, op: &Op, 
             "UPDATE _ts_evicted SET due = 1, by_ms = ?4 WHERE space = ?1 AND coll = ?2 AND id = ?3",
             params![s, coll.id.0, i, v],
         )?;
+        tags.record(space, coll.id, id);
     }
     Ok(true)
 }
@@ -311,12 +335,22 @@ fn pinned(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId) -
 /// One record a pass may evict: its space, id, `by` value and Trash state.
 type Candidate = (Vec<u8>, Vec<u8>, i64, bool);
 
-fn evict_old(conn: &Connection, schema: &Schema, now_ms: u64, listed_ttl_ms: u64) -> Result<ChangeTags, StoreError> {
+/// One eviction pass over every record (`only` is `None`), or over the records `only` names.
+fn evict_old(
+    conn: &Connection,
+    schema: &Schema,
+    now_ms: u64,
+    listed_ttl_ms: u64,
+    only: Option<&ChangeTags>,
+) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     // A schema that keeps what this device let go of: those come back.
-    let colls: Vec<u32> = {
-        let mut st = conn.prepare_cached("SELECT DISTINCT coll FROM _ts_evicted")?;
-        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    let colls: Vec<u32> = match only {
+        Some(_) => Vec::new(),
+        None => {
+            let mut st = conn.prepare_cached("SELECT DISTINCT coll FROM _ts_evicted")?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        }
     };
     for coll in colls {
         match schema.by_id(CollectionId(coll)).and_then(|c| c.load.recent()) {
@@ -338,17 +372,31 @@ fn evict_old(conn: &Connection, schema: &Schema, now_ms: u64, listed_ttl_ms: u64
         let Some(f) = c.field_by_tag(by) else { continue };
         let cutoff = i64::try_from(now_ms.saturating_sub(within)).unwrap_or(i64::MAX);
         let table = sqlite::table_name(c);
-        let old: Vec<Candidate> = {
-            let mut st = conn.prepare_cached(&format!(
-                "SELECT t._space, t.id, t.{col}, t._deleted FROM {table} t WHERE t.{col} < ?1 \
-                 AND NOT EXISTS (SELECT 1 FROM _ts_pin p WHERE p.space = t._space AND p.coll = ?2 AND p.id = t.id) \
-                 AND NOT EXISTS (SELECT 1 FROM _ts_held h WHERE h.space = t._space AND h.coll = ?2 AND h.id = t.id) \
-                 AND NOT EXISTS (SELECT 1 FROM _ts_listed l WHERE l.space = t._space AND l.coll = ?2 AND l.id = t.id \
-                 AND l.at_ms >= ?3)",
-                col = sqlite::quote(&f.name)
-            ))?;
-            st.query_map(params![cutoff, c.id.0, listed_since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<_, _>>()?
+        let kept = format!(
+            "SELECT t._space, t.id, t.{col}, t._deleted FROM {table} t WHERE t.{col} < ?1 \
+             AND NOT EXISTS (SELECT 1 FROM _ts_pin p WHERE p.space = t._space AND p.coll = ?2 AND p.id = t.id) \
+             AND NOT EXISTS (SELECT 1 FROM _ts_held h WHERE h.space = t._space AND h.coll = ?2 AND h.id = t.id) \
+             AND NOT EXISTS (SELECT 1 FROM _ts_listed l WHERE l.space = t._space AND l.coll = ?2 AND l.id = t.id \
+             AND l.at_ms >= ?3)",
+            col = sqlite::quote(&f.name)
+        );
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
+        let old: Vec<Candidate> = match only {
+            None => {
+                let mut st = conn.prepare_cached(&kept)?;
+                st.query_map(params![cutoff, c.id.0, listed_since], row)?.collect::<Result<_, _>>()?
+            }
+            Some(touched) => {
+                let mut st = conn.prepare_cached(&format!("{kept} AND t._space = ?4 AND t.id = ?5"))?;
+                let mut out = Vec::new();
+                for ((space, _), ids) in touched.records.iter().filter(|((_, cid), _)| *cid == c.id) {
+                    for id in ids {
+                        let p = params![cutoff, c.id.0, listed_since, space.as_bytes(), id.as_bytes()];
+                        out.extend(st.query_row(p, row).optional()?);
+                    }
+                }
+                out
+            }
         };
         let children: Vec<u32> = schema
             .collections

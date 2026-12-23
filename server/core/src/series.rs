@@ -12,7 +12,7 @@ use teisync_storage::{Limit, RecordKey, SeriesChunkRow, SpaceMode, StoreError, S
 use crate::{CoreError, Pushed, Server};
 
 /// Index rows read per page.
-const INDEX_PAGE: u32 = 500;
+pub(crate) const INDEX_PAGE: u32 = 500;
 
 /// Which points of a series to read: keys (column 0) from `from` (inclusive) to `to` (exclusive), at most `limit`
 /// points (0: no limit). The same range a device reads.
@@ -212,7 +212,7 @@ impl<S: SyncStore> Server<S> {
 
     /// The change an index row points at, decoded; `None` when it was pruned or dropped (the series was deleted)
     /// since the index was read.
-    async fn indexed_change(
+    pub(crate) async fn indexed_change(
         &self,
         tenant: TenantId,
         space: SpaceId,

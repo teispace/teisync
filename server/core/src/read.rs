@@ -12,8 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value as Json, json};
+use teisync_foundation::SeriesKey;
 use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
-use teisync_merge::Record;
+use teisync_merge::{ChangeSet, Record};
 use teisync_schema::{Collection, Privacy, Schema};
 use teisync_storage::{Member, MemberState, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore};
 
@@ -28,6 +29,22 @@ pub const DEFAULT_READ_PAGE: u32 = 100;
 /// [`Access::can_read_record`](crate::Access::can_read_record) refuses). A page that comes back short with `next`
 /// set has more after it.
 const SCAN_PAGES: usize = 10;
+
+/// The most records one fetch by id names ([`Server::fetch_records`]).
+pub const MAX_FETCH: usize = 100;
+
+/// What a fetch by id found ([`Server::fetch_records`]).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct FetchedRecords {
+    /// The space's head before the records were read: each record holds at least every change up to it.
+    pub as_of: Seq,
+    /// The records the reader may see, each its whole merged state (Trash included).
+    pub records: Vec<Record>,
+    /// The keys asked for that the server doesn't have, or won't show this reader.
+    pub removed: Vec<(CollectionId, RecordId)>,
+    /// For a record that owns series (a ride's track): the changes that hold its chunks, in log order.
+    pub series: Vec<(Seq, ChangeSet)>,
+}
 
 /// Who reads records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +210,69 @@ impl<S: SyncStore> Server<S> {
         }
         self.name_authors(tenant, space, &mut records).await?;
         Ok(RecordsPage { coll: coll.id, as_of: as_of.unwrap_or(info.seq), records, next: after })
+    }
+
+    /// Records of `space` by id, each as its whole merge state, for a device taking back records it let go of for
+    /// their age (design §6.3, load by recency): what [`Server::read_records`] would show `reader` of each, Trash
+    /// included, cut to the fields a restricted collection lets it see; and for a record that owns series, the
+    /// changes holding their chunks. At most [`MAX_FETCH`] keys ([`ErrorKind::TooLarge`] past it). A key of a
+    /// collection the server keeps no readable records of comes back in `removed`, as an unknown or hidden record
+    /// does. Refusals as [`Server::read_records`]'s gate.
+    pub async fn fetch_records(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        reader: Reader,
+        keys: &[(CollectionId, RecordId)],
+    ) -> Result<FetchedRecords, CoreError> {
+        let schema = self.schema.as_ref().ok_or_else(|| refused(ErrorKind::NotFound, "the server has no schema"))?;
+        if keys.len() > MAX_FETCH {
+            return Err(refused(ErrorKind::TooLarge, "a fetch names at most 100 records"));
+        }
+        let (info, member) = self.read_gate(tenant, space, reader).await?;
+        let mut out = FetchedRecords { as_of: info.seq, ..FetchedRecords::default() };
+        let mut wanted = Vec::with_capacity(keys.len());
+        for &(coll, rec) in keys {
+            match schema.by_id(coll).filter(|c| collection(schema, &c.name).is_ok()) {
+                Some(c) => wanted.push((c, teisync_storage::RecordKey { coll, rec })),
+                None => out.removed.push((coll, rec)),
+            }
+        }
+        let stored: Vec<teisync_storage::RecordKey> = wanted.iter().map(|(_, k)| *k).collect();
+        let rows = if stored.is_empty() { Vec::new() } else { self.store.records(tenant, space, &stored).await? };
+        for ((coll, key), row) in wanted.into_iter().zip(rows) {
+            let Some(row) = row else {
+                out.removed.push((key.coll, key.rec));
+                continue;
+            };
+            let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+            self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
+            let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else {
+                out.removed.push((key.coll, key.rec));
+                continue;
+            };
+            for child in
+                schema.collections.values().filter(|s| s.parent.as_ref().is_some_and(|p| p.collection == coll.name))
+            {
+                let series = SeriesKey { coll: child.id, parent: key.rec };
+                let mut after = None;
+                loop {
+                    let page =
+                        self.store.series_chunks(tenant, space, series, after, crate::series::INDEX_PAGE).await?;
+                    for row in &page {
+                        if let Some(set) = self.indexed_change(tenant, space, row).await? {
+                            out.series.push((row.change, set));
+                        }
+                    }
+                    match page.last() {
+                        Some(r) if page.len() == crate::series::INDEX_PAGE as usize => after = Some((r.seq, r.change)),
+                        _ => break,
+                    }
+                }
+            }
+            out.records.push(record);
+        }
+        Ok(out)
     }
 
     /// The checks every read of `space`'s records passes (see [`Server::read_records`]): its info, and for an account

@@ -16,7 +16,11 @@ impl Store {
         let c = self.pinnable(coll)?;
         let p = params![space.as_bytes(), c, id.as_bytes()];
         self.conn.execute("INSERT OR IGNORE INTO _ts_pin (space, coll, id) VALUES (?1, ?2, ?3)", p)?;
-        self.conn.execute("UPDATE _ts_evicted SET due = 1 WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
+        if self.conn.execute("UPDATE _ts_evicted SET due = 1 WHERE space = ?1 AND coll = ?2 AND id = ?3", p)? > 0 {
+            let mut tags = ChangeTags::default();
+            tags.record(space, teisync_foundation::CollectionId(c), id);
+            self.notify(&tags);
+        }
         Ok(())
     }
 

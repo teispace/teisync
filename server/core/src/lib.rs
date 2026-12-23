@@ -80,7 +80,9 @@ pub use limits::{
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use membership::{Asked, EXPIRED};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};
-pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
+pub use read::{
+    DEFAULT_READ_PAGE, FetchedRecords, MAX_FETCH, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery,
+};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
 pub use search::{DEFAULT_SEARCH_LIMIT, SearchBuilt, SearchHit, SearchPage, SearchQuery};
