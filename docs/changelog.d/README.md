@@ -18,5 +18,5 @@ the old table in `design.md` carry a two-digit sequence after the date (`2026-12
 add one to a new entry only if it must sort before or after another of the same day.
 
 **Check and render:** `python3 scripts/changelog.py check` (CI runs it) and `python3 scripts/changelog.py render`,
-which prints the table. The docs site renders the table into the design's Changelog section at build time; no
-rendered copy is committed.
+which prints the table. No rendered copy is committed: the docs site (#209) is to render the table into the
+design's Changelog section, at its `<!-- teisync:changelog -->` marker, when it builds.

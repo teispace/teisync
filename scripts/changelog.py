@@ -11,9 +11,9 @@ Standard library only. An entry is `docs/changelog.d/YYYY-MM-DD-<slug>.md` holdi
 
 The date is the file name's. The table lists the entries in file-name order: by date, then on one day by the rest
 of the name (the entries moved from design.md carry a two-digit sequence after the date that keeps their order).
-docs/changelog.d/README.md says the same for authors. `render` is what the docs site shows at the
-`<!-- teisync:changelog -->` marker in docs/design.md; nothing renders into a committed file, so a pull request
-only ever adds its own entry and never edits a line another one edits.
+docs/changelog.d/README.md says the same for authors. `render` (or `render()`, imported) is the table
+for the docs site (#209) to put at the `<!-- teisync:changelog -->` marker in docs/design.md; nothing renders into a
+committed file, so a pull request only ever adds its own entry and never edits a line another one edits.
 """
 
 from __future__ import annotations

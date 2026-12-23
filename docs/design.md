@@ -2770,7 +2770,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
 ## Changelog
 
 Each change to this design is one file in [`changelog.d/`](changelog.d/), in the format its
-[README](changelog.d/README.md) gives: a pull request adds its own file and never edits a shared table. The docs
-site renders the entries here as a table at build time; `python3 scripts/changelog.py render` prints the same table.
+[README](changelog.d/README.md) gives: a pull request adds its own file and never edits a shared table. The folder
+lists them by date; `python3 scripts/changelog.py render` prints them as the table this section held, and the docs
+site (#209) is to render that table at the marker below when it builds.
 
 <!-- teisync:changelog -->
