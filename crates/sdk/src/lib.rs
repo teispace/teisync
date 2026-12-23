@@ -80,7 +80,9 @@ pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 #[cfg(feature = "export")]
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
-pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
+pub use files::{
+    FileMode, FileUsage, FilesConfig, TransferConditions, TransferPlan, TransferPolicy, TransferReport, TransferTask,
+};
 pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
@@ -1937,6 +1939,36 @@ impl Client {
         if let Some(f) = &self.files {
             f.set_policy(policy);
         }
+    }
+
+    /// Hands up to `max_files` due uploads to the host's background transfer service (an iOS background
+    /// `URLSession`, Android WorkManager), which keeps going while the app is suspended or killed: one task per
+    /// object the server doesn't hold yet, each a request that sends a staged file. Run them, then report each with
+    /// [`Client::report_transfer`]; the engine commits a file after its last task. The files are the host's for a
+    /// day (this client's own worker leaves them) unless a failure is reported first. A file the server already
+    /// holds is committed now. Needs the network.
+    #[cfg(feature = "files")]
+    pub async fn plan_uploads(&self, max_files: usize) -> Result<TransferPlan, Error> {
+        self.files()?.plan_uploads(max_files).await
+    }
+
+    /// Plans downloading a file (a `blob` field's value) to `dest` in the host's background transfer service:
+    /// tasks that write the file's objects to the paths they name. Report each with [`Client::report_transfer`];
+    /// after the last one the engine checks the file and puts it at `dest`, as [`Client::fetch_to_path`] does. A
+    /// file this device holds is written to `dest` at once and the plan is empty. Needs the network otherwise.
+    #[cfg(feature = "files")]
+    pub async fn plan_download(&self, value: &Value, dest: &std::path::Path) -> Result<TransferPlan, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.plan_download(b, dest).await
+    }
+
+    /// Reports a task of [`Client::plan_uploads`] or [`Client::plan_download`] as done (`error` `None`: a 2xx
+    /// answer) or failed. The file's last task commits an upload or puts a download in place (needs the network
+    /// for an upload); a failed one sends the upload back to the queue with backoff
+    /// ([`TransferReport::Retry`]) or fails the download.
+    #[cfg(feature = "files")]
+    pub async fn report_transfer(&self, task: u64, error: Option<&str>) -> Result<TransferReport, Error> {
+        self.files()?.report(task, error).await
     }
 
     /// Where this device's upload of a file stands (`None`: not uploaded from here).

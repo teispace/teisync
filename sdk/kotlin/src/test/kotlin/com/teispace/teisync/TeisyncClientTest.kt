@@ -437,6 +437,32 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun backgroundTransferPlansOffline() = test {
+        val dir = kotlin.io.path.createTempDirectory("teisync-plans").toFile()
+        try {
+            TeisyncClient(schema, files = FilesConfig(dir.path, url = "http://127.0.0.1:9")).use { client ->
+                val space = newSpace()
+                val photo = ByteString.copyFrom(ByteArray(50_000) { (it % 251).toByte() })
+                val value = client.attach(space, photo, "image/jpeg", name = "photo.jpg")
+                // A file this device holds needs no task: it is written at once.
+                val dest = File(dir, "photo.jpg")
+                assertTrue(client.planDownload(value, dest.path).tasksList.isEmpty())
+                assertEquals(photo, ByteString.copyFrom(dest.readBytes()))
+                // No server to ask for URLs: the upload goes back to the queue with backoff, and the plan says when.
+                val plan = client.planUploads()
+                assertTrue(plan.tasksList.isEmpty())
+                assertTrue(plan.nextAtMs > 0)
+                assertTrue(plan.onMetered)
+                assertFalse(plan.onLowPower)
+                assertEquals(1, client.uploadState(value)?.attempts)
+                assertEquals(TransferState.TRANSFER_STATE_UNKNOWN, client.reportTransfer(99).state)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun attachForAFieldChecksItsUploadPolicy() = test {
         val dir = kotlin.io.path.createTempDirectory("teisync-policy").toFile()
         try {

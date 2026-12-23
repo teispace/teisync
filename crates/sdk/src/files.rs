@@ -33,6 +33,9 @@ use tokio::sync::Notify;
 use crate::Error;
 use crate::http::hex;
 
+mod background;
+pub use background::{TransferPlan, TransferReport, TransferTask};
+
 /// How a file is stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -205,7 +208,7 @@ impl Files {
     /// Removes the staged uploads and cached downloads this device holds (a wipe). Other files in the directory
     /// stay.
     pub(crate) fn wipe(&self) -> std::io::Result<()> {
-        for sub in ["up", "cache"] {
+        for sub in ["up", "cache", "down"] {
             match std::fs::remove_dir_all(self.dir.join(sub)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -251,6 +254,7 @@ impl Files {
             let _ = std::fs::remove_dir_all(dir);
         }
         let _ = std::fs::remove_file(self.cached(&id));
+        let _ = std::fs::remove_dir_all(self.download_dir(&id));
         self.wake.notify_one();
         Ok(())
     }
@@ -281,6 +285,7 @@ impl Files {
             }
             let _ = std::fs::remove_dir_all(self.staging(&id));
             let _ = std::fs::remove_file(self.cached(&id));
+            let _ = std::fs::remove_dir_all(self.download_dir(&id));
         }
         Ok(())
     }
@@ -320,6 +325,21 @@ impl Files {
 
     fn cached(&self, blob: &[u8; 16]) -> PathBuf {
         self.dir.join("cache").join(hex(blob))
+    }
+
+    /// Where the host's background download of a sealed file puts its manifest and chunks.
+    fn download_dir(&self, blob: &[u8; 16]) -> PathBuf {
+        self.dir.join("down").join(hex(blob))
+    }
+
+    /// An object of a file this device holds: staged for its upload, or downloaded by the host.
+    async fn local_object(&self, blob: &[u8; 16], o: &FileObject) -> Option<Vec<u8>> {
+        for dir in [self.staging(blob), self.download_dir(blob)] {
+            if let Ok(b) = tokio::fs::read(dir.join(staged_name(o))).await {
+                return Some(b);
+            }
+        }
+        None
     }
 
     /// How a file for `field` is stored and what it may be: the field's `upload` (`None` when it names a mode the
@@ -542,17 +562,13 @@ impl Files {
                 };
             }
             for u in due {
-                let id = u.new.blob;
                 let result = self.upload(&u).await;
-                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = match result {
-                    Ok(()) => {
-                        let _ = std::fs::remove_dir_all(&u.new.staged);
-                        store.upload_done(id)
-                    }
-                    Err(Fail::Retry(why)) => store.upload_failed(id, &why, Some(self.retry_at(u.attempts))),
-                    Err(Fail::Never(why)) => store.upload_failed(id, &why, None),
-                };
+                // Handed to the host meanwhile (a background session): its report decides.
+                let handed = matches!(&result, Err(Fail::Retry(why)) if why == HANDED);
+                if handed || (result.is_err() && self.leased(u.new.blob)) {
+                    continue;
+                }
+                self.finish_upload(&u, result);
             }
         }
         let next = self.store.lock().unwrap_or_else(PoisonError::into_inner).next_transfer_at(uploads).ok().flatten();
@@ -567,6 +583,7 @@ impl Files {
             let gone = store.take_expired_files(WORK_BATCH * 8).unwrap_or_default();
             for id in &gone {
                 let _ = std::fs::remove_file(self.cached(id));
+                let _ = std::fs::remove_dir_all(self.download_dir(id));
             }
             if gone.len() < WORK_BATCH * 8 {
                 break;
@@ -593,35 +610,79 @@ impl Files {
         check(r).await
     }
 
+    /// Records how an upload ended: done (its staging goes), back in the queue with backoff, or refused for good.
+    fn finish_upload(&self, u: &Upload, result: Result<(), Fail>) -> TransferReport {
+        let id = u.new.blob;
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        match result {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&u.new.staged);
+                let _ = store.upload_done(id);
+                TransferReport::Done
+            }
+            Err(Fail::Retry(why)) => {
+                let at = self.retry_at(u.attempts);
+                let _ = store.upload_failed(id, &why, Some(at));
+                TransferReport::Retry { at_ms: at }
+            }
+            Err(Fail::Never(why)) => {
+                let _ = store.upload_failed(id, &why, None);
+                TransferReport::Failed(why)
+            }
+        }
+    }
+
+    /// Whether the upload of `blob` is with the host (a background session) now: this worker leaves it.
+    fn leased(&self, blob: [u8; 16]) -> bool {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner).upload_leased(blob).unwrap_or(false)
+    }
+
+    /// The URLs for `group` of an upload's objects (none for those the server holds): S3 POST policy forms when
+    /// `forms`, working for `ttl_secs` when given (the server caps it).
+    async fn upload_urls(
+        &self,
+        u: &Upload,
+        group: &[FileObject],
+        forms: bool,
+        ttl_secs: Option<u64>,
+    ) -> Result<BatchOut, Fail> {
+        let objects = serde_json::to_value(group).map_err(|e| Fail::Never(e.to_string()))?;
+        let mut batch = serde_json::json!({
+            "operation": "upload", "space": u.new.space.to_string(), "blob": hex(&u.new.blob), "objects": objects,
+            "forms": forms,
+        });
+        if let Some(t) = ttl_secs {
+            batch["ttl_secs"] = t.into();
+        }
+        self.post("/v1/files/batch", &with_policy(u, batch)).await?.json().await.map_err(|e| Fail::Retry(e.to_string()))
+    }
+
+    /// Commits an upload whose objects are stored.
+    async fn commit(&self, u: &Upload) -> Result<(), Fail> {
+        let objects = serde_json::to_value(&u.new.objects).map_err(|e| Fail::Never(e.to_string()))?;
+        let commit = serde_json::json!({
+            "space": u.new.space.to_string(), "blob": hex(&u.new.blob), "size": u.new.size, "objects": objects,
+        });
+        match self.post("/v1/files/commit", &with_policy(u, commit)).await {
+            // An object went missing since (collected after a long wait): the next attempt uploads it again.
+            Err(Fail::Never(why)) if why.starts_with("409") => Err(Fail::Retry(why)),
+            r => r.map(|_| ()),
+        }
+    }
+
     /// Uploads a file's objects and commits it. URLs are asked for a group at a time, so none expires before its
     /// turn on a slow link; the server answers only objects it doesn't hold yet, so an upload that stopped
-    /// anywhere (a lost network, the app killed) resumes with what is missing.
+    /// anywhere (a lost network, the app killed) resumes with what is missing. It stops at the next object once
+    /// the file is handed to the host.
     async fn upload(&self, u: &Upload) -> Result<(), Fail> {
-        let (space, blob) = (u.new.space.to_string(), hex(&u.new.blob));
-        // The field and media type the server checks its upload policy against, when known.
-        let policy = |mut v: serde_json::Value| {
-            if let Some(f) = &u.new.field {
-                v["field"] = f.as_str().into();
-            }
-            if let Some(t) = &u.new.media_type {
-                v["media_type"] = t.as_str().into();
-            }
-            v
-        };
         for group in u.new.objects.chunks(TRANSFER_BATCH) {
-            let objects = serde_json::to_value(group).map_err(|e| Fail::Never(e.to_string()))?;
             // `forms`: this device sends S3 POST policy forms.
-            let batch = serde_json::json!({
-                "operation": "upload", "space": space, "blob": blob, "objects": objects, "forms": true,
-            });
-            let out: BatchOut = self
-                .post("/v1/files/batch", &policy(batch))
-                .await?
-                .json()
-                .await
-                .map_err(|e| Fail::Retry(e.to_string()))?;
+            let out = self.upload_urls(u, group, true, None).await?;
             for (o, out) in group.iter().zip(out.objects) {
                 let Some(a) = out.action else { continue };
+                if self.leased(u.new.blob) {
+                    return Err(Fail::Retry(HANDED.into()));
+                }
                 // Streamed from the staged file with its length (object stores refuse chunked uploads), so a
                 // large direct file never sits in memory.
                 let file = tokio::fs::File::open(Path::new(&u.new.staged).join(staged_name(o)))
@@ -648,14 +709,7 @@ impl Files {
                 check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await?;
             }
         }
-        let objects = serde_json::to_value(&u.new.objects).map_err(|e| Fail::Never(e.to_string()))?;
-        let commit =
-            policy(serde_json::json!({ "space": space, "blob": blob, "size": u.new.size, "objects": objects }));
-        match self.post("/v1/files/commit", &commit).await {
-            // An object went missing since (collected after a long wait): the next attempt uploads it again.
-            Err(Fail::Never(why)) if why.starts_with("409") => Err(Fail::Retry(why)),
-            r => r.map(|_| ()),
-        }
+        self.commit(u).await
     }
 
     /// Downloads objects (in order) through one batch.
@@ -708,11 +762,7 @@ impl Files {
         }
         // Never from a copy whose retention ended.
         self.drop_expired();
-        let part = dest.with_file_name(format!(
-            ".{}.teisync-{}.part",
-            dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            blob.blob_id.to_hex()
-        ));
+        let part = part_path(dest, &blob);
         match self.download_to(&blob, &part).await {
             Ok(()) => tokio::fs::rename(&part, dest).await.map_err(invalid),
             Err((e, keep)) => {
@@ -815,11 +865,11 @@ impl Files {
     ) -> Result<(), (Error, bool)> {
         use sha2::Digest;
         use tokio::io::AsyncWriteExt;
-        let staged = self.staging(blob.blob_id.as_bytes());
+        let id = *blob.blob_id.as_bytes();
         let m = FileObject { kind: "m".into(), name: manifest_addr.to_hex(), size: 0 };
-        let manifest = match tokio::fs::read(staged.join(staged_name(&m))).await {
-            Ok(b) => b,
-            Err(_) => self.download(blob, &[m]).await.map_err(retry)?.pop().unwrap_or_default(),
+        let manifest = match self.local_object(&id, &m).await {
+            Some(b) => b,
+            None => self.download(blob, &[m]).await.map_err(retry)?.pop().unwrap_or_default(),
         };
         let opened = teisync_blobs::open_manifest(blob, &manifest).map_err(|e| bad(invalid(e)))?;
         let (mut done, mut keep) = (0usize, 0u64);
@@ -841,7 +891,7 @@ impl Files {
             let mut urls: Option<Vec<Presigned>> = None;
             for (j, o) in group.iter().enumerate() {
                 let i = done + b * TRANSFER_BATCH + j;
-                let bytes = if let Ok(local) = tokio::fs::read(staged.join(staged_name(o))).await {
+                let bytes = if let Some(local) = self.local_object(&id, o).await {
                     local
                 } else {
                     if urls.is_none() {
@@ -939,6 +989,26 @@ impl Files {
     }
 }
 
+/// An upload or commit request with the field and media type the server checks its upload policy against.
+fn with_policy(u: &Upload, mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(f) = &u.new.field {
+        v["field"] = f.as_str().into();
+    }
+    if let Some(t) = &u.new.media_type {
+        v["media_type"] = t.as_str().into();
+    }
+    v
+}
+
+/// The partial file a download to `dest` grows in, beside it.
+fn part_path(dest: &Path, blob: &BlobRef) -> PathBuf {
+    dest.with_file_name(format!(
+        ".{}.teisync-{}.part",
+        dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        blob.blob_id.to_hex()
+    ))
+}
+
 /// The ids of the files that the records, kv entries and append chunks of `space` hold on this device.
 pub(crate) fn blob_ids(store: &Store, space: SpaceId) -> Result<BTreeSet<[u8; 16]>, StoreError> {
     let mut ids = BTreeSet::new();
@@ -966,6 +1036,9 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response, Fail> {
 
 /// Objects whose URLs are asked for at once: 256 MiB of sealed chunks, sent well within the URLs' lifetime.
 const TRANSFER_BATCH: usize = 64;
+
+/// Why this device's worker stopped an upload: the file was handed to the host, whose reports decide.
+const HANDED: &str = "handed to the host";
 
 /// Queued uploads or releases the worker takes from the store at a time.
 const WORK_BATCH: usize = 8;

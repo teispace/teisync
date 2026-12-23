@@ -2371,8 +2371,32 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   (iOS `NWPathMonitor` and Low Power Mode, Android `ConnectivityManager` and battery saver); the app sets a
   `TransferPolicy` (uploads on metered networks: yes by default; in low power: no by default). Uploads that the
   conditions don't allow wait without waking the device; releases are tiny and always go. Downloads happen when
-  the app asks. Hosts that move bytes themselves (URLSession background sessions, WorkManager) can do so later
-  without changing this state.
+  the app asks.
+- **Handed to the OS** (#177): uploads and downloads keep going while the app is suspended or killed, in an iOS
+  background `URLSession` or Android WorkManager. The engine still decides what is due, seals, retries and commits;
+  the platform only moves the bytes. `plan_uploads` (C ABI 370; 370 to 379 are background transfers') takes the due
+  uploads, asks for their URLs and returns one task per object the server doesn't hold yet: method, URL, headers,
+  the staged file to send and its size, plus the app's `TransferPolicy` for the platform to apply per request. The
+  URLs are plain `PUT`s (the commit checks the stored bytes), so each staged chunk or direct file is sent as it is;
+  a store that answers with a POST form gets the whole multipart body written beside the object. The batch asks
+  for `ttl_secs` (a day), since the OS may start a task long after the plan; the server caps it at half its
+  `upload_expiry` (12 h by default), leaving the other half for the app to be relaunched and commit before
+  uncommitted objects are collected. The file moves to state `background` with a day's lease (`_ts_blob.next_at_ms`), so this device's own
+  worker leaves it and stops at the next object if it was mid-upload; a lease that runs out (the platform lost
+  the task) makes the file due again. The platform reports each task (`report_transfer`, 372; the tasks are kept
+  in `_ts_blob_task`); after the file's last task the engine commits as its worker does, and a failure (an expired
+  URL is a 403) puts the file back in the queue with the usual backoff and says when it is due, so the next plan
+  sends only the missing objects. Late reports of tasks that no longer exist are ignored. `plan_download` (371)
+  does the same for a download to a path: a direct file is one GET into the `.part` file `fetch_to_path` resumes
+  from; for a sealed file the engine fetches the manifest itself (kept only once it opens) and plans one GET per
+  chunk into `files/down/<blob>/`, and after the last report it opens and checks every chunk and the whole-file
+  hash and renames the file into place. The downloaded chunks stay for the next plan when the network failed on
+  the way and go when one was bad, when the file is in place, when its retention ends or when it is released. Download URLs keep the usual 15 minutes: the user is waiting for them, and a
+  long-lived GET of a direct file would be a readable link. A file the device already holds is written at once.
+  iOS keeps the task-to-transfer mapping in `URLSessionTask.taskDescription` (persisted by the system with the
+  session) as well as in the engine. Only a device can prove that a transfer survives the app being killed and
+  the OS relaunching it (`handleEventsForBackgroundURLSession`); CI drives the same plan/report path with an HTTP
+  client standing in for the platform.
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
