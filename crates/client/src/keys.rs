@@ -1681,10 +1681,86 @@ impl StoreKeyring {
         Ok(true)
     }
 
-    /// Whether the server's `branch` (forking from this device's `local` log at `fork`) is safe to take: every account
-    /// this device saw go after the fork is out of the space on it (or added again there), and an epoch started on
-    /// it after the fork and after the last entry that put one of them out. Its key is one none of them holds.
+    /// Whether the server's `branch` (forking from this device's `local` log at `fork`) is safe to take: every entry
+    /// on it after the fork was signed with standing this device's own log grants ([`Self::branch_authorised`]),
+    /// every account this device saw go after the fork is out of the space on it (or added again there), and an
+    /// epoch started on it after the last entry that put one of them out. Its key is one none of them holds.
     fn fork_settled(local: &[Entry], fork: u64, branch: &Log) -> bool {
+        Self::branch_authorised(local, fork, branch) && Self::branch_removes_again(local, fork, branch)
+    }
+
+    /// Whether every entry of the server's `branch` after the fork was signed by an account with the standing it
+    /// needs **by this device's own verified log** (`local`, at its head), not only by the branch: an admin this
+    /// device saw removed, leave or lose the role after the fork can't sign a branch that brings it (or an account it
+    /// controls) back. Standing on the branch is followed entry by entry from what `local` grants: an account a
+    /// trusted entry adds, invites or promotes gets that standing, and none other. A `Repin` on a fork is refused.
+    fn branch_authorised(local: &[Entry], fork: u64, branch: &Log) -> bool {
+        /// How much an account may sign: an invitee answers or moves its box, a member writes and moves its own keys,
+        /// an admin changes members.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Standing {
+            Invited,
+            Member,
+            Admin,
+        }
+        let standing = |role: u16, member: bool| match (member, role == ROLE_ADMIN) {
+            (false, _) => Standing::Invited,
+            (true, false) => Standing::Member,
+            (true, true) => Standing::Admin,
+        };
+        let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
+        let Some(space) = local.first().map(Entry::space) else { return false };
+        let Ok(head) = Log::replay(space, local.iter().cloned()) else { return false };
+        // What this device's log grants now: (role, whether a member rather than an invitee).
+        let mut trust: BTreeMap<[u8; 32], (u16, bool)> = head.members().map(|(a, m)| (a.0, (m.role, true))).collect();
+        trust.extend(head.invited().map(|(a, m)| (a.0, (m.role, false))));
+        let Ok(mut on_branch) = Log::replay(space, local[..from].iter().cloned()) else { return false };
+        for e in branch.entries().get(from..).unwrap_or_default() {
+            let author = e.author();
+            let theirs = on_branch
+                .member(&author)
+                .map(|m| standing(m.role, true))
+                .or_else(|| on_branch.invitation(&author).map(|m| standing(m.role, false)));
+            let ours = trust.get(&author.0).map(|(role, member)| standing(*role, *member));
+            // The branch may grant the author no more than this device's log does.
+            if theirs.is_none() || ours < theirs || matches!(e.action(), Action::Repin { .. }) {
+                return false;
+            }
+            if on_branch.apply(e.clone()).is_err() {
+                return false;
+            }
+            match e.action() {
+                Action::Add { account, role, .. } => {
+                    trust.insert(account.0, (*role, true));
+                }
+                Action::Invite { account, role, .. } => {
+                    trust.insert(account.0, (*role, false));
+                }
+                Action::SetRole { account, role } => {
+                    if let Some(t) = trust.get_mut(&account.0) {
+                        t.0 = *role;
+                    }
+                }
+                Action::Remove { account } => {
+                    trust.remove(&account.0);
+                }
+                Action::Leave | Action::Decline => {
+                    trust.remove(&author.0);
+                }
+                Action::Accept => {
+                    if let Some(t) = trust.get_mut(&author.0) {
+                        t.1 = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Whether the branch has every account this device saw go after the fork out of the space (or added again
+    /// there), with an epoch started after the last entry that put one of them out.
+    fn branch_removes_again(local: &[Entry], fork: u64, branch: &Log) -> bool {
         let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
         let after = &branch.entries()[from.min(branch.len())..];
         let added: Vec<SignPublic> = after
@@ -3005,6 +3081,93 @@ mod tests {
             assert!(k.epoch(space, 0).is_some());
             assert!(k.log(space).unwrap().member(&bob.account.identity_public()).is_none());
         }
+    }
+
+    /// Signs `action` by `who` on top of `log`, applies it, and returns it as a key event.
+    fn signed(log: &mut Log, who: &AccountKeys, action: Action) -> Vec<u8> {
+        let e = log.sign(who, action).unwrap();
+        log.apply(e.clone()).unwrap();
+        KeyPayload::Member(e).to_bytes().unwrap()
+    }
+
+    /// A removed or demoted admin, working with the server, signs a branch from before its removal: it adds an
+    /// account it controls as an admin, leaves, and that account starts an epoch. Carol's device never takes it and
+    /// never seals under its epochs; the same shape signed by Alice, still an admin by Carol's log, is taken.
+    #[test]
+    fn a_fork_signed_by_whom_the_device_saw_lose_rights_is_never_taken() {
+        for demote in [false, true] {
+            let (mut sa, mut sc) = (store(), store());
+            let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let bob = AccountKeys::generate().unwrap();
+            let puppet = AccountKeys::generate().unwrap();
+            let space = SpaceId::new_v7(4);
+            // Bob (an admin) and Carol are in before the backup.
+            let mut before: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+            feed(&alice, &mut sa, space, &before, 0);
+            for (card, role) in [(AccountCard::new(&bob).unwrap(), ROLE_ADMIN), (carol.card().unwrap(), 2)] {
+                let add = alice.add_events(space, &card, role).unwrap();
+                feed(&alice, &mut sa, space, &add, before.len() as u64);
+                before.extend(add);
+            }
+            // After it, lost by the restore: Alice removes Bob (with a new epoch), or demotes him to a writer.
+            let lost = if demote {
+                alice.set_role_events(space, bob.identity_public(), 2, &[1, 2]).unwrap()
+            } else {
+                alice.remove_events(space, bob.identity_public()).unwrap()
+            };
+            let mut after = before.clone();
+            after.extend(lost);
+            catch_up(&carol, &mut sc, space, &after);
+
+            // The server's branch, by Bob: his puppet as an admin, his leave, the puppet's new epoch.
+            let mut branch =
+                Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+            let mut server = before.clone();
+            server.push(signed(
+                &mut branch,
+                &bob,
+                Action::Add { account: puppet.identity_public(), boxk: puppet.box_public(), role: ROLE_ADMIN },
+            ));
+            server.push(signed(&mut branch, &bob, Action::Leave));
+            let next = branch.epoch() + 5;
+            server.push(signed(&mut branch, &puppet, Action::Rotate { epoch: next }));
+            grant_private(&mut sc, space);
+            carol.restore(&mut sc).unwrap();
+            feed(&carol, &mut sc, space, &server, 0);
+            assert_eq!(carol.caught_up(&mut sc, space).unwrap(), CaughtUp::Changed, "forked, and it stays so");
+            assert!(carol.current(space).is_none(), "nothing sealed (demoted: {demote})");
+            assert!(carol.resyncing().is_empty(), "the branch isn't taken");
+            assert_eq!(carol.relay_spaces(), vec![], "a fork, not a server behind");
+            assert!(carol.settling());
+            assert_eq!(carol.log(space).unwrap().len(), before_len(&after), "its own log stays");
+
+            // The same shape by Alice, an admin by Carol's log, removing Bob again: taken.
+            let mut branch =
+                Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+            let mut server = before.clone();
+            server.push(signed(
+                &mut branch,
+                &alice.account,
+                Action::Add { account: puppet.identity_public(), boxk: puppet.box_public(), role: ROLE_ADMIN },
+            ));
+            server.push(signed(&mut branch, &alice.account, Action::Remove { account: bob.identity_public() }));
+            let next = branch.epoch() + 5;
+            server.push(signed(&mut branch, &alice.account, Action::Rotate { epoch: next }));
+            let (mut sc2, carol2_keys) = (store(), carol.account.clone());
+            let carol2 = StoreKeyring::open(&mut sc2, carol2_keys).unwrap();
+            catch_up(&carol2, &mut sc2, space, &after);
+            grant_private(&mut sc2, space);
+            carol2.restore(&mut sc2).unwrap();
+            feed(&carol2, &mut sc2, space, &server, 0);
+            assert_eq!(carol2.caught_up(&mut sc2, space).unwrap(), CaughtUp::Reread, "taken (demoted: {demote})");
+            assert!(carol2.log(space).unwrap().member(&bob.identity_public()).is_none());
+        }
+    }
+
+    /// The number of membership entries in a list of key events.
+    fn before_len(events: &[Vec<u8>]) -> usize {
+        events.iter().filter(|e| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_)))).count()
     }
 
     /// Only spaces the last handshake listed read again; one whose key log the server refuses (the account isn't in

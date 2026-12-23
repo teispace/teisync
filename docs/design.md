@@ -818,12 +818,18 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       its own certificate. Sealing resumes once the server has every entry.
     - **A fork fails closed:** when the server has another entry at an index the device has, the device keeps its log
       and seals nothing in the space until the server's branch has every account it saw removed (or leave) after the
-      fork out of the space (or added again on the branch), with an epoch started after the last of those removals.
+      fork out of the space (or added again on the branch), with an epoch started after the last of those removals,
+      and every branch entry after the fork was signed with standing the device's own verified log grants its
+      author (followed entry by entry: an account a trusted entry adds, invites or promotes gets that standing, and
+      none other; a `Repin` there isn't taken). An admin the device saw removed, leave or lose the role can't sign
+      a branch that brings it, or an account it controls, back.
       Any admin's device removes them again on the branch; then devices take the branch as their log and read it
       again for its keys. The keys of the epochs the device's own branch started after the fork are set aside (kept
       sealed at rest, never sealed with), so the branch's keys of those numbers count.
     - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
-      the removals they saw, with a new epoch. A whole handshake list that leaves out a space still reading its key
+      the removals they saw, with a new epoch. **The cost is availability:** a space stays locked (seals nothing, so
+      its writes wait on the device) until it heals: until the server has the device's log again, or a branch it may
+      take. A branch signed by someone without that standing never heals by itself; the space stays locked there. A whole handshake list that leaves out a space still reading its key
       log doesn't drop it (the account's membership may be on its way back); a refused key pull ends that.
     - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
       log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
@@ -2656,7 +2662,7 @@ lines each.
 | Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
 | Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
 | New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
-| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap; private spaces' key logs are pinned on devices and healed by relay, and a fork fails closed (§6.5) |
+| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap; private spaces' key logs are pinned on devices and healed by relay, and a fork fails closed: a space seals nothing until it heals (§6.5) |
 | Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |
