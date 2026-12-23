@@ -41,6 +41,35 @@ pub struct ShareOptions {
     /// An ephemeral channel of the space the link's holders also follow, live, while it lasts (a rider's
     /// location): this device then seals a copy of each message it sends there for them ([`crate::share_live`]).
     pub live: Option<String>,
+    /// Files the link shows too (a photo, papers): each is copied for the link, sealed under its own key, and
+    /// uploaded with it (at most 100 copies, variants included). Needs [`crate::Config::files`].
+    pub files: Vec<ShareFile>,
+}
+
+/// A file a link shows ([`ShareOptions::files`]). The device copies it for the link, sealed under a key only the
+/// link's URL gives, and uploads the copy, which the space holds for the link alone (it counts for the account's
+/// and the space's file quotas) until the link lapses or is revoked. The file's own key never leaves the device.
+/// Printed without the file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShareFile {
+    /// The file: a `blob` field's value (its encoded reference).
+    pub file: teisync_foundation::BlobRefBytes,
+    /// The blob field it is held in (`collection.field`): its upload policy checks the copy (else the loosest).
+    pub field: Option<String>,
+    /// The name the reader offers it under; `None` keeps the file's own name.
+    pub name: Option<String>,
+    /// Variants of the file to copy too when it has them (`thumb`): the reader shows the first one that is an
+    /// image in its place until the file itself is asked for.
+    pub variants: Vec<String>,
+}
+
+impl std::fmt::Debug for ShareFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShareFile")
+            .field("field", &self.field)
+            .field("variants", &self.variants)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A link just made.
@@ -70,6 +99,7 @@ impl std::fmt::Debug for ShareOptions {
             .field("max_opens", &self.max_opens)
             .field("pin", &self.pin.is_some())
             .field("live", &self.live)
+            .field("files", &self.files.len())
             .finish()
     }
 }
@@ -109,7 +139,9 @@ fn invalid(why: &'static str) -> Error {
     Error::NotConfigured(why)
 }
 
-fn payload(content: &ShareContent, created_ms: u64, live: Option<&str>) -> Vec<u8> {
+/// The link's payload. `files` is the list of its file copies (`[{"blob", "type", "name", "size", "variants"}]`),
+/// which readers that predate files ignore.
+fn payload(content: &ShareContent, created_ms: u64, live: Option<&str>, files: &[serde_json::Value]) -> Vec<u8> {
     let mut p = json!({
         "v": 1,
         "type": content.content_type,
@@ -119,6 +151,9 @@ fn payload(content: &ShareContent, created_ms: u64, live: Option<&str>) -> Vec<u
     });
     if let Some(channel) = live {
         p["live"] = json!({ "channel": channel });
+    }
+    if !files.is_empty() {
+        p["files"] = files.into();
     }
     p.to_string().into_bytes()
 }
@@ -141,17 +176,8 @@ pub(crate) fn content(plain: &[u8]) -> Result<(ShareContent, Option<String>), Er
     Ok((content, live))
 }
 
-/// Makes a link: seals `content`, posts it for `space`, and returns the URL with the secret in its fragment, and the
-/// secret (to seal live copies with).
-pub(crate) async fn create(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    space: SpaceId,
-    content: &ShareContent,
-    options: &ShareOptions,
-    now_ms: u64,
-) -> Result<(CreatedShare, ShareSecret), Error> {
+/// Checks `options` before anything is made.
+pub(crate) fn check(options: &ShareOptions) -> Result<(), Error> {
     if !TTL.contains(&options.ttl) {
         return Err(invalid("a share link lasts from a minute to 30 days"));
     }
@@ -161,9 +187,27 @@ pub(crate) async fn create(
     if options.pin.as_ref().is_some_and(|p| !(4..=64).contains(&p.chars().count())) {
         return Err(invalid("a share link's PIN has 4 to 64 characters"));
     }
-    let secret = ShareSecret::generate().map_err(|e| Error::Keys(e.into()))?;
+    Ok(())
+}
+
+/// Makes a link under `secret` (new and random): seals `content` and the list of its file copies (made already,
+/// uploaded once the link exists), posts it for `space`, and returns the URL with the secret in its fragment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    space: SpaceId,
+    content: &ShareContent,
+    options: &ShareOptions,
+    now_ms: u64,
+    secret: &ShareSecret,
+    files: &[serde_json::Value],
+) -> Result<CreatedShare, Error> {
+    check(options)?;
     let id = secret.id();
-    let sealed = secret.seal(&payload(content, now_ms, options.live.as_deref())).map_err(|e| Error::Keys(e.into()))?;
+    let sealed =
+        secret.seal(&payload(content, now_ms, options.live.as_deref(), files)).map_err(|e| Error::Keys(e.into()))?;
     let mut body = json!({
         "id": hex(&id),
         "body": STANDARD.encode(&sealed),
@@ -194,7 +238,7 @@ pub(crate) async fn create(
         });
     };
     let link = format!("{url}/s/{tenant}/{}#{}", hex(&id), URL_SAFE_NO_PAD.encode(secret.expose()));
-    Ok((CreatedShare { url: link, id, expires_ms }, secret))
+    Ok(CreatedShare { url: link, id, expires_ms })
 }
 
 /// A space's live links (admins only).
@@ -273,8 +317,12 @@ mod tests {
     #[test]
     fn the_payload_round_trips() {
         let c = ShareContent { content_type: "image/jpeg".into(), title: "Crash".into(), body: vec![0, 255, 7] };
-        assert_eq!(content(&payload(&c, 5, None)).unwrap(), (c.clone(), None));
-        assert_eq!(content(&payload(&c, 5, Some("location"))).unwrap(), (c, Some("location".into())));
+        assert_eq!(content(&payload(&c, 5, None, &[])).unwrap(), (c.clone(), None));
+        assert_eq!(content(&payload(&c, 5, Some("location"), &[])).unwrap(), (c.clone(), Some("location".into())));
+        let files = [json!({ "blob": "00", "type": "image/jpeg", "size": 3 })];
+        let p: serde_json::Value = serde_json::from_slice(&payload(&c, 5, None, &files)).unwrap();
+        assert_eq!(p["files"][0]["size"], 3, "the list of copies travels in the sealed payload");
+        assert_eq!(content(&payload(&c, 5, None, &files)).unwrap(), (c, None), "older readers ignore it");
         assert!(content(b"{\"v\":2}").is_err());
         assert!(content(b"not json").is_err());
     }

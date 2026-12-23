@@ -30,11 +30,11 @@ use teisync_storage::{
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
     RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareFileAttach, ShareGate, ShareLink, ShareOpen, SnapshotPage,
+    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
+    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error,
+    plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -81,6 +81,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_space_authors.sql"),
     include_str!("migrations/0038_blob_retention.sql"),
     include_str!("migrations/0039_record_search.sql"),
+    include_str!("migrations/0040_share_files.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -1238,7 +1239,7 @@ impl SyncStore for PgStore {
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
+                "SELECT space_id, size, account_id, released_ms, expires_ms, share_link FROM blobs
                  WHERE tenant_id = $1 AND blob_id = $2 ORDER BY space_id",
             )
             .await
@@ -1254,6 +1255,9 @@ impl SyncStore for PgStore {
                         .transpose()?,
                     released_ms: get(r, 3)?,
                     expires_ms: get(r, 4)?,
+                    share_link: get::<Option<&[u8]>>(r, 5)?
+                        .map(|l| <[u8; 16]>::try_from(l).map_err(|_| corrupt("share link")))
+                        .transpose()?,
                 })
             })
             .collect()
@@ -2379,8 +2383,8 @@ impl SyncStore for PgStore {
                 .execute(
                     "INSERT INTO share_links
                        (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                        pin_failures, body, live_channel, live_proof)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING",
+                        pin_failures, body, live_channel, live_proof, open_proof)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT DO NOTHING",
                     &[
                         &tb,
                         &&l.id[..],
@@ -2395,6 +2399,7 @@ impl SyncStore for PgStore {
                         &body,
                         &l.live_channel_column(),
                         &l.live_proof_column(),
+                        &l.open_proof_column(),
                     ],
                 )
                 .await
@@ -2515,17 +2520,110 @@ impl SyncStore for PgStore {
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
         retried("share_delete", || async {
-            let client = self.client().await?;
-            let n = client
-                .execute(
-                    "DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND link_id = $3",
-                    &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]],
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let key: [&(dyn tokio_postgres::types::ToSql + Sync); 3] =
+                [&&t.as_bytes()[..], &&s.as_bytes()[..], &&id[..]];
+            let n = tx
+                .execute("DELETE FROM share_links WHERE tenant_id = $1 AND space_id = $2 AND link_id = $3", &key)
+                .await
+                .pg()?;
+            // The link's file copies go with it: their holds now, their objects at the next collection.
+            let copies = tx
+                .query(
+                    "DELETE FROM blobs WHERE tenant_id = $1 AND space_id = $2 AND share_link = $3 RETURNING blob_id",
+                    &key,
                 )
                 .await
                 .pg()?;
+            // Due at once, whatever was set: nothing else uploads or holds a link's copy.
+            for r in &copies {
+                let blob = r.id(0, |b| <[u8; 16]>::try_from(b).ok(), "blob id")?;
+                tx.execute(
+                    "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES ($1, $2, 0)
+                     ON CONFLICT (tenant_id, blob_id) DO UPDATE SET due_ms = 0",
+                    &[&&t.as_bytes()[..], &&blob[..]],
+                )
+                .await
+                .pg()?;
+            }
+            tx.commit().await.pg()?;
             Ok(n == 1)
         })
         .await
+    }
+
+    async fn share_file_attach(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        link: [u8; 16],
+        blob: [u8; 16],
+        size: u64,
+        a: AccountId,
+        now_ms: i64,
+        expires_ms: Option<i64>,
+    ) -> Result<ShareFileAttach, StoreError> {
+        retried("share_file_attach", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            // The link's row stays locked until the hold is in: a revoke waits, then takes the hold with it.
+            let lapses = tx
+                .query_opt(
+                    "SELECT expires_ms FROM share_links
+                     WHERE tenant_id = $1 AND link_id = $2 AND space_id = $3 AND expires_ms > $4 FOR SHARE",
+                    &[&tb, &&link[..], &sb, &now_ms],
+                )
+                .await
+                .pg()?;
+            let Some(lapses) = lapses.map(|r| get::<i64>(&r, 0)).transpose()? else {
+                return Ok(ShareFileAttach::NoLink);
+            };
+            let holds = tx
+                .query(
+                    "SELECT space_id, share_link FROM blobs WHERE tenant_id = $1 AND blob_id = $2 FOR UPDATE",
+                    &[&tb, &&blob[..]],
+                )
+                .await
+                .pg()?;
+            if !holds.is_empty() {
+                let mut ours = true;
+                for r in &holds {
+                    ours &= get::<&[u8]>(r, 0)? == sb && get::<Option<&[u8]>>(r, 1)? == Some(&link[..]);
+                }
+                return Ok(if ours { ShareFileAttach::Attached } else { ShareFileAttach::Taken });
+            }
+            let until = expires_ms.map_or(lapses, |at| at.min(lapses));
+            // A racing attach of the same copy inserts the same row: then this one adds nothing.
+            tx.execute(
+                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms, share_link)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..], &until, &&link[..]],
+            )
+            .await
+            .pg()?;
+            gc_schedule(&tx, t, blob, until).await?;
+            tx.commit().await.pg()?;
+            Ok(ShareFileAttach::Attached)
+        })
+        .await
+    }
+
+    async fn share_files(&self, t: TenantId, link: [u8; 16], now_ms: i64) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT blob_id, size FROM blobs
+                 WHERE tenant_id = $1 AND share_link = $2 AND released_ms IS NULL
+                   AND (expires_ms IS NULL OR expires_ms > $3) ORDER BY blob_id",
+                &[&&t.as_bytes()[..], &&link[..], &now_ms],
+            )
+            .await
+            .pg()?;
+        rows.iter()
+            .map(|r| Ok((r.id(0, |b| <[u8; 16]>::try_from(b).ok(), "blob id")?, get::<i64>(r, 1)? as u64)))
+            .collect()
     }
 
     async fn recovery_put_capped(

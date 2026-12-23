@@ -27,11 +27,11 @@ use teisync_storage::{
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
     RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareFileAttach, ShareGate, ShareLink, ShareOpen, SnapshotPage,
+    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
+    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids,
+    plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -76,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0037_space_authors.sql"),
     include_str!("0038_blob_retention.sql"),
     include_str!("0039_record_search.sql"),
+    include_str!("0040_share_files.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -904,25 +905,28 @@ impl SyncStore for SqliteStore {
 
     async fn blob_holders(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<BlobHolder>, StoreError> {
         call(&self.reader, move |conn| {
-            type Raw = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>, Option<i64>);
+            type Raw = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>, Option<i64>, Option<Vec<u8>>);
             let raw: Vec<Raw> = conn
                 .prepare_cached(
-                    "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
+                    "SELECT space_id, size, account_id, released_ms, expires_ms, share_link FROM blobs
                      WHERE tenant_id = ?1 AND blob_id = ?2 ORDER BY space_id",
                 )
                 .db()?
-                .query_map(params![t.as_bytes(), blob], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .query_map(params![t.as_bytes(), blob], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
             raw.into_iter()
-                .map(|(s, size, a, released_ms, expires_ms)| {
+                .map(|(s, size, a, released_ms, expires_ms, link)| {
                     Ok(BlobHolder {
                         space: id(&s, SpaceId::from_slice, "space id")?,
                         size: size as u64,
                         account: a.map(|a| id(&a, AccountId::from_slice, "account id")).transpose()?,
                         released_ms,
                         expires_ms,
+                        share_link: link.map(|l| id(&l, |b| <[u8; 16]>::try_from(b).ok(), "share link")).transpose()?,
                     })
                 })
                 .collect()
@@ -2497,8 +2501,8 @@ impl SyncStore for SqliteStore {
                 .execute(
                     "INSERT OR IGNORE INTO share_links
                        (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                        pin_failures, body, live_channel, live_proof)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        pin_failures, body, live_channel, live_proof, open_proof)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         t.as_bytes(),
                         l.id,
@@ -2512,7 +2516,8 @@ impl SyncStore for SqliteStore {
                         i64::from(l.pin_failures),
                         body,
                         l.live_channel_column(),
-                        l.live_proof_column()
+                        l.live_proof_column(),
+                        l.open_proof_column()
                     ],
                 )
                 .db()?;
@@ -2616,13 +2621,100 @@ impl SyncStore for SqliteStore {
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
-            let n = conn
-                .execute(
-                    "DELETE FROM share_links WHERE tenant_id = ?1 AND space_id = ?2 AND link_id = ?3",
-                    params![t.as_bytes(), s.as_bytes(), id],
-                )
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let key = params![t.as_bytes(), s.as_bytes(), id];
+            let n = tx
+                .execute("DELETE FROM share_links WHERE tenant_id = ?1 AND space_id = ?2 AND link_id = ?3", key)
                 .db()?;
+            // The link's file copies go with it: their holds now, their objects at the next collection.
+            let copies: Vec<[u8; 16]> = tx
+                .prepare_cached("SELECT blob_id FROM blobs WHERE tenant_id = ?1 AND space_id = ?2 AND share_link = ?3")
+                .db()?
+                .query_map(key, |r| r.get(0))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            tx.execute("DELETE FROM blobs WHERE tenant_id = ?1 AND space_id = ?2 AND share_link = ?3", key).db()?;
+            // Due at once, whatever was set: nothing else uploads or holds a link's copy.
+            for blob in copies {
+                tx.prepare_cached(
+                    "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?1, ?2, 0)
+                     ON CONFLICT (tenant_id, blob_id) DO UPDATE SET due_ms = 0",
+                )
+                .db()?
+                .execute(params![t.as_bytes(), blob])
+                .db()?;
+            }
+            tx.commit().db()?;
             Ok(n == 1)
+        })
+        .await
+    }
+
+    async fn share_file_attach(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        link: [u8; 16],
+        blob: [u8; 16],
+        size: u64,
+        a: AccountId,
+        now_ms: i64,
+        expires_ms: Option<i64>,
+    ) -> Result<ShareFileAttach, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let lapses: Option<i64> = tx
+                .query_row(
+                    "SELECT expires_ms FROM share_links
+                     WHERE tenant_id = ?1 AND link_id = ?2 AND space_id = ?3 AND expires_ms > ?4",
+                    params![t.as_bytes(), link, s.as_bytes(), now_ms],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            let Some(lapses) = lapses else { return Ok(ShareFileAttach::NoLink) };
+            let holds: Vec<(Vec<u8>, Option<Vec<u8>>)> = tx
+                .prepare_cached("SELECT space_id, share_link FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2")
+                .db()?
+                .query_map(params![t.as_bytes(), blob], |r| Ok((r.get(0)?, r.get(1)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            if !holds.is_empty() {
+                let ours = holds.iter().all(|(sp, l)| sp[..] == s.as_bytes()[..] && l.as_deref() == Some(&link[..]));
+                return Ok(if ours { ShareFileAttach::Attached } else { ShareFileAttach::Taken });
+            }
+            let until = expires_ms.map_or(lapses, |at| at.min(lapses));
+            tx.execute(
+                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms, share_link)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![t.as_bytes(), blob, s.as_bytes(), size as i64, now_ms, a.as_bytes(), until, link],
+            )
+            .db()?;
+            gc_schedule(&tx, t, blob, until)?;
+            tx.commit().db()?;
+            Ok(ShareFileAttach::Attached)
+        })
+        .await
+    }
+
+    async fn share_files(&self, t: TenantId, link: [u8; 16], now_ms: i64) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+        call(&self.reader, move |conn| {
+            let raw: Vec<(Vec<u8>, i64)> = conn
+                .prepare_cached(
+                    "SELECT blob_id, size FROM blobs
+                     WHERE tenant_id = ?1 AND share_link = ?2 AND released_ms IS NULL
+                       AND (expires_ms IS NULL OR expires_ms > ?3) ORDER BY blob_id",
+                )
+                .db()?
+                .query_map(params![t.as_bytes(), link, now_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.into_iter()
+                .map(|(b, size)| Ok((id(&b, |b| <[u8; 16]>::try_from(b).ok(), "blob id")?, size as u64)))
+                .collect()
         })
         .await
     }

@@ -18,9 +18,10 @@ use crate::types::{
     KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
     PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareFileAttach, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
+    SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -1087,13 +1088,42 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
-    /// Deletes one of a space's share links and its body; `false` when there was none.
+    /// Deletes one of a space's share links and its body; `false` when there was none. The holds on the link's file
+    /// copies ([`Self::share_file_attach`]) go with it, in the same transaction, and their files are scheduled for
+    /// collection.
     fn share_delete(
         &self,
         tenant: TenantId,
         space: SpaceId,
         id: [u8; 16],
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Records that `space` holds the file `blob` of `size` bytes as a copy for its share link `link` (#173),
+    /// committed by `account` (whose quota pays), until `expires_ms` or the link's expiry, whichever comes first.
+    /// The file is scheduled for collection then. `NoLink` when the space has no such link that hasn't lapsed at
+    /// `now_ms`; `Taken` when any other hold of the file exists (a link serves only its own copies). Holding it for
+    /// the same link again is `Attached` and changes nothing. Writes no events.
+    #[allow(clippy::too_many_arguments)]
+    fn share_file_attach(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        link: [u8; 16],
+        blob: [u8; 16],
+        size: u64,
+        account: AccountId,
+        now_ms: i64,
+        expires_ms: Option<i64>,
+    ) -> impl Future<Output = Result<ShareFileAttach, StoreError>> + Send;
+
+    /// The file copies share link `link` holds at `now_ms` (neither released nor past their expiry), with their
+    /// sizes, in file order.
+    fn share_files(
+        &self,
+        tenant: TenantId,
+        link: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<([u8; 16], u64)>, StoreError>> + Send;
 
     /// The bytes of files a space holds, released ones left out (for quotas).
     fn space_blob_bytes(

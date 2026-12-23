@@ -290,6 +290,27 @@ public typealias ShareLinkInfo = com.teispace.teisync.proto.client.v1.ShareLinkI
 /** What a share link shows: `contentType`, `title`, `body`. */
 public typealias SharedContent = com.teispace.teisync.proto.client.v1.ReadShareReply
 
+/**
+ * A file a share link shows ([TeisyncClient.createShare]'s `files`): `value` (a `blob` field's value), `field`
+ * (`collection.field`, whose upload policy checks the copy), `name` (empty: the file's own) and `variants` to copy too
+ * (`thumb`). Build one with [shareFile].
+ */
+public typealias ShareFile = com.teispace.teisync.proto.client.v1.ShareFile
+
+/** A file for a share link: [value] is a `blob` field's value. */
+public fun shareFile(
+    value: Value,
+    field: String = "",
+    name: String = "",
+    variants: List<String> = emptyList(),
+): ShareFile =
+    com.teispace.teisync.proto.client.v1.shareFile {
+        this.value = value
+        this.field = field
+        this.name = name
+        this.variants += variants
+    }
+
 /** A share link this device seals live copies for: `id`, `space`, `channel`, `expiresMs`. */
 public typealias LiveShare = com.teispace.teisync.proto.client.v1.LiveShare
 
@@ -1823,7 +1844,11 @@ public class TeisyncClient(
      * and with [pin] when one is given (4 to 64 characters; hand it out apart from the link). The server never sees
      * the secret or the content. With [liveChannel], the link's holders also follow that ephemeral channel of the
      * space live while the link lasts (a rider's location): this device seals a copy of each message it sends there
-     * for them. Admins only. Needs the network.
+     * for them. With [files] (a photo, papers; 100 copies at most, variants included), each file is copied for the
+     * link, sealed under a key only the URL gives, and uploaded with it; the reader shows images and offers every
+     * file for download. The file's own key never leaves the device, and the copies count for the file quotas until
+     * the link lapses or is revoked. Copying files needs the client opened with a [FilesConfig]. Admins only. Needs
+     * the network.
      */
     public suspend fun createShare(
         space: ByteString,
@@ -1834,6 +1859,7 @@ public class TeisyncClient(
         maxOpens: Int = 0,
         pin: String = "",
         liveChannel: String = "",
+        files: List<ShareFile> = emptyList(),
     ): CreatedShare =
         CreateShareReply.parseFrom(
             call(
@@ -1847,6 +1873,7 @@ public class TeisyncClient(
                     this.maxOpens = maxOpens
                     this.pin = pin
                     this.liveChannel = liveChannel
+                    this.files += files
                 },
             ),
         )

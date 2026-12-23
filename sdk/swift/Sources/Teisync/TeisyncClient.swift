@@ -56,6 +56,20 @@ public typealias CreatedShare = Teisync_Client_V1_CreateShareReply
 public typealias ShareLinkInfo = Teisync_Client_V1_ShareLinkInfo
 /// What a share link shows: `contentType`, `title`, `body`.
 public typealias SharedContent = Teisync_Client_V1_ReadShareReply
+/// A file a share link shows (`createShare(files:)`): `value` (a `blob` field's value), `field` (`collection.field`,
+/// whose upload policy checks the copy), `name` (empty: the file's own) and `variants` to copy too (`thumb`).
+public typealias ShareFile = Teisync_Client_V1_ShareFile
+
+extension ShareFile {
+    /// A file for a share link: `value` is a `blob` field's value.
+    public init(value: Value, field: String = "", name: String = "", variants: [String] = []) {
+        self.init()
+        self.value = value
+        self.field = field
+        self.name = name
+        self.variants = variants
+    }
+}
 /// A share link this device seals live copies for: `id`, `space`, `channel`, `expiresMs`.
 public typealias LiveShare = Teisync_Client_V1_LiveShare
 /// How urgent a notification is: `.critical`, `.timeSensitive`, `.normal` or `.background`.
@@ -1684,10 +1698,14 @@ public final class TeisyncClient: @unchecked Sendable {
     /// (0: no cap), and with `pin` when one is given (4 to 64 characters; hand it out apart from the link). The
     /// server never sees the secret or the content. With `liveChannel`, the link's holders also follow that
     /// ephemeral channel of the space live while the link lasts (a rider's location): this device seals a copy of
-    /// each message it sends there for them. Admins only. Needs the network.
+    /// each message it sends there for them. With `files` (a photo, papers; 100 copies at most, variants included),
+    /// each file is copied for the link, sealed under a key only the URL gives, and uploaded with it; the reader
+    /// shows images and offers every file for download. The file's own key never leaves the device, and the copies
+    /// count for the file quotas until the link lapses or is revoked. Copying files needs the client opened with a
+    /// `FilesConfig`. Admins only. Needs the network.
     public func createShare(
         space: Data, contentType: String, title: String, body: Data, ttlMs: UInt64 = 24 * 3600 * 1000,
-        maxOpens: UInt32 = 0, pin: String = "", liveChannel: String = ""
+        maxOpens: UInt32 = 0, pin: String = "", liveChannel: String = "", files: [ShareFile] = []
     ) async throws -> CreatedShare {
         var req = Teisync_Client_V1_CreateShareRequest()
         req.space = space
@@ -1698,6 +1716,7 @@ public final class TeisyncClient: @unchecked Sendable {
         req.maxOpens = maxOpens
         req.pin = pin
         req.liveChannel = liveChannel
+        req.files = files
         return try await call(.createShare, req)
     }
 

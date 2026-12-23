@@ -6675,9 +6675,47 @@ public nonisolated struct Teisync_Client_V1_CreateShareRequest: Sendable {
   /// then seals a copy of each message it sends there for them.
   public var liveChannel: String = String()
 
+  /// Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+  /// sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+  /// Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+  public var files: [Teisync_Client_V1_ShareFile] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+}
+
+/// A file a share link shows: the device copies it for the link. The file's own key never leaves the device.
+public nonisolated struct Teisync_Client_V1_ShareFile: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The file: a `blob` field's value.
+  public var value: Teisync_Sync_V1_ValueMsg {
+    get {_value ?? Teisync_Sync_V1_ValueMsg()}
+    set {_value = newValue}
+  }
+  /// Returns true if `value` has been explicitly set.
+  public var hasValue: Bool {self._value != nil}
+  /// Clears the value of `value`. Subsequent reads from it will return its default value.
+  public mutating func clearValue() {self._value = nil}
+
+  /// The blob field it is held in (`collection.field`), whose upload policy checks the copy (empty: the loosest).
+  public var field: String = String()
+
+  /// The name the reader offers it under (empty: the file's own name).
+  public var name: String = String()
+
+  /// Variants of the file to copy too when it has them (`thumb`); the reader shows the first image among them in
+  /// the file's place until the file itself is asked for.
+  public var variants: [String] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _value: Teisync_Sync_V1_ValueMsg? = nil
 }
 
 /// A share link just made.
@@ -16635,7 +16673,7 @@ nonisolated extension Teisync_Client_V1_ImportSpaceReply: SwiftProtobuf.Message,
 
 nonisolated extension Teisync_Client_V1_CreateShareRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CreateShareRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{3}content_type\0\u{1}title\0\u{1}body\0\u{3}ttl_ms\0\u{3}max_opens\0\u{1}pin\0\u{3}live_channel\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}space\0\u{3}content_type\0\u{1}title\0\u{1}body\0\u{3}ttl_ms\0\u{3}max_opens\0\u{1}pin\0\u{3}live_channel\0\u{1}files\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -16651,6 +16689,7 @@ nonisolated extension Teisync_Client_V1_CreateShareRequest: SwiftProtobuf.Messag
       case 6: try { try decoder.decodeSingularUInt32Field(value: &self.maxOpens) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.pin) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.liveChannel) }()
+      case 9: try { try decoder.decodeRepeatedMessageField(value: &self.files) }()
       default: break
       }
     }
@@ -16681,6 +16720,9 @@ nonisolated extension Teisync_Client_V1_CreateShareRequest: SwiftProtobuf.Messag
     if !self.liveChannel.isEmpty {
       try visitor.visitSingularStringField(value: self.liveChannel, fieldNumber: 8)
     }
+    if !self.files.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.files, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -16693,6 +16735,56 @@ nonisolated extension Teisync_Client_V1_CreateShareRequest: SwiftProtobuf.Messag
     if lhs.maxOpens != rhs.maxOpens {return false}
     if lhs.pin != rhs.pin {return false}
     if lhs.liveChannel != rhs.liveChannel {return false}
+    if lhs.files != rhs.files {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_ShareFile: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ShareFile"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}value\0\u{1}field\0\u{1}name\0\u{1}variants\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._value) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.field) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 4: try { try decoder.decodeRepeatedStringField(value: &self.variants) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._value {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if !self.field.isEmpty {
+      try visitor.visitSingularStringField(value: self.field, fieldNumber: 2)
+    }
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 3)
+    }
+    if !self.variants.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.variants, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_ShareFile, rhs: Teisync_Client_V1_ShareFile) -> Bool {
+    if lhs._value != rhs._value {return false}
+    if lhs.field != rhs.field {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.variants != rhs.variants {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

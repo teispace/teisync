@@ -24,6 +24,8 @@
 //!   opening).
 //! - `POST /v1/shares/{tenant}/{id}/live` follows the link's live part, as server-sent events (see
 //!   [`crate::share_live`]).
+//! - `POST /v1/shares/{tenant}/{id}/files/{blob}` fetches one of the link's file copies (see
+//!   [`crate::share_files`]).
 //!
 //! The reader, for browsers: `GET /s/{tenant}/{id}` serves one static page (with `/s/reader.js` and
 //! `/s/reader.css`) whatever the link. The page reads the secret from the fragment, checks the id against it, asks
@@ -145,7 +147,7 @@ pub(crate) fn public(mut res: Response) -> Response {
     res
 }
 
-async fn preflight() -> Response {
+pub(crate) async fn preflight() -> Response {
     let mut res = public(StatusCode::NO_CONTENT.into_response());
     let h = res.headers_mut();
     h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));

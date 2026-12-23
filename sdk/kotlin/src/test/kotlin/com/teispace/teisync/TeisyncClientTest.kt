@@ -506,6 +506,16 @@ class TeisyncClientTest {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
             try {
+                val photo =
+                    com.teispace.teisync.proto.sync.v1.valueMsg { blobValue = ByteString.copyFrom(byteArrayOf(1, 2, 3)) }
+                val file = shareFile(photo, field = "note.photo", name = "crash.jpg", variants = listOf("thumb"))
+                assertEquals(listOf("thumb"), file.variantsList)
+                client.createShare(space, "text/plain", "t", ByteString.copyFromUtf8("x"), files = listOf(file))
+                fail("share links with files need apiUrl")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            try {
                 client.readShare("https://example.com/s/no-fragment")
                 fail("not a share link")
             } catch (e: TeisyncException) {

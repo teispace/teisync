@@ -27,6 +27,7 @@ public  final class CreateShareRequest extends
     body_ = com.google.protobuf.ByteString.EMPTY;
     pin_ = "";
     liveChannel_ = "";
+    files_ = emptyProtobufList();
   }
   public static final int SPACE_FIELD_NUMBER = 1;
   private com.google.protobuf.ByteString space_;
@@ -453,6 +454,166 @@ public  final class CreateShareRequest extends
     checkByteStringIsUtf8(value);
     liveChannel_ = value.toStringUtf8();
 
+  }
+
+  public static final int FILES_FIELD_NUMBER = 9;
+  private com.google.protobuf.Internal.ProtobufList<com.teispace.teisync.proto.client.v1.ShareFile> files_;
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  @java.lang.Override
+  public java.util.List<com.teispace.teisync.proto.client.v1.ShareFile> getFilesList() {
+    return files_;
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  public java.util.List<? extends com.teispace.teisync.proto.client.v1.ShareFileOrBuilder> 
+      getFilesOrBuilderList() {
+    return files_;
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  @java.lang.Override
+  public int getFilesCount() {
+    return files_.size();
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.ShareFile getFiles(int index) {
+    return files_.get(index);
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  public com.teispace.teisync.proto.client.v1.ShareFileOrBuilder getFilesOrBuilder(
+      int index) {
+    return files_.get(index);
+  }
+  private void ensureFilesIsMutable() {
+    com.google.protobuf.Internal.ProtobufList<com.teispace.teisync.proto.client.v1.ShareFile> tmp = files_;
+    if (!tmp.isModifiable()) {
+      files_ =
+          com.google.protobuf.GeneratedMessageLite.mutableCopy(tmp);
+     }
+  }
+
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  private void setFiles(
+      int index, com.teispace.teisync.proto.client.v1.ShareFile value) {
+    java.util.Objects.requireNonNull(value);
+    ensureFilesIsMutable();
+    files_.set(index, value);
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  private void addFiles(com.teispace.teisync.proto.client.v1.ShareFile value) {
+    java.util.Objects.requireNonNull(value);
+    ensureFilesIsMutable();
+    files_.add(value);
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  private void addFiles(
+      int index, com.teispace.teisync.proto.client.v1.ShareFile value) {
+    java.util.Objects.requireNonNull(value);
+    ensureFilesIsMutable();
+    files_.add(index, value);
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  private void addAllFiles(
+      java.lang.Iterable<? extends com.teispace.teisync.proto.client.v1.ShareFile> values) {
+    ensureFilesIsMutable();
+    com.google.protobuf.AbstractMessageLite.addAll(
+        values, files_);
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  private void clearFiles() {
+    files_ = emptyProtobufList();
+  }
+  /**
+   * <pre>
+   * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+   * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+   * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+   * </pre>
+   *
+   * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+   */
+  private void removeFiles(int index) {
+    ensureFilesIsMutable();
+    files_.remove(index);
   }
 
   public static com.teispace.teisync.proto.client.v1.CreateShareRequest parseFrom(
@@ -999,6 +1160,180 @@ public  final class CreateShareRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    @java.lang.Override
+    public java.util.List<com.teispace.teisync.proto.client.v1.ShareFile> getFilesList() {
+      return java.util.Collections.unmodifiableList(
+          instance.getFilesList());
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    @java.lang.Override
+    public int getFilesCount() {
+      return instance.getFilesCount();
+    }/**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.ShareFile getFiles(int index) {
+      return instance.getFiles(index);
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder setFiles(
+        int index, com.teispace.teisync.proto.client.v1.ShareFile value) {
+      copyOnWrite();
+      instance.setFiles(index, value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder setFiles(
+        int index, com.teispace.teisync.proto.client.v1.ShareFile.Builder builderForValue) {
+      copyOnWrite();
+      instance.setFiles(index,
+          builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder addFiles(com.teispace.teisync.proto.client.v1.ShareFile value) {
+      copyOnWrite();
+      instance.addFiles(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder addFiles(
+        int index, com.teispace.teisync.proto.client.v1.ShareFile value) {
+      copyOnWrite();
+      instance.addFiles(index, value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder addFiles(
+        com.teispace.teisync.proto.client.v1.ShareFile.Builder builderForValue) {
+      copyOnWrite();
+      instance.addFiles(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder addFiles(
+        int index, com.teispace.teisync.proto.client.v1.ShareFile.Builder builderForValue) {
+      copyOnWrite();
+      instance.addFiles(index,
+          builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder addAllFiles(
+        java.lang.Iterable<? extends com.teispace.teisync.proto.client.v1.ShareFile> values) {
+      copyOnWrite();
+      instance.addAllFiles(values);
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder clearFiles() {
+      copyOnWrite();
+      instance.clearFiles();
+      return this;
+    }
+    /**
+     * <pre>
+     * Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+     * sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+     * Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+     * </pre>
+     *
+     * <code>repeated .teisync.client.v1.ShareFile files = 9;</code>
+     */
+    public Builder removeFiles(int index) {
+      copyOnWrite();
+      instance.removeFiles(index);
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.CreateShareRequest)
   }
   @java.lang.Override
@@ -1023,10 +1358,12 @@ public  final class CreateShareRequest extends
             "maxOpens_",
             "pin_",
             "liveChannel_",
+            "files_",
+            com.teispace.teisync.proto.client.v1.ShareFile.class,
           };
           java.lang.String info =
-              "\u0000\b\u0000\u0000\u0001\b\b\u0000\u0000\u0000\u0001\n\u0002\u0208\u0003\u0208" +
-              "\u0004\n\u0005\u0003\u0006\u000b\u0007\u0208\b\u0208";
+              "\u0000\t\u0000\u0000\u0001\t\t\u0000\u0001\u0000\u0001\n\u0002\u0208\u0003\u0208" +
+              "\u0004\n\u0005\u0003\u0006\u000b\u0007\u0208\b\u0208\t\u001b";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

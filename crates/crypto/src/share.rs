@@ -29,6 +29,21 @@
 //! itself, and can't move a copy to another link, channel or device, or change its order. One key seals many copies
 //! with random nonces: a link lasts 30 days at most, far inside AES-GCM's bounds for random 96-bit nonces even at
 //! several messages a second from several devices.
+//!
+//! A link may carry files (a photo, papers). The device copies each one for the link, sealed under a key of its own
+//! ([`FileKey`]), in chunks a browser opens one at a time as they arrive:
+//!
+//! ```text
+//! file key   HKDF(secret, "teisync/v1/link/file")
+//! copy       0x01 ‖ chunk_0 ‖ … ‖ chunk_{n-1}       n = max(1, ⌈size / 64 KiB⌉)
+//! chunk_i    nonce (12) ‖ AES-256-GCM(file key, nonce, plain_i, aad_i)      plain_i 64 KiB, the last 0 to 64 KiB
+//! aad_i      "teisync/v1/link/file" ‖ id (16) ‖ blob (16) ‖ i (4, big-endian) ‖ last (1)
+//! ```
+//!
+//! `blob` is the copy's own random file id, which the link's sealed body names with the file's size. A chunk can't
+//! move to another link or file or place in the file, and a copy can't be cut short or run on (`last`). The copy is
+//! the link's own: its key opens nothing else, and the file's own key never leaves the device. A link seals at most
+//! a few million chunks under its file key, with random nonces, far inside AES-GCM's bounds.
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use hmac::{Hmac, Mac};
@@ -49,6 +64,13 @@ pub const SHARE_OVERHEAD: usize = 1 + NONCE_LEN + 16;
 
 /// What a sealed live copy adds to its plaintext: version, nonce and tag.
 pub const LIVE_OVERHEAD: usize = 1 + NONCE_LEN + 16;
+
+/// The plaintext bytes of each chunk of a link's file copy but the last ([`FileKey`]).
+pub const FILE_CHUNK: usize = 64 << 10;
+/// What each sealed chunk of a file copy adds: its nonce and tag.
+pub const FILE_CHUNK_OVERHEAD: usize = NONCE_LEN + 16;
+/// The label a file copy's chunks' associated data starts with.
+const FILE_LABEL: &[u8] = b"teisync/v1/link/file";
 
 /// A link's secret. Zeroised on drop; never printed.
 pub struct ShareSecret(Secret32);
@@ -122,6 +144,15 @@ impl ShareSecret {
             .map(LessSafeKey::new)
             .map_err(|_| CryptoError::Malformed("key"))?;
         Ok(LiveKey { id: self.id(), key })
+    }
+
+    /// The key this link's file copies are sealed with.
+    pub fn file_key(&self) -> Result<FileKey, CryptoError> {
+        let key = derive(self.0.expose(), "link/file", b"");
+        let key = UnboundKey::new(&AES_256_GCM, key.expose())
+            .map(LessSafeKey::new)
+            .map_err(|_| CryptoError::Malformed("key"))?;
+        Ok(FileKey { id: self.id(), key })
     }
 
     /// Opens a body sealed for this link. `Decrypt` for a wrong secret or any change.
@@ -209,6 +240,98 @@ impl LiveKey {
     }
 }
 
+/// The key a link's file copies are sealed with ([`ShareSecret::file_key`]). Never printed.
+pub struct FileKey {
+    id: [u8; 16],
+    key: LessSafeKey,
+}
+
+impl std::fmt::Debug for FileKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileKey(…)")
+    }
+}
+
+fn file_aad(id: &[u8; 16], blob: &[u8; 16], index: u32, last: bool) -> Vec<u8> {
+    [FILE_LABEL, id, blob, &index.to_be_bytes(), &[u8::from(last)]].concat()
+}
+
+impl FileKey {
+    /// How many chunks a file of `size` plaintext bytes has: at least one (an empty file has one empty chunk).
+    pub fn chunks(size: u64) -> u64 {
+        size.div_ceil(FILE_CHUNK as u64).max(1)
+    }
+
+    /// The bytes of the copy of a file of `size` plaintext bytes.
+    pub fn sealed_len(size: u64) -> u64 {
+        crate::share_proof::file_copy_len(size)
+    }
+
+    /// The version byte a copy starts with, before its chunks.
+    pub const VERSION: u8 = VERSION;
+
+    /// Seals chunk `index` of copy `blob` (`last` for its last chunk): [`FILE_CHUNK`] bytes but the last.
+    pub fn seal_chunk(&self, blob: &[u8; 16], index: u32, last: bool, plain: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if plain.len() > FILE_CHUNK || (!last && plain.len() != FILE_CHUNK) {
+            return Err(CryptoError::Malformed("file chunk size"));
+        }
+        let nonce = random::<NONCE_LEN>()?;
+        let mut sealed = Vec::with_capacity(FILE_CHUNK_OVERHEAD + plain.len());
+        sealed.extend_from_slice(&nonce);
+        let mut ct = plain.to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(file_aad(&self.id, blob, index, last)),
+                &mut ct,
+            )
+            .map_err(|_| CryptoError::Malformed("file chunk"))?;
+        sealed.extend_from_slice(&ct);
+        Ok(sealed)
+    }
+
+    /// Opens chunk `index` of copy `blob`. `Decrypt` for another link, file, place or end, or any change.
+    pub fn open_chunk(&self, blob: &[u8; 16], index: u32, last: bool, sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if sealed.len() < FILE_CHUNK_OVERHEAD || sealed.len() > FILE_CHUNK + FILE_CHUNK_OVERHEAD {
+            return Err(CryptoError::Malformed("file chunk"));
+        }
+        let (nonce, ct) = sealed.split_at(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| CryptoError::Malformed("nonce"))?;
+        let mut buf = ct.to_vec();
+        let aad = Aad::from(file_aad(&self.id, blob, index, last));
+        let plain = self.key.open_in_place(nonce, aad, &mut buf).map_err(|_| CryptoError::Decrypt)?;
+        Ok(plain.to_vec())
+    }
+
+    /// The whole copy of `plain` as copy `blob`, in memory (small files and tests; devices seal chunk by chunk).
+    pub fn seal(&self, blob: &[u8; 16], plain: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let n = Self::chunks(plain.len() as u64);
+        let mut out = Vec::with_capacity(usize::try_from(Self::sealed_len(plain.len() as u64)).unwrap_or(0));
+        out.push(VERSION);
+        for i in 0..n {
+            let at = usize::try_from(i).map_err(|_| CryptoError::Malformed("file size"))? * FILE_CHUNK;
+            let part = &plain[at.min(plain.len())..(at + FILE_CHUNK).min(plain.len())];
+            let index = u32::try_from(i).map_err(|_| CryptoError::Malformed("file size"))?;
+            out.extend(self.seal_chunk(blob, index, i + 1 == n, part)?);
+        }
+        Ok(out)
+    }
+
+    /// Opens the whole copy `blob` of a file of `size` bytes (as the link's body says), in memory.
+    pub fn open(&self, blob: &[u8; 16], size: u64, copy: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        if copy.len() as u64 != Self::sealed_len(size) || copy.first() != Some(&VERSION) {
+            return Err(CryptoError::Malformed("file copy"));
+        }
+        let n = Self::chunks(size);
+        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        for (i, chunk) in copy[1..].chunks(FILE_CHUNK + FILE_CHUNK_OVERHEAD).enumerate() {
+            let index = u32::try_from(i).map_err(|_| CryptoError::Malformed("file size"))?;
+            out.extend(self.open_chunk(blob, index, i as u64 + 1 == n, chunk)?);
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -272,6 +395,50 @@ mod tests {
         assert_eq!(hex(key.expose()), "38adb0a3adb1b54547420ddb8526fcbde9c2e78d119fbf84bfccc966e45e0ef2");
         let live = derive(s.expose(), "link/live", b"");
         assert_eq!(hex(live.expose()), "facc3cd953d9c70f48ba030ec65f3af1d8e28029a141e7f8c731131b33ef4cc3");
+        let file = derive(s.expose(), "link/file", b"");
+        assert_eq!(hex(file.expose()), "226daaccd80c41f305aaa61af749088f8f37c77807568132e02f34336a8bc881");
+    }
+
+    #[test]
+    fn a_file_copy_opens_only_whole_and_for_its_link_and_file() {
+        let s = ShareSecret::generate().unwrap();
+        let k = s.file_key().unwrap();
+        let blob = [7u8; 16];
+        for size in [0, 1, FILE_CHUNK - 1, FILE_CHUNK, FILE_CHUNK + 1, 3 * FILE_CHUNK + 5] {
+            let plain: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let copy = k.seal(&blob, &plain).unwrap();
+            assert_eq!(copy.len() as u64, FileKey::sealed_len(size as u64), "size {size}");
+            assert_eq!(k.open(&blob, size as u64, &copy).unwrap(), plain, "size {size}");
+            assert!(k.open(&[8; 16], size as u64, &copy).is_err(), "another file");
+            assert!(s.file_key().unwrap().open(&blob, size as u64, &copy).is_ok(), "the secret is enough");
+            assert!(ShareSecret::generate().unwrap().file_key().unwrap().open(&blob, size as u64, &copy).is_err());
+        }
+        assert_eq!(
+            (FileKey::chunks(0), FileKey::chunks(FILE_CHUNK as u64), FileKey::chunks(1 + FILE_CHUNK as u64)),
+            (1, 1, 2)
+        );
+
+        let plain = vec![5u8; 2 * FILE_CHUNK + 10];
+        let copy = k.seal(&blob, &plain).unwrap();
+        let full = FILE_CHUNK + FILE_CHUNK_OVERHEAD;
+        let (version, chunks) = copy.split_at(1);
+        let (first, second) = (&chunks[..full], &chunks[full..2 * full]);
+        // Cut short at a chunk's end: the new last chunk was sealed as not last.
+        let cut = [version, first, second].concat();
+        assert!(k.open(&blob, 2 * FILE_CHUNK as u64, &cut).is_err(), "cut short");
+        // Chunks swapped: each is bound to its place.
+        let swapped = [version, second, first, &chunks[2 * full..]].concat();
+        assert!(k.open(&blob, plain.len() as u64, &swapped).is_err(), "reordered");
+        for i in [0, 1, 13, full, copy.len() - 1] {
+            let mut bad = copy.clone();
+            bad[i] ^= 1;
+            assert!(k.open(&blob, plain.len() as u64, &bad).is_err(), "byte {i} changed");
+        }
+        assert!(k.seal_chunk(&blob, 0, false, &[1; 10]).is_err(), "only the last chunk is short");
+        assert!(k.open_chunk(&blob, 0, true, &[0; 5]).is_err());
+        let live = s.live_key().unwrap();
+        assert!(live.open("x", DeviceId::new_random(), 0, first).is_err(), "the live key doesn't open it");
+        assert!(format!("{k:?}").contains('…'), "never printed");
     }
 
     #[test]

@@ -34,11 +34,11 @@ use teisync_storage::{
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
     RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids,
-    plan_commit, plan_kv, reindex_plan, storage_size,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareFileAttach, ShareGate, ShareLink, ShareOpen, SnapshotPage,
+    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite,
+    StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
+    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error,
+    outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -78,6 +78,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0033_space_authors.sql"),
     include_str!("migrations/0034_blob_retention.sql"),
     include_str!("migrations/0035_record_search.sql"),
+    include_str!("migrations/0036_share_files.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -188,7 +189,7 @@ where
 }
 
 /// A `blobs` row: space, size, account, released, expires.
-type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>, Option<i64>);
+type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>, Option<i64>, Option<Vec<u8>>);
 
 /// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
@@ -1271,14 +1272,14 @@ impl SyncStore for MyStore {
         let mut c = self.conn().await?;
         let rows: Vec<HolderRow> = c
             .exec(
-                "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
+                "SELECT space_id, size, account_id, released_ms, expires_ms, share_link FROM blobs
                  WHERE tenant_id = ? AND blob_id = ? ORDER BY space_id",
                 (b(t.as_bytes()), b(&blob)),
             )
             .await
             .my()?;
         rows.into_iter()
-            .map(|(s, size, a, released_ms, expires_ms)| {
+            .map(|(s, size, a, released_ms, expires_ms, link)| {
                 Ok(BlobHolder {
                     space: SpaceId::from_slice(&s).ok_or_else(|| corrupt("space id"))?,
                     #[allow(clippy::cast_sign_loss)]
@@ -1286,6 +1287,9 @@ impl SyncStore for MyStore {
                     account: a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()?,
                     released_ms,
                     expires_ms,
+                    share_link: link
+                        .map(|l| <[u8; 16]>::try_from(&l[..]).map_err(|_| corrupt("share link")))
+                        .transpose()?,
                 })
             })
             .collect()
@@ -2171,8 +2175,8 @@ impl SyncStore for MyStore {
             tx.exec_drop(
                 "INSERT IGNORE INTO share_links
                    (tenant_id, link_id, space_id, account_id, created_ms, expires_ms, max_opens, opens, pin_check,
-                    pin_failures, body, live_channel, live_proof)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    pin_failures, body, live_channel, live_proof, open_proof)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 vec![
                     tb,
                     b(&l.id),
@@ -2187,6 +2191,7 @@ impl SyncStore for MyStore {
                     Value::Bytes(body),
                     l.live_channel_column().map_or(Value::NULL, Value::from),
                     opt_b(l.live_proof_column()),
+                    opt_b(l.open_proof_column()),
                 ],
             )
             .await
@@ -2304,16 +2309,105 @@ impl SyncStore for MyStore {
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
         retried("share_delete", || async {
-            let mut c = self.conn().await?;
-            c.exec_drop(
-                "DELETE FROM share_links WHERE tenant_id = ? AND space_id = ? AND link_id = ?",
-                (b(t.as_bytes()), b(s.as_bytes()), b(&id)),
+            let mut tx = self.write_tx().await?;
+            let key = (b(t.as_bytes()), b(s.as_bytes()), b(&id));
+            tx.exec_drop("DELETE FROM share_links WHERE tenant_id = ? AND space_id = ? AND link_id = ?", key.clone())
+                .await
+                .my()?;
+            let deleted = tx.affected_rows() == 1;
+            // The link's file copies go with it: their holds now, their objects at the next collection.
+            let copies: Vec<Vec<u8>> = tx
+                .exec(
+                    "SELECT blob_id FROM blobs WHERE tenant_id = ? AND space_id = ? AND share_link = ? FOR UPDATE",
+                    key.clone(),
+                )
+                .await
+                .my()?;
+            tx.exec_drop("DELETE FROM blobs WHERE tenant_id = ? AND space_id = ? AND share_link = ?", key).await.my()?;
+            // Due at once, whatever was set: nothing else uploads or holds a link's copy.
+            for blob in copies {
+                tx.exec_drop(
+                    "INSERT INTO blob_gc (tenant_id, blob_id, due_ms) VALUES (?, ?, 0) ON DUPLICATE KEY UPDATE due_ms = 0",
+                    (b(t.as_bytes()), b(&blob)),
+                )
+                .await
+                .my()?;
+            }
+            tx.commit().await.my()?;
+            Ok(deleted)
+        })
+        .await
+    }
+
+    async fn share_file_attach(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        link: [u8; 16],
+        blob: [u8; 16],
+        size: u64,
+        a: AccountId,
+        now_ms: i64,
+        expires_ms: Option<i64>,
+    ) -> Result<ShareFileAttach, StoreError> {
+        retried("share_file_attach", || async {
+            let mut tx = self.write_tx().await?;
+            let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
+            // The link's row stays locked until the hold is in: a revoke waits, then takes the hold with it.
+            let lapses: Option<i64> = tx
+                .exec_first(
+                    "SELECT expires_ms FROM share_links
+                     WHERE tenant_id = ? AND link_id = ? AND space_id = ? AND expires_ms > ? LOCK IN SHARE MODE",
+                    (tb.clone(), b(&link), sb.clone(), int(now_ms)),
+                )
+                .await
+                .my()?;
+            let Some(lapses) = lapses else { return Ok(ShareFileAttach::NoLink) };
+            let holds: Vec<(Vec<u8>, Option<Vec<u8>>)> = tx
+                .exec(
+                    "SELECT space_id, share_link FROM blobs WHERE tenant_id = ? AND blob_id = ? FOR UPDATE",
+                    (tb.clone(), b(&blob)),
+                )
+                .await
+                .my()?;
+            if !holds.is_empty() {
+                let ours = holds.iter().all(|(sp, l)| sp[..] == s.as_bytes()[..] && l.as_deref() == Some(&link[..]));
+                return Ok(if ours { ShareFileAttach::Attached } else { ShareFileAttach::Taken });
+            }
+            let until = expires_ms.map_or(lapses, |at| at.min(lapses));
+            // A racing attach of the same copy inserts the same row: then this one adds nothing.
+            tx.exec_drop(
+                "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms, share_link)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
+                (tb, b(&blob), sb, u(size), int(now_ms), b(a.as_bytes()), int(until), b(&link)),
             )
             .await
             .my()?;
-            Ok(c.affected_rows() == 1)
+            gc_schedule(&mut tx, t, blob, until).await?;
+            tx.commit().await.my()?;
+            Ok(ShareFileAttach::Attached)
         })
         .await
+    }
+
+    async fn share_files(&self, t: TenantId, link: [u8; 16], now_ms: i64) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<(Vec<u8>, i64)> = c
+            .exec(
+                "SELECT blob_id, size FROM blobs
+                 WHERE tenant_id = ? AND share_link = ? AND released_ms IS NULL
+                   AND (expires_ms IS NULL OR expires_ms > ?) ORDER BY blob_id",
+                (b(t.as_bytes()), b(&link), int(now_ms)),
+            )
+            .await
+            .my()?;
+        rows.into_iter()
+            .map(|(blob, size)| {
+                #[allow(clippy::cast_sign_loss)]
+                let size = size as u64;
+                Ok((<[u8; 16]>::try_from(&blob[..]).map_err(|_| corrupt("blob id"))?, size))
+            })
+            .collect()
     }
 
     async fn link_create(

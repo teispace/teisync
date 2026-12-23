@@ -63,8 +63,13 @@ async fn an_admin_shares_and_anyone_with_the_link_reads() {
         body: secret_words.as_bytes().to_vec(),
     };
     let day = Duration::from_secs(24 * 3600);
-    let opts =
-        |max_opens, pin: Option<&str>| ShareOptions { ttl: day, max_opens, pin: pin.map(str::to_owned), live: None };
+    let opts = |max_opens, pin: Option<&str>| ShareOptions {
+        ttl: day,
+        max_opens,
+        pin: pin.map(str::to_owned),
+        live: None,
+        files: vec![],
+    };
 
     // Refused on the device before anything is sent.
     let short = ShareOptions { ttl: Duration::from_secs(1), ..opts(None, None) };

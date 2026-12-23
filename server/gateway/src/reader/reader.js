@@ -11,6 +11,12 @@
 //   live key  = HKDF-SHA256(secret, info "teisync/v1/link/live")
 //   copy      = 0x01 ‖ nonce (12) ‖ AES-256-GCM(live key, nonce, {"v": 1, "at_ms", "value"},
 //               aad "teisync/v1/link/live" ‖ id ‖ channel ‖ 0 ‖ device (16) ‖ seq (8, big-endian))
+//
+// A link with files (its payload lists them: blob, type, name, size, variants) fetches each copy with the proof:
+//   file key  = HKDF-SHA256(secret, info "teisync/v1/link/file")
+//   copy      = 0x01 ‖ chunk_0 ‖ … ‖ chunk_{n-1}                       n = max(1, ⌈size / 64 KiB⌉)
+//   chunk_i   = nonce (12) ‖ AES-256-GCM(file key, nonce, 64 KiB (the last 0 to 64 KiB),
+//               aad "teisync/v1/link/file" ‖ id ‖ blob (16) ‖ i (4, big-endian) ‖ last (1))
 "use strict";
 
 const enc = new TextEncoder();
@@ -68,7 +74,20 @@ async function openBody(subtle, secret, idHex, sealed) {
   const v = JSON.parse(new TextDecoder().decode(plain));
   if (v.v !== 1 || typeof v.type !== "string" || typeof v.body !== "string") throw new Error("Unknown link content.");
   const live = v.live && typeof v.live.channel === "string" ? v.live.channel : null;
-  return { type: v.type, title: v.title || "", createdMs: v.created_ms || 0, body: unb64(v.body), live, sealed };
+  const files = Array.isArray(v.files) ? v.files.map(fileEntry).filter(Boolean) : [];
+  return { type: v.type, title: v.title || "", createdMs: v.created_ms || 0, body: unb64(v.body), live, files, sealed };
+}
+
+/** One file the payload lists, checked, with its variants; null when it isn't one. */
+function fileEntry(f) {
+  if (!f || typeof f.blob !== "string" || !/^[0-9a-f]{32}$/.test(f.blob)) return null;
+  if (!Number.isSafeInteger(f.size) || f.size < 0 || typeof f.type !== "string") return null;
+  const variants = {};
+  for (const [name, v] of Object.entries(f.variants && typeof f.variants === "object" ? f.variants : {})) {
+    const e = fileEntry(v);
+    if (e) variants[name] = e;
+  }
+  return { blob: f.blob, type: f.type, name: typeof f.name === "string" ? f.name : "", size: f.size, variants };
 }
 
 /** Opens `href` against its server: status, then one counted open. `askPin` is called when the link needs one. */
@@ -119,6 +138,90 @@ async function openCopy(subtle, key, idHex, channel, m) {
   }
 }
 
+/** The proof of an open the server asks for the live part and the files: SHA-256 of the label, the id and the body. */
+async function openProof(subtle, idHex, sealed) {
+  const parts = new Uint8Array([...enc.encode("teisync/v1/link/live"), ...unhex(idHex), ...sealed]);
+  return new Uint8Array(await subtle.digest("SHA-256", parts));
+}
+
+const FILE_CHUNK = 64 * 1024;
+const SEALED_CHUNK = FILE_CHUNK + 12 + 16;
+
+/**
+ * Fetches and opens one file `f` (an entry of `c.files`, or one of its variants) of a link `readLink` opened (`c`),
+ * chunk by chunk as the bytes arrive. Resolves with a Blob of `f.type`'s bytes typed `application/octet-stream`;
+ * throws when the file is no longer shared (revoked, lapsed) or any byte was changed, moved or cut.
+ */
+async function fetchFile(href, c, f, fetchFn = fetch, subtle = crypto.subtle) {
+  const link = parseLink(href);
+  const proof = hex(await openProof(subtle, link.id, c.sealed));
+  const key = await subtle.importKey("raw", await derive(subtle, link.secret, "link/file"), "AES-GCM", false, ["decrypt"]);
+  const url = `${link.base}/v1/shares/${link.tenant}/${link.id}/files/${f.blob}`;
+  let r;
+  for (let tries = 0; ; tries++) {
+    r = await fetchFn(url, { method: "POST", body: JSON.stringify({ proof }), cache: "no-store", referrerPolicy: "no-referrer" });
+    if (r.status !== 429 || tries >= 5) break;
+    const wait = Number(r.headers.get("retry-after")) || 1;
+    await new Promise((done) => setTimeout(done, Math.min(wait, 30) * 1000));
+  }
+  if (r.status === 404) throw new Error("This file is no longer shared.");
+  if (!r.ok || !r.body) throw new Error(`The server answered ${r.status}. Try again later.`);
+  const damaged = () => new Error("This file is damaged.");
+  const n = Math.max(1, Math.ceil(f.size / FILE_CHUNK));
+  const lastLen = f.size - (n - 1) * FILE_CHUNK + 12 + 16;
+  const prefix = new Uint8Array([...enc.encode("teisync/v1/link/file"), ...unhex(link.id), ...unhex(f.blob)]);
+  const open = async (sealed, i, last) => {
+    const aad = new Uint8Array(prefix.length + 5);
+    aad.set(prefix);
+    new DataView(aad.buffer).setUint32(prefix.length, i);
+    aad[prefix.length + 4] = last ? 1 : 0;
+    try {
+      return new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: sealed.slice(0, 12), additionalData: aad }, key, sealed.slice(12)));
+    } catch {
+      throw damaged();
+    }
+  };
+  // The bytes not yet opened, as the pieces they came in.
+  const pending = [];
+  let have = 0;
+  const take = (len) => {
+    const out = new Uint8Array(len);
+    let at = 0;
+    while (at < len) {
+      const p = pending[0];
+      const k = Math.min(p.length, len - at);
+      out.set(p.subarray(0, k), at);
+      at += k;
+      if (k === p.length) pending.shift();
+      else pending[0] = p.subarray(k);
+    }
+    have -= len;
+    return out;
+  };
+  const parts = [];
+  const reader = r.body.getReader();
+  let started = false;
+  let i = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value && value.length) {
+      pending.push(value);
+      have += value.length;
+    }
+    if (!started && have >= 1) {
+      if (take(1)[0] !== 1) throw damaged();
+      started = true;
+    }
+    // Every chunk but the last is whole; the last is known by its length once the bytes end.
+    while (started && i < n - 1 && have >= SEALED_CHUNK) parts.push(await open(take(SEALED_CHUNK), i++, false));
+    if (started && i >= n - 1 && have > lastLen) throw damaged();
+    if (done) break;
+  }
+  if (!started || i !== n - 1 || have !== lastLen) throw damaged();
+  parts.push(await open(take(lastLen), i, true));
+  return new Blob(parts, { type: "application/octet-stream" });
+}
+
 /**
  * Follows the live part of a link `readLink` opened (`c`, with its `sealed` body and `live` channel). Calls
  * `onEvent` with `{type: "message", device, account, atMs, ttlMs, value}` for each copy that opens and is newer than
@@ -127,8 +230,7 @@ async function openCopy(subtle, key, idHex, channel, m) {
  */
 async function followLive(href, c, onEvent, fetchFn = fetch, subtle = crypto.subtle) {
   const link = parseLink(href);
-  const id = unhex(link.id);
-  const proof = new Uint8Array(await subtle.digest("SHA-256", new Uint8Array([...enc.encode("teisync/v1/link/live"), ...id, ...c.sealed])));
+  const proof = await openProof(subtle, link.id, c.sealed);
   const key = await subtle.importKey("raw", await derive(subtle, link.secret, "link/live"), "AES-GCM", false, ["decrypt"]);
   const api = `${link.base}/v1/shares/${link.tenant}/${link.id}/live`;
   const r = await fetchFn(api, { method: "POST", body: JSON.stringify({ proof: hex(proof) }), cache: "no-store", referrerPolicy: "no-referrer" });
@@ -172,7 +274,7 @@ async function followLive(href, c, onEvent, fetchFn = fetch, subtle = crypto.sub
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { parseLink, linkId, pinCheck, openBody, readLink, followLive, derive };
+  module.exports = { parseLink, linkId, pinCheck, openBody, readLink, followLive, fetchFile, derive };
 }
 
 // The page: reads the link it was opened with, asks for the PIN when needed, and shows the content. Everything is
@@ -287,6 +389,61 @@ if (typeof document !== "undefined") {
     follow();
   };
 
+  // The files: an image shows (its first image variant when it has one, a thumbnail say, else the image itself up
+  // to 20 MiB), and each file downloads on request. Fetched only after the link opened, with its proof.
+  const MAX_SHOWN = 20 * 1024 * 1024;
+  const showFiles = (href, c) => {
+    $("files").hidden = false;
+    const list = $("file-list");
+    // Images load one after another, within the link's rate.
+    let queue = Promise.resolve();
+    for (const f of c.files) {
+      const item = document.createElement("li");
+      const name = (f.name || "file").replace(/[^\w .-]/g, "_");
+      const shown = [...Object.values(f.variants), f].find(
+        (v) => SHOWN_IMAGES.includes(v.type) && (v !== f || f.size <= MAX_SHOWN),
+      );
+      if (shown) {
+        const img = document.createElement("img");
+        img.alt = name;
+        item.append(img);
+        queue = queue.then(() =>
+          fetchFile(href, c, shown)
+            .then((b) => {
+              img.src = URL.createObjectURL(new Blob([b], { type: shown.type }));
+            })
+            .catch((e) => {
+              img.replaceWith(Object.assign(document.createElement("p"), { textContent: e.message }));
+            }),
+        );
+      }
+      const button = document.createElement("button");
+      const kb = Math.max(1, Math.round(f.size / 1024));
+      const label = `Download ${name} (${kb < 1024 ? kb + " KB" : (kb / 1024).toFixed(1) + " MB"})`;
+      button.textContent = label;
+      button.onclick = () => {
+        button.disabled = true;
+        button.textContent = "Downloading…";
+        fetchFile(href, c, f)
+          .then((b) => {
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(b);
+            a.download = name;
+            a.click();
+            button.textContent = label;
+          })
+          .catch((e) => {
+            button.textContent = `${e.message} ${label}`;
+          })
+          .finally(() => {
+            button.disabled = false;
+          });
+      };
+      item.append(button);
+      list.append(item);
+    }
+  };
+
   // The secret goes no further than this page: once the link opened, drop it from the address bar and history.
   // Until then it stays, so a reload can try again after a passing failure. A live part keeps what it needs (the
   // secret and the opened body) in memory only.
@@ -295,6 +452,7 @@ if (typeof document !== "undefined") {
     .then((c) => {
       history.replaceState(null, "", location.pathname);
       show(c);
+      if (c.files.length) showFiles(href, c);
       if (c.live) showLive(href, c);
     })
     .catch((e) => say(e instanceof Error && e.message && !(e instanceof DOMException) ? e.message : "This link can't be opened."));

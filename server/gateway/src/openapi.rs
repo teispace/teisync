@@ -40,6 +40,7 @@ pub fn parts() -> Vec<utoipa::openapi::OpenApi> {
         <crate::records::Doc as OpenApi>::openapi(),
         <crate::scheduled::Doc as OpenApi>::openapi(),
         <crate::sessions::Doc as OpenApi>::openapi(),
+        <crate::share_files::Doc as OpenApi>::openapi(),
         <crate::share_live::Doc as OpenApi>::openapi(),
         <crate::shares::Doc as OpenApi>::openapi(),
         <crate::support::Doc as OpenApi>::openapi(),

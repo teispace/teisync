@@ -58,6 +58,7 @@ async fn the_reader_page_opens_a_link_in_the_browser() {
         max_opens: None,
         pin: pin.map(Into::into),
         live: None,
+        files: vec![],
     };
     let plain = c.create_share(space, &content, &opts(None)).await.unwrap();
     let pinned = c.create_share(space, &content, &opts(Some("4821"))).await.unwrap();
