@@ -126,6 +126,15 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
 | kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
 
+**Merge groups** (fields that change together: lat/lon, an amount and its currency, a birth date, time and place):
+fields of a table collection that name one `merge_group` (lww or ref fields, not files or franking commitments, read
+by the same members, in the same `access` group; at least two) merge as one write. The device store writes a group
+whole: a transaction that writes part of it also writes the rest, with the values the device shows (null for one never
+written; in the create when it creates the record), so every field of the group carries the change's one stamp and the
+group's newest write wins for all of them. Concurrent edits never mix halves of two writes. A device that didn't hold
+the record, and a backend's ops request, write the whole group or are refused. This adds no kind, op or encoding: each field still merges `lww` by itself, so devices and
+servers on older schemas converge with newer ones, and every existing kind's behaviour and bytes are unchanged.
+
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
 instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5),
@@ -236,6 +245,8 @@ file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"]
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
+lat      = { tag = 12, type = "f64", merge_group = "place" }  # fields that change together merge as one write (§4.2)
+lon      = { tag = 13, type = "f64", merge_group = "place" }
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 # fts = ["title", "tags"] at the collection's top level: text fields devices index for full-text search (§14.2 B6)
@@ -2852,3 +2863,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
+| 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
