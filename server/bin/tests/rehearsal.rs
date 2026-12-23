@@ -51,6 +51,12 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is set by .github/workflows/rehearsal.yml"))
 }
 
+/// The admin token, from the `.env` the runbook made (never from the job's environment, which its log shows).
+fn admin_token() -> String {
+    let dotenv = std::fs::read_to_string(env("TEISYNC_REHEARSAL_ENV_FILE")).unwrap();
+    dotenv.lines().find_map(|l| l.strip_prefix("TEISYNC_ADMIN_TOKEN=")).unwrap().to_owned()
+}
+
 fn now_ms() -> u64 {
     u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
 }
@@ -119,7 +125,7 @@ impl Rehearsal {
             tls,
             issuer: env("TEISYNC_REHEARSAL_ISSUER"),
             key,
-            admin: env("TEISYNC_REHEARSAL_ADMIN"),
+            admin: admin_token(),
             fakes: env("TEISYNC_REHEARSAL_FAKES"),
             dir,
             report: PathBuf::from(env("TEISYNC_REHEARSAL_REPORT")),
@@ -402,7 +408,9 @@ impl Rehearsal {
     }
 
     /// After the restore: what the server kept, what the devices hold, what they push again, and whether writes made
-    /// after the restore reach the other device, live and after being offline.
+    /// after the restore reach the server and the other device, live and after being offline. Each finding goes to
+    /// the report as it is made; only what a restore must give (everything up to its target, devices that reconnect)
+    /// fails the phase.
     async fn after_restore(&self) {
         let (mut state, space) = self.state();
         let batch = |name: &str| -> Vec<String> {
@@ -411,16 +419,15 @@ impl Rehearsal {
         let (seed, kept, lost, offline) = (batch("seed"), batch("kept"), batch("lost"), batch("offline"));
         let count =
             |held: &BTreeMap<String, bool>, ids: &[String]| ids.iter().filter(|id| held.contains_key(*id)).count();
-        let mut out = String::from("\n### After the restore\n\n");
+        self.note("\n### After the restore\n");
 
         let restored = self.server_records(space).await;
         let before = [&seed, &kept, &lost, &offline].map(|ids| count(&restored, ids));
-        let _ = writeln!(
-            out,
+        self.note(&format!(
             "- The server after the restore, before any device connects: `seed` {}/10, `kept` {}/10, `lost` {}/10, \
              `offline` {}/10.",
             before[0], before[1], before[2], before[3]
-        );
+        ));
         assert_eq!(before[..2], [10, 10], "the restore kept everything up to its target");
 
         let t = Instant::now();
@@ -428,8 +435,7 @@ impl Rehearsal {
         let b = self.device("bo", state["bo"].as_str().unwrap(), None);
         live(&a, "Ann").await;
         live(&b, "Bo").await;
-        let _ =
-            writeln!(out, "- Both devices reconnected and went live {:.1} s after opening.", t.elapsed().as_secs_f64());
+        self.note(&format!("- Both devices reconnect and go live {:.1} s after opening.", t.elapsed().as_secs_f64()));
 
         let local = |c: &Client, ids: &[String]| {
             ids.iter()
@@ -438,69 +444,105 @@ impl Rehearsal {
         };
         let all: Vec<String> = [&seed, &kept, &lost, &offline].into_iter().flatten().cloned().collect();
         let (ha, hb) = (local(&a, &all), local(&b, &all));
-        let _ = writeln!(out, "- Ann's device holds {ha}/40 of the notes, Bo's {hb}/40 (their local copies stay).");
+        self.note(&format!("- Ann's device holds {ha}/40 of the notes, Bo's {hb}/40."));
 
         // The outboxes: notes written while the server was down go up on reconnect. What the server accepted and
         // then lost to the restore is no longer in an outbox.
         tokio::time::sleep(Duration::from_secs(15)).await;
         let later = self.server_records(space).await;
         let (l2, o2) = (count(&later, &lost), count(&later, &offline));
-        let _ = writeln!(
-            out,
-            "- 15 s later the server holds `offline` {o2}/10 (pushed from the outboxes on reconnect) and `lost` {l2}/10 \
-             (accepted before the restore, after its target: {}).",
-            if l2 == 10 {
-                "pushed again"
-            } else if l2 == 0 {
-                "not pushed again"
-            } else {
-                "partly pushed again"
-            }
-        );
+        let again = match l2 {
+            10 => "pushed again",
+            0 => "not pushed again",
+            _ => "partly pushed again",
+        };
+        self.note(&format!(
+            "- 15 s later the server holds `offline` {o2}/10 (written while it was down, in the outboxes) and `lost` \
+             {l2}/10 (accepted before the restore, after its target: {again})."
+        ));
 
-        // New writes after the restore, while both are live.
-        let (live_note, _) =
-            a.write(space, |w| w.create("note", [("body", "after the restore, live".into())])).unwrap();
-        let live_ok = sees(&b, space, live_note, "after the restore, live").await;
-        let _ = writeln!(out, "- A note Ann writes after the restore reaches Bo live: {}.", yes(live_ok));
+        // A write after the restore, while both are live.
+        let (note, _) = a.write(space, |w| w.create("note", [("body", "after the restore, live".into())])).unwrap();
+        let (taken, took) = self.server_takes(space, &[note]).await;
+        let live_seen = sees(&b, space, note, "after the restore, live").await;
+        self.note(&format!(
+            "- A note Ann writes after the restore: the server takes it: {}{}; Bo sees it live: {}.",
+            yes(taken == 1),
+            if taken == 1 { format!(" ({:.1} s)", took.as_secs_f64()) } else { String::new() },
+            yes(live_seen)
+        ));
 
-        // And while Bo is offline: Bo comes back and pulls from where its cursor was.
+        // Writes while Bo is offline: Bo comes back and pulls from where its cursor was.
         b.stop();
         drop(b);
-        let mut offline_notes = Vec::new();
+        let mut away = Vec::new();
         for i in 0..3 {
             let (id, _) =
                 a.write(space, |w| w.create("note", [("body", format!("while Bo is away {i}").into())])).unwrap();
-            offline_notes.push(id);
+            away.push(id);
         }
-        let t = Instant::now();
-        loop {
-            let held = self.server_records(space).await;
-            if offline_notes.iter().all(|id| held.contains_key(&id.to_string())) {
-                break;
-            }
-            assert!(t.elapsed() < Duration::from_secs(60), "the server took Ann's notes");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+        let (taken_away, _) = self.server_takes(space, &away).await;
         let b = self.device("bo", state["bo"].as_str().unwrap(), None);
         live(&b, "Bo").await;
         let mut caught_up = 0;
-        for (i, id) in offline_notes.iter().enumerate() {
+        for (i, id) in away.iter().enumerate() {
             if sees(&b, space, *id, &format!("while Bo is away {i}")).await {
                 caught_up += 1;
             }
         }
-        let _ = writeln!(
-            out,
-            "- Ann writes 3 notes while Bo is offline; Bo reconnects and has {caught_up}/3 of them within {} s.",
+        self.note(&format!(
+            "- Ann writes 3 notes while Bo is offline: the server takes {taken_away}/3; Bo reconnects and has \
+             {caught_up}/3 within {} s.",
             LIVE.as_secs()
-        );
+        ));
+
+        // What the sync inspector says about each device (its checks that aren't ok).
+        for who in ["ann", "bo"] {
+            self.inspect(who, state[who].as_str().unwrap()).await;
+        }
         a.stop();
         b.stop();
-        state["observed"] = json!({ "lost_pushed_again": l2, "offline_pushed": o2, "live_after_restore": live_ok,
-            "caught_up_after_offline": caught_up });
+        state["observed"] = json!({ "lost": l2, "offline": o2, "live_taken": taken, "live_seen": live_seen,
+            "away_taken": taken_away, "caught_up": caught_up });
         self.save(&state);
-        self.note(&out);
+    }
+
+    /// How many of `ids` the server holds within 30 s, and when the last arrived.
+    async fn server_takes(&self, space: SpaceId, ids: &[RecordId]) -> (usize, Duration) {
+        let t = Instant::now();
+        loop {
+            let held = self.server_records(space).await;
+            let n = ids.iter().filter(|id| held.contains_key(&id.to_string())).count();
+            if n == ids.len() || t.elapsed() > Duration::from_secs(30) {
+                return (n, t.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The sync inspector's checks for `sub`'s devices that aren't `ok`, into the report.
+    async fn inspect(&self, who: &str, sub: &str) {
+        let (status, found) =
+            self.admin(reqwest::Method::GET, &format!("/v1/admin/inspect?tenant={TENANT}&subject={sub}"), None).await;
+        if status != 200 {
+            self.note(&format!("- The inspector on {who}: {status} {found}"));
+            return;
+        }
+        for d in found["devices"].as_array().into_iter().flatten() {
+            let checks: Vec<String> = d["checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| c["status"] != "ok")
+                .map(|c| {
+                    let detail = c["detail"].to_string();
+                    let detail: String = detail.chars().take(240).collect();
+                    format!("{} {} ({}): {detail}", c["step"], c["status"], c["cause"])
+                })
+                .collect();
+            let all_ok = if checks.is_empty() { "every check ok".to_owned() } else { checks.join("; ") };
+            self.note(&format!("- The inspector on {who}'s device {}: {all_ok}", d["device"]));
+        }
     }
 }
 

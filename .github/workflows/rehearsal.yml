@@ -81,6 +81,8 @@ jobs:
             echo "TEISYNC_REHEARSAL_CA=$PWD/deploy/caddy-root.crt"
             echo "TEISYNC_REHEARSAL_DIR=$t/devices"
             echo "TEISYNC_REHEARSAL_REPORT=$t/report.md"
+            # The devices read the admin token from here, so no step's log shows it.
+            echo "TEISYNC_REHEARSAL_ENV_FILE=$PWD/deploy/.env"
           } >> "$GITHUB_ENV"
           echo "## Production rehearsal" > "$t/report.md"
 
@@ -111,10 +113,7 @@ jobs:
         run: |
           docker run -d --name teisync-fakes --network teisync_default -p 127.0.0.1:8099:8000 \
             -v "$PWD/.github/rehearsal/fakes.py:/fakes.py:ro" python:3.13-alpine python -u /fakes.py
-          for _ in $(seq 30); do curl -fsS "$TEISYNC_REHEARSAL_FAKES/seen" && break; sleep 1; done
-          token="$(sed -n 's/^TEISYNC_ADMIN_TOKEN=//p' deploy/.env)"
-          echo "::add-mask::$token"
-          echo "TEISYNC_REHEARSAL_ADMIN=$token" >> "$GITHUB_ENV"
+          for _ in $(seq 30); do curl -fsS "$TEISYNC_REHEARSAL_FAKES/seen" && echo && break; sleep 1; done
 
       - name: The devices are built
         run: |
