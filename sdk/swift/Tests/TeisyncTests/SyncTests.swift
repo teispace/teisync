@@ -103,7 +103,6 @@ final class SyncTests: XCTestCase {
                 schema: syncSchema, token: token, serverURL: "ws://\(s.addr)/v1/sync", apiURL: "http://\(s.addr)",
                 files: FilesConfig(directory: dir.appendingPathComponent(name).path))
         }
-        // Never started: the client's own worker moves nothing, so every byte goes through the session.
         let (phone, tablet) = (try open("phone"), try open("tablet"))
         defer {
             phone.close()
@@ -112,6 +111,15 @@ final class SyncTests: XCTestCase {
         let tenant = withUnsafeBytes(of: s.tenant.uuid) { Data($0) }
         let account = try await phone.accountID(tenant: tenant, issuer: s.issuer, subject: subject)
         let space = try await phone.personalSpace(tenant: tenant, account: account)
+        // The server makes the personal space on the first sync. The phone's own worker sees no network, so every
+        // byte goes through the session (which ignores those conditions).
+        try await phone.setTransferConditions(online: false, metered: false, lowPower: false)
+        try await phone.start()
+        try await tablet.start()
+        let ride = try await phone.write(space: space, [.create("ride", ["name": .text("Coast")])]).created[0]
+        try await eventually("the space exists on the server") {
+            try await tablet.get(space: space, collection: "ride", id: ride) != nil
+        }
 
         let reports = Reports()
         let phoneTransfers = BackgroundTransfers(
@@ -121,7 +129,8 @@ final class SyncTests: XCTestCase {
         let photo = Data((0..<9_000_000).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 7) })
         let value = try await phone.attach(space: space, photo, mediaType: "image/jpeg", name: "ride.jpg")
         let started = try await phoneTransfers.handOffUploads()
-        XCTAssertEqual(started, 4)
+        let state = try await phone.uploadState(value)
+        XCTAssertEqual(started, 4, "\(String(describing: state))")
         try await eventually("the session uploads the photo and the engine commits it") {
             try await phone.uploadState(value)?.phase == .done
         }
