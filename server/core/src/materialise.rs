@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use teisync_foundation::{ErrorKind, FieldTag, Points, Stamp};
+use teisync_foundation::{ErrorKind, FieldTag, Points, Stamp, Value};
 use teisync_merge::{ChangeSet, Counted, Op, Record};
-use teisync_schema::{CollectionKind, Schema, Stream};
-use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
+use teisync_schema::{CollectionKind, Schema, Stream, search};
+use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SearchUpsert, SpaceWrite};
 
 use crate::CoreError;
 
@@ -77,19 +77,31 @@ pub(crate) fn record_op(op: &Op) -> Option<RecordKey> {
     op.record().map(|rec| RecordKey { coll: op.collection(), rec })
 }
 
+/// What a commit writes besides its changes: the records it touched, their bucket moves and their search terms.
+#[derive(Default)]
+pub(crate) struct Folded {
+    /// The touched records, merged.
+    pub(crate) records: Vec<RecordUpsert>,
+    /// How they move between buckets.
+    pub(crate) buckets: Vec<BucketUpsert>,
+    /// Their search terms, in collections the server indexes.
+    pub(crate) search: Vec<SearchUpsert>,
+}
+
 /// Folds the accepted changes' record ops into the stored records, in log order, and works out how each touched
 /// record moves between the buckets of `streams` (design §6.3): in every bucket it is in now (so devices get its
-/// new state), and out of every bucket it was in before but isn't any more.
+/// new state), and out of every bucket it was in before but isn't any more. Records of collections the server
+/// searches get their terms (design §14.2 B6).
 pub(crate) async fn fold<W: SpaceWrite + Send>(
     w: &mut W,
     schema: &Schema,
     accepted: &[&ChangeSet],
     streams: &[&Stream],
-) -> Result<(Vec<RecordUpsert>, Vec<BucketUpsert>), CoreError> {
+) -> Result<Folded, CoreError> {
     let keys: Vec<RecordKey> = accepted.iter().flat_map(|c| &c.ops).filter_map(record_op).collect();
     let stored = load(w, keys).await?;
     if stored.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Folded::default());
     }
     let mut before: BTreeMap<RecordKey, Record> = BTreeMap::new();
     let mut records: BTreeMap<RecordKey, Record> = BTreeMap::new();
@@ -114,6 +126,7 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
             buckets.extend(moves(stream, *key, before.get(key), rec));
         }
     }
+    let search = records.iter().filter_map(|(key, rec)| search_row(schema, *key, rec)).collect();
     let upserts = records
         .into_iter()
         .map(|(key, rec)| {
@@ -124,7 +137,31 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
             })
         })
         .collect::<Result<_, CoreError>>()?;
-    Ok((upserts, buckets))
+    Ok(Folded { records: upserts, buckets, search })
+}
+
+/// A record's search row (design §14.2 B6), when the server indexes its collection: the terms of its searchable
+/// fields ([`Collection::server_fts`](teisync_schema::Collection::server_fts)), or none (the row goes) when it is
+/// deleted or they hold no word.
+pub(crate) fn search_row(schema: &Schema, key: RecordKey, rec: &Record) -> Option<SearchUpsert> {
+    let fields = schema.by_id(key.coll)?.server_fts();
+    if fields.is_empty() {
+        return None;
+    }
+    let mut texts: Vec<String> = Vec::new();
+    if !rec.is_deleted() {
+        for f in fields {
+            match rec.get(f.tag) {
+                Some(Value::Text(t)) => texts.push(t),
+                Some(Value::List(items)) => {
+                    texts.extend(items.into_iter().filter_map(|v| if let Value::Text(t) = v { Some(t) } else { None }));
+                }
+                _ => {}
+            }
+        }
+    }
+    let terms = search::server_terms(texts.iter().map(String::as_str));
+    Some(SearchUpsert { key, terms: (!terms.is_empty()).then_some(terms) })
 }
 
 /// The stored records under `keys` (any order, repeats allowed), decoded; `None` for a key with no record yet.

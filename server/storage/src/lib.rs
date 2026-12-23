@@ -49,7 +49,7 @@ pub const ACCOUNT_TABLES: [&str; 17] = [
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 22] = [
+pub const SPACE_TABLES: [&str; 23] = [
     "changes",
     "series",
     "series_deleted",
@@ -60,6 +60,7 @@ pub const SPACE_TABLES: [&str; 22] = [
     "device_seqs",
     "members",
     "records",
+    "record_search",
     "bucket_rows",
     "key_events",
     "windows",
@@ -84,9 +85,9 @@ pub use types::{
     KvLatestRow, KvPage, Limit, LinkStep, MAX_OUTBOX_ERROR, Member, MemberState, NewChange, NewIdentity, NewKeyEvent,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
     ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, SUPPORT_USED_EVERY_MS,
-    ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareLive,
-    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange,
-    StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SupportState, TableSize, feed_stats, outbox_error,
-    outbox_ids, storage_size, window_ids, window_ids_from,
+    ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
+    ShareLink, ShareLive, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SupportState,
+    TableSize, feed_stats, outbox_error, outbox_ids, storage_size, window_ids, window_ids_from,
 };
