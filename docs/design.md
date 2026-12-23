@@ -195,6 +195,20 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
    - write the change row, the materialised records (readable and server spaces), the dedupe row and outbox events.
 3. Commit, then publish on the bus: the change itself when under 4 KB, otherwise a `Poke`.
 
+**Today** (#164 part 1): group commit is per node. Each push joins its space's queue on the node it reached; whoever
+takes the queue's turn runs every push waiting there (up to `[sync] max_push_changes` changes) as one pass under one
+lock and one commit, judging each push as if it had taken the lock after the one before (its own device, membership,
+rules policy and author binding), and answers each with its own results. A change that waits for a field key holds
+back the rest of its own push only. One push of the group carries the commit's changes in seq order, so the commit
+is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
+the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
+take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
+`teisync_push_group` (pushes that shared each push's commit). Many devices liking one post no longer wait for a
+lock take and a commit each: on SQLite the space took about 190,000 likes a minute from 500 devices with a mean
+lock wait of 0.1 ms, against about 55,000 to 100,000 and 260 to 480 ms without it (`docs/benchmarks.md`). Ordering
+per bucket (G8, §14.2) is not built: one post is one bucket, so it wouldn't help the hottest case, and the log's
+single order is what devices' positions, checkpoints and checksums rely on.
+
 ### 4.6 Moving records between spaces
 
 `Move` writes a tombstone with `moved_to` in the source space, and a create with `moved_from` in the target. In
@@ -2829,3 +2843,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §9: retention per blob field (#176 part 2): `retain` (`s`/`m`/`h`/`d`); the commit stores the hold's expiry (`blobs.expires_ms`: SQLite 0038, Postgres 0038, MySQL 0034; `SyncStore::blob_attach` takes it, `blob_expire`, `BlobHolder::expires_ms`) and schedules collection then (a later upload expiry wins); a commit takes back an expired hold; expired holds read `410` and are collected (`file.removed`); downloads answer `expires_at_ms` and devices drop cached copies then (`_ts_blob_expiry`); records keep their reference | Chat media keeps for a year, stories for 24 h |
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
+| 2026-12-23 | §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot` | 10k likes a minute on one post must not serialise on the space lock |
