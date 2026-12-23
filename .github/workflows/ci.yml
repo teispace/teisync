@@ -399,7 +399,7 @@ jobs:
           TEISYNC_ALLOW_DEV_SECRETS: "1"
         run: |
           cargo build --locked -p teisync-server -p teisync-example-quickstart
-          rm -f target/quickstart.db* target/quickstart-device.db*   # a fresh server and device, whatever the cache holds
+          rm -f target/quickstart*.db*   # a fresh server and device, whatever the cache holds
           target/debug/teisync-server examples/quickstart/teisync.local.toml > "$RUNNER_TEMP/server.log" 2>&1 &
           for _ in $(seq 1 150); do curl -sf http://127.0.0.1:8080/readyz > /dev/null && break; sleep 0.2; done
           curl -sf http://127.0.0.1:8080/readyz > /dev/null || { cat "$RUNNER_TEMP/server.log"; exit 1; }

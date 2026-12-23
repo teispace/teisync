@@ -27,7 +27,9 @@ async fn run() -> Result<(), BoxError> {
         subject: var("TEISYNC_SUBJECT", "alice"),
         token: std::env::var("TEISYNC_TOKEN").map_err(|_| "set TEISYNC_TOKEN (examples/quickstart/dev-token.sh)")?,
     };
-    let notes = quickstart(&sign_in, std::path::Path::new("target/quickstart-device.db")).await?;
+    // One database per account: a device database belongs to the account that opened it.
+    let db = format!("target/quickstart-{}.db", sign_in.subject);
+    let notes = quickstart(&sign_in, std::path::Path::new(&db)).await?;
     let mut out = std::io::stdout().lock();
     for (note, done) in notes {
         writeln!(out, "[{}] {note}", if done { "x" } else { " " })?;

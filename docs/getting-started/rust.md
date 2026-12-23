@@ -18,9 +18,9 @@ It prints the notes the device holds once the server has accepted them:
 [x] Hello from Rust
 ```
 
-Run it again and there are two notes: the database (`target/quickstart-device.db`) keeps them, and the server has
-both. Run it with another subject (`dev-token.sh bob` and `TEISYNC_SUBJECT=bob`) and the device starts a new account
-with an empty personal space.
+Run it again and there are two notes: the database (`target/quickstart-alice.db`) keeps them, and the server has
+both. Run it with another subject (`dev-token.sh bob` and `TEISYNC_SUBJECT=bob`) and it opens a database of bob's,
+with bob's empty personal space: a device database belongs to the account that opened it.
 
 ## The code
 
