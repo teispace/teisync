@@ -19,6 +19,7 @@ const DEVICE_REMOVED: u8 = 3;
 const ACCOUNT_ERASED: u8 = 4;
 const GRANTS: u8 = 5;
 const REAUTH: u8 = 6;
+const SIGNED_OUT: u8 = 7;
 const LEN: usize = 2 + 16;
 
 /// What changed for an account.
@@ -38,6 +39,8 @@ pub(crate) enum Signal {
     Regranted(SpaceId),
     /// The device's credential was revoked or rotated (an API key, #191): its connections close and sign in again.
     Reauthenticate(DeviceId),
+    /// The account was signed out everywhere (#188): all its connections close, and its devices sign in again.
+    SignedOut(AccountId),
 }
 
 impl Signal {
@@ -50,6 +53,7 @@ impl Signal {
             Self::AccountErased(a) => (ACCOUNT_ERASED, *a.as_bytes()),
             Self::Regranted(s) => (GRANTS, *s.as_bytes()),
             Self::Reauthenticate(d) => (REAUTH, *d.as_bytes()),
+            Self::SignedOut(a) => (SIGNED_OUT, *a.as_bytes()),
         };
         let mut out = Vec::with_capacity(LEN);
         out.extend_from_slice(&[TAG, kind]);
@@ -68,6 +72,7 @@ impl Signal {
             ACCOUNT_ERASED => Some(Self::AccountErased(AccountId::from_bytes(id))),
             GRANTS => Some(Self::Regranted(SpaceId::from_bytes(id))),
             REAUTH => Some(Self::Reauthenticate(DeviceId::from_bytes(id))),
+            SIGNED_OUT => Some(Self::SignedOut(AccountId::from_bytes(id))),
             _ => None,
         }
     }
@@ -105,6 +110,7 @@ mod tests {
             Signal::AccountErased(a),
             Signal::Regranted(s),
             Signal::Reauthenticate(d),
+            Signal::SignedOut(a),
         ] {
             let b = sig.encode();
             assert_eq!(b.len(), LEN);

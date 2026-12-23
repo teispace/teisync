@@ -23,22 +23,22 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
-    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest, session_owner,
-    sql_u64,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest,
+    session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
-    BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
-    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
-    KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
-    NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids,
-    plan_commit, plan_kv, reindex_plan, storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry,
+    AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
+    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -78,6 +78,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0033_space_authors.sql"),
     include_str!("migrations/0034_blob_retention.sql"),
     include_str!("migrations/0035_record_search.sql"),
+    include_str!("migrations/0036_blob_uploaders.sql"),
+    include_str!("migrations/0037_account_feed.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -220,6 +222,21 @@ fn marks(n: usize, per: usize) -> String {
     vec![one; n].join(",")
 }
 
+/// Like [`marks`], with one more column per row set to `last` (an SQL expression, not a parameter).
+fn marks_with(n: usize, per: usize, last: &str) -> String {
+    let one = format!("({},{last})", vec!["?"; per].join(","));
+    vec![one; n].join(",")
+}
+
+/// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
+/// (design §6.3). The seconds from `UNIX_TIMESTAMP()`, which no session time zone touches (converting `NOW()` back
+/// would be an hour off in a daylight-saving fall-back), and the milliseconds from `NOW(6)`'s fraction.
+macro_rules! now_ms {
+    () => {
+        "CAST(UNIX_TIMESTAMP() * 1000 + FLOOR(MICROSECOND(NOW(6)) / 1000) AS SIGNED)"
+    };
+}
+
 fn get<T: FromValue>(row: &Row, i: usize) -> Result<T, StoreError> {
     row.get_opt::<T, usize>(i).ok_or_else(|| corrupt("column"))?.map_err(|_| corrupt("column type"))
 }
@@ -325,6 +342,47 @@ async fn gc_schedule<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16], due_m
     .my()
 }
 
+/// Binds `blob` to `a` unless an account is bound to it already, locking the binding to the end of the transaction
+/// (a binding another transaction is making or dropping is waited for); returns the account bound to it.
+async fn blob_bind<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    blob: [u8; 16],
+    a: AccountId,
+) -> Result<AccountId, StoreError> {
+    q.exec_drop(
+        "INSERT INTO blob_uploaders (tenant_id, blob_id, account_id) VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE account_id = blob_uploaders.account_id",
+        (b(t.as_bytes()), b(&blob), b(a.as_bytes())),
+    )
+    .await
+    .my()?;
+    let owner: Option<Vec<u8>> = q
+        .exec_first(
+            "SELECT account_id FROM blob_uploaders WHERE tenant_id = ? AND blob_id = ?",
+            (b(t.as_bytes()), b(&blob)),
+        )
+        .await
+        .my()?;
+    owner.and_then(|o| AccountId::from_slice(&o)).ok_or_else(|| corrupt("account id"))
+}
+
+/// Whether some space holds `blob` (a hold, released or not), as committed when the statement starts.
+async fn blob_held<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16]) -> Result<bool, StoreError> {
+    let held: Option<i64> = q
+        .exec_first("SELECT 1 FROM blobs WHERE tenant_id = ? AND blob_id = ? LIMIT 1", (b(t.as_bytes()), b(&blob)))
+        .await
+        .my()?;
+    Ok(held.is_some())
+}
+
+/// Forgets the account `blob` is bound to.
+async fn blob_unbind<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16]) -> Result<(), StoreError> {
+    q.exec_drop("DELETE FROM blob_uploaders WHERE tenant_id = ? AND blob_id = ?", (b(t.as_bytes()), b(&blob)))
+        .await
+        .my()
+}
+
 /// Stores an API key.
 async fn insert_api_key<Q: Queryable>(q: &mut Q, k: ApiKeyRow) -> Result<(), StoreError> {
     let opt = |v: Option<i64>| v.map_or(Value::NULL, int);
@@ -420,8 +478,19 @@ async fn set_parent<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId, update: Pa
         }
         ParentUpdate::Detach => None,
     };
+    // The members of the parent it leaves lose it (the account feed lists it for them).
+    let depart = concat!(
+        "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+         SELECT * FROM (SELECT DISTINCT m.tenant_id, m.account_id, c.space_id, ",
+        now_ms!(),
+        " AS at_ms FROM spaces c JOIN members m ON m.tenant_id = c.tenant_id AND m.space_id = c.parent
+         WHERE c.tenant_id = ? AND c.space_id = ?) AS d
+         ON DUPLICATE KEY UPDATE at_ms = d.at_ms"
+    );
+    q.exec_drop(depart, (b(t.as_bytes()), b(s.as_bytes()))).await.my()?;
     let parent = opt_b(parent.as_ref().map(|p| &p.as_bytes()[..]));
-    let sql = "UPDATE spaces SET parent = ? WHERE tenant_id = ? AND space_id = ?";
+    let sql =
+        concat!("UPDATE spaces SET parent = ?, changed_ms = ", now_ms!(), " WHERE tenant_id = ? AND space_id = ?");
     q.exec_drop(sql, (parent, b(t.as_bytes()), b(s.as_bytes()))).await.my()
 }
 
@@ -457,10 +526,10 @@ async fn upsert_members<Q: Queryable>(
     let last: Vec<_> = last.into_values().collect();
     for chunk in last.chunks(CHUNK) {
         let sql = format!(
-            "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES {} AS new
+            "INSERT INTO members (tenant_id, space_id, account_id, role, state, changed_ms) VALUES {} AS new
              ON DUPLICATE KEY UPDATE expires_ms = IF(members.state = new.state, members.expires_ms, NULL),
-               role = new.role, state = new.state",
-            marks(chunk.len(), 5)
+               role = new.role, state = new.state, changed_ms = new.changed_ms",
+            marks_with(chunk.len(), 5, now_ms!())
         );
         let mut p = Vec::with_capacity(chunk.len() * 5);
         for m in chunk {
@@ -836,8 +905,13 @@ impl SyncStore for MyStore {
             };
             let r = tx
                 .exec_drop(
-                    "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
-                     VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)",
+                    concat!(
+                        "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id,
+                           changed_ms)
+                         VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ",
+                        now_ms!(),
+                        ")"
+                    ),
                     vec![
                         b(t.as_bytes()),
                         b(space.id.as_bytes()),
@@ -927,7 +1001,7 @@ impl SyncStore for MyStore {
             }
             if let Some(status) = u.status {
                 tx.exec_drop(
-                    "UPDATE spaces SET status = ? WHERE tenant_id = ? AND space_id = ?",
+                    concat!("UPDATE spaces SET status = ?, changed_ms = ", now_ms!(), " WHERE tenant_id = ? AND space_id = ?"),
                     (int(status.code()), b(t.as_bytes()), b(s.as_bytes())),
                 )
                 .await
@@ -1109,6 +1183,50 @@ impl SyncStore for MyStore {
         Ok(n.unwrap_or(0) as u64)
     }
 
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since_ms: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        let mut c = self.conn().await?;
+        let now: Option<i64> = c.query_first(concat!("SELECT ", now_ms!())).await.my()?;
+        let now = now.ok_or_else(|| corrupt("the database's clock"))?;
+        let Some(since) = since_ms else { return Ok(AccountFeed { changed: Vec::new(), now_ms: Some(now) }) };
+        let (tb, ab) = (b(t.as_bytes()), b(a.as_bytes()));
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT m.space_id FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = ? AND m.account_id = ? AND (m.changed_ms >= ? OR s.changed_ms >= ?)
+                 UNION
+                 SELECT c.space_id FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
+                 WHERE m.tenant_id = ? AND m.account_id = ? AND (m.changed_ms >= ? OR c.changed_ms >= ?)
+                 UNION
+                 SELECT space_id FROM space_departures WHERE tenant_id = ? AND account_id = ? AND at_ms >= ?
+                 ORDER BY 1",
+                vec![
+                    tb.clone(),
+                    ab.clone(),
+                    Value::from(since),
+                    Value::from(since),
+                    tb.clone(),
+                    ab.clone(),
+                    Value::from(since),
+                    Value::from(since),
+                    tb,
+                    ab,
+                    Value::from(since),
+                ],
+            )
+            .await
+            .my()?;
+        let changed = rows
+            .iter()
+            .map(|r| Columns::id(r, 0, SpaceId::from_slice, "space id"))
+            .collect::<Result<_, StoreError>>()?;
+        Ok(AccountFeed { changed, now_ms: Some(now) })
+    }
+
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
         const OWN: &str =
             "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes, s.account_id,
@@ -1179,6 +1297,12 @@ impl SyncStore for MyStore {
     ) -> Result<bool, StoreError> {
         retried("blob_attach", || async {
             let mut tx = self.write_tx().await?;
+            // A file no space holds goes only to the account its upload is bound to (`blob_claim`). Binding first
+            // waits for a racing attach or claim; the holds are then read as it left them.
+            let owner = blob_bind(&mut tx, t, blob, a).await?;
+            if owner != a && !blob_held(&mut tx, t, blob).await? {
+                return Err(StoreError::BlobTaken);
+            }
             let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
             let prior: Option<(Option<i64>, Option<i64>)> = tx
                 .exec_first(
@@ -1231,8 +1355,34 @@ impl SyncStore for MyStore {
                 let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&mut tx, t, s, &events, |_| head).await?;
             }
+            // A space holds it now: the upload's binding has done its work.
+            blob_unbind(&mut tx, t, blob).await?;
             tx.commit().await.my()?;
             Ok(added)
+        })
+        .await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        retried("blob_claim", || async {
+            let mut tx = self.write_tx().await?;
+            // Binding first waits for a racing attach; the holds are then read as it left them.
+            let owner = blob_bind(&mut tx, t, blob, a).await?;
+            let owner = if blob_held(&mut tx, t, blob).await? {
+                blob_unbind(&mut tx, t, blob).await?;
+                None
+            } else {
+                Some(owner)
+            };
+            gc_schedule(&mut tx, t, blob, gc_due_ms).await?;
+            tx.commit().await.my()?;
+            Ok(owner)
         })
         .await
     }
@@ -1386,14 +1536,22 @@ impl SyncStore for MyStore {
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
         retried("blob_gc_done", || async {
-            self.conn()
-                .await?
-                .exec_drop(
-                    "DELETE FROM blob_gc WHERE tenant_id = ? AND blob_id = ? AND due_ms <= ?",
-                    (b(t.as_bytes()), b(&blob), int(leased_until_ms)),
-                )
-                .await
-                .my()
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "DELETE FROM blob_gc WHERE tenant_id = ? AND blob_id = ? AND due_ms <= ?",
+                (b(t.as_bytes()), b(&blob), int(leased_until_ms)),
+            )
+            .await
+            .my()?;
+            // Unless a new upload moved the schedule, the upload's binding goes with it.
+            tx.exec_drop(
+                "DELETE FROM blob_uploaders WHERE tenant_id = ? AND blob_id = ?
+                 AND NOT EXISTS (SELECT 1 FROM blob_gc WHERE tenant_id = ? AND blob_id = ?)",
+                (b(t.as_bytes()), b(&blob), b(t.as_bytes()), b(&blob)),
+            )
+            .await
+            .my()?;
+            tx.commit().await.my()
         })
         .await
     }
@@ -1741,6 +1899,7 @@ impl SyncStore for MyStore {
                     tx.commit().await.my()?;
                     let (account, device) = session_owner(&account, device.as_deref())?;
                     return Ok(SessionRotation::Repeated {
+                        family: session_family(&family)?,
                         account,
                         device,
                         expires_at_ms: u64::try_from(expires).unwrap_or(0),
@@ -1755,6 +1914,7 @@ impl SyncStore for MyStore {
             tx.exec_drop("UPDATE sessions SET used = TRUE WHERE tenant_id = ? AND hash = ?", (tb.clone(), b(&old)))
                 .await
                 .my()?;
+            let stored_family = session_family(&family)?;
             tx.exec_drop(
                 "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -1770,7 +1930,21 @@ impl SyncStore for MyStore {
             .my()?;
             tx.commit().await.my()?;
             let (account, device) = session_owner(&account, device.as_deref())?;
-            Ok(SessionRotation::Rotated { account, device })
+            Ok(SessionRotation::Rotated { account, device, family: stored_family })
+        })
+        .await
+    }
+
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        retried("session_end_account", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND (NOT ? OR device_id IS NULL)",
+                (b(t.as_bytes()), b(a.as_bytes()), unbound_only),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
         })
         .await
     }
@@ -2911,6 +3085,9 @@ impl SyncStore for MyStore {
             set_parent(&mut tx, t, s, batch.parent).await?;
             upsert_members(&mut tx, t, s, &batch.members).await?;
             insert_events(&mut tx, t, s, &batch.outbox, |_| space_head).await?;
+            // The account feed lists the space again, so a member offline meanwhile learns of the new key events.
+            let moved = concat!("UPDATE spaces SET changed_ms = ", now_ms!(), " WHERE tenant_id = ? AND space_id = ?");
+            tx.exec_drop(moved, (b(t.as_bytes()), b(s.as_bytes()))).await.my()?;
             tx.commit().await.my()?;
             Ok(KeyAppend::Appended(seqs))
         })
@@ -3074,6 +3251,14 @@ impl SyncStore for MyStore {
             // Its devices stay bound, to no account, so no other account takes their ids.
             tx.exec_drop(
                 "UPDATE space_authors SET account_id = ? WHERE tenant_id = ? AND account_id = ?",
+                (b(AccountId::nil().as_bytes()), b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            n += tx.affected_rows();
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            tx.exec_drop(
+                "UPDATE blob_uploaders SET account_id = ? WHERE tenant_id = ? AND account_id = ?",
                 (b(AccountId::nil().as_bytes()), b(t.as_bytes()), b(a.as_bytes())),
             )
             .await
@@ -3831,12 +4016,31 @@ impl SyncStore for MyStore {
                 .iter()
                 .map(|id| <[u8; 16]>::try_from(id.as_slice()).map_err(|_| corrupt("blob id")))
                 .collect::<Result<Vec<_>, _>>()?;
+            // Everyone who could reach the space or its children through it loses them (the account feed lists them).
+            let old =
+                concat!("DELETE FROM space_departures WHERE tenant_id = ? AND at_ms < ", now_ms!(), " - 691200000");
+            tx.exec_drop(old, (b(t.as_bytes()),)).await.my()?;
+            let depart = concat!(
+                "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+                 SELECT * FROM (SELECT DISTINCT m.tenant_id, m.account_id, x.space_id, ",
+                now_ms!(),
+                " AS at_ms FROM spaces x JOIN members m
+                   ON m.tenant_id = x.tenant_id AND (m.space_id = x.space_id OR m.space_id = x.parent)
+                 WHERE x.tenant_id = ? AND (x.space_id = ? OR x.parent = ?)) AS d
+                 ON DUPLICATE KEY UPDATE at_ms = d.at_ms"
+            );
+            tx.exec_drop(depart, (b(t.as_bytes()), b(s.as_bytes()), b(s.as_bytes()))).await.my()?;
             for table in SPACE_TABLES {
                 tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
                     .await
                     .my()?;
             }
-            tx.exec_drop("UPDATE spaces SET parent = NULL WHERE tenant_id = ? AND parent = ?", key).await.my()?;
+            let detach = concat!(
+                "UPDATE spaces SET parent = NULL, changed_ms = ",
+                now_ms!(),
+                " WHERE tenant_id = ? AND parent = ?"
+            );
+            tx.exec_drop(detach, key).await.my()?;
             // Last: the children's rows above are locked before the account's.
             if let Some((a, held)) = billed {
                 let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
@@ -4768,7 +4972,11 @@ impl MyWrite {
             head.0
         } else {
             tx.exec_drop(
-                "UPDATE spaces SET seq = LAST_INSERT_ID(seq + ?), bytes = bytes + ? WHERE tenant_id = ? AND space_id = ?",
+                concat!(
+                    "UPDATE spaces SET seq = LAST_INSERT_ID(seq + ?), bytes = bytes + ?, changed_ms = ",
+                    now_ms!(),
+                    " WHERE tenant_id = ? AND space_id = ?"
+                ),
                 (u(plan.accepted as u64), u(batch.change_bytes()), tb.clone(), sb.clone()),
             )
             .await

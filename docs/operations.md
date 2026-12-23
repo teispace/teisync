@@ -36,20 +36,89 @@ Four ways to run it, from the `deploy/` directory:
 The binary builds with `cargo build --release --locked -p teisync-server` and runs as
 `teisync-server /path/to/teisync.toml` (or with `TEISYNC_CONFIG` set).
 
+### A fresh machine
+
+Ubuntu 24.04 LTS at the size in [R1 on one machine](#r1-on-one-machine), with `/var/lib/docker` (every volume:
+Postgres, its backups, the files) on the data disk. Point the domain's DNS (A and AAAA) at the machine first: Caddy
+asks Let's Encrypt for a certificate as soon as it starts.
+
+```sh
+curl -fsSL https://get.docker.com | sudo sh          # Docker Engine with the compose plugin
+sudo apt-get install -y git jq
+sudo usermod -aG docker "$USER"                      # then log out and in again
+sudo ufw allow OpenSSH && sudo ufw allow 80,443/tcp && sudo ufw allow 443/udp && sudo ufw enable
+sudo git clone --branch <release tag> https://github.com/teispace/teisync /opt/teisync
+sudo chown -R "$USER": /opt/teisync && cd /opt/teisync/deploy
+```
+
+Every command from here on runs in `deploy/`. CI runs them as written, from [Production compose](#production-compose)
+to a [point-in-time restore](#point-in-time-recovery-with-the-production-compose), on a fresh machine weekly and on
+every change to `deploy/` or this guide (`.github/workflows/rehearsal.yml`); what it can't do is in
+[First release: what a person checks](#first-release-what-a-person-checks).
+
 ### Production compose
 
 `deploy/compose.prod.yml` runs Caddy, the server, Postgres and Valkey on one machine. Caddy takes ports 80 and 443,
 gets a Let's Encrypt certificate for `TEISYNC_DOMAIN` and proxies to the server; nothing else listens publicly.
 
+The secrets are made here; then fill in the rest of `.env` (`TEISYNC_DOMAIN`, `ACME_EMAIL`, `TEISYNC_IMAGE`, and the
+optional ones your configuration uses) and `teisync.toml` (your `[[tenants]]`, `[files] public_url =
+"https://<TEISYNC_DOMAIN>"`, `schema` uncommented, `[notify]`, `[events]`):
+
+<!-- rehearsal: prod-config -->
 ```sh
-cd deploy
-cp .env.example .env && chmod 600 .env       # fill in every value: openssl rand -hex 32 for each secret
-cp teisync.example.toml teisync.toml          # your [[tenants]], [files] public_url = "https://<TEISYNC_DOMAIN>", [events]
-docker compose -f compose.prod.yml build      # tag it: set TEISYNC_IMAGE in .env first (teisync-server:<commit>)
-docker compose -f compose.prod.yml up -d
-docker compose -f compose.prod.yml ps         # every service healthy
-curl -fsS https://<TEISYNC_DOMAIN>/readyz
+cp .env.example .env && chmod 600 .env
+for v in POSTGRES_PASSWORD VALKEY_PASSWORD TEISYNC_ADMIN_TOKEN TEISYNC_FILES_SECRET; do
+  sed -i "s/^$v=\$/$v=$(openssl rand -hex 32)/" .env
+done
+"${EDITOR:-nano}" .env
+cp teisync.example.toml teisync.toml
+"${EDITOR:-nano}" teisync.toml
+cp <the app's schema.toml> schema.toml        # an app without a schema: touch schema.toml
 ```
+
+Push credentials go into `.env` on one line each: the APNs key (`.p8`) with its line breaks written `\n` inside
+double quotes, which Compose turns back into line breaks, and the FCM service account's JSON compacted, in single
+quotes. `teisync.toml` then names them: `key_env = "TEISYNC_APNS_KEY"` in `[notify.apns]` (with `team_id` and
+`key_id`), `credentials_env = "TEISYNC_FCM_CREDENTIALS"` in `[notify.fcm]`.
+
+<!-- rehearsal: push-credentials -->
+```sh
+printf 'TEISYNC_APNS_KEY="%s"\n' "$(awk '{printf "%s\\n", $0}' <AuthKey_XXXXXXXXXX.p8>)" >> .env
+printf "TEISYNC_FCM_CREDENTIALS='%s'\n" "$(jq -c . <service-account.json>)" >> .env
+```
+
+Build the image (about 15 minutes on 4 vCPU; with a published release, set `TEISYNC_IMAGE` to its
+`ghcr.io/teispace/teisync-server:<version>` and run `docker compose -f compose.prod.yml pull teisync` instead) and
+start everything:
+
+<!-- rehearsal: prod-up -->
+```sh
+docker compose -f compose.prod.yml build
+docker compose -f compose.prod.yml up -d --wait   # returns once teisync and Postgres are healthy
+docker compose -f compose.prod.yml ps
+```
+
+Without a public name yet (a staging machine, the CI rehearsal), set `ACME_EMAIL=internal`: Caddy then issues from
+its own CA, and the machine trusts that CA's root for the checks below:
+
+<!-- rehearsal: internal-ca -->
+```sh
+until docker compose -f compose.prod.yml cp caddy:/data/caddy/pki/authorities/local/root.crt caddy-root.crt 2>/dev/null; do sleep 1; done
+sudo cp caddy-root.crt /usr/local/share/ca-certificates/caddy-root.crt && sudo update-ca-certificates
+```
+
+Then check, from the machine (the first `curl` waits while Caddy gets the certificate):
+
+<!-- rehearsal: prod-check -->
+```sh
+curl -fsS --retry 10 --retry-all-errors --retry-delay 3 https://<TEISYNC_DOMAIN>/readyz && echo
+curl -s -o /dev/null -w '%{http_code}\n' https://<TEISYNC_DOMAIN>/v1/admin/tenants     # 404: not public
+curl -fsS -H "Authorization: Bearer $(sed -n 's/^TEISYNC_ADMIN_TOKEN=//p' .env)" http://127.0.0.1:8080/v1/admin/tenants && echo
+```
+
+Phones can't use a machine on Caddy's own CA: the SDK trusts the public web PKI only, with roots of its own rather
+than the phone's, so the apps need the real domain and Let's Encrypt.
 
 - **Secrets** live in `deploy/.env` (git ignores it; `.env.example` lists every one with how to make it). The server
   gets every variable in it, so a feed's `secret_env` or the `AWS_*` set needs no change to the compose file.
@@ -81,8 +150,10 @@ curl -fsS https://<TEISYNC_DOMAIN>/readyz
   deleted at that commit). Devices on an SDK older than upload policies get PUTs too.
 - **Valkey** carries pub/sub between nodes and holds nothing durable, so it has no volume. One node can leave out
   `TEISYNC_BUS_URL` (and Valkey); keeping it means a second node needs no configuration change.
-- **Postgres** is tuned in the compose file for the R1 machine ([R1 on one machine](#r1-on-one-machine)); set up its
-  backups as in [Backups and restore](#backups-and-restore). The file store's volume is `teisync_files`:
+- **Postgres** is tuned in the compose file for the R1 machine ([R1 on one machine](#r1-on-one-machine)) and archives
+  its WAL to the `pgbackup` volume for point-in-time recovery: schedule `pitr.sh` as in [Point-in-time recovery with
+  the production compose](#point-in-time-recovery-with-the-production-compose). The file store's volume is
+  `teisync_files`:
   `docker run --rm -v teisync_files:/f:ro -v "$PWD":/b busybox tar czf /b/files-$(date +%F).tgz -C /f .`
 
 ### systemd
@@ -236,10 +307,113 @@ kind of sender, never the tenant.
 
 ## Several nodes
 
-Every node gets the same configuration and the same `[bus] url`. Sync connections are long-lived, so the load
-balancer needs no stickiness: a device that reconnects elsewhere resumes from its cursor. Background work (event
-delivery, retention, file collection) runs on every node and is coordinated through the database, so passes are
-idempotent. Files must use `store = "s3"` once there is more than one node.
+Run several nodes behind a load balancer, sharing one database and one Valkey (or Redis). Every node gets the
+same configuration:
+
+- the same `[bus] url`;
+- the same tenants, admin tokens, `[sessions] key`, `[files]` secret, schema and `[field_keys]` store.
+
+A token or URL signed by one node must check out on every other. Files must use `store = "s3"`.
+[Kubernetes](kubernetes.md) has a chart that sets this up.
+
+### What each node keeps, and what they share
+
+The database is the truth. The bus only makes delivery fast, at most once: a node that misses events re-reads
+storage.
+
+| What | Where | Across nodes |
+|---|---|---|
+| Records, change logs, members, devices, keys, the event outbox, push jobs, timers | The database | Shared |
+| A device's sync connection | One node, for as long as the connection lasts | A reconnect may land on any node and resumes from the device's cursor |
+| Accepted changes reaching connected devices; access changes (joined, left, device removed, account erased, sign in again); key events; sync-rule and window pokes | Valkey pub/sub. Changes up to 4 KiB travel whole, larger ones as a poke and the device pulls | Every node that has a subscriber to the topic gets each event. A node that falls behind, or reconnects to Valkey, re-reads storage |
+| Ephemeral messages (presence, live location) and share-link live streams | Valkey pub/sub | Lossy by design. Followers of a share link are capped per node (32 per link, 10,000 in all) |
+| Watcher counts | A Valkey sorted set per channel. Entries last 5 s and are refreshed every 2 s | Shared |
+| Rate limits | Shared buckets in Valkey, one script call per request (`[limits] cluster`). Each node also keeps its own buckets | Shared; per node when Valkey doesn't answer ([Rate limits](#rate-limits)) |
+| Push notifications and scheduled timers | Every node runs a sender and a timer loop. Each takes jobs under database leases (`FOR UPDATE SKIP LOCKED`): pushes 32 at a time for 120 s, timers 64 at a time for 30 s | Shared. A job whose node died is taken again when its lease ends. Background wakes are throttled per node, so a device may get one per node in 15 minutes |
+| Event delivery (webhooks, pull feeds) | Every node runs a deliverer. Leases are per feed in the database, never handing out an event while an earlier one of its space is still out | Shared, in order per space, at least once |
+| Retention, Trash expiry, file collection, expired share links and memberships | Every node, on a timer | Passes are idempotent; file collection takes files under leases |
+| Migrations | Whichever node starts first, under a database lock | Once |
+| The sync inspector's recent events | Each node's memory | `GET /v1/admin/inspect` asks every node over the bus and waits up to 750 ms |
+| Field-key cache (`server_encrypt`) | Each node's memory | A node stops opening values under a destroyed key within 60 s. Writes never trust the cache |
+| JWKS, push senders' tokens, the TLS certificate | Each node | Each fetches or reads its own |
+
+### Load balancing
+
+- **No sticky sessions.** Any node serves any device, at any layer (TCP, HTTP or WebSocket). A device keeps one
+  WebSocket open to one node and reconnects anywhere.
+- **Balancing connections.** Connections are long-lived, so they don't rebalance by themselves. A node added to the
+  cluster takes new connections only: devices reconnecting after a network change, an app start, or a drain. Prefer
+  least-connections balancing where the load balancer offers it.
+- **Health checks.** Point the load balancer's health check at `/readyz`. Allow WebSocket upgrades on `/v1/sync`,
+  with an idle timeout above 30 s (devices ping every 30 s).
+
+### Deploys
+
+Restart nodes one at a time ([Shutdown and rolling restarts](#shutdown-and-rolling-restarts)). Each restart moves one
+node's devices. Each device gets a retry hint spread over 0.5 to 3 s before its connection closes with 1012, so the
+devices don't all arrive at once. R1's load test connected 10,000 devices to one node in 11 to 23 s.
+
+A write a device sent just before its node went away, cleanly or not, is either accepted (committed before the
+answer) or still in the device's outbox, and the device pushes it again on its next connection. Pushes are
+idempotent. `server/bin/tests/cluster.rs` checks this: it kills a node with SIGKILL in the middle of 200 writes, the
+device reconnects to the other node, and every write arrives.
+
+### Background work
+
+Push senders, timer loops and event deliverers run on every node, so adding nodes adds senders. Their throughput is
+mostly the push services' and webhook receivers' latency, at 32 pushes or one batch of events per lease and node.
+Nothing needs to be pinned to one node.
+
+- A push job or event batch whose node dies is sent again when its lease ends: 120 s for pushes, `2 × timeout_secs
+  + 5 s` for webhooks. Delivery is at least once for both; receivers deduplicate events by `id`.
+- Push backlog gauges and storage size are sampled by every node from the same database: take the `max` across
+  nodes, not the sum.
+
+### Valkey
+
+**Sizing.** Valkey holds no data of record, so turn off snapshots and the append-only file (`--save ""
+--appendonly no`, as the compose file does). Its load:
+
+- **Publishes.** One per accepted push, per ephemeral message and per access change. Each is delivered to every
+  node with a subscriber to the topic, so traffic grows with writes × nodes.
+- **Script calls.** One per request with cluster rate limits on.
+- **Memory.** Watcher sets and rate buckets, both with TTLs: tens of megabytes for R1's 10,000 devices.
+
+A single small instance carries R1 many times over. Watch its CPU and network first.
+
+**What a node expects of it.**
+
+- One endpoint, `redis://` without TLS. Keep it on a private network.
+- A managed service whose failover keeps one address works.
+- Valkey Cluster (sharded) isn't supported.
+
+### When Valkey is away
+
+A node that can't reach Valkey at start exits, and the orchestrator starts it again. Once nodes are running, a
+Valkey outage or restart degrades them; they keep serving:
+
+| | While Valkey is away | When it's back |
+|---|---|---|
+| Readiness | Nodes stay ready. `/readyz` answers 200 with `{"storage": true, "bus": false}` | `ready` |
+| Pushes, pulls, the HTTP and admin APIs | Unaffected: storage | |
+| New connections | Accepted; devices sync from storage | |
+| Live updates between devices | Stop, also between devices on the same node: publishes go through Valkey. Failures count in `teisync_bus_publish_errors_total` | Each node reconnects (backoff 50 ms to 5 s), subscribes its topics again and marks every subscriber lagged. Every device is poked to pull, and gets what it missed |
+| Ephemeral messages, watcher counts | Dropped; counts unknown | Rebuilt within 2 s |
+| Access changes | Signals are lost. Storage refuses a removed member's pulls and pushes at once | Each connection re-reads its account's spaces and devices. A connection whose device was removed, whose account was erased, or whose account lost another device meanwhile closes as the signal would have had it |
+| Rate limits | Per node after `cluster_timeout_ms` (50 ms), with a 5 s pause between tries (`teisync_rate_limit_fallback_total`) | Shared again |
+| The sync inspector | Shows this node only | |
+| Timers extended by channel messages | Nodes learn of a newly armed timer within 30 s instead of at once | |
+
+A partition that drops packets silently is noticed when a publish or subscribe to Valkey times out (5 s): the node
+then reconnects as above. `server/bin/tests/cluster.rs` cuts Valkey away from two running nodes and checks the rows
+above: readiness, a device connecting and syncing meanwhile, the catch-up afterwards, and a device removed meanwhile. The alerts
+`TeisyncBusPublishFailing` and `TeisyncRateLimitsPerNode` (`deploy/observability/alerts.yml`) fire while it lasts.
+
+### The database
+
+`[storage] max_connections` is per node: nodes × it must fit the database's `max_connections`, with room for
+migrations and your own tools, or put a pooler in front. Writes scale with the database, not with nodes: add nodes
+for connections and CPU, and database capacity for the write rate ([Capacity notes](#capacity-notes)).
 
 ### Rate limits
 
@@ -292,8 +466,10 @@ the tenants labelled for it, and route each app's devices to its region's URL.
 
 ## Health, metrics and alerts
 
-- `/healthz`: the process is up. `/readyz`: storage answers and the node isn't draining. Point the load balancer at
-  `/readyz` and the orchestrator's liveness check at `/healthz`. In containers, `teisync-server probe 127.0.0.1:9464`
+- `/healthz`: the process is up. `/readyz`: storage answers and the node isn't draining (200 `ready`; 200 with
+  `{"storage": true, "bus": false}` while Valkey is away, since the node still serves: [When Valkey is
+  away](#when-valkey-is-away)). Point the load balancer at `/readyz` and the orchestrator's liveness check at
+  `/healthz`. In containers, `teisync-server probe 127.0.0.1:9464`
   does the same check.
 - Scrape `/metrics` on every node and load `deploy/observability/alerts.yml`; see [metrics](metrics.md) for each
   metric and the dashboard. With `[notify]` on, the push alerts watch give-ups, failing senders, a stuck queue and
@@ -340,8 +516,7 @@ existing data.
 **With the production compose:**
 
 ```sh
-cd deploy
-git pull                                                    # the release
+git fetch --tags && git checkout <new release tag>          # the clone is on a tag, so not `git pull`
 sed -i 's/^TEISYNC_IMAGE=.*/TEISYNC_IMAGE=teisync-server:<new>/' .env
 docker compose -f compose.prod.yml build teisync
 docker compose -f compose.prod.yml exec -T postgres pg_dump -U teisync -Fc teisync > teisync-$(date +%F-%H%M).dump
@@ -349,6 +524,12 @@ docker compose -f compose.prod.yml up -d teisync           # the old container d
 docker compose -f compose.prod.yml ps teisync              # healthy
 docker compose -f compose.prod.yml logs --since 5m teisync
 ```
+
+When a release changes the `postgres` service in `compose.prod.yml` (WAL archiving and the `pgbackup` volume came
+that way), apply it on its own first, in a quiet minute: `docker compose -f compose.prod.yml up -d postgres`
+(Postgres restarts; devices retry). For archiving, check that
+`docker compose -f compose.prod.yml exec postgres psql -U teisync -Atc 'SHOW archive_mode'` says `on`. A deployment
+from before the schema mount needs `deploy/schema.toml` (`touch` it when the app has none) before `up`.
 
 Devices are asked to reconnect (WebSocket close 1012) and catch up from their cursors. To roll back, set
 `TEISYNC_IMAGE` to the previous tag (the old image is still there) and `up -d teisync` again. If the database must go
@@ -424,10 +605,68 @@ Devices that synced after the backup was taken hold changes the restored server 
 re-pushing those changes automatically (design §12, "Server restored from backup") is tracked in
 [#184](https://github.com/teispace/teisync/issues/184) and not complete yet, so for now:
 
-- prefer point-in-time recovery to the latest moment you can, to keep that gap small;
+- prefer point-in-time recovery to the latest moment you can: a device that wrote after the restore point stops
+  pushing to that space ([what devices do](#point-in-time-recovery-with-the-production-compose));
 - after a restore, delete the stored epoch before starting the server, so the restored database is told apart from
   the old one once devices check it: `DELETE FROM meta WHERE key = 'backend_epoch';` (the same on every backend; the
   server makes a new one at start).
+
+### Point-in-time recovery with the production compose
+
+Postgres in `compose.prod.yml` archives every finished WAL segment to the `pgbackup` volume (`wal/`), and at least
+one a minute when it is quiet (`archive_timeout = 60`). `deploy/pitr.sh` takes base backups into the same volume
+(`base/`) and restores from them. Take the first one once the stack is up:
+
+<!-- rehearsal: pitr-backup -->
+```sh
+./pitr.sh backup
+./pitr.sh list
+```
+
+Then daily from cron, keeping a week (`prune` keeps the newest base backups and the WAL they need):
+`15 3 * * * /opt/teisync/deploy/pitr.sh backup && /opt/teisync/deploy/pitr.sh prune 7`. Copy the `teisync_pgbackup`
+and `teisync_files` volumes (under `/var/lib/docker/volumes/`) off the machine with your backup tool, or snapshot
+the disk at your provider: a backup on the machine it protects is lost with it.
+
+To restore, name the moment in UTC, or `latest` for everything the archive has:
+
+<!-- rehearsal: pitr-restore -->
+```sh
+./pitr.sh restore '<YYYY-MM-DD HH:MM:SS+00>'
+./pitr.sh backup                              # the restored database is on a new timeline: back it up afresh
+```
+
+`restore` stops teisync, sends the WAL segment in progress to the archive while Postgres still runs, stops Postgres,
+moves its data aside to `pre-restore/<time>` in the backup volume (delete it once the restore is good), unpacks the
+newest base backup from before the target, replays the archive up to the target, promotes, deletes the stored epoch
+and starts teisync. It prints how long it took. Restore the file store to the same moment or later.
+
+**What devices do after a restore**, as the CI rehearsal measures it: two devices write before the base backup,
+before the target, after the target (accepted by the server), and while the server is down for the restore; then
+they reconnect. The job's summary has each run's numbers.
+
+- **Time.** `restore` takes 12 to 14 s on CI's runner, with a database of a few megabytes: most of it is stopping
+  and starting the containers. Unpacking the base backup and replaying the WAL since it grow with their size; time
+  your own on the VM.
+- **Up to the target** everything is back, and devices reconnect and go live at once.
+- **The epoch.** `restore` deletes the stored epoch and the server makes a new one at start; devices take it from
+  the handshake and do nothing else with it yet ([#184](https://github.com/teispace/teisync/issues/184)).
+- **Writes after the target that the server had accepted** are gone from the server and not pushed again: the
+  devices dropped them from their outboxes once accepted. They stay on the devices that made or received them.
+- **A device that wrote after the target stops syncing its writes to that space.** The server counts each device's
+  changes per space, and the restore took that count back to the target, so the device's next change leaves a gap
+  (`device sequence gap: expected N`). The server answers "later" and the device waits: what it wrote while the
+  server was down, and everything it writes after, stays in its outbox. The sync inspector shows it as
+  `push_waiting` with that message.
+- **A device that had pulled past the target misses what is written after the restore**, live and on reconnect,
+  until the space's log grows past where it had read: the restored log starts again below its position. A device
+  that wrote nothing after the target pushes normally (the server takes its writes), but the devices that had read
+  past the target don't see them, and none of them sees a write from the backend either.
+
+So, until #184 lets devices push again what a restore lost and read again from the restored log: restore to
+`latest` whenever the database is still there (`restore` sends the WAL in progress to the archive first, so
+`latest` loses no committed write and leaves no device ahead of the log), and to an earlier moment only when losing
+the writes after it is the point, knowing the devices in those spaces stop syncing them until #184 lands.
 
 ## Accounts, data rights and support
 
@@ -584,3 +823,22 @@ FROM changes;
 
 Files (`store = "fs"`) take their own space on the `files` volume: plan it from the app's attachment sizes, apart
 from the database.
+
+## First release: what a person checks
+
+CI rehearses everything above on a fresh machine (`.github/workflows/rehearsal.yml`): this guide's commands, the
+production compose behind Caddy, two devices on the SDK through it (sign-in, sync both ways, live location, a push to
+a stand-in for FCM, a share link with live location opened without an account), and a point-in-time restore. What
+it can't do needs a person, once, before the apps ship:
+
+1. **A real domain and TLS.** DNS for `TEISYNC_DOMAIN` at the VM, `ACME_EMAIL` a real address, and from a phone on
+   mobile data: `https://<TEISYNC_DOMAIN>/readyz` answers, and `/v1/admin/tenants` is 404. CI's Caddy uses its own
+   CA, which the SDK doesn't trust.
+2. **The VM's size.** Install on the machine in [R1 on one machine](#r1-on-one-machine); after the first week of
+   real use, run the `bytes_per_change` query there, check `docker stats` against the memory estimates, and resize
+   the disk before 70% full.
+3. **Two phones on the Teiride app.** Sign in through Teiride's backend (its real `[[tenants]]` entry), start a ride,
+   see each other's notes and live location, open a share link in a phone's browser.
+4. **Real push credentials.** The APNs key and FCM service account in `.env` as above; a push reaches each phone,
+   locked, on iOS and Android.
+5. **Backups off the machine.** The cron line above runs, and the volumes reach your off-machine copy.
