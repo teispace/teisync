@@ -25,6 +25,7 @@ on:
       - "cliff.toml"
       - "scripts/release.sh"
       - "sdk/scripts/**"
+      - "sdk/mobile-cflags.sh"
       - "sdk/swift/scripts/**"
       - "sdk/kotlin/scripts/**"
       - "sdk/kotlin/build.gradle.kts"

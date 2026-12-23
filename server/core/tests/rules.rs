@@ -334,6 +334,10 @@ async fn spaces_access_and_parameters_bound_what_a_subscription_reads() {
     assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
     let id = da.subscribe("list_recent", &BTreeMap::from([("list".to_owned(), Value::I64(3))])).unwrap();
     assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
+    // A rule stream is read whole: asking it for a page is refused (design §6.4, queries).
+    let paged = BTreeMap::from([(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(10))]);
+    let id = da.subscribe("my_open_tasks", &paged).unwrap();
+    assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
     // An unknown stream isn't a rule (it may be a window).
     assert!(w.server.subscribe_rules(&sa, 9, "nope", &BTreeMap::new(), &[], None).await.unwrap().is_none());
 

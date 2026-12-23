@@ -757,6 +757,11 @@ message SubscribeRequest {
   string stream = 1;
   // Its parameters.
   map<string, teisync.sync.v1.ValueMsg> params = 2;
+  // Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+  // cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+  uint32 limit = 3;
+  // The page after the first: the next_cursor of the page before (empty: the first page).
+  bytes cursor = 4;
 }
 
 // The subscription.
@@ -813,6 +818,9 @@ message Window {
   optional string error = 7;
   // The records, in order, as visible on this device (records not on the device are skipped).
   repeated Row rows = 8;
+  // A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+  // more pages, or a stream that isn't paged.
+  bytes next_cursor = 9;
 }
 
 // How a file is stored.

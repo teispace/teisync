@@ -393,6 +393,14 @@ class TeisyncClientTest {
             val window = client.window(id)!!
             assertEquals("comments", window.stream)
             assertEquals(0L, window.listVersion)
+            // A page is a subscription of its own; no next page before the server answers.
+            val cursor = ByteString.copyFrom(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 20))
+            val page = client.subscribePage("comments", params, limit = 20, cursor = cursor)
+            assertNotEquals(id, page)
+            val paged = client.window(page)!!
+            assertEquals(cursor, paged.paramsMap["@cursor"]!!.bytesValue)
+            assertTrue(paged.nextCursor.isEmpty)
+            client.unsubscribe(page)
             client.refresh(id)
             client.unsubscribe(id)
             assertNull(client.window(id))
