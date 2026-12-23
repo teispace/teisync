@@ -321,6 +321,16 @@ enum Method {
   // SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
   // Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
   METHOD_SEARCH = 350;
+  // PlanUploadsRequest -> TransferPlanReply. Hands due uploads to the host's background transfer service (an iOS
+  // background URLSession, Android WorkManager), which keeps going while the app is suspended or killed (design §9,
+  // background transfers). Needs the network and OpenRequest.files. 370 to 379 are background transfers'.
+  METHOD_PLAN_UPLOADS = 370;
+  // PlanDownloadRequest -> TransferPlanReply. Plans a download to a path for the host's background transfer
+  // service; a file this device holds is written at once. Needs OpenRequest.files, and the network otherwise.
+  METHOD_PLAN_DOWNLOAD = 371;
+  // ReportTransferRequest -> ReportTransferReply. A planned task finished; the file's last one commits the upload or
+  // puts the download in place. Needs OpenRequest.files, and the network for an upload's commit.
+  METHOD_REPORT_TRANSFER = 372;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2155,6 +2165,94 @@ message SetTransferPolicyRequest {
 
 // Noted.
 message SetTransferPolicyReply {}
+
+// Hands up to `max_files` due uploads to the host: one task per object the server doesn't hold yet, a request that
+// sends a staged file as its body. The files are the host's for a day (the engine's own worker leaves them) unless a
+// failure is reported first. A file the server already holds is committed at once.
+message PlanUploadsRequest {
+  // At most this many files (1 to 64; 0: 8).
+  uint32 max_files = 1;
+}
+
+// Plans downloading a file to a path: tasks that write its objects to the paths they name. After the last one is
+// reported the engine checks the file and puts it at the path, as FETCH_TO_PATH does.
+message PlanDownloadRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+  // Where the file goes on this device.
+  string path = 2;
+}
+
+// A header of a transfer task's request.
+message TransferHeader {
+  string name = 1;
+  string value = 2;
+}
+
+// One request for the host to run, then report with its id.
+message TransferTask {
+  // For REPORT_TRANSFER.
+  uint64 id = 1;
+  // An upload: send the file at `path` as the body. Else a download: write the response body to `path`, replacing
+  // what is there.
+  bool upload = 2;
+  // The HTTP method.
+  string method = 3;
+  // The presigned URL.
+  string url = 4;
+  // Headers to send with it.
+  repeated TransferHeader headers = 5;
+  // The file to send or write.
+  string path = 6;
+  // Bytes to send (uploads); for a download, the file's size when the task is the whole file, else 0.
+  uint64 size = 7;
+}
+
+// Transfers for the host to run.
+message TransferPlanReply {
+  // The requests; empty when nothing needs the network (a download already in place).
+  repeated TransferTask tasks = 1;
+  // The transfer policy, for the host to apply to the requests: may they use a metered network (iOS
+  // allowsExpensiveNetworkAccess, Android NetworkType.CONNECTED rather than UNMETERED)?
+  bool on_metered = 2;
+  // May they run in low-power mode (Android: no battery-not-low constraint)?
+  bool on_low_power = 3;
+  // When the next upload is due (Unix ms): a retry, or the end of a lease. Plan again then; 0 when none waits.
+  uint64 next_at_ms = 4;
+}
+
+// A planned task finished.
+message ReportTransferRequest {
+  // TransferTask.id.
+  uint64 task = 1;
+  // It succeeded (a 2xx answer, and for a download its body is at the task's path).
+  bool ok = 2;
+  // Else what went wrong (the HTTP status and body, or the network error).
+  string error = 3;
+}
+
+// What a reported task meant for its file.
+enum TransferState {
+  TRANSFER_STATE_UNSPECIFIED = 0;
+  // Other tasks of the file are still running.
+  TRANSFER_STATE_PENDING = 1;
+  // The file is done: an upload committed, a download checked and at its path.
+  TRANSFER_STATE_DONE = 2;
+  // The upload is back in the queue, due again at `retry_at_ms`: plan again then.
+  TRANSFER_STATE_RETRY = 3;
+  // The upload was refused for good, or the download failed (plan it again to retry): see `error`.
+  TRANSFER_STATE_FAILED = 4;
+  // Not a task waiting for a report (reported before, or its file finished, was planned again or released).
+  TRANSFER_STATE_UNKNOWN = 5;
+}
+
+message ReportTransferReply {
+  TransferState state = 1;
+  // TRANSFER_STATE_RETRY: when (Unix ms).
+  uint64 retry_at_ms = 2;
+  // TRANSFER_STATE_FAILED: why.
+  string error = 3;
+}
 
 // Points of a series (design §9b): `columns` integers per point, row after row. Scale real numbers to integers
 // first: degrees × 10⁷ for latitude and longitude, centimetres for altitude, milliseconds for time. Column 0 is the

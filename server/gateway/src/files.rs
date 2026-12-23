@@ -167,6 +167,11 @@ struct BatchIn {
     /// The device sends `POST` forms (S3 POST policies); without it, it gets `PUT` URLs.
     #[serde(default)]
     forms: bool,
+    /// Uploads: how long the URLs should work (seconds), for a background transfer that the OS may start late.
+    /// Capped at the upload expiry (objects not committed by then are collected anyway); never shorter than the
+    /// usual lifetime. Downloads ignore it.
+    #[serde(default)]
+    ttl_secs: Option<u64>,
 }
 
 /// A commit of an uploaded file to a space.
@@ -577,7 +582,12 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             Err(r) => return r,
         }
     }
-    let ttl = f.policy.url_ttl;
+    let ttl = match body.ttl_secs {
+        Some(secs) if upload => {
+            Duration::from_secs(secs).clamp(f.policy.url_ttl, f.policy.upload_expiry.max(f.policy.url_ttl))
+        }
+        _ => f.policy.url_ttl,
+    };
     let mut out = Vec::with_capacity(body.objects.len());
     for o in &body.objects {
         let (key, mut max) = match key_of(&p, blob, o) {

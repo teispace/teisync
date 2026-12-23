@@ -64,6 +64,11 @@ import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
+import com.teispace.teisync.proto.client.v1.ReportTransferReply
+import com.teispace.teisync.proto.client.v1.TransferPlanReply
+import com.teispace.teisync.proto.client.v1.planDownloadRequest
+import com.teispace.teisync.proto.client.v1.planUploadsRequest
+import com.teispace.teisync.proto.client.v1.reportTransferRequest
 import com.teispace.teisync.proto.client.v1.WindowReply
 import com.teispace.teisync.proto.client.v1.acceptRequest
 import com.teispace.teisync.proto.client.v1.accountCardRequest
@@ -242,6 +247,14 @@ public typealias KvEntry = com.teispace.teisync.proto.client.v1.KvEntry
 public typealias FileMode = com.teispace.teisync.proto.client.v1.FileMode
 public typealias UploadState = com.teispace.teisync.proto.client.v1.UploadState
 public typealias UploadPhase = com.teispace.teisync.proto.client.v1.UploadPhase
+/** Transfers for the host's background service to run ([TeisyncClient.planUploads], [TeisyncClient.planDownload]). */
+public typealias TransferPlan = com.teispace.teisync.proto.client.v1.TransferPlanReply
+/** One request of a [TransferPlan]. */
+public typealias TransferTask = com.teispace.teisync.proto.client.v1.TransferTask
+/** What a reported task meant for its file ([TeisyncClient.reportTransfer]). */
+public typealias TransferReport = com.teispace.teisync.proto.client.v1.ReportTransferReply
+/** The state in a [TransferReport]. */
+public typealias TransferState = com.teispace.teisync.proto.client.v1.TransferState
 public typealias Role = com.teispace.teisync.proto.client.v1.Role
 public typealias Member = com.teispace.teisync.proto.client.v1.Member
 /** A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys. */
@@ -1383,6 +1396,39 @@ public class TeisyncClient(
             this.onLowPower = onLowPower
         })
     }
+
+    /**
+     * Hands up to [maxFiles] due uploads to a background transfer service (design §9, background transfers; WorkManager
+     * on Android): one task per object the server doesn't hold yet, each a request that sends a staged file. Run them
+     * and report each with [reportTransfer]; the engine commits a file after its last task. The files are the host's
+     * for a day (the engine's own worker leaves them) unless a failure is reported first. Needs the network and
+     * `files` at open.
+     */
+    public suspend fun planUploads(maxFiles: Int = 8): TransferPlan =
+        TransferPlanReply.parseFrom(call(Method.METHOD_PLAN_UPLOADS, planUploadsRequest { this.maxFiles = maxFiles.coerceIn(0, 64) }))
+
+    /**
+     * Plans downloading a file (a `blob` field's value) to [path] in a background transfer service: tasks that write
+     * the file's objects to the paths they name. After the last one is reported the engine checks the file and puts
+     * it at [path], as [fetchToPath] does. A file this device holds is written at once (no tasks).
+     */
+    public suspend fun planDownload(value: Value, path: String): TransferPlan =
+        TransferPlanReply.parseFrom(call(Method.METHOD_PLAN_DOWNLOAD, planDownloadRequest {
+            this.value = value
+            this.path = path
+        }))
+
+    /**
+     * Reports a planned task: [error] null when it succeeded (a 2xx answer, and a download's body is at the task's
+     * path), else what went wrong. The file's last task commits an upload (needs the network) or puts a download in
+     * place; a failure sends the upload back to the queue with backoff (RETRY) or fails the download.
+     */
+    public suspend fun reportTransfer(task: Long, error: String? = null): TransferReport =
+        ReportTransferReply.parseFrom(call(Method.METHOD_REPORT_TRANSFER, reportTransferRequest {
+            this.task = task
+            this.ok = error == null
+            this.error = error ?: ""
+        }))
 
     // Series (ride tracks, sensor logs; design §9b)
 

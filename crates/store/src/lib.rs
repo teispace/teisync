@@ -40,7 +40,10 @@ pub use authors::Author;
 pub use cipher::StoreKey;
 pub use error::StoreError;
 pub use export::{ExportCounts, FileIn, FileOut};
-pub use files::{FileObject, MAX_TRANSFER_WAIT_MS, NewUpload, Release, Upload, UploadState, staged_name};
+pub use files::{
+    BACKGROUND_LEASE_MS, FileObject, FinishedTask, MAX_TRANSFER_WAIT_MS, NewUpload, Release, Upload, UploadState,
+    staged_name,
+};
 pub use franking::Franked;
 pub use fts::{SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, Snippet};
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
