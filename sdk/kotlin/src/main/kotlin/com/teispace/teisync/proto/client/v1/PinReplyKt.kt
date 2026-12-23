@@ -12,7 +12,7 @@ public inline fun pinReply(block: com.teispace.teisync.proto.client.v1.PinReplyK
   com.teispace.teisync.proto.client.v1.PinReplyKt.Dsl._create(com.teispace.teisync.proto.client.v1.PinReply.newBuilder()).apply { block() }._build()
 /**
  * ```
- * Pinned.
+ * Pinned. A record this device had let go of for its age comes back with the next sync.
  * ```
  *
  * Protobuf type `teisync.client.v1.PinReply`

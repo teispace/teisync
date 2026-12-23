@@ -17,6 +17,8 @@ public typealias MutationCall = Teisync_Client_V1_MutationCall
 public typealias Window = Teisync_Client_V1_Window
 public typealias KvEntry = Teisync_Client_V1_KvEntry
 public typealias PinnedRecord = Teisync_Client_V1_PinnedRecord
+/// A record this device let go of for its age (`id`, and `by`, its `by` field's value in Unix milliseconds).
+public typealias EvictedRecord = Teisync_Client_V1_EvictedRecord
 public typealias FileMode = Teisync_Client_V1_FileMode
 public typealias UploadState = Teisync_Client_V1_UploadState
 public typealias UploadPhase = Teisync_Client_V1_UploadPhase
@@ -846,8 +848,9 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.freed
     }
 
-    /// Pins a record for offline use: time never evicts it from this device (a feed window's TTL, a stream's
-    /// `since` window). Losing access to its space still takes it away.
+    /// Pins a record for offline use: time never evicts it from this device (load by recency, a feed window's TTL, a
+    /// stream's `since` window). Losing access to its space still takes it away. One this device let go of for its
+    /// age comes back with the next change, or when opened (`openRecord`).
     public func pin(space: Data, collection: String, id: Data) async throws {
         var req = Teisync_Client_V1_PinRequest()
         req.space = space
@@ -870,6 +873,29 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_PinnedRequest()
         req.space = space
         let reply: Teisync_Client_V1_PinnedReply = try await call(.pinned, req)
+        return reply.records
+    }
+
+    /// A record as `get` reads it, fetched from the server first when this device let it go of for its age (a
+    /// collection's `load = { instant_within, by }`); it then stays for the window TTL, offline too. Needs the network
+    /// only for such a record; nil when there is no such record.
+    public func openRecord(space: Data, collection: String, id: Data) async throws -> Row? {
+        var req = Teisync_Client_V1_GetRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_GetReply = try await call(.openRecord, req)
+        return reply.hasRow ? reply.row : nil
+    }
+
+    /// The records of `collection` this device let go of for their age, newest first, records in Trash left out; at
+    /// most `limit` (0: all). `openRecord` brings one back.
+    public func evicted(space: Data, collection: String, limit: Int = 0) async throws -> [EvictedRecord] {
+        var req = Teisync_Client_V1_EvictedRequest()
+        req.space = space
+        req.collection = collection
+        req.limit = UInt32(clamping: limit)
+        let reply: Teisync_Client_V1_EvictedReply = try await call(.evicted, req)
         return reply.records
     }
 

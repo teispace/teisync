@@ -1136,6 +1136,57 @@ public enum Method
    * <code>METHOD_SEARCH = 350;</code>
    */
   METHOD_SEARCH(350),
+  /**
+   * <pre>
+   * PinRequest -&gt; PinReply. Keeps a record on this device: time never evicts it (load by recency, a feed window's
+   * TTL, a stream's `since` window). Local. 410 to 419 are load by recency's (#175).
+   * </pre>
+   *
+   * <code>METHOD_PIN = 410;</code>
+   */
+  METHOD_PIN(410),
+  /**
+   * <pre>
+   * UnpinRequest -&gt; UnpinReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNPIN = 411;</code>
+   */
+  METHOD_UNPIN(411),
+  /**
+   * <pre>
+   * PinnedRequest -&gt; PinnedReply. The records pinned in a space. Local.
+   * </pre>
+   *
+   * <code>METHOD_PINNED = 412;</code>
+   */
+  METHOD_PINNED(412),
+  /**
+   * <pre>
+   * OffloadRequest -&gt; OffloadReply. Drops this device's cached copy of a file; FETCH downloads it again. Local.
+   * </pre>
+   *
+   * <code>METHOD_OFFLOAD = 413;</code>
+   */
+  METHOD_OFFLOAD(413),
+  /**
+   * <pre>
+   * GetRequest -&gt; GetReply. A record, fetched from the server by id when this device let it go for its age (a
+   * collection's `load = { instant_within, by }`). Needs the network only for such a record.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_RECORD = 414;</code>
+   */
+  METHOD_OPEN_RECORD(414),
+  /**
+   * <pre>
+   * EvictedRequest -&gt; EvictedReply. The records of a collection this device let go of for their age, newest first,
+   * to list them; OPEN_RECORD brings one back. Local.
+   * </pre>
+   *
+   * <code>METHOD_EVICTED = 415;</code>
+   */
+  METHOD_EVICTED(415),
   UNRECOGNIZED(-1),
   ;
 
@@ -2259,6 +2310,57 @@ public enum Method
    * <code>METHOD_SEARCH = 350;</code>
    */
   public static final int METHOD_SEARCH_VALUE = 350;
+  /**
+   * <pre>
+   * PinRequest -&gt; PinReply. Keeps a record on this device: time never evicts it (load by recency, a feed window's
+   * TTL, a stream's `since` window). Local. 410 to 419 are load by recency's (#175).
+   * </pre>
+   *
+   * <code>METHOD_PIN = 410;</code>
+   */
+  public static final int METHOD_PIN_VALUE = 410;
+  /**
+   * <pre>
+   * UnpinRequest -&gt; UnpinReply. Local.
+   * </pre>
+   *
+   * <code>METHOD_UNPIN = 411;</code>
+   */
+  public static final int METHOD_UNPIN_VALUE = 411;
+  /**
+   * <pre>
+   * PinnedRequest -&gt; PinnedReply. The records pinned in a space. Local.
+   * </pre>
+   *
+   * <code>METHOD_PINNED = 412;</code>
+   */
+  public static final int METHOD_PINNED_VALUE = 412;
+  /**
+   * <pre>
+   * OffloadRequest -&gt; OffloadReply. Drops this device's cached copy of a file; FETCH downloads it again. Local.
+   * </pre>
+   *
+   * <code>METHOD_OFFLOAD = 413;</code>
+   */
+  public static final int METHOD_OFFLOAD_VALUE = 413;
+  /**
+   * <pre>
+   * GetRequest -&gt; GetReply. A record, fetched from the server by id when this device let it go for its age (a
+   * collection's `load = { instant_within, by }`). Needs the network only for such a record.
+   * </pre>
+   *
+   * <code>METHOD_OPEN_RECORD = 414;</code>
+   */
+  public static final int METHOD_OPEN_RECORD_VALUE = 414;
+  /**
+   * <pre>
+   * EvictedRequest -&gt; EvictedReply. The records of a collection this device let go of for their age, newest first,
+   * to list them; OPEN_RECORD brings one back. Local.
+   * </pre>
+   *
+   * <code>METHOD_EVICTED = 415;</code>
+   */
+  public static final int METHOD_EVICTED_VALUE = 415;
 
 
   @java.lang.Override
@@ -2417,6 +2519,12 @@ public enum Method
       case 323: return METHOD_REVOKE_SUPPORT;
       case 330: return METHOD_LEAVE_WITH;
       case 350: return METHOD_SEARCH;
+      case 410: return METHOD_PIN;
+      case 411: return METHOD_UNPIN;
+      case 412: return METHOD_PINNED;
+      case 413: return METHOD_OFFLOAD;
+      case 414: return METHOD_OPEN_RECORD;
+      case 415: return METHOD_EVICTED;
       default: return null;
     }
   }

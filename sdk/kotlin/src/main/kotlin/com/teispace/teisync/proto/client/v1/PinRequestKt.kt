@@ -12,8 +12,8 @@ public inline fun pinRequest(block: com.teispace.teisync.proto.client.v1.PinRequ
   com.teispace.teisync.proto.client.v1.PinRequestKt.Dsl._create(com.teispace.teisync.proto.client.v1.PinRequest.newBuilder()).apply { block() }._build()
 /**
  * ```
- * Pins a record for offline use: time never evicts it (a feed window's TTL, a stream's `since` window). Losing access
- * to its space still takes it away.
+ * Pins a record: time never evicts it from this device (load by recency, a feed window's TTL, a stream's `since`
+ * window). Losing access to its space still takes it away.
  * ```
  *
  * Protobuf type `teisync.client.v1.PinRequest`

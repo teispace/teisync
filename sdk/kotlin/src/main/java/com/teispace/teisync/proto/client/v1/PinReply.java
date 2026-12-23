@@ -7,7 +7,7 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * Pinned.
+ * Pinned. A record this device had let go of for its age comes back with the next sync.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.PinReply}
@@ -105,7 +105,7 @@ public  final class PinReply extends
 
   /**
    * <pre>
-   * Pinned.
+   * Pinned. A record this device had let go of for its age comes back with the next sync.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.PinReply}

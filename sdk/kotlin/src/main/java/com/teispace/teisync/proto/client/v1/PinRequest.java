@@ -7,8 +7,8 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * Pins a record for offline use: time never evicts it (a feed window's TTL, a stream's `since` window). Losing access
- * to its space still takes it away.
+ * Pins a record: time never evicts it from this device (load by recency, a feed window's TTL, a stream's `since`
+ * window). Losing access to its space still takes it away.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.PinRequest}
@@ -254,8 +254,8 @@ public  final class PinRequest extends
 
   /**
    * <pre>
-   * Pins a record for offline use: time never evicts it (a feed window's TTL, a stream's `since` window). Losing access
-   * to its space still takes it away.
+   * Pins a record: time never evicts it from this device (load by recency, a feed window's TTL, a stream's `since`
+   * window). Losing access to its space still takes it away.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.PinRequest}

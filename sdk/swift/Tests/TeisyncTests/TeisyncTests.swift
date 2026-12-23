@@ -822,6 +822,11 @@ final class TeisyncTests: XCTestCase {
         try await client.unpin(space: space, collection: "note", id: note)
         let none = try await client.pinned(space: space)
         XCTAssertTrue(none.isEmpty)
+        // A record this device holds opens without a server; nothing was let go of for its age.
+        let opened = try await client.openRecord(space: space, collection: "note", id: note)
+        XCTAssertEqual(opened?.id, note)
+        let evicted = try await client.evicted(space: space, collection: "note")
+        XCTAssertTrue(evicted.isEmpty)
         do {
             _ = try await client.offload(.text("not a file"))
             XCTFail("expected invalid")

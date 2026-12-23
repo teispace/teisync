@@ -7,8 +7,8 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * Frees the space a file takes on this device. Refused (INVALID) while the file waits to upload: this device holds
- * its only copy.
+ * Frees the space a file takes on this device. Refused (INVALID) while the file waits to upload, or lives only on
+ * this device (a local space): this device holds its only copy.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.OffloadRequest}
@@ -174,8 +174,8 @@ public  final class OffloadRequest extends
 
   /**
    * <pre>
-   * Frees the space a file takes on this device. Refused (INVALID) while the file waits to upload: this device holds
-   * its only copy.
+   * Frees the space a file takes on this device. Refused (INVALID) while the file waits to upload, or lives only on
+   * this device (a local space): this device holds its only copy.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.OffloadRequest}

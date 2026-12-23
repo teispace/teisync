@@ -832,6 +832,9 @@ class TeisyncClientTest {
             assertEquals(note, pinned[0].id)
             client.unpin(space, "note", note)
             assertTrue(client.pinned(space).isEmpty())
+            // A record this device holds opens without a server; nothing was let go of for its age.
+            assertEquals(note, client.openRecord(space, "note", note)?.id)
+            assertTrue(client.evicted(space, "note").isEmpty())
             try {
                 client.offload(Values.text("not a file"))
                 fail("expected an error")

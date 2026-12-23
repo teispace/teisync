@@ -12,8 +12,8 @@ public inline fun offloadRequest(block: com.teispace.teisync.proto.client.v1.Off
   com.teispace.teisync.proto.client.v1.OffloadRequestKt.Dsl._create(com.teispace.teisync.proto.client.v1.OffloadRequest.newBuilder()).apply { block() }._build()
 /**
  * ```
- * Frees the space a file takes on this device. Refused (INVALID) while the file waits to upload: this device holds
- * its only copy.
+ * Frees the space a file takes on this device. Refused (INVALID) while the file waits to upload, or lives only on
+ * this device (a local space): this device holds its only copy.
  * ```
  *
  * Protobuf type `teisync.client.v1.OffloadRequest`
