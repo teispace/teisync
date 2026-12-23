@@ -409,12 +409,19 @@ fn pinned_records_are_listed_until_unpinned() {
     let _: pb::PinReply = e.call(Method::Pin, &pin).unwrap();
     let pinned = e.call::<pb::PinnedReply>(Method::Pinned, &pb::PinnedRequest { space: s.clone() }).unwrap();
     assert_eq!(pinned.records, vec![pb::PinnedRecord { collection: "note".into(), id: id.clone() }]);
-    let unpin = pb::UnpinRequest { space: s.clone(), collection: "note".into(), id };
+    let unpin = pb::UnpinRequest { space: s.clone(), collection: "note".into(), id: id.clone() };
     let _: pb::UnpinReply = e.call(Method::Unpin, &unpin).unwrap();
     let pinned = e.call::<pb::PinnedReply>(Method::Pinned, &pb::PinnedRequest { space: s.clone() }).unwrap();
     assert_eq!(pinned.records, vec![]);
-    let kv = pb::PinRequest { space: s, collection: "prefs".into(), id: vec![7; 16] };
+    let kv = pb::PinRequest { space: s.clone(), collection: "prefs".into(), id: vec![7; 16] };
     assert_eq!(e.call::<pb::PinReply>(Method::Pin, &kv).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Opening a record this device holds reads it here, without a server; nothing was let go of for its age.
+    let open = pb::GetRequest { space: s.clone(), collection: "note".into(), id: id.clone() };
+    let row = e.call::<pb::GetReply>(Method::OpenRecord, &open).unwrap().row.unwrap();
+    assert_eq!(row.id, id);
+    let evicted = pb::EvictedRequest { space: s, collection: "note".into(), limit: 0 };
+    assert_eq!(e.call::<pb::EvictedReply>(Method::Evicted, &evicted).unwrap().records, vec![]);
 }
 
 #[test]

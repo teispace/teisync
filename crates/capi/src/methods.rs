@@ -107,6 +107,7 @@ macro_rules! remote_methods {
             | Method::DenySupport
             | Method::RevokeSupport
             | Method::LeaveWith
+            | Method::OpenRecord
     };
 }
 
@@ -166,6 +167,12 @@ pub(crate) fn remote(method: u32) -> Option<Method> {
 pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method, req: &[u8]) -> Result<Vec<u8>, Fail> {
     let api_url = remote.api_url.as_str();
     Ok(match method {
+        Method::OpenRecord => {
+            let r: pb::GetRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            let row = client.open_record(space, &r.collection, id).await.map_err(sdk)?;
+            pb::GetReply { row: row.map(convert::row) }.encode_to_vec()
+        }
         Method::Fetch => {
             let value = convert::value(decode::<pb::FetchRequest>(req)?.value)?;
             pb::FetchReply { data: client.fetch(&value).await.map_err(sdk)? }.encode_to_vec()
@@ -1010,6 +1017,17 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 .map(|(collection, id)| pb::PinnedRecord { collection, id: id.as_bytes().to_vec() })
                 .collect();
             pb::PinnedReply { records }.encode_to_vec()
+        }
+        Ok(Method::Evicted) => {
+            let r: pb::EvictedRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let records = client
+                .evicted(space, &r.collection, r.limit as usize)
+                .map_err(sdk)?
+                .into_iter()
+                .map(|(id, by)| pb::EvictedRecord { id: id.as_bytes().to_vec(), by })
+                .collect();
+            pb::EvictedReply { records }.encode_to_vec()
         }
         Ok(Method::Offload) => {
             let r: pb::OffloadRequest = decode(req)?;
