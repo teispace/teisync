@@ -22,10 +22,12 @@ psql() { "${compose[@]}" exec -T -u postgres postgres psql -U teisync -d teisync
 in_volumes() { "${compose[@]}" run --rm --no-deps -T --entrypoint sh postgres -euc "$@"; }
 
 backup() {
-  local name
-  name="$(date -u +%Y%m%dT%H%M%SZ)"
+  local partial="$b/base/.partial-$$" name
   # Tar format, compressed, with the WAL it needs streamed alongside (pg_wal.tar.gz): each one restores on its own.
-  "${compose[@]}" exec -T -u postgres postgres pg_basebackup -U teisync -D "$b/base/$name" -Ft -z -c fast
+  "${compose[@]}" exec -T -u postgres postgres pg_basebackup -U teisync -D "$partial" -Ft -z -c fast
+  # Named for when it finished: a restore can reach any moment after that, and none before.
+  name="$(date -u +%Y%m%dT%H%M%SZ)"
+  "${compose[@]}" exec -T -u postgres postgres mv "$partial" "$b/base/$name"
   echo "base backup $name"
 }
 
@@ -41,19 +43,32 @@ restore() {
   if [[ $target != latest ]]; then
     cut="$(date -u -d "$target" +%Y%m%dT%H%M%SZ)"
   fi
-  # The newest base backup that started before the target.
+  # The newest base backup that finished before the target.
   base="$(in_volumes 'ls "$1/base"' sh "$b" | sort | awk -v cut="$cut" '$0 < cut' | tail -1)"
   [[ -n $base ]] || { echo "no base backup from before $target" >&2; exit 1; }
   echo "restoring to $target from base backup $base"
 
   "${compose[@]}" stop teisync
   # While Postgres still runs, the WAL segment in progress goes to the archive too, so the target can be the last
-  # moment before the stop.
+  # moment before the stop. If the archive doesn't take it, nothing has changed yet: teisync starts again and the
+  # restore stops here (PITR_FORCE=1 restores anyway, from what the archive has).
   if seg="$(psql -c 'SELECT pg_walfile_name(pg_switch_wal())' 2>/dev/null)"; then
+    local archived=
     for _ in $(seq 60); do
-      [[ "$(psql -c "SELECT coalesce(last_archived_wal >= '$seg', false) FROM pg_stat_archiver")" == t ]] && break
+      if [[ "$(psql -c "SELECT coalesce(last_archived_wal >= '$seg', false) FROM pg_stat_archiver")" == t ]]; then
+        archived=1
+        break
+      fi
       sleep 1
     done
+    if [[ -z $archived && -z ${PITR_FORCE:-} ]]; then
+      psql -c 'SELECT last_archived_wal, last_failed_wal, last_failed_time FROM pg_stat_archiver' >&2
+      "${compose[@]}" up -d teisync
+      echo "WAL segment $seg didn't reach the archive in 60 s (above: the archiver's state); nothing was restored" >&2
+      exit 1
+    fi
+  else
+    echo "Postgres isn't answering: restoring from what the archive has" >&2
   fi
   "${compose[@]}" stop postgres
 
@@ -109,6 +124,7 @@ prune() {
     first=$(tar xzf "$b/base/$oldest/base.tar.gz" -O backup_label | sed -n "s/^START WAL LOCATION: .*(file \([0-9A-F]*\))$/\1/p")
     [ -n "$first" ] || { echo "no START WAL LOCATION in $oldest" >&2; exit 1; }
     for old in $(ls "$b/base" | sort | head -n $((n - keep))); do rm -rf "${b:?}/base/$old"; echo "removed base backup $old"; done
+    rm -rf "$b"/base/.partial-*   # left by a base backup that failed
     pg_archivecleanup "$b/wal" "$first"
     echo "kept WAL from $first"
   ' sh "$b" "$keep"

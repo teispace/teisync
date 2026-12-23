@@ -420,6 +420,12 @@ docker compose -f compose.prod.yml ps teisync              # healthy
 docker compose -f compose.prod.yml logs --since 5m teisync
 ```
 
+When a release changes the `postgres` service in `compose.prod.yml` (WAL archiving and the `pgbackup` volume came
+that way), apply it on its own first, in a quiet minute: `docker compose -f compose.prod.yml up -d postgres`
+(Postgres restarts; devices retry). For archiving, check that
+`docker compose -f compose.prod.yml exec postgres psql -U teisync -Atc 'SHOW archive_mode'` says `on`. A deployment
+from before the schema mount needs `deploy/schema.toml` (`touch` it when the app has none) before `up`.
+
 Devices are asked to reconnect (WebSocket close 1012) and catch up from their cursors. To roll back, set
 `TEISYNC_IMAGE` to the previous tag (the old image is still there) and `up -d teisync` again. If the database must go
 back too: `docker compose -f compose.prod.yml stop teisync`, then

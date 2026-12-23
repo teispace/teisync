@@ -112,7 +112,9 @@ jobs:
           docker run -d --name teisync-fakes --network teisync_default -p 127.0.0.1:8099:8000 \
             -v "$PWD/.github/rehearsal/fakes.py:/fakes.py:ro" python:3.13-alpine python -u /fakes.py
           for _ in $(seq 30); do curl -fsS "$TEISYNC_REHEARSAL_FAKES/seen" && break; sleep 1; done
-          echo "TEISYNC_REHEARSAL_ADMIN=$(sed -n 's/^TEISYNC_ADMIN_TOKEN=//p' deploy/.env)" >> "$GITHUB_ENV"
+          token="$(sed -n 's/^TEISYNC_ADMIN_TOKEN=//p' deploy/.env)"
+          echo "::add-mask::$token"
+          echo "TEISYNC_REHEARSAL_ADMIN=$token" >> "$GITHUB_ENV"
 
       - name: The devices are built
         run: |

@@ -44,8 +44,13 @@ services:
     volumes:
       - ./teisync.toml:/etc/teisync/teisync.toml:ro
       # The app's schema, for `schema = "/etc/teisync/schema.toml"` in teisync.toml. An app without one: `touch
-      # deploy/schema.toml` and leave `schema` commented out.
-      - ./schema.toml:/etc/teisync/schema.toml:ro
+      # deploy/schema.toml` and leave `schema` commented out. A missing file stops the start (rather than Docker
+      # making a directory of that name).
+      - type: bind
+        source: ./schema.toml
+        target: /etc/teisync/schema.toml
+        read_only: true
+        bind: { create_host_path: false }
       # [files] dir with store = "fs". The image owns this path as 65532, so a new volume starts writable by the
       # server. Not needed with store = "s3".
       - files:/var/lib/teisync/files
