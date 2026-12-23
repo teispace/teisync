@@ -44,7 +44,7 @@ use teisync_foundation::{Clock, SystemClock};
 use teisync_gateway::{
     Files, Gateway, IdleListener, IpGate, Peer, SessionApi, TlsListener, contacts_router, devices_router,
     ephemeral_router, files_router, ip_gate, keys_router, links_router, members_router, observe, ops_router,
-    push_router, records_router, request_timeout, sessions_router, shares_router,
+    push_router, records_router, request_timeout, sessions_router, share_files_router, shares_router,
 };
 use teisync_schema::Schema;
 use teisync_server_core::{DEFAULT_KEY_AGE, FieldKeys, Server, SharedLimits};
@@ -562,13 +562,13 @@ async fn serve_metrics(addr: std::net::SocketAddr, router: axum::Router) -> Resu
     Ok(())
 }
 
-/// The files API over `blobs`, with its garbage collection running in the background.
+/// The files API over `blobs`, with its garbage collection running in the background, and share links' file copies.
 fn files_api<S: SyncStore, A: teisync_auth::Authenticator, B: Bus, BS: teisync_blobstore::BlobStore>(
     store: &Arc<S>,
     auth: &Arc<A>,
     blobs: &Arc<BS>,
     clock: &Arc<dyn Clock>,
-    gw: &Gateway<S, A, B>,
+    gw: &Arc<Gateway<S, A, B>>,
     policy: &config::FilePolicyConfig,
 ) -> Result<axum::Router, BoxError> {
     let (policy, gc_every) = policy.core()?;
@@ -583,7 +583,8 @@ fn files_api<S: SyncStore, A: teisync_auth::Authenticator, B: Bus, BS: teisync_b
         schema: gw.server.schema().cloned(),
     });
     tokio::spawn(files.clone().run_gc(gc_every));
-    Ok(files_router(files))
+    // Share links' file copies are served from the same store.
+    Ok(files_router(files).merge(share_files_router(gw.clone(), blobs.clone())))
 }
 
 /// The sync endpoint, ephemeral messages over HTTP, and the device, key and device-link APIs.

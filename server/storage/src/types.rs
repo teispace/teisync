@@ -1451,6 +1451,10 @@ pub struct ShareLink {
     pub pin_failures: u32,
     /// The ephemeral channel its holders follow, when it has a live part.
     pub live: Option<ShareLive>,
+    /// `SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`: what a holder who opened the link sends to follow its
+    /// live part or fetch its files. Kept apart from the body, which the last open empties. `None` for links made
+    /// before links had files and without a live part.
+    pub proof: Option<[u8; 32]>,
 }
 
 /// A share link's live part (#173): the ephemeral channel of its space whose messages its holders follow, as copies
@@ -1459,8 +1463,18 @@ pub struct ShareLink {
 pub struct ShareLive {
     /// The channel, as the schema declares it.
     pub channel: String,
-    /// `SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`: what a holder who opened the link sends to follow it.
-    pub proof: [u8; 32],
+}
+
+/// What [`SyncStore::share_file_attach`](crate::SyncStore::share_file_attach) did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum ShareFileAttach {
+    /// The link's space holds the copy for the link (now, or already).
+    Attached,
+    /// No such link in that space, or it lapsed.
+    NoLink,
+    /// Another hold of the file exists (another link's, or a space's own): a link holds only its own copies.
+    Taken,
 }
 
 impl ShareLink {
@@ -1492,22 +1506,24 @@ impl ShareLink {
             pin_check: pin_check.map(|p| p.try_into().map_err(|_| bad("pin check"))).transpose()?,
             pin_failures: count(pin_failures, "pin failures")?,
             live: None,
+            proof: None,
         })
     }
 
-    /// The live part from its stored columns (for backends): both or neither.
+    /// The live part and the proof from their stored columns (for backends). A live part needs the proof; a proof
+    /// without a channel is a link with no live part (its files need it).
     pub fn with_live_columns(
         mut self,
         channel: Option<String>,
         proof: Option<&[u8]>,
     ) -> Result<Self, crate::StoreError> {
-        self.live = match (channel, proof) {
-            (None, None) => None,
-            (Some(channel), Some(proof)) => Some(ShareLive {
-                channel,
-                proof: proof.try_into().map_err(|_| crate::StoreError::Corrupt("bad share link live proof".into()))?,
-            }),
-            _ => return Err(crate::StoreError::Corrupt("half a share link's live part".into())),
+        self.proof = proof
+            .map(|p| p.try_into().map_err(|_| crate::StoreError::Corrupt("bad share link proof".into())))
+            .transpose()?;
+        self.live = match (channel, self.proof) {
+            (None, _) => None,
+            (Some(channel), Some(_)) => Some(ShareLive { channel }),
+            (Some(_), None) => return Err(crate::StoreError::Corrupt("half a share link's live part".into())),
         };
         Ok(self)
     }
@@ -1517,9 +1533,9 @@ impl ShareLink {
         self.live.as_ref().map(|l| l.channel.as_str())
     }
 
-    /// The live proof as stored (`NULL` without a live part).
+    /// The proof as stored in `live_proof` (`NULL` without one).
     pub fn live_proof_column(&self) -> Option<&[u8]> {
-        self.live.as_ref().map(|l| &l.proof[..])
+        self.proof.as_ref().map(|p| &p[..])
     }
 
     /// `max_opens` as stored: 0 for no cap.
@@ -1915,6 +1931,9 @@ pub struct BlobHolder {
     /// When the hold ends by its field's retention (Unix ms); `None` to keep it until released. Past it the file
     /// can't be read through this space, and garbage collection forgets the hold.
     pub expires_ms: Option<i64>,
+    /// The share link the file is a copy for (#173), when the space holds it for one: only that link serves it,
+    /// and the hold ends with the link.
+    pub share_link: Option<[u8; 16]>,
 }
 
 /// A file whose objects may need deleting: uploaded and never committed, or released by its last space.

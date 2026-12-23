@@ -86,7 +86,8 @@ pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
 pub use search::{DEFAULT_SEARCH_LIMIT, SearchBuilt, SearchHit, SearchPage, SearchQuery};
 pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
 pub use shares::{
-    MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
+    MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_FILES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare,
+    ShareStatus,
 };
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;

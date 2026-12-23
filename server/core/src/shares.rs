@@ -18,6 +18,10 @@
 //!   opened the link ([`teisync_crypto::share_proof::live_proof`] of the sealed body, kept here when the link is
 //!   made), so max opens caps who follows; a stream ends once the link would no longer open for anyone but its
 //!   spent opens ([`Server::follow_share`]).
+//! - **Files** (optional): the device copies each file the link shows, sealed under the link's own file key, and
+//!   commits each copy for the link through the files API: the link's space holds it for the link alone (quotas
+//!   count it) until the link's expiry. A holder who shows the proof of an open fetches the link's copies, and
+//!   nothing else ([`Server::share_file`]); a revoke ends their holds at once.
 
 use teisync_foundation::{AccountId, ErrorKind, SpaceId, TenantId};
 use teisync_storage::{MemberState, ShareLink, ShareLive, ShareOpen, StoreError, SyncStore};
@@ -34,6 +38,8 @@ pub const MIN_SHARE_TTL_MS: u64 = 60 * 1000;
 pub const MAX_SHARE_BYTES: usize = 1 << 20;
 /// Wrong PINs before a link stops opening.
 pub const MAX_PIN_FAILURES: u32 = 5;
+/// The most file copies (variants included) a share link holds.
+pub const MAX_SHARE_FILES: usize = 100;
 
 /// A new share link, as an admin's device posts it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -67,6 +73,15 @@ pub struct ShareStatus {
 
 fn refused(kind: ErrorKind, why: impl Into<String>) -> CoreError {
     CoreError::Refused(kind, why.into())
+}
+
+/// Checks, in time that doesn't depend on where they differ, that `proof` is `link`'s proof of an open.
+fn opened(link: &ShareLink, proof: &[u8; 32]) -> Result<(), CoreError> {
+    let want = link.proof.unwrap_or([0; 32]);
+    if link.proof.is_none() || want.iter().zip(proof).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+        return Err(refused(ErrorKind::Forbidden, "that isn't this link's proof of an open"));
+    }
+    Ok(())
 }
 
 fn gone() -> CoreError {
@@ -120,10 +135,9 @@ impl<S: SyncStore> Server<S> {
         }
         self.share_admin(tenant, account, space).await?;
         let now = self.share_now();
-        let live = share.live.map(|channel| ShareLive {
-            channel,
-            proof: teisync_crypto::share_proof::live_proof(&share.id, &share.body),
-        });
+        let live = share.live.map(|channel| ShareLive { channel });
+        // Kept for every link: its holders show it to follow the live part or fetch the link's files.
+        let proof = Some(teisync_crypto::share_proof::live_proof(&share.id, &share.body));
         let link = ShareLink {
             id: share.id,
             space,
@@ -135,6 +149,7 @@ impl<S: SyncStore> Server<S> {
             pin_check: share.pin_check,
             pin_failures: 0,
             live,
+            proof,
         };
         // Any link under the id, lapsed or not, is somebody's: never take it over.
         if self.store.share(tenant, link.id, i64::MIN).await?.is_some() {
@@ -204,11 +219,29 @@ impl<S: SyncStore> Server<S> {
     /// for a wrong proof.
     pub async fn follow_share(&self, tenant: TenantId, id: [u8; 16], proof: &[u8; 32]) -> Result<ShareLink, CoreError> {
         let link = self.share_live(tenant, id).await?;
-        let want = link.live.as_ref().map_or([0; 32], |l| l.proof);
-        if want.iter().zip(proof).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
-            return Err(refused(ErrorKind::Forbidden, "that isn't this link's proof of an open"));
-        }
+        opened(&link, proof)?;
         Ok(link)
+    }
+
+    /// The size of file copy `blob` of link `id`, for a holder who shows `proof` that they opened it (as for its
+    /// live part, [`Server::follow_share`]): the link still stands (its opens may be spent: a holder who opened it
+    /// with the last one still fetches its files), and the copy is one the link holds. `NotFound` as for an open,
+    /// or for a file the link doesn't hold; `Forbidden` for a wrong proof.
+    pub async fn share_file(
+        &self,
+        tenant: TenantId,
+        id: [u8; 16],
+        proof: &[u8; 32],
+        blob: [u8; 16],
+    ) -> Result<u64, CoreError> {
+        let link = self.standing(tenant, id).await?;
+        opened(&link, proof)?;
+        let files = self.store.share_files(tenant, id).await?;
+        files
+            .into_iter()
+            .find(|(b, _)| *b == blob)
+            .map(|(_, size)| size)
+            .ok_or_else(|| refused(ErrorKind::NotFound, "this share link holds no such file"))
     }
 
     /// `id` if it has a live part and still stands: not lapsed, revoked or locked, and its maker still an admin.

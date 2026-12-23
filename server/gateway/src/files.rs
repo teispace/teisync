@@ -47,8 +47,10 @@ use teisync_blobs::{Addr, BlobId, ObjectKind, blob_prefix, object_key};
 use teisync_blobstore::{BlobStore, Presigned, PutLimits};
 use teisync_foundation::{Clock, ErrorKind, SpaceId};
 use teisync_schema::{FilePolicy as FieldPolicy, FileRefusal};
-use teisync_server_core::{Actor, Events, FileEvent, Limiter, ROLE_ADMIN, ROLE_WRITER, SpaceRef};
-use teisync_storage::{BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, SpaceStatus, StoreError, SyncStore};
+use teisync_server_core::{Actor, Events, FileEvent, Limiter, MAX_SHARE_FILES, ROLE_ADMIN, ROLE_WRITER, SpaceRef};
+use teisync_storage::{
+    BlobGcDue, BlobHolder, MemberState, NewOutboxEvent, ShareFileAttach, SpaceStatus, StoreError, SyncStore,
+};
 use teisync_telemetry::metrics;
 
 use crate::rest::{Allow, fail, fail_kind, principal_for, unhex};
@@ -188,6 +190,11 @@ struct CommitIn {
     /// As in the upload request.
     #[serde(default)]
     media_type: Option<String>,
+    /// A share link of the space (its id: 16 bytes, hex) this file is a copy for (#173): the space holds it for the
+    /// link alone, until the link lapses (or the field's retention ends, if sooner), and only that link serves it.
+    /// The copy is one direct object (`d`) with an id no space holds; only the space's admins commit one.
+    #[serde(default)]
+    share: Option<String>,
 }
 
 /// A space letting go of a file.
@@ -632,7 +639,9 @@ const fn actor(p: &Principal) -> Actor {
 /// Commits an uploaded file to a space.
 ///
 /// `POST /v1/files/commit`: checks the quotas and that every object is stored, then records that the space holds
-/// the file (`file.added`). The account that commits it pays for it. Support access may commit.
+/// the file (`file.added`). The account that commits it pays for it. Support access may commit. With `share`, the
+/// file is a share link's copy (#173): the space holds it for that link alone until the link lapses, and only the
+/// link serves it (no event); only the space's admins commit one.
 #[utoipa::path(
     post,
     path = "/v1/files/commit",
@@ -641,8 +650,10 @@ const fn actor(p: &Principal) -> Actor {
     request_body = CommitIn,
     responses(
         (status = 204, description = "Committed"),
-        (status = 403, description = "No write access to the space", body = crate::openapi::Error),
-        (status = 409, description = "An object isn't uploaded yet", body = crate::openapi::Error),
+        (status = 400, description = "A share link's copy that isn't one direct object", body = crate::openapi::Error),
+        (status = 403, description = "No write access to the space; for a share link's copy, not an admin of the space, or (`kind: quota`) the link holds 100 files", body = crate::openapi::Error),
+        (status = 404, description = "No such share link in the space (`share`)", body = crate::openapi::Error),
+        (status = 409, description = "An object isn't uploaded yet, or a share link's copy has an id held already", body = crate::openapi::Error),
         (
             status = 413, description = "The file is larger than the field allows (JSON), or the body is over the server's limit (text)",
             content((crate::openapi::Error = "application/json"), (String = "text/plain")),
@@ -728,14 +739,56 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         return too_large("the stored file is larger than the field allows");
     }
     let id = *blob.as_bytes();
+    let now = f.clock.now_ms() as i64;
+    let expires = policy.retain_ms.map(|r| now.saturating_add(i64::try_from(r).unwrap_or(i64::MAX)));
+    if let Some(link) = body.share.as_deref() {
+        return commit_copy(f, &p, space, link, id, &body, now, expires).await;
+    }
     let events = match f.file_events(FileEvent::Added, p.tenant, space, actor(&p), &id, body.size).await {
         Ok(e) => e,
         Err(r) => return r,
     };
-    let now = f.clock.now_ms() as i64;
-    let expires = policy.retain_ms.map(|r| now.saturating_add(i64::try_from(r).unwrap_or(i64::MAX)));
     match f.store.blob_attach(p.tenant, space, id, body.size, p.account, now, expires, events).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => unavailable(e),
+    }
+}
+
+/// Commits a share link's file copy (#173): the space holds it for link `link` alone. Only the space's admins (who
+/// handle its links) commit one; the link must stand in that space, hold fewer than [`MAX_SHARE_FILES`] copies, and
+/// the copy's id must be held nowhere else. Copies raise no file events: they aren't the app's files.
+#[allow(clippy::too_many_arguments)]
+async fn commit_copy<S: SyncStore, A: Authenticator, BS: BlobStore>(
+    f: &Files<S, A, BS>,
+    p: &Principal,
+    space: SpaceId,
+    link: &str,
+    blob: [u8; 16],
+    body: &CommitIn,
+    now: i64,
+    retained: Option<i64>,
+) -> Response {
+    let Some(link) = unhex::<16>(link) else { return fail(StatusCode::BAD_REQUEST, "share must be 16 bytes of hex") };
+    if !matches!(&body.objects[..], [o] if o.kind == "d") {
+        return fail(StatusCode::BAD_REQUEST, "a share link's file copy is one direct object");
+    }
+    match f.store.membership(p.tenant, space, p.account).await {
+        Ok(Some(m)) if m.state == MemberState::Active && m.role == ROLE_ADMIN => {}
+        Ok(_) => return fail(StatusCode::FORBIDDEN, "only the space's admins add files to its share links"),
+        Err(e) => return unavailable(e),
+    }
+    match f.store.share_files(p.tenant, link).await {
+        Ok(held) if held.len() >= MAX_SHARE_FILES && !held.iter().any(|(b, _)| *b == blob) => {
+            let why = format!("a share link holds at most {MAX_SHARE_FILES} files");
+            return fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, &why);
+        }
+        Ok(_) => {}
+        Err(e) => return unavailable(e),
+    }
+    match f.store.share_file_attach(p.tenant, space, link, blob, body.size, p.account, now, retained).await {
+        Ok(ShareFileAttach::Attached) => StatusCode::NO_CONTENT.into_response(),
+        Ok(ShareFileAttach::NoLink) => fail(StatusCode::NOT_FOUND, "no such share link in this space"),
+        Ok(_) => fail(StatusCode::CONFLICT, "that file id is held already"),
         Err(e) => unavailable(e),
     }
 }
@@ -910,12 +963,16 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         let holders = self.store.blob_holders(d.tenant, d.blob).await.map_err(|e| e.to_string())?;
         let (mut purged, mut left, mut next) = (0u64, 0usize, None::<i64>);
         for h in holders {
-            // A hold whose retention ended goes, released or not.
+            // A hold whose retention ended goes, released or not. A share link's copy raised no event when it
+            // came, so it raises none when it goes.
             if h.expires_ms.is_some_and(|at| at <= now) {
-                let events = self
-                    .file_events(FileEvent::Removed, d.tenant, h.space, Actor::system(), &d.blob, h.size)
-                    .await
-                    .map_err(|_| "events unavailable".to_owned())?;
+                let events = if h.share_link.is_some() {
+                    Vec::new()
+                } else {
+                    self.file_events(FileEvent::Removed, d.tenant, h.space, Actor::system(), &d.blob, h.size)
+                        .await
+                        .map_err(|_| "events unavailable".to_owned())?
+                };
                 if self.store.blob_expire(d.tenant, h.space, d.blob, now, events).await.map_err(|e| e.to_string())? {
                     purged += 1;
                 } else {

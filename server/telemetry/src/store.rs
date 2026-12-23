@@ -15,10 +15,10 @@ use teisync_storage::{
     KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
     PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
-    SyncStore,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareFileAttach, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -378,6 +378,24 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn share_delete(&self, t: TenantId, s: SpaceId, id: [u8; 16]) -> Result<bool, StoreError> {
         timed("share_delete", self.0.share_delete(t, s, id)).await
+    }
+
+    async fn share_file_attach(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        link: [u8; 16],
+        blob: [u8; 16],
+        size: u64,
+        a: AccountId,
+        now_ms: i64,
+        expires_ms: Option<i64>,
+    ) -> Result<ShareFileAttach, StoreError> {
+        timed("share_file_attach", self.0.share_file_attach(t, s, link, blob, size, a, now_ms, expires_ms)).await
+    }
+
+    async fn share_files(&self, t: TenantId, link: [u8; 16]) -> Result<Vec<([u8; 16], u64)>, StoreError> {
+        timed("share_files", self.0.share_files(t, link)).await
     }
 
     async fn recovery_set(

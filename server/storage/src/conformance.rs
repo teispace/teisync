@@ -26,9 +26,9 @@ use crate::{
     CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation, ShareLink,
-    ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
+    RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation, ShareFileAttach,
+    ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -140,6 +140,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     space_invites_claim_once_and_lapse(&*store).await;
     share_links_open_count_and_lapse(&*store).await;
     share_links_open_once_under_races(store.clone()).await;
+    share_links_hold_their_file_copies(&*store).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
     api_keys_store_list_and_end(&*store).await;
@@ -3111,7 +3112,8 @@ pub async fn share_links_open_count_and_lapse<S: SyncStore>(store: &S) {
         opens: 0,
         pin_check: n.is_multiple_of(2).then_some([n; 32]),
         pin_failures: 0,
-        live: (n == 3).then(|| ShareLive { channel: "location".into(), proof: [n; 32] }),
+        live: (n == 3).then(|| ShareLive { channel: "location".into() }),
+        proof: (n >= 3).then_some([n; 32]),
     };
     let body = |n: u8| vec![n; 100 + usize::from(n)];
     let opened = |n: u8| ShareOpen::Opened(body(n));
@@ -3134,6 +3136,7 @@ pub async fn share_links_open_count_and_lapse<S: SyncStore>(store: &S) {
     assert_eq!(store.share(t, [3; 16], now).await.unwrap(), Some(link(3, other, now + 1000, None)));
     assert_eq!(store.shares(t, s, now + 20).await.unwrap()[1].live, link(3, other, now, None).live);
     assert_eq!(store.share(t, [1; 16], now).await.unwrap().unwrap().live, None);
+    assert_eq!(store.share(t, [3; 16], now).await.unwrap().unwrap().proof, Some([3; 32]));
 
     // Opens count, and the last one takes the body with it.
     assert_eq!(store.share_open(t, [1; 16], None, 5, now).await.unwrap(), opened(1));
@@ -3185,6 +3188,74 @@ pub async fn share_links_open_count_and_lapse<S: SyncStore>(store: &S) {
     assert_eq!(store.share(t, [1; 16], now).await.unwrap(), None);
 }
 
+/// A share link's file copies (#173): held by its space for the link alone, until the link's expiry or an earlier
+/// one, counted for quotas, listed for the link only, refused for a file held otherwise or a link that isn't
+/// there, and dropped with the link when it is revoked (their files then due for collection).
+pub async fn share_links_hold_their_file_copies<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let a = AccountId::new_random();
+    let now = NOW_MS;
+    let link = |n: u8, space: SpaceId| ShareLink {
+        id: [n; 16],
+        space,
+        created_by: a,
+        created_ms: now,
+        expires_ms: now + 1000,
+        max_opens: Some(1),
+        opens: 0,
+        pin_check: None,
+        pin_failures: 0,
+        live: None,
+        proof: Some([n; 32]),
+    };
+    assert!(store.share_create(t, link(1, s), vec![1; 50], 5, now).await.unwrap());
+    assert!(store.share_create(t, link(2, s), vec![2; 50], 5, now).await.unwrap());
+    let (photo, thumb, own) = ([0x51u8; 16], [0x52u8; 16], [0x53u8; 16]);
+    let attach = |link: u8, space: SpaceId, blob: [u8; 16], expires: Option<i64>| {
+        store.share_file_attach(t, space, [link; 16], blob, 100, a, now, expires)
+    };
+    assert_eq!(attach(1, s, photo, None).await.unwrap(), ShareFileAttach::Attached);
+    assert_eq!(attach(1, s, thumb, Some(now + 10)).await.unwrap(), ShareFileAttach::Attached);
+    assert_eq!(attach(1, s, photo, None).await.unwrap(), ShareFileAttach::Attached, "again: no change");
+    assert_eq!(attach(2, s, photo, None).await.unwrap(), ShareFileAttach::Taken, "another link's copy");
+    assert!(store.blob_attach(t, s, own, 7, a, now, None, vec![]).await.unwrap());
+    assert_eq!(attach(2, s, own, None).await.unwrap(), ShareFileAttach::Taken, "a space's own file");
+    assert_eq!(attach(1, s2, [0x54; 16], None).await.unwrap(), ShareFileAttach::NoLink, "another space");
+    assert_eq!(attach(9, s, [0x54; 16], None).await.unwrap(), ShareFileAttach::NoLink, "no such link");
+    let late = store.share_file_attach(t, s, [2; 16], [0x54; 16], 1, a, now + 1000, None);
+    assert_eq!(late.await.unwrap(), ShareFileAttach::NoLink, "lapsed");
+
+    // Held for the link until its expiry or the earlier one asked for, and counted like any file.
+    let h = store.blob_holders(t, photo).await.unwrap();
+    assert_eq!((h.len(), h[0].space, h[0].share_link, h[0].expires_ms), (1, s, Some([1; 16]), Some(now + 1000)));
+    assert_eq!(store.blob_holders(t, thumb).await.unwrap()[0].expires_ms, Some(now + 10));
+    assert_eq!(store.blob_holders(t, own).await.unwrap()[0].share_link, None);
+    assert_eq!(store.share_files(t, [1; 16]).await.unwrap(), vec![(photo, 100), (thumb, 100)]);
+    assert_eq!(store.share_files(t, [2; 16]).await.unwrap(), vec![]);
+    assert_eq!(store.share_files(TenantId::new_random(), [1; 16]).await.unwrap(), vec![], "per tenant");
+    assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 207);
+    assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 207);
+    let mine = |due: &[crate::BlobGcDue]| {
+        let mut v = due.iter().filter(|d| d.tenant == t).map(|d| d.blob).collect::<Vec<_>>();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(mine(&store.blob_gc_lease(now + 10, 1, 1000).await.unwrap()), vec![thumb], "due at its expiry");
+
+    // Revoking takes the copies' holds with it, only through the link's space; their files are due at once.
+    assert!(!store.share_delete(t, s2, [1; 16]).await.unwrap());
+    assert_eq!(store.share_files(t, [1; 16]).await.unwrap().len(), 2);
+    assert!(store.share_delete(t, s, [1; 16]).await.unwrap());
+    assert_eq!(store.share_files(t, [1; 16]).await.unwrap(), vec![]);
+    assert_eq!(store.blob_holders(t, photo).await.unwrap(), vec![]);
+    assert_eq!(store.blob_holders(t, own).await.unwrap().len(), 1, "the space's own file stays");
+    assert_eq!(store.space_blob_bytes(t, s).await.unwrap(), 7);
+    assert_eq!(mine(&store.blob_gc_lease(now + 20, 1, 1000).await.unwrap()), vec![photo, thumb]);
+}
+
 /// Concurrent opens: of a link with one open left, exactly one gets the body; of a link with a PIN, wrong checks
 /// sent at once are counted one by one, so no more than the allowed tries get through.
 pub async fn share_links_open_once_under_races<S: SyncStore>(store: Arc<S>) {
@@ -3200,6 +3271,7 @@ pub async fn share_links_open_once_under_races<S: SyncStore>(store: Arc<S>) {
         pin_check,
         pin_failures: 0,
         live: None,
+        proof: None,
     };
     assert!(store.share_create(t, link(7, Some(1), None), vec![7; 64], 5, NOW_MS).await.unwrap());
     assert!(store.share_create(t, link(8, None, Some([8; 32])), vec![8; 64], 5, NOW_MS).await.unwrap());
