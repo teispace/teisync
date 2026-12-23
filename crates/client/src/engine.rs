@@ -388,6 +388,21 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Back online with private changes waiting in `spaces`: their key log is read to the end first (a removal while
+    /// offline starts a new epoch), then they are sealed and pushed (#188).
+    fn gate_on_keys(&mut self, store: &Store, spaces: &[SpaceId], out: &mut Vec<Action>) -> Result<(), StoreError> {
+        for &s in spaces {
+            if self.keyring.is_private(s)
+                && let Some(have) = self.keyring.key_cursor(s)
+                && !store.pending(s, 1)?.is_empty()
+            {
+                self.key_gate.insert(s);
+                self.pull_keys(s, have, Seq::ZERO, out);
+            }
+        }
+        Ok(())
+    }
+
     /// Asks for a space's key events after what we have, unless a pull is already out; remembers `upto` so the
     /// pull is repeated if its answer stops short of it.
     fn pull_keys(&mut self, space: SpaceId, have: Seq, upto: Seq, out: &mut Vec<Action>) {
@@ -780,17 +795,7 @@ impl SyncEngine {
         self.closed = closed;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         if opened {
-            // Back online with private changes waiting: their space's key log first (a removal while offline starts
-            // a new epoch), then they are sealed and pushed.
-            for &s in &spaces {
-                if self.keyring.is_private(s)
-                    && let Some(have) = self.keyring.key_cursor(s)
-                    && !store.pending(s, 1)?.is_empty()
-                {
-                    self.key_gate.insert(s);
-                    self.pull_keys(s, have, Seq::ZERO, out);
-                }
-            }
+            self.gate_on_keys(store, &spaces, out)?;
         }
         for s in spaces {
             self.push_next(store, s, out)?;
