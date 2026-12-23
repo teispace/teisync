@@ -1,0 +1,2 @@
+change: §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot`
+why: 10k likes a minute on one post must not serialise on the space lock
