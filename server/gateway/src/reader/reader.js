@@ -419,10 +419,10 @@ if (typeof document !== "undefined") {
       }
       const button = document.createElement("button");
       const kb = Math.max(1, Math.round(f.size / 1024));
-      button.textContent = `Download ${name} (${kb < 1024 ? kb + " KB" : (kb / 1024).toFixed(1) + " MB"})`;
+      const label = `Download ${name} (${kb < 1024 ? kb + " KB" : (kb / 1024).toFixed(1) + " MB"})`;
+      button.textContent = label;
       button.onclick = () => {
         button.disabled = true;
-        const was = button.textContent;
         button.textContent = "Downloading…";
         fetchFile(href, c, f)
           .then((b) => {
@@ -430,10 +430,10 @@ if (typeof document !== "undefined") {
             a.href = URL.createObjectURL(b);
             a.download = name;
             a.click();
-            button.textContent = was;
+            button.textContent = label;
           })
           .catch((e) => {
-            button.textContent = e.message;
+            button.textContent = `${e.message} ${label}`;
           })
           .finally(() => {
             button.disabled = false;
