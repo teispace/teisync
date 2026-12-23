@@ -45,6 +45,7 @@ use policy::Policies;
 use record_limits::RecordLimits;
 pub mod rules;
 pub mod scheduled;
+mod search;
 mod series;
 mod shares;
 mod snapshot;
@@ -82,6 +83,7 @@ pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
+pub use search::{DEFAULT_SEARCH_LIMIT, SearchBuilt, SearchHit, SearchPage, SearchQuery};
 pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
 pub use shares::{
     MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
@@ -812,7 +814,8 @@ impl<S: SyncStore> Server<S> {
                 })
                 .collect();
             let streams = self.streams_for(&info);
-            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &accepted, &streams).await?;
+            let folded = materialise::fold(&mut w, schema, &accepted, &streams).await?;
+            (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
         // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
         // binding wrote there before the server kept authors.
@@ -1047,7 +1050,8 @@ impl<S: SyncStore> Server<S> {
                 gate.check(cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
             }
             let streams = self.streams_for(&info);
-            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &[cs], &streams).await?;
+            let folded = materialise::fold(&mut w, schema, &[cs], &streams).await?;
+            (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
         let buckets = rules::touched(&batch.buckets);
         batch.entries.push(BatchEntry::Accept(NewChange {
