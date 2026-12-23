@@ -72,12 +72,12 @@ impl<'s> StrictRefs<'s> {
     }
 }
 
-/// The records a create or set points strict refs at, with the field's name (`rsvp.event`).
+/// The records a create, set or review pick points strict refs at, with the field's name (`rsvp.event`).
 fn targets(schema: &Schema, op: &Op) -> Vec<(String, RecordKey)> {
     let Some(c) = schema.by_id(op.collection()) else { return Vec::new() };
     let written: Vec<(teisync_foundation::FieldTag, &Value)> = match op {
         Op::Create { fields, .. } => fields.iter().map(|(t, v)| (*t, v)).collect(),
-        Op::Set { tag, value, .. } => vec![(*tag, value)],
+        Op::Set { tag, value, .. } | Op::Resolve { tag, value, .. } => vec![(*tag, value)],
         _ => return Vec::new(),
     };
     written

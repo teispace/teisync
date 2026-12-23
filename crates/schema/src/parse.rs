@@ -942,8 +942,9 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             "field `{at}`: a local field is never uploaded: no franking, exposed, blob, server_encrypt or visibility"
         )));
     }
-    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local) {
-        return Err(bad(format!("field `{at}`: only synced ref fields are `strict`")));
+    // The server checks a strict ref's target in clear: not a value it seals.
+    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
+        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
     }
     Ok(Field {
         name: name.to_owned(),
@@ -1287,7 +1288,11 @@ kind = "append"
         };
         let s = field(r#"type = "ref<p>", strict = true"#).unwrap();
         assert!(s.collection("p").unwrap().fields["x"].strict);
-        for bad in [r#"type = "uuid", strict = true"#, r#"type = "ref<p>", strict = true, local = true"#] {
+        for bad in [
+            r#"type = "uuid", strict = true"#,
+            r#"type = "ref<p>", strict = true, local = true"#,
+            r#"type = "ref<p>", strict = true, server_encrypt = "space_key""#,
+        ] {
             assert!(field(bad).unwrap_err().to_string().contains("strict"), "{bad}");
         }
     }

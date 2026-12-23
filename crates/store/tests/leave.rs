@@ -144,3 +144,34 @@ fn a_move_cut_short_finishes_without_writing_twice() {
     assert!(!row.deleted);
     assert_eq!(row.get("likes"), Value::I64(6));
 }
+
+/// A moved record's strict ref (design §4.2) to a record that stays behind is cleared in the copy, since a readable
+/// space's server would refuse a reference to nothing and stop the move; one to a record that comes along stays.
+#[test]
+fn a_strict_ref_to_a_record_left_behind_is_cleared_in_the_copy() {
+    let schema = Arc::new(
+        Schema::from_toml(
+            r#"version = 1
+[collections.event]
+id = 1
+fields = { name = { tag = 1, type = "text" } }
+[collections.rsvp]
+id = 2
+fields = { event = { tag = 1, type = "ref<event>", strict = true }, also = { tag = 2, type = "ref<event>" } }"#,
+        )
+        .unwrap(),
+    );
+    let mut s = Store::open_in_memory(schema, Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap();
+    let (from, to) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let (event, _) = s.write(from, |w| w.create("event", [("name", "party".into())])).unwrap();
+    let id = Value::Uuid(*event.as_bytes());
+    let rsvp =
+        |s: &mut Store| s.write(from, |w| w.create("rsvp", [("event", id.clone()), ("also", id.clone())])).unwrap().0;
+    let refs = |coll: &str, id| RecordRef { collection: coll.into(), id };
+    let (alone, together) = (rsvp(&mut s), rsvp(&mut s));
+    s.copy_records(from, to, &[refs("rsvp", alone)]).unwrap();
+    let copy = s.get(to, "rsvp", alone).unwrap().unwrap();
+    assert_eq!((copy.get("event"), copy.get("also")), (Value::Null, id.clone()), "only the strict ref is cleared");
+    s.copy_records(from, to, &[refs("rsvp", together), refs("event", event)]).unwrap();
+    assert_eq!(s.get(to, "rsvp", together).unwrap().unwrap().get("event"), id);
+}
