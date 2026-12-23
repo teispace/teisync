@@ -78,7 +78,7 @@ async fn a_strict_ref_points_at_a_live_record() {
     let space = ns.id;
     server.store().create_space(tenant, ns).await.unwrap();
     let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
     let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
     let id = |r: RecordId| Value::Uuid(*r.as_bytes());
     let event = |dev: &mut Store| dev.write(space, |w| w.create("event", [("name", Value::from("party"))])).unwrap().0;
