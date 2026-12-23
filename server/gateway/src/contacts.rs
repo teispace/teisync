@@ -213,7 +213,6 @@ macro_rules! person_or_return {
     };
 }
 
-
 macro_rules! or_return {
     ($e:expr) => {
         match $e {
