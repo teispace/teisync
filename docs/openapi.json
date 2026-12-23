@@ -3957,6 +3957,133 @@
         ]
       }
     },
+    "/v1/spaces/{space}/fetch": {
+      "post": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Fetches records by id, with their merge state.",
+        "description": "`POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a\nprotobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the\nserver doesn't have or won't show the caller, `snapshot_seq` the space's head before they were read, and in\n`kv_changes` the changes holding the chunks of the series they own. A device takes back with it what it let go\nof for its age (load by recency). Refused as a records read is: sync-rule spaces, private spaces.",
+        "operationId": "fetchRecords",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "A `teisync.sync.v1.Fetch`",
+          "content": {
+            "application/x-protobuf": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A `teisync.sync.v1.SnapshotPage`",
+            "content": {
+              "application/x-protobuf": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a `Fetch`, or more than 100 records",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not allowed to read the space, or it syncs by rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space, or the server has no schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space: its records are sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "description": "A stored record is damaged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
     "/v1/scheduled": {
       "get": {
         "tags": [

@@ -345,12 +345,11 @@ fn evict_old(
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     // A schema that keeps what this device let go of: those come back.
-    let colls: Vec<u32> = match only {
-        Some(_) => Vec::new(),
-        None => {
-            let mut st = conn.prepare_cached("SELECT DISTINCT coll FROM _ts_evicted")?;
-            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
-        }
+    let colls: Vec<u32> = if only.is_some() {
+        Vec::new()
+    } else {
+        let mut st = conn.prepare_cached("SELECT DISTINCT coll FROM _ts_evicted")?;
+        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
     for coll in colls {
         match schema.by_id(CollectionId(coll)).and_then(|c| c.load.recent()) {
@@ -413,10 +412,11 @@ fn evict_old(
             if !ok {
                 continue;
             }
-            if !pending.contains_key(&space) {
-                pending.insert(space, waiting(conn, space)?);
-            }
-            if pending.get(&space).is_some_and(|p| p.contains(&id)) {
+            let waits = match pending.entry(space) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(waiting(conn, space)?),
+            };
+            if waits.contains(&id) {
                 continue;
             }
             conn.exec(&format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"), params![s, i])?;

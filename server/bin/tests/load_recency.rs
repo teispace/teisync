@@ -84,16 +84,13 @@ async fn old_rides_leave_the_device_and_come_back_when_opened() {
     live(&phone).await;
     let now = now_ms();
     let ride = |title: &str, started: i64| {
-        phone
-            .write(space, |w| w.create("ride", [("title", title.into()), ("started", Value::I64(started))]))
-            .unwrap()
-            .0
+        phone.write(space, |w| w.create("ride", [("title", title.into()), ("started", Value::I64(started))])).unwrap().0
     };
     let (old, older, new) = (ride("lakeside", now - 180 * DAY), ride("pass", now - 200 * DAY), ride("today", now));
     let track = Points::new(2, (0..50).flat_map(|i| [i * 1000, 277_000_000 + i]).collect()).unwrap();
     phone.append_series(space, "track", old, &track).unwrap();
     phone.write(space, |w| w.add("ride", old, "likes", 2)).unwrap();
-    eventually("the phone's writes upload", || phone.read(|s| s.pending_spaces()).unwrap().is_empty()).await;
+    eventually("the phone's writes upload", || phone.read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
 
     // A tablet signs in: it keeps today's ride, and lists the old ones without holding them.
     let tablet = open("tablet");
@@ -107,7 +104,7 @@ async fn old_rides_leave_the_device_and_come_back_when_opened() {
     // A like from the phone while the tablet doesn't hold the ride: it merges once the tablet opens it, with the
     // track.
     phone.write(space, |w| w.add("ride", old, "likes", 1)).unwrap();
-    eventually("the like uploads", || phone.read(|s| s.pending_spaces()).unwrap().is_empty()).await;
+    eventually("the like uploads", || phone.read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let row = tablet.open_record(space, "ride", old).await.unwrap().unwrap();
     assert_eq!((row.get("title"), row.get("likes")), (Value::from("lakeside"), Value::I64(3)));
@@ -117,15 +114,17 @@ async fn old_rides_leave_the_device_and_come_back_when_opened() {
     // Opened, it is an ordinary record again: the tablet's edit reaches the phone, which lets the old ride go as
     // the edit arrives (the phone never opened it) and fetches it with the edit when opened.
     tablet.write(space, |w| w.add("ride", old, "likes", 1)).unwrap();
-    eventually("the tablet's like uploads", || tablet.read(|s| s.pending_spaces()).unwrap().is_empty()).await;
-    eventually("the phone lets it go", || phone.evicted(space, "ride", 0).unwrap().iter().any(|(id, _)| *id == old)).await;
+    eventually("the tablet's like uploads", || tablet.read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
+    eventually("the phone lets it go", || phone.evicted(space, "ride", 0).unwrap().iter().any(|(id, _)| *id == old))
+        .await;
     let row = phone.open_record(space, "ride", old).await.unwrap().unwrap();
     assert_eq!(row.get("likes"), Value::I64(4));
 
     // The phone moves the older ride to today: the tablet takes it back unasked.
     phone.write(space, |w| w.set("ride", older, "started", Value::I64(now))).unwrap();
-    eventually("the moved ride comes back", || field(&tablet, space, older, "title") == Some(Value::from("pass"))).await;
-    assert!(tablet.evicted(space, "ride", 0).unwrap().is_empty());
+    eventually("the moved ride comes back", || field(&tablet, space, older, "title") == Some(Value::from("pass")))
+        .await;
+    assert_eq!(tablet.evicted(space, "ride", 0).unwrap(), vec![]);
 
     // The endpoint itself: a stranger may not, a bad body or too many records are refused, a record the server
     // doesn't have comes back as removed.

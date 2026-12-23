@@ -1,6 +1,6 @@
 //! Load by recency (#175): old records leave the device and their changes still merge once they come back; a
 //! five-year account stays within a storage bound.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -201,7 +201,7 @@ fn opening_an_old_record_takes_it_back_and_a_skipped_change_still_merges() {
     // Another device likes it (seq 5) and this one writes a title while it is gone: neither shows yet.
     let before = server.records[&old].clone();
     let like = server.change(space, later, vec![Op::Add { coll: RIDE, rec: old, tag: FieldTag(3), delta: 1 }]);
-    s.apply_remote(space, &[like.clone()]).unwrap();
+    s.apply_remote(space, std::slice::from_ref(&like)).unwrap();
     s.write(space, |w| w.set("ride", old, "title", "renamed")).unwrap();
     assert_eq!(title(&s, space, old), None, "a partial record never shows");
     assert!(s.due_fetches(10).unwrap().is_empty(), "nothing made it recent");

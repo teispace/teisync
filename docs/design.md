@@ -228,7 +228,8 @@ form lets one engine binary serve any app. The schema produces:
 [collections.note]
 id = 12
 kind = "table"
-load = "instant"            # instant | lazy | on_demand | pinned
+load = "instant"            # instant | lazy | on_demand | pinned, or by recency (§6.3):
+                            # { instant_within = "30d", by = "created", else = "lazy" }
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
 retention_days = 0          # days a deleted record stays in Trash on the server (§6.5); 0 = until emptied
@@ -534,10 +535,38 @@ since the server opens old values by it.
   `on_demand` collections, feeds, one post's comments.
 - In **private** spaces the server can only select by space, collection, record id and exposed metadata.
 - Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
-  leaves with time: `pin(space, collection, id)` (kept in `_ts_pin`) keeps a record through the window TTL, a
-  stream's `since` window and the TTL of an own write in a sync-rule space, until `unpin`, which evicts it at once
-  if its time has passed. A pin never keeps what the account can no longer read (a bucket or space let go of), nor
-  a record the server emptied from Trash.
+  leaves with time: `pin(space, collection, id)` (kept in `_ts_pin`) keeps a record through load by recency, the
+  window TTL, a stream's `since` window and the TTL of an own write in a sync-rule space, until `unpin`, which evicts
+  it at once if its time has passed. A pin never keeps what the account can no longer read (a bucket or space let go
+  of), nor a record the server emptied from Trash. Pinning a record evicted for its age brings it back.
+- **Load by recency** (#175). A table collection declared `load = { instant_within = "30d", by = "last_at",
+  else = "lazy" }` (`by` a live `i64` field of Unix milliseconds; the window a whole number of hours or days, at
+  least one day; `else` only `lazy` so far) keeps on a device only the records whose `by` is within the window: a
+  chat list's last month, a rider's last 90 days. Older ones leave the device with their merge state and the chunks
+  of their series (a ride's track); `_ts_evicted` keeps each one's id, `by` value, Trash state, the highest seq of a
+  change skipped since, and whether it is due. `Client::evicted(space, collection, limit)` lists them newest first,
+  and `Client::open_record(space, collection, id)` (`get` for any other record) fetches one from
+  `POST /v1/spaces/{space}/fetch` (§8.1); an opened record stays for the window TTL. A record stays while it is
+  pinned, has a change waiting to upload, is held by a subscription or listed by a window, or has no `by` value.
+  - **Where.** Readable and server spaces the device syncs in full (§6.3.1): their server can hand a record back.
+    Not sync-rule spaces (their streams' `since` bounds them), restricted or `privacy = "private"` collections, local
+    spaces, nor, for now, private spaces, which keep every record until the server can serve one by a coarse
+    exposed bucket (#175 part 2).
+  - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
+    a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
+    and runs a full pass at most hourly as changes arrive (records age out without any write) and when it opens.
+  - **Merging.** A change to an evicted record is not applied: the server holds it, and the fetch brings the
+    record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
+    device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
+    again), so nothing that arrived during a fetch is lost, and a change applied twice changes nothing (§4.2). A
+    write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
+    A change that writes `by` marks the record due: the device fetches due records in the background as changes
+    arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
+    window or widens it. Search (§14.2 B6) follows by its triggers.
+  - **Storage.** What stays of an evicted record is its marker (about 60 bytes) and the ids of the changes it
+    applied (`_ts_applied`, kept for every change). A simulated five-year account (a ride a day with a 300-point
+    track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after five, against 0.82 MB and
+    3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB.
 
 #### 6.3.1 Sync rules (partial replication)
 
@@ -1601,6 +1630,11 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **The app's backend:** `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…&…[&subject=…&issuer=…]`,
     with the admin token, for admin, support, export, and server-side AI or MCP tools. Each read is audited as
     `records.read` with the collection, the count and the account read for, never values or the subject.
+  - **Fetch by id** (#175, §6.3 load by recency): `POST /v1/spaces/{space}/fetch` with a protobuf `Fetch` naming at
+    most 100 records, answered with a protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash
+    included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
+    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. The members'
+    route's checks and refusals; devices take back what they evicted for its age with it.
   - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
     `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
     checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
@@ -2243,9 +2277,9 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   conditions don't allow wait without waking the device; releases are tiny and always go. Downloads happen when
   the app asks. Hosts that move bytes themselves (URLSession background sessions, WorkManager) can do so later
   without changing this state.
-- **Offload.** `offload(value)` drops this device's cached copy of a file and returns the bytes freed; `fetch`
-  downloads it again when it is opened. A file still waiting to upload is refused, since its staged copy is the
-  only one.
+- **Offload.** `offload(value)` drops this device's cached copy of a file and keeps the ref, and returns the bytes
+  freed; `fetch` downloads it again when it is opened. A file still waiting to upload, or one of a local space, is
+  refused, since its staged copy is the only one. A file past its field's `retain` can't come back once offloaded.
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
@@ -2886,3 +2920,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
 | 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |
+| 2026-12-23 | §5, §6.3, §8.1, §9: load by recency (#175 part 1, from Krishna Adhikari's `feat/175-pin-offload`): `load = { instant_within, by, else = "lazy" }` on table collections (`Load::Recent`, `collection_load_changed` explains it); devices evict records past the window in readable and server spaces synced in full (`_ts_evicted`), skip changes to them, and take them back whole from `POST /v1/spaces/{space}/fetch` (records by id with their merge state, `snapshot_seq`, series chunk changes) when opened (`Client::open_record`, C ABI 414) or due (a change to `by`, a pin, a schema); `Client::evicted` (415); `pin`, `unpin`, `pinned` (410 to 412) keep a record through every time-based eviction; `offload` (413) drops a file's cached copy. Private spaces keep every record until part 2 |

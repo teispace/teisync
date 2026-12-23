@@ -424,7 +424,6 @@ impl Store {
         save_clock(&tx, &self.clock)?;
         tx.commit()?;
         self.notify(&tags);
-        let mut tags = tags;
         let gone = self.evict_touched(&tags)?;
         tags.merge(gone);
         tags.merge(self.evict_old_if_due()?);
