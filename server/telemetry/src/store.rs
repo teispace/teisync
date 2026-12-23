@@ -411,6 +411,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("session_end_device", self.0.session_end_device(t, a, d)).await
     }
 
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        timed("session_end_account", self.0.session_end_account(t, a, unbound_only)).await
+    }
+
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
         timed("api_key_create", self.0.api_key_create(k)).await
     }
@@ -557,6 +561,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
         timed("blob_purge", self.0.blob_purge(t, s, blob, released_before, events)).await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        timed("blob_claim", self.0.blob_claim(t, blob, a, gc_due_ms)).await
     }
 
     async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {

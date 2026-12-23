@@ -48,7 +48,13 @@ pub struct Sessions {
     successor_key: [u8; 32],
     access_ttl_secs: u64,
     refresh_ttl_secs: u64,
+    /// How long a sign-in may be refreshed for in all, from its exchange (seconds); 0: no end.
+    max_family_secs: u64,
 }
+
+/// The earliest start a family id made by [`Sessions::new_family`] can name (2026-12-01): ids from before carry no
+/// start, and a random one that happens to look like one names a time outside this range.
+const FAMILY_EPOCH_MS: u64 = 1_796_083_200_000;
 
 impl fmt::Debug for Sessions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -56,6 +62,7 @@ impl fmt::Debug for Sessions {
             .field("issuer", &self.issuer)
             .field("access_ttl_secs", &self.access_ttl_secs)
             .field("refresh_ttl_secs", &self.refresh_ttl_secs)
+            .field("max_family_secs", &self.max_family_secs)
             .finish_non_exhaustive()
     }
 }
@@ -114,7 +121,45 @@ impl Sessions {
             successor_key,
             access_ttl_secs,
             refresh_ttl_secs,
+            max_family_secs: 0,
         })
+    }
+
+    /// The same, with sign-ins that end `secs` after their exchange however often they are refreshed (0: never).
+    #[must_use]
+    pub fn with_max_family(mut self, secs: u64) -> Self {
+        self.max_family_secs = secs;
+        self
+    }
+
+    /// A new sign-in's family id: its start (`now_ms`) in the first 48 bits, UUIDv7's version and variant bits, and
+    /// random bits for the rest, so a refresh can tell how old the sign-in is (#188).
+    pub fn new_family(now_ms: u64) -> Result<[u8; 16], AuthError> {
+        let mut family = [0u8; 16];
+        getrandom::fill(&mut family).map_err(|_| AuthError::Config("no randomness".into()))?;
+        family[..6].copy_from_slice(&now_ms.to_be_bytes()[2..]);
+        family[6] = 0x70 | (family[6] & 0x0f);
+        family[8] = 0x80 | (family[8] & 0x3f);
+        Ok(family)
+    }
+
+    /// When the sign-in `family` started, for one made by [`Sessions::new_family`]; `None` for an older, random one.
+    pub fn family_started(family: &[u8; 16], now_ms: u64) -> Option<u64> {
+        if family[6] >> 4 != 7 || family[8] >> 6 != 0b10 {
+            return None;
+        }
+        let mut ms = [0u8; 8];
+        ms[2..].copy_from_slice(&family[..6]);
+        let started = u64::from_be_bytes(ms);
+        (FAMILY_EPOCH_MS..=now_ms.saturating_add(60_000)).contains(&started).then_some(started)
+    }
+
+    /// Whether the sign-in `family` is past its whole lifetime at `now_ms` ([`Sessions::with_max_family`]): its
+    /// refresh tokens end then. Families from before family ids carried their start never lapse this way.
+    pub fn family_lapsed(&self, family: &[u8; 16], now_ms: u64) -> bool {
+        self.max_family_secs > 0
+            && Self::family_started(family, now_ms)
+                .is_some_and(|at| now_ms >= at.saturating_add(self.max_family_secs.saturating_mul(1000)))
     }
 
     /// The issuer session tokens carry.
@@ -235,6 +280,33 @@ fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
         mac.update(p);
     }
     mac.finalize().into_bytes().into()
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::{FAMILY_EPOCH_MS, Sessions};
+
+    #[test]
+    fn a_family_carries_its_start_and_lapses_after_the_whole_lifetime() {
+        let now = FAMILY_EPOCH_MS + 1_000_000;
+        let family = Sessions::new_family(now).unwrap();
+        assert_eq!(Sessions::family_started(&family, now), Some(now));
+        assert_ne!(Sessions::new_family(now).unwrap(), family, "random past the start");
+        let s = Sessions::new("https://sessions.test", [7; 32], 60, 3_600).unwrap();
+        assert!(!s.family_lapsed(&family, now + 10_000_000_000), "no end by default");
+        let s = s.with_max_family(100);
+        assert!(!s.family_lapsed(&family, now + 99_999));
+        assert!(s.family_lapsed(&family, now + 100_000));
+        // An older, random family names no start and never lapses this way.
+        let mut old = family;
+        old[6] = 0x40;
+        assert_eq!(Sessions::family_started(&old, now), None);
+        assert!(!s.family_lapsed(&old, now + 10_000_000_000));
+        // One that looks like a family id but names a time outside the range counts as random.
+        let mut odd = family;
+        odd[..6].copy_from_slice(&[0xff; 6]);
+        assert_eq!(Sessions::family_started(&odd, now), None);
+    }
 }
 
 #[cfg(test)]

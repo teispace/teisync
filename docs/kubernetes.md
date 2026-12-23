@@ -90,8 +90,9 @@ The chart refuses, at install, settings that can't work or would lose data with 
     migrations run at start before the listeners open. Give it more for a release whose notes say it rewrites a
     large table.
   - Liveness probe: `/healthz`.
-  - Readiness probe: `/readyz`, which answers 200 only while storage and the bus both answer and the node isn't
-    draining.
+  - Readiness probe: `/readyz`, which answers 200 while storage answers and the node isn't draining. A Valkey
+    outage doesn't take pods out of the Service: they keep serving from storage ([operations, When Valkey is
+    away](operations.md#when-valkey-is-away)).
 - **Resources.** Requests are 250m CPU and 256 MiB; the memory limit is 1 GiB, and there is no CPU limit. The R1 load
   test measured about 20 KiB per idle connection and 70 KiB just after a reconnect burst, and well under a core for
   10,000 devices ([operations, Capacity notes](operations.md#capacity-notes)). Each sync connection holds a file

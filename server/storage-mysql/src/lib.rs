@@ -23,8 +23,8 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
-    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest, session_owner,
-    sql_u64,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest,
+    session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
@@ -78,6 +78,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0033_space_authors.sql"),
     include_str!("migrations/0034_blob_retention.sql"),
     include_str!("migrations/0035_record_search.sql"),
+    include_str!("migrations/0036_blob_uploaders.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -323,6 +324,47 @@ async fn gc_schedule<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16], due_m
     )
     .await
     .my()
+}
+
+/// Binds `blob` to `a` unless an account is bound to it already, locking the binding to the end of the transaction
+/// (a binding another transaction is making or dropping is waited for); returns the account bound to it.
+async fn blob_bind<Q: Queryable>(
+    q: &mut Q,
+    t: TenantId,
+    blob: [u8; 16],
+    a: AccountId,
+) -> Result<AccountId, StoreError> {
+    q.exec_drop(
+        "INSERT INTO blob_uploaders (tenant_id, blob_id, account_id) VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE account_id = blob_uploaders.account_id",
+        (b(t.as_bytes()), b(&blob), b(a.as_bytes())),
+    )
+    .await
+    .my()?;
+    let owner: Option<Vec<u8>> = q
+        .exec_first(
+            "SELECT account_id FROM blob_uploaders WHERE tenant_id = ? AND blob_id = ?",
+            (b(t.as_bytes()), b(&blob)),
+        )
+        .await
+        .my()?;
+    owner.and_then(|o| AccountId::from_slice(&o)).ok_or_else(|| corrupt("account id"))
+}
+
+/// Whether some space holds `blob` (a hold, released or not), as committed when the statement starts.
+async fn blob_held<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16]) -> Result<bool, StoreError> {
+    let held: Option<i64> = q
+        .exec_first("SELECT 1 FROM blobs WHERE tenant_id = ? AND blob_id = ? LIMIT 1", (b(t.as_bytes()), b(&blob)))
+        .await
+        .my()?;
+    Ok(held.is_some())
+}
+
+/// Forgets the account `blob` is bound to.
+async fn blob_unbind<Q: Queryable>(q: &mut Q, t: TenantId, blob: [u8; 16]) -> Result<(), StoreError> {
+    q.exec_drop("DELETE FROM blob_uploaders WHERE tenant_id = ? AND blob_id = ?", (b(t.as_bytes()), b(&blob)))
+        .await
+        .my()
 }
 
 /// Stores an API key.
@@ -1179,6 +1221,12 @@ impl SyncStore for MyStore {
     ) -> Result<bool, StoreError> {
         retried("blob_attach", || async {
             let mut tx = self.write_tx().await?;
+            // A file no space holds goes only to the account its upload is bound to (`blob_claim`). Binding first
+            // waits for a racing attach or claim; the holds are then read as it left them.
+            let owner = blob_bind(&mut tx, t, blob, a).await?;
+            if owner != a && !blob_held(&mut tx, t, blob).await? {
+                return Err(StoreError::BlobTaken);
+            }
             let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
             let prior: Option<(Option<i64>, Option<i64>)> = tx
                 .exec_first(
@@ -1231,8 +1279,34 @@ impl SyncStore for MyStore {
                 let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&mut tx, t, s, &events, |_| head).await?;
             }
+            // A space holds it now: the upload's binding has done its work.
+            blob_unbind(&mut tx, t, blob).await?;
             tx.commit().await.my()?;
             Ok(added)
+        })
+        .await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        retried("blob_claim", || async {
+            let mut tx = self.write_tx().await?;
+            // Binding first waits for a racing attach; the holds are then read as it left them.
+            let owner = blob_bind(&mut tx, t, blob, a).await?;
+            let owner = if blob_held(&mut tx, t, blob).await? {
+                blob_unbind(&mut tx, t, blob).await?;
+                None
+            } else {
+                Some(owner)
+            };
+            gc_schedule(&mut tx, t, blob, gc_due_ms).await?;
+            tx.commit().await.my()?;
+            Ok(owner)
         })
         .await
     }
@@ -1386,14 +1460,22 @@ impl SyncStore for MyStore {
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
         retried("blob_gc_done", || async {
-            self.conn()
-                .await?
-                .exec_drop(
-                    "DELETE FROM blob_gc WHERE tenant_id = ? AND blob_id = ? AND due_ms <= ?",
-                    (b(t.as_bytes()), b(&blob), int(leased_until_ms)),
-                )
-                .await
-                .my()
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "DELETE FROM blob_gc WHERE tenant_id = ? AND blob_id = ? AND due_ms <= ?",
+                (b(t.as_bytes()), b(&blob), int(leased_until_ms)),
+            )
+            .await
+            .my()?;
+            // Unless a new upload moved the schedule, the upload's binding goes with it.
+            tx.exec_drop(
+                "DELETE FROM blob_uploaders WHERE tenant_id = ? AND blob_id = ?
+                 AND NOT EXISTS (SELECT 1 FROM blob_gc WHERE tenant_id = ? AND blob_id = ?)",
+                (b(t.as_bytes()), b(&blob), b(t.as_bytes()), b(&blob)),
+            )
+            .await
+            .my()?;
+            tx.commit().await.my()
         })
         .await
     }
@@ -1741,6 +1823,7 @@ impl SyncStore for MyStore {
                     tx.commit().await.my()?;
                     let (account, device) = session_owner(&account, device.as_deref())?;
                     return Ok(SessionRotation::Repeated {
+                        family: session_family(&family)?,
                         account,
                         device,
                         expires_at_ms: u64::try_from(expires).unwrap_or(0),
@@ -1755,6 +1838,7 @@ impl SyncStore for MyStore {
             tx.exec_drop("UPDATE sessions SET used = TRUE WHERE tenant_id = ? AND hash = ?", (tb.clone(), b(&old)))
                 .await
                 .my()?;
+            let stored_family = session_family(&family)?;
             tx.exec_drop(
                 "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -1770,7 +1854,21 @@ impl SyncStore for MyStore {
             .my()?;
             tx.commit().await.my()?;
             let (account, device) = session_owner(&account, device.as_deref())?;
-            Ok(SessionRotation::Rotated { account, device })
+            Ok(SessionRotation::Rotated { account, device, family: stored_family })
+        })
+        .await
+    }
+
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        retried("session_end_account", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND (NOT ? OR device_id IS NULL)",
+                (b(t.as_bytes()), b(a.as_bytes()), unbound_only),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
         })
         .await
     }
@@ -3074,6 +3172,14 @@ impl SyncStore for MyStore {
             // Its devices stay bound, to no account, so no other account takes their ids.
             tx.exec_drop(
                 "UPDATE space_authors SET account_id = ? WHERE tenant_id = ? AND account_id = ?",
+                (b(AccountId::nil().as_bytes()), b(t.as_bytes()), b(a.as_bytes())),
+            )
+            .await
+            .my()?;
+            n += tx.affected_rows();
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            tx.exec_drop(
+                "UPDATE blob_uploaders SET account_id = ? WHERE tenant_id = ? AND account_id = ?",
                 (b(AccountId::nil().as_bytes()), b(t.as_bytes()), b(a.as_bytes())),
             )
             .await

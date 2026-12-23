@@ -1490,7 +1490,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
   labels. Today: `/metrics` (OpenMetrics text) on a separate listener; `/healthz` (process) and `/readyz` (storage
-  and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
+  answers and not draining; the bus is reported, not required, so a Valkey outage takes no node out of its load
+  balancer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
   sent to clients by kind, HTTP requests by route template, file transfers, the database's size (sampled

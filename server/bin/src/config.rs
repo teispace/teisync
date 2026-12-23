@@ -128,6 +128,14 @@ pub(crate) struct SessionsConfig {
     /// How long a refresh token lasts unused (seconds); each refresh starts a new one.
     #[serde(default = "default_refresh_ttl")]
     pub refresh_ttl_secs: u64,
+    /// How long a sign-in lasts in all, however often it is refreshed (seconds; 0: no end). Then the device signs
+    /// in with its issuer again. Sign-ins from before this setting existed have no end.
+    #[serde(default = "default_max_family")]
+    pub max_family_secs: u64,
+}
+
+fn default_max_family() -> u64 {
+    180 * 24 * 60 * 60
 }
 
 fn default_access_ttl() -> u64 {
@@ -149,6 +157,7 @@ impl SessionsConfig {
             ConfigError::Invalid("sessions.key (or TEISYNC_SESSION_KEY) must be 32 bytes of base64".into())
         })?;
         teisync_auth::Sessions::new(&self.issuer, seed, self.access_ttl_secs, self.refresh_ttl_secs)
+            .map(|s| s.with_max_family(self.max_family_secs))
             .map_err(|e| ConfigError::Invalid(e.to_string()))
     }
 }
