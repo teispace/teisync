@@ -25,6 +25,28 @@ pub(crate) struct Policies {
     pub min_rules: u32,
     /// Each epoch's newest policy, for the epochs the push seals under that have one.
     pub by_epoch: HashMap<u32, Policy>,
+    /// The space's current key epoch, by its membership log (0: no log yet).
+    pub epoch: u32,
+    /// Whether a member left or was removed and no new epoch started yet: they hold the current epoch's key.
+    pub rotation_due: bool,
+}
+
+impl Policies {
+    /// Why a sealed change under `epoch` waits (`None`: it may go in). A change sealed under an epoch older than the
+    /// log's, or under the current one while a rotation is due, is under a key someone removed holds: the device
+    /// takes the new key and seals it again (design §7.3, #188).
+    pub(crate) fn stale(&self, epoch: u32) -> Option<String> {
+        if epoch < self.epoch {
+            Some(format!(
+                "sealed under key epoch {epoch}, but the space is at epoch {}: sync its keys and seal again",
+                self.epoch
+            ))
+        } else if self.rotation_due && epoch == self.epoch {
+            Some("a member left and the space's next key epoch hasn't started: seal under the new epoch's key".into())
+        } else {
+            None
+        }
+    }
 }
 
 /// One space's policies as a node read them at key head `head`.
@@ -35,6 +57,8 @@ struct Cached {
     read: bool,
     newest: Option<Policy>,
     by_epoch: HashMap<u32, Option<Policy>>,
+    /// The membership log's epoch and whether a rotation is due, read at `head`.
+    log: Option<(u32, bool)>,
 }
 
 /// What a node read of spaces' policies, by the key head it read them at.
@@ -94,7 +118,21 @@ impl<S: SyncStore> Server<S> {
             });
             n
         };
-        let mut out = Policies::default();
+        let cached_log = self.policy_cache.with(|c| c.get(&key).filter(|e| e.head == head).and_then(|e| e.log));
+        let (epoch, rotation_due) = if let Some(l) = cached_log {
+            l
+        } else {
+            // Replayed once per key head: any key event moves the head, so a removal is never missed.
+            let log = self.log_of(tenant, space).await?;
+            let l = (log.epoch(), log.pending_rotation());
+            self.policy_cache.with(|c| {
+                if let Some(e) = c.get_mut(&key).filter(|e| e.head == head) {
+                    e.log = Some(l);
+                }
+            });
+            l
+        };
+        let mut out = Policies { epoch, rotation_due, ..Policies::default() };
         let Some(newest) = newest else { return Ok(out) };
         out.min_rules = newest.min_rules();
         for epoch in epochs {
@@ -116,5 +154,20 @@ impl<S: SyncStore> Server<S> {
             out.by_epoch.extend(p.map(|p| (epoch, p)));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Policies;
+
+    #[test]
+    fn a_change_sealed_under_a_key_someone_removed_holds_waits() {
+        let at = |epoch, rotation_due| Policies { epoch, rotation_due, ..Policies::default() };
+        assert_eq!(at(0, false).stale(0), None, "a space's first epoch");
+        assert_eq!(at(2, false).stale(2), None, "the current epoch");
+        assert!(at(2, false).stale(1).is_some(), "an epoch before a removal's rotation");
+        assert!(at(2, true).stale(2).is_some(), "the current epoch, while a leave waits for its rotation");
+        assert_eq!(at(2, true).stale(3), None, "not the server's to judge: the log has no such epoch yet");
     }
 }

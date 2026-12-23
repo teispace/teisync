@@ -1310,6 +1310,13 @@ impl<S: SyncStore> Server<S> {
                             policies.min_rules, session.schema
                         ),
                     )
+                } else if let Envelope::Sealed(s) = e
+                    && crate::access::active(member)
+                    && let Some(why) = policies.stale(s.header.epoch)
+                {
+                    // Sealed under a key a removed member holds (an offline device that hadn't heard of the
+                    // removal, #188): refused for now, so the device seals it again under the new epoch's key.
+                    Verdict::Later(ErrorKind::Conflict, why)
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
                         Ok(ops) => {

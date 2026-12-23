@@ -619,7 +619,7 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// The membership log of `space`, as stored.
-    async fn log_of(&self, tenant: TenantId, space: SpaceId) -> Result<Log, CoreError> {
+    pub(crate) async fn log_of(&self, tenant: TenantId, space: SpaceId) -> Result<Log, CoreError> {
         let mut entries = Vec::new();
         for p in self.store.membership_log(tenant, space).await? {
             match KeyPayload::from_bytes(&p) {

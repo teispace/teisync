@@ -158,6 +158,9 @@ pub struct SyncEngine {
     resnapshot: BTreeSet<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
+    /// Private spaces whose pushes wait, on a new connection, until their key log caught up: a device back online
+    /// seals nothing under a key a member removed meanwhile still holds (#188).
+    key_gate: BTreeSet<SpaceId>,
     /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
     /// server): when, and how many refusals in a row.
     retry: BTreeMap<SpaceId, (u64, u32)>,
@@ -194,6 +197,7 @@ impl SyncEngine {
             resnapshot: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
+            key_gate: BTreeSet::new(),
             retry: BTreeMap::new(),
             failures: 0,
             reconnect_at_ms: 0,
@@ -367,6 +371,7 @@ impl SyncEngine {
         self.resnapshot.clear();
         self.key_pulls.clear();
         self.key_wanted.clear();
+        self.key_gate.clear();
         self.resubscribe.clear();
     }
 
@@ -420,6 +425,9 @@ impl SyncEngine {
                 self.pull_keys(space, have, Seq::ZERO, out);
             } else {
                 self.key_wanted.remove(&space);
+                if self.key_gate.remove(&space) {
+                    self.push_next(store, space, out)?;
+                }
             }
         }
         Ok(())
@@ -464,6 +472,9 @@ impl SyncEngine {
             }
             About::PullKeys(space) => {
                 self.key_pulls.remove(&space);
+                if self.key_gate.remove(&space) {
+                    self.push_next(store, space, out)?;
+                }
             }
             // An undeclared channel, a payload too large, or not a member: the app's bug to see, nothing to undo.
             About::Ephemeral(_) => {}
@@ -719,6 +730,19 @@ impl SyncEngine {
         }
         self.closed = closed;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        if opened {
+            // Back online with private changes waiting: their space's key log first (a removal while offline starts
+            // a new epoch), then they are sealed and pushed.
+            for &s in &spaces {
+                if self.keyring.is_private(s)
+                    && let Some(have) = self.keyring.key_cursor(s)
+                    && !store.pending(s, 1)?.is_empty()
+                {
+                    self.key_gate.insert(s);
+                    self.pull_keys(s, have, Seq::ZERO, out);
+                }
+            }
+        }
         for s in spaces {
             self.push_next(store, s, out)?;
         }
@@ -939,7 +963,11 @@ impl SyncEngine {
 
     fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.resnapshot.contains(&space)
+        if self.conn != Conn::Live
+            || self.in_flight.contains_key(&space)
+            || waiting
+            || self.resnapshot.contains(&space)
+            || self.key_gate.contains(&space)
         {
             return Ok(());
         }
