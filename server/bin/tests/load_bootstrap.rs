@@ -102,10 +102,13 @@ async fn a_new_device_brings_down_a_large_space() {
     let pulls = metric(&after, "teisync_requests_total{op=\"pull\",outcome=\"ok\"}")
         - metric(&before, "teisync_requests_total{op=\"pull\",outcome=\"ok\"}");
     let pages = metric(&after, "teisync_snapshot_pages_total") - metric(&before, "teisync_snapshot_pages_total");
-    let size = ["", "-wal"]
-        .iter()
-        .map(|s| std::fs::metadata(format!("{}{s}", db.display())).map_or(0, |m| m.len()))
-        .sum::<u64>();
+    // The live database, its pages in use (WAL frames not yet written back included), not the WAL's high-water mark.
+    let sql = "SELECT (p.page_count - f.freelist_count) * s.page_size FROM pragma_page_count() AS p, \
+               pragma_freelist_count() AS f, pragma_page_size() AS s";
+    let size = match c.read(|s| s.query(sql, &[])).unwrap().first().and_then(|r| r.first()) {
+        Some(Value::I64(b)) => *b as u64,
+        other => panic!("database size: {other:?}"),
+    };
     println!(
         "bootstrap: {n} notes in one readable space, {batch} a change ({} changes), written in {wrote:.1?}",
         n.div_ceil(batch)
