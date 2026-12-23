@@ -1550,8 +1550,8 @@ async fn remove_device<S: SyncStore, A: Authenticator, B: Bus>(
 /// Signs an account out everywhere.
 ///
 /// `DELETE /v1/admin/accounts/{subject}/sessions?issuer=…&tenant=…`: ends every server session of the account, on
-/// every device (the user asked to sign out everywhere, or the backend suspects a stolen sign-in). Its devices sign
-/// in with their issuer again; access tokens already issued lapse within the access TTL. Answers `{"ended": n}`, the
+/// every device (the user asked to sign out everywhere, or the backend suspects a stolen sign-in), and closes the
+/// account's open connections. Its devices sign in with their issuer again; access tokens already issued lapse within the access TTL. Answers `{"ended": n}`, the
 /// refresh tokens deleted (0 when there were none).
 #[utoipa::path(
     delete,
@@ -1579,6 +1579,7 @@ async fn end_sessions<S: SyncStore, A: Authenticator, B: Bus>(
     let mut ended = 0u64;
     for (tenant, account) in accounts {
         let n = a.store.session_end_account(tenant, account, false).await.map_err(|e| store_fail(&e))?;
+        a.gw.publish_signed_out(tenant, account).await;
         a.audit(rid.clone(), Some(tenant), "sessions.end", account, serde_json::json!({ "ended": n })).await;
         ended = ended.saturating_add(n);
     }

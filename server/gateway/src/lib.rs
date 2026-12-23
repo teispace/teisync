@@ -914,6 +914,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
+                    Some(signal::Signal::SignedOut(account)) if account == session.account => {
+                        conn.close("signed_out", ErrorKind::Unauthorized, "signed out everywhere: sign in again").await
+                    }
                     // Another device of the account was removed: reconnecting has this device check the account's
                     // devices and move its keys on if the removed one still holds them (design §7.3).
                     Some(signal::Signal::DeviceRemoved(_)) => {
@@ -923,6 +926,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(
                         signal::Signal::Regranted(_)
                         | signal::Signal::AccountErased(_)
+                        | signal::Signal::SignedOut(_)
                         | signal::Signal::Reauthenticate(_),
                     )
                     | None => true,
@@ -1419,6 +1423,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// account are not disturbed.
     pub async fn publish_reauthenticate(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
         self.signal(tenant, account, signal::Signal::Reauthenticate(device)).await;
+    }
+
+    /// Closes every open connection of an account signed out everywhere (#188): its server sessions ended.
+    pub async fn publish_signed_out(&self, tenant: TenantId, account: AccountId) {
+        self.signal(tenant, account, signal::Signal::SignedOut(account)).await;
     }
 
     /// Closes every open connection of an erased account.

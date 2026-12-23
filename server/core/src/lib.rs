@@ -1140,8 +1140,12 @@ impl<S: SyncStore> Server<S> {
         // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
         let ended = self.store.session_end_device(tenant, account, device).await?;
         // A session of the account bound to no device may be this device's: it ends too, and the account's other
-        // devices sign in again (#188). Only when a device was removed: an unknown id ends nothing.
-        if active || ended > 0 {
+        // devices sign in again (#188). Only for a removed device (also when a retry finds it removed already): an
+        // unknown id ends nothing.
+        let removed = active
+            || ended > 0
+            || self.store.device(tenant, account, device).await?.is_some_and(|d| d.revoked_ms.is_some());
+        if removed {
             self.store.session_end_account(tenant, account, true).await?;
         }
         Ok(active || ended > 0)

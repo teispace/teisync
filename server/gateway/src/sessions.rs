@@ -10,7 +10,8 @@
 //!   everywhere (someone has a copy).
 //! - `POST /v1/auth/logout` `{"refresh_token"}`: ends that sign-in (204, also when it was already gone).
 //! - `POST /v1/auth/logout-all`, with the person's own sign-in as `Authorization`: ends every sign-in of the account,
-//!   on every device (204). The admin API does the same for an account (`DELETE /v1/admin/accounts/{account}/sessions`).
+//!   on every device, and closes its open connections (204; `crate::devices`). The admin API does the same for an
+//!   account (`DELETE /v1/admin/accounts/{account}/sessions`).
 //!
 //! A sign-in lasts at most the configured whole lifetime (`max_family_secs`) from its exchange, however often it is
 //! refreshed; then the refresh answers 401 and the device signs in with its issuer again.
@@ -36,7 +37,7 @@ use teisync_foundation::{AccountId, Clock, DeviceId, TenantId};
 use teisync_server_core::{Limited, Limiter, Who};
 use teisync_storage::{NewSession, SessionRotation, SyncStore};
 
-use crate::rest::{fail, limited, principal};
+use crate::rest::{fail, limited};
 
 /// How long after a refresh its old refresh token still answers the same new pair, for a device that lost the
 /// answer (a dropped connection, an app killed mid-request). Past it, or once the new token was used, reuse ends
@@ -107,7 +108,6 @@ pub fn sessions_router<S: SyncStore, A: Authenticator>(api: Arc<SessionApi<S, A>
         .route("/v1/auth/exchange", post(exchange::<S, A>))
         .route("/v1/auth/refresh", post(refresh::<S, A>))
         .route("/v1/auth/logout", post(logout::<S, A>))
-        .route("/v1/auth/logout-all", post(logout_all::<S, A>))
         .with_state(api)
 }
 
@@ -218,8 +218,18 @@ async fn refresh<S: SyncStore, A: Authenticator>(
             Ok(SessionRotation::Reused | SessionRotation::Unknown) => return signed_out(),
             Err(_) => return busy(),
         };
-    // Past the sign-in's whole lifetime: it ends here, the new token with it.
-    if api.sessions.family_lapsed(&family, now) {
+    // Past the sign-in's whole lifetime it ends here, the new token with it; and a sign-in bound to no device ends
+    // with any device of the account removed after it began (#188), also when the removal raced this refresh.
+    let removed_since = match (device, Sessions::family_started(&family, now)) {
+        (None, Some(began)) => match api.store.account_devices(tenant, account).await {
+            Ok(devices) => {
+                devices.iter().any(|d| d.revoked_ms.is_some_and(|at| u64::try_from(at).unwrap_or(0) >= began))
+            }
+            Err(_) => return busy(),
+        },
+        _ => false,
+    };
+    if removed_since || api.sessions.family_lapsed(&family, now) {
         return match api.store.session_revoke(tenant, next.hash).await {
             Ok(_) => signed_out(),
             Err(_) => busy(),
@@ -288,42 +298,6 @@ async fn logout<S: SyncStore, A: Authenticator>(
     }
 }
 
-/// Signs an account out everywhere.
-///
-/// `POST /v1/auth/logout-all`, with the person's own sign-in (an ID token or a session's access token) as
-/// `Authorization`: ends every sign-in of the account on every device, the caller's included (204). Access tokens
-/// already issued lapse within the access TTL. An API key or support access can't (403).
-#[utoipa::path(
-    post,
-    path = "/v1/auth/logout-all",
-    operation_id = "logoutAllSessions",
-    tag = "auth",
-    responses(
-        (status = 204, description = "Every sign-in of the account ended"),
-        (status = 401, description = "Sign-in required", body = crate::openapi::Error),
-        (status = 403, description = "Not the person's own sign-in", body = crate::openapi::Error),
-        (status = 429, description = "Over the HTTP rate limit", body = crate::openapi::Error,
-            headers(("Retry-After" = u64, description = "Seconds to wait before trying again"))),
-    ),
-    security(("device" = [])),
-)]
-async fn logout_all<S: SyncStore, A: Authenticator>(
-    State(api): State<Arc<SessionApi<S, A>>>,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    let p = match principal(&*api.auth, &*api.store, &*api.clock, &api.limiter, &headers).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    if p.credential != teisync_auth::Credential::Token {
-        return fail(StatusCode::FORBIDDEN, "only the person's own sign-in signs the account out everywhere");
-    }
-    match api.store.session_end_account(p.tenant, p.account, false).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => busy(),
-    }
-}
-
 /// Stores a new refresh token (made by `row` from it) and answers with it and an access token.
 async fn issue<S: SyncStore, A: Authenticator>(
     api: &SessionApi<S, A>,
@@ -368,5 +342,5 @@ fn answer<S, A>(
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(exchange, refresh, logout, logout_all))]
+#[openapi(paths(exchange, refresh, logout))]
 pub(crate) struct Doc;
