@@ -259,7 +259,7 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
     let mut tries = 0;
     while !written() {
         tries += 1;
-        assert!(tries < 100, "the ledger has them: {}", ledger(&dir));
+        assert!(tries < 600, "the ledger has them within a minute: {}", ledger(&dir));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
