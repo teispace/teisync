@@ -331,6 +331,9 @@ enum Method {
   // ReportTransferRequest -> ReportTransferReply. A planned task finished; the file's last one commits the upload or
   // puts the download in place. Needs OpenRequest.files, and the network for an upload's commit.
   METHOD_REPORT_TRANSFER = 372;
+  // WakeSpaceRequest -> WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+  // connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+  METHOD_WAKE_SPACE = 400;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -1035,6 +1038,8 @@ message DeriveIdRequest {
     PersonalSpaceOf personal_space = 2;
     // The one record for a key in a collection of a space.
     RecordOf record = 3;
+    // The one space of a kind two accounts share (a direct-message thread, a shared ride).
+    DirectSpaceOf direct_space = 4;
   }
 
   // The account for `subject` at `issuer` in `tenant`.
@@ -1053,6 +1058,18 @@ message DeriveIdRequest {
     bytes tenant = 1;
     // The account (16 bytes).
     bytes account = 2;
+  }
+
+  // The space of `kind` that accounts `a` and `b` share in `tenant` (the order of `a` and `b` doesn't matter).
+  message DirectSpaceOf {
+    // The tenant (16 bytes).
+    bytes tenant = 1;
+    // The app's space kind.
+    string kind = 2;
+    // One account (16 bytes).
+    bytes a = 3;
+    // The other account (16 bytes).
+    bytes b = 4;
   }
 
   // The record for `key` in `collection` of `space`.
@@ -2045,6 +2062,15 @@ message DismissLeftSpacesRequest {
 
 // The spaces are off the list.
 message DismissLeftSpacesReply {}
+
+// Opens a space that sleeps: archived spaces aren't pulled until they move, so call this when the person opens one.
+message WakeSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space is pulled now, or once connected.
+message WakeSpaceReply {}
 
 // Changes from the server this device couldn't open (a missing key, a bad signature).
 message QuarantinedRequest {}

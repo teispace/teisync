@@ -1164,6 +1164,15 @@ public enum Method
    * <code>METHOD_REPORT_TRANSFER = 372;</code>
    */
   METHOD_REPORT_TRANSFER(372),
+  /**
+   * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  METHOD_WAKE_SPACE(400),
   UNRECOGNIZED(-1),
   ;
 
@@ -2315,6 +2324,15 @@ public enum Method
    * <code>METHOD_REPORT_TRANSFER = 372;</code>
    */
   public static final int METHOD_REPORT_TRANSFER_VALUE = 372;
+  /**
+   * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  public static final int METHOD_WAKE_SPACE_VALUE = 400;
 
 
   @java.lang.Override
@@ -2476,6 +2494,7 @@ public enum Method
       case 370: return METHOD_PLAN_UPLOADS;
       case 371: return METHOD_PLAN_DOWNLOAD;
       case 372: return METHOD_REPORT_TRANSFER;
+      case 400: return METHOD_WAKE_SPACE;
       default: return null;
     }
   }

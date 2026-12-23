@@ -171,6 +171,7 @@ mod tests {
             spaces: Vec::new(),
             sign_key: None,
             schema: 1,
+            asleep: None,
         };
         let change = |i: usize| {
             Envelope::Plain(ChangeSet {

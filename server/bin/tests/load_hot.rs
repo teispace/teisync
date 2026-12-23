@@ -104,7 +104,7 @@ async fn device(sh: Arc<Shared>, subject: String) {
     let device = DeviceId::new_random();
     let space = sh.space;
     let send = |codec: &mut ClientCodec, m: Outgoing| Message::Binary(encode_frame(&codec.encode(m).unwrap()).into());
-    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![(space, Seq::ZERO)] };
+    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![(space, Seq::ZERO)], account: None };
     tx.send(send(&mut codec, hello)).await.unwrap();
     let mut applied = Seq::ZERO;
     let mut pulling = false;

@@ -125,7 +125,7 @@ async fn on_the_server(w: &World, case: &Case) {
     let account = AccountId::new_random();
     let space = w.space(case, account).await;
     let device = DeviceId::new_random();
-    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![], account: None };
     let (session, _) = w.server.hello(w.tenant, account, &hello).await.unwrap();
     let ops: Vec<Op> = case.ops.iter().map(|o| o.op(&w.schema).unwrap()).collect();
     let cs = ChangeSet {
@@ -178,8 +178,8 @@ async fn on_a_device(w: &World, case: &Case) {
                     queue.extend(engine.handle(&mut store, now, Event::Connected).unwrap());
                     continue;
                 }
-                Action::Send(Outgoing::Hello { device, schema, cursors }) => {
-                    let hello = Outgoing::Hello { device, schema, cursors };
+                Action::Send(Outgoing::Hello { device, schema, cursors, account: feed }) => {
+                    let hello = Outgoing::Hello { device, schema, cursors, account: feed };
                     let (s, out) = w.server.hello(w.tenant, account, &hello).await.unwrap();
                     session = Some(s);
                     out
@@ -297,7 +297,7 @@ async fn sealed_on_the_server(w: &World, suite: &Suite) {
                 ops: case.ops.iter().map(|o| o.op(&w.schema).unwrap()).collect(),
             };
             let env = seal(cs, &m.ring, &w.schema).unwrap();
-            let hello = Outgoing::Hello { device: m.store.device_id(), schema: 1, cursors: vec![] };
+            let hello = Outgoing::Hello { device: m.store.device_id(), schema: 1, cursors: vec![], account: None };
             let (session, _) = w.server.hello(w.tenant, m.account, &hello).await.unwrap();
             let pushed = w.server.push(&session, space, vec![env]).await.unwrap();
             let Incoming::PushResult { results, .. } = pushed.reply else { panic!("{}: a push result", case.name) };
