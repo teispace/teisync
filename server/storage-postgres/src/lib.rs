@@ -81,6 +81,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_space_authors.sql"),
     include_str!("migrations/0038_blob_retention.sql"),
     include_str!("migrations/0039_record_search.sql"),
+    include_str!("migrations/0040_blob_uploaders.sql"),
     include_str!("migrations/0041_account_feed.sql"),
 ];
 
@@ -293,6 +294,40 @@ async fn gc_schedule<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16], due_m
         .await
         .pg()?;
     c.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &due_ms]).await.pg()?;
+    Ok(())
+}
+
+/// Binds `blob` to `a` unless an account is bound to it already, locking the binding to the end of the transaction
+/// (a binding another transaction is making or dropping is waited for); returns the account bound to it.
+async fn blob_bind<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    blob: [u8; 16],
+    a: AccountId,
+) -> Result<AccountId, StoreError> {
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO blob_uploaders (tenant_id, blob_id, account_id) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, blob_id) DO UPDATE SET account_id = blob_uploaders.account_id
+             RETURNING account_id",
+        )
+        .await
+        .pg()?;
+    let row = c.query_one(&stmt, &[&&t.as_bytes()[..], &&blob[..], &&a.as_bytes()[..]]).await.pg()?;
+    row.id(0, AccountId::from_slice, "account id")
+}
+
+/// Whether some space holds `blob` (a hold, released or not), as committed when the statement starts.
+async fn blob_held<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16]) -> Result<bool, StoreError> {
+    let stmt =
+        c.prepare_cached("SELECT EXISTS (SELECT 1 FROM blobs WHERE tenant_id = $1 AND blob_id = $2)").await.pg()?;
+    get(&c.query_one(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?, 0)
+}
+
+/// Forgets the account `blob` is bound to.
+async fn blob_unbind<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16]) -> Result<(), StoreError> {
+    let stmt = c.prepare_cached("DELETE FROM blob_uploaders WHERE tenant_id = $1 AND blob_id = $2").await.pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?;
     Ok(())
 }
 
@@ -1232,6 +1267,12 @@ impl SyncStore for PgStore {
         retried("blob_attach", || async {
             let mut client = self.client().await?;
             let tx = client.transaction().await.pg()?;
+            // A file no space holds goes only to the account its upload is bound to (`blob_claim`). Binding first
+            // waits for a racing attach or claim; the holds are then read as it left them.
+            let owner = blob_bind(&tx, t, blob, a).await?;
+            if owner != a && !blob_held(&tx, t, blob).await? {
+                return Err(StoreError::BlobTaken);
+            }
             // Inserted, or a released hold taken again: one row back. Already held: none.
             let stmt = tx
                 .prepare_cached(
@@ -1257,8 +1298,35 @@ impl SyncStore for PgStore {
                 let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&tx, t, s, &events, |_| head).await?;
             }
+            // A space holds it now: the upload's binding has done its work.
+            blob_unbind(&tx, t, blob).await?;
             tx.commit().await.pg()?;
             Ok(added)
+        })
+        .await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        retried("blob_claim", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // Binding first waits for a racing attach; the holds are then read as it left them.
+            let owner = blob_bind(&tx, t, blob, a).await?;
+            let owner = if blob_held(&tx, t, blob).await? {
+                blob_unbind(&tx, t, blob).await?;
+                None
+            } else {
+                Some(owner)
+            };
+            gc_schedule(&tx, t, blob, gc_due_ms).await?;
+            tx.commit().await.pg()?;
+            Ok(owner)
         })
         .await
     }
@@ -1415,12 +1483,23 @@ impl SyncStore for PgStore {
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
         retried("blob_gc_done", || async {
-            let client = self.client().await?;
-            let stmt = client
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let stmt = tx
                 .prepare_cached("DELETE FROM blob_gc WHERE tenant_id = $1 AND blob_id = $2 AND due_ms <= $3")
                 .await
                 .pg()?;
-            client.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &leased_until_ms]).await.pg()?;
+            tx.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &leased_until_ms]).await.pg()?;
+            // Unless a new upload moved the schedule, the upload's binding goes with it.
+            let stmt = tx
+                .prepare_cached(
+                    "DELETE FROM blob_uploaders WHERE tenant_id = $1 AND blob_id = $2
+                     AND NOT EXISTS (SELECT 1 FROM blob_gc WHERE tenant_id = $1 AND blob_id = $2)",
+                )
+                .await
+                .pg()?;
+            tx.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?;
+            tx.commit().await.pg()?;
             Ok(())
         })
         .await
@@ -3147,6 +3226,14 @@ impl SyncStore for PgStore {
             n += tx
                 .execute(
                     "UPDATE space_authors SET account_id = $3 WHERE tenant_id = $1 AND account_id = $2",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&AccountId::nil().as_bytes()[..]],
+                )
+                .await
+                .pg()?;
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            n += tx
+                .execute(
+                    "UPDATE blob_uploaders SET account_id = $3 WHERE tenant_id = $1 AND account_id = $2",
                     &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&AccountId::nil().as_bytes()[..]],
                 )
                 .await

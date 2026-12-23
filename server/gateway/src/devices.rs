@@ -25,7 +25,7 @@ use teisync_server_core::CoreError;
 use teisync_storage::SyncStore;
 
 use crate::Gateway;
-use crate::rest::{fail, hex, principal, principal_read, unhex_vec};
+use crate::rest::{fail, hex, person, principal, principal_read, unhex_vec};
 
 /// A device's registration.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -182,7 +182,7 @@ async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
     Path(device): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };

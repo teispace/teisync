@@ -568,6 +568,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("blob_purge", self.0.blob_purge(t, s, blob, released_before, events)).await
     }
 
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        timed("blob_claim", self.0.blob_claim(t, blob, a, gc_due_ms)).await
+    }
+
     async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {
         timed("blob_gc_schedule", self.0.blob_gc_schedule(t, blob, due_ms)).await
     }

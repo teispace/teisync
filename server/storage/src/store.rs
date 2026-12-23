@@ -229,6 +229,10 @@ pub trait SyncStore: Send + Sync + 'static {
     /// already held keeps its own; one whose retention ended at `now_ms` counts as released, and is held again with
     /// the new one); the file is then scheduled for collection at that time, unless a later time is already set (an
     /// upload's expiry: objects other devices are still uploading stay until then).
+    ///
+    /// A file no space holds goes only to the account it is bound to ([`Self::blob_claim`]), and binds to `account`
+    /// when it is bound to none, in the same transaction: [`StoreError::BlobTaken`] when another account's upload
+    /// holds it, and then nothing is written. Once a space holds the file the binding goes.
     #[allow(clippy::too_many_arguments)]
     fn blob_attach(
         &self,
@@ -241,6 +245,20 @@ pub trait SyncStore: Send + Sync + 'static {
         expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Binds `blob` to `account` while no space holds it, unless another account is bound to it already (the first
+    /// wins): the account that first asks to upload a file is the only one that may commit it before a space holds
+    /// it ([`Self::blob_attach`]), so a blob id seen in a record takes neither the upload nor the file (#188). Returns
+    /// the account the file is bound to, or `None` when some space holds it (a hold, released or not), and then binds
+    /// nothing. Either way it schedules a garbage-collection look at `gc_due_ms` in the same transaction (a later
+    /// time already set wins); the look forgets a binding nobody committed ([`Self::blob_gc_done`]).
+    fn blob_claim(
+        &self,
+        tenant: TenantId,
+        blob: [u8; 16],
+        account: AccountId,
+        gc_due_ms: i64,
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Marks that `space` no longer needs `blob`: it stops counting for quotas, stays readable until garbage
     /// collection purges it, and the file is scheduled for collection at `gc_due_ms` (a later time already set
@@ -301,8 +319,9 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<BlobGcDue>, StoreError>> + Send;
 
-    /// Ends a lease from [`Self::blob_gc_lease`]: forgets the file's schedule unless it was moved past
-    /// `leased_until_ms` meanwhile (a new release or upload).
+    /// Ends a lease from [`Self::blob_gc_lease`]: forgets the file's schedule, and its upload's binding
+    /// ([`Self::blob_claim`]), unless the schedule was moved past `leased_until_ms` meanwhile (a new release or
+    /// upload).
     fn blob_gc_done(
         &self,
         tenant: TenantId,
@@ -391,9 +410,10 @@ pub trait SyncStore: Send + Sync + 'static {
     /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
     /// Its devices' bindings to spaces name the nil account from then on (records it wrote name no author), and stay,
     /// so no other account can take its device ids.
-    /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
-    /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
-    /// any row here), and only then writes `events` (about no space, seq 0).
+    /// Files it committed that spaces still hold no longer name it, and files it uploaded that no space holds yet stay
+    /// bound, to the nil account ([`Self::blob_claim`]), so nobody takes their bytes before they are collected. Its spaces and memberships are the caller's to delete or end first; `existed` says the
+    /// caller found some. Returns whether the account existed (`existed`, or any row here), and only then writes
+    /// `events` (about no space, seq 0).
     fn account_erase(
         &self,
         tenant: TenantId,
