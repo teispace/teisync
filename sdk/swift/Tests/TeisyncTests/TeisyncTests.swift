@@ -396,6 +396,18 @@ final class TeisyncTests: XCTestCase {
             XCTAssertEqual(e.code, .invalid)
         }
         do {
+            var photo = Value()
+            photo.blobValue = Data([1, 2, 3])
+            let file = ShareFile(value: photo, field: "note.photo", name: "crash.jpg", variants: ["thumb"])
+            XCTAssertEqual(file.variants, ["thumb"])
+            _ = try await client.createShare(
+                space: space, contentType: "text/plain", title: "t", body: Data("x".utf8), files: [file]
+            )
+            XCTFail("share links with files need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
             _ = try await client.readShare(url: "https://example.com/s/no-fragment")
             XCTFail("not a share link")
         } catch let e as TeisyncError {
