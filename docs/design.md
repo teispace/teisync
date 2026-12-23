@@ -707,16 +707,20 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   secret; for a subscription with no published window for its key, the account or everyone, the server posts
   `{"type": "window.request", tenant, account, stream, params, limit, cursor}` (the app's parameters, without the
   protocol's `@` ones), signed as event webhooks are (Standard Webhooks headers, §8.5), within `timeout_ms`. The
-  backend answers `{"space", "ids": [{"collection", "id"}], "next_cursor", "version"}`, or `404` when it ranks no
-  such stream for the subscriber. The answer is delivered as any window (only records the device doesn't hold in
-  their current version, the existence filter, the checksum, restricted collections cut per reader), so a
-  changed ranking sends the new order and only what changed. Like a published window, the answer is the grant:
-  any readable or server space of the tenant, never a private one, at most 10,000 records and a 1 KiB cursor. Its
-  pages are the backend's: `limit` and `cursor` go to it, and its `next_cursor` back to the device as the window's.
-  Without `version`, each answer is newer than the one before. A failure, a timeout or a bad answer is shown to the
-  device as `retry` (logged without values). Pull to refresh and a reconnect ask again; for a live change, the
-  backend publishes a window of the stream, which comes first. In-process providers implement
-  `teisync_server_core::WindowProvider`.
+  backend answers `{"space", "ids": [{"collection", "id"}], "next_cursor"}`, or `404` when it ranks no such stream
+  for the subscriber. The answer is delivered as any window (only records the device doesn't hold in their current
+  version, the existence filter, the checksum, restricted collections cut per reader), so a changed ranking sends
+  the new order and only what changed. Like a published window, the answer is the grant: any readable or server
+  space of the tenant, never a private one, at most 1000 records (and at most `limit` when the subscription pages)
+  and a 1 KiB cursor. Its pages are the backend's: `limit` and `cursor` go to it, and its `next_cursor` back to the
+  device as the window's. Every provided window has list version 1, so each answer replaces the one before and a
+  window the backend publishes later (versions from 1 up) replaces it. A failure, a timeout or a bad answer is shown
+  to the device as `retry` (logged without values). The gateway asks off the connection's loop, at most 4 windows
+  a connection at once, so a slow backend holds up only those windows. Pull to refresh and a reconnect ask again;
+  a publish of the stream and a membership change send published windows again but never call the backend (a
+  publish would otherwise make every subscribed connection call it at once). For a live change the backend
+  publishes a window of the stream, which reaches subscribed devices at once and comes first from then on.
+  In-process providers implement `teisync_server_core::WindowProvider`.
 - **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
   optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
   double-count, because writes are idempotent by `change_id`.

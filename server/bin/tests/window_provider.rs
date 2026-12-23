@@ -72,6 +72,9 @@ impl Backend {
         let body = String::from_utf8(buf[start..start + len].to_vec()).unwrap();
         self.requests.lock().unwrap().push((headers, body.clone()));
         let ask: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if ask["params"]["who"] == "slow" {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
         let (status, answer) = if ask["params"]["who"] == "nobody" {
             (404, String::new())
         } else {
@@ -187,4 +190,19 @@ async fn the_backend_ranks_a_feed_when_a_device_subscribes() {
     // A subscriber the backend ranks nothing for sees the stream as missing.
     let nobody = c.subscribe("home", &BTreeMap::from([("who".to_owned(), Value::from("nobody"))])).unwrap();
     assert!(eventually(|| c.window(nobody).unwrap().is_some_and(|w| w.error.is_some())).await);
+
+    // A slow backend holds only its own window: another feed on the same connection loads meanwhile.
+    let slow = c.subscribe("home", &BTreeMap::from([("who".to_owned(), Value::from("slow"))])).unwrap();
+    let other = c.subscribe("home", &BTreeMap::from([("who".to_owned(), Value::from("other"))])).unwrap();
+    let started = std::time::Instant::now();
+    assert!(eventually(|| bodies(&c, other) == posts(&[4, 3])).await);
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500), "not behind the slow one");
+    assert!(c.window(slow).unwrap().unwrap().list_version == 0, "still loading");
+    assert!(eventually(|| bodies(&c, slow) == posts(&[4, 3])).await);
+
+    // The backend publishes the stream for everyone: it reaches the connected device live and comes first.
+    let listed = format!(r#"{{"collection":"post","id":"{}"}}"#, ids[0]);
+    let window = format!(r#"{{"tenant":"{TENANT}","space":"{space}","ids":[{listed}]}}"#);
+    assert_eq!(http(&addr, "PUT", "/v1/admin/windows/home", ADMIN, &window).await.0, 200);
+    assert!(eventually(|| bodies(&c, id) == posts(&[1])).await, "{:?}", c.window(id));
 }

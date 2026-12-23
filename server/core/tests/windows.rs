@@ -319,7 +319,6 @@ impl teisync_server_core::WindowProvider for Ranker {
                 space: self.space.lock().unwrap().unwrap(),
                 ids: ranking[from..end].iter().map(|&rec| RecordKey { coll: POST, rec }).collect(),
                 next_cursor,
-                version: None,
             }))
         })
     }
@@ -423,9 +422,16 @@ async fn a_provider_ranks_the_feed_and_its_changes_send_only_what_changed() {
     ranker.fail.store(true, std::sync::atomic::Ordering::Relaxed);
     let (reply, _) = server.subscribe(&session, 23, "home", &params, &none).await.unwrap();
     assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::Retry, .. }));
+    assert!(server.published_window(&session, id, "home", &params, &none).await.unwrap().is_none());
     server.publish_window(tenant, "home", "", feed, &[RecordKey { coll: POST, rec: posts[0] }]).await.unwrap();
     let (reply, _) = server.subscribe(&session, 24, "home", &params, &none).await.unwrap();
     assert!(matches!(reply, Incoming::Window { ref ids, .. } if ids == &[(POST, posts[0])]), "{reply:?}");
+    // The device that held the provider's list takes the published one: its version is never below.
+    let (reply, _) = server.published_window(&session, id, "home", &params, &none).await.unwrap().unwrap();
+    let Incoming::Window { space, list_version, ids, records, next_cursor, .. } = reply else { panic!() };
+    assert!(list_version >= teisync_server_core::PROVIDED_VERSION);
+    dev.apply_window_page(id, space, list_version, &ids, &records, &next_cursor).unwrap();
+    assert_eq!(order(&dev), vec![posts[0]]);
     let (reply, _) = server.subscribe(&session, 25, "other", &params, &none).await.unwrap();
     assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::NotFound, .. }));
 }

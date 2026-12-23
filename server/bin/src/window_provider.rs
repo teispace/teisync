@@ -12,10 +12,10 @@
 //! `limit` and `cursor` are `null` for a subscription that doesn't page. The backend answers `200` with
 //!
 //! ```json
-//! {"space": "<uuid>", "ids": [{"collection": "post", "id": "<uuid>"}], "next_cursor": "<base64>", "version": 7}
+//! {"space": "<uuid>", "ids": [{"collection": "post", "id": "<uuid>"}], "next_cursor": "<base64>"}
 //! ```
 //!
-//! (`next_cursor` and `version` may be left out), or `404` when it ranks no such stream for the subscriber. Anything
+//! (`next_cursor` may be left out; at most 1000 records, and at most `limit` when the subscription pages), or `404` when it ranks no such stream for the subscriber. Anything
 //! else, a timeout or an answer that doesn't read is an error the device sees as "try again later".
 
 use std::collections::HashSet;
@@ -54,8 +54,6 @@ struct Answer {
     ids: Vec<AnswerId>,
     #[serde(default)]
     next_cursor: Option<String>,
-    #[serde(default)]
-    version: Option<u64>,
 }
 
 /// One listed record.
@@ -169,7 +167,7 @@ impl WebhookProvider {
         if next_cursor.len() > MAX_PROVIDER_CURSOR {
             return Err(format!("the answer's next_cursor is over {MAX_PROVIDER_CURSOR} bytes"));
         }
-        Ok(ProvidedWindow { space, ids, next_cursor, version: a.version })
+        Ok(ProvidedWindow { space, ids, next_cursor })
     }
 
     /// A collection by its name in the schema, or by its id.

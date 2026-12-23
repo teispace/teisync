@@ -81,7 +81,9 @@ pub use limits::{
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
 pub use membership::{Asked, EXPIRED};
 pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};
-pub use provider::{MAX_PROVIDER_CURSOR, MAX_PROVIDER_IDS, Provided, ProvidedWindow, WindowAsk, WindowProvider};
+pub use provider::{
+    MAX_PROVIDER_CURSOR, MAX_PROVIDER_IDS, PROVIDED_VERSION, Provided, ProvidedWindow, WindowAsk, WindowProvider,
+};
 pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
@@ -575,6 +577,32 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
         have: &Have,
     ) -> Result<(Incoming, Vec<u64>), CoreError> {
+        if let Some(published) = self.published_window(session, id, stream, params, have).await? {
+            return Ok(published);
+        }
+        if let Some(p) = self.window_provider.as_deref().filter(|p| p.ranks(stream)) {
+            return self.provided_window(p, session, id, stream, params, have).await;
+        }
+        let missing = Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
+        Ok((missing, Vec::new()))
+    }
+
+    /// Whether the window provider ranks `stream`: subscribing to it may wait for the app's backend.
+    pub fn provides(&self, stream: &str) -> bool {
+        self.window_provider.as_deref().is_some_and(|p| p.ranks(stream))
+    }
+
+    /// [`Server::subscribe`] with published windows only, never asking the provider: `None` when none applies. For
+    /// sending a window again after a publish or a membership change, which shouldn't call the app's backend once
+    /// per connection.
+    pub async fn published_window(
+        &self,
+        session: &Session,
+        id: u64,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+        have: &Have,
+    ) -> Result<Option<(Incoming, Vec<u64>)>, CoreError> {
         let mut keys = Vec::with_capacity(3);
         if let Some(Value::Text(k)) = params.get("key") {
             keys.push(k.clone());
@@ -588,19 +616,12 @@ impl<S: SyncStore> Server<S> {
                 break;
             }
         }
-        let Some(w) = found else {
-            if let Some(p) = self.window_provider.as_deref().filter(|p| p.ranks(stream)) {
-                return self.provided_window(p, session, id, stream, params, have).await;
-            }
-            let missing =
-                Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
-            return Ok((missing, Vec::new()));
-        };
+        let Some(w) = found else { return Ok(None) };
         let (listed_ids, next_cursor) = match window_page(&w.ids, w.version, params) {
             Ok(page) => page,
-            Err((kind, message)) => return Ok((Incoming::StreamError { id, kind, message }, Vec::new())),
+            Err((kind, message)) => return Ok(Some((Incoming::StreamError { id, kind, message }, Vec::new()))),
         };
-        self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await
+        self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await.map(Some)
     }
 
     /// A window the provider ranks (design §6.4): asked with the subscription's parameters and page, checked, and
@@ -637,7 +658,8 @@ impl<S: SyncStore> Server<S> {
                 return refuse(ErrorKind::Retry, format!("the app's backend didn't rank {stream}; try again later"));
             }
         };
-        if answer.ids.len() > MAX_PROVIDER_IDS || answer.next_cursor.len() > MAX_PROVIDER_CURSOR {
+        let most = limit.map_or(MAX_PROVIDER_IDS, |l| (l as usize).min(MAX_PROVIDER_IDS));
+        if answer.ids.len() > most || answer.next_cursor.len() > MAX_PROVIDER_CURSOR {
             tracing::warn!(stream, "the window provider's answer is over the limits");
             return refuse(ErrorKind::Retry, format!("the app's backend didn't rank {stream}; try again later"));
         }
@@ -650,8 +672,7 @@ impl<S: SyncStore> Server<S> {
                 return refuse(ErrorKind::Retry, format!("the app's backend didn't rank {stream}; try again later"));
             }
         }
-        let version = answer.version.unwrap_or_else(|| self.clock.now_ms());
-        self.window_reply(session, id, answer.space, version, &answer.ids, answer.next_cursor, have).await
+        self.window_reply(session, id, answer.space, PROVIDED_VERSION, &answer.ids, answer.next_cursor, have).await
     }
 
     /// A window of `listed_ids` in `space` for the session's device, as [`Server::subscribe`] answers.

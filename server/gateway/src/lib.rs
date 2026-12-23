@@ -85,7 +85,9 @@ use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
-use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who};
+use teisync_server_core::{
+    ConnBuckets, CoreError, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who,
+};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
 use teisync_wire::{ClientFrame, ServerCodec, decode_frame, encode_frame};
@@ -222,7 +224,41 @@ struct Subs<'a> {
     win_tx: &'a mpsc::Sender<u64>,
     rules: &'a mut LiveRules,
     rule_tx: &'a mpsc::Sender<RulePoke>,
+    /// Where windows the app's backend ranks arrive, asked off the connection's loop (design §6.4).
+    provided: &'a Provided,
 }
+
+impl Subs<'_> {
+    /// Stops following subscription `id`: its window's announcements, its rule buckets, and a provider's answer
+    /// still on the way.
+    fn forget(&mut self, id: u64) {
+        if let Some((_, _, h, _)) = self.windows.0.remove(&id) {
+            h.abort();
+        }
+        self.rules.0.remove(&id);
+        self.provided.asking().remove(&id);
+    }
+}
+
+/// A window a provider ranked: the subscription, its stream and parameters, and the server's answer.
+type ProvidedAnswer = (u64, String, BTreeMap<String, Value>, Result<(Incoming, Vec<u64>), CoreError>);
+
+/// A connection's windows being ranked by the app's backend: answers arrive on `tx`'s channel; `asking` holds the
+/// subscriptions waiting for one (an unsubscribe takes its id out, and its answer is dropped).
+struct Provided {
+    tx: mpsc::Sender<ProvidedAnswer>,
+    asking: std::sync::Mutex<HashSet<u64>>,
+}
+
+impl Provided {
+    fn asking(&self) -> std::sync::MutexGuard<'_, HashSet<u64>> {
+        self.asking.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The most windows one connection waits for the app's backend to rank at once; past it, a subscription is refused
+/// for now (`retry`).
+const MAX_PROVIDED_IN_FLIGHT: usize = 4;
 
 /// A connection's live windows: subscription id → (stream, params, the bus forwarder).
 #[derive(Default)]
@@ -697,6 +733,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
         let mut windows = LiveWindows::default();
+        let (provided_tx, mut provided_rx) = mpsc::channel::<ProvidedAnswer>(MAX_PROVIDED_IN_FLIGHT);
+        let provided = Provided { tx: provided_tx, asking: std::sync::Mutex::default() };
         let (rule_tx, mut rule_rx) = mpsc::channel::<RulePoke>(self.bounds.send_frames);
         let mut rules = LiveRules::default();
         let mut eph =
@@ -740,7 +778,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         c.heard(self.inspect.now());
                     }
                     metrics().frame("in", bytes.len());
-                    let mut subs = Subs { windows: &mut windows, win_tx: &win_tx, rules: &mut rules, rule_tx: &rule_tx };
+                    let mut subs = Subs {
+                        windows: &mut windows,
+                        win_tx: &win_tx,
+                        rules: &mut rules,
+                        rule_tx: &rule_tx,
+                        provided: &provided,
+                    };
                     if !self.on_frame(&mut conn, &session, &bytes, &mut subs, &mut eph).await {
                         return;
                     }
@@ -751,11 +795,23 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         return;
                     }
                 }
+                Some((id, stream, params, result)) = provided_rx.recv() => {
+                    // The app's backend ranked a window the device subscribed to.
+                    if !provided.asking().remove(&id) {
+                        continue;
+                    }
+                    if !self.took_window(&mut conn, &session, id, stream, params, result, &mut windows, &win_tx).await {
+                        return;
+                    }
+                }
                 Some(id) = win_rx.recv() => {
-                    // The window was published again: send the new list.
+                    // The window was published again: send the new list. Only a published one: a poke never makes
+                    // every subscriber's connection call the app's backend.
                     let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { continue };
                     let held = teisync_server_core::Have::exact(have.iter().copied());
-                    let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
+                    let Ok(Some((reply, listed))) =
+                        self.server.published_window(&session, id, stream, params, &held).await
+                    else {
                         continue;
                     };
                     *have = listed.into_iter().collect();
@@ -792,7 +848,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                 if membership {
                                     for (&id, (stream, params, _, have)) in &mut windows.0 {
                                         let held = teisync_server_core::Have::exact(have.iter().copied());
-                                        let Ok((reply, listed)) = self.server.subscribe(&session, id, stream, params, &held).await else {
+                                        let Ok(Some((reply, listed))) = self.server.published_window(&session, id, stream, params, &held).await else {
                                             continue;
                                         };
                                         *have = listed.into_iter().collect();
@@ -1055,23 +1111,78 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             }
             let have = teisync_server_core::Have::new(have, &have_filter);
+            if self.server.provides(&stream) {
+                // The app's backend may rank it: asked off the loop, so a slow backend never holds the connection.
+                return self.ask_provider(conn, session, id, stream, params, have, subs.provided, op, start).await;
+            }
             let result = self.server.subscribe(session, id, &stream, &params, &have).await;
             metrics().request(op, result.is_ok(), start.elapsed());
-            match result {
-                Ok((reply, listed)) => {
-                    if let Incoming::Window { space, .. } = &reply {
-                        if let Some(c) = &conn.cell {
-                            c.window(id, &stream);
-                        }
-                        self.follow_window(session, id, *space, stream, params, listed, subs.windows, subs.win_tx)
-                            .await;
+            self.took_window(conn, session, id, stream, params, result, subs.windows, subs.win_tx).await
+        }
+    }
+
+    /// Asks for a window the provider may rank on a task of its own; its answer comes back on `provided`.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_provider(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        id: u64,
+        stream: String,
+        params: BTreeMap<String, Value>,
+        have: teisync_server_core::Have,
+        provided: &Provided,
+        op: &'static str,
+        start: Instant,
+    ) -> bool {
+        let full = {
+            let mut asking = provided.asking();
+            // Asked again while its answer is on the way: that answer serves both.
+            if asking.contains(&id) {
+                return true;
+            }
+            asking.len() >= MAX_PROVIDED_IN_FLIGHT || !asking.insert(id)
+        };
+        if full {
+            metrics().limited("subscribe", "connection");
+            let message = format!("at most {MAX_PROVIDED_IN_FLIGHT} feeds load at once; try again");
+            return conn.send(vec![Incoming::StreamError { id, kind: ErrorKind::Retry, message }]).await;
+        }
+        let (server, tx, session) = (self.server.clone(), provided.tx.clone(), session.clone());
+        tokio::spawn(async move {
+            let result = server.subscribe(&session, id, &stream, &params, &have).await;
+            metrics().request(op, result.is_ok(), start.elapsed());
+            let _ = tx.send((id, stream, params, result)).await;
+        });
+        true
+    }
+
+    /// Sends a subscription's window (or why it has none) and follows its announcements.
+    #[allow(clippy::too_many_arguments)]
+    async fn took_window(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        id: u64,
+        stream: String,
+        params: BTreeMap<String, Value>,
+        result: Result<(Incoming, Vec<u64>), CoreError>,
+        windows: &mut LiveWindows,
+        win_tx: &mpsc::Sender<u64>,
+    ) -> bool {
+        match result {
+            Ok((reply, listed)) => {
+                if let Incoming::Window { space, .. } = &reply {
+                    if let Some(c) = &conn.cell {
+                        c.window(id, &stream);
                     }
-                    conn.send(vec![reply]).await
+                    self.follow_window(session, id, *space, stream, params, listed, windows, win_tx).await;
                 }
-                Err(e) => {
-                    log_failure(op, &e);
-                    conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await
-                }
+                conn.send(vec![reply]).await
+            }
+            Err(e) => {
+                log_failure("subscribe", &e);
+                conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await
             }
         }
     }
@@ -1156,10 +1267,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return self.on_subscribe(conn, session, msg, subs, op, start).await;
         }
         if let Outgoing::Unsubscribe { id } = &msg {
-            if let Some((_, _, h, _)) = subs.windows.0.remove(id) {
-                h.abort();
-            }
-            subs.rules.0.remove(id);
+            subs.forget(*id);
         }
         let about = msg.about();
         let result = self.server.handle(session, msg).await;
