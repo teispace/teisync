@@ -54,6 +54,8 @@ struct Server {
     reject_cursor: bool,
     /// A partial list's digest is of another list.
     wrong_digest: bool,
+    /// The database's id; a restore from a backup changes it.
+    epoch: [u8; 16],
 }
 
 impl Server {
@@ -70,6 +72,7 @@ impl Server {
                     account: teisync_foundation::AccountId::from_bytes([1; 16]),
                     spaces: self.logs.keys().map(|&space| grant(space)).collect(),
                     feed: None,
+                    backend_epoch: self.epoch,
                 }];
                 for (space, after) in cursors {
                     out.push(self.changes(space, after));
@@ -158,6 +161,7 @@ impl Server {
             account: teisync_foundation::AccountId::from_bytes([1; 16]),
             spaces: listed.iter().map(|s| teisync_foundation::SpaceGrant { status: status(s), ..grant(*s) }).collect(),
             feed: Some(Box::new(feed)),
+            backend_epoch: self.epoch,
         };
         // Without a cursor the device said where it is: its changes follow, archived spaces asleep.
         let mut out = vec![welcome];
@@ -303,6 +307,53 @@ fn refused_changes_and_dead_connections() {
     assert!(matches!(acts[1], Action::ConnectAfter(_)));
 }
 
+/// A server restored from a backup loses what it accepted after it. Devices see the new database id, read the
+/// space again from the start and push their recent changes again: nothing is lost, nothing counted twice.
+#[test]
+fn a_restored_server_gets_back_what_devices_pushed() {
+    restored_server(false);
+    // With the account feed too: the handshakes carry a cursor instead of positions.
+    restored_server(true);
+}
+
+fn restored_server(feed: bool) {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let mut server = Server { epoch: [1; 16], feed, ..Server::default() };
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, 10_000);
+    act(&mut devs, &mut server, 1, Event::Start, 10_000);
+    let (note, _) = devs[0].store.write(space, |w| w.create("note", [("body", "kept".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 10_001);
+    devs[0].store.write(space, |w| w.add("note", note, "stars", 2)).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 10_002);
+    devs[1].store.write(space, |w| w.set("note", note, "body", "edited")).unwrap();
+    act(&mut devs, &mut server, 1, Event::LocalWrite(space), 10_003);
+    assert_eq!(server.logs[&space].len(), 3);
+
+    // The server is restored to just after the first change, with a new database id.
+    server.logs.get_mut(&space).unwrap().truncate(1);
+    server.epoch = [2; 16];
+    for d in &mut devs {
+        d.online = false;
+        d.engine.handle(&mut d.store, 20_000, Event::Disconnected).unwrap();
+    }
+    for i in 0..2 {
+        devs[i].online = true;
+        act(&mut devs, &mut server, i, Event::Tick, 30_000);
+    }
+    act(&mut devs, &mut server, 0, Event::Tick, 31_000);
+
+    let log = &server.logs[&space];
+    assert_eq!(log.len(), 3, "both devices pushed what the server lost, the first change only once");
+    for d in &devs {
+        let row = d.store.get(space, "note", note).unwrap().unwrap();
+        assert_eq!((row.get("stars"), row.get("body")), (Value::I64(2), Value::from("edited")));
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![]);
+        assert_eq!(d.store.repush_count().unwrap(), 0);
+    }
+}
+
 fn grant(space: SpaceId) -> teisync_foundation::SpaceGrant {
     teisync_foundation::SpaceGrant {
         space,
@@ -329,6 +380,7 @@ fn changes_wait_while_their_space_is_not_active() {
             account: AccountId::from_bytes([1; 16]),
             spaces,
             feed: None,
+            backend_epoch: [0; 16],
         })
     };
     let pushes = |acts: &[Action]| -> Vec<SpaceId> {
@@ -590,6 +642,7 @@ fn a_push_stops_at_its_byte_budget() {
         account: teisync_foundation::AccountId::from_bytes([1; 16]),
         spaces: vec![grant(space)],
         feed: None,
+        backend_epoch: [0; 16],
     };
     let acts = engine.handle(&mut store, now, Event::Received(welcome)).unwrap();
     assert_eq!(pushes(&acts), vec![2], "the first push carries what fits in its byte budget");
@@ -626,7 +679,13 @@ fn a_rule_space_syncs_through_bucket_pages_only() {
     let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
     engine.handle(&mut store, 1_000, Event::Start).unwrap();
     engine.handle(&mut store, 1_000, Event::Connected).unwrap();
-    let welcome = Incoming::Welcome { server_ms: 1_000, account, spaces: vec![team_grant.clone()], feed: None };
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account,
+        spaces: vec![team_grant.clone()],
+        feed: None,
+        backend_epoch: [0; 16],
+    };
     let acts = engine.handle(&mut store, 1_001, Event::Received(welcome.clone())).unwrap();
     assert!(store.syncs_by_rules(team).unwrap());
     let first = sends(&acts);
@@ -750,6 +809,7 @@ fn watches_are_told_on_every_connection_and_counts_only_from_the_server_about_us
             account: teisync_foundation::AccountId::from_bytes([1; 16]),
             spaces: vec![grant(space)],
             feed: None,
+            backend_epoch: [0; 16],
         })
     };
     for _ in 0..2 {
@@ -809,6 +869,7 @@ fn connect(engine: &mut SyncEngine, store: &mut Store, space: SpaceId) -> Vec<Ac
         account: teisync_foundation::AccountId::from_bytes([1; 16]),
         spaces: vec![grant(space)],
         feed: None,
+        backend_epoch: [0; 16],
     };
     engine.handle(store, 1_000, Event::Received(welcome)).unwrap()
 }
@@ -912,6 +973,7 @@ fn window_records_stay_past_the_ttl_in_a_space_synced_in_full() {
         account: AccountId::from_bytes([1; 16]),
         spaces: vec![grant(home)],
         feed: None,
+        backend_epoch: [0; 16],
     };
     engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
     assert!(store.syncs_in_full(home).unwrap() && !store.syncs_in_full(public).unwrap());
@@ -951,8 +1013,13 @@ fn records_a_subscription_lets_go_of_stay_in_a_space_synced_in_full() {
     let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
     engine.handle(&mut store, 1_000, Event::Start).unwrap();
     engine.handle(&mut store, 1_000, Event::Connected).unwrap();
-    let welcome =
-        Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces: grants, feed: None };
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account: AccountId::from_bytes([1; 16]),
+        spaces: grants,
+        feed: None,
+        backend_epoch: [0; 16],
+    };
     engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
     assert!(store.syncs_in_full(notes).unwrap() && !store.syncs_in_full(team).unwrap());
 
@@ -1010,6 +1077,7 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
             account: AccountId::from_bytes([1; 16]),
             spaces,
             feed: None,
+            backend_epoch: [0; 16],
         })
     };
     let notes = |s: &Store, space| s.list(space, "note", false).unwrap().len();

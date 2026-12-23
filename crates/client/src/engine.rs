@@ -161,6 +161,9 @@ pub struct SyncEngine {
     resnapshot: BTreeSet<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
+    /// Private spaces whose pushes wait, on a new connection, until their key log caught up: a device back online
+    /// seals nothing under a key a member removed meanwhile still holds (#188).
+    key_gate: BTreeSet<SpaceId>,
     /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
     /// server): when, and how many refusals in a row.
     retry: BTreeMap<SpaceId, (u64, u32)>,
@@ -201,6 +204,7 @@ impl SyncEngine {
             resnapshot: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
+            key_gate: BTreeSet::new(),
             retry: BTreeMap::new(),
             failures: 0,
             reconnect_at_ms: 0,
@@ -281,7 +285,7 @@ impl SyncEngine {
                     self.conn = Conn::Handshaking;
                     self.last_heard_ms = now_ms;
                     self.last_ping_ms = now_ms;
-                    self.spaces.extend(store.pending_spaces()?);
+                    self.spaces.extend(store.push_spaces()?);
                     let hello = self.hello(store)?;
                     out.push(Action::Send(hello));
                 } else {
@@ -367,6 +371,7 @@ impl SyncEngine {
         self.resnapshot.clear();
         self.key_pulls.clear();
         self.key_wanted.clear();
+        self.key_gate.clear();
         self.resubscribe.clear();
     }
 
@@ -374,10 +379,25 @@ impl SyncEngine {
     fn keys_changed(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
         self.reopen_quarantined(store)?;
         if self.conn == Conn::Live {
-            self.spaces.extend(store.pending_spaces()?);
+            self.spaces.extend(store.push_spaces()?);
             let spaces: Vec<_> = self.spaces.iter().copied().collect();
             for s in spaces {
                 self.push_next(store, s, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Back online with private changes waiting in `spaces`: their key log is read to the end first (a removal while
+    /// offline starts a new epoch), then they are sealed and pushed (#188).
+    fn gate_on_keys(&mut self, store: &Store, spaces: &[SpaceId], out: &mut Vec<Action>) -> Result<(), StoreError> {
+        for &s in spaces {
+            if self.keyring.is_private(s)
+                && let Some(have) = self.keyring.key_cursor(s)
+                && !store.pending(s, 1)?.is_empty()
+            {
+                self.key_gate.insert(s);
+                self.pull_keys(s, have, Seq::ZERO, out);
             }
         }
         Ok(())
@@ -420,6 +440,9 @@ impl SyncEngine {
                 self.pull_keys(space, have, Seq::ZERO, out);
             } else {
                 self.key_wanted.remove(&space);
+                if self.key_gate.remove(&space) {
+                    self.push_next(store, space, out)?;
+                }
             }
         }
         Ok(())
@@ -439,7 +462,7 @@ impl SyncEngine {
             About::Push(space) => {
                 // The batch in flight goes to "Couldn't sync" with the reason; later changes follow their own fate.
                 let n = self.in_flight.remove(&space).unwrap_or(0);
-                for cs in store.pending(space, n)? {
+                for cs in store.pending_within(space, n, usize::MAX)? {
                     store.reject(cs.change_id, kind.code(), message)?;
                 }
                 self.push_next(store, space, out)?;
@@ -464,6 +487,9 @@ impl SyncEngine {
             }
             About::PullKeys(space) => {
                 self.key_pulls.remove(&space);
+                if self.key_gate.remove(&space) {
+                    self.push_next(store, space, out)?;
+                }
             }
             // An undeclared channel, a payload too large, or not a member: the app's bug to see, nothing to undo.
             About::Ephemeral(_) => {}
@@ -581,19 +607,31 @@ impl SyncEngine {
         let mut progress = false;
         for (change, outcome) in results {
             match outcome {
-                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => {
+                PushOutcome::Accepted(seq) => {
                     progress = true;
                     store.ack(change, seq)?;
+                }
+                PushOutcome::Duplicate(seq) => {
+                    progress = true;
+                    store.ack_duplicate(change, seq)?;
                 }
                 PushOutcome::Rewritten(seq, ops) => {
                     progress = true;
                     store.rewritten(change, seq, ops)?;
                 }
                 PushOutcome::Rejected { retryable: true, .. } if progress => break,
-                PushOutcome::Rejected { retryable: true, .. } => {
+                PushOutcome::Rejected { retryable: true, kind, .. } => {
                     // FIFO: later changes of this space wait behind this one, and it goes up again after a
                     // growing pause (the server's clock catches up with ours, a busy server recovers).
                     retry_later = true;
+                    // A private space's conflict may be a key epoch this device hasn't heard of (#188): its key log
+                    // is read again before the change is sealed anew.
+                    if kind == ErrorKind::Conflict
+                        && self.keyring.is_private(space)
+                        && let Some(have) = self.keyring.key_cursor(space)
+                    {
+                        self.pull_keys(space, have, Seq::ZERO, out);
+                    }
                     let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
                     let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
                     self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
@@ -686,7 +724,7 @@ impl SyncEngine {
         server_ms: u64,
         account: AccountId,
         spaces: &[SpaceGrant],
-        feed: Option<&WelcomeFeed>,
+        (feed, backend_epoch): (Option<&WelcomeFeed>, [u8; 16]),
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         store.set_server_time(server_ms);
@@ -695,24 +733,7 @@ impl SyncEngine {
         // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
         // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
         // With the account feed the list may be only the spaces that moved: the store merges it into the whole list.
-        let (dropped, whole, matches) = if let Some(f) = feed {
-            let list = FeedList {
-                grants: spaces,
-                heads: &f.heads,
-                partial: f.partial,
-                left: &f.left,
-                digest: f.digest,
-                cursor: &f.cursor,
-            };
-            let done = store.apply_feed(account, &list)?;
-            (done.dropped, Some(done.grants), done.matches)
-        } else {
-            // A handshake answered without the feed: the next one says where the device is in each space.
-            if handshake {
-                store.forget_account_cursor()?;
-            }
-            (store.set_grants(account, spaces)?, None, true)
-        };
+        let (dropped, whole, matches) = granted(store, account, spaces, feed, handshake)?;
         let listed: BTreeSet<SpaceId> = spaces.iter().map(|g| g.space).collect();
         let spaces = whole.as_deref().unwrap_or(spaces);
         // Archived spaces sleep (design §6.3): nothing pulls them until they move (a partial list names them) or the
@@ -728,8 +749,9 @@ impl SyncEngine {
             self.resnapshot.remove(&space);
             self.key_pulls.remove(&space);
             self.key_wanted.remove(&space);
+            self.key_gate.remove(&space);
             self.retry.remove(&space);
-            if store.pending(space, 1)?.is_empty() {
+            if store.pending_within(space, 1, usize::MAX)?.is_empty() {
                 self.spaces.remove(&space);
             }
         }
@@ -758,9 +780,17 @@ impl SyncEngine {
             self.retry.remove(open);
         }
         self.closed = closed;
+        // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
+        let restored = self.restored(store, backend_epoch)?;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        if opened {
+            self.gate_on_keys(store, &spaces, out)?;
+        }
         for s in spaces {
             self.push_next(store, s, out)?;
+        }
+        if restored {
+            self.read_again(store, out)?;
         }
         if let Some(f) = feed {
             // Without a cursor the hello said where the device is, and the changes follow the list, except in
@@ -811,8 +841,8 @@ impl SyncEngine {
 
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
-            Incoming::Welcome { server_ms, account, spaces, feed } => {
-                self.welcome(store, server_ms, account, &spaces, feed.as_deref(), out)?;
+            Incoming::Welcome { server_ms, account, spaces, feed, backend_epoch } => {
+                self.welcome(store, server_ms, account, &spaces, (feed.as_deref(), backend_epoch), out)?;
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
             Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms, seq } => {
@@ -983,6 +1013,32 @@ impl SyncEngine {
         Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter, positions }
     }
 
+    /// Notes the server's database id from a handshake; `true` when it changed (a restore, design §6.5), and then
+    /// reads and snapshots in progress are let go of.
+    fn restored(&mut self, store: &mut Store, backend_epoch: [u8; 16]) -> Result<bool, StoreError> {
+        let restored = store.note_backend_epoch(backend_epoch)?;
+        if restored {
+            self.pulling.clear();
+            self.resnapshot.clear();
+            self.exact_windows.clear();
+        }
+        Ok(restored)
+    }
+
+    /// After a handshake with a server whose database id changed (it was restored from a backup or to a point in
+    /// time, design §6.5): the store has queued the changes this device pushed lately to go again and set every
+    /// space to be read from the start; this asks for each log (a space that syncs by rules reads its subscriptions
+    /// again, from no positions, as the handshake sends them).
+    fn read_again(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        for s in spaces {
+            if !store.syncs_by_rules(s)? {
+                self.pull(s, Seq::ZERO, out);
+            }
+        }
+        Ok(())
+    }
+
     /// Pulls what the account feed says this device is behind on (design §6.3): each space whose log or key log
     /// head, as the feed's handshakes listed it, is past what the device holds, except the spaces in `asleep`.
     /// The handshake's first message. With an account-feed cursor (design §6.3) the server lists only the spaces
@@ -1068,7 +1124,11 @@ impl SyncEngine {
 
     fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.resnapshot.contains(&space)
+        if self.conn != Conn::Live
+            || self.in_flight.contains_key(&space)
+            || waiting
+            || self.resnapshot.contains(&space)
+            || self.key_gate.contains(&space)
         {
             return Ok(());
         }
@@ -1112,5 +1172,35 @@ impl SyncEngine {
             self.status = s;
             out.push(Action::Status(s));
         }
+    }
+}
+
+/// The grants of a `Welcome` taken: the spaces dropped, the whole list when the account feed sent only part of it,
+/// and whether the merged list matches the server's.
+#[allow(clippy::type_complexity)]
+fn granted(
+    store: &mut Store,
+    account: AccountId,
+    spaces: &[SpaceGrant],
+    feed: Option<&WelcomeFeed>,
+    handshake: bool,
+) -> Result<(Vec<SpaceId>, Option<Vec<SpaceGrant>>, bool), StoreError> {
+    if let Some(f) = feed {
+        let list = FeedList {
+            grants: spaces,
+            heads: &f.heads,
+            partial: f.partial,
+            left: &f.left,
+            digest: f.digest,
+            cursor: &f.cursor,
+        };
+        let done = store.apply_feed(account, &list)?;
+        Ok((done.dropped, Some(done.grants), done.matches))
+    } else {
+        // A handshake answered without the feed: the next one says where the device is in each space.
+        if handshake {
+            store.forget_account_cursor()?;
+        }
+        Ok((store.set_grants(account, spaces)?, None, true))
     }
 }

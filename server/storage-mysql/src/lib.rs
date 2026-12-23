@@ -80,6 +80,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0035_record_search.sql"),
     include_str!("migrations/0036_blob_uploaders.sql"),
     include_str!("migrations/0037_account_feed.sql"),
+    include_str!("migrations/0039_restore_marks.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -822,6 +823,25 @@ fn statements(sql: &str) -> impl Iterator<Item = String> + '_ {
 type IdentityRow = (Vec<u8>, Vec<u8>, Vec<u8>, bool, i64);
 type DeviceRow = (Vec<u8>, Vec<u8>, i64, Option<i64>);
 
+/// Marks every stored device sequence as restored and notes when (design §6.5).
+async fn mark_restored<Q: Queryable>(q: &mut Q, now_ms: i64) -> Result<(), StoreError> {
+    q.query_drop("UPDATE device_seqs SET restored = TRUE").await.my()?;
+    q.exec_drop(
+        "INSERT INTO meta (`key`, value) VALUES ('restored_ms', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
+        (b(&now_ms.to_be_bytes()),),
+    )
+    .await
+    .my()?;
+    Ok(())
+}
+
+/// The wall clock, for a restore `migrate` finds.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 impl SyncStore for MyStore {
     type Write<'a> = MyWrite;
 
@@ -849,6 +869,18 @@ impl SyncStore for MyStore {
                     c.query_drop(stmt).await.my()?;
                 }
                 c.exec_drop("INSERT INTO teisync_migrations (version) VALUES (?)", (i + 1,)).await.my()?;
+            }
+            // No epoch in a database that holds device sequences: its `backend_epoch` row was deleted after a
+            // restore (design §6.5).
+            let restored: Option<i64> = c
+                .query_first(
+                    "SELECT CAST(NOT EXISTS (SELECT 1 FROM meta WHERE `key` = 'backend_epoch') \
+                     AND EXISTS (SELECT 1 FROM device_seqs) AS SIGNED)",
+                )
+                .await
+                .my()?;
+            if restored == Some(1) {
+                mark_restored(&mut c, wall_ms()).await?;
             }
             let fresh = uuid::Uuid::new_v4();
             c.exec_drop(
@@ -888,6 +920,20 @@ impl SyncStore for MyStore {
         let epoch = BackendEpoch(<[u8; 16]>::try_from(v.as_slice()).map_err(|_| corrupt("backend epoch"))?);
         let _ = self.epoch.set(epoch);
         Ok(epoch)
+    }
+
+    async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
+        let mut tx = self.write_tx().await?;
+        let fresh = *uuid::Uuid::new_v4().as_bytes();
+        tx.exec_drop(
+            "INSERT INTO meta (`key`, value) VALUES ('backend_epoch', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
+            (b(&fresh),),
+        )
+        .await
+        .my()?;
+        mark_restored(&mut tx, now_ms).await?;
+        tx.commit().await.my()?;
+        Ok(BackendEpoch(fresh))
     }
 
     async fn create_space_with(
@@ -5059,7 +5105,7 @@ impl MyWrite {
         insert_rows(
             tx,
             "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq) VALUES",
-            "AS new ON DUPLICATE KEY UPDATE last_seq = new.last_seq",
+            "AS new ON DUPLICATE KEY UPDATE last_seq = new.last_seq, restored = FALSE",
             device_rows,
         )
         .await?;
@@ -5424,6 +5470,27 @@ impl SpaceWrite for MyWrite {
     async fn device_seqs(&mut self, devices: &[DeviceId]) -> Result<Vec<(DeviceId, DeviceSeq)>, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
         Ok(device_seqs(self.tx()?, t, s, devices).await?.into_iter().collect())
+    }
+
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        let row: Option<(Option<i64>, Option<Vec<u8>>)> = self
+            .tx()?
+            .exec_first(
+                "SELECT (SELECT CAST(restored AS SIGNED) FROM device_seqs
+                         WHERE tenant_id = ? AND space_id = ? AND device_id = ?),
+                        (SELECT value FROM meta WHERE `key` = 'restored_ms')",
+                (b(t.as_bytes()), b(s.as_bytes()), b(device.as_bytes())),
+            )
+            .await
+            .my()?;
+        let (mark, at) = row.unwrap_or_default();
+        Ok(match mark {
+            Some(mark) => mark != 0,
+            None => at
+                .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
+                .is_some_and(|v| i64::from_be_bytes(v) >= since_ms),
+        })
     }
 
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {

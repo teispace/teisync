@@ -773,7 +773,37 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 - **Checksums** are additive 64-bit sums per space and bucket. In private spaces they cover ciphertext hashes, so a
   blind server still detects divergence.
 - **`backend_epoch`:** a random id created with the server database. If it changes (a restore from backup), devices
-  re-push everything the server lost.
+  re-push everything the server lost. **Today** (#184):
+  - **Server:** after a restore, `teisync-server new-epoch` (with every node stopped) gives the database a new epoch
+    and marks every stored device sequence as restored (`device_seqs.restored`, and `restored_ms` in `meta`);
+    `migrate` does the same when it finds a database that holds device sequences and no epoch (one whose
+    `backend_epoch` row was deleted). The database lost the changes pushed after its
+    restore point, so it may expect a device seq the device no longer holds: a marked device's first change past
+    its stored seq may skip the gap, once (`SpaceWrite::restored`, `CommitBatch::restored`); a device with no
+    sequence in the space may too within 14 days of the restore. Its commit clears the mark. Changes at or below the stored seq are
+    answered `duplicate`, by change id while the dedupe row is there and by device seq after.
+  - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
+    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
+    epoch from every `Welcome`. When it changes, the device:
+    - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
+      it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
+      is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
+      private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
+    - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
+      each sync-rule subscription reads its buckets again with a reset (what it held shows again as its pages come). From the log, what it holds stays and
+      merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
+      each add once and a delete it saw stays. Below the restored server's floor the space comes as a snapshot,
+      which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
+      other devices push again applies once more on top, and its own queued changes show on top of the snapshot
+      until the server takes them (an accepted one goes into the confirmed state, a `duplicate` is in it already);
+    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
+      log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
+      with other ops has those ops applied on top.
+  - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
+    device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
+    own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
+    #184 part 2) re-applies. Membership and key-log events after the restore point (private spaces) are part 2 too.
+    The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2594,7 +2624,7 @@ lines each.
 | Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
 | Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
 | New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
-| Server restored from backup | `backend_epoch` changes; devices re-push what the server lost |
+| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap (§6.5) |
 | Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |
