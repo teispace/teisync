@@ -162,7 +162,7 @@ fn nonce(s: &str) -> Result<[u8; 32], Response> {
     unhex::<32>(s).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "a nonce is 32 bytes of hex"))
 }
 
-macro_rules! principal_or_return {
+macro_rules! person_or_return {
     ($gw:expr, $headers:expr) => {
         match person(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
             Ok(p) => p,
