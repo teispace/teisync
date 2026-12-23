@@ -34,7 +34,7 @@ use std::collections::HashMap;
 
 use teisync_client::Incoming;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
-use teisync_crypto::identity::{IdentityChange, ResetNotice};
+use teisync_crypto::identity::{IdentityChange, RemovalRequest, ResetNotice};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
@@ -434,23 +434,73 @@ impl<S: SyncStore> Server<S> {
         let mut posted = Vec::new();
         for (space, _) in spaces {
             if self.store.space(tenant, space).await?.is_some_and(|i| i.mode == SpaceMode::Private) {
-                posted.push(self.post_notice(tenant, account, space, &notice, now_ms).await?);
+                posted.push(self.post_notice(tenant, account, space, KeyEventKind::Reset, &notice, now_ms).await?);
             }
         }
         Ok(IdentityReset { revoked, posted })
     }
 
-    /// Appends a server-written notice from `account` to `space`'s key log for every active member.
+    /// Asks the admins of private `space` to remove the accounts its signed log still names that the app's backend
+    /// removed or banned (#188): the member table ends delivery to them at once, but only an admin's device can sign
+    /// the `Remove` that starts a new epoch without them. Puts a `RemovalRequest` listing every such account (members
+    /// and invitees, under any identity they had; never admins, whom only another admin removes) in the key log; until
+    /// each is settled, members' devices seal nothing new there and the server takes no change sealed under the
+    /// current epoch. `None` when there is none.
+    pub async fn request_removal(&self, tenant: TenantId, space: SpaceId) -> Result<Option<KeyPosted>, CoreError> {
+        let log = self.log_of(tenant, space).await?;
+        let mut accounts = HashMap::new();
+        let mut waiting = Vec::new();
+        for (identity, m) in log.members().chain(log.invited()) {
+            if m.role == ROLE_ADMIN {
+                continue;
+            }
+            let Ok(account) = self.account_of(tenant, &mut accounts, identity.0).await else { continue };
+            if self
+                .store
+                .membership(tenant, space, account)
+                .await?
+                .is_some_and(|m| matches!(m.state, MemberState::Removed | MemberState::Banned))
+            {
+                waiting.push((identity, account));
+            }
+        }
+        let Some(&(_, sender)) = waiting.first() else { return Ok(None) };
+        let now_ms = self.clock.now_ms();
+        let request = RemovalRequest {
+            accounts: waiting.iter().map(|(identity, _)| *identity).collect(),
+            at: log.len() as u64,
+            created_ms: now_ms,
+        };
+        let request = request
+            .to_bytes()
+            .map_err(|_| CoreError::Refused(ErrorKind::Invalid, "the removal request can't be stored".into()))?;
+        if request.len() > MAX_KEY_EVENT_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "too many removals at once: an admin removes them"));
+        }
+        self.post_notice(tenant, sender, space, KeyEventKind::Removal, &request, now_ms).await.map(Some)
+    }
+
+    /// Whether `space`'s newest removal request lists an account its signed log hasn't settled: then a new epoch is
+    /// due, and the current one's key is that account's too.
+    pub(crate) async fn removal_due(&self, tenant: TenantId, space: SpaceId, log: &Log) -> Result<bool, CoreError> {
+        let Some(ev) = self.store.key_event_last(tenant, space, KeyEventKind::Removal, None).await? else {
+            return Ok(false);
+        };
+        Ok(RemovalRequest::from_bytes(&ev.payload).is_some_and(|r| !r.waiting(log).is_empty()))
+    }
+
+    /// Appends a server-written notice (`kind`) from `account` to `space`'s key log for every active member.
     async fn post_notice(
         &self,
         tenant: TenantId,
         account: AccountId,
         space: SpaceId,
+        kind: KeyEventKind,
         payload: &[u8],
         now_ms: u64,
     ) -> Result<KeyPosted, CoreError> {
         let ev = NewKeyEvent {
-            kind: KeyEventKind::Reset,
+            kind,
             member_index: None,
             recipient: None,
             sender: account,
@@ -619,7 +669,7 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// The membership log of `space`, as stored.
-    async fn log_of(&self, tenant: TenantId, space: SpaceId) -> Result<Log, CoreError> {
+    pub(crate) async fn log_of(&self, tenant: TenantId, space: SpaceId) -> Result<Log, CoreError> {
         let mut entries = Vec::new();
         for p in self.store.membership_log(tenant, space).await? {
             match KeyPayload::from_bytes(&p) {
@@ -827,6 +877,18 @@ impl<S: SyncStore> Server<S> {
                     };
                     if let Some((who, role, state)) = mirror {
                         let a = self.account_of(tenant, &mut accounts, who).await?;
+                        // The backend's ban outlives the signed removal that follows it (#188).
+                        let state = if state == MemberState::Removed
+                            && self
+                                .store
+                                .membership(tenant, space, a)
+                                .await?
+                                .is_some_and(|m| m.state == MemberState::Banned)
+                        {
+                            MemberState::Banned
+                        } else {
+                            state
+                        };
                         if matches!(state, MemberState::Removed | MemberState::Left) {
                             removed.push(a);
                         }

@@ -1211,6 +1211,9 @@ pub enum KeyEventKind {
     Reset,
     /// The space's rules policy for one epoch, signed by an admin (design §7.3). The server enforces it.
     Policy,
+    /// A request to the space's admins to remove an account the app's backend removed or banned, written by the
+    /// server (#188).
+    Removal,
 }
 
 impl KeyEventKind {
@@ -1223,6 +1226,7 @@ impl KeyEventKind {
             Self::Claim => 4,
             Self::Reset => 5,
             Self::Policy => 6,
+            Self::Removal => 7,
         }
     }
 
@@ -1235,6 +1239,7 @@ impl KeyEventKind {
             4 => Some(Self::Claim),
             5 => Some(Self::Reset),
             6 => Some(Self::Policy),
+            7 => Some(Self::Removal),
             _ => None,
         }
     }
