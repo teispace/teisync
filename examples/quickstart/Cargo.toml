@@ -1,0 +1,16 @@
+[package]
+name = "teisync-example-quickstart"
+description = "The getting-started sample of the teisync docs: compiled with the workspace and run against a real server in CI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+teisync.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,2 @@
+change: §6.3.1: a space syncs in full on a device when the last handshake granted it and it doesn't sync by rules (`Store::syncs_in_full`); released and window records stay there, and a restricted collection's window records go after the TTL like its released ones. `Store::cursor` and `Store::set_cursor` are gone (`_ts_space.cursor` stays, unused)
+why: Nothing ever set the cursor these checks read, so devices dropped records from spaces they sync in full, and the log never brought them back (#301)

@@ -1,0 +1,2 @@
+change: §5, §6.5, §8.2: the server keeps one change per key of a `log = "latest"` kv collection in readable and server spaces (`kv_latest`, `NewChange.kv`, `plan_kv`) and the retention pass drops a key's change once its `ttl_ms` has passed (`SyncStore::kv_expire`, `Server::expire_kv`, `teisync_retention_expired_kv_entries_total`)
+why: A device opening a space reads each key's latest value from one change, and lapsed entries leave the log (#263, part 2)
