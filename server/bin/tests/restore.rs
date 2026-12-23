@@ -176,3 +176,138 @@ async fn devices_push_again_what_a_restore_lost_and_sync_on() {
     drop((a, b, r, fresh));
     drop(server);
 }
+
+/// The ledger's lines in the file store, read whole.
+fn ledger(dir: &Path) -> String {
+    let mut out = String::new();
+    let mut todo = vec![dir.join("objects").join("ledger")];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                todo.push(e.path());
+            } else if e.path().extension().is_some_and(|x| x == "jsonl") {
+                out.push_str(&std::fs::read_to_string(e.path()).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// The deletion ledger (#184 part 2): what the app's backend deleted or removed after the backup, which no device
+/// pushes again, comes back as deleted after a restore: a record, a member, an erased account and its own space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_applies_again_what_a_restore_brought_back() {
+    let mut server = common::start(SCHEMA).await;
+    let dir = server.dir.clone();
+    let (one, two, gone) = (common::subject("ledger"), common::subject("ledger"), common::subject("ledger"));
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"team","mode":"readable","members":[{{"subject":"{one}","role":1}},
+            {{"subject":"{two}","role":2}},{{"subject":"{gone}","role":2}}]}}"#
+    );
+    let (status, out) = http(&server.addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{out}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    // `gone` has a space of its own too, which goes with its erasure.
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"team","mode":"readable","members":[{{"subject":"{gone}","role":1}}]}}"#
+    );
+    let (status, out) = http(&server.addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{out}");
+    let own: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap();
+
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let open = |sub: &str, addr: &str| {
+        let c = Client::open(
+            Config::new(schema.clone()).token(token(sub)),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let (a, b) = (open(&one, &server.addr), open(&two, &server.addr));
+    live(&a).await;
+    live(&b).await;
+    let two_account = b.account().unwrap().unwrap();
+    let (doomed, _) = a.write(space, |w| w.create("note", [("body", "doomed".into())])).unwrap();
+    a.write(space, |w| w.create("note", [("body", "kept".into())])).unwrap();
+    assert!(eventually(|| bodies(&b, space) == ["doomed", "kept"]).await);
+    drop((a, b));
+
+    // The backup.
+    let backup = dir.join("backup.db");
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    copy_db(&dir.join("data.db"), &backup);
+    server.restart(&common::Options::default()).await;
+
+    // After it, the backend deletes the note, removes `two` and erases `gone`; the ledger takes each.
+    let ops = format!(r#"{{"tenant":"{TENANT}","ops":[{{"op":"delete","collection":"note","id":"{doomed}"}}]}}"#);
+    let (status, out) = http(&server.addr, "POST", &format!("/v1/admin/spaces/{space}/changes"), ADMIN, &ops).await;
+    assert_eq!(status, 201, "{out}");
+    let members = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{two}","role":2,"state":"removed"}}]}}"#);
+    let path = format!("/v1/admin/spaces/{space}/members");
+    assert_eq!(http(&server.addr, "PUT", &path, ADMIN, &members).await.0, 204);
+    let erase = format!("/v1/admin/accounts/{gone}?tenant={TENANT}");
+    assert_eq!(http(&server.addr, "DELETE", &erase, ADMIN, "").await.0, 204);
+    let kinds = ["\"record.deleted\"", "\"member.changed\"", "\"account.erased\"", "\"space.deleted\""];
+    let written = || {
+        let l = ledger(&dir);
+        kinds.iter().all(|k| l.contains(k)) && l.contains(&doomed.to_string())
+    };
+    let mut tries = 0;
+    while !written() {
+        tries += 1;
+        assert!(tries < 100, "the ledger has them: {}", ledger(&dir));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The restore: the backup put back with a new epoch. Everything above is back in the database until the
+    // server applies the ledger again at start.
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    copy_db(&backup, &dir.join("data.db"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
+        .arg("new-epoch")
+        .arg(dir.join("teisync.toml"))
+        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    server.restart(&common::Options::default()).await;
+
+    // The note stays deleted, `two` stays removed, `gone` stays erased and its own space deleted.
+    let (status, page) = http(
+        &server.addr,
+        "GET",
+        &format!("/v1/admin/spaces/{space}/records/note?tenant={TENANT}&deleted=true"),
+        ADMIN,
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+    let doomed_row = page["records"].as_array().unwrap().iter().find(|r| r["id"] == doomed.to_string()).cloned();
+    assert_eq!(doomed_row.map(|r| r["deleted"].clone()), Some(serde_json::Value::Bool(true)), "{page}");
+    let (_, page) =
+        http(&server.addr, "GET", &format!("/v1/admin/spaces/{space}/members?tenant={TENANT}"), ADMIN, "").await;
+    let page: serde_json::Value = serde_json::from_str(&page).unwrap();
+    let state = |account: String| {
+        page["members"].as_array().unwrap().iter().find(|m| m["account"] == account).map(|m| m["state"].clone())
+    };
+    assert_eq!(state(two_account.to_string()), Some("removed".into()), "{page}");
+    assert_eq!(http(&server.addr, "DELETE", &erase, ADMIN, "").await.0, 404, "erased already");
+    let (status, list) =
+        http(&server.addr, "GET", &format!("/v1/admin/spaces?tenant={TENANT}&limit=1000"), ADMIN, "").await;
+    assert_eq!(status, 200, "{list}");
+    assert!(list.contains(&space.to_string()) && !list.contains(&own.to_string()), "its own space is gone again");
+
+    // A fresh device of `one` reads the space: no doomed note.
+    let fresh = open(&one, &server.addr);
+    assert!(eventually(|| bodies(&fresh, space) == ["kept"]).await, "{:?}", bodies(&fresh, space));
+    // Applied once: a restart doesn't apply it again.
+    server.restart(&common::Options::default()).await;
+    drop(fresh);
+    drop(server);
+}

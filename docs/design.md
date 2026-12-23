@@ -801,9 +801,23 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
-    own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
-    #184 part 2) re-applies. Membership and key-log events after the restore point (private spaces) are part 2 too.
+    own writes (admin API, mutations' rewrites aside). Deletes and removals among them come back from the deletion
+    ledger (below). Key-log events after the restore point (private spaces) are #184 part 2b.
     The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
+  - **Deletion ledger** (#184 part 2): with a file store (`[files]`), the server's own event feed `teisync.ledger`
+    (a pull feed defined like a configuration's, `on_full = drop`) takes every `record.deleted`, `member.changed`,
+    `space.deleted`, `device.revoked` and `account.erased` event in the transaction of its write; a worker on each
+    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`), then
+    acknowledges them. A database restore doesn't roll the file store back, so the ledger outlives it. At start,
+    after a restore the ledger wasn't applied for (`SyncStore::restore_state`, `set_ledger_replayed`), the server
+    reads it whole (`BlobStore::list`), skips the lines the restored database's own `teisync.ledger` events cover
+    (everything up to the newest of them), and before it serves applies again, oldest first: accounts erased
+    (erased again, their spaces with them), spaces deleted, each member's latest state where the database has
+    another, devices revoked, and the records the app's backend deleted (`source` other than `device`) after the
+    restored log's head, where the record is there and alive (a server write). Devices push their own deletes
+    again. Trash expiry needs nothing: the next retention pass expires again, by the deletes' stamps. Limits: what
+    happened in the seconds before a crash and wasn't written to the ledger yet; a backend `restore` of a record it
+    deleted after the restore point isn't kept (the delete is applied again).
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2821,7 +2835,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - **Operations:**
     - a separate admin listener;
     - a sync inspector that never shows private values (done, #194);
-    - a deletion ledger outside the main database, re-applied after a restore;
+    - a deletion ledger outside the main database, re-applied after a restore (done, §6.5, #184);
     - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
     - `governor` rate limits plus a Valkey script for cluster-wide limits (done, §8.3, #192).
   - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.
@@ -2973,3 +2987,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-23 | §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot` | 10k likes a minute on one post must not serialise on the space lock |
 | 2026-12-23 | §2, §6.2, §6.3, §8.4: account feed (#183): `changed_ms` on spaces and members and the `space_departures` table (Postgres/SQLite 0041, MySQL 0037; `members_by_account` on Postgres and SQLite) and `SyncStore::account_spaces_since` on all three backends; `Hello.account_feed`/`account_cursor` (10, 11), `Welcome.account_cursor`/`partial`/`left`/`spaces_digest` (8 to 11), `SpaceGrant.head_seq` filled and `key_seq` (9), all additive; a partial `Welcome` after the handshake and on regrants for feed sessions; archived spaces sleep (not pulled from a whole list, not followed live), `Client::wake_space`, C ABI `METHOD_WAKE_SPACE` (400), Swift `wakeSpace`, Kotlin `wakeSpace`; device table `_ts_head`; `[sync] feed_margin_ms`; `spaces_digest` and `SpaceId::direct` **[frozen]** (C ABI `DeriveIdRequest.direct_space`, Swift `directSpace`, Kotlin `directSpace`) | A rider with hundreds of spaces reconnects with one cursor instead of a position per space, and hears only of the few that moved |
 | 2026-12-23 | §6.5, §12: restore safety (#184 part 1): `teisync-server new-epoch` (and `migrate` on a database whose `backend_epoch` row was deleted) gives a restored database a new epoch and marks every device sequence (`device_seqs.restored`, migrations 0043/0043/0039 on SQLite/Postgres/MySQL); a marked device's first change past its stored seq may skip the gap once (`SpaceWrite::restored`, `CommitBatch::restored`); devices keep accepted change sets 14 days / 32 MiB (`_ts_acked`), and on a new epoch in `Welcome` push them again ahead of the outbox and read every space from the start. No wire change | After a point-in-time restore to an earlier time, devices that wrote after the target were stuck on a device sequence gap and devices past the restored head pulled nothing (the rehearsal of #376) |
+| 2026-12-23 | §6.5: deletion ledger (#184 part 2): the `teisync.ledger` event feed (with `[files]`) written to the file store under `ledger/<epoch>/` by a worker on each node; after a restore the server applies again, before it serves, erasures, space deletions, members' latest states, revocations and the backend's record deletes the restored database lacks; `BlobStore::put` and `list` (fs, S3); `SyncStore::restore_state` and `set_ledger_replayed` (meta keys, all three backends). No wire or table change | A restore to an earlier point must not bring back what was deleted or removed after it, including erased accounts (#184, Krishna's note on #223) |

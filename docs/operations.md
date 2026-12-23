@@ -619,6 +619,18 @@ devices kept them: one offline for more than 14 days across the restore, a wiped
 backend through the admin API after the restore point are not pushed again. So prefer point-in-time recovery to the
 latest moment you can. In the sync inspector, a device that stays `push_waiting` after a restore is worth a look.
 
+**What was deleted stays deleted.** With a file store (`[files]`), the server keeps a deletion ledger there, under
+`ledger/`: every record delete, membership change, space deletion, device removal and account erasure, written within
+seconds of it. When the server starts on a restored database, it applies again what the database lacks before it
+serves, and logs `the deletion ledger was applied again after a restore` with the counts: erased accounts stay
+erased, removed members removed, deleted spaces and the records your backend deleted stay deleted. So:
+
+- never roll the file store's `ledger/` back with the database (restore the files "from the same point or later"
+  means later for `ledger/`), and keep it in your file store backups;
+- the event feed `teisync.ledger` is the server's own: leave it alone in the admin API (the server defines it again at
+  start);
+- without `[files]` there is no ledger: only devices push back what they deleted.
+
 ### Point-in-time recovery with the production compose
 
 Postgres in `compose.prod.yml` archives every finished WAL segment to the `pgbackup` volume (`wal/`), and at least
@@ -666,6 +678,8 @@ they reconnect. The job's summary has each run's numbers.
   what it wrote while the server was down, and after, goes up behind its re-pushes.
 - **A device that had pulled past the target** reads its spaces again from the start, so it gets what is written
   after the restore, live and on reconnect, from devices and from the backend.
+- **Deletes after the target stay deleted**: a note Ann's device deleted is pushed again, and one the backend deleted
+  through the admin API comes back deleted from the deletion ledger when the server starts.
 
 Restore to `latest` whenever the database is still there (`restore` sends the WAL in progress to the archive first,
 so `latest` loses no committed write). A restore to an earlier moment doesn't undo what devices wrote after it: they
