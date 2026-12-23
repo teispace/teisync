@@ -135,7 +135,7 @@ impl World {
 
     async fn device(&self, account: AccountId) -> (Session, Store) {
         let mut dev = Store::open_in_memory(self.schema.clone(), self.clock.clone()).unwrap();
-        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
         let (session, out) = self.server.hello(self.tenant, account, &hello).await.unwrap();
         let Incoming::Welcome { spaces, .. } = &out[0] else { panic!() };
         dev.set_grants(account, spaces).unwrap();

@@ -96,6 +96,18 @@ impl MemberState {
     }
 }
 
+/// What moved for an account since a time (the account feed, design §6.3).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct AccountFeed {
+    /// The spaces that moved, in id order: the account's own memberships (in any state) whose row or space changed,
+    /// and the children of those memberships' spaces whose row changed or whose parent membership did. The server
+    /// keeps those it still lists for the account and tells the device it left the rest.
+    pub changed: Vec<SpaceId>,
+    /// The database's clock now (Unix ms), read before the list: the next cursor. `None` from a backend without the
+    /// feed, which lists nothing.
+    pub now_ms: Option<i64>,
+}
+
 /// One account's membership of a space. Roles are numbered per space kind (design §14.1).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Member {
@@ -881,6 +893,10 @@ pub struct CommitBatch {
     /// Search terms of the records the commit wrote, in collections the server indexes (design §14.2 B6), stamped
     /// with the commit's head.
     pub search: Vec<SearchUpsert>,
+    /// Devices whose sequence goes on past a gap after a restore (design §6.5): the database lost changes they
+    /// had pushed and they no longer hold them, so each one's first entry here may skip ahead of its stored last
+    /// seq ([`SpaceWrite::restored`](crate::SpaceWrite::restored) says which devices may). Never one at or below it.
+    pub restored: Vec<DeviceId>,
 }
 
 impl CommitBatch {
@@ -1199,6 +1215,9 @@ pub enum KeyEventKind {
     Reset,
     /// The space's rules policy for one epoch, signed by an admin (design §7.3). The server enforces it.
     Policy,
+    /// A request to the space's admins to remove an account the app's backend removed or banned, written by the
+    /// server (#188).
+    Removal,
 }
 
 impl KeyEventKind {
@@ -1211,6 +1230,7 @@ impl KeyEventKind {
             Self::Claim => 4,
             Self::Reset => 5,
             Self::Policy => 6,
+            Self::Removal => 7,
         }
     }
 
@@ -1223,6 +1243,7 @@ impl KeyEventKind {
             4 => Some(Self::Claim),
             5 => Some(Self::Reset),
             6 => Some(Self::Policy),
+            7 => Some(Self::Removal),
             _ => None,
         }
     }
@@ -1882,6 +1903,8 @@ pub enum SessionRotation {
         account: AccountId,
         /// The device it was issued to.
         device: Option<DeviceId>,
+        /// The sign-in it descends from.
+        family: [u8; 16],
     },
     /// The token was rotated to this same `next` within the grace window, and `next` is still unused: the device
     /// lost the answer and asks again. Nothing changes; the device gets the pair it missed.
@@ -1890,6 +1913,8 @@ pub enum SessionRotation {
         account: AccountId,
         /// The device it was issued to.
         device: Option<DeviceId>,
+        /// The sign-in it descends from.
+        family: [u8; 16],
         /// When `next` expires (Unix milliseconds), as stored at the rotation.
         expires_at_ms: u64,
     },

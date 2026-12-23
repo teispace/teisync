@@ -2,7 +2,7 @@
 
 The server serves Prometheus metrics (OpenMetrics text) at `/metrics` on its metrics listener (`[metrics] listen`,
 or `TEISYNC_METRICS_LISTEN`), apart from the public API. The same listener answers `/healthz` (the process is up) and
-`/readyz` (storage answers; drained during shutdown).
+`/readyz` (storage answers; drained during shutdown; the bus is reported in the body, not required).
 
 Labels are small fixed sets (operations, outcomes, error kinds, route templates, table names, push senders and
 notification classes, the event feed names the operator chose), never ids or values, so the number of series doesn't grow with users or data, and no private
@@ -40,6 +40,7 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `requests_total` | counter | `op`, `outcome` (`ok`, `error`) | Sync requests |
 | `request_seconds` | histogram | `op` | Sync request latency (0.5 ms to 16 s) |
 | `push_changes_total` | counter | `outcome` | Pushed changes |
+| `push_group` | histogram | | Pushes that shared each push's commit (1: alone; group commit, design §4.5) |
 | `errors_total` | counter | `kind` | Errors and refusals sent to clients, by error kind |
 | `limited_total` | counter | `op`, `scope` | Requests refused by a rate limit (`op`: `push`, `pull`, `subscribe`, `http`, `invite`, `notify`, `share`, `connect`, `admin`; `scope`: `ip`, `connection`, `device`, `account`, `tenant`) |
 | `rate_limited_total` | counter | `scope`, `route` | The same refusals by route: an HTTP route template (`/v1/devices`) or `sync:push`, `sync:pull`, `sync:subscribe`, `sync:connect`; never an id |
@@ -132,7 +133,7 @@ database: take the `max` across nodes. Labels never carry push tokens, ids, payl
 | Metric | Type | Labels | What |
 |---|---|---|---|
 | `bus_lagged_total` | counter | `topic` | Deliveries lost to lag (devices then catch up from the log) |
-| `bus_publish_errors_total` | counter | | Publishes that failed |
+| `bus_publish_errors_total` | counter | | Publishes of changes and access changes that failed: Valkey is away, and live updates between nodes wait for it (alert `TeisyncBusPublishFailing`) |
 
 ## Useful queries
 

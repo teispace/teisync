@@ -123,3 +123,81 @@ refresh_ttl_secs = 86400
     // A session token signed by another server's key isn't accepted.
     assert!(!signed_in(&addr, &format!("{access}x")).await);
 }
+
+/// Ending sign-ins (#188): removing a device ends the account's sessions bound to it and those bound to no device;
+/// the person signs out everywhere, and so does the admin API; and a sign-in ends after its whole lifetime however
+/// often it is refreshed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_ins_end_with_a_device_everywhere_and_after_their_lifetime() {
+    let extra = r#"
+[sessions]
+issuer = "https://sync.test"
+key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="
+access_ttl_secs = 600
+refresh_ttl_secs = 86400
+max_family_secs = 3
+"#;
+    let server = common::start_with(SCHEMA, &Options { extra, ..Options::default() }).await;
+    let addr = server.addr.clone();
+    let (ana, bo) = (subject("ana"), subject("bo"));
+    let exchange = |sub: &str, device: Option<String>| {
+        let (addr, sub) = (addr.clone(), sub.to_owned());
+        async move {
+            let mut body = serde_json::json!({ "id_token": token(&sub) });
+            if let Some(d) = device {
+                body["device"] = d.into();
+            }
+            let (status, _, s) = post(&addr, "/v1/auth/exchange", &body).await;
+            assert_eq!(status, 200, "{s}");
+            s["refresh_token"].as_str().unwrap().to_owned()
+        }
+    };
+    // The refresh token's next one, or `None` when the sign-in ended.
+    let refresh = |token: String| {
+        let addr = addr.clone();
+        async move {
+            let (status, _, s) = post(&addr, "/v1/auth/refresh", &serde_json::json!({ "refresh_token": token })).await;
+            match status {
+                200 => Some(s["refresh_token"].as_str().unwrap().to_owned()),
+                401 => None,
+                other => panic!("refresh answered {other}: {s}"),
+            }
+        }
+    };
+
+    // Ana's phone signs in bound to its id, and another sign-in of hers names no device; Bo signs in too.
+    let phone = uuid::Uuid::new_v4().to_string();
+    let bound = exchange(&ana, Some(phone.clone())).await;
+    let free = exchange(&ana, None).await;
+    let bos = exchange(&bo, None).await;
+    // The backend removes the phone: its session ends, and so does Ana's session that names no device.
+    let path = format!("/v1/admin/accounts/{ana}/devices/{phone}?tenant={TENANT}");
+    assert_eq!(http(&addr, "DELETE", &path, common::ADMIN, "").await.0, 204);
+    assert_eq!(refresh(bound).await, None, "the phone's session ended");
+    assert_eq!(refresh(free).await, None, "the unbound session ended with it");
+    let bos = refresh(bos).await.expect("another account's session stays");
+
+    // Ana signs out everywhere with her own sign-in.
+    let (one, two) = (exchange(&ana, Some(uuid::Uuid::new_v4().to_string())).await, exchange(&ana, None).await);
+    let (status, _, out) =
+        http_full(&addr, "POST", "/v1/auth/logout-all", &[("Authorization", &format!("Bearer {}", token(&ana)))], "")
+            .await;
+    assert_eq!(status, 204, "{out}");
+    assert_eq!((refresh(one).await, refresh(two).await), (None, None), "every sign-in of hers ended");
+    let (status, _, _) = http_full(&addr, "POST", "/v1/auth/logout-all", &[], "").await;
+    assert_eq!(status, 401, "it takes a sign-in");
+
+    // The backend signs Bo out everywhere.
+    let path = format!("/v1/admin/accounts/{bo}/sessions?tenant={TENANT}");
+    let (status, out) = http(&addr, "DELETE", &path, common::ADMIN, "").await;
+    assert_eq!(status, 200, "{out}");
+    assert!(serde_json::from_str::<Value>(&out).unwrap()["ended"].as_u64().unwrap() >= 1, "{out}");
+    assert_eq!(refresh(bos).await, None);
+    assert_eq!(http(&addr, "DELETE", &path, "not-the-admin-token-not-the-admin-token", "").await.0, 401);
+
+    // A sign-in lasts 3 seconds in all here: refreshed at once it goes on, past that it ends.
+    let late = exchange(&ana, None).await;
+    let late = refresh(late).await.expect("within its lifetime");
+    tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+    assert_eq!(refresh(late).await, None, "past its whole lifetime");
+}

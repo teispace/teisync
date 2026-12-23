@@ -124,6 +124,7 @@ impl Driver {
                     Some(Cmd::KeysChanged) => Some(Event::KeysChanged),
                     Some(Cmd::Watch(space, channel)) => Some(Event::Watch { space, channel }),
                     Some(Cmd::Unwatch(space, channel)) => Some(Event::Unwatch { space, channel }),
+                    Some(Cmd::Wake(space)) => Some(Event::Wake(space)),
                     Some(Cmd::Token(t)) => { self.codec.auth_token = t; None }
                 },
                 frame = recv(&mut self.link) => {
@@ -328,7 +329,13 @@ mod tests {
         let (cmds, rx) = mpsc::unbounded_channel();
         let mailbox = Arc::new(Mailbox::default());
         let task = tokio::spawn(d.run(rx, mailbox.clone()));
-        let welcome = || Incoming::Welcome { server_ms: 0, account: AccountId::new_random(), spaces: vec![] };
+        let welcome = || Incoming::Welcome {
+            server_ms: 0,
+            account: AccountId::new_random(),
+            spaces: vec![],
+            feed: None,
+            backend_epoch: [0; 16],
+        };
 
         // Stopped: it never wakes.
         tokio::time::sleep(DAY).await;
@@ -425,7 +432,14 @@ mod tests {
         settle().await;
         let mut far = Far { link: links.try_recv().unwrap(), codec: ServerCodec::new() };
         assert!(matches!(far.next(), Some(ClientFrame::Hello { .. })));
-        far.send(Incoming::Welcome { server_ms: 0, account: AccountId::new_random(), spaces: vec![] }).await;
+        far.send(Incoming::Welcome {
+            server_ms: 0,
+            account: AccountId::new_random(),
+            spaces: vec![],
+            feed: None,
+            backend_epoch: [0; 16],
+        })
+        .await;
         settle().await;
         assert_eq!(*status.borrow(), SyncStatus::Live);
 

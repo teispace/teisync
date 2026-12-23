@@ -120,6 +120,11 @@ message Hello {
   uint32 schema_min = 8;
   // The newest schema version the client writes.
   uint32 schema_max = 9;
+  // The client reads the account feed (design §6.3): positions stay empty, Welcome lists only the spaces that changed
+  // since account_cursor (each with its head_seq), and the client pulls what it lacks.
+  bool account_feed = 10;
+  // The cursor from the last Welcome.account_cursor (opaque; empty for none: the full list).
+  bytes account_cursor = 11;
 }
 
 // Session limits the server enforces.
@@ -144,7 +149,7 @@ message SpaceGrant {
   SpaceMode mode = 2;
   // The member's role id (declared per space kind).
   uint32 role = 3;
-  // The space's head sequence.
+  // The space's head sequence (set in a Welcome that answers the account feed, design §6.3; 0 otherwise).
   uint64 head_seq = 4;
   // Its status.
   SpaceStatus status = 5;
@@ -154,6 +159,8 @@ message SpaceGrant {
   bytes parent_id = 7;
   // The current key epoch.
   uint64 epoch = 8;
+  // The head of its key log (design §6.3, account feed: set, with head_seq, in a Welcome that answers the feed).
+  uint64 key_seq = 9;
 }
 
 // S to C: accepts a session. Sent again on an open session when the account's spaces, roles or a space's status
@@ -173,6 +180,16 @@ message Welcome {
   bytes account_id = 6;
   // Seconds until the token expires.
   uint64 token_expires_in_secs = 7;
+  // The account feed (design §6.3), to a Hello that asked for it: the cursor for the next Hello (opaque).
+  bytes account_cursor = 8;
+  // spaces lists only those that changed since the Hello's cursor: the client merges them into the list it holds
+  // instead of replacing it. False (the default, and on every Welcome sent again on an open session): the full list.
+  bool partial = 9;
+  // With partial: the spaces the account no longer belongs to (16 bytes each).
+  repeated bytes left = 10;
+  // The first 16 bytes of SHA-256 over the ids of all the account's spaces, in order: a client whose merged list
+  // doesn't match asks again for the full list. Empty when not partial.
+  bytes spaces_digest = 11;
 }
 
 // C to S: subscribes to a named, parameterised stream.

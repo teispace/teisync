@@ -193,6 +193,7 @@ import com.teispace.teisync.proto.client.v1.stopRequest
 import com.teispace.teisync.proto.client.v1.subscribeRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
+import com.teispace.teisync.proto.client.v1.wakeSpaceRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -1161,6 +1162,15 @@ public class TeisyncClient(
     /** Takes [spaces] off [leftSpaces] once the app has told the person. Local. */
     public suspend fun dismissLeftSpaces(spaces: List<ByteString>) {
         call(Method.METHOD_DISMISS_LEFT_SPACES, dismissLeftSpacesRequest { this.spaces.addAll(spaces) })
+    }
+
+    /**
+     * Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
+     * synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected) and
+     * kept up while the client runs.
+     */
+    public suspend fun wakeSpace(space: ByteString) {
+        call(Method.METHOD_WAKE_SPACE, wakeSpaceRequest { this.space = space })
     }
 
     /** Changes from the server this device couldn't open (a missing key, a bad signature). */
@@ -2193,6 +2203,20 @@ public class TeisyncClient(
             personalSpace = DeriveIdRequestKt.personalSpaceOf {
                 this.tenant = tenant
                 this.account = account
+            }
+        }
+
+    /**
+     * The one space of [kind] two accounts share (a direct-message thread, a shared ride): both sides derive the same
+     * id without asking the server, whichever account comes first.
+     */
+    public suspend fun directSpace(tenant: ByteString, kind: String, a: ByteString, b: ByteString): ByteString =
+        derive {
+            directSpace = DeriveIdRequestKt.directSpaceOf {
+                this.tenant = tenant
+                this.kind = kind
+                this.a = a
+                this.b = b
             }
         }
 

@@ -77,9 +77,13 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     c.start();
     live(&c).await;
 
-    // A second sign-in of the same account on another device is not touched.
-    let (status, other) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    // A second sign-in of the same account bound to another device is not touched; one bound to no device ends with
+    // any device's removal (it may be that device's, #188).
+    let elsewhere = json!({ "id_token": token(&user), "device": uuid::Uuid::new_v4().to_string() });
+    let (status, other) = post(&addr, "/v1/auth/exchange", &elsewhere).await;
     assert_eq!(status, 200, "{other}");
+    let (status, unbound) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    assert_eq!(status, 200, "{unbound}");
 
     // The device is removed (a lost phone): its connection closes, its refresh token stops working, and it can't
     // sign in again bound to its id.
@@ -96,7 +100,9 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     assert_ne!(*c.status().borrow(), SyncStatus::Live, "nor connect");
 
     let (status, kept) = post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": other["refresh_token"] })).await;
-    assert_eq!(status, 200, "the other sign-in lives on: {kept}");
+    assert_eq!(status, 200, "the other device's sign-in lives on: {kept}");
+    let ended = json!({ "refresh_token": unbound["refresh_token"] });
+    assert_eq!(post(&addr, "/v1/auth/refresh", &ended).await.0, 401, "the unbound sign-in ended");
 
     drop(c);
     drop(server);
@@ -129,7 +135,8 @@ async fn the_backend_removes_one_device() {
     c.start();
     live(&c).await;
     assert_eq!(http(&addr, "GET", "/v1/devices", &access, "").await.0, 200);
-    let (status, other) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    let elsewhere = json!({ "id_token": token(&user), "device": uuid::Uuid::new_v4().to_string() });
+    let (status, other) = post(&addr, "/v1/auth/exchange", &elsewhere).await;
     assert_eq!(status, 200, "{other}");
 
     let path = format!("/v1/admin/accounts/{user}/devices/{device}?issuer=https://auth.test&tenant={TENANT}");
@@ -300,5 +307,60 @@ async fn the_backend_removes_many_devices_once() {
     let item = json!({ "subject": ann, "device": unknown.to_string() });
     let huge = json!({ "issuer": "https://auth.test", "devices": vec![item; 1001] }).to_string();
     assert_eq!(http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &huge).await.0, 400);
+    drop(server);
+}
+
+/// Signing out everywhere (#188) closes the account's open connections, not only its refresh tokens: a device
+/// connected with a session's access token goes off line at once, for the person's own call and the admin API's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signing_out_everywhere_closes_the_accounts_connections() {
+    let server = common::start_with(SCHEMA, &Options { extra: SESSIONS, ..Options::default() }).await;
+    let addr = server.addr.clone();
+    let user = subject("everywhere");
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let connect = |name: &str| {
+        let (addr, user, schema, dir) = (addr.clone(), user.clone(), schema.clone(), server.dir.join(name));
+        async move {
+            let (status, s) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+            assert_eq!(status, 200, "{s}");
+            let c = Client::open(
+                Config::new(schema).path(dir).token(s["access_token"].as_str().unwrap()),
+                WsTransport::new(format!("ws://{addr}/v1/sync")),
+            )
+            .unwrap();
+            c.start();
+            live(&c).await;
+            (c, s["refresh_token"].clone())
+        }
+    };
+    let offline = |c: &Client| {
+        let mut status = c.status();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), status.wait_for(|s| *s != SyncStatus::Live))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    };
+
+    // The person signs out everywhere from one device: the other's connection closes and its sign-in ended.
+    let (a, _) = connect("a.db").await;
+    let (b, refresh_b) = connect("b.db").await;
+    let (status, _, out) =
+        http_full(&addr, "POST", "/v1/auth/logout-all", &[("Authorization", &format!("Bearer {}", token(&user)))], "")
+            .await;
+    assert_eq!(status, 204, "{out}");
+    offline(&a).await;
+    offline(&b).await;
+    assert_eq!(post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": refresh_b })).await.0, 401);
+    drop((a, b));
+
+    // The backend does the same.
+    let (c, refresh_c) = connect("c.db").await;
+    let path = format!("/v1/admin/accounts/{user}/sessions?tenant={TENANT}");
+    assert_eq!(http(&addr, "DELETE", &path, ADMIN, "").await.0, 200);
+    offline(&c).await;
+    assert_eq!(post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": refresh_c })).await.0, 401);
+    drop(c);
     drop(server);
 }

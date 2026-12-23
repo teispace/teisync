@@ -325,6 +325,102 @@ TEISYNC_DATABASE_URL=postgres://… TEISYNC_R1_POOL=64 cargo test -p teisync-ser
 - The Mac is shared with other work (load average 13–20 during these runs), and the devices run on it too, so a real
   server node does better. Every connection stayed open in every run and no delivery was missed.
 
+### Account feed: reconnecting with hundreds of spaces (`server/bin/tests/feed_load.rs`)
+
+The acceptance test of #183: one account in N readable spaces (each with a change), a device that holds them all,
+then 5 of them move while it is away. It reconnects, first as before (a position per space in `Hello`, the whole list
+in `Welcome` and a catch-up answer per space), then with the account feed (one cursor in `Hello`, only the spaces that
+moved in `Welcome`, with their heads, and a pull for each). Bytes are frames on the wire (zstd), the time is from
+sending `Hello` until the 5 spaces are caught up; median of 5 reconnects each way. SQLite, one node, on the Mac below
+with other work running, measured on 2026-12-23.
+
+```sh
+cargo test -p teisync-server --release --test feed_load -- --ignored --nocapture
+TEISYNC_FEED_SPACES=2000 TEISYNC_FEED_MOVED=20 cargo test -p teisync-server --release --test feed_load -- --ignored --nocapture
+```
+
+| Spaces | `Hello` before / with the feed | `Welcome` before / with | Received in all before / with | Caught up before / with |
+|---|---|---|---|---|
+| 100 | 1,461 B / 373 B | 1.2 KiB / 0.3 KiB | 7.0 KiB / 1.1 KiB | 10.2 ms / 2.2 ms |
+| 500 | 5,906 B / 373 B | 5.5 KiB / 0.3 KiB | 32.4 KiB / 1.1 KiB | 37.8 ms / 8.5 ms |
+| 1,000 | 11,730 B / 373 B | 11.0 KiB / 0.3 KiB | 64.3 KiB / 1.1 KiB | 70.5 ms / 13.6 ms |
+
+- **`Hello` stays the same size** however many spaces the account has: the sign-in token and a 41-byte cursor. The
+  `Welcome` and what follows grow with what moved, not with the account.
+- The time with the feed still grows a little with the space count: the server reads the account's whole list (one
+  query, for the session and the digest) and the spaces that moved (one query). Without the feed it also reads and
+  answers each space's log.
+- On a phone the round trips dominate: the feed adds one (the pulls after `Welcome`), and saves the bytes above on
+  every reconnect.
+
+### Hot space: many devices like one post (`server/bin/tests/load_hot.rs`)
+
+The acceptance test of #164: 500 devices (one account each, all writers in one readable space) like one post, each
+like a counter `add` on the same record, so every push needs the same space's write lock (design §4.5). Each device
+pushes one at a time, as the SDK's outbox does; likes tapped while a push is out go with the next. At the end the
+post's counter must equal the likes the server acknowledged. Devices speak the protocol directly, on the same Mac as
+the server. "Lock wait" and "commit" are `begin_write` and `commit` in `teisync_storage_seconds`.
+
+```sh
+ulimit -n 65536
+cargo test -p teisync-server --release --test load_hot -- --ignored --nocapture
+TEISYNC_HOT_PER_MIN=0 …          # each device pushes again as soon as it is answered: the ceiling
+TEISYNC_HOT_GROUP=0 …            # each push commits alone, as before group commit
+TEISYNC_HOT_PULL=1 …             # devices also pull the log after every poke
+```
+
+SQLite, 20 s per run:
+
+| Load | Group commit | Likes a minute acknowledged | Tap to answer p50 / p95 / p99 / max | Lock takes | Mean lock wait | Pushes per commit |
+|---|---|---|---|---|---|---|
+| 10,000 a minute | off | 10,032 | 0.9 / 3.8 / 5.8 / 21.5 ms | one per push | 0.27 ms | 1.0 |
+| 10,000 a minute | on | 9,999 | 0.9 / 3.0 / 3.8 / 6.3 ms | 3,251 for 3,333 pushes | 0.06 ms | 1.1 |
+| 10,000 a minute, pulling | off | 10,011 | 0.8 / 4.2 / 6.2 / 10.6 ms | one per push | 0.23 ms | 1.0 |
+| 10,000 a minute, pulling | on | 9,987 | 0.6 / 3.4 / 4.5 / 6.0 ms | 3,261 for 3,329 pushes | 0.06 ms | 1.0 |
+| as fast as answered | off | 55,281 to 100,683 (3 runs) | 232–254 / 1,131–1,327 / 1,475–25,242 ms (p50 / p95 / p99) | one per push | 258–479 ms | 1.0 |
+| as fast as answered | on | 145,479 to 234,360 (3 runs) | 27–76 / 429–846 / 835–1,534 ms (p50 / p95 / p99) | one per 5 pushes | 0.08–0.19 ms | 10.7–11.9 |
+
+- At 10,000 likes a minute one SQLite space has room to spare either way: a push holds the lock for well under a
+  millisecond, so pushes rarely meet. Group commit trims the tail (p99 5.8 to 3.8 ms) because the few that meet share
+  a commit instead of queueing.
+- Saturated, every push waited its turn for the lock and a commit (mean wait up to 479 ms, a p99 up to 25 s). With
+  group commit the pushes queued meanwhile commit together, about 11 a commit: two to three times the likes, and the
+  lock is free again within a millisecond. The rest of the tail is the server's CPU, shared here with the 500 devices
+  and other work on the Mac (load average 3 to 14 during these runs, hence the spread).
+- Postgres and MySQL pay a network round trip per statement while they hold the space's row lock: a push makes
+  nine storage calls under it (`begin_write`, `known_changes`, `device_seqs`, `authors`, `limits`,
+  `write_account_limits`, `expired`, `read_records`, `commit`), so with the millisecond round trips of Docker Desktop
+  (R1, above) one push holds the lock for about 10 ms and a space takes about 100 pushes a second, 6,000 likes a
+  minute, below the target. Group commit makes those calls once per group, so the ceiling grows with the group. Run
+  the test with `TEISYNC_DATABASE_URL` to measure a deployment.
+
+### A new device brings down a large space (`server/bin/tests/load_bootstrap.rs`)
+
+For #164: would a server-built SQLite file serve new devices of large readable spaces better than the log and
+snapshot pages? The backend writes notes (a title, a 230-byte body and a counter) into one readable space; a new SDK
+device with a file database, the space's member, syncs until it holds them all. Server and device on this Mac, over
+localhost. "Device database" is its pages in use, not the file and its WAL.
+
+```sh
+TEISYNC_BOOT_RECORDS=200000 TEISYNC_BOOT_BATCH=10 cargo test -p teisync-server --release --test load_bootstrap -- --ignored --nocapture
+```
+
+| Records | Records a change | Changes | Device has them all | Rate | Pulls | Device database |
+|---|---|---|---|---|---|---|
+| 20,000 | 10 | 2,000 | 0.18 s | 113,000/s | 5 | 26.6 MiB |
+| 200,000 | 10 | 20,000 | 1.8 s | 110,000/s | 52 | 264.8 MiB |
+| 50,000 | 1 | 50,000 | 0.82 s | 61,000/s | 99 | 68.3 MiB |
+
+- Applying is not the cost: the device takes 60,000 to 110,000 records a second here, so even a phone several times
+  slower takes seconds for 200,000.
+- The device database is four to five times the records' size (264.8 MiB of pages in use for 200,000 notes of about
+  260 bytes: the table, each record's merge state, the indexes). A prebuilt file would send more bytes than the pages, which
+  carry each record once.
+- The cost on a phone is round trips: a pull is a page of at most 500 changes (or 1 MiB), so a log of 200,000
+  one-record changes takes 400 sequential pulls, 40 s at 100 ms each before any byte is applied. Asking for the
+  next page before applying the last, or larger pages for a device that is far behind, would cut that; so would
+  serving the immutable snapshot pages from a CDN (§6.5).
+
 ### Rate limits under a flood (`server/bin/tests/load_limits.rs`)
 
 The acceptance test of #192: 500 honest devices (one account each, in groups of ten) push a note every second and

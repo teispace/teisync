@@ -25,7 +25,7 @@ use teisync_server_core::CoreError;
 use teisync_storage::SyncStore;
 
 use crate::Gateway;
-use crate::rest::{fail, hex, principal, principal_read, unhex_vec};
+use crate::rest::{fail, hex, person, principal, principal_read, unhex_vec};
 
 /// A device's registration.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -44,7 +44,48 @@ pub fn devices_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S,
     axum::Router::new()
         .route("/v1/devices", post(register::<S, A, B>).get(list::<S, A, B>))
         .route("/v1/devices/{device}", delete(remove::<S, A, B>))
+        .route("/v1/auth/logout-all", post(logout_all::<S, A, B>))
         .with_state(gw)
+}
+
+/// Signs an account out everywhere.
+///
+/// `POST /v1/auth/logout-all`, with the person's own sign-in (an ID token or a session's access token) as
+/// `Authorization`: ends every server sign-in of the account on every device, the caller's included, and closes the
+/// account's open connections (204; #188). Its devices sign in with their issuer again; access tokens already issued
+/// lapse within the access TTL. An API key or support access can't (403).
+#[utoipa::path(
+    post,
+    path = "/v1/auth/logout-all",
+    operation_id = "logoutAllSessions",
+    tag = "auth",
+    responses(
+        (status = 204, description = "Every sign-in of the account ended"),
+        (status = 401, description = "Sign-in required", body = crate::openapi::Error),
+        (status = 403, description = "Not the person's own sign-in", body = crate::openapi::Error),
+        (status = 429, description = "Over the HTTP rate limit", body = crate::openapi::Error,
+            headers(("Retry-After" = u64, description = "Seconds to wait before trying again"))),
+    ),
+    security(("device" = [])),
+)]
+async fn logout_all<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if p.credential != teisync_auth::Credential::Token {
+        return fail(StatusCode::FORBIDDEN, "only the person's own sign-in signs the account out everywhere");
+    }
+    match gw.server.store().session_end_account(p.tenant, p.account, false).await {
+        Ok(_) => {
+            gw.publish_signed_out(p.tenant, p.account).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "try again"),
+    }
 }
 
 pub(crate) fn refusal(e: &CoreError) -> Response {
@@ -182,7 +223,7 @@ async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
     Path(device): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -199,5 +240,5 @@ async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(register, list, remove))]
+#[openapi(paths(register, list, remove, logout_all))]
 pub(crate) struct Doc;

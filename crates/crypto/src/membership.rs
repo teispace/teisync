@@ -196,6 +196,19 @@ impl Entry {
         self.body.author
     }
 
+    /// Whether the entry names `who`: as its author, or as the account its action is about.
+    pub fn names(&self, who: &SignPublic) -> bool {
+        self.body.author == *who
+            || match &self.body.action {
+                Action::Add { account, .. }
+                | Action::Invite { account, .. }
+                | Action::Remove { account }
+                | Action::SetRole { account, .. }
+                | Action::BindPq { account, .. } => account == who,
+                _ => false,
+            }
+    }
+
     /// The space.
     pub fn space(&self) -> SpaceId {
         self.body.space
