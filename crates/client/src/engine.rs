@@ -718,24 +718,7 @@ impl SyncEngine {
         // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
         // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
         // With the account feed the list may be only the spaces that moved: the store merges it into the whole list.
-        let (dropped, whole, matches) = if let Some(f) = feed {
-            let list = FeedList {
-                grants: spaces,
-                heads: &f.heads,
-                partial: f.partial,
-                left: &f.left,
-                digest: f.digest,
-                cursor: &f.cursor,
-            };
-            let done = store.apply_feed(account, &list)?;
-            (done.dropped, Some(done.grants), done.matches)
-        } else {
-            // A handshake answered without the feed: the next one says where the device is in each space.
-            if handshake {
-                store.forget_account_cursor()?;
-            }
-            (store.set_grants(account, spaces)?, None, true)
-        };
+        let (dropped, whole, matches) = granted(store, account, spaces, feed, handshake)?;
         let listed: BTreeSet<SpaceId> = spaces.iter().map(|g| g.space).collect();
         let spaces = whole.as_deref().unwrap_or(spaces);
         // Archived spaces sleep (design §6.3): nothing pulls them until they move (a partial list names them) or the
@@ -1184,5 +1167,35 @@ impl SyncEngine {
             self.status = s;
             out.push(Action::Status(s));
         }
+    }
+}
+
+/// The grants of a `Welcome` taken: the spaces dropped, the whole list when the account feed sent only part of it,
+/// and whether the merged list matches the server's.
+#[allow(clippy::type_complexity)]
+fn granted(
+    store: &mut Store,
+    account: AccountId,
+    spaces: &[SpaceGrant],
+    feed: Option<&WelcomeFeed>,
+    handshake: bool,
+) -> Result<(Vec<SpaceId>, Option<Vec<SpaceGrant>>, bool), StoreError> {
+    if let Some(f) = feed {
+        let list = FeedList {
+            grants: spaces,
+            heads: &f.heads,
+            partial: f.partial,
+            left: &f.left,
+            digest: f.digest,
+            cursor: &f.cursor,
+        };
+        let done = store.apply_feed(account, &list)?;
+        Ok((done.dropped, Some(done.grants), done.matches))
+    } else {
+        // A handshake answered without the feed: the next one says where the device is in each space.
+        if handshake {
+            store.forget_account_cursor()?;
+        }
+        Ok((store.set_grants(account, spaces)?, None, true))
     }
 }
