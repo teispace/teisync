@@ -859,6 +859,14 @@ impl SyncStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.pg()?;
         let fresh = *uuid::Uuid::new_v4().as_bytes();
+        // The epoch the restored database had: the deletion ledger's lines of it compare with its log.
+        tx.execute(
+            "INSERT INTO meta (key, value) SELECT 'restored_from', value FROM meta WHERE key = 'backend_epoch' \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            &[],
+        )
+        .await
+        .pg()?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('backend_epoch', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             &[&&fresh[..]],
@@ -873,14 +881,19 @@ impl SyncStore for PgStore {
     async fn restore_state(&self) -> Result<RestoreState, StoreError> {
         let client = self.client().await?;
         let rows = client
-            .query("SELECT key, value FROM meta WHERE key IN ('restored_ms', 'ledger_replayed_ms')", &[])
+            .query(
+                "SELECT key, value FROM meta WHERE key IN ('restored_ms', 'ledger_replayed_ms', 'restored_from')",
+                &[],
+            )
             .await
             .pg()?;
         let mut out = RestoreState::default();
         for r in &rows {
-            let v = <[u8; 8]>::try_from(get::<&[u8]>(r, 1)?).ok().map(i64::from_be_bytes);
+            let raw = get::<&[u8]>(r, 1)?;
+            let v = <[u8; 8]>::try_from(raw).ok().map(i64::from_be_bytes);
             match get::<&str>(r, 0)? {
                 "restored_ms" => out.restored_ms = v,
+                "restored_from" => out.restored_from = <[u8; 16]>::try_from(raw).ok(),
                 _ => out.replayed_ms = v,
             }
         }

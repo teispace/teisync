@@ -535,6 +535,13 @@ impl SyncStore for SqliteStore {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
             let fresh = *uuid::Uuid::new_v4().as_bytes();
+            // The epoch the restored database had: the deletion ledger's lines of it compare with its log.
+            tx.execute(
+                "INSERT INTO meta (key, value) SELECT 'restored_from', value FROM meta WHERE key = 'backend_epoch' \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .db()?;
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('backend_epoch', ?1) \
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -555,7 +562,15 @@ impl SyncStore for SqliteStore {
                     conn.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get(0)).optional().db()?;
                 Ok(v.and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok()).map(i64::from_be_bytes))
             };
-            Ok(RestoreState { restored_ms: at("restored_ms")?, replayed_ms: at("ledger_replayed_ms")? })
+            let from: Option<Vec<u8>> = conn
+                .query_row("SELECT value FROM meta WHERE key = 'restored_from'", [], |r| r.get(0))
+                .optional()
+                .db()?;
+            Ok(RestoreState {
+                restored_ms: at("restored_ms")?,
+                replayed_ms: at("ledger_replayed_ms")?,
+                restored_from: from.and_then(|v| <[u8; 16]>::try_from(v.as_slice()).ok()),
+            })
         })
         .await
     }

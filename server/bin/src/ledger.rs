@@ -33,7 +33,7 @@ use teisync_bus::Bus;
 use teisync_foundation::{AccountId, Clock, DeviceId, RecordId, SpaceId, TenantId};
 use teisync_server_core::events::{Actor, FeedKind, OnFull, Origin};
 use teisync_server_core::{FeedSpec, ops_from_json};
-use teisync_storage::{FeedId, Member, MemberState, OutboxPos, OutboxState, RecordKey, SyncStore};
+use teisync_storage::{FeedId, Member, MemberState, OutboxPos, OutboxState, RecordKey, SpaceMode, SyncStore};
 use tracing::{info, warn};
 
 use crate::BoxError;
@@ -54,13 +54,14 @@ const LEASE_MS: i64 = 60_000;
 /// The kinds the ledger keeps.
 const KINDS: [&str; 5] = ["record.deleted", "member.changed", "space.deleted", "device.revoked", "account.erased"];
 
-/// The ledger feed's definition: a pull feed only this server reads, that never blocks a write.
+/// The ledger feed's definition: a pull feed only this server reads. A ledger that can't be written for long (a
+/// million events behind) holds the writes that would add to it back (`retry`) rather than miss a delete.
 pub(crate) fn spec() -> FeedSpec {
     FeedSpec {
         kind: FeedKind::Pull,
         kinds: KINDS.iter().map(|k| (*k).to_owned()).collect(),
         max_pending: Some(1_000_000),
-        on_full: OnFull::Drop,
+        on_full: OnFull::Block,
         origin: Origin::Config,
         ..FeedSpec::default()
     }
@@ -114,7 +115,11 @@ pub(crate) async fn drain<S: SyncStore>(
     let epoch = hex(&store.backend_epoch().await?.0);
     let mut body = Vec::new();
     for e in &leased {
-        let event: Json = serde_json::from_slice(&e.payload).unwrap_or(Json::Null);
+        let mut event: Json = serde_json::from_slice(&e.payload).unwrap_or(Json::Null);
+        // An erased account's subject (often an email) never goes to the ledger: its id is all a replay needs.
+        if let Some(o) = event.as_object_mut() {
+            o.remove("subject");
+        }
         let line = Line { epoch: epoch.clone(), pos: e.pos.0, seq: e.seq.0, created_ms: e.created_ms, event };
         serde_json::to_writer(&mut body, &line)?;
         body.push(b'\n');
@@ -132,30 +137,71 @@ pub(crate) async fn drain<S: SyncStore>(
 pub(crate) struct Replayed {
     /// Ledger lines read.
     pub lines: u64,
+    /// Lines the restored database lacked.
+    pub lacked: u64,
     /// Accounts erased again.
     pub accounts: u64,
     /// Spaces deleted again.
     pub spaces: u64,
-    /// Memberships set back to their latest state.
+    /// Members removed again.
     pub members: u64,
     /// Devices revoked again.
     pub devices: u64,
     /// Records deleted again.
     pub records: u64,
+    /// What couldn't be applied (logged one by one).
+    pub failed: u64,
 }
 
-/// After a restore the ledger wasn't replayed for: applies again what the restored database lacks (see the module
-/// documentation) and notes the replay. `None` when there was nothing to replay for.
+/// A replay due after a restore, worked out at start before anything writes: the restore it is for, the epoch the
+/// restored database had, and the ledger events that database holds (its own `teisync.ledger` outbox rows).
+pub(crate) struct Due {
+    restored_ms: i64,
+    from: Option<String>,
+    kept: BTreeSet<u64>,
+    newest_ms: Option<i64>,
+}
+
+/// [`due`], when the server keeps a ledger (`on`: it has a file store).
+pub(crate) async fn due_with<S: SyncStore>(store: &S, on: bool) -> Result<Option<Due>, BoxError> {
+    if on { due(store).await } else { Ok(None) }
+}
+
+/// The replay due after a restore the ledger wasn't applied for, if any. Read before any task writes, so the
+/// outbox rows it reads are the restored database's own.
+pub(crate) async fn due<S: SyncStore>(store: &S) -> Result<Option<Due>, BoxError> {
+    let state = store.restore_state().await?;
+    let Some(restored_ms) = state.restored_ms else { return Ok(None) };
+    if state.replayed_ms == Some(restored_ms) {
+        return Ok(None);
+    }
+    let feed = FeedId(FEED.to_owned());
+    let (mut kept, mut newest_ms) = (BTreeSet::new(), None::<i64>);
+    for state in [OutboxState::Pending, OutboxState::Delivered, OutboxState::Dead] {
+        let mut after = OutboxPos::ZERO;
+        loop {
+            let page = store.outbox_read(&feed, state, after, 1000).await?;
+            let Some(last) = page.last() else { break };
+            after = last.pos;
+            for e in &page {
+                kept.insert(e.pos.0);
+                newest_ms = Some(newest_ms.map_or(e.created_ms, |n| n.max(e.created_ms)));
+            }
+            if page.len() < 1000 {
+                break;
+            }
+        }
+    }
+    Ok(Some(Due { restored_ms, from: state.restored_from.map(|e| hex(&e)), kept, newest_ms }))
+}
+
+/// Applies the ledger again for `due` (see the module documentation) and notes the replay. What can't be applied is
+/// logged and counted, and the rest goes on: the server starts either way.
 pub(crate) async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
     admin: &Admin<S, A, B>,
     objects: &dyn Objects,
-) -> Result<Option<Replayed>, BoxError> {
-    let store = &admin.store;
-    let state = store.restore_state().await?;
-    let Some(restored) = state.restored_ms else { return Ok(None) };
-    if state.replayed_ms == Some(restored) {
-        return Ok(None);
-    }
+    due: Due,
+) -> Result<Replayed, BoxError> {
     let mut lines = Vec::new();
     for key in objects.list(PREFIX).await? {
         if !std::path::Path::new(&key).extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl")) {
@@ -176,28 +222,37 @@ pub(crate) async fn replay<S: SyncStore, A: Authenticator, B: Bus>(
             }
         }
     }
-    let done = apply(admin, lines, since(&**store).await?).await?;
-    store.set_ledger_replayed(restored).await?;
-    Ok(Some(done))
+    let mut done = Replayed { lines: lines.len() as u64, ..Replayed::default() };
+    let current = hex(&admin.store.backend_epoch().await?.0);
+    let lacked = lacked(lines, &due, &current);
+    done.lacked = lacked.len() as u64;
+    apply(admin, &lacked, &mut done).await?;
+    admin.store.set_ledger_replayed(due.restored_ms).await?;
+    Ok(done)
 }
 
-/// When the newest ledger event the restored database holds was written: the ledger lines up to it are in it.
-async fn since<S: SyncStore>(store: &S) -> Result<i64, BoxError> {
-    let feed = FeedId(FEED.to_owned());
-    let mut newest = i64::MIN;
-    for state in [OutboxState::Pending, OutboxState::Delivered, OutboxState::Dead] {
-        let mut after = OutboxPos::ZERO;
-        loop {
-            let page = store.outbox_read(&feed, state, after, 1000).await?;
-            let Some(last) = page.last() else { break };
-            after = last.pos;
-            newest = page.iter().map(|e| e.created_ms).fold(newest, i64::max);
-            if page.len() < 1000 {
-                break;
-            }
+/// The ledger lines the restored database lacks, oldest first. The epoch it had (else the latest one the ledger has
+/// besides the current one): the lines its outbox doesn't hold, above the oldest it still holds (older ones were
+/// purged after delivery). Other epochs before the current one: the lines written after its newest ledger event.
+/// The current epoch's: none (written since the restore).
+fn lacked(mut lines: Vec<Line>, due: &Due, current: &str) -> Vec<Line> {
+    let known = |e: &str| lines.iter().any(|l| l.epoch == e);
+    let from = due.from.clone().filter(|f| known(f)).or_else(|| {
+        let latest = lines.iter().filter(|l| l.epoch != current).max_by_key(|l| (l.created_ms, l.pos));
+        latest.map(|l| l.epoch.clone())
+    });
+    let oldest = due.kept.first().copied();
+    lines.retain(|l| {
+        if l.epoch == current {
+            false
+        } else if Some(&l.epoch) == from.as_ref() {
+            !due.kept.contains(&l.pos) && oldest.is_none_or(|o| l.pos > o)
+        } else {
+            due.newest_ms.is_none_or(|n| l.created_ms > n)
         }
-    }
-    Ok(newest)
+    });
+    lines.sort_by_key(|l| (l.created_ms, l.pos));
+    lines
 }
 
 /// A field of an event, as text.
@@ -209,37 +264,27 @@ fn parsed<T: std::str::FromStr>(event: &Json, field: &str) -> Option<T> {
     text(event, field).and_then(|s| s.parse().ok())
 }
 
-/// Applies the ledger `lines` written after `since` (Unix milliseconds) to the database `admin` writes to.
-async fn apply<S: SyncStore, A: Authenticator, B: Bus>(
-    admin: &Admin<S, A, B>,
-    mut lines: Vec<Line>,
-    since: i64,
-) -> Result<Replayed, BoxError> {
-    let mut done = Replayed { lines: lines.len() as u64, ..Replayed::default() };
-    lines.retain(|l| l.created_ms > since);
-    lines.sort_by_key(|l| (l.created_ms, l.pos));
-    let current = hex(&admin.store.backend_epoch().await?.0);
-    // The database the restore went back on: the latest epoch the ledger has besides the current one. Record seqs
-    // compare with the restored log only for its lines.
-    let before = lines.iter().rev().find(|l| l.epoch != current).map(|l| l.epoch.clone());
-    let mut erased: BTreeMap<(TenantId, AccountId), String> = BTreeMap::new();
-    let mut gone: BTreeSet<(TenantId, SpaceId)> = BTreeSet::new();
-    let mut members: BTreeMap<(TenantId, SpaceId, AccountId), Member> = BTreeMap::new();
-    let mut revoked: BTreeSet<(TenantId, AccountId, DeviceId)> = BTreeSet::new();
-    let mut deleted: BTreeMap<(TenantId, SpaceId, String, RecordId), u64> = BTreeMap::new();
-    for l in &lines {
+/// What the lines ask for, each the last word on its subject.
+#[derive(Default)]
+struct Asked {
+    erased: BTreeSet<(TenantId, AccountId)>,
+    gone: BTreeSet<(TenantId, SpaceId)>,
+    members: BTreeMap<(TenantId, SpaceId, AccountId), Member>,
+    revoked: BTreeSet<(TenantId, AccountId, DeviceId)>,
+    deleted: BTreeMap<(TenantId, SpaceId, String, RecordId), (u64, u64)>,
+}
+
+fn asked(lines: &[Line]) -> Asked {
+    let mut a = Asked::default();
+    for l in lines {
         let e = &l.event;
         let Some(tenant) = parsed::<TenantId>(e, "tenant") else { continue };
         match text(e, "kind") {
-            Some("account.erased") => {
-                if let Some(account) = parsed(e, "account") {
-                    erased.insert((tenant, account), text(e, "subject").unwrap_or_default().to_owned());
-                }
-            }
-            Some("space.deleted") => gone.extend(parsed(e, "space").map(|s| (tenant, s))),
+            Some("account.erased") => a.erased.extend(parsed(e, "account").map(|acc| (tenant, acc))),
+            Some("space.deleted") => a.gone.extend(parsed(e, "space").map(|s| (tenant, s))),
             Some("device.revoked") => {
                 if let (Some(account), Some(device)) = (parsed(e, "account"), parsed(e, "device")) {
-                    revoked.insert((tenant, account, device));
+                    a.revoked.insert((tenant, account, device));
                 }
             }
             Some("member.changed") => {
@@ -248,64 +293,109 @@ async fn apply<S: SyncStore, A: Authenticator, B: Bus>(
                 let role = m.get("role").and_then(Json::as_u64).and_then(|r| u16::try_from(r).ok());
                 let state = m.get("state").and_then(Json::as_str).and_then(state_of);
                 if let (Some(account), Some(role), Some(state)) = (account, role, state) {
-                    members.insert((tenant, space, account), Member { account, role, state });
+                    a.members.insert((tenant, space, account), Member { account, role, state });
                 }
             }
-            Some("record.deleted") if Some(&l.epoch) == before.as_ref() && text(e, "source") != Some("device") => {
+            // Devices push their own deletes again.
+            Some("record.deleted") if text(e, "source") != Some("device") => {
                 let (Some(space), Some(coll), Some(rec)) =
                     (parsed(e, "space"), text(e, "collection"), parsed(e, "record"))
                 else {
                     continue;
                 };
-                deleted.insert((tenant, space, coll.to_owned(), rec), l.seq);
+                let at = e.get("at_ms").and_then(Json::as_u64).unwrap_or(0);
+                a.deleted.insert((tenant, space, coll.to_owned(), rec), (l.seq, at));
             }
             _ => {}
         }
     }
-    for ((tenant, account), subject) in erased {
-        if admin.erase(tenant, account, &subject).await.map_err(|_| "erasing an account again failed")?.is_some() {
-            done.accounts += 1;
+    a
+}
+
+/// Counts and logs one thing a replay couldn't apply.
+fn failed(done: &mut Replayed, what: &str, e: &dyn std::fmt::Display) {
+    done.failed += 1;
+    warn!(what, error = %e, "the deletion ledger couldn't apply this again after a restore");
+}
+
+/// Applies `lines` again to the database `admin` writes to.
+async fn apply<S: SyncStore, A: Authenticator, B: Bus>(
+    admin: &Admin<S, A, B>,
+    lines: &[Line],
+    done: &mut Replayed,
+) -> Result<(), BoxError> {
+    let a = asked(lines);
+    for (tenant, account) in a.erased {
+        match admin.erase(tenant, account, "").await {
+            Ok(Some(_)) => done.accounts += 1,
+            Ok(None) => {}
+            Err(_) => failed(done, "account.erased", &account),
         }
     }
-    for (tenant, space) in gone {
+    for (tenant, space) in a.gone {
         if let Some(info) = admin.store.space(tenant, space).await? {
-            admin.remove_space(tenant, &info, Actor::system()).await.map_err(|_| "deleting a space again failed")?;
-            done.spaces += 1;
+            match admin.remove_space(tenant, &info, Actor::system()).await {
+                Ok(_) => done.spaces += 1,
+                Err(_) => failed(done, "space.deleted", &space),
+            }
         }
     }
-    for ((tenant, space, account), member) in members {
-        if admin.store.space(tenant, space).await?.is_none() {
+    // Only what ends a membership: one that began or changed after the restore point is a write the restore lost,
+    // like others. Private spaces' members are in their signed log, which their devices post again.
+    for ((tenant, space, account), member) in a.members {
+        if !matches!(member.state, MemberState::Removed | MemberState::Banned | MemberState::Left) {
+            continue;
+        }
+        let Some(info) = admin.store.space(tenant, space).await? else { continue };
+        if info.mode == SpaceMode::Private {
             continue;
         }
         let now = admin.store.members(tenant, space).await?.into_iter().find(|m| m.account == account);
-        if now != Some(member) {
-            admin.write_members(tenant, space, &[member], Actor::system()).await?;
-            done.members += 1;
+        if now.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited | MemberState::Requested)) {
+            match admin.write_members(tenant, space, &[member], Actor::system()).await {
+                Ok(()) => done.members += 1,
+                Err(e) => failed(done, "member.changed", &e),
+            }
         }
     }
-    for (tenant, account, device) in revoked {
-        if admin.gw.server.revoke_device_as(tenant, account, device, Actor::system()).await? {
-            admin.gw.publish_device_removed(tenant, account, device).await;
-            done.devices += 1;
+    for (tenant, account, device) in a.revoked {
+        match admin.gw.server.revoke_device_as(tenant, account, device, Actor::system()).await {
+            Ok(true) => {
+                admin.gw.publish_device_removed(tenant, account, device).await;
+                done.devices += 1;
+            }
+            Ok(false) => {}
+            Err(e) => failed(done, "device.revoked", &e),
         }
     }
     let schema = admin.gw.server.schema().cloned();
-    for ((tenant, space, coll, rec), seq) in deleted {
-        let Some(c) = schema.as_deref().and_then(|s| s.collection(&coll)) else { continue };
+    for ((tenant, space, coll, rec), (seq, at_ms)) in a.deleted {
+        let Some(schema) = schema.as_deref() else { break };
+        let Some(c) = schema.collection(&coll) else { continue };
         let Ok(head) = admin.store.space_head(tenant, space).await else { continue };
         let rows = admin.store.records(tenant, space, &[RecordKey { coll: c.id, rec }]).await?;
         // In the restored log already, or not there (made after the restore point, and gone again).
         if seq <= head.seq.0 || rows.first().is_none_or(|r| r.as_ref().is_none_or(|r| r.deleted)) {
             continue;
         }
-        let Some(schema) = schema.as_deref() else { continue };
         let op = serde_json::json!([{ "op": "delete", "collection": coll, "id": rec.to_string() }]);
-        let ops = ops_from_json(schema, &op).map_err(|(_, why)| why)?;
-        let pushed = admin.gw.server.write_as_server(tenant, space, ops).await?;
-        admin.gw.publish(tenant, pushed).await;
-        done.records += 1;
+        let ops = match ops_from_json(schema, &op) {
+            Ok(ops) => ops,
+            Err((_, why)) => {
+                failed(done, "record.deleted", &why);
+                continue;
+            }
+        };
+        // Stamped when it was first written: a later write a device pushes again still wins.
+        match admin.gw.server.write_as_server_at(tenant, space, ops, Some(at_ms).filter(|a| *a > 0)).await {
+            Ok(pushed) => {
+                admin.gw.publish(tenant, pushed).await;
+                done.records += 1;
+            }
+            Err(e) => failed(done, "record.deleted", &e),
+        }
     }
-    Ok(done)
+    Ok(())
 }
 
 fn state_of(name: &str) -> Option<MemberState> {
@@ -320,43 +410,39 @@ fn state_of(name: &str) -> Option<MemberState> {
     })
 }
 
-/// At start: replays the ledger when a restore calls for it (before the server serves), then starts its worker.
+/// At start, once the server is built and before it serves: applies the ledger again when `due` says a restore
+/// calls for it, logs what it did, then starts the ledger's worker.
 pub(crate) async fn at_start<S: SyncStore, A: Authenticator, B: Bus>(
     store: &Arc<S>,
     gw: &Arc<teisync_gateway::Gateway<S, A, B>>,
     issuers: std::collections::HashMap<TenantId, Vec<crate::admin::Issuer>>,
-    objects: &Arc<dyn Objects>,
+    (objects, due): (Option<&Arc<dyn Objects>>, Option<Due>),
     clock: &Arc<dyn Clock>,
 ) -> Result<(), BoxError> {
-    let replayer = Admin {
-        store: store.clone(),
-        gw: gw.clone(),
-        token: None,
-        tenant_tokens: Vec::new(),
-        residency: crate::admin::Residency::default(),
-        issuers,
-        objects: Some(objects.clone()),
-    };
-    replay_at_start(&replayer, &**objects).await?;
-    start(store.clone(), objects.clone(), clock.clone());
-    Ok(())
-}
-
-/// Replays the ledger at start when a restore calls for it, and logs what it did.
-pub(crate) async fn replay_at_start<S: SyncStore, A: Authenticator, B: Bus>(
-    admin: &Admin<S, A, B>,
-    objects: &dyn Objects,
-) -> Result<(), BoxError> {
-    if let Some(r) = replay(admin, objects).await? {
+    let Some(objects) = objects else { return Ok(()) };
+    if let Some(due) = due {
+        let replayer = Admin {
+            store: store.clone(),
+            gw: gw.clone(),
+            token: None,
+            tenant_tokens: Vec::new(),
+            residency: crate::admin::Residency::default(),
+            issuers,
+            objects: Some(objects.clone()),
+        };
+        let r = replay(&replayer, &**objects, due).await?;
         info!(
             lines = r.lines,
+            lacked = r.lacked,
             accounts = r.accounts,
             spaces = r.spaces,
             members = r.members,
             devices = r.devices,
             records = r.records,
+            failed = r.failed,
             "the deletion ledger was applied again after a restore"
         );
     }
+    start(store.clone(), objects.clone(), clock.clone());
     Ok(())
 }

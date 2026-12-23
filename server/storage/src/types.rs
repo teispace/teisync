@@ -50,6 +50,8 @@ pub struct RestoreState {
     pub restored_ms: Option<i64>,
     /// The `restored_ms` the deletion ledger was last replayed for.
     pub replayed_ms: Option<i64>,
+    /// The epoch the restored database had, when `new_epoch` found one (not after its row was deleted).
+    pub restored_from: Option<[u8; 16]>,
 }
 
 impl fmt::Debug for BackendEpoch {

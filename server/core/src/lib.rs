@@ -1222,16 +1222,24 @@ impl<S: SyncStore> Server<S> {
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
     /// handler's follow-up). Publish the result like a device's push.
-    pub async fn write_as_server(
+    pub async fn write_as_server(&self, tenant: TenantId, space: SpaceId, ops: Vec<Op>) -> Result<Pushed, CoreError> {
+        self.write_as_server_at(tenant, space, ops, None).await
+    }
+
+    /// [`Server::write_as_server`], stamped at `at_ms` (Unix milliseconds) instead of now when given: a write
+    /// applied again after a restore (the deletion ledger, design §6.5) keeps its place among the writes devices push
+    /// again, so a later one of theirs still wins.
+    pub async fn write_as_server_at(
         &self,
         tenant: TenantId,
         space: SpaceId,
         mut ops: Vec<Op>,
+        at_ms: Option<u64>,
     ) -> Result<Pushed, CoreError> {
         let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| ops.clone());
-            match self.write_once(tenant, space, ops, &fetched).await? {
+            match self.write_once(tenant, space, (ops, at_ms), &fetched).await? {
                 Pass::Done(pushed) => return Ok(*pushed),
                 Pass::Needs(scopes) => self.fetch_keys(tenant, scopes, &mut fetched).await?,
             }
@@ -1245,7 +1253,7 @@ impl<S: SyncStore> Server<S> {
         &self,
         tenant: TenantId,
         space: SpaceId,
-        ops: Vec<Op>,
+        (ops, at_ms): (Vec<Op>, Option<u64>),
         fetched: &fields::Fetched,
     ) -> Result<Pass, CoreError> {
         let device = server_device(tenant);
@@ -1256,7 +1264,7 @@ impl<S: SyncStore> Server<S> {
         }
         let last = w.device_seqs(&[device]).await?.into_iter().next().map_or(DeviceSeq::default(), |(_, s)| s);
         let next = last.next();
-        let now = self.clock.now_ms();
+        let now = at_ms.unwrap_or_else(|| self.clock.now_ms());
         let cs = ChangeSet {
             change_id: ChangeId::new_random(),
             space_id: space,
@@ -1318,7 +1326,7 @@ impl<S: SyncStore> Server<S> {
             Actor::server(device),
             &[(0, stored)],
             &batch.records,
-            now,
+            self.clock.now_ms(),
         )?;
         let out = w.commit(batch).await?;
         let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;

@@ -925,6 +925,16 @@ impl SyncStore for MyStore {
     async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
         let mut tx = self.write_tx().await?;
         let fresh = *uuid::Uuid::new_v4().as_bytes();
+        // The epoch the restored database had: the deletion ledger's lines of it compare with its log.
+        let old: Option<Vec<u8>> = tx.query_first("SELECT value FROM meta WHERE `key` = 'backend_epoch'").await.my()?;
+        if let Some(old) = old {
+            tx.exec_drop(
+                "INSERT INTO meta (`key`, value) VALUES ('restored_from', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
+                (b(&old),),
+            )
+            .await
+            .my()?;
+        }
         tx.exec_drop(
             "INSERT INTO meta (`key`, value) VALUES ('backend_epoch', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
             (b(&fresh),),
@@ -938,13 +948,18 @@ impl SyncStore for MyStore {
 
     async fn restore_state(&self) -> Result<RestoreState, StoreError> {
         let mut c = self.conn().await?;
-        let rows: Vec<(String, Vec<u8>)> =
-            c.query("SELECT `key`, value FROM meta WHERE `key` IN ('restored_ms', 'ledger_replayed_ms')").await.my()?;
+        let rows: Vec<(String, Vec<u8>)> = c
+            .query(
+                "SELECT `key`, value FROM meta WHERE `key` IN ('restored_ms', 'ledger_replayed_ms', 'restored_from')",
+            )
+            .await
+            .my()?;
         let mut out = RestoreState::default();
-        for (k, v) in rows {
-            let v = <[u8; 8]>::try_from(v.as_slice()).ok().map(i64::from_be_bytes);
+        for (k, raw) in rows {
+            let v = <[u8; 8]>::try_from(raw.as_slice()).ok().map(i64::from_be_bytes);
             match k.as_str() {
                 "restored_ms" => out.restored_ms = v,
+                "restored_from" => out.restored_from = <[u8; 16]>::try_from(raw.as_slice()).ok(),
                 _ => out.replayed_ms = v,
             }
         }

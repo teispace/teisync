@@ -434,6 +434,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
     let feeds = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
+    let due = ledger::due_with(&*store, config.files.is_some()).await?; // before any task writes (ledger.rs)
     let server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
     let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);
@@ -496,11 +497,8 @@ async fn serve<S: SyncStore, B: Bus>(
         }
         None => info!("files API off (no [files])"),
     }
-    // After a restore, the deletion ledger in the file store applies again what the database lost, before serving;
-    // then its worker keeps writing it (design §6.5).
-    if let Some(objects) = &blob_store {
-        ledger::at_start(&store, &gw, issuers.clone(), objects, &clock).await?;
-    }
+    // The deletion ledger: applied again after a restore, before serving, then written on (design §6.5).
+    ledger::at_start(&store, &gw, issuers.clone(), (blob_store.as_ref(), due), &clock).await?;
     if let Some(a) = admin_state(&config, store, gw.clone(), issuers, blob_store)? {
         app = app.merge(admin::routes(Arc::new(a)));
     } else {
