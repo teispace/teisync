@@ -699,31 +699,7 @@ impl Keys {
             self.ring.want_top_up();
             return Err(e);
         }
-        // A restored server lost key events (design §6.5): this account's membership entries go again as they were,
-        // with the keys of the epochs they start. Another entry that got their place first ends that (the keyring
-        // sees it arrive); one refused for good lets them go.
-        for space in self.ring.resync_spaces() {
-            let Some(events) = self.ring.resync_events(space).map_err(Error::Keys)? else { continue };
-            match self.post(space, events).await {
-                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
-                Err(Error::Server { status: 400..=499, .. }) => {
-                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                    self.ring.resync_refused(&mut store, space)?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        // And this device's certificate, once the space is back in step.
-        for space in self.ring.recert_spaces() {
-            let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
-            match self.post(space, vec![event]).await {
-                Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {
-                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                    self.ring.recert_done(&mut store, space)?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        self.resync_posts().await?;
         // Someone left (or was removed without a rotation), here or in the space's parent: start the next epoch, so
         // they get nothing new. Another member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
         for space in self.ring.pending_rotations() {
@@ -798,6 +774,35 @@ impl Keys {
             }
         }
         self.resume_starts().await
+    }
+
+    /// After a server restore (design §6.5): this account's membership entries the server lost go again as they
+    /// were, with the keys of the epochs they start. Another entry that got their place first ends that (the keyring
+    /// sees it arrive); one refused for good lets them go. Then this device's certificate, once a space is back in
+    /// step.
+    async fn resync_posts(&self) -> Result<(), Error> {
+        for space in self.ring.resync_spaces() {
+            let Some(events) = self.ring.resync_events(space).map_err(Error::Keys)? else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
+                Err(Error::Server { status: 400..=499, .. }) => {
+                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    self.ring.resync_refused(&mut store, space)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        for space in self.ring.recert_spaces() {
+            let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
+            match self.post(space, vec![event]).await {
+                Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {
+                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    self.ring.recert_done(&mut store, space)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Runs a membership change built from this device's copy of a space's log (`attempt` builds and posts it). When

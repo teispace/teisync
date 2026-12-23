@@ -66,7 +66,7 @@ pub(crate) fn to_bytes(all: &std::collections::BTreeMap<SpaceId, Resync>) -> Vec
             Phase::Redo => 2,
         });
         out.extend_from_slice(&r.matched.to_be_bytes());
-        out.extend_from_slice(&r.fork.map_or(u64::MAX, |f| f).to_be_bytes());
+        out.extend_from_slice(&r.fork.unwrap_or(u64::MAX).to_be_bytes());
         out.extend_from_slice(&u32::try_from(r.queue.len()).unwrap_or(u32::MAX).to_be_bytes());
         for e in &r.queue {
             out.extend_from_slice(&u32::try_from(e.len()).unwrap_or(u32::MAX).to_be_bytes());
