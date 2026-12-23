@@ -51,7 +51,7 @@ pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};
 pub use pending::{PendingChange, PendingTarget, PendingTouch};
 pub use read::Row;
-pub use restore::ACKED_RETAIN_MS;
+pub use restore::{ACKED_RETAIN_BYTES, ACKED_RETAIN_MS};
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
 pub use snapshot::SnapshotTook;
 pub use store::{LiveShareRecord, Quarantined, Store, WINDOW_TTL_MS};

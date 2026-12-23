@@ -881,6 +881,10 @@ pub struct CommitBatch {
     /// Search terms of the records the commit wrote, in collections the server indexes (design §14.2 B6), stamped
     /// with the commit's head.
     pub search: Vec<SearchUpsert>,
+    /// Devices whose sequence goes on past a gap after a restore (design §6.5): the database lost changes they
+    /// had pushed and they no longer hold them, so each one's first entry here may skip ahead of its stored last
+    /// seq ([`SpaceWrite::restored`](crate::SpaceWrite::restored) says which devices may). Never one at or below it.
+    pub restored: Vec<DeviceId>,
 }
 
 impl CommitBatch {

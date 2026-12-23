@@ -781,10 +781,22 @@ impl<S: SyncStore> Server<S> {
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
         let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
         let wrote_here = last.contains_key(&session.device);
+        // After a restore the database may expect a device seq the device no longer holds (it pushed it after the
+        // restore point and has let go of it since): then its sequence goes on past the gap, once (design §6.5).
+        let skips = gap_first(session.device, &changes, &known, &last) && w.restored(session.device).await?;
 
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
-        let mut verdicts =
-            self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing, policies);
+        let mut verdicts = self.judge(
+            session,
+            &info,
+            member.as_ref(),
+            space,
+            &changes,
+            &known,
+            (&mut last, skips),
+            &mut existing,
+            policies,
+        );
         let unbound = self.authored(&mut w, session, wrote_here, &mut verdicts).await?;
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
@@ -826,6 +838,9 @@ impl<S: SyncStore> Server<S> {
             let streams = self.streams_for(&info);
             let folded = materialise::fold(&mut w, schema, &accepted, &streams).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
+        }
+        if skips {
+            batch.restored.push(session.device);
         }
         // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
         // binding wrote there before the server kept authors.
@@ -1272,7 +1287,8 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Decides each change in order; after the first change that must wait, the rest wait too. `existing`: the
-    /// records already there that changes create; an accepted change's creates join them.
+    /// records already there that changes create; an accepted change's creates join them. `last`: each device's
+    /// last stored device seq, and whether the session's device may skip past a gap once (after a restore).
     #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
@@ -1282,7 +1298,7 @@ impl<S: SyncStore> Server<S> {
         space: SpaceId,
         changes: &[Envelope],
         known: &HashMap<ChangeId, KnownOutcome>,
-        last: &mut HashMap<DeviceId, DeviceSeq>,
+        (last, mut skips): (&mut HashMap<DeviceId, DeviceSeq>, bool),
         existing: &mut HashSet<RecordKey>,
         policies: &Policies,
     ) -> Vec<Verdict> {
@@ -1297,10 +1313,13 @@ impl<S: SyncStore> Server<S> {
                 Verdict::Known(known_outcome(k))
             } else {
                 let prev = last.get(&device).copied().unwrap_or_default();
+                // Only the first change past the stored seq may skip.
+                let skip = skips && device == session.device && device_seq > prev;
+                skips &= !skip;
                 if device_seq <= prev {
                     // Answered long ago and its dedupe row was pruned: the device already has the outcome's effect.
                     Verdict::Known(PushOutcome::Duplicate(info.floor))
-                } else if device_seq != prev.next() {
+                } else if device_seq != prev.next() && !skip {
                     Verdict::Later(ErrorKind::Conflict, format!("device sequence gap: expected {}", prev.next().0))
                 } else if !within_drift(e.hlc(), now) {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
@@ -1871,6 +1890,20 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[..16]);
     out
+}
+
+/// Whether the first of `device`'s changes the space hasn't seen leaves a gap after its last stored device seq.
+fn gap_first(
+    device: DeviceId,
+    changes: &[Envelope],
+    known: &HashMap<ChangeId, KnownOutcome>,
+    last: &HashMap<DeviceId, DeviceSeq>,
+) -> bool {
+    let prev = last.get(&device).copied().unwrap_or_default();
+    changes
+        .iter()
+        .find(|e| !known.contains_key(&e.change_id()) && e.device() == device && e.device_seq() > prev)
+        .is_some_and(|e| e.device_seq() != prev.next())
 }
 
 /// The window key for one account's own list (a personal feed).

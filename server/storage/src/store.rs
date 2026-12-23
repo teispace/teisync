@@ -40,8 +40,15 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Checks the database answers (readiness probes). Cheap: one round trip, no locks.
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// The database's epoch (made by the first `migrate`, then stable).
+    /// The database's epoch (made by the first `migrate`, then stable until [`SyncStore::new_epoch`]).
     fn backend_epoch(&self) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
+
+    /// Gives a database restored from a backup (or to a point in time) a new epoch (design §6.5), so devices see it
+    /// was restored, and marks every stored device sequence as restored at `now_ms`: the database lost the changes
+    /// pushed after its restore point, so a device may go on past a gap once ([`SpaceWrite::restored`]). `migrate`
+    /// does the same when it finds a database with device sequences and no epoch (one whose `backend_epoch` row was
+    /// deleted after a restore). Run it with every node stopped: running nodes keep the epoch they read.
+    fn new_epoch(&self, now_ms: i64) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
 
     /// Creates a space with its first members. Fails with [`StoreError::SpaceExists`] if the id is taken.
     fn create_space(&self, tenant: TenantId, space: NewSpace) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -1471,6 +1478,11 @@ pub trait SpaceWrite {
         &mut self,
         devices: &[DeviceId],
     ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceSeq)>, StoreError>> + Send;
+
+    /// Whether `device`'s sequence in the space may go on past a gap ([`CommitBatch::restored`]): its last stored
+    /// seq was marked by a restore ([`SyncStore::new_epoch`]) and nothing of it was committed since, or it has
+    /// none in the space and the database was restored. Read only when a push leaves a gap.
+    fn restored(&mut self, device: DeviceId) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// The accounts `devices` write for in the space, read under the lock (any order; devices that never wrote
     /// there are left out). A device of an erased account names the nil account.

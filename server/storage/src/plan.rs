@@ -26,7 +26,8 @@ pub struct CommitPlan {
 /// after `head`.
 ///
 /// Rules: no change id twice in the batch; each device's sequence goes up by exactly one per entry, rejections
-/// included; accepted entries get `head+1, head+2…` in batch order.
+/// included, except that the first entry of a device in [`CommitBatch::restored`] may skip ahead (never back);
+/// accepted entries get `head+1, head+2…` in batch order.
 pub fn plan_commit<H: BuildHasher>(
     head: Seq,
     batch: &CommitBatch,
@@ -68,12 +69,14 @@ pub fn plan_commit<H: BuildHasher>(
         if !ids.insert(e.change_id()) {
             return Err(StoreError::Invalid(format!("change {} appears twice in one commit", e.change_id())));
         }
+        let first = !devices.contains_key(&e.device_id());
         let prev = devices.get(&e.device_id()).or_else(|| last.get(&e.device_id())).copied().unwrap_or_default();
         let expected = prev.next();
-        if e.device_seq() != expected {
+        let skips = first && e.device_seq() > expected && batch.restored.contains(&e.device_id());
+        if e.device_seq() != expected && !skips {
             return Err(StoreError::DeviceSeqGap { device: e.device_id(), expected, got: e.device_seq() });
         }
-        devices.insert(e.device_id(), expected);
+        devices.insert(e.device_id(), e.device_seq());
         seqs.push(match e {
             BatchEntry::Accept(_) => {
                 next = next.next();
@@ -335,6 +338,26 @@ mod tests {
         let ev = |entry| NewOutboxEvent { feed: crate::FeedId("f".into()), entry, at_ms: 0, payload: vec![] };
         assert_eq!((p.event_seq(&ev(Some(2))), p.event_seq(&ev(None))), (Seq(12), Seq(12)));
         assert_eq!(p.event_seq(&ev(Some(0))), Seq(11));
+    }
+
+    #[test]
+    fn a_restored_device_skips_ahead_once_and_never_back() {
+        let (a, b) = (DeviceId::new_random(), DeviceId::new_random());
+        let caps = StoreCaps::default();
+        let last = HashMap::from([(a, DeviceSeq(10)), (b, DeviceSeq(3))]);
+        // After a restore the database expects 11, but the device holds nothing before 15: its first entry skips.
+        let batch =
+            CommitBatch { entries: vec![accept(a, 15), accept(a, 16)], restored: vec![a], ..CommitBatch::default() };
+        let p = plan_commit(Seq(4), &batch, &last, &caps).unwrap();
+        assert_eq!((p.seqs, p.device_seqs), (vec![Some(Seq(5)), Some(Seq(6))], vec![(a, DeviceSeq(16))]));
+        // Only the first entry, only forward, only for the devices named.
+        let inner =
+            CommitBatch { entries: vec![accept(a, 11), accept(a, 13)], restored: vec![a], ..CommitBatch::default() };
+        assert!(matches!(plan_commit(Seq(4), &inner, &last, &caps), Err(StoreError::DeviceSeqGap { .. })));
+        let back = CommitBatch { entries: vec![accept(a, 9)], restored: vec![a], ..CommitBatch::default() };
+        assert!(matches!(plan_commit(Seq(4), &back, &last, &caps), Err(StoreError::DeviceSeqGap { .. })));
+        let other = CommitBatch { entries: vec![accept(b, 7)], restored: vec![a], ..CommitBatch::default() };
+        assert!(matches!(plan_commit(Seq(4), &other, &last, &caps), Err(StoreError::DeviceSeqGap { .. })));
     }
 
     #[test]

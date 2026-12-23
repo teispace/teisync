@@ -1,7 +1,8 @@
 //! Restore safety (design §6.5): a server restored from a backup (or to a point in time) has lost the changes it
 //! accepted after that point, and its database has a new `backend_epoch`. A device keeps its own accepted change
-//! sets for [`ACKED_RETAIN_MS`] and, when it sees a new epoch, reads every space again from the start and pushes
-//! them again ahead of its outbox. The server takes back what it lost and answers `duplicate` for the rest.
+//! sets for [`ACKED_RETAIN_MS`] (at most [`ACKED_RETAIN_BYTES`] of them) and, when it sees a new epoch, reads every
+//! space again from the start and pushes them again ahead of its outbox. The server takes back what it lost and
+//! answers `duplicate` for the rest; past what the device kept, the server lets its sequence go on past the gap.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, Seq, SpaceId};
@@ -15,8 +16,17 @@ use crate::{Store, StoreError};
 /// How long a device keeps a change set the server accepted, to push it again after a server restore: 14 days.
 pub const ACKED_RETAIN_MS: u64 = 14 * 86_400_000;
 
+/// How many bytes of accepted change sets a device keeps at most, newest first: 32 MiB. Checked once an hour.
+pub const ACKED_RETAIN_BYTES: u64 = 32 << 20;
+
 /// The meta key of the last server database id this device synced with.
 const EPOCH: &str = "backend_epoch";
+
+/// The meta key of when the kept change sets were last trimmed to [`ACKED_RETAIN_BYTES`].
+const TRIMMED: &str = "acked_trimmed_ms";
+
+/// How often the kept change sets are trimmed to [`ACKED_RETAIN_BYTES`].
+const TRIM_EVERY_MS: u64 = 3_600_000;
 
 impl Store {
     /// Notes the server database id (`backend_epoch`) from a handshake. Returns `true` when it differs from the last
@@ -73,6 +83,18 @@ pub(crate) fn keep_acked(conn: &Connection, space: SpaceId, cs: &ChangeSet, now_
     )?;
     let cutoff = now.saturating_sub(i64::try_from(ACKED_RETAIN_MS).unwrap_or(i64::MAX));
     conn.exec("DELETE FROM _ts_acked WHERE acked_ms < ?1", [cutoff])?;
+    let trimmed =
+        meta(conn, TRIMMED)?.and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok()).map_or(0, u64::from_be_bytes);
+    if now_ms.saturating_sub(trimmed) >= TRIM_EVERY_MS {
+        // The newest first, up to the byte budget; the older ones go.
+        conn.exec(
+            "DELETE FROM _ts_acked WHERE acked_ms <= (SELECT acked_ms FROM (SELECT acked_ms, \
+             sum(length(body)) OVER (ORDER BY acked_ms DESC, change_id) AS total FROM _ts_acked) \
+             WHERE total > ?1 ORDER BY acked_ms DESC LIMIT 1)",
+            [i64::try_from(ACKED_RETAIN_BYTES).unwrap_or(i64::MAX)],
+        )?;
+        set_meta(conn, TRIMMED, &now_ms.to_be_bytes())?;
+    }
     Ok(())
 }
 

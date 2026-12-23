@@ -71,6 +71,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
         timed("device_seqs", self.0.device_seqs(devices)).await
     }
 
+    async fn restored(&mut self, device: DeviceId) -> Result<bool, StoreError> {
+        timed("restored", self.0.restored(device)).await
+    }
+
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
         timed("authors", self.0.authors(devices)).await
     }
@@ -126,6 +130,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
     async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
         // Cached after the first call: timing it would only blur the histogram.
         self.0.backend_epoch().await
+    }
+
+    async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
+        timed("new_epoch", self.0.new_epoch(now_ms)).await
     }
 
     async fn create_space_with(

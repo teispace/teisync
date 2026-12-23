@@ -712,7 +712,6 @@ impl SyncEngine {
         let opened = std::mem::replace(&mut self.conn, Conn::Live) != Conn::Live;
         self.failures = 0;
         self.spaces.extend(spaces.iter().map(|g| g.space));
-        self.restored(store, backend_epoch, out)?;
         let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
         let readable: BTreeSet<_> = spaces.iter().filter(|g| g.mode != SpaceMode::Private).map(|g| g.space).collect();
         // Open again: its changes don't sit out the rest of a pause it got for being closed.
@@ -720,9 +719,19 @@ impl SyncEngine {
             self.retry.remove(open);
         }
         self.closed = closed;
+        // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
+        let restored = store.note_backend_epoch(backend_epoch)?;
+        if restored {
+            self.pulling.clear();
+            self.resnapshot.clear();
+            self.exact_windows.clear();
+        }
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         for s in spaces {
             self.push_next(store, s, out)?;
+        }
+        if restored {
+            self.read_again(store, out)?;
         }
         if !opened {
             // A space was dropped with what windows and subscriptions held there, which the server still counts as
@@ -933,14 +942,11 @@ impl SyncEngine {
         Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter, positions }
     }
 
-    /// After a handshake: if the server's database id changed (a restore from a backup), every space is read
-    /// again from the start, and the changes this device pushed lately go again ahead of its outbox (design §6.5).
-    fn restored(&mut self, store: &mut Store, epoch: [u8; 16], out: &mut Vec<Action>) -> Result<(), StoreError> {
-        if !store.note_backend_epoch(epoch)? {
-            return Ok(());
-        }
-        self.pulling.clear();
-        self.exact_windows.clear();
+    /// After a handshake with a server whose database id changed (it was restored from a backup or to a point in
+    /// time, design §6.5): the store has queued the changes this device pushed lately to go again and set every
+    /// space to be read from the start; this asks for each log (a space that syncs by rules reads its subscriptions
+    /// again, from no positions, as the handshake sends them).
+    fn read_again(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         for s in spaces {
             if !store.syncs_by_rules(s)? {

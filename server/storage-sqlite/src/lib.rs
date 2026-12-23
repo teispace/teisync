@@ -76,6 +76,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0037_space_authors.sql"),
     include_str!("0038_blob_retention.sql"),
     include_str!("0039_record_search.sql"),
+    include_str!("0041_restore_marks.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -429,6 +430,19 @@ impl SyncStore for SqliteStore {
                 tx.execute_batch(sql).db()?;
                 tx.pragma_update(None, "user_version", i as i64 + 1).db()?;
             }
+            // No epoch in a database that holds device sequences: its `backend_epoch` row was deleted after a
+            // restore (design §6.5).
+            let restored: bool = tx
+                .query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM meta WHERE key = 'backend_epoch') \
+                     AND EXISTS (SELECT 1 FROM device_seqs)",
+                    [],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if restored {
+                mark_restored(&tx, wall_ms())?;
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('backend_epoch', ?1)",
                 params![uuid::Uuid::new_v4().as_bytes()],
@@ -463,6 +477,23 @@ impl SyncStore for SqliteStore {
         .await?;
         let _ = self.epoch.set(epoch);
         Ok(epoch)
+    }
+
+    async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let fresh = *uuid::Uuid::new_v4().as_bytes();
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('backend_epoch', ?1) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![fresh],
+            )
+            .db()?;
+            mark_restored(&tx, now_ms)?;
+            tx.commit().db()?;
+            Ok(BackendEpoch(fresh))
+        })
+        .await
     }
 
     async fn create_space_with(
@@ -4292,6 +4323,24 @@ fn device_account(conn: &Connection, t: TenantId, d: DeviceId) -> Result<Option<
     a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()
 }
 
+/// Marks every stored device sequence as restored and notes when (design §6.5).
+fn mark_restored(tx: &Connection, now_ms: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE device_seqs SET restored = 1", []).db()?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('restored_ms', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![now_ms.to_be_bytes()],
+    )
+    .db()?;
+    Ok(())
+}
+
+/// The wall clock, for a restore `migrate` finds.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> Result<Option<DeviceSeq>, StoreError> {
     let v: Option<i64> = conn
         .prepare_cached("SELECT last_seq FROM device_seqs WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3")
@@ -4459,7 +4508,7 @@ fn commit_batch(
     for (d, n) in &plan.device_seqs {
         tx.prepare_cached(
             "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+             ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq, restored = 0",
         )
         .db()?
         .execute(params![tb, sb, d.as_bytes(), n.0 as i64])
@@ -4809,6 +4858,27 @@ impl SpaceWrite for SqliteWrite {
                 out.extend(last_device_seq(conn, t, s, d)?.map(|n| (d, n)));
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn restored(&mut self, device: DeviceId) -> Result<bool, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        self.run(move |conn| {
+            let mark: Option<bool> = conn
+                .prepare_cached(
+                    "SELECT restored <> 0 FROM device_seqs WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3",
+                )
+                .db()?
+                .query_row(params![t.as_bytes(), s.as_bytes(), device.as_bytes()], |r| r.get(0))
+                .optional()
+                .db()?;
+            match mark {
+                Some(mark) => Ok(mark),
+                None => conn
+                    .query_row("SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'restored_ms')", [], |r| r.get(0))
+                    .db(),
+            }
         })
         .await
     }

@@ -81,6 +81,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_space_authors.sql"),
     include_str!("migrations/0038_blob_retention.sql"),
     include_str!("migrations/0039_record_search.sql"),
+    include_str!("migrations/0041_restore_marks.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -710,6 +711,25 @@ async fn upsert_bucket_rows<C: GenericClient>(
     Ok(())
 }
 
+/// Marks every stored device sequence as restored and notes when (design §6.5).
+async fn mark_restored(tx: &deadpool_postgres::Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE device_seqs SET restored = true", &[]).await.pg()?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('restored_ms', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        &[&&now_ms.to_be_bytes()[..]],
+    )
+    .await
+    .pg()?;
+    Ok(())
+}
+
+/// The wall clock, for a restore `migrate` finds.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 impl SyncStore for PgStore {
     type Write<'a> = PgWrite;
 
@@ -727,6 +747,21 @@ impl SyncStore for PgStore {
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(usize::try_from(done).unwrap_or(usize::MAX)) {
             tx.batch_execute(sql).await.pg()?;
             tx.execute("INSERT INTO teisync_migrations (version) VALUES ($1)", &[&(i as i32 + 1)]).await.pg()?;
+        }
+        // No epoch in a database that holds device sequences: its `backend_epoch` row was deleted after a restore
+        // (design §6.5).
+        let restored: bool = get(
+            &tx.query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM meta WHERE key = 'backend_epoch') \
+                 AND EXISTS (SELECT 1 FROM device_seqs)",
+                &[],
+            )
+            .await
+            .pg()?,
+            0,
+        )?;
+        if restored {
+            mark_restored(&tx, wall_ms()).await?;
         }
         let fresh = uuid::Uuid::new_v4();
         let fresh = &fresh.as_bytes()[..];
@@ -757,6 +792,21 @@ impl SyncStore for PgStore {
         let epoch = BackendEpoch(<[u8; 16]>::try_from(get::<&[u8]>(&row, 0)?).map_err(|_| corrupt("backend epoch"))?);
         let _ = self.epoch.set(epoch);
         Ok(epoch)
+    }
+
+    async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let fresh = *uuid::Uuid::new_v4().as_bytes();
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('backend_epoch', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            &[&&fresh[..]],
+        )
+        .await
+        .pg()?;
+        mark_restored(&tx, now_ms).await?;
+        tx.commit().await.pg()?;
+        Ok(BackendEpoch(fresh))
     }
 
     async fn create_space_with(
@@ -4884,7 +4934,8 @@ impl PgWrite {
                 .prepare_cached(
                     "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq)
                      SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[])
-                     ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+                     ON CONFLICT (tenant_id, space_id, device_id)
+                     DO UPDATE SET last_seq = excluded.last_seq, restored = false",
                 )
                 .await
                 .pg()?;
@@ -5122,6 +5173,21 @@ impl SpaceWrite for PgWrite {
         rows.iter()
             .map(|r| Ok((r.id(0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(r, 1)? as u64))))
             .collect()
+    }
+
+    async fn restored(&mut self, device: DeviceId) -> Result<bool, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let stmt = c
+            .prepare_cached(
+                "SELECT coalesce((SELECT restored FROM device_seqs
+                                  WHERE tenant_id = $1 AND space_id = $2 AND device_id = $3),
+                                 EXISTS (SELECT 1 FROM meta WHERE key = 'restored_ms'))",
+            )
+            .await
+            .pg()?;
+        let row = c.query_one(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&device.as_bytes()[..]]).await.pg()?;
+        get(&row, 0)
     }
 
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
