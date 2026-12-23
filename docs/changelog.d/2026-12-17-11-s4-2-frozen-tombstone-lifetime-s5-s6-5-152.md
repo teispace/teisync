@@ -1,0 +1,2 @@
+change: §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days`
+why: Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152)

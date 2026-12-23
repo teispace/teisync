@@ -1,0 +1,2 @@
+change: §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces
+why: A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246)

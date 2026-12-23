@@ -1,0 +1,2 @@
+change: §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; both exports (JSON lines and zip) read the kept changes below the floor
+why: Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2)
