@@ -1177,6 +1177,8 @@ fn parse_merge(s: &str) -> Option<MergeKind> {
         "ref" => MergeKind::Ref,
         "immutable" => MergeKind::Immutable,
         "review" => MergeKind::Review,
+        "map<max>" => MergeKind::MapMax,
+        "map<min>" => MergeKind::MapMin,
         _ => return None,
     })
 }
@@ -1195,6 +1197,11 @@ fn merge_fits(m: MergeKind, ty: &FieldType) -> bool {
         MergeKind::Counter => *ty == FieldType::I64,
         MergeKind::Set => matches!(ty, FieldType::Set(_)),
         MergeKind::Map => matches!(ty, FieldType::Map(_)),
+        // Each key keeps its largest (smallest) value, compared as `max` and `min` compare.
+        MergeKind::MapMax | MergeKind::MapMin => matches!(
+            ty,
+            FieldType::Map(v) if matches!(**v, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
+        ),
         MergeKind::Ref => matches!(ty, FieldType::Ref(_)),
         MergeKind::Max | MergeKind::Min | MergeKind::Order => {
             matches!(ty, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
@@ -1367,6 +1374,20 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
             r#"type = "ref<p>", strict = true, server_encrypt = "space_key""#,
         ] {
             assert!(field(bad).unwrap_err().to_string().contains("strict"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn typed_maps() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "map<i64>", merge = "map<max>""#).unwrap();
+        assert_eq!(s.collection("p").unwrap().merge_kind(FieldTag(1)), Some(MergeKind::MapMax));
+        assert_eq!(crate::merge_name(MergeKind::MapMin), "map<min>");
+        field(r#"type = "map<text>", merge = "map<min>""#).unwrap();
+        for bad in [r#"type = "map<bool>", merge = "map<max>""#, r#"type = "i64", merge = "map<max>""#] {
+            assert!(field(bad).unwrap_err().to_string().contains("doesn't fit"), "{bad}");
         }
     }
 

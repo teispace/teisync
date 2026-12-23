@@ -26,7 +26,7 @@ until 1.0. Only the **[frozen]** decisions get full care up front.
 | Live | A change on one online device visible on another in < 1 s p95 |
 | Private when asked | Any space can be end-to-end encrypted; the server then stores and orders ciphertext only |
 | Cheap and battery-kind | An idle device sends only a heartbeat on an open socket; pushes coalesced; no polling; zstd |
-| Small and fast | Client library under 4 MB compressed per platform; 100 MB database opens in < 150 ms |
+| Small and fast | Client library under 4 MB compressed per platform (Android: 4.25 MB); 100 MB database opens in < 150 ms |
 | Compatible | Current protocol and the two before it; old clients never erase fields they don't know |
 | Configurable | Modes, merge kinds, load, files, keys, recovery, databases, auth: configuration, not forks |
 | Everywhere | iOS, iPadOS, macOS, Android, Windows, Linux, browser, Node/Deno/Bun; watches through their phone |
@@ -123,6 +123,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
+| `map<max>` / `map<min>` | `put(k, v)` | Per key, the larger or smaller value, compared as `max` and `min` compare (read receipts, each member's best). Keys are put, never deleted. Same op and state encoding as `map` |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged. `strict = true`: in readable and server spaces the server refuses a write pointing it at no live record (`missing_ref`) |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
@@ -138,6 +139,10 @@ written; in the create when it creates the record), so every field of the group 
 group's newest write wins for all of them. Concurrent edits never mix halves of two writes. A device that didn't hold
 the record, and a backend's ops request, write the whole group or are refused. This adds no kind, op or encoding: each field still merges `lww` by itself, so devices and
 servers on older schemas converge with newer ones, and every existing kind's behaviour and bytes are unchanged.
+
+**Typed maps** (#158) add kinds without changing any: `map<max>` and `map<min>` reuse the `put` op and the `map`
+field state on the wire and in storage, and every existing kind's behaviour and bytes are unchanged. A device whose
+schema doesn't have the field keeps its state as it does any unknown tag's.
 
 **Strict refs** (`strict = true` on a ref field, #158) merge exactly as `ref`; only acceptance changes. In a readable
 or server space the server refuses a create or set (from a device or the backend) that points a strict ref at no live

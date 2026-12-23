@@ -31,6 +31,11 @@ pub enum MergeKind {
     Immutable,
     /// Last writer wins, but concurrent values are kept until a person picks one.
     Review,
+    /// A map whose keys each keep their largest value (`map<max>`: read receipts, a member's best score). Keys are
+    /// put, never deleted. Its state is a `map`'s.
+    MapMax,
+    /// A map whose keys each keep their smallest value (`map<min>`). Keys are put, never deleted.
+    MapMin,
 }
 
 /// A field's merged state: enough to merge any later write without the history.
@@ -59,7 +64,7 @@ pub enum FieldState {
     Counter(Tally),
     /// `set`: each element, keyed by its canonical encoding.
     Set(BTreeMap<Vec<u8>, SetElement>),
-    /// `map`: each key's value (or deletion) and stamp.
+    /// `map`, `map<max>`, `map<min>`: each key's value (or deletion) and stamp.
     Map(BTreeMap<String, (Stamp, Option<Value>)>),
 }
 
@@ -185,7 +190,7 @@ fn merge_cmp(a: &Value, b: &Value) -> Ordering {
 
 /// Whether a write of `new` at `stamp` replaces `cur` at `cur_stamp` in a `max` (or `min`) field. A null never
 /// beats a value; equal values go to the newer stamp.
-fn extreme_wins(max: bool, new: &Value, stamp: Stamp, cur: &Value, cur_stamp: Stamp) -> bool {
+pub(crate) fn extreme_wins(max: bool, new: &Value, stamp: Stamp, cur: &Value, cur_stamp: Stamp) -> bool {
     let by_value = match (new.is_null(), cur.is_null()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Less,

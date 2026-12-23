@@ -199,6 +199,24 @@ impl FieldType {
     }
 }
 
+/// A merge kind as the schema writes it (`lww`, `map<max>`…).
+pub fn merge_name(m: MergeKind) -> &'static str {
+    match m {
+        MergeKind::Max => "max",
+        MergeKind::Min => "min",
+        MergeKind::Counter => "counter",
+        MergeKind::Set => "set",
+        MergeKind::Map => "map",
+        MergeKind::Order => "order",
+        MergeKind::Ref => "ref",
+        MergeKind::Immutable => "immutable",
+        MergeKind::Review => "review",
+        MergeKind::MapMax => "map<max>",
+        MergeKind::MapMin => "map<min>",
+        _ => "lww",
+    }
+}
+
 /// One field.
 #[derive(Clone, PartialEq, Debug)]
 #[allow(clippy::struct_excessive_bools)] // each is its own schema key
