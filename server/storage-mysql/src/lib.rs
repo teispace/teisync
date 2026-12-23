@@ -33,12 +33,12 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids,
+    plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -77,6 +77,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0032_support_requests.sql"),
     include_str!("migrations/0033_space_authors.sql"),
     include_str!("migrations/0034_blob_retention.sql"),
+    include_str!("migrations/0035_record_search.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -4301,6 +4302,91 @@ impl SyncStore for MyStore {
             .collect()
     }
 
+    async fn search_index(&self, t: TenantId, s: SpaceId, rows: &[(SearchUpsert, Seq)]) -> Result<(), StoreError> {
+        retried("search_index", || async {
+            let mut tx = self.write_tx().await?;
+            // A space deleted since the scan keeps no rows.
+            let there: Option<i64> = tx
+                .exec_first(
+                    "SELECT 1 FROM spaces WHERE tenant_id = ? AND space_id = ? LOCK IN SHARE MODE",
+                    (b(t.as_bytes()), b(s.as_bytes())),
+                )
+                .await
+                .my()?;
+            if there.is_some() {
+                write_search(&mut tx, t, s, rows).await?;
+            }
+            tx.commit().await.my()
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> Result<Vec<RecordId>, StoreError> {
+        let Some(against) = search_against(terms) else { return Ok(Vec::new()) };
+        let mut conn = self.conn().await?;
+        let rows: Vec<Vec<u8>> = conn
+            .exec(
+                "SELECT rec FROM record_search
+                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND MATCH (terms) AGAINST (? IN BOOLEAN MODE)
+                 ORDER BY rec LIMIT ?",
+                (
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    int(coll.0),
+                    Value::from(against.as_str()),
+                    int(limit.clamp(1, 1000)),
+                ),
+            )
+            .await
+            .my()?;
+        rows.iter().map(|rec| RecordId::from_slice(rec).ok_or_else(|| corrupt("record id"))).collect()
+    }
+
+    async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {
+        let mut conn = self.conn().await?;
+        let rows: Vec<(i64, Vec<u8>)> = conn.query("SELECT coll, spec FROM search_builds ORDER BY coll").await.my()?;
+        rows.into_iter()
+            .map(|(coll, spec)| {
+                let coll = u32::try_from(coll).map_err(|_| corrupt("collection id"))?;
+                let spec = <[u8; 16]>::try_from(spec.as_slice()).map_err(|_| corrupt("search spec"))?;
+                Ok((CollectionId(coll), spec))
+            })
+            .collect()
+    }
+
+    async fn search_mark(&self, coll: CollectionId, spec: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        retried("search_mark", || async {
+            let mut conn = self.conn().await?;
+            conn.exec_drop(
+                "INSERT INTO search_builds (coll, spec, built_ms) VALUES (?, ?, ?)
+                 AS new ON DUPLICATE KEY UPDATE spec = new.spec, built_ms = new.built_ms",
+                (int(coll.0), b(&spec), int(now_ms)),
+            )
+            .await
+            .my()
+        })
+        .await
+    }
+
+    async fn search_forget(&self, coll: CollectionId) -> Result<u64, StoreError> {
+        retried("search_forget", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop("DELETE FROM record_search WHERE coll = ?", (int(coll.0),)).await.my()?;
+            let n = tx.affected_rows();
+            tx.exec_drop("DELETE FROM search_builds WHERE coll = ?", (int(coll.0),)).await.my()?;
+            tx.commit().await.my()?;
+            Ok(n)
+        })
+        .await
+    }
+
     async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
         let mut conn = self.conn().await?;
         let rows: Vec<Vec<u8>> = conn.query("SELECT rule FROM rules_built").await.my()?;
@@ -4805,6 +4891,8 @@ impl MyWrite {
             record_rows,
         )
         .await?;
+        let search: Vec<(SearchUpsert, Seq)> = batch.search.iter().map(|su| (su.clone(), plan.head)).collect();
+        write_search(tx, t, s, &search).await?;
         let buckets: Vec<(BucketUpsert, Seq)> = batch.buckets.iter().map(|bu| (*bu, plan.head)).collect();
         upsert_bucket_rows(tx, t, s, &buckets, false).await?;
         upsert_members(tx, t, s, &batch.members).await?;
@@ -5034,6 +5122,65 @@ async fn upsert_bucket_rows(
         values,
     )
     .await
+}
+
+/// Writes search rows, each at its seq and only over a row no later than it (a commit's head is always later; a
+/// build's seq may not be).
+async fn write_search(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    rows: &[(SearchUpsert, Seq)],
+) -> Result<(), StoreError> {
+    let mut last: BTreeMap<RecordKey, (&Option<String>, Seq)> = BTreeMap::new();
+    for (su, seq) in rows {
+        last.insert(su.key, (&su.terms, *seq));
+    }
+    let mut put = Vec::new();
+    for (k, (terms, seq)) in &last {
+        match terms {
+            Some(terms) => put.push([
+                b(t.as_bytes()),
+                b(s.as_bytes()),
+                int(k.coll.0),
+                b(k.rec.as_bytes()),
+                u(seq.0),
+                Value::from(terms.as_str()),
+            ]),
+            None => {
+                tx.exec_drop(
+                    "DELETE FROM record_search WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec = ? AND seq <= ?",
+                    (b(t.as_bytes()), b(s.as_bytes()), int(k.coll.0), b(k.rec.as_bytes()), u(seq.0)),
+                )
+                .await
+                .my()?;
+            }
+        }
+    }
+    // `terms` before `seq`: MySQL reads the updated `seq` in the assignments after it.
+    insert_rows(
+        tx,
+        "INSERT INTO record_search (tenant_id, space_id, coll, rec, seq, terms) VALUES",
+        "AS new ON DUPLICATE KEY UPDATE terms = IF(new.seq >= record_search.seq, new.terms, record_search.terms),
+           seq = IF(new.seq >= record_search.seq, new.seq, record_search.seq)",
+        put,
+    )
+    .await
+}
+
+/// The boolean-mode `AGAINST` text for `terms`: each word a required group of its terms (as prefixes when it says
+/// so). `None` when there is nothing to look for, or a term isn't clean (ASCII letters and digits are never
+/// boolean-mode syntax).
+fn search_against(terms: &[SearchTerm]) -> Option<String> {
+    if terms.is_empty() || !terms.iter().all(SearchTerm::is_clean) {
+        return None;
+    }
+    let word = |t: &SearchTerm| {
+        let star = if t.prefix { "*" } else { "" };
+        let any: Vec<String> = t.any.iter().map(|a| format!("{a}{star}")).collect();
+        format!("+({})", any.join(" "))
+    };
+    Some(terms.iter().map(word).collect::<Vec<_>>().join(" "))
 }
 
 /// Inserts `rows` with `head VALUES (…),(…) tail`, in chunks, in order.

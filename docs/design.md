@@ -1572,6 +1572,11 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **The app's backend:** `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…&…[&subject=…&issuer=…]`,
     with the admin token, for admin, support, export, and server-side AI or MCP tools. Each read is audited as
     `records.read` with the collection, the count and the account read for, never values or the subject.
+  - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
+    `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
+    checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
+    fields, best first, `{"collection", "as_of", "hits": [{"score", "record"}]}`; 400 for a collection the server
+    searches nothing of. Admin searches are audited as `records.search`, without the search text.
 
   Who sees what:
   - **An account** (its own token, or the backend's read with `subject`, *on behalf of* it) must pass
@@ -2215,17 +2220,19 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   the staged file to send and its size, plus the app's `TransferPolicy` for the platform to apply per request. The
   URLs are plain `PUT`s (the commit checks the stored bytes), so each staged chunk or direct file is sent as it is;
   a store that answers with a POST form gets the whole multipart body written beside the object. The batch asks
-  for `ttl_secs` (a day), capped by the server at its `upload_expiry`, since the OS may start a task long after
-  the plan. The file moves to state `background` with a day's lease (`_ts_blob.next_at_ms`), so this device's own
+  for `ttl_secs` (a day), since the OS may start a task long after the plan; the server caps it at half its
+  `upload_expiry` (12 h by default), leaving the other half for the app to be relaunched and commit before
+  uncommitted objects are collected. The file moves to state `background` with a day's lease (`_ts_blob.next_at_ms`), so this device's own
   worker leaves it and stops at the next object if it was mid-upload; a lease that runs out (the platform lost
   the task) makes the file due again. The platform reports each task (`report_transfer`, 372; the tasks are kept
   in `_ts_blob_task`); after the file's last task the engine commits as its worker does, and a failure (an expired
   URL is a 403) puts the file back in the queue with the usual backoff and says when it is due, so the next plan
   sends only the missing objects. Late reports of tasks that no longer exist are ignored. `plan_download` (371)
   does the same for a download to a path: a direct file is one GET into the `.part` file `fetch_to_path` resumes
-  from; for a sealed file the engine fetches the manifest itself and plans one GET per chunk into
-  `files/down/<blob>/`, and after the last report it opens and checks every chunk and the whole-file hash and
-  renames the file into place. Download URLs keep the usual 15 minutes: the user is waiting for them, and a
+  from; for a sealed file the engine fetches the manifest itself (kept only once it opens) and plans one GET per
+  chunk into `files/down/<blob>/`, and after the last report it opens and checks every chunk and the whole-file
+  hash and renames the file into place. The downloaded chunks stay for the next plan when the network failed on
+  the way and go when one was bad, when the file is in place, when its retention ends or when it is released. Download URLs keep the usual 15 minutes: the user is waiting for them, and a
   long-lived GET of a direct file would be a readable link. A file the device already holds is written at once.
   iOS keeps the task-to-transfer mapping in `URLSessionTask.taskDescription` (persisted by the system with the
   session) as well as in the engine. Only a device can prove that a transfer survives the app being killed and
@@ -2702,7 +2709,24 @@ Frozen items are settled now. Additive ones land in the phase shown.
       words, one typed in Devanagari by the keys of both, so "cat" never finds "act". Other scripts are matched as
       written. BM25 weighs the keys half, so the script typed ranks first. Keys are versioned: a device rebuilds its
       index when they change;
-    - server: Postgres full-text search by default, with tantivy for self-hosts and Meilisearch as an option.
+    - server (#185 part 3): readable and server spaces, through the read API (§8.1). Each commit writes the
+      `record_search` row of every record it touches in a collection with server-searchable `fts` fields
+      (`Collection::server_fts`: never a `privacy = "private"` collection, a `server_encrypt` field, a field of
+      class `c3` or `c4`, a field with its own visibility, or a `local` field), in the same transaction: plain ASCII
+      terms (`teisync_schema::search::server_terms`: each word as written, `wr` and its folded form, and its key,
+      `kd` or `kl` by script), so every backend's own full-text index splits them alike and Nepali and Hindi find
+      both scripts as on devices. Postgres: a generated `tsvector` (`simple`) with a GIN index; MySQL: InnoDB
+      FULLTEXT in boolean mode (terms are at least three characters and never stopwords); SQLite: FTS5 over the
+      table. Private spaces are never indexed: the server can't read them, and their devices search on their own.
+      An account finds only the records it may read (`Access::can_read_record`, visibility), as it reads them. At
+      startup the server builds the index of collections whose searchable fields changed (`search_builds` holds
+      what each was built from) and drops the rows of those it searches no more (`Server::build_search`), in the
+      background once it serves (commits index their writes meanwhile). The backend matches (the first 1000 matches by record id); the server ranks them from each
+      record's own terms (`server_score`: BM25's saturation and length, without document frequencies), since a
+      backend's ranking reads statistics of every tenant's rows and its scores would tell one tenant about another's
+      words. A record keeps at most 256 KiB of terms (Postgres refuses a `tsvector` over 1 MB). tantivy and Meilisearch are
+      deferred: they would run beside the database, fed from the event feed, and add a service to operate while
+      each backend's own index covers self-hosts; they stay the options for corpora that outgrow it.
 - **B7 and H:**
   - **Operations:**
     - a separate admin listener;
@@ -2851,4 +2875,5 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §9: retention per blob field (#176 part 2): `retain` (`s`/`m`/`h`/`d`); the commit stores the hold's expiry (`blobs.expires_ms`: SQLite 0038, Postgres 0038, MySQL 0034; `SyncStore::blob_attach` takes it, `blob_expire`, `BlobHolder::expires_ms`) and schedules collection then (a later upload expiry wins); a commit takes back an expired hold; expired holds read `410` and are collected (`file.removed`); downloads answer `expires_at_ms` and devices drop cached copies then (`_ts_blob_expiry`); records keep their reference | Chat media keeps for a year, stories for 24 h |
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
-| 2026-12-23 | §9, §11: background transfers handed to the OS (#177 part 1): `Client::plan_uploads`, `plan_download` and `report_transfer` (C ABI 370 to 372; `PlanUploadsRequest`, `PlanDownloadRequest`, `TransferPlanReply`, `ReportTransferRequest`/`Reply`), the `background` upload state with a day's lease, `_ts_blob_task`, the batch's optional `ttl_secs` for uploads (capped at `upload_expiry`) | Uploads and downloads must continue while iOS suspends the app or either OS kills it; the engine stays the source of truth and the platform moves the bytes |
+| 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
+| 2026-12-23 | §9, §11: background transfers handed to the OS (#177 part 1): `Client::plan_uploads`, `plan_download` and `report_transfer` (C ABI 370 to 372; `PlanUploadsRequest`, `PlanDownloadRequest`, `TransferPlanReply`, `ReportTransferRequest`/`Reply`), the `background` upload state with a day's lease, `_ts_blob_task`, the batch's optional `ttl_secs` for uploads (capped at half the `upload_expiry`) | Uploads and downloads must continue while iOS suspends the app or either OS kills it; the engine stays the source of truth and the platform moves the bytes |

@@ -15,7 +15,7 @@ use serde_json::{Map, Value as Json, json};
 use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
 use teisync_merge::Record;
 use teisync_schema::{Collection, Privacy, Schema};
-use teisync_storage::{MemberState, SpaceAuthor, SpaceMode, SyncStore};
+use teisync_storage::{Member, MemberState, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore};
 
 use crate::json::value_json;
 use crate::{CoreError, Server};
@@ -99,7 +99,7 @@ impl RecordsPage {
 }
 
 /// One record as JSON (see [`RecordsPage::json`]).
-fn record_json(coll: Option<&Collection>, r: &ReadRecord) -> Json {
+pub(crate) fn record_json(coll: Option<&Collection>, r: &ReadRecord) -> Json {
     let rec = &r.record;
     let fields: Map<String, Json> = coll
         .map(|c| {
@@ -121,14 +121,14 @@ fn record_json(coll: Option<&Collection>, r: &ReadRecord) -> Json {
     })
 }
 
-fn refused(kind: ErrorKind, why: &str) -> CoreError {
+pub(crate) fn refused(kind: ErrorKind, why: &str) -> CoreError {
     CoreError::Refused(kind, why.into())
 }
 
 /// The collection a read names, by name or id: one whose data the server keeps as records (not key-value entries
 /// or series chunks, which live only in the log, not one that stays on devices, and not one the schema marks
 /// private, whose values the server never hands out).
-fn collection<'a>(schema: &'a Schema, name: &str) -> Result<&'a Collection, CoreError> {
+pub(crate) fn collection<'a>(schema: &'a Schema, name: &str) -> Result<&'a Collection, CoreError> {
     let coll = schema
         .collection(name)
         .or_else(|| name.parse::<u32>().ok().and_then(|id| schema.by_id(CollectionId(id))))
@@ -168,6 +168,41 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<RecordsPage, CoreError> {
         let schema = self.schema.as_ref().ok_or_else(|| refused(ErrorKind::NotFound, "the server has no schema"))?;
         let coll = collection(schema, query.collection)?;
+        let (info, member) = self.read_gate(tenant, space, reader).await?;
+        let limit = query.limit.clamp(1, MAX_READ_PAGE);
+        let mut records = Vec::new();
+        let mut as_of = None;
+        let mut after = query.after;
+        for _ in 0..SCAN_PAGES {
+            let want = limit.saturating_sub(u32::try_from(records.len()).unwrap_or(u32::MAX)).max(1);
+            let page = self.store.snapshot_page(tenant, space, coll.id, after, want).await?;
+            as_of.get_or_insert(page.as_of);
+            for row in page.records {
+                if row.deleted && !query.deleted {
+                    continue;
+                }
+                let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
+                let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { continue };
+                records.push(ReadRecord { seq: row.seq, record, created_by: None, updated_by: None });
+            }
+            after = page.next;
+            if after.is_none() || records.len() >= limit as usize {
+                break;
+            }
+        }
+        self.name_authors(tenant, space, &mut records).await?;
+        Ok(RecordsPage { coll: coll.id, as_of: as_of.unwrap_or(info.seq), records, next: after })
+    }
+
+    /// The checks every read of `space`'s records passes (see [`Server::read_records`]): its info, and for an account
+    /// its membership (`Some`), which may read the space.
+    pub(crate) async fn read_gate(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        reader: Reader,
+    ) -> Result<(SpaceInfo, Option<Option<Member>>), CoreError> {
         let info =
             self.store.space(tenant, space).await?.ok_or_else(|| refused(ErrorKind::NotFound, "no such space"))?;
         // `Some(membership)` when an account reads: it is checked, and each record is asked about.
@@ -190,46 +225,32 @@ impl<S: SyncStore> Server<S> {
         if member.is_some() && self.syncs_by_rules(&info) {
             return Err(refused(ErrorKind::Forbidden, "this space syncs by rules: subscribe to its streams"));
         }
-        let limit = query.limit.clamp(1, MAX_READ_PAGE);
-        let mut records = Vec::new();
-        let mut as_of = None;
-        let mut after = query.after;
-        for _ in 0..SCAN_PAGES {
-            let want = limit.saturating_sub(u32::try_from(records.len()).unwrap_or(u32::MAX)).max(1);
-            let page = self.store.snapshot_page(tenant, space, coll.id, after, want).await?;
-            as_of.get_or_insert(page.as_of);
-            for row in page.records {
-                if row.deleted && !query.deleted {
-                    continue;
-                }
-                let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
-                self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
-                if let Some(m) = &member
-                    && !self.access.can_read_record(&info, m.as_ref(), &record)
-                {
-                    continue;
-                }
-                // An account sees a restricted collection's records and fields as its role and the record's
-                // subjects allow (design §6.3.2); without an active membership, none of them.
-                let record = match (&member, reader) {
-                    (Some(m), Reader::Account(account)) if coll.restricted() => {
-                        let Some(m) = m.as_ref().filter(|m| m.state == MemberState::Active) else { continue };
-                        match coll.view(teisync_schema::Reader { role: m.role, account }, record) {
-                            Some(r) => r,
-                            None => continue,
-                        }
-                    }
-                    _ => record,
-                };
-                records.push(ReadRecord { seq: row.seq, record, created_by: None, updated_by: None });
-            }
-            after = page.next;
-            if after.is_none() || records.len() >= limit as usize {
-                break;
-            }
+        Ok((info, member))
+    }
+
+    /// `record` as `reader` may see it, or `None` when it may not: an account sees only the records its access rules
+    /// let through, and a restricted collection's records and fields as its role and the record's subjects allow
+    /// (design §6.3.2); without an active membership, none of them.
+    pub(crate) fn shown(
+        &self,
+        info: &SpaceInfo,
+        coll: &Collection,
+        member: Option<&Option<Member>>,
+        reader: Reader,
+        record: Record,
+    ) -> Option<Record> {
+        if let Some(m) = member
+            && !self.access.can_read_record(info, m.as_ref(), &record)
+        {
+            return None;
         }
-        self.name_authors(tenant, space, &mut records).await?;
-        Ok(RecordsPage { coll: coll.id, as_of: as_of.unwrap_or(info.seq), records, next: after })
+        match (member, reader) {
+            (Some(m), Reader::Account(account)) if coll.restricted() => {
+                let m = m.as_ref().filter(|m| m.state == MemberState::Active)?;
+                coll.view(teisync_schema::Reader { role: m.role, account }, record)
+            }
+            _ => Some(record),
+        }
     }
 
     /// A page of the accounts the devices that wrote in `space` write for (design §14.1, G1), in device id order
@@ -253,7 +274,7 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Fills in each record's `created_by` and `updated_by` from the accounts its stamps' devices write for.
-    async fn name_authors(
+    pub(crate) async fn name_authors(
         &self,
         tenant: TenantId,
         space: SpaceId,
