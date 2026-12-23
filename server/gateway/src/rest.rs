@@ -3,9 +3,10 @@
 use axum::Json;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use teisync_auth::{Authenticator, Principal};
+use teisync_auth::{Authenticator, Credential, Principal};
 use teisync_foundation::{Clock, ErrorKind};
-use teisync_server_core::{Limited, Limiter, Refusal};
+use teisync_server_core::{Limited, Limiter, Refusal, Who};
+use teisync_storage::SyncStore;
 use teisync_telemetry::metrics;
 
 /// A JSON error: `{"error": msg}`.
@@ -26,12 +27,73 @@ pub(crate) fn limited(r: &Refusal) -> Response {
     let body = serde_json::json!({ "error": r.message(), "kind": ErrorKind::Quota.code(), "retry_after_ms": r.retry_after_ms });
     let mut res = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
     res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(r.retry_after_ms.div_ceil(1000).max(1)));
+    // For `observe`, which knows the route.
+    res.extensions_mut().insert(RateLimited(r.scope));
     res
 }
 
-/// The signed-in principal from `Authorization: Bearer <token>`, within its account's and tenant's HTTP rate.
-pub(crate) async fn principal<A: Authenticator>(
+/// A response refused by a rate limit in this scope (a response extension, counted by [`crate::observe`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RateLimited(pub(crate) &'static str);
+
+/// Which credentials a route takes besides a person's full token and a full API key.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Allow {
+    /// A read-only credential (the route only reads).
+    pub(crate) read_only: bool,
+    /// Support access acting for the account (the route touches the account's data, never its keys, devices or
+    /// recovery).
+    pub(crate) support: bool,
+}
+
+/// The signed-in principal from `Authorization: Bearer <token>`, within its account's and tenant's HTTP rate. A
+/// token bound to a device that was removed is refused, even before it expires. Read-only credentials and support
+/// access are refused too (`403`): only routes that opt in take them ([`principal_read`], [`principal_for`]), so a
+/// new route is closed to them by default.
+pub(crate) async fn principal<A: Authenticator, S: SyncStore>(
     auth: &A,
+    store: &S,
+    clock: &dyn Clock,
+    limiter: &Limiter,
+    headers: &HeaderMap,
+) -> Result<Principal, Response> {
+    principal_for(auth, store, clock, limiter, headers, Allow { read_only: false, support: false }).await
+}
+
+/// [`principal`] for a route that only reads: a read-only credential is welcome too (support access isn't).
+pub(crate) async fn principal_read<A: Authenticator, S: SyncStore>(
+    auth: &A,
+    store: &S,
+    clock: &dyn Clock,
+    limiter: &Limiter,
+    headers: &HeaderMap,
+) -> Result<Principal, Response> {
+    principal_for(auth, store, clock, limiter, headers, Allow { read_only: true, support: false }).await
+}
+
+/// [`principal`], taking the credentials `allow` names besides.
+pub(crate) async fn principal_for<A: Authenticator, S: SyncStore>(
+    auth: &A,
+    store: &S,
+    clock: &dyn Clock,
+    limiter: &Limiter,
+    headers: &HeaderMap,
+    allow: Allow,
+) -> Result<Principal, Response> {
+    let p = signed_in(auth, store, clock, limiter, headers).await?;
+    if p.read_only && !allow.read_only {
+        return Err(fail(StatusCode::FORBIDDEN, "this credential is read-only"));
+    }
+    if matches!(p.credential, Credential::Support { .. }) && !allow.support {
+        return Err(fail(StatusCode::FORBIDDEN, "support access can't use this route"));
+    }
+    Ok(p)
+}
+
+/// Whoever the bearer token signs in, within the HTTP rate, unless their device was removed.
+async fn signed_in<A: Authenticator, S: SyncStore>(
+    auth: &A,
+    store: &S,
     clock: &dyn Clock,
     limiter: &Limiter,
     headers: &HeaderMap,
@@ -45,7 +107,19 @@ pub(crate) async fn principal<A: Authenticator>(
         .authenticate(token, clock.now_ms())
         .await
         .map_err(|_| fail(StatusCode::UNAUTHORIZED, "sign-in required"))?;
-    limiter.check(Limited::Http, None, p.tenant, Some(p.account)).map_err(|r| limited(&r))?;
+    limiter
+        .check(Limited::Http, None, &Who::signed_in(p.tenant, p.account, p.device))
+        .await
+        .map_err(|r| limited(&r))?;
+    if let Some(device) = p.device {
+        match store.device(p.tenant, p.account, device).await {
+            Ok(Some(d)) if d.revoked_ms.is_some() => {
+                return Err(fail(StatusCode::UNAUTHORIZED, "this device was removed"));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(fail_kind(StatusCode::SERVICE_UNAVAILABLE, e.kind(), "storage unavailable")),
+        }
+    }
     Ok(p)
 }
 

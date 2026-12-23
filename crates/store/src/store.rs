@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, Stamp};
+use teisync_foundation::{
+    ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
+};
 use teisync_merge::{ChangeSet, Counted, KvEntry, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
@@ -13,7 +15,7 @@ use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::write::Writer;
-use crate::{StoreError, engine, local, series};
+use crate::{StoreError, StoreKey, cipher, engine, local, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -41,7 +43,7 @@ pub const WINDOW_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) schema: Arc<Schema>,
-    pub(crate) device: DeviceId,
+    device: DeviceId,
     pub(crate) clock: HlcClock,
     pub(crate) wall: Arc<dyn Clock>,
     listeners: Vec<Listener>,
@@ -60,6 +62,22 @@ impl Store {
         Self::with_connection(Connection::open(path)?, schema, wall)
     }
 
+    /// Opens (or creates) the database at `path`, encrypted at rest under `key` (design §7.5). The key is applied
+    /// before anything reads or writes the file, so a new file is encrypted from its first page. The codec comes from the SQLite
+    /// the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); without one the open fails with
+    /// [`StoreError::NoCipher`] rather than write in the clear. A wrong key, or a plaintext file, fails with
+    /// [`StoreError::WrongKey`]: moving a plaintext store into an encrypted one is the app's step, before this.
+    pub fn open_keyed(
+        path: impl AsRef<Path>,
+        key: &StoreKey,
+        schema: Arc<Schema>,
+        wall: Arc<dyn Clock>,
+    ) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        cipher::apply(&conn, key)?;
+        Self::with_connection(conn, schema, wall)
+    }
+
     /// An in-memory database (tests, the simulator).
     pub fn open_in_memory(schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
         Self::with_connection(Connection::open_in_memory()?, schema, wall)
@@ -67,6 +85,7 @@ impl Store {
 
     fn with_connection(conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
         conn.set_prepared_statement_cache_capacity(crate::sql::CACHE_CAPACITY);
+        crate::fts::register(&conn)?;
         engine::prepare(&conn, &schema)?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
             DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?
@@ -79,7 +98,97 @@ impl Store {
             Some(b) => dec::<(u64, i64)>(&b).map(|(h, o)| HlcClock::resume(teisync_foundation::Hlc::from_u64(h), o))?,
             None => HlcClock::new(),
         };
-        Ok(Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS })
+        crate::history::prune(&conn, &schema, wall.now_ms())?;
+        let mut store = Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS };
+        store.follow_visibility()?;
+        Ok(store)
+    }
+
+    /// Subscribes to the visibility stream of every restricted collection (design §6.3.2): its records come through
+    /// that stream alone, so the device always reads it. Subscribing again is a no-op.
+    ///
+    /// A collection that became restricted since the store was last open may have records here from the space's log,
+    /// which this account may not see any more. They go like own writes: at the next stream status, unless a
+    /// subscription holds them by then. Private spaces keep theirs, since the server can't send them any other way.
+    /// Streams the schema no longer has are let go of. When the collection is still there, its restriction was
+    /// lifted: see [`Store::lift_visibility`].
+    fn follow_visibility(&mut self) -> Result<(), StoreError> {
+        use teisync_schema::visibility::VISIBLE_PREFIX;
+        let schema = Arc::clone(&self.schema);
+        let subs = self.subscriptions()?;
+        for sub in subs.iter().filter(|s| s.stream.starts_with(VISIBLE_PREFIX) && schema.visible(&s.stream).is_none()) {
+            let lifted = sub.stream.strip_prefix(VISIBLE_PREFIX).and_then(|name| schema.collection(name));
+            if let Some(c) = lifted.filter(|c| !c.restricted()) {
+                self.lift_visibility(sub.id, c.id)?;
+            }
+            self.unsubscribe(sub.id)?;
+        }
+        let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        for (name, v) in schema.visible.iter().filter(|(name, _)| !subs.iter().any(|s| s.stream == **name)) {
+            // Marked before subscribing, so a crash in between marks them again rather than never.
+            self.conn.exec(
+                "INSERT INTO _ts_own (space, coll, id, at_ms) SELECT b.space, b.coll, b.id, ?2 FROM _ts_base b \
+                 JOIN _ts_grant g ON g.space = b.space WHERE b.coll = ?1 AND g.mode <> ?3 \
+                 ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+                params![v.collection.0, now, SpaceMode::Private.code()],
+            )?;
+            self.subscribe(name, &std::collections::BTreeMap::new())?;
+        }
+        Ok(())
+    }
+
+    /// A schema update lifted collection `coll`'s restriction, whose records subscription `sub` read (design
+    /// §6.3.2). In the spaces this device syncs in full the log carries the collection from now on, but the
+    /// changes it already read came without its ops, and the device skips changes it has applied: those spaces
+    /// are due a snapshot bootstrap ([`Store::due_snapshots`]), which brings every record. Readable and server
+    /// spaces only (a private space's log always carried them), and only those it has read the log of.
+    ///
+    /// What the subscription held, and the own writes waiting for a stream status, stay there for good: the full
+    /// sync keeps them now. In a space that syncs by rules they go as an ended subscription's do.
+    fn lift_visibility(&mut self, sub: u64, coll: CollectionId) -> Result<(), StoreError> {
+        // The account's readable and server spaces, and whether this device has read their log.
+        let granted: Vec<(Vec<u8>, bool)> = {
+            let mut st = self.conn.prepare_cached(
+                "SELECT g.space, EXISTS (SELECT 1 FROM _ts_space s WHERE s.space = g.space AND s.applied_seq > 0) \
+                 FROM _ts_grant g WHERE g.mode <> ?1",
+            )?;
+            st.query_map([SpaceMode::Private.code()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        };
+        let mut full = Vec::with_capacity(granted.len());
+        for (s, read) in granted {
+            let space = SpaceId::from_slice(&s).ok_or_else(|| StoreError::Corrupt("space id".into()))?;
+            if self.syncs_in_full(space)? {
+                full.push((space, read));
+            }
+        }
+        let sub = i64::try_from(sub).unwrap_or(-1);
+        let tx = self.conn.transaction()?;
+        for (space, read) in full {
+            let s = space.as_bytes().as_slice();
+            if read {
+                tx.exec("INSERT INTO _ts_resnap (space) VALUES (?1) ON CONFLICT DO NOTHING", [s])?;
+            }
+            tx.exec("DELETE FROM _ts_held WHERE sub = ?1 AND space = ?2", params![sub, s])?;
+            tx.exec("DELETE FROM _ts_own WHERE space = ?1 AND coll = ?2", params![s, coll.0])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Spaces due a snapshot bootstrap although their log is there, because a schema update lifted a visibility
+    /// restriction (design §6.3.2): ask for one ([`Store::apply_snapshot`] from the start, at the applied seq). The
+    /// last page of any snapshot of the space settles it.
+    pub fn due_snapshots(&self) -> Result<Vec<SpaceId>, StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT space FROM _ts_resnap ORDER BY space")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
+    }
+
+    /// Forgets that `space` is due a snapshot ([`Store::due_snapshots`]): it isn't the account's any more, or the
+    /// server can't send one.
+    pub fn forget_due_snapshot(&mut self, space: SpaceId) -> Result<(), StoreError> {
+        self.conn.exec("DELETE FROM _ts_resnap WHERE space = ?1", [space.as_bytes()])?;
+        Ok(())
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
@@ -96,9 +205,55 @@ impl Store {
         &self.schema
     }
 
+    /// The schema, shared: for holding it while the store changes.
+    pub fn shared_schema(&self) -> Arc<Schema> {
+        self.schema.clone()
+    }
+
     /// Calls `f` after every commit that changed data.
     pub fn on_change(&mut self, f: impl Fn(&ChangeTags) + Send + 'static) {
         self.listeners.push(Box::new(f));
+    }
+
+    /// A floor for this device's ephemeral message order (design §6.6): every `seq` it used is below it, so after a
+    /// restart, even with the clock set back, its messages still rise. 0 at first.
+    pub fn ephemeral_floor(&self) -> Result<u64, StoreError> {
+        Ok(meta(&self.conn, "ephemeral_seq")?
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map_or(0, u64::from_le_bytes))
+    }
+
+    /// Raises the floor for this device's ephemeral message order ([`Store::ephemeral_floor`]).
+    pub fn set_ephemeral_floor(&mut self, floor: u64) -> Result<(), StoreError> {
+        set_meta(&self.conn, "ephemeral_seq", &floor.to_le_bytes())
+    }
+
+    /// The share links this device seals live copies for (#173), as [`Store::set_live_share`] kept them, by id.
+    pub fn live_shares(&self) -> Result<Vec<LiveShareRecord>, StoreError> {
+        self.conn
+            .prepare("SELECT k, v FROM _ts_meta WHERE k >= ?1 AND k < ?2 ORDER BY k")?
+            .query_map([LIVE_SHARE, LIVE_SHARE_END], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?
+            .map(|r| {
+                let (k, v) = r?;
+                let id = k
+                    .get(LIVE_SHARE.len()..)
+                    .and_then(|h| u128::from_str_radix(h, 16).ok())
+                    .ok_or_else(|| StoreError::Corrupt("live share id".into()))?
+                    .to_be_bytes();
+                Ok((id, v))
+            })
+            .collect()
+    }
+
+    /// Keeps what this device needs to seal live copies for share link `id` (the caller's encoding; it holds the
+    /// link's secret, so it stays in this database only).
+    pub fn set_live_share(&mut self, id: [u8; 16], record: &[u8]) -> Result<(), StoreError> {
+        set_meta(&self.conn, &live_share_key(id), record)
+    }
+
+    /// Forgets share link `id`'s live record; `false` when there was none.
+    pub fn drop_live_share(&mut self, id: [u8; 16]) -> Result<bool, StoreError> {
+        Ok(self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [live_share_key(id)])? > 0)
     }
 
     /// Learns the server's time (sent with every server response) so local stamps stay within the drift bound.
@@ -154,6 +309,26 @@ impl Store {
             tx.commit()?;
             self.notify(&tags);
             return Ok((out, None));
+        }
+        // The server drops a write to a kv collection that keeps only its latest entries once a newer one for the
+        // key arrives, so such a write carries that one key and nothing else (design §5).
+        if let Some(c) = ops.iter().filter_map(|op| self.schema.by_id(op.collection())).find(|c| c.latest())
+            && teisync_merge::kv_key(&ops).is_none()
+        {
+            return Err(StoreError::Invalid(format!(
+                "collection {} keeps only its latest entries: write one key of it per write, with no other ops",
+                c.name
+            )));
+        }
+        // The server can't read a private space, so it couldn't keep a restricted collection's records from members
+        // who may not see them (design §6.3.2).
+        if let Some(c) = ops.iter().filter_map(|op| self.schema.by_id(op.collection())).find(|c| c.restricted())
+            && grant_mode(&tx, space)? == Some(SpaceMode::Private)
+        {
+            return Err(StoreError::Invalid(format!(
+                "collection {} has visibility, which a private space can't enforce",
+                c.name
+            )));
         }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
         let (device_seq, applied): (i64, i64) = tx.row(
@@ -260,22 +435,28 @@ impl Store {
         if is_discarded(&cs) {
             // The server took its turn. If it had the change itself already (it was on its way when discarded), the
             // stream brings it here like another device's change: it isn't marked applied.
-            self.conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+            let tx = self.conn.transaction()?;
+            tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+            crate::left::synced_after_all(&tx, change, space)?;
+            tx.commit()?;
             return Ok(());
         }
-        if self.syncs_by_rules(space)? {
-            // In a space that syncs by rules, what this device wrote stays while a subscription selects it (or a
-            // window lists it); otherwise until the next stream status, or the window TTL if none comes.
-            let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
-            let mut st = self.conn.prepare_cached(
-                "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
-            )?;
-            let records = cs.ops.iter().filter(|op| op.series_chunk().is_none());
-            for (coll, rec) in records.filter_map(|op| op.record().map(|r| (op.collection(), r))) {
+        // In a space that syncs by rules, and for a restricted collection anywhere (design §6.3.2), what this device
+        // wrote stays while a subscription selects it (or a window lists it); otherwise until the next stream
+        // status, or the window TTL if none comes.
+        let by_rules = self.syncs_by_rules(space)?;
+        let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
+        let mut st = self.conn.prepare_cached(
+            "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+        )?;
+        let records = cs.ops.iter().filter(|op| op.series_chunk().is_none());
+        for (coll, rec) in records.filter_map(|op| op.record().map(|r| (op.collection(), r))) {
+            if by_rules || self.schema.restricted(coll) {
                 st.execute(params![space.as_bytes(), coll.0, rec.as_bytes(), now])?;
             }
         }
+        drop(st);
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 
@@ -301,6 +482,9 @@ impl Store {
         let tx = self.conn.transaction()?;
         let Some((space, mut cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        if is_discarded(&cs) {
+            crate::left::synced_after_all(&tx, change, space)?;
+        }
         let mut touched = std::mem::replace(&mut cs.ops, ops);
         let mut tags = ChangeTags::default();
         series::unwrite(&tx, space, &touched, &mut tags)?;
@@ -367,15 +551,6 @@ impl Store {
         Ok(Seq(v.unwrap_or(0) as u64))
     }
 
-    /// The stored cursor of `space` (opaque).
-    pub fn cursor(&self, space: SpaceId) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self
-            .conn
-            .row("SELECT cursor FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
-            .optional()?
-            .flatten())
-    }
-
     /// Erases everything this device holds for the account, keys included: every row of every table (records,
     /// outbox, "Couldn't sync", cursors, sealed key material, the device id) is deleted with SQLite's
     /// `secure_delete` on, so the freed pages are overwritten with zeros, the write-ahead log is truncated, and the
@@ -388,6 +563,8 @@ impl Store {
         let path = self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         self.conn.pragma_update(None, "secure_delete", true)?;
         let tx = self.conn.transaction()?;
+        // Search indexes first: their FTS5 shadow tables can't be emptied row by row.
+        crate::fts::drop_all(&tx)?;
         let tables: Vec<String> = {
             let mut st =
                 tx.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'")?;
@@ -416,19 +593,21 @@ impl Store {
         }
         Ok(())
     }
-
-    /// Stores the cursor of `space`.
-    pub fn set_cursor(&mut self, space: SpaceId, cursor: &[u8]) -> Result<(), StoreError> {
-        self.conn.exec(
-            "INSERT INTO _ts_space (space, cursor) VALUES (?1, ?2) ON CONFLICT(space) DO UPDATE SET cursor = ?2",
-            params![space.as_bytes(), cursor],
-        )?;
-        Ok(())
-    }
 }
 
-fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
+pub(crate) fn save_clock(conn: &Connection, clock: &HlcClock) -> Result<(), StoreError> {
     set_meta(conn, "hlc", &enc(&(clock.last().as_u64(), clock.offset_ms()))?)
+}
+
+/// A share link's id and its live record as the SDK encoded it ([`Store::live_shares`]).
+pub type LiveShareRecord = ([u8; 16], Vec<u8>);
+
+/// Where share links' live records are kept in `_ts_meta`: the prefix, then the id in hex.
+const LIVE_SHARE: &str = "share_live:";
+const LIVE_SHARE_END: &str = "share_live;";
+
+fn live_share_key(id: [u8; 16]) -> String {
+    format!("{LIVE_SHARE}{:032x}", u128::from_be_bytes(id))
 }
 
 pub(crate) fn meta(conn: &Connection, k: &str) -> Result<Option<Vec<u8>>, StoreError> {
@@ -462,26 +641,33 @@ pub(crate) fn unpend(
         if is_discarded(&cs) {
             return Ok(None);
         }
-        let empty = ChangeSet {
-            change_id: cs.change_id,
-            space_id: cs.space_id,
-            device_id: cs.device_id,
-            device_seq: cs.device_seq,
-            base_seq: cs.base_seq,
-            hlc: cs.hlc,
-            schema: cs.schema,
-            mutation: None,
-            ops: Vec::new(),
-        };
-        conn.exec("UPDATE _ts_outbox SET body = ?2 WHERE change_id = ?1", params![change.as_bytes(), enc(&empty)?])?;
+        conn.exec(
+            "UPDATE _ts_outbox SET body = ?2 WHERE change_id = ?1",
+            params![change.as_bytes(), enc(&emptied(&cs))?],
+        )?;
     } else {
         conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
     }
     let mut tags = rebuild(conn, schema, space, &cs.ops)?;
     series::unwrite(conn, space, &cs.ops, &mut tags)?;
-    // Undone here, so it leaves the records' history too.
-    conn.exec("DELETE FROM _ts_history WHERE change_id = ?1", [change.as_bytes()])?;
+    // It never happened, so it leaves the records' history too.
+    crate::history::forget_change(conn, change)?;
     Ok(Some((cs, tags)))
+}
+
+/// `cs` with nothing in it: it only keeps its turn in the device sequence (see [`is_discarded`]).
+pub(crate) fn emptied(cs: &ChangeSet) -> ChangeSet {
+    ChangeSet {
+        change_id: cs.change_id,
+        space_id: cs.space_id,
+        device_id: cs.device_id,
+        device_seq: cs.device_seq,
+        base_seq: cs.base_seq,
+        hlc: cs.hlc,
+        schema: cs.schema,
+        mutation: None,
+        ops: Vec::new(),
+    }
 }
 
 /// Whether an outbox change is one the person discarded: no ops and no mutation. A write never makes one (it
@@ -516,14 +702,14 @@ pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result
     Ok(())
 }
 
-fn apply_one(
+pub(crate) fn apply_one(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     seq: Seq,
     cs: &ChangeSet,
     advance: bool,
-    wall: u64,
+    now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     let seen: bool = conn
@@ -536,19 +722,41 @@ fn apply_one(
         }
         return Ok(tags);
     }
+    // Our own change, back from the stream before its ack. The server sends changes without the ops of restricted
+    // collections (design §6.3.2), so those come from the outbox copy, and only a subscription keeps their records
+    // (as after an ack).
+    let mine = outbox_get(conn, cs.change_id)?;
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    let hidden: Vec<Op> = mine
+        .map(|(_, m)| m.ops.into_iter().filter(|op| op.record().is_some() && schema.restricted(op.collection())))
+        .into_iter()
+        .flatten()
+        .filter(|op| !cs.ops.contains(op))
+        .collect();
+    if !hidden.is_empty() {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let mut st = conn.prepare_cached(
+            "INSERT INTO _ts_own (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (space, coll, id) DO UPDATE SET at_ms = excluded.at_ms",
+        )?;
+        for op in hidden.iter().filter(|op| op.series_chunk().is_none()) {
+            if let Some(rec) = op.record() {
+                st.execute(params![space.as_bytes(), op.collection().0, rec.as_bytes(), now])?;
+            }
+        }
+    }
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
     let mut before = crate::history::Before::default();
-    for op in &cs.ops {
+    for op in cs.ops.iter().chain(&hidden) {
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
             before.note(conn, schema, space, op)?;
             apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
         }
     }
-    // Our own changes went into history when written.
-    before.record(conn, schema, space, cs.change_id, stamp, wall)?;
+    // Our own changes went into the history when they were written.
+    before.record(conn, schema, space, cs.change_id, stamp, now_ms)?;
     mark_applied(conn, space, cs.change_id, seq, advance)?;
     Ok(tags)
 }
@@ -760,7 +968,7 @@ pub(crate) fn flush_visible(
         ),
         rusqlite::params_from_iter(vals),
     )?;
-    Ok(())
+    crate::authors::note_authors(conn, space, rec)
 }
 
 /// Rebuilds the visible state of every record and kv entry `ops` touch: base plus the remaining pending ops.
@@ -793,7 +1001,12 @@ pub(crate) fn rebuild_records(
     Ok(tags)
 }
 
-fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Result<ChangeTags, StoreError> {
+pub(crate) fn rebuild(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    ops: &[Op],
+) -> Result<ChangeTags, StoreError> {
     let mut recs: BTreeSet<(CollectionId, RecordId)> = BTreeSet::new();
     let mut keys: BTreeSet<(CollectionId, Vec<u8>)> = BTreeSet::new();
     for op in ops {
@@ -848,4 +1061,11 @@ fn rebuild(conn: &Connection, schema: &Schema, space: SpaceId, ops: &[Op]) -> Re
         tags.kv.insert((space, coll));
     }
     Ok(tags)
+}
+
+/// A space's mode from the last handshake's grants, if this device has one.
+fn grant_mode(conn: &Connection, space: SpaceId) -> Result<Option<SpaceMode>, StoreError> {
+    let mode: Option<i16> =
+        conn.row("SELECT mode FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0)).optional()?;
+    Ok(mode.and_then(SpaceMode::from_code))
 }

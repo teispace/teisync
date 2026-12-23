@@ -10,6 +10,7 @@ public typealias ErrorCode = Teisync_Client_V1_ErrorCode
 public typealias Row = Teisync_Client_V1_Row
 public typealias WriteOp = Teisync_Client_V1_WriteOp
 public typealias WriteReply = Teisync_Client_V1_WriteReply
+public typealias LeaveWithReply = Teisync_Client_V1_LeaveWithReply
 public typealias ChangesItem = Teisync_Client_V1_ChangesItem
 public typealias Value = Teisync_Sync_V1_ValueMsg
 public typealias MutationCall = Teisync_Client_V1_MutationCall
@@ -20,13 +21,26 @@ public typealias UploadState = Teisync_Client_V1_UploadState
 public typealias UploadPhase = Teisync_Client_V1_UploadPhase
 public typealias Role = Teisync_Client_V1_Role
 public typealias Member = Teisync_Client_V1_Member
+/// A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys.
+public typealias IdentityChange = Teisync_Client_V1_IdentityChange
 /// An account's card (`card`, to add it to a space) and its identity key (`identity`, to remove it).
 public typealias AccountCard = Teisync_Client_V1_AccountCardReply
 public typealias Ephemeral = Teisync_Client_V1_Ephemeral
 /// An ephemeral message (`message`), or `lagged`: the reader fell behind and messages were dropped.
 public typealias EphemeralItem = Teisync_Client_V1_EphemeralItem
+/// What the server did with one message of `sendEphemeralHTTP(_:)`: its `delivery`, `error` when refused, and
+/// `watchers` (with `hasWatchers`): how many other devices watch the channel.
+public typealias EphemeralPublished = Teisync_Client_V1_EphemeralPublished
+/// Sent, superseded by a newer message on the same channel, dropped over the channel's rate, or refused.
+public typealias EphemeralDelivery = Teisync_Client_V1_EphemeralDelivery
 public typealias SpaceGrant = Teisync_Client_V1_SpaceGrant
 public typealias SpaceMode = Teisync_Client_V1_SpaceMode
+/// How far a private space is on this device (`privateState(space:)`).
+public typealias PrivateState = Teisync_Client_V1_PrivateState
+/// What `exportSpace(_:to:)` wrote: `counts`, `files`, and `missingFiles` (blob ids it couldn't get).
+public typealias ExportSummary = Teisync_Client_V1_ExportSpaceReply
+/// What `importSpace(from:)` read: the new local `space`, `counts`, `files` and `missingFiles`.
+public typealias ImportSummary = Teisync_Client_V1_ImportSpaceReply
 public typealias SpaceStatus = Teisync_Client_V1_SpaceStatus
 public typealias Invitation = Teisync_Client_V1_Invitation
 /// An invite code an admin made: `code` to pass on, `id` to list or revoke it, `expiresMs`.
@@ -35,11 +49,66 @@ public typealias CreatedInvite = Teisync_Client_V1_CreateInviteReply
 public typealias OpenInvite = Teisync_Client_V1_OpenInvite
 /// What a redeemed invite code offers: `space`, `role`, `history`.
 public typealias RedeemedInvite = Teisync_Client_V1_RedeemInviteReply
+/// A share link just made: `url` to hand out (its fragment carries the secret), `id` to revoke it, `expiresMs`.
+public typealias CreatedShare = Teisync_Client_V1_CreateShareReply
+/// One of a space's live share links: `id`, `createdMs`, `expiresMs`, `maxOpens` (0: no cap), `opens`, `pin`,
+/// `locked`.
+public typealias ShareLinkInfo = Teisync_Client_V1_ShareLinkInfo
+/// What a share link shows: `contentType`, `title`, `body`.
+public typealias SharedContent = Teisync_Client_V1_ReadShareReply
+/// A share link this device seals live copies for: `id`, `space`, `channel`, `expiresMs`.
+public typealias LiveShare = Teisync_Client_V1_LiveShare
+/// How urgent a notification is: `.critical`, `.timeSensitive`, `.normal` or `.background`.
+public typealias NotifyClass = Teisync_Client_V1_NotifyClass
+/// One of the account's armed scheduled notifications: `name`, `space`, `dueMs`, `silenceMs` (0 for a set time),
+/// `createdMs`, `extendOn` (the channel whose messages extend it; empty for none).
+public typealias ScheduledNotify = Teisync_Client_V1_ScheduledNotify
+/// A support operator's request to act for this account (#191): `id`, `operator`, `reason`, `readOnly`, `status`,
+/// `createdMs`, `expiresMs`, `decidedMs`, `endsMs` and `usedMs` (0 when not yet), `device` (16 bytes).
+public typealias SupportRequest = Teisync_Client_V1_SupportRequest
+/// Where a support request stands: `.pending`, `.lapsed`, `.active`, `.ended`, `.denied` or `.revoked`.
+public typealias SupportStatus = Teisync_Client_V1_SupportStatus
+/// The push service a target is reached through: `.apns`, `.apnsSandbox`, `.fcm` or `.webpush`.
+public typealias PushPlatform = Teisync_Client_V1_PushPlatform
+/// What a push target shows: `.device` (the app's notifications) or `.liveActivity` (APNs only).
+public typealias PushKind = Teisync_Client_V1_PushKind
+/// One of this device's push targets: `id`, `platform`, `topic`, `kind`, `updatedMs` (never its token).
+public typealias PushTargetInfo = Teisync_Client_V1_PushTargetInfo
+/// A notification the server took: its `id` (every push of it carries it) and how many `recipients` it goes to.
+public typealias Notified = Teisync_Client_V1_NotifyReply
+/// A push, opened: `id` (the same on every retry), `notice`, `space`, `from` (as the server says), `notifyClass`,
+/// `collapseKey`, `createdMs`, `sender` (the identity the seal proves; empty when nothing was sealed), `epoch`,
+/// `payload` (opened, or as given outside a private space) and `disclosed`.
+public typealias PushNotice = Teisync_Client_V1_OpenPushReply
+
+/// When a scheduled notification fires.
+public enum FireWhen: Sendable, Equatable {
+    /// At this time (Unix milliseconds, at most 30 days ahead); one already past fires at once.
+    case at(UInt64)
+    /// Once the account's devices have been silent this many milliseconds (5 seconds to 7 days): arming and every
+    /// `extendScheduled(name:)` make it due that long from then.
+    case silence(UInt64)
+    /// As `.silence`, and the account's messages on `channel` (an ephemeral channel declared in the schema) in the
+    /// timer's space count as extends: what `send` or `sendEphemeralHTTP` sends there from any of its devices, such
+    /// as a rider's live location, so the app needn't send heartbeats too. Another account's messages don't count.
+    /// A message counts within a quarter of the silence (at most 30 s), so send at least every half of it.
+    case silenceOn(UInt64, channel: String)
+}
 public typealias LocalChange = Teisync_Client_V1_LocalChange
 public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
+/// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
+public typealias LeftSpace = Teisync_Client_V1_LeftSpace
+/// A record a search found: `space`, `id`, `score` (BM25, higher is better) and `snippet` when one was asked for
+/// (`hasSnippet`).
+public typealias SearchHit = Teisync_Client_V1_SearchHit
+/// How a search marks up each hit's excerpt: `open` and `close` around matched words, `ellipsis` where the text is
+/// cut, `tokens` the most words (0 takes 16, at most 64).
+public typealias SearchSnippet = Teisync_Client_V1_SearchSnippet
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
+/// An ask to this account as another account's recovery contact.
+public typealias RecoveryAsk = Teisync_Client_V1_RecoveryAsk
 /// One of this account's devices (`revokedMs` set once revoked).
 public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 /// A series read: the points of each chunk in the range (`parts`), and `more` when the limit cut it short.
@@ -53,17 +122,28 @@ public struct TeisyncError: Error, Sendable, CustomStringConvertible {
     public let code: ErrorCode
     /// For logs; not for people.
     public let message: String
+    /// How long the server asked to wait before trying again, in milliseconds, when it said (a rate-limited request's
+    /// refusal does); 0 otherwise.
+    public let retryAfterMs: UInt64
 
     public var description: String { "teisync \(code): \(message)" }
 
     init(_ e: Teisync_Client_V1_Error) {
         code = e.code
         message = e.message
+        retryAfterMs = e.retryAfterMs
     }
 
-    init(_ code: ErrorCode, _ message: String) {
+    init(_ code: ErrorCode, _ message: String, retryAfterMs: UInt64 = 0) {
         self.code = code
         self.message = message
+        self.retryAfterMs = retryAfterMs
+    }
+
+    /// The engine's encoded client.v1 `Error`, or an internal error when it doesn't decode.
+    init(encoded data: Data) {
+        self = (try? Teisync_Client_V1_Error(serializedBytes: data)).map(TeisyncError.init)
+            ?? TeisyncError(.internal, "undecodable error")
     }
 }
 
@@ -82,6 +162,30 @@ public struct FilesConfig: Sendable {
     public init(url: String? = nil, directory: String) {
         self.url = url
         self.directory = directory
+    }
+}
+
+/// One message of `sendEphemeralHTTP(_:)`: what to say on a `channel` the schema declares in `space`; `ttlMs` 0 uses
+/// the channel's own. `atMs` is when the app made it (Unix ms; 0: when sent): it orders the message, so a batch sent
+/// again after a failure keeps its place.
+public struct EphemeralMessage: Sendable {
+    /// The space (16 bytes).
+    public var space: Data
+    /// The channel, as declared in the schema.
+    public var channel: String
+    /// What to say.
+    public var value: Value
+    /// How long receivers keep it (ms); 0 for the channel's own.
+    public var ttlMs: UInt32
+    /// When the app made it (this device's clock, Unix ms); 0 for when it is sent.
+    public var atMs: UInt64
+
+    public init(space: Data, channel: String, _ value: Value, ttlMs: UInt32 = 0, atMs: UInt64 = 0) {
+        self.space = space
+        self.channel = channel
+        self.value = value
+        self.ttlMs = ttlMs
+        self.atMs = atMs
     }
 }
 
@@ -105,9 +209,7 @@ private let callCallback: TsyncCallback = { ctx, status, data, len in
     case TSYNC_STATUS_OK.rawValue:
         box.continuation.resume(returning: bytes(data, len))
     case TSYNC_STATUS_ERROR.rawValue:
-        let e = (try? Teisync_Client_V1_Error(serializedBytes: bytes(data, len)))
-            .map(TeisyncError.init) ?? TeisyncError(.internal, "undecodable error")
-        box.continuation.resume(throwing: e)
+        box.continuation.resume(throwing: TeisyncError(encoded: bytes(data, len)))
     default:
         box.continuation.resume(throwing: CancellationError())
     }
@@ -197,9 +299,7 @@ final class StreamState<Element: Sendable>: @unchecked Sendable {
         case TSYNC_STATUS_END.rawValue:
             end = .success(())
         case TSYNC_STATUS_ERROR.rawValue:
-            let e = (try? Teisync_Client_V1_Error(serializedBytes: data))
-                .map(TeisyncError.init) ?? TeisyncError(.internal, "undecodable error")
-            end = .failure(e)
+            end = .failure(TeisyncError(encoded: data))
         default:
             end = .failure(CancellationError())
         }
@@ -314,6 +414,11 @@ public final class TeisyncClient: @unchecked Sendable {
     /// local. `apiURL` is the server's base URL for its HTTP API (`https://sync.example.com`), needed by private
     /// spaces and, unless `files.url` is set, files. `files` turns files on. `accountRoot` (32 bytes) turns private
     /// spaces on: keep it in the Keychain and pass it at every open; the engine keeps it in memory only.
+    /// `storeKey` (32 bytes) encrypts the database file at rest, applied before any other statement; keep it in the
+    /// Keychain too. The codec comes from the SQLite the engine links (SQLCipher, or SQLite3 Multiple Ciphers in
+    /// SQLCipher v4 mode); the engine built from this package links plain SQLite for now. Without a codec, opening
+    /// throws `.unsupported` rather than write in the clear; a wrong key throws `.invalid`. Ignored when `path` is
+    /// nil.
     /// `windowTTL` (seconds) is how long a record from a window stays on the device after no window lists it; nil
     /// for the engine's default (7 days).
     public init(
@@ -326,7 +431,8 @@ public final class TeisyncClient: @unchecked Sendable {
         apiURL: String? = nil,
         files: FilesConfig? = nil,
         accountRoot: Data? = nil,
-        windowTTL: TimeInterval? = nil
+        windowTTL: TimeInterval? = nil,
+        storeKey: Data? = nil
     ) throws {
         guard tsync_v1_abi_version() == UInt32(TSYNC_ABI_VERSION) else {
             throw TeisyncError(.unsupported, "engine ABI \(tsync_v1_abi_version()), expected \(TSYNC_ABI_VERSION)")
@@ -346,6 +452,7 @@ public final class TeisyncClient: @unchecked Sendable {
             req.files = f
         }
         req.accountRoot = accountRoot ?? Data()
+        req.storeKey = storeKey ?? Data()
         if let windowTTL {
             guard windowTTL.isFinite, windowTTL >= 0 else {
                 throw TeisyncError(.invalid, "windowTTL must be a finite number of seconds, 0 or more")
@@ -539,6 +646,24 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.rows.map(\.values)
     }
 
+    /// Searches the records of table collection `collection` on this device for `text` in its `fts` fields (design
+    /// §14.2 B6): records holding every word, the last one as a prefix unless the text ends with a space, best first,
+    /// at most `limit` (0 takes 20, at most 1000). Case and diacritics don't matter, and FTS5 query syntax is taken
+    /// as words. `space` nil searches every space; `snippet` asks for an excerpt of each hit. Local: it never asks
+    /// the server, so it works offline and a search in a private space stays on the device.
+    public func search(
+        space: Data? = nil, collection: String, text: String, limit: UInt32 = 0, snippet: SearchSnippet? = nil
+    ) async throws -> [SearchHit] {
+        var req = Teisync_Client_V1_SearchRequest()
+        if let space { req.space = space }
+        req.collection = collection
+        req.text = text
+        req.limit = limit
+        if let snippet { req.snippet = snippet }
+        let reply: Teisync_Client_V1_SearchReply = try await call(.search, req)
+        return reply.hits
+    }
+
     /// Every live entry of a kv collection in a space, in key order.
     public func kvEntries(space: Data, collection: String) async throws -> [KvEntry] {
         var req = Teisync_Client_V1_KvEntriesRequest()
@@ -595,6 +720,23 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         req.data = data
         req.mode = mode
+        req.mediaType = mediaType
+        if let name { req.name = name }
+        let reply: Teisync_Client_V1_AttachReply = try await call(.attach, req)
+        return reply.value
+    }
+
+    /// Attaches a file for the blob field `collection`.`field`, like `attach(space:_:mode:mediaType:name:)`: stored
+    /// the way the field's `upload` says, and refused at once (`.tooLarge`, or `.invalid` for another type) past
+    /// the field's `max_bytes` or `types`. The upload names the field, so the server applies the same policy.
+    public func attach(
+        space: Data, _ data: Data, collection: String, field: String, mediaType: String, name: String? = nil
+    ) async throws -> Value {
+        var req = Teisync_Client_V1_AttachRequest()
+        req.space = space
+        req.data = data
+        req.collection = collection
+        req.field = field
         req.mediaType = mediaType
         if let name { req.name = name }
         let reply: Teisync_Client_V1_AttachReply = try await call(.attach, req)
@@ -731,6 +873,23 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.value
     }
 
+    /// Attaches the file at `path` for the blob field `collection`.`field`, like
+    /// `attach(space:_:collection:field:mediaType:name:)`, without reading it into memory; its size is checked
+    /// before anything is staged.
+    public func attach(
+        space: Data, path: String, collection: String, field: String, mediaType: String, name: String? = nil
+    ) async throws -> Value {
+        var req = Teisync_Client_V1_AttachPathRequest()
+        req.space = space
+        req.path = path
+        req.collection = collection
+        req.field = field
+        req.mediaType = mediaType
+        if let name { req.name = name }
+        let reply: Teisync_Client_V1_AttachReply = try await call(.attachPath, req)
+        return reply.value
+    }
+
     // MARK: Ephemeral channels
 
     /// Sends an ephemeral message on a channel the schema declares (presence, typing, live location) to the space's
@@ -743,6 +902,56 @@ public final class TeisyncClient: @unchecked Sendable {
         req.value = value
         req.ttlMs = ttlMs
         let _: Teisync_Client_V1_SendReply = try await call(.send, req)
+    }
+
+    /// Sends a batch of ephemeral messages over HTTP, for an app the system keeps in the background, where it can't
+    /// hold the connection open (live location from a phone in a pocket). Needs `apiURL` and a token bound to this
+    /// device (a server-issued session's). Messages in a private space are sealed here; one this device has no key
+    /// for yet is refused without being sent. Only the newest message per space and channel goes (the others are
+    /// `.superseded`) and counts against the channel's rate. Answers one result per message, in order; throws when the
+    /// request as a whole failed (the network, the token), so the batch can be sent again.
+    public func sendEphemeralHTTP(_ messages: [EphemeralMessage]) async throws -> [EphemeralPublished] {
+        var req = Teisync_Client_V1_SendEphemeralHttpRequest()
+        req.messages = messages.map { m in
+            var out = Teisync_Client_V1_SendRequest()
+            out.space = m.space
+            out.channel = m.channel
+            out.value = m.value
+            out.ttlMs = m.ttlMs
+            out.atMs = m.atMs
+            return out
+        }
+        let reply: Teisync_Client_V1_SendEphemeralHttpReply = try await call(.sendEphemeralHTTP, req)
+        return reply.results
+    }
+
+    /// Watches an ephemeral channel while it is on screen (a map that is open): the devices sending on it learn
+    /// someone watches, through `watchers(space:channel:)` on theirs, and can send more often. Told to the server now
+    /// and on every connection. Each call is ended by one `unwatch(space:channel:)`; the last one stops watching.
+    public func watch(space: Data, channel: String) async throws {
+        var req = Teisync_Client_V1_WatchRequest()
+        req.space = space
+        req.channel = channel
+        let _: Teisync_Client_V1_WatchReply = try await call(.watch, req)
+    }
+
+    /// Ends one `watch(space:channel:)` of the channel.
+    public func unwatch(space: Data, channel: String) async throws {
+        var req = Teisync_Client_V1_UnwatchRequest()
+        req.space = space
+        req.channel = channel
+        let _: Teisync_Client_V1_UnwatchReply = try await call(.unwatch, req)
+    }
+
+    /// How many other devices watch `channel` in `space`, as the server last told this device after it sent there (on
+    /// the connection, or in `sendEphemeralHTTP(_:)`'s answers); nil before that. On the connection a change arrives
+    /// within a few seconds. Lets a phone send its location less often while nobody looks.
+    public func watchers(space: Data, channel: String) async throws -> UInt32? {
+        var req = Teisync_Client_V1_WatchersRequest()
+        req.space = space
+        req.channel = channel
+        let reply: Teisync_Client_V1_WatchersReply = try await call(.watchers, req)
+        return reply.hasWatchers ? reply.watchers : nil
     }
 
     /// Who is present in `space` on `channel` now: each device's latest message that hasn't expired, newest first.
@@ -875,6 +1084,121 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.keys
     }
 
+    // MARK: Recovery contacts
+
+    /// Splits this account's root key among recovery contacts: the `cards` of 2 to 8 accounts the user trusts
+    /// (`accountCard(of:)`), any `threshold` of whom (at least 2) give the key back to a new device of this account
+    /// when every device and the recovery code are lost; fewer learn nothing. Replaces the contacts saved before.
+    public func saveRecoveryContacts(cards: [Data], threshold: UInt32) async throws {
+        var req = Teisync_Client_V1_SaveRecoveryContactsRequest()
+        req.cards = cards
+        req.threshold = threshold
+        let _: Teisync_Client_V1_SaveRecoveryContactsReply = try await call(.saveRecoveryContacts, req)
+    }
+
+    /// This account's recovery contacts as saved: how many give the key back, and the contacts' identity keys; nil
+    /// when it keeps none.
+    public func recoveryContacts() async throws -> (threshold: UInt32, contacts: [Data], createdMs: UInt64)? {
+        let reply: Teisync_Client_V1_RecoveryContactsReply =
+            try await call(.recoveryContacts, Teisync_Client_V1_RecoveryContactsRequest())
+        return reply.present ? (reply.threshold, reply.contacts, reply.createdMs) : nil
+    }
+
+    /// Forgets this account's recovery contacts; false when it kept none.
+    @discardableResult
+    public func deleteRecoveryContacts() async throws -> Bool {
+        let reply: Teisync_Client_V1_DeleteRecoveryContactsReply =
+            try await call(.deleteRecoveryContacts, Teisync_Client_V1_DeleteRecoveryContactsRequest())
+        return reply.existed
+    }
+
+    /// The open asks to this account as another account's recovery contact.
+    public func recoveryAsks() async throws -> [RecoveryAsk] {
+        let reply: Teisync_Client_V1_RecoveryAsksReply =
+            try await call(.recoveryAsks, Teisync_Client_V1_RecoveryAsksRequest())
+        return reply.asks
+    }
+
+    /// Begins answering an ask, waits for the asking device and returns the code to compare. Approve
+    /// (`recoveryAskApprove(id:)`) only when the account's owner, on a call with this user (never through the app),
+    /// reads the same digits; otherwise `recoveryAskDeny(id:)`.
+    public func recoveryAskBegin(id: String) async throws -> (id: String, code: String, owner: Data) {
+        var req = Teisync_Client_V1_RecoveryAskBeginRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_RecoveryAskBeginReply = try await call(.recoveryAskBegin, req)
+        return (reply.id, reply.code, reply.ownerIdentity)
+    }
+
+    /// Hands this account's share to the asking device, sealed to it and signed by this account.
+    public func recoveryAskApprove(id: String) async throws {
+        var req = Teisync_Client_V1_RecoveryAskApproveRequest()
+        req.id = id
+        let _: Teisync_Client_V1_RecoveryAskApproveReply = try await call(.recoveryAskApprove, req)
+    }
+
+    /// Turns an ask down: it ends, and the asking device gets nothing from this account.
+    public func recoveryAskDeny(id: String) async throws {
+        var req = Teisync_Client_V1_RecoveryAskDenyRequest()
+        req.id = id
+        let _: Teisync_Client_V1_RecoveryAskDenyReply = try await call(.recoveryAskDeny, req)
+    }
+
+    /// Starts getting the account `token` signs in as back from its recovery contacts, on a new device with no key.
+    /// Returns the recovery's session, how many contacts must answer, and the contacts' identity keys. Then, for each
+    /// contact the user calls: `contactRecoveryAsk`, `contactRecoveryCode` (read the digits to the contact),
+    /// `contactRecoveryCollect`; then `contactRecoveryFinish`. Throws `.notFound` when the account keeps none.
+    public func contactRecoveryStart(token: String, url: String? = nil) async throws -> (session: String, threshold: UInt32, contacts: [Data]) {
+        var req = Teisync_Client_V1_ContactRecoveryStartRequest()
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_ContactRecoveryStartReply = try await call(.contactRecoveryStart, req)
+        return (reply.session, reply.threshold, reply.contacts)
+    }
+
+    /// Asks one contact (its identity key) for its share; returns the ask's id.
+    public func contactRecoveryAsk(session: String, contact: Data) async throws -> String {
+        var req = Teisync_Client_V1_ContactRecoveryAskRequest()
+        req.session = session
+        req.contact = contact
+        let reply: Teisync_Client_V1_ContactRecoveryAskReply = try await call(.contactRecoveryAsk, req)
+        return reply.id
+    }
+
+    /// Waits for the contact to begin answering; returns the six digits to read to it.
+    public func contactRecoveryCode(session: String, id: String) async throws -> String {
+        var req = Teisync_Client_V1_ContactRecoveryCodeRequest()
+        req.session = session
+        req.id = id
+        let reply: Teisync_Client_V1_ContactRecoveryCodeReply = try await call(.contactRecoveryCode, req)
+        return reply.code
+    }
+
+    /// Waits for the contact's approval and keeps its share; returns how many shares this device holds.
+    @discardableResult
+    public func contactRecoveryCollect(session: String, id: String) async throws -> UInt32 {
+        var req = Teisync_Client_V1_ContactRecoveryCollectRequest()
+        req.session = session
+        req.id = id
+        let reply: Teisync_Client_V1_ContactRecoveryCollectReply = try await call(.contactRecoveryCollect, req)
+        return reply.collected
+    }
+
+    /// The account root key (32 bytes), rebuilt from the shares collected: keep it in the Keychain, open the client
+    /// again with it, and save a new recovery code.
+    public func contactRecoveryFinish(session: String) async throws -> Data {
+        var req = Teisync_Client_V1_ContactRecoveryFinishRequest()
+        req.session = session
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.contactRecoveryFinish, req)
+        return reply.accountRoot
+    }
+
+    /// Ends the asks still open and forgets the recovery.
+    public func contactRecoveryCancel(session: String) async throws {
+        var req = Teisync_Client_V1_ContactRecoveryCancelRequest()
+        req.session = session
+        let _: Teisync_Client_V1_ContactRecoveryCancelReply = try await call(.contactRecoveryCancel, req)
+    }
+
     // MARK: Devices
 
     /// Asks, on a new device, to link it to the account `token` signs in as, from a device that already holds the
@@ -960,6 +1284,42 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_RevokeDeviceReply = try await call(.revokeDevice, req)
     }
 
+    /// Locks everything (design §7.3): moves this account to a new root key, so a lost device that kept the old one
+    /// can't act as the account or read anything written from now on. The devices in `keep` (as `devices()` lists
+    /// them) get the new key and take it with `adoptAccountChange()`; every other device is removed, and every
+    /// recovery envelope and passkey wrap deleted. This device is always kept. Returns the new account root key
+    /// (32 bytes): keep it in the Keychain and open the client again with it; this client stops. Save a new recovery
+    /// code afterwards.
+    public func rotateAccount(keep: [Data]) async throws -> Data {
+        var req = Teisync_Client_V1_RotateAccountRequest()
+        req.keep = keep
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.rotateAccount, req)
+        return reply.accountRoot
+    }
+
+    /// Starts the account `token` signs in as fresh when every device and the recovery code are lost: a new root
+    /// key, and the server at `url` (nil for `apiURL`) re-pins the account to it on the sign-in alone. Every device
+    /// is removed and every recovery envelope and passkey wrap deleted; members of its private spaces see an
+    /// unsigned `IdentityChange`, and an admin re-adds the new card. Ask the identity provider for a step-up first.
+    /// Returns the new account root key (32 bytes): keep it in the Keychain, open the client with it and save a new
+    /// recovery code. Throws `.notFound` when the account has no keys yet.
+    public func resetAccount(token: String, url: String? = nil) async throws -> Data {
+        var req = Teisync_Client_V1_ResetAccountRequest()
+        req.token = token
+        req.url = url ?? ""
+        let reply: Teisync_Client_V1_RecoverReply = try await call(.resetAccount, req)
+        return reply.accountRoot
+    }
+
+    /// Takes the account's new root key after another of its devices locked everything and kept this one: nil when
+    /// there is nothing to take. When it returns a key, keep it in the Keychain and open the client again with it;
+    /// this client stops. Call it when the app starts.
+    public func adoptAccountChange() async throws -> Data? {
+        let reply: Teisync_Client_V1_AdoptAccountChangeReply =
+            try await call(.adoptAccountChange, Teisync_Client_V1_AdoptAccountChangeRequest())
+        return reply.accountRoot.isEmpty ? nil : reply.accountRoot
+    }
+
     // MARK: Private spaces
 
     /// An account's card: this account's own when `account` is nil, else the one the server holds for `account`
@@ -976,6 +1336,15 @@ public final class TeisyncClient: @unchecked Sendable {
         req.space = space
         let reply: Teisync_Client_V1_MembersReply = try await call(.members, req)
         return reply.members
+    }
+
+    /// The identity changes in `space` (a member locked everything and moved to a new root key), oldest first, from
+    /// its membership log on this device. Show them as a key-change notice: the same account, with new keys.
+    public func identityChanges(space: Data) async throws -> [IdentityChange] {
+        var req = Teisync_Client_V1_IdentityChangesRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_IdentityChangesReply = try await call(.identityChanges, req)
+        return reply.changes
     }
 
     /// Whether this device holds a key for `space` (it can read and write it).
@@ -1067,6 +1436,49 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_StartPrivateSpaceReply = try await call(.startPrivateSpace, req)
     }
 
+    /// Opens a space the server already created private, such as the personal space of a server with
+    /// `[personal_space] mode = "private"`, or a private space the app's backend created with this account as admin.
+    /// Local and offline: call it before the first write, even before the first connection. Writes wait on this device
+    /// and are sealed once the space's first key exists, never sent plain; the engine starts the key log once a
+    /// handshake lists the space as private with this account as admin, and resumes after a restart. Calling it again
+    /// changes nothing. A space's mode is fixed: throws `.invalid` when the last handshake listed the space as
+    /// readable. Follow it with `privateState(space:)`.
+    public func openPrivateSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_OpenPrivateSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_OpenPrivateSpaceReply = try await call(.openPrivateSpace, req)
+    }
+
+    /// How far `space` is on this device as a private space: not opened, waiting for its first key, private, or failed
+    /// (the server keeps it readable; this account isn't its admin and no key log exists). Local; poll it while the UI
+    /// shows it.
+    public func privateState(space: Data) async throws -> PrivateState {
+        var req = Teisync_Client_V1_PrivateStateRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_PrivateStateReply = try await call(.privateState, req)
+        return reply.state
+    }
+
+    /// Exports `space` to a zip at `path` for the person whose data it is: every record, append chunk, kv entry and
+    /// series chunk this device holds, decrypted, as JSON lines named by the schema, each file's bytes, and a manifest
+    /// (`export.json`). Files this device doesn't have are downloaded; one it can't get is listed in `missingFiles`
+    /// rather than failing the export. `path` appears only once complete.
+    public func exportSpace(_ space: Data, to path: String) async throws -> ExportSummary {
+        var req = Teisync_Client_V1_ExportSpaceRequest()
+        req.space = space
+        req.path = path
+        return try await call(.exportSpace, req)
+    }
+
+    /// Imports a zip made by `exportSpace(_:to:)` (on this device or another, or by a server) into a new local space
+    /// of its kind: records keep their ids, files are attached in the new space and stay on this device. Lines,
+    /// collections and fields this schema doesn't have are skipped and counted. Local; on failure nothing is kept.
+    public func importSpace(from path: String) async throws -> ImportSummary {
+        var req = Teisync_Client_V1_ImportSpaceRequest()
+        req.path = path
+        return try await call(.importSpace, req)
+    }
+
     /// Adds the account of `card` to `space` with `role` and gives it every key this device holds for the space.
     /// Only an admin can. Fails with `.conflict` when another admin changed the members first.
     public func addMember(space: Data, card: Data, role: Role) async throws {
@@ -1147,14 +1559,64 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DeclineReply = try await call(.decline, req)
     }
 
-    /// Leaves the private space `space`. This account stops receiving it at once and keeps what it could already
-    /// read; a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The
+    /// Leaves the private space `space`. This account stops receiving it at once, and its devices drop the space
+    /// (`leftSpaces()`); a remaining member's device starts a new key epoch on its own, so it reads nothing written after. The
     /// space keeps an admin: its last admin hands the role over first (`setRole`), and its last member deletes it
     /// instead (`deletePrivateSpace`). Fails with `.conflict` when the members changed first. Needs the network.
     public func leave(space: Data) async throws {
         var req = Teisync_Client_V1_LeaveRequest()
         req.space = space
         let _: Teisync_Client_V1_LeaveReply = try await call(.leave, req)
+    }
+
+    /// Leaves `from` with the records this account created there (#156): each moves to `to` with the same id and its
+    /// values as merged (other members' edits included), leaving a tombstone in `from` that names `to`, at most 200
+    /// records per change. Records others created stay, and so do key-value entries and series chunks; only records
+    /// this device holds move. The copies in `to` go first and the server takes them (it waits up to `timeout`
+    /// seconds in all; sync must be on) before `from` lets go; a refused copy (`refused`) stops it there. It leaves
+    /// `from` when it is private and nothing was refused. Files of moved records stay held by `from` alone. A readable or server space's membership is the
+    /// app's backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
+    /// it moves nothing twice. Throws `.invalid` before the account is known (the first connection, or `accountRoot`
+    /// for a private space) or when `from` and `to` are the same.
+    public func leaveWith(from: Data, to: Data, timeout: TimeInterval = 30) async throws -> LeaveWithReply {
+        guard timeout.isFinite, timeout >= 0 else { throw TeisyncError(.invalid, "timeout must be a finite number of seconds, 0 or more") }
+        var req = Teisync_Client_V1_LeaveWithRequest()
+        req.from = from
+        req.to = to
+        // Past 10^15 seconds it waits as long as it takes.
+        req.timeoutMs = UInt64(min(timeout, 1e15) * 1000)
+        return try await call(.leaveWith, req)
+    }
+
+    /// Asks to join the readable or server space `space` (a club, a team): the app's backend decides, and the space
+    /// syncs once the membership is active. True when the request is stored, false when this account is in the space
+    /// already. Throws `.forbidden` for an account the space banned, `.invalid` for a private space. Needs `apiUrl` and
+    /// the network.
+    public func askToJoin(_ space: Data) async throws -> Bool {
+        var req = Teisync_Client_V1_AskToJoinRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_AskToJoinReply = try await call(.askToJoin, req)
+        return reply.requested
+    }
+
+    /// Puts the private space `space` under `parent`, another private space: the parent's members become members of it,
+    /// with their role there, and read all of it. Whoever joins the parent later opens every space under it too (a
+    /// family and its bikes). Only an admin of `space` who may write in `parent` can; a parent can't have a parent
+    /// itself. Fails with `.conflict` when the members changed first. Needs the network.
+    public func attachSpace(_ space: Data, to parent: Data) async throws {
+        var req = Teisync_Client_V1_AttachSpaceRequest()
+        req.space = space
+        req.parent = parent
+        let _: Teisync_Client_V1_AttachSpaceReply = try await call(.attachSpace, req)
+    }
+
+    /// Takes the private space `space` out of its parent and starts a new key epoch (a bike is sold): the parent's
+    /// members stop receiving it at once and read nothing written after. The space's own members stay. Only an admin
+    /// of the space can. Needs the network.
+    public func detachSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_DetachSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_DetachSpaceReply = try await call(.detachSpace, req)
     }
 
     /// Gives a member (by identity key) a new role: hands the admin role over, or makes a writer a reader. Only an
@@ -1216,6 +1678,317 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_RevokeInviteReply = try await call(.revokeInvite, req)
     }
 
+    /// Makes a share link for `space` (#173): `body` (of media type `contentType`, shown under `title`) sealed
+    /// under a new random secret that only the returned URL's fragment carries. Anyone holding the URL opens it in
+    /// a browser without an account, for `ttlMs` (a minute to 30 days; a day by default), at most `maxOpens` times
+    /// (0: no cap), and with `pin` when one is given (4 to 64 characters; hand it out apart from the link). The
+    /// server never sees the secret or the content. With `liveChannel`, the link's holders also follow that
+    /// ephemeral channel of the space live while the link lasts (a rider's location): this device seals a copy of
+    /// each message it sends there for them. Admins only. Needs the network.
+    public func createShare(
+        space: Data, contentType: String, title: String, body: Data, ttlMs: UInt64 = 24 * 3600 * 1000,
+        maxOpens: UInt32 = 0, pin: String = "", liveChannel: String = ""
+    ) async throws -> CreatedShare {
+        var req = Teisync_Client_V1_CreateShareRequest()
+        req.space = space
+        req.contentType = contentType
+        req.title = title
+        req.body = body
+        req.ttlMs = ttlMs
+        req.maxOpens = maxOpens
+        req.pin = pin
+        req.liveChannel = liveChannel
+        return try await call(.createShare, req)
+    }
+
+    /// Seals copies of what this device sends on `channel` in `space` for a share link's holders, from now on until
+    /// the link lapses: for a link another device made (a group's spectator link that every rider's phone feeds),
+    /// handed over by the app with the channel it follows. Fails with `.notFound` when the link doesn't stand or has
+    /// no live part. Needs the network.
+    public func addLiveShare(space: Data, channel: String, url: String) async throws -> LiveShare {
+        var req = Teisync_Client_V1_AddLiveShareRequest()
+        req.space = space
+        req.channel = channel
+        req.url = url
+        let reply: Teisync_Client_V1_AddLiveShareReply = try await call(.addLiveShare, req)
+        return reply.share
+    }
+
+    /// The share links this device seals live copies for, without their secrets. Local.
+    public func liveShares() async throws -> [LiveShare] {
+        let reply: Teisync_Client_V1_LiveSharesReply = try await call(.liveShares, Teisync_Client_V1_LiveSharesRequest())
+        return reply.shares
+    }
+
+    /// Stops sealing live copies for share link `id` on this device (the link stays); `false` when it didn't.
+    /// Local.
+    @discardableResult
+    public func dropLiveShare(id: Data) async throws -> Bool {
+        var req = Teisync_Client_V1_DropLiveShareRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_DropLiveShareReply = try await call(.dropLiveShare, req)
+        return reply.dropped
+    }
+
+    /// The live share links of `space`, oldest first (admins only). Needs the network.
+    public func shares(space: Data) async throws -> [ShareLinkInfo] {
+        var req = Teisync_Client_V1_SharesRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_SharesReply = try await call(.shares, req)
+        return reply.shares
+    }
+
+    /// Revokes a share link by its id: its next open fails (admins only). Needs the network.
+    public func revokeShare(space: Data, id: Data) async throws {
+        var req = Teisync_Client_V1_RevokeShareRequest()
+        req.space = space
+        req.id = id
+        let _: Teisync_Client_V1_RevokeShareReply = try await call(.revokeShare, req)
+    }
+
+    /// Opens a share link from its `url`, with its `pin` when it has one, and counts one open, as the browser
+    /// reader does. Needs no account. Fails with `.notFound` when it can't be opened (lapsed, spent, revoked or
+    /// locked), `.unauthorized` when it needs a PIN and `.forbidden` for a wrong one (counted). Needs the network.
+    public func readShare(url: String, pin: String = "") async throws -> SharedContent {
+        var req = Teisync_Client_V1_ReadShareRequest()
+        req.url = url
+        req.pin = pin
+        return try await call(.readShare, req)
+    }
+
+    // MARK: Scheduled notifications
+
+    /// Arms, or re-arms, the account's scheduled notification `name` (1 to 64 letters, digits, `-`, `_` or `.`)
+    /// for the members of `space` (`to`: these account ids instead, 16 bytes each): the server sends it at a set time,
+    /// or once the account's devices stop calling `extendScheduled(name:)` (a dead-man's switch), even when this
+    /// device has died. Arming the same name again replaces it. In a private space `payload` is sealed here for the
+    /// space's members with `label`, `context` and `signLabel`, as `sealForSpace` seals, and the recipients open it
+    /// with `openSealed`; in any other space it goes as given. `disclosed` holds plaintext fields the push itself
+    /// shows (text, numbers or booleans). Returns when it is due (Unix milliseconds). Throws `.notFound` while this
+    /// device holds no key for a private space or doesn't know the space yet, `.conflict` past 16 armed per account
+    /// and `.unsupported` when the server sends no notifications. Needs `apiURL`.
+    public func scheduleNotify(
+        name: String, space: Data, when fire: FireWhen, to: [Data] = [], notifyClass: NotifyClass = .normal,
+        collapseKey: String = "", payload: Data = Data(), label: String = "", context: Data = Data(),
+        disclosed: [String: Value] = [:], signLabel: String = ""
+    ) async throws -> UInt64 {
+        var req = Teisync_Client_V1_ScheduleNotifyRequest()
+        req.name = name
+        req.space = space
+        req.to = to
+        req.notifyClass = notifyClass
+        req.collapseKey = collapseKey
+        req.payload = payload
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.disclosed = disclosed
+        switch fire {
+        case .at(let ms): req.fireAtMs = ms
+        case .silence(let ms): req.silenceMs = ms
+        case .silenceOn(let ms, let channel):
+            // An empty channel would arm a plain silence timer that the messages never extend.
+            guard !channel.isEmpty else { throw TeisyncError(.invalid, "silenceOn needs a channel") }
+            req.silenceMs = ms
+            req.extendOn = channel
+        }
+        let reply: Teisync_Client_V1_ScheduleNotifyReply = try await call(.scheduleNotify, req)
+        return reply.dueMs
+    }
+
+    /// The heartbeat of the account's scheduled notification `name`: a silence timer becomes due its silence from
+    /// now, or either kind moves to `fireAtMs` when given (a set time needs one). Returns when it is due. Throws
+    /// `.notFound` once it fired or was cancelled. Needs `apiURL`.
+    public func extendScheduled(name: String, fireAtMs: UInt64? = nil) async throws -> UInt64 {
+        var req = Teisync_Client_V1_ExtendScheduledRequest()
+        req.name = name
+        req.fireAtMs = fireAtMs ?? 0
+        let reply: Teisync_Client_V1_ExtendScheduledReply = try await call(.extendScheduled, req)
+        return reply.dueMs
+    }
+
+    /// Cancels the account's scheduled notification `name`, so it never goes out. Returns whether it was still armed
+    /// (`false`: it already fired, or was cancelled). Needs `apiURL`.
+    @discardableResult
+    public func cancelScheduled(name: String) async throws -> Bool {
+        var req = Teisync_Client_V1_CancelScheduledRequest()
+        req.name = name
+        let reply: Teisync_Client_V1_CancelScheduledReply = try await call(.cancelScheduled, req)
+        return reply.cancelled
+    }
+
+    /// The account's armed scheduled notifications, whichever of its devices armed them, without what they send.
+    /// Needs `apiURL`.
+    public func scheduled() async throws -> [ScheduledNotify] {
+        let reply: Teisync_Client_V1_ScheduledReply = try await call(.scheduled, Teisync_Client_V1_ScheduledRequest())
+        return reply.scheduled
+    }
+
+    // MARK: Support access
+
+    /// Support operators' requests to act for this account (#191), newest first: pending ones to decide, and past
+    /// ones with when their access was last used. Needs `apiURL` and the person's own sign-in.
+    public func supportRequests() async throws -> [SupportRequest] {
+        let reply: Teisync_Client_V1_SupportRequestsReply =
+            try await call(.supportRequests, Teisync_Client_V1_SupportRequestsRequest())
+        return reply.requests
+    }
+
+    /// Approves a pending support request: its operator may act for this account, read-only unless it said
+    /// otherwise, until `endsMs`. Show the user who asks, why and for how long first. Needs `apiURL`.
+    public func approveSupport(id: String) async throws {
+        var req = Teisync_Client_V1_ApproveSupportRequest()
+        req.id = id
+        let _: Teisync_Client_V1_ApproveSupportReply = try await call(.approveSupport, req)
+    }
+
+    /// Turns a pending support request down. Needs `apiURL`.
+    public func denySupport(id: String) async throws {
+        var req = Teisync_Client_V1_DenySupportRequest()
+        req.id = id
+        let _: Teisync_Client_V1_DenySupportReply = try await call(.denySupport, req)
+    }
+
+    /// Ends a pending or active support request: its access is refused at once. Needs `apiURL`.
+    public func revokeSupport(id: String) async throws {
+        var req = Teisync_Client_V1_RevokeSupportRequest()
+        req.id = id
+        let _: Teisync_Client_V1_RevokeSupportReply = try await call(.revokeSupport, req)
+    }
+
+    // MARK: Push notifications
+
+    /// Registers where notifications reach this device, or updates it: the push target `id` (1 to 64 letters,
+    /// digits, `-`, `_` or `.`, such as `apns`), set again with the same id whenever the platform hands the app a new
+    /// token. `token` is the APNs device token as hex, the FCM registration token, or a Web Push subscription as JSON;
+    /// `topic` is the app's bundle id, for APNs only. At most 8 per device (`.conflict` past that). Needs `apiURL`.
+    public func setPushTarget(
+        id: String, platform: PushPlatform, token: String, topic: String = "", kind: PushKind = .device
+    ) async throws {
+        var req = Teisync_Client_V1_SetPushTargetRequest()
+        req.id = id
+        req.platform = platform
+        req.token = token
+        req.topic = topic
+        req.kind = kind
+        let _: Teisync_Client_V1_SetPushTargetReply = try await call(.setPushTarget, req)
+    }
+
+    /// Registers this device's APNs token (`deviceToken` from `didRegisterForRemoteNotificationsWithDeviceToken`)
+    /// as push target `id`. `sandbox` for development builds; `topic` is the app's bundle id. Needs `apiURL`.
+    public func setAPNsTarget(
+        id: String = "apns", deviceToken: Data, topic: String, sandbox: Bool = false, kind: PushKind = .device
+    ) async throws {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        try await setPushTarget(
+            id: id, platform: sandbox ? .apnsSandbox : .apns, token: hex, topic: topic, kind: kind
+        )
+    }
+
+    /// Removes this device's push target `id`. Returns whether it was there. Needs `apiURL`.
+    @discardableResult
+    public func removePushTarget(id: String) async throws -> Bool {
+        var req = Teisync_Client_V1_RemovePushTargetRequest()
+        req.id = id
+        let reply: Teisync_Client_V1_RemovePushTargetReply = try await call(.removePushTarget, req)
+        return reply.removed
+    }
+
+    /// This device's push targets, without their tokens. Needs `apiURL`.
+    public func pushTargets() async throws -> [PushTargetInfo] {
+        let reply: Teisync_Client_V1_PushTargetsReply =
+            try await call(.pushTargets, Teisync_Client_V1_PushTargetsRequest())
+        return reply.targets
+    }
+
+    /// Notifies members of `space` now (`to`: these account ids instead, 16 bytes each): the server pushes it to every
+    /// push target of each recipient's devices. In a private space `payload` is sealed here for the space's members
+    /// with `label`, `context` and `signLabel`, as `sealForSpace` seals; in any other space it goes as given.
+    /// `disclosed` holds plaintext fields the push itself shows (a `title`, a Live Activity's state). Throws
+    /// `.notFound` while this device holds no key for a private space or doesn't know the space, `.forbidden` when
+    /// this account or a recipient isn't an active member, `.retry` over the account's notify rate and
+    /// `.unsupported` when the server sends no notifications. Needs `apiURL`.
+    @discardableResult
+    public func notify(
+        space: Data, to: [Data] = [], notifyClass: NotifyClass = .normal, collapseKey: String = "",
+        payload: Data = Data(), label: String = "", context: Data = Data(), disclosed: [String: Value] = [:],
+        signLabel: String = ""
+    ) async throws -> Notified {
+        var req = Teisync_Client_V1_NotifyRequest()
+        req.space = space
+        req.to = to
+        req.notifyClass = notifyClass
+        req.collapseKey = collapseKey
+        req.payload = payload
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        req.disclosed = disclosed
+        return try await call(.notify, req)
+    }
+
+    /// What the app's notification service extension needs to open pushes for `spaces` with
+    /// `TeisyncClient.openPush(bundle:push:label:context:signLabel:)`, without the app's database: the notice keys of
+    /// each private space's newest `maxEpochs` epochs and the identities allowed to send there, and nothing else of
+    /// the spaces. Store it in a keychain group the app and the extension share (after first unlock), make it again
+    /// whenever the client syncs (keys and members change), and delete it at sign-out. Local.
+    public func noticeBundle(spaces: [Data], maxEpochs: UInt32 = 2) async throws -> Data {
+        var req = Teisync_Client_V1_NoticeBundleRequest()
+        req.spaces = spaces
+        req.maxEpochs = maxEpochs
+        let reply: Teisync_Client_V1_NoticeBundleReply = try await call(.noticeBundle, req)
+        return reply.bundle
+    }
+
+    /// Opens a push that arrived for this account with this device's keys: `push` is the notification's `userInfo`
+    /// as JSON (`TeisyncClient.pushJSON(_:)`), and `label`, `context` and `signLabel` the sender's. Local. Throws
+    /// `.invalid` when it isn't a teisync push, `.notFound` without the key it needs, `.forbidden` when the sender
+    /// isn't a member and `.corrupt` when it doesn't open.
+    public func openPush(
+        _ push: Data, label: String, context: Data = Data(), signLabel: String = ""
+    ) async throws -> PushNotice {
+        try await call(.openPush, Self.openPushRequest(bundle: Data(), push: push, label, context, signLabel))
+    }
+
+    /// Opens a push in a notification service extension, with a bundle the app exported (`noticeBundle(spaces:)`)
+    /// and without the app's database: it runs on a throwaway in-memory engine with no file, no account and no
+    /// network. `push` is the notification's `userInfo` as JSON (`pushJSON(_:)`). Throws as `openPush(_:label:)`;
+    /// `.notFound` means the bundle is older than the push (show the placeholder; the app exports again when it next
+    /// syncs).
+    public static func openPush(
+        bundle: Data, push: Data, label: String, context: Data = Data(), signLabel: String = ""
+    ) async throws -> PushNotice {
+        guard !bundle.isEmpty else { throw TeisyncError(.invalid, "an extension opens pushes with a bundle") }
+        let scratch = try TeisyncClient(schema: "version = 1")
+        defer { scratch.close() }
+        return try await scratch.call(.openPush, openPushRequest(bundle: bundle, push: push, label, context, signLabel))
+    }
+
+    /// A notification's `userInfo` as JSON, for `openPush`.
+    public static func pushJSON(_ userInfo: [AnyHashable: Any]) throws -> Data {
+        var object: [String: Any] = [:]
+        for (key, value) in userInfo {
+            guard let key = key as? String else { continue }
+            object[key] = value
+        }
+        guard JSONSerialization.isValidJSONObject(object) else {
+            throw TeisyncError(.invalid, "the notification's userInfo isn't JSON")
+        }
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    private static func openPushRequest(
+        bundle: Data, push: Data, _ label: String, _ context: Data, _ signLabel: String
+    ) -> Teisync_Client_V1_OpenPushRequest {
+        var req = Teisync_Client_V1_OpenPushRequest()
+        req.bundle = bundle
+        req.push = push
+        req.purpose.label = label
+        req.purpose.signLabel = signLabel
+        req.context = context
+        return req
+    }
+
     /// Redeems an invite code (case, spaces and dashes don't matter): claims it for this account, once, and says
     /// what it offers. An admin device of the space invites the account as soon as it is online; the invitation
     /// then shows in `invitations()` and `accept(space:)` joins. Fails with `.notFound` when the code is wrong,
@@ -1243,6 +2016,24 @@ public final class TeisyncClient: @unchecked Sendable {
         let reply: Teisync_Client_V1_CouldntSyncReply =
             try await call(.couldntSync, Teisync_Client_V1_CouldntSyncRequest())
         return reply.changes
+    }
+
+    /// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or
+    /// the space was deleted), oldest first, so the app can tell the person; `couldntSync` counts the changes made here
+    /// that went to `couldntSync()` with it. `changes()` names them in `leftSpaces` as it happens; this list keeps
+    /// them until `dismissLeftSpaces(_:)`, or until the account is back in the space (which then syncs from the
+    /// start). A space that is only read-only, frozen or archived is still the account's and keeps its data. Local.
+    public func leftSpaces() async throws -> [LeftSpace] {
+        let reply: Teisync_Client_V1_LeftSpacesReply =
+            try await call(.leftSpaces, Teisync_Client_V1_LeftSpacesRequest())
+        return reply.spaces
+    }
+
+    /// Takes `spaces` off `leftSpaces()` once the app has told the person. Local.
+    public func dismissLeftSpaces(_ spaces: [Data]) async throws {
+        var req = Teisync_Client_V1_DismissLeftSpacesRequest()
+        req.spaces = spaces
+        let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
     /// Changes from the server this device couldn't open (a missing key, a bad signature).

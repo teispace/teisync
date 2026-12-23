@@ -73,8 +73,7 @@ impl<'a> Writer<'a> {
 
     fn tag(c: &Collection, field: &str) -> Result<FieldTag, StoreError> {
         let f = c
-            .fields
-            .get(field)
+            .field_named(field)
             .ok_or_else(|| StoreError::Unknown { what: "field", name: format!("{}.{field}", c.name) })?;
         if f.retired {
             return Err(StoreError::Invalid(format!("field `{}.{field}` is retired", c.name)));
@@ -85,7 +84,8 @@ impl<'a> Writer<'a> {
     fn push(&mut self, op: Op) -> Result<(), StoreError> {
         // A counter counts each change once, as the sum of what the change gave the field (a create's value, adds):
         // `counted` carries that across this transaction's ops, as every other device applies them. Adds to one
-        // field are summed into one when the change set is made.
+        // field are summed into one when the change set is made. Records whose collection keeps history are noted
+        // as they were first.
         self.before.note(self.conn, self.schema, self.space, &op)?;
         apply_visible(
             self.conn,
@@ -230,9 +230,15 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Brings a deleted record back.
+    /// Brings a deleted record back. [`StoreError::Expired`] when it is past its collection's `retention_days` in
+    /// Trash (design §6.5): it left Trash for good, and the server would refuse the restore.
     pub fn restore(&mut self, coll: &str, rec: RecordId) -> Result<(), StoreError> {
-        let (_, cid) = self.table(coll)?;
+        let (c, cid) = self.table(coll)?;
+        if let Some(r) = load_visible(self.conn, self.schema, self.space, cid, rec)?
+            && crate::history::expired(c, &r, self.stamp.hlc.ms())
+        {
+            return Err(StoreError::Expired { collection: c.name.clone(), id: rec });
+        }
         self.push(Op::Restore { coll: cid, rec })
     }
 
@@ -244,8 +250,17 @@ impl<'a> Writer<'a> {
             return Err(StoreError::Invalid(format!("collection `{coll}` holds series: use append_series")));
         }
         let rec = RecordId::new_v7(self.stamp.hlc.ms());
-        self.push(Op::Append { coll: c.id, rec, items, series: None })?;
+        self.append_with_id(coll, rec, items)?;
         Ok(rec)
+    }
+
+    /// Writes one chunk of an `append` collection with a given id (imported data).
+    pub fn append_with_id(&mut self, coll: &str, rec: RecordId, items: Vec<Value>) -> Result<(), StoreError> {
+        let c = self.coll(coll, CollectionKind::Append)?;
+        if c.parent.is_some() {
+            return Err(StoreError::Invalid(format!("collection `{coll}` holds series: use append_series")));
+        }
+        self.push(Op::Append { coll: c.id, rec, items, series: None })
     }
 
     /// Writes one chunk of `parent`'s series in append collection `coll` (a ride's track points, say), numbered

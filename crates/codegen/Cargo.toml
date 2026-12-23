@@ -1,6 +1,6 @@
 [package]
 name = "teisync-codegen"
-description = "teisync's code generator: typed records for Swift and Kotlin from the app schema."
+description = "teisync's schema tools: typed records for Swift and Kotlin from the app schema, and `teisync schema check` between two versions of it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,12 @@ repository.workspace = true
 name = "teisync-codegen"
 path = "src/main.rs"
 
+[[bin]]
+name = "teisync"
+path = "src/bin/teisync.rs"
+
 [dependencies]
+serde_json.workspace = true
 teisync-merge.workspace = true
 teisync-schema.workspace = true
 thiserror.workspace = true

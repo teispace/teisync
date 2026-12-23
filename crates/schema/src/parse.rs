@@ -8,10 +8,17 @@ use teisync_merge::{DeletePolicy, MergeKind};
 
 use teisync_foundation::Value;
 
+use crate::cel::Program;
 use crate::model::{
-    Channel, Collection, CollectionKind, Field, FieldType, Load, OnDelete, Privacy, Schema, SeriesParent, UploadMode,
+    Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
+    UploadMode,
 };
-use crate::rules::{Filter, Key, KeyFrom, Since, SpaceKind, Stream, SyncMode, Test, Who};
+use crate::permits::{BUILT_IN_ROLES, FIRST_APP_ROLE, FieldGroup, Permits, Rule};
+use crate::protect::{self, FieldClass, ServerEncrypt};
+use crate::rules::{
+    DEFAULT_WRITE_ROLES, Filter, Key, KeyFrom, MembershipSource, Since, SpaceKind, Stream, SyncMode, Test, Who,
+};
+use crate::visibility::{Declared, MAX_ROLE_LISTS, Visibility, Visible};
 
 /// Why a schema was refused. Every message names the collection and field.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -74,6 +81,8 @@ const fn default_channel_ttl() -> u32 {
 const CHANNEL_MAX_BYTES: u32 = 3 * 1024;
 const CHANNEL_MAX_RATE: u32 = 50;
 const CHANNEL_MAX_TTL_MS: u32 = 10 * 60 * 1000;
+/// The longest `ttl_ms` of a kv collection that keeps only its latest entries: ten years.
+const KV_MAX_TTL_MS: u64 = 3650 * 24 * 60 * 60 * 1000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,19 +99,77 @@ struct RawCollection {
     #[serde(default)]
     retention_days: u32,
     #[serde(default)]
+    history_days: u32,
+    #[serde(default)]
     edit_restores: bool,
     #[serde(default)]
     fields: BTreeMap<String, RawField>,
     #[serde(default)]
     indexes: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    fts: Vec<String>,
+    #[serde(default)]
     parent: Option<String>,
     #[serde(default)]
     on_delete: Option<String>,
+    #[serde(default)]
+    log: Option<String>,
+    #[serde(default)]
+    ttl_ms: u64,
     #[serde(default = "default_sync")]
     sync: bool,
     #[serde(default)]
-    history_days: u32,
+    subject: Option<String>,
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
+    access: Option<RawAccess>,
+}
+
+/// A collection's create, update and delete table (design §14.1 Rules, [`crate::permits`]).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAccess {
+    #[serde(default)]
+    read: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    create: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    update: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    delete: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    create_if: Option<String>,
+    #[serde(default)]
+    update_if: Option<String>,
+    #[serde(default)]
+    delete_if: Option<String>,
+    #[serde(default)]
+    groups: BTreeMap<String, RawGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGroup {
+    fields: Vec<String>,
+    #[serde(default)]
+    read: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    create: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    update: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    create_if: Option<String>,
+    #[serde(default)]
+    update_if: Option<String>,
+}
+
+/// A role as a table names it: its id, or its name.
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum RoleRef {
+    Id(u16),
+    Name(String),
 }
 
 #[derive(Deserialize)]
@@ -122,26 +189,36 @@ struct RawField {
     #[serde(default)]
     variants: Vec<String>,
     #[serde(default)]
+    max_bytes: Option<u64>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default)]
+    retain: Option<String>,
+    #[serde(default)]
     retired: bool,
     #[serde(default)]
     franking: bool,
     #[serde(default)]
+    class: Option<FieldClass>,
+    #[serde(default)]
+    server_encrypt: Option<ServerEncrypt>,
+    #[serde(default)]
+    visibility: Option<String>,
+    #[serde(default)]
     local: bool,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    deprecated: Option<RawDeprecated>,
 }
 
-/// History is for table collections, and at most [`MAX_HISTORY_DAYS`].
-fn check_history(name: &str, kind: CollectionKind, days: u32) -> Result<(), SchemaError> {
-    if days > 0 && kind != CollectionKind::Table {
-        return Err(bad(format!("collection `{name}`: history_days is for table collections")));
-    }
-    if days > MAX_HISTORY_DAYS {
-        return Err(bad(format!("collection `{name}`: history_days is at most {MAX_HISTORY_DAYS}")));
-    }
-    Ok(())
+/// `deprecated = true`, or the reason.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawDeprecated {
+    Flag(bool),
+    Why(String),
 }
-
-/// The longest a device keeps a record's history (10 years).
-pub const MAX_HISTORY_DAYS: u32 = 3650;
 
 fn default_sync() -> bool {
     true
@@ -165,6 +242,23 @@ fn is_ident(s: &str) -> bool {
 }
 
 /// At most one live franking field, and only in a table collection.
+/// The longest a device keeps a record's history: 10 years.
+pub const MAX_HISTORY_DAYS: u32 = 3650;
+
+/// The most history entries a device keeps for one record; older ones go first.
+pub const HISTORY_PER_RECORD: u32 = 100;
+
+/// History is for table collections, and at most [`MAX_HISTORY_DAYS`].
+fn check_history(name: &str, kind: CollectionKind, days: u32) -> Result<(), SchemaError> {
+    if days > 0 && kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{name}`: history_days is for table collections")));
+    }
+    if days > MAX_HISTORY_DAYS {
+        return Err(bad(format!("collection `{name}`: history_days is at most {MAX_HISTORY_DAYS}")));
+    }
+    Ok(())
+}
+
 fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Field>) -> Result<(), SchemaError> {
     if fields.values().filter(|f| f.franking && !f.retired).count() > 1 {
         return Err(bad(format!("collection `{name}`: at most one live franking field")));
@@ -173,6 +267,70 @@ fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Fi
         return Err(bad(format!("collection `{name}`: only table collections have a franking field")));
     }
     Ok(())
+}
+
+/// The field a collection's `subject` names: a live one.
+fn subject_of(
+    coll: &str,
+    rc: &RawCollection,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Option<FieldTag>, SchemaError> {
+    let Some(name) = &rc.subject else { return Ok(None) };
+    match fields.get(name) {
+        Some(f) if !f.retired => Ok(Some(f.tag)),
+        _ => Err(bad(format!("collection `{coll}`: subject: no live field `{name}`"))),
+    }
+}
+
+/// The fields full-text search reads (`fts`, design §14.2 B6): live text fields (or lists and sets of text) of a
+/// table collection, each named once by its name.
+fn fts_of(
+    coll: &str,
+    rc: &RawCollection,
+    kind: CollectionKind,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Vec<String>, SchemaError> {
+    if rc.fts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{coll}`: only table collections have fts")));
+    }
+    let mut seen = BTreeSet::new();
+    for name in &rc.fts {
+        if !seen.insert(name.as_str()) {
+            return Err(bad(format!("collection `{coll}`: fts names `{name}` twice")));
+        }
+        match fields.get(name) {
+            Some(f) if !f.retired && f.ty.is_text_like() => {}
+            Some(f) if !f.retired => {
+                return Err(bad(format!(
+                    "collection `{coll}`: fts field `{name}` must be text, list<text> or set<text>"
+                )));
+            }
+            _ => return Err(bad(format!("collection `{coll}`: fts: no live field `{name}`"))),
+        }
+    }
+    Ok(rc.fts.clone())
+}
+
+/// What a kv collection's log keeps (`log`, `ttl_ms`, design §5): only kv collections have one, and only one that
+/// keeps its latest entries has a TTL.
+fn kv_log(name: &str, rc: &RawCollection, kind: CollectionKind) -> Result<KvLog, SchemaError> {
+    if rc.ttl_ms > KV_MAX_TTL_MS {
+        return Err(bad(format!("collection `{name}`: ttl_ms must be at most {KV_MAX_TTL_MS} (ten years)")));
+    }
+    match rc.log.as_deref() {
+        Some(_) if kind != CollectionKind::Kv => {
+            Err(bad(format!("collection `{name}`: only kv collections have a log")))
+        }
+        None | Some("history") if rc.ttl_ms > 0 => {
+            Err(bad(format!("collection `{name}`: ttl_ms needs log = \"latest\"")))
+        }
+        None | Some("history") => Ok(KvLog::History),
+        Some("latest") => Ok(KvLog::Latest { ttl_ms: (rc.ttl_ms > 0).then_some(rc.ttl_ms) }),
+        Some(l) => Err(bad(format!("collection `{name}`: unknown log `{l}` (history, latest)"))),
+    }
 }
 
 /// An append collection's parent (`parent`, `on_delete`): a table collection of the same schema.
@@ -221,7 +379,15 @@ impl Schema {
         Self::validate(&raw)
     }
 
+    #[allow(clippy::too_many_lines)] // one pass over the declarations, in order
     fn validate(raw: &RawSchema) -> Result<Self, SchemaError> {
+        let spaces = validate_spaces(&raw.spaces)?;
+        if let Some(k) = spaces.values().find(|k| k.min_rules > raw.version) {
+            return Err(bad(format!(
+                "space kind `{}`: min_rules {} is above the schema's version {}",
+                k.name, k.min_rules, raw.version
+            )));
+        }
         let mut ids = BTreeSet::new();
         let names: BTreeSet<&str> = raw.collections.keys().map(String::as_str).collect();
         let mut collections = BTreeMap::new();
@@ -254,7 +420,6 @@ impl Schema {
                 Some("private") => Privacy::Private,
                 Some(p) => return Err(bad(format!("collection `{name}`: unknown privacy `{p}`"))),
             };
-            let parent = series_parent(raw, name, rc, kind)?;
             let mut tags = BTreeSet::new();
             let mut fields = BTreeMap::new();
             for (fname, rf) in &rc.fields {
@@ -263,7 +428,9 @@ impl Schema {
                 }
                 fields.insert(fname.clone(), validate_field(name, fname, rf, &names)?);
             }
-            check_franking(name, kind, &fields)?;
+            check_franking(name, kind, &fields).and_then(|()| check_aliases(name, &fields))?;
+            let mut visibility = resolve_visibility(name, rc, &mut fields)?;
+            let permits = permits_of(name, rc, &spaces, &mut visibility, &mut fields)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -275,25 +442,31 @@ impl Schema {
                     }
                 }
             }
+            let subject = subject_of(name, rc, &fields)?;
+            let fts = fts_of(name, rc, kind, &fields)?;
             check_history(name, kind, rc.history_days)?;
-            collections.insert(
-                name.clone(),
-                Collection {
-                    name: name.clone(),
-                    id: CollectionId(rc.id),
-                    kind,
-                    load,
-                    privacy,
-                    write: rc.write.clone(),
-                    retention_days: rc.retention_days,
-                    delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
-                    fields,
-                    indexes: rc.indexes.clone(),
-                    parent,
-                    sync: rc.sync,
-                    history_days: rc.history_days,
-                },
-            );
+            let collection = Collection {
+                name: name.clone(),
+                id: CollectionId(rc.id),
+                kind,
+                load,
+                privacy,
+                visibility,
+                permits,
+                write: rc.write.clone(),
+                retention_days: rc.retention_days,
+                delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
+                fields,
+                indexes: rc.indexes.clone(),
+                fts,
+                parent: series_parent(raw, name, rc, kind)?,
+                log: kv_log(name, rc, kind)?,
+                sync: rc.sync,
+                subject,
+                history_days: rc.history_days,
+            };
+            protect::check(&collection)?;
+            collections.insert(name.clone(), collection);
         }
         let mut channels = BTreeMap::new();
         for (name, rc) in &raw.channels {
@@ -314,12 +487,12 @@ impl Schema {
                 Channel { name: name.clone(), max_bytes: rc.max_bytes, per_second: rc.per_second, ttl_ms: rc.ttl_ms },
             );
         }
-        let spaces = validate_spaces(&raw.spaces)?;
         let mut streams = BTreeMap::new();
         for (name, rs) in &raw.streams {
             streams.insert(name.clone(), validate_stream(name, rs, &collections)?);
         }
-        Ok(Schema { version: raw.version, collections, channels, streams, spaces })
+        let visible = visible_streams(&collections)?;
+        Ok(Schema { version: raw.version, collections, channels, streams, spaces, visible })
     }
 }
 
@@ -328,6 +501,14 @@ impl Schema {
 struct RawSpace {
     #[serde(default)]
     sync: Option<String>,
+    #[serde(default)]
+    write_roles: Option<Vec<RoleRef>>,
+    #[serde(default)]
+    members: Option<String>,
+    #[serde(default)]
+    roles: BTreeMap<String, u16>,
+    #[serde(default)]
+    min_rules: u32,
 }
 
 #[derive(Deserialize)]
@@ -357,6 +538,26 @@ struct RawSince {
 const STREAM_MAX_PARTS: usize = 8;
 
 fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, SpaceKind>, SchemaError> {
+    // A role name means one id in every kind that declares it, and an id has one name.
+    let mut by_name: BTreeMap<&str, (u16, &str)> = BTreeMap::new();
+    let mut by_id: BTreeMap<u16, (&str, &str)> = BTreeMap::new();
+    for (kind, rs) in raw {
+        for (role, id) in &rs.roles {
+            let at = format!("space kind `{kind}`: role `{role}`");
+            if !is_ident(role) || BUILT_IN_ROLES.iter().any(|(n, _)| n == role) {
+                return Err(bad(format!("{at}: a lower_snake_case name other than admin, writer and reader")));
+            }
+            if *id < FIRST_APP_ROLE {
+                return Err(bad(format!("{at}: ids 1-3 are admin, writer and reader; the app's start at 4")));
+            }
+            if let Some((other, k)) = by_name.insert(role, (*id, kind)).filter(|(other, _)| other != id) {
+                return Err(bad(format!("{at} is {other} in space kind `{k}`: a role has one id everywhere")));
+            }
+            if let Some((other, k)) = by_id.insert(*id, (role, kind)).filter(|(other, _)| other != role) {
+                return Err(bad(format!("{at}: id {id} is `{other}` in space kind `{k}`: an id has one name")));
+            }
+        }
+    }
     let mut out = BTreeMap::new();
     for (name, rs) in raw {
         if !is_ident(name) {
@@ -367,9 +568,154 @@ fn validate_spaces(raw: &BTreeMap<String, RawSpace>) -> Result<BTreeMap<String, 
             Some("rules") => SyncMode::Rules,
             Some(m) => return Err(bad(format!("space kind `{name}`: unknown sync `{m}` (full, rules)"))),
         };
-        out.insert(name.clone(), SpaceKind { name: name.clone(), sync });
+        let write_roles = match &rs.write_roles {
+            None => DEFAULT_WRITE_ROLES.to_vec(),
+            Some(r) if r.is_empty() => {
+                return Err(bad(format!("space kind `{name}`: write_roles needs at least one role")));
+            }
+            Some(r) => {
+                let own = |n: &str| {
+                    BUILT_IN_ROLES.iter().find(|(b, _)| *b == n).map(|(_, id)| *id).or(rs.roles.get(n).copied())
+                };
+                let mut ids = BTreeSet::new();
+                for role in r {
+                    let id = match role {
+                        RoleRef::Id(id) => *id,
+                        RoleRef::Name(n) => own(n).ok_or_else(|| {
+                            bad(format!("space kind `{name}`: write_roles: `{n}` is no role of this kind"))
+                        })?,
+                    };
+                    // With a role table, ids are the kind's roles; without one, any id (as before tables).
+                    if !rs.roles.is_empty() && id >= FIRST_APP_ROLE && !rs.roles.values().any(|r| *r == id) {
+                        return Err(bad(format!("space kind `{name}`: write_roles: {id} is no role of this kind")));
+                    }
+                    ids.insert(id);
+                }
+                ids.into_iter().collect()
+            }
+        };
+        let members = match rs.members.as_deref() {
+            None | Some("members") => MembershipSource::Members,
+            Some("external") => MembershipSource::External,
+            Some(m) => return Err(bad(format!("space kind `{name}`: unknown members `{m}` (members, external)"))),
+        };
+        let roles = rs.roles.clone();
+        let min_rules = rs.min_rules;
+        out.insert(name.clone(), SpaceKind { name: name.clone(), sync, write_roles, members, roles, min_rules });
     }
     Ok(out)
+}
+
+/// A collection's `access` table, its role names resolved, checked against its fields and the space kinds; its
+/// `read` lists become the collection's and fields' `visibility`.
+fn permits_of(
+    coll: &str,
+    rc: &RawCollection,
+    spaces: &BTreeMap<String, SpaceKind>,
+    visibility: &mut Visibility,
+    fields: &mut BTreeMap<String, Field>,
+) -> Result<Permits, SchemaError> {
+    let Some(ra) = &rc.access else { return Ok(Permits::default()) };
+    let at = |m: String| bad(format!("collection `{coll}`: access: {m}"));
+    // Every role that writes some kind: a list naming another can never be met.
+    let writers: BTreeSet<u16> =
+        DEFAULT_WRITE_ROLES.iter().chain(spaces.values().flat_map(|k| k.write_roles.iter())).copied().collect();
+    let resolve = |list: &[RoleRef]| -> Result<Vec<u16>, SchemaError> {
+        let mut ids = BTreeSet::new();
+        for r in list {
+            let id = match r {
+                RoleRef::Id(id) => *id,
+                RoleRef::Name(n) => BUILT_IN_ROLES
+                    .iter()
+                    .find(|(b, _)| b == n)
+                    .map(|(_, id)| *id)
+                    .or_else(|| spaces.values().find_map(|k| k.roles.get(n).copied()))
+                    .ok_or_else(|| at(format!("no space kind declares role `{n}`")))?,
+            };
+            ids.insert(id);
+        }
+        Ok(ids.into_iter().collect())
+    };
+    let writing = |list: Option<&Vec<RoleRef>>| -> Result<Option<Vec<u16>>, SchemaError> {
+        let Some(list) = list else { return Ok(None) };
+        let ids = resolve(list)?;
+        if let Some(r) = ids.iter().find(|r| !writers.contains(r)) {
+            return Err(at(format!("role {r} writes no space kind (write_roles)")));
+        }
+        Ok(Some(ids))
+    };
+    let read = |list: &[RoleRef], what: &str, now: &Visibility| -> Result<Visibility, SchemaError> {
+        if now.is_restricted() {
+            return Err(at(format!("{what} has visibility too: say who reads it once")));
+        }
+        let ids = resolve(list)?;
+        if ids.is_empty() {
+            return Err(at(format!("{what}: read needs at least one role")));
+        }
+        Ok(Visibility::Roles(ids))
+    };
+    let rule = |source: Option<&str>, what: &str| -> Result<Option<Rule>, SchemaError> {
+        source
+            .map(|src| {
+                let program = Program::compile(src).map_err(|e| at(format!("{what}: {e}")))?;
+                Ok(Rule { source: src.to_string(), program })
+            })
+            .transpose()
+    };
+    if let Some(r) = &ra.read {
+        *visibility = read(r, "the collection", visibility)?;
+    }
+    // An edit brings a deleted record back there, so whoever may edit may restore: a delete list can't hold.
+    if rc.edit_restores && (ra.delete.is_some() || ra.delete_if.is_some()) {
+        return Err(at("edit_restores lets any edit restore a record: no delete list or delete_if there".into()));
+    }
+    let kind = rc.kind.as_str();
+    if kind != "table" && !ra.groups.is_empty() {
+        return Err(at("only table collections have field groups".into()));
+    }
+    let mut groups = BTreeMap::new();
+    let mut grouped = BTreeSet::new();
+    for (gname, rg) in &ra.groups {
+        if !is_ident(gname) {
+            return Err(at(format!("group `{gname}` must be lower_snake_case, 1–48 characters")));
+        }
+        if rg.fields.is_empty() {
+            return Err(at(format!("group `{gname}` has no fields")));
+        }
+        let mut tags = BTreeSet::new();
+        for f in &rg.fields {
+            let field = fields.get(f).filter(|x| !x.retired && !x.local);
+            let Some(field) = field else { return Err(at(format!("group `{gname}`: no live synced field `{f}`"))) };
+            if !grouped.insert(f.clone()) {
+                return Err(at(format!("field `{f}` is in two groups")));
+            }
+            tags.insert(field.tag);
+        }
+        if let Some(r) = &rg.read {
+            for f in &rg.fields {
+                if let Some(field) = fields.get_mut(f) {
+                    field.visibility = read(r, &format!("field `{f}`"), &field.visibility)?;
+                }
+            }
+        }
+        let group = FieldGroup {
+            fields: tags,
+            create: writing(rg.create.as_ref())?,
+            update: writing(rg.update.as_ref())?,
+            create_if: rule(rg.create_if.as_deref(), &format!("group `{gname}`: create_if"))?,
+            update_if: rule(rg.update_if.as_deref(), &format!("group `{gname}`: update_if"))?,
+        };
+        groups.insert(gname.clone(), group);
+    }
+    Ok(Permits {
+        create: writing(ra.create.as_ref())?,
+        update: writing(ra.update.as_ref())?,
+        delete: writing(ra.delete.as_ref())?,
+        create_if: rule(ra.create_if.as_deref(), "create_if")?,
+        update_if: rule(ra.update_if.as_deref(), "update_if")?,
+        delete_if: rule(ra.delete_if.as_deref(), "delete_if")?,
+        groups,
+    })
 }
 
 fn validate_stream(
@@ -396,9 +742,7 @@ fn validate_stream(
     if rs.filters.len() > STREAM_MAX_PARTS || rs.by.len() > STREAM_MAX_PARTS {
         return Err(at(format!("at most {STREAM_MAX_PARTS} filters and {STREAM_MAX_PARTS} keys")));
     }
-    let field = |f: &str| -> Result<&Field, SchemaError> {
-        coll.fields.get(f).filter(|f| !f.retired).ok_or_else(|| at(format!("no live field `{f}` in `{}`", coll.name)))
-    };
+    let field = |f: &str| stream_field(coll, f).map_err(&at);
     let mut filters = Vec::new();
     for (fname, spec) in &rs.filters {
         let f = field(fname)?;
@@ -471,8 +815,52 @@ fn validate_stream(
         Some("anyone") => Who::Anyone,
         Some(w) => return Err(at(format!("unknown who `{w}` (members, anyone)"))),
     };
+    let used: Vec<FieldTag> =
+        filters.iter().map(|f| f.tag).chain(keys.iter().map(|k| k.tag)).chain(since.map(|s| s.tag)).collect();
+    stream_sees(coll, &used, &keys, who).map_err(at)?;
     let id = Stream::rule_id(coll.id, &filters, &keys, since, name);
     Ok(Stream { name: name.to_owned(), id, collection: coll.id, kinds: rs.kinds.clone(), filters, keys, since, who })
+}
+
+/// A field a stream selects by: a live one whose values the server's database holds in clear.
+fn stream_field<'a>(coll: &'a Collection, name: &str) -> Result<&'a Field, String> {
+    match coll.fields.get(name) {
+        Some(f) if f.server_encrypt.is_some() => {
+            Err(format!("field `{name}` is encrypted on the server, which can't select by it"))
+        }
+        Some(f) if !f.retired => Ok(f),
+        _ => Err(format!("no live field `{name}` in `{}`", coll.name)),
+    }
+}
+
+/// A declared stream must not read past a collection's visibility: no `who = "anyone"` over a restricted
+/// collection, and a `subject:` collection's streams key on the subject with `account`.
+fn stream_sees(coll: &Collection, used: &[FieldTag], keys: &[Key], who: Who) -> Result<(), String> {
+    if coll.restricted() && who == Who::Anyone {
+        return Err(format!("collection `{}` has visibility: `who = \"anyone\"` would bypass it", coll.name));
+    }
+    // Which buckets hold a record would tell what a hidden field holds.
+    if let Some(f) = used.iter().filter_map(|t| coll.field_by_tag(*t)).find(|f| f.visibility.is_restricted()) {
+        return Err(format!("field `{}` has visibility: a stream can't filter, key or window on it", f.name));
+    }
+    // A declared stream's bucket is the same for every role, so a role change wouldn't send its rows again: what
+    // a role sees of the fields would go stale. The visibility stream has a bucket per role class.
+    if coll.fields.values().any(|f| matches!(f.visibility, Visibility::Roles(_))) {
+        return Err(format!(
+            "collection `{}` has fields visible by role: subscribe to `@visible/{}` instead",
+            coll.name, coll.name
+        ));
+    }
+    if let Visibility::Subject(tag) = &coll.visibility
+        && !keys.iter().any(|k| k.tag == *tag && k.from == KeyFrom::Account)
+    {
+        let subject = coll.field_by_tag(*tag).map_or("", |f| f.name.as_str());
+        return Err(format!(
+            "collection `{}` is visible to its subjects only: the stream must key on `{subject}` with `account`",
+            coll.name
+        ));
+    }
+    Ok(())
 }
 
 /// A stream's `since`: an i64 field (Unix ms) and a window of 1–36500 days.
@@ -543,11 +931,34 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         (_, None) => None,
         (_, Some(_)) => return Err(bad(format!("field `{at}`: only blob fields have `upload`"))),
     };
+    if (rf.max_bytes.is_some() || !rf.types.is_empty() || rf.retain.is_some()) && ty != FieldType::Blob {
+        return Err(bad(format!("field `{at}`: only blob fields have `max_bytes`, `types` and `retain`")));
+    }
+    let retain_ms = match rf.retain.as_deref() {
+        None => None,
+        Some(r) => Some(crate::files::parse_retain(r).ok_or_else(|| {
+            bad(format!("field `{at}`: `retain` is a whole number of `s`, `m`, `h` or `d` from 1 second to 36500 days, not `{r}`"))
+        })?),
+    };
+    if rf.max_bytes == Some(0) {
+        return Err(bad(format!("field `{at}`: `max_bytes` must be at least 1")));
+    }
+    if let Some(t) = rf.types.iter().find(|t| !crate::files::valid_media_pattern(t)) {
+        return Err(bad(format!("field `{at}`: `{t}` in `types` is not `type/subtype`, `type/*` or `*/*`")));
+    }
     if rf.franking && ty != FieldType::Bytes {
         return Err(bad(format!("field `{at}`: a franking field holds the 32-byte commitment: type `bytes`")));
     }
-    if rf.local && (rf.franking || rf.exposed.is_some() || upload.is_some()) {
-        return Err(bad(format!("field `{at}`: a local field is never uploaded: no franking, exposed or blob")));
+    if rf.local
+        && (rf.franking
+            || rf.exposed.is_some()
+            || upload.is_some()
+            || rf.server_encrypt.is_some()
+            || rf.visibility.is_some())
+    {
+        return Err(bad(format!(
+            "field `{at}`: a local field is never uploaded: no franking, exposed, blob, server_encrypt or visibility"
+        )));
     }
     Ok(Field {
         name: name.to_owned(),
@@ -558,10 +969,145 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         exposed: rf.exposed.clone(),
         upload,
         variants: rf.variants.clone(),
+        max_bytes: rf.max_bytes,
+        types: rf.types.clone(),
+        retain_ms,
         retired: rf.retired,
         franking: rf.franking,
+        class: rf.class,
+        server_encrypt: rf.server_encrypt,
+        visibility: Visibility::Space,
         local: rf.local,
+        aliases: rf.aliases.clone(),
+        deprecated: match &rf.deprecated {
+            None | Some(RawDeprecated::Flag(false)) => None,
+            Some(RawDeprecated::Flag(true)) => Some(String::new()),
+            Some(RawDeprecated::Why(why)) => Some(why.clone()),
+        },
     })
+}
+
+/// A field's aliases are names like any other, and none of them is the name or another alias of a field of the
+/// same collection: a name on the way in must mean one field.
+fn check_aliases(coll: &str, fields: &BTreeMap<String, Field>) -> Result<(), SchemaError> {
+    let mut seen = BTreeSet::new();
+    for f in fields.values() {
+        for a in &f.aliases {
+            if !is_ident(a) {
+                return Err(bad(format!(
+                    "field `{coll}.{}`: alias `{a}` must be lower_snake_case, 1–48 characters",
+                    f.name
+                )));
+            }
+            if a == "id" {
+                return Err(bad(format!("field `{coll}.{}`: alias `id` names the record's id", f.name)));
+            }
+            if fields.contains_key(a) || !seen.insert(a.as_str()) {
+                return Err(bad(format!(
+                    "field `{coll}.{}`: alias `{a}` is the name or an alias of another field of `{coll}`",
+                    f.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The element type of a set or list; the type itself otherwise.
+fn element(ty: &FieldType) -> FieldType {
+    match ty {
+        FieldType::Set(t) | FieldType::List(t) => (**t).clone(),
+        t => t.clone(),
+    }
+}
+
+/// The collection's visibility, with each field's set on it.
+fn resolve_visibility(
+    name: &str,
+    rc: &RawCollection,
+    fields: &mut BTreeMap<String, Field>,
+) -> Result<Visibility, SchemaError> {
+    let visibility = visibility_of(name, None, rc.visibility.as_deref(), fields)?;
+    for (fname, rf) in &rc.fields {
+        let v = visibility_of(name, Some(fname), rf.visibility.as_deref(), fields)?;
+        if let Some(f) = fields.get_mut(fname) {
+            f.visibility = v;
+        }
+    }
+    Ok(visibility)
+}
+
+/// A collection's or field's `visibility`, its subject field resolved among the collection's fields: a live `uuid`
+/// or `text` field, or a set or list of them.
+fn visibility_of(
+    coll: &str,
+    field: Option<&str>,
+    raw: Option<&str>,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Visibility, SchemaError> {
+    let at = field.map_or_else(|| format!("collection `{coll}`"), |f| format!("field `{coll}.{f}`"));
+    let Some(raw) = raw else { return Ok(Visibility::Space) };
+    match Visibility::parse(raw) {
+        None => Err(bad(format!("{at}: unknown visibility `{raw}` (space, roles:[1, 2], subject:<field>)"))),
+        Some(Declared::Space) => Ok(Visibility::Space),
+        Some(Declared::Roles(r)) => Ok(Visibility::Roles(r)),
+        Some(Declared::Subject(name)) => {
+            let f = fields
+                .get(name)
+                .filter(|f| !f.retired)
+                .ok_or_else(|| bad(format!("{at}: visibility subject `{name}` is no live field of `{coll}`")))?;
+            if !matches!(element(&f.ty), FieldType::Uuid | FieldType::Text) {
+                return Err(bad(format!(
+                    "{at}: visibility subject `{name}` can't hold an account (uuid, text, or a set of them)"
+                )));
+            }
+            Ok(Visibility::Subject(f.tag))
+        }
+    }
+}
+
+/// The implicit visibility stream of each restricted collection, checked, by name.
+fn visible_streams(collections: &BTreeMap<String, Collection>) -> Result<BTreeMap<String, Visible>, SchemaError> {
+    let mut visible = BTreeMap::new();
+    for c in collections.values() {
+        check_visibility(c)?;
+        let subject_ty = match &c.visibility {
+            Visibility::Subject(tag) => c.field_by_tag(*tag).map(|f| element(&f.ty)),
+            _ => None,
+        };
+        if let Some(v) = Visible::of(c, subject_ty) {
+            visible.insert(v.name.clone(), v);
+        }
+    }
+    Ok(visible)
+}
+
+/// Visibility only where the server can enforce it: table collections it can read, with few enough role lists.
+fn check_visibility(c: &Collection) -> Result<(), SchemaError> {
+    if !c.restricted() {
+        return Ok(());
+    }
+    let name = &c.name;
+    if c.privacy == Privacy::Private {
+        return Err(bad(format!(
+            "collection `{name}`: visibility needs a collection the server reads; a private one is visible only to \
+             members' devices, which hold it whole"
+        )));
+    }
+    if c.kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{name}`: only table collections have visibility")));
+    }
+    let lists: BTreeSet<&Vec<u16>> = std::iter::once(&c.visibility)
+        .chain(c.fields.values().map(|f| &f.visibility))
+        .filter_map(|v| match v {
+            Visibility::Roles(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    if lists.len() > MAX_ROLE_LISTS {
+        return Err(bad(format!("collection `{name}`: at most {MAX_ROLE_LISTS} distinct role lists in visibility")));
+    }
+    Ok(())
 }
 
 /// Parses `text`, `set<text>`, `ref<notebook>`, `list<map<i64>>`…
@@ -707,6 +1253,28 @@ kind = "append"
     }
 
     #[test]
+    fn kv_collections_may_keep_only_their_latest_entries() {
+        let s = Schema::from_toml(
+            "version = 1\n[collections.prefs]\nid = 1\nkind = \"kv\"\n\
+             [collections.last_position]\nid = 2\nkind = \"kv\"\nlog = \"latest\"\nttl_ms = 86400000\n\
+             [collections.flags]\nid = 3\nkind = \"kv\"\nlog = \"latest\"\n",
+        )
+        .unwrap();
+        let c = |n: &str| s.collection(n).unwrap();
+        assert_eq!((c("prefs").log, c("prefs").latest(), c("prefs").kv_ttl_ms()), (KvLog::History, false, None));
+        assert!(c("last_position").latest());
+        assert_eq!(c("last_position").kv_ttl_ms(), Some(86_400_000));
+        assert_eq!((c("flags").latest(), c("flags").kv_ttl_ms()), (true, None));
+
+        let refused = |extra: &str| Schema::from_toml(&format!("version = 1\n{extra}")).unwrap_err().to_string();
+        assert!(refused("[collections.x]\nid = 9\nlog = \"latest\"\n").contains("only kv"));
+        assert!(refused("[collections.x]\nid = 9\nkind = \"kv\"\nlog = \"newest\"\n").contains("unknown log"));
+        assert!(refused("[collections.x]\nid = 9\nkind = \"kv\"\nttl_ms = 5\n").contains("needs log"));
+        let long = "[collections.x]\nid = 9\nkind = \"kv\"\nlog = \"latest\"\nttl_ms = 315360000001\n";
+        assert!(refused(long).contains("at most"));
+    }
+
+    #[test]
     fn loads_and_defaults() {
         let s = Schema::from_toml(NOTES).unwrap();
         let note = s.collection("note").unwrap();
@@ -832,6 +1400,22 @@ colour="red""#,
     }
 
     #[test]
+    fn space_kinds_say_which_roles_write() {
+        let s = Schema::from_toml(
+            "version = 1\n[spaces.workshop]\nwrite_roles = [4, 1, 4]\n[spaces.team]\nsync = \"rules\"",
+        )
+        .unwrap();
+        assert_eq!(s.write_roles("workshop"), [1, 4], "sorted, once each");
+        assert_eq!(s.write_roles("team"), DEFAULT_WRITE_ROLES, "declared without them: admins and writers");
+        assert_eq!(s.write_roles("undeclared"), [1, 2]);
+        assert!(Schema::from_toml("version = 1\n[spaces.closed]\nwrite_roles = []").is_err(), "nobody writes");
+        let s = Schema::from_toml("version = 1\n[spaces.org]\nmembers = \"external\"").unwrap();
+        assert_eq!(s.membership("org"), MembershipSource::External);
+        assert_eq!(s.membership("team"), MembershipSource::Members);
+        assert!(Schema::from_toml("version = 1\n[spaces.org]\nmembers = \"ldap\"").is_err());
+    }
+
+    #[test]
     fn a_local_field_is_never_uploaded() {
         let s = Schema::from_toml(
             "version = 1\n[collections.memo]\nid = 1\nfields = { cursor = { tag = 1, type = \"i64\", local = true }, \
@@ -843,10 +1427,47 @@ colour="red""#,
         for bad in [
             "c = { tag = 1, type = \"bytes\", local = true, franking = true }",
             "c = { tag = 1, type = \"text\", local = true, exposed = \"day_bucket\" }",
+            "c = { tag = 1, type = \"text\", local = true, visibility = \"roles:[1]\" }",
             "c = { tag = 1, type = \"blob\", local = true }",
         ] {
             assert!(Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err());
         }
+    }
+
+    #[test]
+    fn history_days_is_for_tables_and_bounded() {
+        let table = |days: u32| format!("version = 1\n[collections.note]\nid = 1\nhistory_days = {days}");
+        assert_eq!(Schema::from_toml(&table(90)).unwrap().collections["note"].history_days, 90);
+        assert_eq!(Schema::from_toml(&table(MAX_HISTORY_DAYS)).unwrap().collections["note"].history_days, 3650);
+        assert_eq!(
+            Schema::from_toml("version = 1\n[collections.note]\nid = 1").unwrap().collections["note"].history_days,
+            0
+        );
+        assert!(Schema::from_toml(&table(MAX_HISTORY_DAYS + 1)).is_err());
+        for kind in ["kv", "append"] {
+            let toml = format!("version = 1\n[collections.p]\nid = 1\nkind = \"{kind}\"\nhistory_days = 30");
+            assert!(Schema::from_toml(&toml).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn fts_names_live_text_fields_of_a_table() {
+        let fields = "fields = { title = { tag = 1, type = \"text\" }, tags = { tag = 2, type = \"list<text>\" }, \
+                      n = { tag = 3, type = \"i64\" }, gone = { tag = 4, type = \"text\", retired = true }, \
+                      memo = { tag = 5, type = \"text\", local = true }, \
+                      label = { tag = 6, type = \"text\", aliases = [\"name\"] } }";
+        let s = Schema::from_toml(&format!(
+            "version = 1\n[collections.note]\nid = 1\n{fields}\nfts = [\"title\", \"tags\", \"memo\"]"
+        ))
+        .unwrap();
+        assert_eq!(s.collections["note"].fts, ["title", "tags", "memo"]);
+        let none = Schema::from_toml(&format!("version = 1\n[collections.note]\nid = 1\n{fields}")).unwrap();
+        assert_eq!(none.collections["note"].fts, Vec::<String>::new(), "not searchable unless it says so");
+        for bad in ["[\"n\"]", "[\"gone\"]", "[\"nothing\"]", "[\"title\", \"title\"]", "[\"name\"]"] {
+            let toml = format!("version = 1\n[collections.note]\nid = 1\n{fields}\nfts = {bad}");
+            assert!(Schema::from_toml(&toml).is_err(), "{bad}");
+        }
+        assert!(Schema::from_toml("version = 1\n[collections.p]\nid = 1\nkind = \"kv\"\nfts = [\"x\"]").is_err());
     }
 
     #[test]
@@ -867,6 +1488,40 @@ colour="red""#,
              franking = true } }",
         ] {
             assert!(Schema::from_toml(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_field_answers_to_its_aliases() {
+        let s = Schema::from_toml(
+            "version = 2\n[collections.ride]\nid = 1\nfields = { distance_m = { tag = 1, type = \"i64\", aliases = \
+             [\"distance\", \"dist\"] }, speed = { tag = 2, type = \"f64\", deprecated = \"use pace\" }, \
+             pace = { tag = 3, type = \"f64\", deprecated = true }, title = { tag = 4, type = \"text\", \
+             deprecated = false } }",
+        )
+        .unwrap();
+        let ride = &s.collections["ride"];
+        assert_eq!(ride.field_named("distance").map(|f| f.tag), Some(FieldTag(1)));
+        assert_eq!(ride.field_named("dist").map(|f| f.name.as_str()), Some("distance_m"));
+        assert_eq!(ride.field_named("distance_m").map(|f| f.tag), Some(FieldTag(1)));
+        assert!(ride.field_named("nope").is_none());
+        assert_eq!(ride.fields["speed"].deprecated.as_deref(), Some("use pace"));
+        assert_eq!(ride.fields["pace"].deprecated.as_deref(), Some(""));
+        assert_eq!(ride.fields["title"].deprecated, None);
+        assert_eq!(ride.fields["title"].aliases, Vec::<String>::new());
+        for bad in [
+            "a = { tag = 1, type = \"text\", aliases = [\"a\"] }",
+            "a = { tag = 1, type = \"text\", aliases = [\"b\"] }, b = { tag = 2, type = \"text\" }",
+            "a = { tag = 1, type = \"text\", aliases = [\"c\"] }, b = { tag = 2, type = \"text\", aliases = [\"c\"] }",
+            "a = { tag = 1, type = \"text\", aliases = [\"c\", \"c\"] }",
+            "a = { tag = 1, type = \"text\", aliases = [\"Not-A-Name\"] }",
+            "a = { tag = 1, type = \"text\", deprecated = 3 }",
+            "a = { tag = 1, type = \"text\", aliases = [\"id\"] }",
+        ] {
+            assert!(
+                Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err(),
+                "{bad}"
+            );
         }
     }
 }

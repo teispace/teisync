@@ -78,7 +78,9 @@ mod ws {
                 // Frames past the protocol's limit are refused while they arrive, never buffered whole.
                 let limit = teisync_proto::MAX_FRAME_BYTES;
                 let config = WebSocketConfig::default().max_message_size(Some(limit)).max_frame_size(Some(limit));
-                let (socket, _) = tokio_tungstenite::connect_async_with_config(req, Some(config), false)
+                // TCP_NODELAY: each frame leaves when it is sent. With Nagle's algorithm a small frame that follows
+                // one not yet acknowledged waits for the server's delayed ACK (40 ms on Linux).
+                let (socket, _) = tokio_tungstenite::connect_async_with_config(req, Some(config), true)
                     .await
                     .map_err(std::io::Error::other)?;
                 let (mut sink, mut stream) = socket.split();

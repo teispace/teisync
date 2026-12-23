@@ -2,17 +2,17 @@
 
 use std::collections::BTreeMap;
 
-use teisync_foundation::{ErrorKind, FieldTag, Points, Stamp};
+use teisync_foundation::{ErrorKind, FieldTag, Points, Stamp, Value};
 use teisync_merge::{ChangeSet, Counted, Op, Record};
-use teisync_schema::{CollectionKind, Schema, Stream};
-use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SpaceWrite};
+use teisync_schema::{CollectionKind, Schema, Stream, search};
+use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SearchUpsert, SpaceWrite};
 
 use crate::CoreError;
 
-/// The field an op touches, if it names one.
 /// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
 /// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
-/// series and nothing more, and their points must read back.
+/// series and nothing more, and their points must read back. A change that writes a kv collection keeping only its
+/// latest entries writes one key of it and nothing else.
 pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind, String)> {
     let invalid = |why: String| Err((ErrorKind::Invalid, why));
     let mut chunks = false;
@@ -60,63 +60,65 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
     if chunks && cs.series_index().chunk.is_none() {
         return invalid("series chunks are written alone: one series per change, no other ops".into());
     }
+    if let Some(c) = cs.ops.iter().filter_map(|op| schema.by_id(op.collection())).find(|c| c.latest())
+        && cs.kv_key().is_none()
+    {
+        return invalid(format!("{} keeps only its latest entries: one key per change, no other ops", c.name));
+    }
     Ok(())
 }
 
 /// The ops that change materialised records: series ops (chunks and series deletes) don't, since the server keeps
 /// series as changes only (design §8b).
-fn record_op(op: &Op) -> Option<RecordKey> {
+pub(crate) fn record_op(op: &Op) -> Option<RecordKey> {
     if op.series_chunk().is_some() {
         return None;
     }
     op.record().map(|rec| RecordKey { coll: op.collection(), rec })
 }
 
+/// What a commit writes besides its changes: the records it touched, their bucket moves and their search terms.
+#[derive(Default)]
+pub(crate) struct Folded {
+    /// The touched records, merged.
+    pub(crate) records: Vec<RecordUpsert>,
+    /// How they move between buckets.
+    pub(crate) buckets: Vec<BucketUpsert>,
+    /// Their search terms, in collections the server indexes.
+    pub(crate) search: Vec<SearchUpsert>,
+}
+
 /// Folds the accepted changes' record ops into the stored records, in log order, and works out how each touched
 /// record moves between the buckets of `streams` (design §6.3): in every bucket it is in now (so devices get its
-/// new state), and out of every bucket it was in before but isn't any more.
+/// new state), and out of every bucket it was in before but isn't any more. Records of collections the server
+/// searches get their terms (design §14.2 B6).
 pub(crate) async fn fold<W: SpaceWrite + Send>(
     w: &mut W,
     schema: &Schema,
     accepted: &[&ChangeSet],
     streams: &[&Stream],
-) -> Result<(Vec<RecordUpsert>, Vec<BucketUpsert>), CoreError> {
-    let mut keys: Vec<RecordKey> = accepted.iter().flat_map(|c| &c.ops).filter_map(record_op).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    if keys.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+) -> Result<Folded, CoreError> {
+    let keys: Vec<RecordKey> = accepted.iter().flat_map(|c| &c.ops).filter_map(record_op).collect();
+    let stored = load(w, keys).await?;
+    if stored.is_empty() {
+        return Ok(Folded::default());
     }
-    let rows = w.read_records(&keys).await?;
-    let mut records: BTreeMap<RecordKey, Record> = BTreeMap::new();
     let mut before: BTreeMap<RecordKey, Record> = BTreeMap::new();
-    for (key, row) in keys.iter().zip(rows) {
-        let rec = match row {
-            Some(r) => {
-                let rec: Record = postcard::from_bytes(&r.body).map_err(|_| CoreError::Corrupt(r.seq))?;
+    let mut records: BTreeMap<RecordKey, Record> = BTreeMap::new();
+    for (key, rec) in stored {
+        let rec = match rec {
+            Some(rec) => {
                 if streams.iter().any(|s| s.collection == key.coll) {
-                    before.insert(*key, rec.clone());
+                    before.insert(key, rec.clone());
                 }
                 rec
             }
             None => Record::new(key.coll, key.rec),
         };
-        records.insert(*key, rec);
+        records.insert(key, rec);
     }
     for cs in accepted {
-        let stamp = Stamp::new(cs.hlc, cs.device_id);
-        // A change counts once per counter field of a record, as the sum of its contributions.
-        let mut counted: BTreeMap<RecordKey, Counted> = BTreeMap::new();
-        for op in &cs.ops {
-            let Some(key) = record_op(op) else { continue };
-            let coll = schema.by_id(op.collection());
-            let kind_of = |t: FieldTag| coll.and_then(|c| c.merge_kind(t));
-            let policy = coll.map(|c| c.delete).unwrap_or_default();
-            if let Some(r) = records.get_mut(&key) {
-                // An op that can't apply is skipped the same way on every device.
-                let _ = r.apply_op(op, stamp, cs.change_id, &kind_of, policy, counted.entry(key).or_default());
-            }
-        }
+        apply(schema, &mut records, cs);
     }
     let mut buckets = Vec::new();
     for (key, rec) in &records {
@@ -124,6 +126,7 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
             buckets.extend(moves(stream, *key, before.get(key), rec));
         }
     }
+    let search = records.iter().filter_map(|(key, rec)| search_row(schema, *key, rec)).collect();
     let upserts = records
         .into_iter()
         .map(|(key, rec)| {
@@ -134,7 +137,71 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
             })
         })
         .collect::<Result<_, CoreError>>()?;
-    Ok((upserts, buckets))
+    Ok(Folded { records: upserts, buckets, search })
+}
+
+/// A record's search row (design §14.2 B6), when the server indexes its collection: the terms of its searchable
+/// fields ([`Collection::server_fts`](teisync_schema::Collection::server_fts)), or none (the row goes) when it is
+/// deleted or they hold no word.
+pub(crate) fn search_row(schema: &Schema, key: RecordKey, rec: &Record) -> Option<SearchUpsert> {
+    let fields = schema.by_id(key.coll)?.server_fts();
+    if fields.is_empty() {
+        return None;
+    }
+    let mut texts: Vec<String> = Vec::new();
+    if !rec.is_deleted() {
+        for f in fields {
+            match rec.get(f.tag) {
+                Some(Value::Text(t)) => texts.push(t),
+                Some(Value::List(items)) => {
+                    texts.extend(items.into_iter().filter_map(|v| if let Value::Text(t) = v { Some(t) } else { None }));
+                }
+                _ => {}
+            }
+        }
+    }
+    let terms = search::server_terms(texts.iter().map(String::as_str));
+    Some(SearchUpsert { key, terms: (!terms.is_empty()).then_some(terms) })
+}
+
+/// The stored records under `keys` (any order, repeats allowed), decoded; `None` for a key with no record yet.
+pub(crate) async fn load<W: SpaceWrite + Send>(
+    w: &mut W,
+    mut keys: Vec<RecordKey>,
+) -> Result<BTreeMap<RecordKey, Option<Record>>, CoreError> {
+    keys.sort_unstable();
+    keys.dedup();
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = w.read_records(&keys).await?;
+    keys.into_iter()
+        .zip(rows)
+        .map(|(key, row)| {
+            let rec = row
+                .map(|r| postcard::from_bytes::<Record>(&r.body).map_err(|_| CoreError::Corrupt(r.seq)))
+                .transpose()?;
+            Ok((key, rec))
+        })
+        .collect()
+}
+
+/// Applies one change's record ops to the records in `records`, the way every device does; ops on records not in
+/// it are left out.
+pub(crate) fn apply(schema: &Schema, records: &mut BTreeMap<RecordKey, Record>, cs: &ChangeSet) {
+    let stamp = Stamp::new(cs.hlc, cs.device_id);
+    // A change counts once per counter field of a record, as the sum of its contributions.
+    let mut counted: BTreeMap<RecordKey, Counted> = BTreeMap::new();
+    for op in &cs.ops {
+        let Some(key) = record_op(op) else { continue };
+        let coll = schema.by_id(op.collection());
+        let kind_of = |t: FieldTag| coll.and_then(|c| c.merge_kind(t));
+        let policy = coll.map(|c| c.delete).unwrap_or_default();
+        if let Some(r) = records.get_mut(&key) {
+            // An op that can't apply is skipped the same way on every device.
+            let _ = r.apply_op(op, stamp, cs.change_id, &kind_of, policy, counted.entry(key).or_default());
+        }
+    }
 }
 
 /// A record's bucket rows for one stream after a write: present in each bucket it is in now, removed from each it

@@ -28,6 +28,7 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+fts = ["body"]
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -242,6 +243,27 @@ fn write_then_read_locally() {
         .unwrap();
     assert_eq!(q.rows.len(), 1);
     assert_eq!(Value::try_from(q.rows[0].values[0].clone()).unwrap(), Value::from("hi"));
+
+    // Full-text search, in the space and everywhere, with and without an excerpt.
+    let search = |space: Vec<u8>, text: &str, snippet| {
+        e.call::<pb::SearchReply>(
+            Method::Search,
+            &pb::SearchRequest { space, collection: "note".into(), text: text.into(), limit: 0, snippet },
+        )
+    };
+    let found = search(space.as_bytes().to_vec(), "h", None).unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!((found.hits[0].id.clone(), found.hits[0].space.clone()), (id.clone(), space.as_bytes().to_vec()));
+    assert_eq!(found.hits[0].snippet, None);
+    let marks = pb::SearchSnippet { open: "<".into(), close: ">".into(), ellipsis: String::new(), tokens: 0 };
+    let found = search(Vec::new(), "hi ", Some(marks)).unwrap();
+    assert_eq!(found.hits[0].snippet.as_deref(), Some("<hi>"));
+    assert_eq!(search(Vec::new(), "nothing", None).unwrap().hits, vec![]);
+    let no_fts = e.call::<pb::SearchReply>(
+        Method::Search,
+        &pb::SearchRequest { collection: "ride".into(), text: "x".into(), ..Default::default() },
+    );
+    assert_eq!(no_fts.unwrap_err().code(), ErrorCode::Invalid);
 
     let del = pb::WriteRequest {
         space: space.as_bytes().to_vec(),
@@ -484,6 +506,15 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
     assert!(!has.has_key);
     let members = e.call::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).unwrap();
     assert_eq!(members.members, Vec::new());
+    // A space never opened private here; opening one needs the server, which starts its key log.
+    let state =
+        e.call::<pb::PrivateStateReply>(Method::PrivateState, &pb::PrivateStateRequest { space: space.clone() });
+    assert_eq!(state.unwrap().state(), pb::PrivateState::NotOpened);
+    let open = pb::OpenPrivateSpaceRequest { space: space.clone() };
+    assert_eq!(
+        e.call::<pb::OpenPrivateSpaceReply>(Method::OpenPrivateSpace, &open).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
     // Sealing for a space needs its key; opening needs a sealed payload and the key of the epoch it names.
     let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
     let seal = pb::SealForSpaceRequest {
@@ -519,6 +550,52 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
 }
 
 #[test]
+fn a_store_key_needs_a_codec_and_32_bytes() {
+    let path = std::env::temp_dir().join(format!("teisync-capi-key-{}.db", uuid::Uuid::new_v4()));
+    let open = |key: Vec<u8>| {
+        let req = pb::OpenRequest {
+            schema: SCHEMA.into(),
+            path: path.to_string_lossy().into_owned(),
+            store_key: key,
+            ..Default::default()
+        };
+        Engine::open(&req)
+    };
+    let short = open(vec![0x6d; 16]).err().unwrap();
+    assert_eq!(short.code(), ErrorCode::Invalid);
+    let mut errors = vec![short];
+    if teisync_sqlite_sys::CIPHER {
+        // The engine as the Swift and Kotlin packages ship it (SQLite3 Multiple Ciphers): the store is encrypted
+        // from its first page, reopens with its key, and refuses another.
+        let space = SpaceId::new_v7(1);
+        let (e, first) = open(vec![0x6d; 32]).unwrap();
+        let id = e.create(space, "kept");
+        drop(e);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(!bytes.starts_with(b"SQLite format 3\0"));
+        let (e, again) = open(vec![0x6d; 32]).unwrap();
+        assert_eq!(again.device_id, first.device_id);
+        assert_eq!(text(&e.get(space, &id).unwrap(), "body"), Value::from("kept"));
+        drop(e);
+        let wrong = open(vec![0x6e; 32]).err().unwrap();
+        assert_eq!(wrong.code(), ErrorCode::Invalid, "{}", wrong.message);
+        errors.push(wrong);
+    } else {
+        // Plain bundled SQLite has no codec: the open fails closed instead of writing in the clear.
+        let no_codec = open(vec![0x6d; 32]).err().unwrap();
+        assert_eq!(no_codec.code(), ErrorCode::Unsupported, "{}", no_codec.message);
+        errors.push(no_codec);
+    }
+    for e in &errors {
+        let message = e.message.to_lowercase();
+        assert!(!message.contains("6d6d") && !message.contains("6e6e"), "{}", e.message);
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+#[test]
 fn streams_open_at_close_always_end_cancelled() {
     // Closing drops the stream's source too; the stream must still end CANCELLED, never END.
     for _ in 0..50 {
@@ -530,6 +607,82 @@ fn streams_open_at_close_always_end_cancelled() {
         drop(e);
         assert_eq!(ctx.next().0, TsyncStatus::Cancelled);
     }
+}
+
+#[test]
+fn support_access_methods_need_a_server() {
+    // Methods 320 to 323 (#191): without OpenRequest.api_url there is nowhere to ask, and a bad id is refused first.
+    let e = Engine::local();
+    let list = e.call::<pb::SupportRequestsReply>(Method::SupportRequests, &pb::SupportRequestsRequest {});
+    assert_eq!(list.unwrap_err().code(), ErrorCode::Invalid);
+    let id = "00112233445566778899aabbccddeeff".to_owned();
+    let approve = pb::ApproveSupportRequest { id: id.clone() };
+    assert_eq!(
+        e.call::<pb::ApproveSupportReply>(Method::ApproveSupport, &approve).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    let deny = pb::DenySupportRequest { id: id.clone() };
+    assert_eq!(e.call::<pb::DenySupportReply>(Method::DenySupport, &deny).unwrap_err().code(), ErrorCode::Invalid);
+    let revoke = pb::RevokeSupportRequest { id };
+    assert_eq!(
+        e.call::<pb::RevokeSupportReply>(Method::RevokeSupport, &revoke).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    assert_eq!(Method::SupportRequests as u32, 320);
+    assert_eq!(Method::RevokeSupport as u32, 323);
+}
+
+#[test]
+fn ephemeral_messages_over_http_need_a_server_and_watching_counts_calls() {
+    let e = Engine::local();
+    let send = pb::SendRequest {
+        space: SpaceId::new_v7(1).as_bytes().to_vec(),
+        channel: "location".into(),
+        value: Some(Value::from("27.7,85.3").into()),
+        ttl_ms: 0,
+        at_ms: 0,
+    };
+    // Without OpenRequest.api_url there is nowhere to post; a malformed message fails the batch before anything
+    // is sent.
+    let batch = pb::SendEphemeralHttpRequest { messages: vec![send.clone()] };
+    let http = e.call::<pb::SendEphemeralHttpReply>(Method::SendEphemeralHttp, &batch).unwrap_err();
+    assert_eq!(http.code(), ErrorCode::Invalid, "{}", http.message);
+    let bad = pb::SendRequest { space: vec![1; 3], ..send.clone() };
+    let batch = pb::SendEphemeralHttpRequest { messages: vec![bad] };
+    let http = e.call::<pb::SendEphemeralHttpReply>(Method::SendEphemeralHttp, &batch).unwrap_err();
+    assert_eq!(http.code(), ErrorCode::Invalid);
+
+    // Watching works offline (told to the server when connected); no count before the server says one.
+    let (space, channel) = (send.space, send.channel);
+    let watchers = || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: channel.clone() };
+        e.call::<pb::WatchersReply>(Method::Watchers, &r).unwrap().watchers
+    };
+    assert_eq!(watchers(), None);
+    let watch = pb::WatchRequest { space: space.clone(), channel: channel.clone() };
+    let _: pb::WatchReply = e.call(Method::Watch, &watch).unwrap();
+    let _: pb::WatchReply = e.call(Method::Watch, &watch).unwrap();
+    let unwatch = pb::UnwatchRequest { space: space.clone(), channel: channel.clone() };
+    for _ in 0..3 {
+        let _: pb::UnwatchReply = e.call(Method::Unwatch, &unwatch).unwrap();
+    }
+    assert_eq!(watchers(), None);
+    let bad = pb::WatchRequest { space: vec![1; 3], channel: channel.clone() };
+    assert_eq!(e.call::<pb::WatchReply>(Method::Watch, &bad).unwrap_err().code(), ErrorCode::Invalid);
+}
+
+#[test]
+fn contact_recovery_needs_a_url_and_a_known_session() {
+    let e = Engine::open(&pb::OpenRequest { schema: SCHEMA.into(), ..Default::default() }).unwrap().0;
+    let start = pb::ContactRecoveryStartRequest { token: "t".into(), url: String::new() };
+    let err = e.call::<pb::ContactRecoveryStartReply>(Method::ContactRecoveryStart, &start).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "contact recovery needs a url");
+    let finish = pb::ContactRecoveryFinishRequest { session: "nope".into() };
+    let err = e.call::<pb::RecoverReply>(Method::ContactRecoveryFinish, &finish).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
+    let approve = pb::RecoveryAskApproveRequest { id: "nope".into() };
+    let err = e.call::<pb::RecoveryAskApproveReply>(Method::RecoveryAskApprove, &approve).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::NotFound);
 }
 
 #[test]
@@ -547,6 +700,7 @@ fn ephemeral_grants_and_recovery_codes_locally() {
         channel: "location".into(),
         value: Some(Value::from("27.7,85.3").into()),
         ttl_ms: 0,
+        at_ms: 0,
     };
     let _: pb::SendReply = e.call(Method::Send, &send).unwrap();
     let bad = pb::SendRequest { space: vec![1; 3], ..send };
@@ -605,6 +759,20 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     let no_url = pb::RecoverWithPasskeyRequest { prf: vec![1; 32], url: String::new(), ..short };
     let err = e.call::<pb::RecoverReply>(Method::RecoverWithPasskey, &no_url).unwrap_err();
     assert_eq!(err.code(), ErrorCode::Invalid);
+    // Locking everything needs an account (and 16-byte device ids); without one, no identity changes to list.
+    let rotate = pb::RotateAccountRequest { keep: vec![vec![1; 16]] };
+    assert_eq!(e.call::<pb::RecoverReply>(Method::RotateAccount, &rotate).unwrap_err().code(), ErrorCode::Invalid);
+    let bad = pb::RotateAccountRequest { keep: vec![vec![1; 15]] };
+    assert_eq!(e.call::<pb::RecoverReply>(Method::RotateAccount, &bad).unwrap_err().code(), ErrorCode::Invalid);
+    let adopt = pb::AdoptAccountChangeRequest {};
+    let err = e.call::<pb::AdoptAccountChangeReply>(Method::AdoptAccountChange, &adopt).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let reset = pb::ResetAccountRequest { token: "t".into(), url: String::new() };
+    let err = e.call::<pb::RecoverReply>(Method::ResetAccount, &reset).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "starting fresh needs a url");
+    let changes = pb::IdentityChangesRequest { space: vec![1; 16] };
+    let err = e.call::<pb::IdentityChangesReply>(Method::IdentityChanges, &changes).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid, "private spaces need an account");
     let has = pb::AccountHasKeysRequest { token: "t".into(), url: String::new() };
     assert_eq!(e.call::<pb::AccountHasKeysReply>(Method::AccountHasKeys, &has).unwrap_err().code(), ErrorCode::Invalid);
 
@@ -736,6 +904,7 @@ fn attach_from_and_fetch_to_a_path() {
         mode: pb::FileMode::Sealed.into(),
         media_type: "video/mp4".into(),
         name: Some("clip.bin".into()),
+        ..Default::default()
     };
     // Files off.
     let e = Engine::local();
@@ -775,6 +944,37 @@ fn attach_from_and_fetch_to_a_path() {
     assert_eq!(e.call::<pb::UploadStateReply>(Method::UploadState, &state).unwrap().state, None);
     let bad = pb::ReleaseFileRequest { space: vec![1], value: state.value };
     assert_eq!(e.call::<pb::ReleaseFileReply>(Method::ReleaseFile, &bad).unwrap_err().code(), ErrorCode::Invalid);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn export_a_space_and_import_it_into_a_local_one() {
+    let dir = std::env::temp_dir().join(format!("teisync-capi-export-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "kept");
+    let path = dir.join("space.zip").display().to_string();
+    let req = pb::ExportSpaceRequest { space: space.as_bytes().to_vec(), path: path.clone() };
+    let out: pb::ExportSpaceReply = e.call(Method::ExportSpace, &req).unwrap();
+    assert_eq!((out.counts.unwrap().records, out.files, out.missing_files.len()), (1, 0, 0));
+
+    let back: pb::ImportSpaceReply = e.call(Method::ImportSpace, &pb::ImportSpaceRequest { path }).unwrap();
+    assert_eq!((back.space.len(), back.counts.unwrap().records), (16, 1));
+    let local = SpaceId::from_slice(&back.space).unwrap();
+    assert_ne!(local, space);
+    assert_eq!(text(&e.get(local, &id).unwrap(), "body"), Value::from("kept"));
+
+    // A path is required; a file that isn't an export is refused.
+    let none = pb::ExportSpaceRequest { space: space.as_bytes().to_vec(), path: String::new() };
+    assert_eq!(e.call::<pb::ExportSpaceReply>(Method::ExportSpace, &none).unwrap_err().code(), ErrorCode::Invalid);
+    let junk = dir.join("junk.zip");
+    std::fs::write(&junk, b"no").unwrap();
+    let req = pb::ImportSpaceRequest { path: junk.display().to_string() };
+    assert_eq!(e.call::<pb::ImportSpaceReply>(Method::ImportSpace, &req).unwrap_err().code(), ErrorCode::Invalid);
+    let req = pb::ImportSpaceRequest { path: dir.join("nope.zip").display().to_string() };
+    assert_eq!(e.call::<pb::ImportSpaceReply>(Method::ImportSpace, &req).unwrap_err().code(), ErrorCode::Io);
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -870,7 +1070,7 @@ fn back_value(e: &Engine, space: &[u8], file: &std::path::Path) -> Option<teisyn
         path: file.display().to_string(),
         mode: pb::FileMode::Sealed.into(),
         media_type: "application/octet-stream".into(),
-        name: None,
+        ..Default::default()
     };
     e.call::<pb::AttachReply>(Method::AttachPath, &req).unwrap().value
 }
@@ -902,6 +1102,8 @@ fn two_engines_sync_through_the_gateway() {
             TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
         let account = account_id(tenant, ISS, "user-1");
         let ns = NewSpace {
+            account: None,
+            capped: false,
             id: space,
             kind: "notes".into(),
             mode: SpaceMode::Readable,
@@ -970,4 +1172,53 @@ fn two_engines_sync_through_the_gateway() {
         p.push(suffix);
         let _ = std::fs::remove_file(p);
     }
+}
+
+#[test]
+fn attach_for_a_field_checks_its_upload_policy() {
+    const MEDIA: &str = r#"
+version = 1
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
+"#;
+    let dir = std::env::temp_dir().join(format!("teisync-capi-policy-{}", uuid::Uuid::new_v4()));
+    let files =
+        Some(pb::FilesConfig { url: "http://127.0.0.1:9".into(), dir: dir.join("files").display().to_string() });
+    let e = Engine::open(&pb::OpenRequest { schema: MEDIA.into(), files, ..Default::default() }).unwrap().0;
+    let req = pb::AttachRequest {
+        space: SpaceId::new_v7(1).as_bytes().to_vec(),
+        data: b"0123456789!".to_vec(),
+        media_type: "image/png".into(),
+        collection: "post".into(),
+        field: "photo".into(),
+        ..Default::default()
+    };
+    assert_eq!(e.call::<pb::AttachReply>(Method::Attach, &req).unwrap_err().code(), ErrorCode::TooLarge);
+    let text = pb::AttachRequest { data: b"hi".to_vec(), media_type: "text/plain".into(), ..req.clone() };
+    assert_eq!(e.call::<pb::AttachReply>(Method::Attach, &text).unwrap_err().code(), ErrorCode::Invalid);
+    let nope = pb::AttachRequest { data: b"hi".to_vec(), field: "nope".into(), ..req.clone() };
+    assert_eq!(e.call::<pb::AttachReply>(Method::Attach, &nope).unwrap_err().code(), ErrorCode::NotFound);
+    // Within the policy, stored the way the field says (direct) whatever `mode` asks.
+    let ok = pb::AttachRequest { data: b"png".to_vec(), mode: pb::FileMode::Sealed.into(), ..req };
+    let value = e.call::<pb::AttachReply>(Method::Attach, &ok).unwrap().value;
+    let back = e.call::<pb::FetchReply>(Method::Fetch, &pb::FetchRequest { value }).unwrap();
+    assert_eq!(back.data, b"png");
+    // A path is checked by its size before it is staged.
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("big.png");
+    std::fs::write(&file, [0u8; 11]).unwrap();
+    let path = pb::AttachPathRequest {
+        space: ok.space.clone(),
+        path: file.display().to_string(),
+        media_type: "image/png".into(),
+        collection: "post".into(),
+        field: "photo".into(),
+        ..Default::default()
+    };
+    assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &path).unwrap_err().code(), ErrorCode::TooLarge);
+    std::fs::write(&file, [0u8; 10]).unwrap();
+    assert!(e.call::<pb::AttachReply>(Method::AttachPath, &path).is_ok());
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -1,5 +1,6 @@
 //! Ending access promptly (#45, T1): removing a device ends its server-issued sessions and closes its connection;
-//! a member removed from a space leaves its live topic at once, and the presence it shared there clears.
+//! a member removed from a space leaves its live topic at once, and the presence it shared and the channels it
+//! watched there clear.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -101,6 +102,61 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     drop(server);
 }
 
+/// The app's backend signs one device out (design §8.3): its connection closes, its unexpired access token is refused
+/// over HTTP too, the account's other sign-in is untouched, a second call is a 404, and the audit log and the
+/// device's `device.revoked` event say the admin did it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backend_removes_one_device() {
+    let server = common::start_with(SCHEMA, &Options { extra: SESSIONS, ..Options::default() }).await;
+    let addr = server.addr.clone();
+    let user = subject("evict");
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let c = Client::open(
+        Config::new(schema).path(server.dir.join("device.db")).token(token(&user)),
+        WsTransport::new(format!("ws://{addr}/v1/sync")),
+    )
+    .unwrap();
+    let device = c.read(|s| Ok(s.device_id())).unwrap();
+    let me = teisync_crypto::keys::AccountKeys::generate().unwrap();
+    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
+    assert_eq!(http(&addr, "POST", "/v1/devices", &token(&user), &cert).await.0, 204);
+    let (status, s1) =
+        post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user), "device": device.to_string() })).await;
+    assert_eq!(status, 200, "{s1}");
+    let access = s1["access_token"].as_str().unwrap().to_owned();
+    c.set_token(access.clone());
+    c.start();
+    live(&c).await;
+    assert_eq!(http(&addr, "GET", "/v1/devices", &access, "").await.0, 200);
+    let (status, other) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    assert_eq!(status, 200, "{other}");
+
+    let path = format!("/v1/admin/accounts/{user}/devices/{device}?issuer=https://auth.test&tenant={TENANT}");
+    assert_eq!(http(&addr, "DELETE", &path, "nope", "").await.0, 401, "admin token required");
+    assert_eq!(http(&addr, "DELETE", &path, ADMIN, "").await.0, 204);
+    tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s != SyncStatus::Live))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(http(&addr, "GET", "/v1/devices", &access, "").await.0, 401, "its unexpired token is refused");
+    assert_eq!(post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": s1["refresh_token"] })).await.0, 401);
+    let (status, kept) = post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": other["refresh_token"] })).await;
+    assert_eq!(status, 200, "the other sign-in lives on: {kept}");
+    assert_eq!(http(&addr, "DELETE", &path, ADMIN, "").await.0, 404, "already gone");
+    let unknown =
+        format!("/v1/admin/accounts/{user}/devices/{}?issuer=https://auth.test", teisync::DeviceId::new_random());
+    assert_eq!(http(&addr, "DELETE", &unknown, ADMIN, "").await.0, 404);
+
+    let (status, audit) = http(&addr, "GET", &format!("/v1/admin/audit?tenant={TENANT}&limit=1000"), ADMIN, "").await;
+    assert_eq!(status, 200, "{audit}");
+    let audit: Json = serde_json::from_str(&audit).unwrap();
+    let entry = audit["entries"].as_array().unwrap().iter().find(|e| e["target"] == device.to_string().as_str());
+    assert_eq!(entry.map(|e| e["action"].clone()), Some(json!("device_removed")), "{audit}");
+    drop(c);
+    drop(server);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removed_members_presence_clears_at_once() {
     let server = common::start(SCHEMA).await;
@@ -127,15 +183,19 @@ async fn a_removed_members_presence_clears_at_once() {
     live(&a).await;
     live(&b).await;
 
-    // Ana shares where she is; Ben sees it.
+    // Ana shares where she is; Ben sees it. Ana has the map open, and Ben, sharing too, counts her.
     a.send(space, "location", Value::from("48.85,2.35"), 0);
     assert!(eventually(|| b.presence(space, "location").len() == 1).await, "ben sees ana");
+    let watching = a.watch(space, "location");
+    b.send(space, "location", Value::from("48.80,2.30"), 0);
+    assert!(eventually(|| b.watchers(space, "location") == Some(1)).await, "ana watches");
 
     // Ana is removed from the space: Ben stops seeing her at once, long before the minute-long TTL, and her
     // connection stays open for her other spaces.
     let removal = format!(r#"{{"tenant":"{TENANT}","members":[{{"subject":"{ana}","role":2,"removed":true}}]}}"#);
     assert_eq!(http(&addr, "PUT", &format!("/v1/admin/spaces/{space}/members"), ADMIN, &removal).await.0, 204);
     assert!(eventually(|| b.presence(space, "location").is_empty()).await, "ana's presence cleared");
+    assert!(eventually(|| b.watchers(space, "location") == Some(0)).await, "and her watch");
     assert_eq!(*a.status().borrow(), SyncStatus::Live);
 
     // What she sends there now reaches no one.
@@ -143,6 +203,102 @@ async fn a_removed_members_presence_clears_at_once() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(b.presence(space, "location").is_empty(), "a removed member can't share");
 
-    drop((a, b));
+    drop((a, b, watching));
+    drop(server);
+}
+
+/// Registers a new device for `user`, certified by the account's keys `me`, and returns its id.
+async fn register(addr: &str, user: &str, me: &teisync_crypto::keys::AccountKeys) -> teisync::DeviceId {
+    let device = teisync::DeviceId::new_random();
+    let cert = me.certify(device, &teisync_crypto::keys::DeviceKeys::generate().unwrap().public(), 1);
+    let cert = format!(r#"{{"cert":"{}"}}"#, hex(&cert.to_bytes().unwrap()));
+    assert_eq!(http(addr, "POST", "/v1/devices", &token(user), &cert).await.0, 204);
+    device
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backend_removes_many_devices_once() {
+    let server = common::start_with(SCHEMA, &Options::default()).await;
+    let addr = server.addr.clone();
+    let (ann, bo) = (subject("batch-a"), subject("batch-b"));
+    let keys = || teisync_crypto::keys::AccountKeys::generate().unwrap();
+    let (ann_keys, bo_keys) = (keys(), keys());
+    let (a1, a2) = (register(&addr, &ann, &ann_keys).await, register(&addr, &ann, &ann_keys).await);
+    let (b1, kept) = (register(&addr, &bo, &bo_keys).await, register(&addr, &ann, &ann_keys).await);
+    let unknown = teisync::DeviceId::new_random();
+    let batch = |dry_run: bool| {
+        json!({ "issuer": "https://auth.test", "dry_run": dry_run, "devices": [
+            { "subject": ann, "device": a1.to_string() },
+            { "subject": ann, "device": a2.to_string() },
+            { "subject": bo, "device": b1.to_string() },
+            { "subject": ann, "device": unknown.to_string() },
+            { "subject": ann, "device": "not-a-device" },
+        ]})
+        .to_string()
+    };
+    let run = |body: String| {
+        let addr = addr.clone();
+        async move {
+            // A 503 is a retry the API asks for: on MySQL, tests sharing the database can deadlock the batch,
+            // which then rolls back whole.
+            let mut tries = 0;
+            let (status, out) = loop {
+                let (status, out) = http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &body).await;
+                tries += 1;
+                if status != 503 || tries == 5 {
+                    break (status, out);
+                }
+                tokio::time::sleep(Duration::from_millis(100 * tries)).await;
+            };
+            assert_eq!(status, 200, "{out}");
+            let out: Json = serde_json::from_str(&out).unwrap();
+            let results: Vec<String> =
+                out["results"].as_array().unwrap().iter().map(|r| r["result"].as_str().unwrap().to_owned()).collect();
+            (out, results)
+        }
+    };
+    let active = |user: String| {
+        let addr = addr.clone();
+        async move {
+            let (_, list) = http(&addr, "GET", "/v1/devices", &token(&user), "").await;
+            let list: Json = serde_json::from_str(&list).unwrap();
+            list["devices"].as_array().unwrap().iter().filter(|d| d["revoked_ms"].is_null()).count()
+        }
+    };
+
+    assert_eq!(http(&addr, "POST", "/v1/admin/devices/remove", "nope", &batch(false)).await.0, 401);
+    // A dry run says what would go and changes nothing.
+    let (out, results) = run(batch(true)).await;
+    assert_eq!(results, ["would_remove", "would_remove", "would_remove", "gone", "invalid"], "{out}");
+    assert_eq!((out["removed"].as_u64(), out["gone"].as_u64(), out["invalid"].as_u64()), (Some(3), Some(1), Some(1)));
+    assert_eq!(active(ann.clone()).await, 3);
+    // The real run removes them, the other device stays, and a second run finds them all gone.
+    let (out, results) = run(batch(false)).await;
+    assert_eq!(results, ["removed", "removed", "removed", "gone", "invalid"], "{out}");
+    assert_eq!(active(ann.clone()).await, 1, "{kept} stays");
+    assert_eq!(active(bo.clone()).await, 0);
+    let (out, results) = run(batch(false)).await;
+    assert_eq!(results, ["gone", "gone", "gone", "gone", "invalid"], "{out}");
+    assert_eq!(out["removed"], 0);
+
+    // Each removal is audited as a single one is.
+    let (_, audit) = http(&addr, "GET", &format!("/v1/admin/audit?tenant={TENANT}&limit=1000"), ADMIN, "").await;
+    let audit: Json = serde_json::from_str(&audit).unwrap();
+    // Other suites share the tenant on MySQL and Postgres, so only this run's devices count.
+    let ours = [a1.to_string(), a2.to_string(), b1.to_string()];
+    let removed = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "device_removed" && ours.iter().any(|d| e["target"] == d.as_str()))
+        .count();
+    assert_eq!(removed, 3, "{audit}");
+
+    // Limits: an issuer no tenant trusts, and too many devices in one call.
+    let stranger = json!({ "issuer": "https://nobody.test", "devices": [] }).to_string();
+    assert_eq!(http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &stranger).await.0, 404);
+    let item = json!({ "subject": ann, "device": unknown.to_string() });
+    let huge = json!({ "issuer": "https://auth.test", "devices": vec![item; 1001] }).to_string();
+    assert_eq!(http(&addr, "POST", "/v1/admin/devices/remove", ADMIN, &huge).await.0, 400);
     drop(server);
 }

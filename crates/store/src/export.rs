@@ -1,152 +1,356 @@
-//! Exporting a space from this device (design §8b, #174): the format is [`teisync_schema::export`].
+//! A space's data as JSON lines, and back into a local space (the `data.jsonl` of the export format, design §8b).
 //!
-//! [`Store::export_space`] gives what this device holds of a space, decrypted: the way out for private spaces.
-//! [`Store::import_export`] reads an export back into a new local space.
+//! One line per record, append chunk, kv entry and series chunk, collections in id order:
+//!
+//! ```text
+//! {"type":"record","collection":"note","id":"0193…","deleted":false,"fields":{"title":"Hi"},"created_by":"0193…","updated_by":"0193…"}
+//! {"type":"items","collection":"log","id":"0193…","items":[…]}
+//! {"type":"kv","collection":"prefs","key":"theme","value":"dark"}        ("key_bytes":[…] when not UTF-8)
+//! {"type":"series","collection":"track","parent":"0193…","seq":1,"points":[[0,277,853],[1000,278,851]]}
+//! ```
+//!
+//! `created_by` and `updated_by` name the accounts that created and last wrote a record (design §14.1, G1), when
+//! known: an account id in readable and server spaces, an identity key in hex in private ones. An import ignores
+//! them. Field values follow [`teisync_schema::json`] (tagged where the schema gives no type); files go through the caller, which knows where their bytes are.
+//! An import writes the lines as new changes of a local space: record ids stay, merge state doesn't (every field
+//! is a write of this device), and series chunks are numbered again in the same order. Lines of a type this
+//! version doesn't know, and collections or fields the schema doesn't have, are skipped and counted.
+
+use std::io::{BufRead, Write};
 
 use rusqlite::params;
-use teisync_foundation::{Points, RecordId, SpaceId, Value};
-use teisync_merge::{KvEntry, Op};
-use teisync_schema::export::{Export, ExportedCollection, ExportedEntry, ExportedRecord, ExportedSeries, ITEMS};
-use teisync_schema::{Collection, CollectionKind, sqlite};
+use serde_json::{Map, Value as Json, json};
+use teisync_foundation::{BlobRefBytes, FieldTag, Points, RecordId, SpaceId, Value};
+use teisync_merge::Record;
+pub use teisync_schema::json::{FileIn, FileOut};
+use teisync_schema::json::{field_json, json_value, untyped_json};
+use teisync_schema::{Collection, CollectionKind, FieldType, Schema, sqlite};
 
 use crate::codec::dec;
-use crate::store::load_visible;
-use crate::{SeriesRange, Store, StoreError};
+use crate::local::is_local_space;
+use crate::{Store, StoreError};
+
+/// The longest line an import reads.
+const MAX_LINE: u64 = 64 << 20;
+
+/// Lines an import writes per transaction (a series chunk always goes alone).
+const BATCH: usize = 256;
+
+/// What an export wrote, or an import read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct ExportCounts {
+    /// Records of table collections (those in Trash too).
+    pub records: u64,
+    /// Chunks of append collections without a parent.
+    pub items: u64,
+    /// Kv entries.
+    pub kv: u64,
+    /// Series chunks.
+    pub series: u64,
+    /// Import only: lines and fields left out (a type, collection or field this version or schema doesn't have).
+    pub skipped: u64,
+}
+
+fn io(e: std::io::Error) -> StoreError {
+    StoreError::File(e)
+}
+
+fn line(out: &mut dyn Write, v: &Json) -> Result<(), StoreError> {
+    serde_json::to_writer(&mut *out, v).map_err(|e| StoreError::File(e.into()))?;
+    out.write_all(b"\n").map_err(io)
+}
+
+fn sorted(schema: &teisync_schema::Schema) -> Vec<&Collection> {
+    let mut cs: Vec<&Collection> = schema.collections.values().collect();
+    cs.sort_by_key(|c| c.id);
+    cs
+}
 
 impl Store {
-    /// Exports what this device holds of `space`: live records (local fields included), kv entries and series, as
-    /// of now. Deleted records are left out.
-    pub fn export_space(&self, space: SpaceId) -> Result<Export, StoreError> {
-        let mut export = Export::new(space, self.schema.version, self.wall.now_ms());
-        for c in self.schema.collections.values() {
-            let out = match c.kind {
-                CollectionKind::Kv => self.export_kv(c, space)?,
-                CollectionKind::Append if c.parent.is_some() => self.export_series(c, space)?,
-                _ => self.export_records(c, space)?,
-            };
-            if !out.is_empty() {
-                export.collections.insert(c.name.clone(), out);
-            }
-        }
-        Ok(export)
+    /// Writes every record, append chunk, kv entry and series chunk of `space` this device holds as JSON lines
+    /// (records in Trash too; expired kv entries not). `file` writes each file reference. Secret fields
+    /// (`class = "c4"`) are left out.
+    pub fn export_lines(
+        &self,
+        space: SpaceId,
+        out: &mut dyn Write,
+        file: FileOut<'_>,
+    ) -> Result<ExportCounts, StoreError> {
+        self.lines(space, out, file, teisync_schema::Field::may_export)
     }
 
-    fn export_records(&self, c: &Collection, space: SpaceId) -> Result<ExportedCollection, StoreError> {
-        let mut st =
-            self.conn.prepare_cached(&format!("SELECT id FROM {} WHERE _space = ?1", sqlite::table_name(c)))?;
-        let ids: Vec<Vec<u8>> = st.query_map([space.as_bytes()], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let mut records = Vec::new();
-        for id in ids.iter().filter_map(|b| RecordId::from_slice(b)) {
-            let Some(r) = load_visible(&self.conn, &self.schema, space, c.id, id)? else { continue };
-            records.extend(ExportedRecord::from_record(c, &r));
-        }
-        let mut out = ExportedCollection::default();
-        out.records = records;
-        Ok(out)
-    }
-
-    fn export_kv(&self, c: &Collection, space: SpaceId) -> Result<ExportedCollection, StoreError> {
-        let mut st =
-            self.conn.prepare_cached("SELECT key, entry FROM _ts_kv WHERE space = ?1 AND coll = ?2 ORDER BY key")?;
-        let rows = st
-            .query_map(params![space.as_bytes(), c.id.0], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let (key, e) = row?;
-            let e: KvEntry = dec(&e)?;
-            if let Some(value) = e.value {
-                entries.push(ExportedEntry::new(key, value, e.expires_at));
-            }
-        }
-        let mut out = ExportedCollection::default();
-        out.entries = entries;
-        Ok(out)
-    }
-
-    fn export_series(&self, c: &Collection, space: SpaceId) -> Result<ExportedCollection, StoreError> {
-        let parents: Vec<RecordId> = {
-            let mut st = self.conn.prepare_cached(
-                "SELECT DISTINCT parent FROM _ts_series WHERE space = ?1 AND coll = ?2 ORDER BY parent",
-            )?;
-            let rows = st.query_map(params![space.as_bytes(), c.id.0], |r| r.get::<_, Vec<u8>>(0))?;
-            rows.filter_map(|r| r.map(|b| RecordId::from_slice(&b)).transpose()).collect::<Result<_, _>>()?
+    /// Calls `each` with every file reference `space` holds on this device (in records, Trash too, kv entries and
+    /// append chunks), whatever its field's class: what must be kept, not what may be shown.
+    pub fn file_refs(&self, space: SpaceId, each: &mut dyn FnMut(&BlobRefBytes)) -> Result<(), StoreError> {
+        let mut file = |b: &BlobRefBytes| {
+            each(b);
+            Json::Null
         };
-        let mut series = Vec::new();
-        for parent in parents {
-            let parts = self.read_series(space, &c.name, parent, SeriesRange::default())?.parts;
-            let Some(first) = parts.first() else { continue };
-            let columns = first.points.columns();
-            series.push(ExportedSeries::new(
-                parent,
-                columns,
-                parts.into_iter().map(|p| p.points.into_values()).collect(),
-            ));
-        }
-        let mut out = ExportedCollection::default();
-        out.series = series;
-        Ok(out)
+        self.lines(space, &mut std::io::sink(), &mut file, |_| true).map(|_| ())
     }
 
-    /// Reads an export into a new local space (kind `import`), keeping record ids, and returns the space. Fails
-    /// with [`StoreError::Invalid`] for a collection or field this schema doesn't have, or one of the wrong kind.
-    pub fn import_export(&mut self, export: &Export) -> Result<SpaceId, StoreError> {
-        let schema = self.schema.clone();
-        let mut ops = Vec::new();
-        let mut chunks = Vec::new();
-        for (name, data) in &export.collections {
-            let c = schema.collections.get(name).ok_or_else(|| unknown(&format!("collection `{name}`")))?;
-            for r in &data.records {
-                ops.push(match c.kind {
-                    CollectionKind::Append if c.parent.is_none() => {
-                        let items = match r.fields.get(ITEMS) {
-                            Some(Value::List(items)) => items.clone(),
+    /// [`Store::export_lines`] with the fields `carries` lets through.
+    fn lines(
+        &self,
+        space: SpaceId,
+        out: &mut dyn Write,
+        file: FileOut<'_>,
+        carries: fn(&teisync_schema::Field) -> bool,
+    ) -> Result<ExportCounts, StoreError> {
+        let mut n = ExportCounts::default();
+        let s = space.as_bytes().as_slice();
+        for c in sorted(&self.schema) {
+            match c.kind {
+                CollectionKind::Table => {
+                    for trash in [false, true] {
+                        for row in self.list(space, &c.name, trash)? {
+                            let fields: Map<String, Json> = row
+                                .fields
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    let f = c.fields.get(k).filter(|f| carries(f))?;
+                                    Some((k.clone(), field_json(&f.ty, v, file)))
+                                })
+                                .collect();
+                            let mut l = json!({
+                                "type": "record", "collection": c.name, "id": row.id.to_string(),
+                                "deleted": row.deleted, "fields": fields,
+                            });
+                            // Who created and last wrote it, when known (design §14.1, G1).
+                            if let Some(a) = row.created_by {
+                                l["created_by"] = a.to_string().into();
+                            }
+                            if let Some(a) = row.updated_by {
+                                l["updated_by"] = a.to_string().into();
+                            }
+                            line(out, &l)?;
+                            n.records += 1;
+                        }
+                    }
+                }
+                CollectionKind::Kv => {
+                    for (key, value) in self.kv_entries(space, &c.name)? {
+                        let mut v = json!({ "type": "kv", "collection": c.name, "value": untyped_json(&value, file) });
+                        match String::from_utf8(key) {
+                            Ok(k) => v["key"] = k.into(),
+                            Err(e) => v["key_bytes"] = e.into_bytes().into(),
+                        }
+                        line(out, &v)?;
+                        n.kv += 1;
+                    }
+                }
+                CollectionKind::Append if c.parent.is_some() => {
+                    let mut st = self.conn.prepare_cached(
+                        "SELECT parent, seq, points FROM _ts_series WHERE space = ?1 AND coll = ?2 \
+                         ORDER BY parent, seq, id",
+                    )?;
+                    let mut rows = st.query(params![s, c.id.0])?;
+                    while let Some(r) = rows.next()? {
+                        let parent = RecordId::from_slice(&r.get::<_, Vec<u8>>(0)?)
+                            .ok_or_else(|| StoreError::Corrupt("series parent".into()))?;
+                        let points =
+                            Points::decode(&r.get::<_, Vec<u8>>(2)?).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                        let rows: Vec<&[i64]> = points.rows().collect();
+                        line(
+                            out,
+                            &json!({
+                                "type": "series", "collection": c.name, "parent": parent.to_string(),
+                                "seq": r.get::<_, i64>(1)?, "points": rows,
+                            }),
+                        )?;
+                        n.series += 1;
+                    }
+                }
+                CollectionKind::Append => {
+                    let mut st = self.conn.prepare(&format!(
+                        "SELECT _meta FROM {} WHERE _space = ?1 ORDER BY _created_hlc, id",
+                        sqlite::table_name(c)
+                    ))?;
+                    let mut rows = st.query([s])?;
+                    while let Some(r) = rows.next()? {
+                        let Some(meta) = r.get::<_, Option<Vec<u8>>>(0)? else { continue };
+                        let rec: Record = dec(&meta)?;
+                        let items = match rec.get(FieldTag(0)) {
+                            Some(Value::List(items)) => items,
                             _ => Vec::new(),
                         };
-                        Op::Append { coll: c.id, rec: r.id, items, series: None }
+                        let items: Vec<Json> = items.iter().map(|v| untyped_json(v, file)).collect();
+                        line(
+                            out,
+                            &json!({ "type": "items", "collection": c.name, "id": rec.id.to_string(), "items": items }),
+                        )?;
+                        n.items += 1;
                     }
-                    CollectionKind::Table => {
-                        let fields = r
-                            .fields
-                            .iter()
-                            .map(|(f, v)| {
-                                let field = c.fields.get(f).ok_or_else(|| unknown(&format!("field `{name}.{f}`")))?;
-                                Ok((field.tag, v.clone()))
-                            })
-                            .collect::<Result<_, StoreError>>()?;
-                        Op::Create { coll: c.id, rec: r.id, fields }
-                    }
-                    _ => return Err(unknown(&format!("records in `{name}`"))),
-                });
-            }
-            if !data.entries.is_empty() && c.kind != CollectionKind::Kv {
-                return Err(unknown(&format!("entries in `{name}`")));
-            }
-            ops.extend(data.entries.iter().map(|e| Op::KvPut {
-                coll: c.id,
-                key: e.key.clone(),
-                value: e.value.clone(),
-                expires_at: e.expires_at,
-            }));
-            if !data.series.is_empty() && (c.kind != CollectionKind::Append || c.parent.is_none()) {
-                return Err(unknown(&format!("series in `{name}`")));
-            }
-            for s in &data.series {
-                for values in &s.chunks {
-                    let points = Points::new(s.columns, values.clone())
-                        .map_err(|e| StoreError::Invalid(format!("export: series of `{name}`: {e}")))?;
-                    chunks.push((name.as_str(), s.parent, points));
                 }
             }
         }
-        let space = self.create_local_space("import")?;
-        self.write(space, |w| ops.into_iter().try_for_each(|op| w.push_op(op)))?;
-        for (coll, parent, points) in chunks {
-            self.write(space, |w| w.append_series(coll, parent, &points).map(|_| ()))?;
+        Ok(n)
+    }
+
+    /// Writes JSON lines made by [`Store::export_lines`] into the local space `target`, a batch of lines per
+    /// transaction; `file` reads each file object back. Fails with [`StoreError::Invalid`] unless `target` is a
+    /// local space, or on a line it can't read (what was written before stays: delete the space to undo).
+    pub fn import_lines(
+        &mut self,
+        target: SpaceId,
+        input: &mut dyn BufRead,
+        file: FileIn<'_>,
+    ) -> Result<ExportCounts, StoreError> {
+        if !is_local_space(&self.conn, target)? {
+            return Err(StoreError::Invalid("imports go to a local space".into()));
         }
-        Ok(space)
+        let mut n = ExportCounts::default();
+        let mut batch = Vec::new();
+        let mut buf = Vec::new();
+        let mut at = 0u64;
+        loop {
+            buf.clear();
+            let read = std::io::Read::take(&mut *input, MAX_LINE + 1).read_until(b'\n', &mut buf).map_err(io)?;
+            if read == 0 {
+                break;
+            }
+            at += 1;
+            if read as u64 > MAX_LINE {
+                return Err(StoreError::Invalid(format!("line {at} of the export is too long")));
+            }
+            if buf.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let j: Json = serde_json::from_slice(&buf)
+                .map_err(|e| StoreError::Invalid(format!("line {at} of the export: {e}")))?;
+            let item = self
+                .parse_line(&j, file, &mut n)
+                .map_err(|e| StoreError::Invalid(format!("line {at} of the export: {e}")))?;
+            match item {
+                None => n.skipped += 1,
+                // A series chunk goes alone, and so does a key of a kv collection that keeps only its latest entries.
+                Some(i) if i.alone(&self.schema) => {
+                    self.flush(target, &mut batch)?;
+                    batch.push(i);
+                    self.flush(target, &mut batch)?;
+                }
+                Some(i) => {
+                    batch.push(i);
+                    if batch.len() >= BATCH {
+                        self.flush(target, &mut batch)?;
+                    }
+                }
+            }
+        }
+        self.flush(target, &mut batch)?;
+        Ok(n)
+    }
+
+    /// One line as an item to write; `None` when this schema or version has no place for it.
+    fn parse_line(&self, j: &Json, file: FileIn<'_>, n: &mut ExportCounts) -> Result<Option<Item>, String> {
+        let coll = |kind: CollectionKind, series: bool| {
+            j["collection"]
+                .as_str()
+                .and_then(|name| self.schema.collection(name))
+                .filter(|c| c.kind == kind && c.parent.is_some() == series)
+        };
+        let id = |key: &str| -> Result<RecordId, String> {
+            j[key].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| format!("`{key}` is not an id"))
+        };
+        Ok(Some(match j["type"].as_str() {
+            Some("record") => {
+                let Some(c) = coll(CollectionKind::Table, false) else { return Ok(None) };
+                let mut fields = Vec::new();
+                for (name, v) in j["fields"].as_object().into_iter().flatten() {
+                    // An export made before a rename names the field by an alias.
+                    let Some(f) = c.field_named(name).filter(|f| !f.retired) else {
+                        n.skipped += 1;
+                        continue;
+                    };
+                    fields.push((f.name.clone(), json_value(&f.ty, v, file).map_err(|e| format!("{name}: {e}"))?));
+                }
+                n.records += 1;
+                Item::Record { coll: c.name.clone(), id: id("id")?, fields, deleted: j["deleted"] == true }
+            }
+            Some("items") => {
+                let Some(c) = coll(CollectionKind::Append, false) else { return Ok(None) };
+                let items = j["items"].as_array().ok_or("`items` is not an array")?;
+                let items = items.iter().map(|v| json_value(&FieldType::Any, v, file)).collect::<Result<_, _>>()?;
+                n.items += 1;
+                Item::Items { coll: c.name.clone(), id: id("id")?, items }
+            }
+            Some("kv") => {
+                let Some(c) = coll(CollectionKind::Kv, false) else { return Ok(None) };
+                let key = match (&j["key"], &j["key_bytes"]) {
+                    (Json::String(k), _) => k.as_bytes().to_vec(),
+                    (_, Json::Array(a)) => a
+                        .iter()
+                        .map(|x| x.as_u64().and_then(|b| u8::try_from(b).ok()))
+                        .collect::<Option<_>>()
+                        .ok_or("`key_bytes` is not bytes")?,
+                    _ => return Err("a kv line needs `key` or `key_bytes`".into()),
+                };
+                let value = json_value(&FieldType::Any, &j["value"], file)?;
+                n.kv += 1;
+                Item::Kv { coll: c.name.clone(), key, value }
+            }
+            Some("series") => {
+                let Some(c) = coll(CollectionKind::Append, true) else { return Ok(None) };
+                let rows = j["points"].as_array().ok_or("`points` is not an array")?;
+                let columns = rows.first().and_then(Json::as_array).map_or(0, Vec::len);
+                let mut values = Vec::with_capacity(rows.len() * columns);
+                for r in rows {
+                    let r = r.as_array().filter(|r| r.len() == columns).ok_or("points of unequal length")?;
+                    for v in r {
+                        values.push(v.as_i64().ok_or("a point holds a value that isn't an integer")?);
+                    }
+                }
+                let points = Points::new(columns, values).map_err(|e| e.to_string())?;
+                n.series += 1;
+                Item::Series { coll: c.name.clone(), parent: id("parent")?, points }
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn flush(&mut self, target: SpaceId, batch: &mut Vec<Item>) -> Result<(), StoreError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(batch);
+        self.write(target, |w| {
+            for i in items {
+                match i {
+                    Item::Record { coll, id, fields, deleted } => {
+                        w.create_with_id(&coll, id, fields.iter().map(|(k, v)| (k.as_str(), v.clone())))?;
+                        if deleted {
+                            w.delete(&coll, id)?;
+                        }
+                    }
+                    Item::Items { coll, id, items } => w.append_with_id(&coll, id, items)?,
+                    Item::Kv { coll, key, value } => w.kv_put(&coll, &key, value, None)?,
+                    Item::Series { coll, parent, points } => {
+                        w.append_series(&coll, parent, &points)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
-fn unknown(what: &str) -> StoreError {
-    StoreError::Invalid(format!("export: {what} isn't in this schema"))
+/// One line, ready to write.
+enum Item {
+    Record { coll: String, id: RecordId, fields: Vec<(String, Value)>, deleted: bool },
+    Items { coll: String, id: RecordId, items: Vec<Value> },
+    Kv { coll: String, key: Vec<u8>, value: Value },
+    Series { coll: String, parent: RecordId, points: Points },
+}
+
+impl Item {
+    /// Whether it is written in a change of its own.
+    fn alone(&self, schema: &Schema) -> bool {
+        match self {
+            Self::Series { .. } => true,
+            Self::Kv { coll, .. } => schema.collection(coll).is_some_and(Collection::latest),
+            Self::Record { .. } | Self::Items { .. } => false,
+        }
+    }
 }

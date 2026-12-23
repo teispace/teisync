@@ -25,12 +25,16 @@ use teisync_server_core::CoreError;
 use teisync_storage::SyncStore;
 
 use crate::Gateway;
-use crate::rest::{fail, hex, principal, unhex_vec};
+use crate::rest::{fail, hex, principal, principal_read, unhex_vec};
 
-#[derive(Deserialize)]
+/// A device's registration.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = DeviceRegistration)]
 struct CertIn {
+    /// Hex of the postcard `DeviceCert`: this device's signing key, certified by the account's identity.
     cert: String,
+    /// Hex of the account's `AccountCard` (its box key, signed by the same identity), to publish it too.
     #[serde(default)]
     card: Option<String>,
 }
@@ -51,12 +55,28 @@ pub(crate) fn refusal(e: &CoreError) -> Response {
     }
 }
 
+/// Registers this device's signing key.
+///
+/// `POST /v1/devices`: registers this device's signing key, and publishes the account's card (its box key, signed
+/// by the same identity) when given (204). Do it once after sign-in, before pushing to or joining private spaces.
+#[utoipa::path(
+    post,
+    path = "/v1/devices",
+    operation_id = "registerDevice",
+    tag = "devices",
+    request_body = CertIn,
+    responses(
+        (status = 204, description = "Registered"),
+        (status = 403, description = "The certificate or card is refused", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn register<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
     Json(body): Json<CertIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -77,11 +97,24 @@ async fn register<S: SyncStore, A: Authenticator, B: Bus>(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Lists the account's devices.
+///
+/// `GET /v1/devices`: the account's devices, oldest first. The account checks each certificate itself (they are
+/// signed by its identity); a device that revokes another hands the account's new box key to the active ones. A
+/// read-only credential may call it.
+#[utoipa::path(
+    get,
+    path = "/v1/devices",
+    operation_id = "listDevices",
+    tag = "devices",
+    responses((status = 200, description = "The account's devices", body = DeviceList)),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal_read(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -104,12 +137,52 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// The account's devices.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct DeviceList {
+    /// Oldest first.
+    devices: Vec<DeviceEntry>,
+}
+
+/// One of the account's devices.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct DeviceEntry {
+    /// The device id (UUID).
+    device: String,
+    /// Hex of its postcard `DeviceCert`.
+    cert: String,
+    /// When it was registered (Unix milliseconds).
+    created_ms: i64,
+    /// When it was removed (Unix milliseconds), or `null` while it is active.
+    revoked_ms: Option<i64>,
+}
+
+/// Removes one of the account's devices.
+///
+/// `DELETE /v1/devices/{device}`: removes one of the account's devices (a lost phone): its key stops working, its
+/// server-issued sessions end (refresh tokens bound to it stop working), its open connections close, and it can't
+/// connect again (204, or 404 when there was neither an active registration nor a session to end).
+#[utoipa::path(
+    delete,
+    path = "/v1/devices/{device}",
+    operation_id = "removeDevice",
+    tag = "devices",
+    params(("device" = String, Path, description = "The device id (UUID)")),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 403, description = "Refused", body = crate::openapi::Error),
+        (status = 404, description = "No such active device", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(device): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -123,3 +196,8 @@ async fn remove<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => refusal(&e),
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(register, list, remove))]
+pub(crate) struct Doc;

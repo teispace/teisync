@@ -32,6 +32,13 @@ impl From<ErrorKind> for pb::ErrorCode {
 impl pb::Error {
     /// An error reply of `kind` with a developer-facing message.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { code: pb::ErrorCode::from(kind).into(), message: message.into() }
+        Self { code: pb::ErrorCode::from(kind).into(), message: message.into(), retry_after_ms: 0 }
+    }
+
+    /// The same error, telling the app how long the server asked it to wait before trying again (0 for no wait).
+    #[must_use]
+    pub fn with_retry_after_ms(mut self, ms: u64) -> Self {
+        self.retry_after_ms = ms;
+        self
     }
 }

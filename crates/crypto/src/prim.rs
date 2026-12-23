@@ -87,3 +87,20 @@ pub(crate) fn open(key: &Secret32, nonce: &[u8; 24], aad: &[u8], ct: &[u8]) -> R
     let c = XChaCha20Poly1305::new_from_slice(&key.0).map_err(|_| CryptoError::Malformed("key"))?;
     c.decrypt(&XNonce::from(*nonce), Payload { msg: ct, aad }).map_err(|_| CryptoError::Decrypt)
 }
+
+/// Seals `msg` under a fresh random nonce: `nonce ‖ ciphertext`.
+pub(crate) fn seal_framed(key: &Secret32, aad: &[u8], msg: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let nonce = random::<24>()?;
+    Ok([nonce.as_slice(), &seal(key, &nonce, aad, msg)?].concat())
+}
+
+/// Opens [`seal_framed`]; `what` names the value in the error when it is too short to hold a nonce.
+pub(crate) fn open_framed(
+    key: &Secret32,
+    aad: &[u8],
+    sealed: &[u8],
+    what: &'static str,
+) -> Result<Vec<u8>, CryptoError> {
+    let (nonce, ct) = sealed.split_first_chunk::<24>().ok_or(CryptoError::Malformed(what))?;
+    open(key, nonce, aad, ct)
+}

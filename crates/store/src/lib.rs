@@ -10,16 +10,21 @@
 //!
 //! The store is synchronous and owns one connection; the client runs it on its own thread.
 
+mod authors;
+mod cipher;
 mod codec;
 mod engine;
 mod error;
 mod export;
 mod files;
 mod franking;
+mod fts;
 mod grants;
 mod history;
 mod import;
 mod keys;
+mod leave;
+mod left;
 mod local;
 mod pending;
 mod read;
@@ -32,22 +37,24 @@ mod tags;
 mod windows;
 mod write;
 
+pub use authors::Author;
+pub use cipher::StoreKey;
 pub use error::StoreError;
-pub use files::{FileObject, NewUpload, Release, Upload, UploadState, staged_name};
+pub use export::{ExportCounts, FileIn, FileOut};
+pub use files::{FileObject, MAX_TRANSFER_WAIT_MS, NewUpload, Release, Upload, UploadState, staged_name};
 pub use franking::Franked;
-pub use history::{FieldChange, HISTORY_PER_RECORD, HistoryEntry, Undone};
+pub use fts::{SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, Snippet};
+pub use history::{FieldChange, HistoryEntry, SkipReason, TrashItem, UndoSkip, Undone};
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
-pub use keys::{KeyringRows, KeyringUpdate};
+pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};
+pub use leave::{LEAVE_CHUNK, LEAVE_MUTATION, RecordRef};
+pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};
 pub use pending::{PendingChange, PendingTarget, PendingTouch};
 pub use read::Row;
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
 pub use snapshot::SnapshotTook;
-pub use store::{Quarantined, Store, WINDOW_TTL_MS};
+pub use store::{LiveShareRecord, Quarantined, Store, WINDOW_TTL_MS};
 pub use tags::ChangeTags;
-pub use teisync_schema::export::{
-    EXPORT_FORMAT, EXPORT_JSON, EXPORT_VERSION, Export, ExportedCollection, ExportedEntry, ExportedFile,
-    ExportedRecord, ExportedSeries, ZipWriter, read_zip,
-};
 pub use windows::{Subscription, Window};
 pub use write::Writer;

@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+# Tells dependents' build scripts where the .proto files are (DEP_TEISYNC_PROTO_INCLUDE): teisync-client-proto imports
+# value.proto, and a published package can't reach into a sibling directory.
+links = "teisync_proto"
 
 [dependencies]
 prost.workspace = true

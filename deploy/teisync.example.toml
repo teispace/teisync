@@ -1,9 +1,12 @@
-# teisync-server configuration. Secrets can come from the environment instead:
-# TEISYNC_DATABASE_URL, TEISYNC_BUS_URL, TEISYNC_ADMIN_TOKEN, TEISYNC_METRICS_LISTEN.
+# teisync-server configuration. Every key is here, set or commented out (a test keeps it so). Secrets belong in the
+# environment, not this file: docs/operations.md, "Environment variables", lists every variable the server reads.
 
 listen = "0.0.0.0:8080"
 # The app's schema (TOML or JSON). Enables validation and server-side records in readable spaces.
 # schema = "/etc/teisync/schema.toml"
+# The region this server and its storage run in (a label, 1 to 32 of a-z, 0-9, -). When set, the server refuses to
+# start with a tenant whose residency names another region. Placement is yours: one deployment per region.
+# region = "eu"
 
 # TLS on the main listener (TLS 1.3 only; X25519MLKEM768, the hybrid post-quantum key exchange, preferred, with
 # X25519 for older clients). Leave out behind a proxy or load balancer that terminates TLS: give that proxy the same
@@ -44,10 +47,29 @@ level = "info"
 # TEISYNC_METRICS_LISTEN overrides it; leave out to turn the listener off. /healthz and /readyz are on the main
 # listener too.
 listen = "0.0.0.0:9464"
+# How often the database's size is sampled for teisync_storage_database_bytes and teisync_storage_table_* (seconds;
+# 0 turns it off). Postgres and MySQL answer from their statistics; SQLite counts the rows.
+# storage_size_secs = 300
+
+# OpenTelemetry traces over OTLP/HTTP (a server built with `--features otel`; without it, setting this is an error).
+# The spans are the ones the JSON logs show (connections, requests, sync operations), with ids and operation names,
+# never private values. OTEL_EXPORTER_OTLP_ENDPOINT overrides the endpoint.
+# [otel]
+# endpoint = "http://otel-collector:4318"   # /v1/traces is added
+# service_name = "teisync-server"
+# sample_ratio = 0.1                        # share of traces kept; a trace started upstream keeps its caller's choice
 
 [limits]
-# Every value has a safe default; set only what you change. Rates are token buckets held per node:
-# { per_sec, burst }, per_sec = 0 turns one off. Refusals tell the device how long to wait.
+# Every value has a safe default; set only what you change. Rates are GCRA buckets: { per_sec, burst }, per_sec = 0
+# turns one off. A request takes one from each of its scopes, narrowest first (connection, device, account, ip,
+# tenant), and is refused at the first that is dry: 429 with Retry-After over HTTP, quota with retry_after_ms over
+# sync, and the device waits that long. With a Valkey bus the rates hold across the cluster (one script call per
+# request); if Valkey doesn't answer within cluster_timeout_ms, each node holds them alone for a few seconds
+# (teisync_rate_limit_fallback_total counts those requests).
+# cluster = true                    # false: rates per node even with a Valkey bus
+# cluster_timeout_ms = 50           # 1 to 5000
+# trusted_proxies = ["10.0.0.0/8"]  # proxies whose X-Forwarded-For names the client (addresses or CIDR blocks);
+#                                   # set it before turning on an ip scope behind a load balancer
 # max_frame_bytes = 8388608         # largest frame a device may send (64 KiB to 16 MiB)
 # max_change_bytes = 1048576        # larger changes are refused for good (too_large)
 # max_spaces_per_account = 10000    # spaces an account may be in when it creates one
@@ -58,14 +80,34 @@ listen = "0.0.0.0:9464"
 # max_account_file_bytes = 5368709120    # file bytes an account commits, unless the backend set its own
 #                                        # (PUT /v1/admin/accounts/{account}/quota)
 # max_body_bytes = 4194304         # largest JSON request body (413 above); file bytes have their own limit
-# [limits.push]
+# [limits.push]       # scopes: ip, connection, device, account, tenant (ip is off by default everywhere)
+# ip = { per_sec = 0, burst = 0 }
 # connection = { per_sec = 20, burst = 100 }
+# device = { per_sec = 20, burst = 100 }
 # account = { per_sec = 50, burst = 200 }
 # tenant = { per_sec = 2000, burst = 5000 }
-# [limits.pull]       # pulls and key pulls: 50/200, 100/400, 5000/10000
-# [limits.subscribe]  # 10/50, 20/100, 1000/2000
-# [limits.http]       # authenticated HTTP routes, per account and tenant: 20/100, 1000/2000
+# [limits.pull]       # pulls and key pulls: connection and device 50/200, account 100/400, tenant 5000/10000
+# [limits.subscribe]  # connection and device 10/50, account 20/100, tenant 1000/2000
+# [limits.http]       # API requests: ip (every route, signed in or not), device, account 20/100, tenant 1000/2000
 # [limits.invite]     # invite-code claims, on top of http, per account and tenant: 1/10, 50/200
+# [limits.notify]     # notify requests, per account and tenant: 1/20, 500/2000
+# [limits.share]      # public share-link reads (no account), per link (the account scope) and tenant: 2/20, 200/1000
+# [limits.connect]    # sync connections: ip at the upgrade; device 2/20, account 10/100 and tenant at Hello
+# [limits.admin]      # admin API requests, per ip only (off)
+#
+# A tenant's own rates, in place of the ones above (any operation and scope but ip):
+# [[limits.tenant]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# [limits.tenant.push]
+# account = { per_sec = 100, burst = 400 }
+# [limits.tenant.pull]
+# [limits.tenant.subscribe]
+# [limits.tenant.http]
+# [limits.tenant.invite]
+# [limits.tenant.notify]
+# [limits.tenant.share]
+# [limits.tenant.connect]
+# [limits.tenant.admin]
 
 [timeouts]
 # hello_secs = 10              # from the WebSocket upgrade to Hello
@@ -109,13 +151,16 @@ listen = "0.0.0.0:9464"
 [events]
 # Events for the app's backend (design §8.5): every accepted change, membership change, device registered or
 # removed, and space created or deleted, written to a durable outbox with the write. Each feed below gets its own
-# copy. Webhooks are posted as {"events": [...]}, signed in the `teisync-signature` header:
-# t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>" with the feed's secret>. Check it, reject an old t
-# (replay), and de-duplicate by each event's `id`: delivery is at least once. A 2xx takes the whole post; anything
+# copy. Webhooks are posted as {"events": [...]}, signed with the Standard Webhooks headers (webhook-id,
+# webhook-timestamp, webhook-signature), which any Standard Webhooks library verifies: give it a `whsec_…` secret as
+# it is, any other secret as `whsec_` + its base64. The library rejects an old timestamp (replay); de-duplicate by
+# each event's `id`: delivery is at least once. Posts also carry the older `teisync-signature` header
+# (t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">), deprecated: turn it off per feed with
+# teisync_signature = false once your receiver uses the Standard Webhooks headers. A 2xx takes the whole post; anything
 # else is retried with backoff (Retry-After is honoured), one space's events always in order.
 # member.changed carries the acting account as `by` beside `member`; space.deleted carries `cause` (admin, member or
-# account.erased) and `by`. Feeds can also be defined, pulled, acknowledged and redelivered through
-# /v1/admin/events (design §8.5).
+# account.erased) and `by`. Feeds can also be defined, pulled, acknowledged, replayed from a cursor, and their dead
+# letters redelivered or discarded through /v1/admin/events (design §8.5).
 # max_pending = 1000000          # undelivered events a feed holds before its on_full applies
 # max_values_bytes = 65536       # field values per event; larger ones carry "fields_omitted": true
 # poll_ms = 500                  # how often each node looks for events to post
@@ -131,29 +176,131 @@ listen = "0.0.0.0:9464"
 # name = "backend"                         # letters, digits, - _ . (the metrics label)
 # kind = "webhook"                         # or "pull" (no url or secret)
 # url = "https://api.example.com/teisync/events"
-# secret_env = "TEISYNC_WEBHOOK_SECRET"    # or secret = "..." (16 to 256 bytes)
+# secret_env = "TEISYNC_WEBHOOK_SECRET"    # or secret = "..." (16 to 256 bytes; whsec_ + base64 of 32 random bytes is best)
+# old_secret_env = "TEISYNC_WEBHOOK_OLD_SECRET"   # or old_secret = "...": a rotation; it signs webhook-signature
+#                                          # beside the secret while listed, until the receiver uses the new one
+# teisync_signature = true                 # false: no deprecated teisync-signature header, Standard Webhooks only
 # tenant = "0193a1b2-0000-7000-8000-000000000001"   # only this tenant's events
 # kinds = ["record.*", "member.changed", "space.*", "device.*"]   # empty: every kind
 # space_kinds = ["team"]                   # empty: every space kind
+# spaces = ["0193a1b2-0000-7000-8000-0000000000aa"]   # only these spaces' events (needs tenant); empty: every space
 # collections = ["task"]                   # record and entry events of these only; empty: all
 # values = ["task"]                        # collections whose field values the events carry ("*": all), readable spaces only
 # max_pending = 100000
 # on_full = "drop"                         # or "block": writes that would emit to it wait (retry) until it drains
+# format = "teisync"                       # or "cloudevents": each post a CloudEvents 1.0 batch; or one event
+#                                          # per post: "cloudevents_structured" or "cloudevents_binary" (ce-* headers)
+
+# Push notifications (design §14.2 B6). Members ask the server to notify a space (POST /v1/spaces/{space}/notify);
+# the app's backend may too (POST /v1/admin/spaces/{space}/notify). Payloads are sealed on the device and opened by
+# the recipients' notification extensions: the server forwards them, never reads them. Absent: notify requests are
+# refused (501).
+# [notify]
+# poll_ms = 500
+# timeout_secs = 10
+# max_attempts = 8
+# placeholder = "New notification"   # APNs alert text when nothing is disclosed (the app's extension replaces it)
+# APNs, with a token-based provider key (.p8). apns_sandbox targets go to Apple's development service.
+# [notify.apns]
+# team_id = "ABCDE12345"
+# key_id = "KEY1234567"
+# key_file = "/run/secrets/apns-key.p8"      # or key_env = "TEISYNC_APNS_KEY"
+# FCM (HTTP v1), with a service account allowed to send messages. Messages are data-only: the app shows them.
+# [notify.fcm]
+# credentials_file = "/run/secrets/fcm-service-account.json"   # or credentials_env = "TEISYNC_FCM_CREDENTIALS"
+# Web Push (RFC 8030): browsers and UnifiedPush distributors. Each message is encrypted for its subscription
+# (RFC 8291) and signed with the server's VAPID key (RFC 8292), a P-256 key as PEM. Make one with
+#   openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out vapid.pem
+# and give browsers its public key as applicationServerKey (the server logs it at start; or
+#   openssl ec -in vapid.pem -pubout -outform DER | tail -c 65 | base64 | tr '/+' '_-' | tr -d '=').
+# Keep the key: subscriptions made with it stop working when it changes. Endpoints on this machine or a private
+# network, and plain http, are refused unless allow_private_endpoints = true (tests and closed networks only).
+# [notify.webpush]
+# subject = "mailto:ops@example.com"         # or an https: URL; where push services can reach you
+# key_file = "/run/secrets/vapid.pem"        # or key_env = "TEISYNC_VAPID_KEY"
+# allow_private_endpoints = false
+# The relay takes every target no sender above takes (all of them when it is the only one): it posts
+# each push to your backend, which sends it with its own credentials. It is signed like webhooks
+# (teisync-signature); answer 2xx when sent, 410 when the target is gone (the server forgets it), 429 or 5xx to be
+# asked again later.
+# [notify.relay]
+# url = "https://api.example.com/teisync/push"
+# secret_env = "TEISYNC_PUSH_RELAY_SECRET"   # or secret = "..." (16 to 256 bytes)
+# A tenant's own push credentials, when the server hosts several apps (one entry per tenant, a configured
+# [[tenants]] id). Its apns, fcm, webpush and relay tables have the same keys as the server's above; for each
+# platform the tenant's own sender is used when it gives one, the server's otherwise, and then, as above, the
+# relay takes what no sender does (the tenant's relay, else the server's). The server may give no sender of its
+# own when every tenant has an entry with one.
+# poll_ms, timeout_secs and max_attempts stay server-wide; the APNs alert text may be the tenant's own.
+# [[notify.tenant]]
+# id = "0193a1b2-0000-7000-8000-000000000002"
+# placeholder = "New message"                # optional; with the tenant's APNs key or the server's
+# [notify.tenant.apns]
+# team_id = "FGHIJ67890"
+# key_id = "KEY7654321"
+# key_env = "TEISYNC_APNS_KEY_APP2"
+# [notify.tenant.fcm]
+# credentials_env = "TEISYNC_FCM_CREDENTIALS_APP2"
+# [notify.tenant.webpush]                    # its VAPID public key is logged at start with the tenant's id
+# subject = "mailto:ops@app2.example.com"
+# key_env = "TEISYNC_VAPID_KEY_APP2"
+# [notify.tenant.relay]
+# url = "https://api.app2.example.com/teisync/push"
+# secret_env = "TEISYNC_PUSH_RELAY_SECRET_APP2"
 
 [retention]
 # How long each space keeps its log (design §6.5). A device offline longer than history_days catches up from the
 # space's records instead of the log, page by page, keeping and pushing what it wrote offline. Applies to readable
-# and server spaces under a schema without key-value collections; private spaces keep their whole log for now.
+# and server spaces under a schema without series collections or kv collections with log = "history" (a kv
+# collection with log = "latest" is fine: each key's change stays for the snapshot); private spaces keep their whole
+# log for now.
 # Run on every node; passes are idempotent. history_days = 0 keeps every log whole.
+# The same pass expires Trash: in readable and server spaces, a deleted record of a table collection with
+# retention_days = N in the schema leaves the records N days after its delete, and later writes to it are refused.
+# Its history stays in the log until history_days, like any other. It runs with history_days = 0 too, and under a
+# schema with key-value or series collections.
 # history_days = 90
 # interval_secs = 3600            # how often a pass runs
-# max_changes_per_space = 10000   # per space and pass, so no pass holds a long transaction
+# max_changes_per_space = 10000   # per space and pass (and records expired per collection), so no pass holds a
+#                                 # long transaction
 
 [admin]
 # Bearer token for /v1/admin (spaces, members, export, delete, Trash, account erasure, audit log); at least 32
 # characters.
 # Leave out to disable.
 # token = "..."
+# A token that acts for one tenant only (its app's backend): every route it calls must name that tenant (on routes
+# where the tenant may be left out, it is that one), it lists, reads and changes nothing of another tenant, and it
+# manages only event feeds of its tenant (pull feeds, at most 16). At least 32 characters, unlike every other admin
+# token. With only these, the admin API is on for them alone.
+# [[admin.tenant]]
+# id = "0193a1b2-0000-7000-8000-000000000001"
+# token_env = "TEISYNC_ADMIN_TOKEN_APP1"   # or token = "..."
+
+# The keys of the schema's server_encrypt fields (docs/design.md 5.1): needed when it has any. Never in the database,
+# so that destroying a key reaches the database's backups too. Back the directory up on its own, and keep those copies
+# only as long as a destroyed key may linger. Losing the directory or the master key loses every encrypted field.
+# [field_keys]
+# store = "local"                       # a file per key; several nodes need one shared volume
+# dir = "/var/lib/teisync/field-keys"   # one directory per database, outside what backs the database up
+# master_key = "..."                    # 32 bytes, base64 (openssl rand -base64 32); TEISYNC_FIELD_MASTER_KEY overrides
+# Or an OpenBao (or HashiCorp Vault) transit engine, for several nodes without a shared volume (policy in
+# docs/operations.md). Its own snapshots hold the keys: their retention bounds a destroy, as for a directory's copies.
+# store = "openbao"
+# address = "https://bao.internal:8200" # http:// only on this machine (an agent's listener)
+# mount = "transit"                     # the default
+# prefix = "teisync-"                   # the default; one per database sharing the engine
+# namespace = "apps"                    # only when the engine is in one
+# token_file = "/run/openbao/token"     # kept current by an agent; or TEISYNC_OPENBAO_TOKEN
+# timeout_secs = 10                     # per request (1 to 300)
+# Or a key directory whose files an AWS KMS key seals instead of master_key (credentials: AWS_* or the machine's
+# role, with kms:Encrypt and kms:Decrypt on the key). The directory still holds what a destroy removes.
+# store = "aws_kms"
+# dir = "/var/lib/teisync/field-keys"
+# key_id = "alias/teisync-fields"       # a symmetric encryption key: ARN, id or alias
+# region = "eu-west-1"
+# endpoint = "https://vpce-….kms.eu-west-1.vpce.amazonaws.com"   # only for a VPC endpoint
+# timeout_secs = 10
 
 [files]
 # Where file bytes live. "fs": a directory this server serves through signed URLs (one node).
@@ -162,9 +309,15 @@ dir = "/var/lib/teisync/files"
 public_url = "https://sync.example.com"
 # 64 hex characters; TEISYNC_FILES_SECRET overrides.
 # secret = "..."
-# Or an S3-compatible bucket (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT):
+# The directory must be writable by the server's user: the image creates it for its user (65532), a volume mounted
+# there takes that owner; the systemd unit's StateDirectory makes /var/lib/teisync.
+# Or an S3-compatible bucket (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT, AWS_ALLOW_HTTP; see
+# docs/operations.md). Devices fetch presigned URLs from AWS_ENDPOINT, so it must be reachable from phones.
 # store = "s3"
 # bucket = "teisync-files"
+# upload = "post"   # S3 POST policies: the store refuses an upload past a blob field's max_bytes or types. "put" for
+#                   # stores without them: presigned PUTs, and only the commit checks the limits. Default: "put" on a
+#                   # Cloudflare R2 endpoint (*.r2.cloudflarestorage.com), else "post".
 
 [file_policy]
 # Every value has a safe default. Devices release a file when no record needs it any more; it stops counting for
@@ -193,14 +346,27 @@ device_claim = "did"              # the teisync device id (UUID) the token was i
 subject_is_account = true         # `sub` is the account id (a UUID); only when this is the tenant's only issuer
 # Headers that carry or point to keys (jwk, jku, x5c, x5u) and `crit` are always refused: keys come from here only.
 # leeway_secs = 60                # clock skew for exp, nbf and iat
-# Or static keys instead of JWKS:
+# claim_values = { token_use = "access" }   # claims that must have this exact value (or be a list holding it)
+# audience_claim = "client_id"    # the claim holding the audience when tokens carry no `aud` (Cognito, Clerk's azp)
+# roles_claim = "/realm_access/roles"       # roles into the principal: a claim name or a JSON pointer
+# residency = "eu"     # where this tenant's data is meant to live: a label (1 to 32 of a-z, 0-9, -) shown by
+#                      # GET /v1/admin/tenants, carried in exports and counted in teisync_tenants; it moves no data
+#                      # (docs/operations.md, "Data residency"). Entries of one tenant must agree.
+# One key source per entry. Instead of jwks_url, OpenID Connect discovery (jwks_uri from
+# {issuer}/.well-known/openid-configuration, which must name this issuer):
+# discovery = true
+# or Google's X.509 certificate map (Firebase):
+# x509_certs_url = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+# or static keys:
 # ed25519_public_keys = ["base64..."]
 # rs256_pem = ["-----BEGIN PUBLIC KEY-----..."]
+# es256_pem = ["-----BEGIN PUBLIC KEY-----..."]   # P-256
 # For local development only (needs TEISYNC_ALLOW_DEV_SECRETS=1):
 # hs256_dev_secret = "at least thirty-two bytes of secret"
 
 # A tenant may trust several issuers: list it once per issuer (without subject_is_account). The same person at two
-# issuers is two accounts.
+# issuers is two accounts. Tested entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and your own JWTs
+# are in examples/auth/.
 # Sign in with Apple (`aud` is the app's bundle id or Services ID):
 # [[tenants]]
 # id = "0193a1b2-0000-7000-8000-000000000001"

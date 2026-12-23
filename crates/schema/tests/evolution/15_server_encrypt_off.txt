@@ -1,0 +1,31 @@
+# Encryption can't be removed or moved to another key: the server opens stored values by it.
+=== old
+version = 1
+[collections.profile]
+id = 1
+subject = "person"
+[collections.profile.fields]
+person = { tag = 1, type = "uuid", merge = "immutable" }
+birth = { tag = 2, type = "text", server_encrypt = "subject_key" }
+phone = { tag = 3, type = "text", server_encrypt = "space_key" }
+=== new
+version = 2
+[collections.profile]
+id = 1
+subject = "person"
+[collections.profile.fields]
+person = { tag = 1, type = "uuid", merge = "immutable" }
+birth = { tag = 2, type = "text" }
+phone = { tag = 3, type = "text", server_encrypt = "subject_key" }
+=== report
+schema 1 -> 2: 2 breaking, 0 needing care, 0 compatible
+
+breaking [server_encrypt_changed] profile.birth: server_encrypt subject_key -> none
+  The server opens stored values by the key they were sealed with, so encryption can't be removed or moved to another key, only retired with its field. Add a new field.
+
+breaking [server_encrypt_changed] profile.phone: server_encrypt space_key -> subject_key
+  The server opens stored values by the key they were sealed with, so encryption can't be removed or moved to another key, only retired with its field. Add a new field.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

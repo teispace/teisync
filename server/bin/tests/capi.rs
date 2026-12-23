@@ -216,6 +216,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         mode: pb::FileMode::Sealed.into(),
         media_type: "image/jpeg".into(),
         name: Some("photo.jpg".into()),
+        ..Default::default()
     };
     let value = alice.ok::<pb::AttachReply>(Method::Attach, &attach).value.unwrap();
     let create = pb::write_op::Op::Create(pb::write_op::Create {
@@ -251,6 +252,11 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         alice.ok::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: Some(kind) }).id
     };
     let (alice_account, bob_account) = (account_of("alice"), account_of("bob"));
+    // Authorship (design §14.1, G1): Bob's device names the account that created Alice's note, and wrote it last.
+    eventually("bob names the note's author", || {
+        let row = bob.ok::<pb::GetReply>(Method::Get, &get).row.unwrap();
+        row.created_by == alice_account && row.updated_by == alice_account
+    });
     let space = alice
         .ok::<pb::CreatePrivateSpaceReply>(
             Method::CreatePrivateSpace,
@@ -370,6 +376,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         channel: "location".into(),
         value: Some(Value::from("27.70,85.32").into()),
         ttl_ms: 0,
+        at_ms: 0,
     };
     let _: pb::SendReply = alice.ok(Method::Send, &send);
     let (status, bytes) = heard.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -384,6 +391,23 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let presence = pb::PresenceRequest { space: shared.clone(), channel: "location".into() };
     let present = bob.ok::<pb::PresenceReply>(Method::Presence, &presence).messages;
     assert_eq!(present, vec![message]);
+    // Bob opens the map: Alice, who shares there, hears that one device watches.
+    let (ch, space) = ("location".to_owned(), shared.clone());
+    let _: pb::WatchReply = bob.ok(Method::Watch, &pb::WatchRequest { space: space.clone(), channel: ch.clone() });
+    eventually("alice hears bob watches", || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: ch.clone() };
+        alice.ok::<pb::WatchersReply>(Method::Watchers, &r).watchers == Some(1)
+    });
+    let _: pb::UnwatchReply =
+        bob.ok(Method::Unwatch, &pb::UnwatchRequest { space: space.clone(), channel: ch.clone() });
+    eventually("and that he stopped", || {
+        let r = pb::WatchersRequest { space: space.clone(), channel: ch.clone() };
+        alice.ok::<pb::WatchersReply>(Method::Watchers, &r).watchers == Some(0)
+    });
+    // Over HTTP from the background the server stamps the sending device, so it needs a token bound to one.
+    let batch = pb::SendEphemeralHttpRequest { messages: vec![send.clone()] };
+    let unbound = alice.call::<pb::SendEphemeralHttpReply>(Method::SendEphemeralHttp, &batch).unwrap_err();
+    assert_eq!(unbound.code(), ErrorCode::Forbidden, "{}", unbound.message);
 
     // Invitations: Alice invites Bob to a new private space; he accepts and gets its key. A second one he declines.
     let invite_to = |kind: &str| {
@@ -448,6 +472,61 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let _: pb::RevokeInviteReply = alice.ok(Method::RevokeInvite, &revoke);
     let late = pb::RedeemInviteRequest { code: second.code };
     assert!(bob.call::<pb::RedeemInviteReply>(Method::RedeemInvite, &late).is_err(), "revoked");
+    // Share links (#173): Alice shares a snapshot of the trip; Bob's engine opens the URL as the browser reader
+    // would (no account needed), with its PIN; Alice lists it, revokes it, and it opens no more.
+    let share = pb::CreateShareRequest {
+        space: trip.clone(),
+        content_type: "text/plain".into(),
+        title: "Trip".into(),
+        body: b"meet at the pass at 9".to_vec(),
+        ttl_ms: 3_600_000,
+        max_opens: 3,
+        pin: "2468".into(),
+        live_channel: String::new(),
+    };
+    let shared = alice.ok::<pb::CreateShareReply>(Method::CreateShare, &share);
+    assert_eq!(shared.id.len(), 16);
+    assert!(shared.url.contains("/s/") && shared.url.contains('#'), "{}", shared.url);
+    assert!(bob.call::<pb::CreateShareReply>(Method::CreateShare, &share).is_err(), "only admins share");
+    let read = pb::ReadShareRequest { url: shared.url.clone(), pin: "2468".into() };
+    let got = bob.ok::<pb::ReadShareReply>(Method::ReadShare, &read);
+    assert_eq!(
+        (got.content_type.as_str(), got.title.as_str(), got.body.as_slice()),
+        ("text/plain", "Trip", &b"meet at the pass at 9"[..])
+    );
+    let no_pin = pb::ReadShareRequest { url: shared.url.clone(), pin: String::new() };
+    assert_eq!(bob.call::<pb::ReadShareReply>(Method::ReadShare, &no_pin).unwrap_err().code(), ErrorCode::Unauthorized);
+    let listed = alice.ok::<pb::SharesReply>(Method::Shares, &pb::SharesRequest { space: trip.clone() }).shares;
+    assert_eq!((listed.len(), listed[0].opens, listed[0].max_opens, listed[0].pin), (1, 1, 3, true));
+    let _: pb::RevokeShareReply =
+        alice.ok(Method::RevokeShare, &pb::RevokeShareRequest { space: trip.clone(), id: shared.id });
+    assert_eq!(bob.call::<pb::ReadShareReply>(Method::ReadShare, &read).unwrap_err().code(), ErrorCode::NotFound);
+    // A live part: Alice's engine seals for it from now on, another engine can be handed the link to seal too, and
+    // a revoke stops Alice's.
+    let undeclared = pb::CreateShareRequest { live_channel: "nowhere".into(), ..share.clone() };
+    assert_eq!(
+        alice.call::<pb::CreateShareReply>(Method::CreateShare, &undeclared).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+    let live = alice.ok::<pb::CreateShareReply>(
+        Method::CreateShare,
+        &pb::CreateShareRequest { live_channel: "location".into(), ..share.clone() },
+    );
+    let mine = alice.ok::<pb::LiveSharesReply>(Method::LiveShares, &pb::LiveSharesRequest {}).shares;
+    assert_eq!((mine.len(), mine[0].id.as_slice(), mine[0].channel.as_str()), (1, live.id.as_slice(), "location"));
+    let add = pb::AddLiveShareRequest { space: trip.clone(), url: live.url.clone(), channel: "location".into() };
+    let added = bob.ok::<pb::AddLiveShareReply>(Method::AddLiveShare, &add).share.unwrap();
+    assert_eq!(
+        (added.id, added.space.as_slice(), added.expires_ms),
+        (live.id.clone(), trip.as_slice(), live.expires_ms as u64)
+    );
+    let stop = pb::DropLiveShareRequest { id: live.id.clone() };
+    assert!(bob.ok::<pb::DropLiveShareReply>(Method::DropLiveShare, &stop).dropped);
+    assert!(!bob.ok::<pb::DropLiveShareReply>(Method::DropLiveShare, &stop).dropped);
+    let _: pb::RevokeShareReply =
+        alice.ok(Method::RevokeShare, &pb::RevokeShareRequest { space: trip.clone(), id: live.id.clone() });
+    assert_eq!(alice.ok::<pb::LiveSharesReply>(Method::LiveShares, &pb::LiveSharesRequest {}).shares, vec![]);
+    assert_eq!(bob.call::<pb::AddLiveShareReply>(Method::AddLiveShare, &add).unwrap_err().code(), ErrorCode::NotFound);
 
     // Recovery: Alice saves a code; a device signed in as Alice gets her root key back with it, and only with it.
     let code = alice.ok::<pb::RecoveryCodeReply>(Method::NewRecoveryCode, &pb::NewRecoveryCodeRequest {}).code;
@@ -470,6 +549,29 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     };
     assert!(has("alice"), "alice's devices registered her card");
     assert!(!has("nobody-yet"), "an account no device registered has no keys");
+
+    // Leaving with her own records (#156): Alice's note moves from the shared space to a private space of hers; a
+    // readable space's membership is the backend's, so she stays a member.
+    let hers = alice
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "notes".into() },
+        )
+        .space;
+    eventually("alice holds her new key", || {
+        alice.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: hers.clone() }).has_key
+    });
+    let leave_with = pb::LeaveWithRequest { from: get.space.clone(), to: hers.clone(), timeout_ms: 10_000 };
+    let out = alice.ok::<pb::LeaveWithReply>(Method::LeaveWith, &leave_with);
+    assert_eq!((out.moved, out.pending, out.left), (1, 0, false));
+    let moved = pb::GetRequest { space: hers.clone(), collection: "note".into(), id: get.id.clone() };
+    assert_eq!(
+        text(alice.ok::<pb::GetReply>(Method::Get, &moved).row.unwrap().fields.get("body")),
+        Value::from("with a photo")
+    );
+    eventually("bob sees it moved out", || bob.ok::<pb::GetReply>(Method::Get, &get).row.is_some_and(|r| r.deleted));
+    let same = pb::LeaveWithRequest { from: get.space.clone(), to: get.space.clone(), timeout_ms: 0 };
+    assert_eq!(alice.call::<pb::LeaveWithReply>(Method::LeaveWith, &same).unwrap_err().code(), ErrorCode::Invalid);
 
     // Everything synced: the outbox drains and nothing was refused or quarantined.
     eventually("alice's outbox drains", || {
@@ -509,7 +611,19 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     // A new device, with no keys yet, asks; the trusted one answers from the QR payload; both show the same code.
     let new = open("carol-new", None);
     let req = pb::LinkRequestRequest { token: token("carol"), url: String::new() };
-    let asked = new.ok::<pb::LinkRequestReply>(Method::LinkRequest, &req);
+    // The trusted devices publish the account's card just after they register, so ask again until it's there.
+    let mut asked = None;
+    eventually("the account's card is published", || {
+        match new.call::<pb::LinkRequestReply>(Method::LinkRequest, &req) {
+            Ok(reply) => {
+                asked = Some(reply);
+                true
+            }
+            Err(e) if e.code() == ErrorCode::NotFound => false,
+            Err(e) => panic!("LinkRequest: {e:?}"),
+        }
+    });
+    let asked = asked.unwrap();
     assert!(asked.payload.starts_with("teisync-link:1:") && asked.expires_ms > 0);
     let listed = c1.ok::<pb::LinkRequestsReply>(Method::LinkRequests, &pb::LinkRequestsRequest {}).links;
     assert_eq!(listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec![asked.id.as_str()]);
@@ -546,6 +660,97 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     let revoked: Vec<_> = devices.iter().filter(|d| d.revoked_ms.is_some()).map(|d| d.device.clone()).collect();
     assert_eq!(revoked, vec![c2.1.clone()]);
     assert!(devices.iter().all(|d| d.created_ms > 0));
+}
+
+#[test]
+fn the_c_abi_gets_an_account_back_from_two_recovery_contacts() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(common::start(SCHEMA));
+    let addr = server.addr.clone();
+    let open = |name: &str, who: &str, root: Option<u8>| {
+        Engine::open(&pb::OpenRequest {
+            schema: SCHEMA.into(),
+            path: server.dir.join(format!("{name}.db")).display().to_string(),
+            token: token(who),
+            server_url: format!("ws://{addr}/v1/sync"),
+            api_url: format!("http://{addr}"),
+            account_root: root.map(|r| vec![r; 32]).unwrap_or_default(),
+            ..Default::default()
+        })
+    };
+    let owner = open("dora", "dora", Some(0xd0));
+    let (erin, finn) = (open("erin", "erin", Some(0xe0)), open("finn", "finn", Some(0xf0)));
+    for e in [&owner, &erin, &finn] {
+        let _: pb::StartReply = e.ok(Method::Start, &pb::StartRequest {});
+    }
+    let own_card = |e: &Engine| {
+        let mut card = Vec::new();
+        eventually("a card registered", || {
+            match e.call::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default()) {
+                Ok(c) => card = c.card,
+                Err(_) => return false,
+            }
+            true
+        });
+        card
+    };
+    // A contact must be an account the server knows: its identity is pinned when its first device registers, which
+    // the engine does in the background after it starts. Its card is on the device before that.
+    for who in ["erin", "finn"] {
+        eventually("the contact's device registered", || {
+            let (status, body) = rt.block_on(http(&addr, "GET", "/v1/devices", &token(who), ""));
+            status == 200
+                && serde_json::from_str::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["devices"].as_array().is_some_and(|d| !d.is_empty()))
+        });
+    }
+    let cards = vec![own_card(&erin), own_card(&finn)];
+    let _: pb::SaveRecoveryContactsReply =
+        owner.ok(Method::SaveRecoveryContacts, &pb::SaveRecoveryContactsRequest { cards: cards.clone(), threshold: 2 });
+    let saved = owner.ok::<pb::RecoveryContactsReply>(Method::RecoveryContacts, &pb::RecoveryContactsRequest {});
+    assert!(saved.present);
+    assert_eq!((saved.threshold, saved.contacts.len()), (2, 2));
+
+    // Every device is lost: a new one, with no keys, asks Erin and Finn in turn.
+    let new = open("dora-new", "dora", None);
+    let start = pb::ContactRecoveryStartRequest { token: token("dora"), url: String::new() };
+    let started = new.ok::<pb::ContactRecoveryStartReply>(Method::ContactRecoveryStart, &start);
+    assert_eq!(started.threshold, 2);
+    assert_eq!(started.contacts, saved.contacts);
+    for (contact, identity) in [&erin, &finn].into_iter().zip(&started.contacts) {
+        let ask = pb::ContactRecoveryAskRequest { session: started.session.clone(), contact: identity.clone() };
+        let id = new.ok::<pb::ContactRecoveryAskReply>(Method::ContactRecoveryAsk, &ask).id;
+        let mut asks = Vec::new();
+        eventually("the contact sees the ask", || {
+            asks = contact.ok::<pb::RecoveryAsksReply>(Method::RecoveryAsks, &pb::RecoveryAsksRequest {}).asks;
+            !asks.is_empty()
+        });
+        assert_eq!(asks[0].id, id);
+        let code_req = pb::ContactRecoveryCodeRequest { session: started.session.clone(), id: id.clone() };
+        let shown = new.begin(Method::ContactRecoveryCode, &code_req);
+        let begun = contact
+            .ok::<pb::RecoveryAskBeginReply>(Method::RecoveryAskBegin, &pb::RecoveryAskBeginRequest { id: id.clone() });
+        let (status, out) = shown.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(status, TsyncStatus::Ok);
+        assert_eq!(pb::ContactRecoveryCodeReply::decode(out.as_slice()).unwrap().code, begun.code, "the codes match");
+        let collect = pb::ContactRecoveryCollectRequest { session: started.session.clone(), id };
+        let collected = new.begin(Method::ContactRecoveryCollect, &collect);
+        let _: pb::RecoveryAskApproveReply =
+            contact.ok(Method::RecoveryAskApprove, &pb::RecoveryAskApproveRequest { id: begun.id });
+        let (status, _) = collected.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(status, TsyncStatus::Ok);
+    }
+    let finish = pb::ContactRecoveryFinishRequest { session: started.session.clone() };
+    let keys = new.ok::<pb::RecoverReply>(Method::ContactRecoveryFinish, &finish);
+    assert_eq!(keys.account_root, vec![0xd0; 32]);
+    let again = new.call::<pb::RecoverReply>(Method::ContactRecoveryFinish, &finish);
+    assert_eq!(again.unwrap_err().code(), ErrorCode::NotFound, "the engine forgot the finished recovery");
+
+    let gone = owner
+        .ok::<pb::DeleteRecoveryContactsReply>(Method::DeleteRecoveryContacts, &pb::DeleteRecoveryContactsRequest {});
+    assert!(gone.existed);
+    let none = owner.ok::<pb::RecoveryContactsReply>(Method::RecoveryContacts, &pb::RecoveryContactsRequest {});
+    assert!(!none.present);
 }
 
 const FRANKED: &str = r#"
@@ -640,4 +845,207 @@ fn the_c_abi_franks_a_message_and_reads_its_tag() {
     let k: [u8; 32] = opening.try_into().unwrap();
     assert!(verify_report(secret, text.as_bytes(), &k, &c, space, account("ana"), record, &t));
     assert!(!verify_report(secret, text.as_bytes(), &k, &c, space, account("ben"), record, &t), "nobody else");
+}
+
+#[test]
+fn the_c_abi_schedules_cancels_and_lists_notifications() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // Nothing here fires, so the relay is never called.
+    let extra = "[notify]\n[notify.relay]\nurl = \"http://127.0.0.1:9/push\"\nsecret = \"a-relay-secret-for-tests\"\n";
+    let server = rt.block_on(common::start_with(SCHEMA, &common::Options { extra, ..Default::default() }));
+    let addr = server.addr.clone();
+    let who = common::subject("cleo");
+    let cleo = Engine::open(&pb::OpenRequest {
+        schema: SCHEMA.into(),
+        path: server.dir.join("cleo.db").display().to_string(),
+        token: token(&who),
+        server_url: format!("ws://{addr}/v1/sync"),
+        api_url: format!("http://{addr}"),
+        account_root: vec![0xc1; 32],
+        ..Default::default()
+    });
+    let _: pb::StartReply = cleo.ok(Method::Start, &pb::StartRequest {});
+    let ride = cleo
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "ride".into() },
+        )
+        .space;
+    eventually("cleo holds the ride's key", || {
+        cleo.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: ride.clone() }).has_key
+    });
+
+    // A dead-man's switch: the payload is sealed in the engine, the disclosed fields go as they are.
+    let arm = pb::ScheduleNotifyRequest {
+        name: "ride".into(),
+        space: ride.clone(),
+        notify_class: pb::NotifyClass::Critical.into(),
+        collapse_key: "ride".into(),
+        payload: b"rider down near km 12".to_vec(),
+        purpose: Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() }),
+        context: b"ride".to_vec(),
+        disclosed: [("kind".to_owned(), Value::from("ride_silent").into())].into(),
+        silence_ms: 600_000,
+        ..Default::default()
+    };
+    let due = cleo.ok::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &arm).due_ms;
+    assert!(due > 0);
+    let listed = cleo.ok::<pb::ScheduledReply>(Method::Scheduled, &pb::ScheduledRequest {}).scheduled;
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].name.as_str(), &listed[0].space, listed[0].silence_ms), ("ride", &ride, 600_000));
+    let extend = pb::ExtendScheduledRequest { name: "ride".into(), fire_at_ms: 0 };
+    assert!(cleo.ok::<pb::ExtendScheduledReply>(Method::ExtendScheduled, &extend).due_ms >= due);
+    let later = due + 3_600_000;
+    let moved = pb::ExtendScheduledRequest { name: "ride".into(), fire_at_ms: later };
+    assert_eq!(cleo.ok::<pb::ExtendScheduledReply>(Method::ExtendScheduled, &moved).due_ms, later);
+    let cancel = pb::CancelScheduledRequest { name: "ride".into() };
+    assert!(cleo.ok::<pb::CancelScheduledReply>(Method::CancelScheduled, &cancel).cancelled);
+    assert!(!cleo.ok::<pb::CancelScheduledReply>(Method::CancelScheduled, &cancel).cancelled, "already gone");
+    let gone = cleo.call::<pb::ExtendScheduledReply>(Method::ExtendScheduled, &extend).unwrap_err();
+    assert_eq!(gone.code(), ErrorCode::NotFound);
+    assert_eq!(cleo.ok::<pb::ScheduledReply>(Method::Scheduled, &pb::ScheduledRequest {}).scheduled.len(), 0);
+
+    // One her location on a channel keeps quiet (#292): listed with the channel; an undeclared one is refused.
+    let on_location = pb::ScheduleNotifyRequest { extend_on: "location".into(), ..arm.clone() };
+    assert!(cleo.ok::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &on_location).due_ms > 0);
+    let listed = cleo.ok::<pb::ScheduledReply>(Method::Scheduled, &pb::ScheduledRequest {}).scheduled;
+    assert_eq!((listed[0].silence_ms, listed[0].extend_on.as_str()), (600_000, "location"));
+    assert!(cleo.ok::<pb::CancelScheduledReply>(Method::CancelScheduled, &cancel).cancelled);
+    let on_typing = pb::ScheduleNotifyRequest { extend_on: "typing".into(), ..arm.clone() };
+    let e = cleo.call::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &on_typing).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound, "{e:?}");
+
+    // Refused: neither or both times, a channel with a set time, a bad name, a payload with no seal purpose, a space
+    // this engine doesn't know.
+    let neither = pb::ScheduleNotifyRequest { silence_ms: 0, ..arm.clone() };
+    let both = pb::ScheduleNotifyRequest { fire_at_ms: 1, ..arm.clone() };
+    let at_on = pb::ScheduleNotifyRequest { silence_ms: 0, fire_at_ms: due + 60_000, ..on_location.clone() };
+    let bad_name = pb::ScheduleNotifyRequest { name: "a/b".into(), ..arm.clone() };
+    let no_purpose = pb::ScheduleNotifyRequest { purpose: None, ..arm.clone() };
+    for req in [&neither, &both, &at_on, &bad_name, &no_purpose] {
+        let e = cleo.call::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, req).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Invalid, "{e:?}");
+    }
+    let elsewhere = pb::ScheduleNotifyRequest { space: SpaceId::new_v7(1).as_bytes().to_vec(), ..arm.clone() };
+    let e = cleo.call::<pb::ScheduleNotifyReply>(Method::ScheduleNotify, &elsewhere).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound);
+    drop(cleo);
+    drop(server);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one story: targets, a notification, a push opened two ways
+fn the_c_abi_registers_push_targets_notifies_and_opens_a_push_without_the_database() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let extra = "[notify]\n[notify.relay]\nurl = \"http://127.0.0.1:9/push\"\nsecret = \"a-relay-secret-for-tests\"\n";
+    let server = rt.block_on(common::start_with(SCHEMA, &common::Options { extra, ..Default::default() }));
+    let addr = server.addr.clone();
+    let who = common::subject("dara");
+    let dara = Engine::open(&pb::OpenRequest {
+        schema: SCHEMA.into(),
+        path: server.dir.join("dara.db").display().to_string(),
+        token: token(&who),
+        server_url: format!("ws://{addr}/v1/sync"),
+        api_url: format!("http://{addr}"),
+        account_root: vec![0xd1; 32],
+        ..Default::default()
+    });
+    let _: pb::StartReply = dara.ok(Method::Start, &pb::StartRequest {});
+    let ride = dara
+        .ok::<pb::CreatePrivateSpaceReply>(
+            Method::CreatePrivateSpace,
+            &pb::CreatePrivateSpaceRequest { kind: "ride".into() },
+        )
+        .space;
+    eventually("dara holds the ride's key", || {
+        dara.ok::<pb::HasKeyReply>(Method::HasKey, &pb::HasKeyRequest { space: ride.clone() }).has_key
+    });
+
+    // Push targets: set, replaced, listed without tokens, removed.
+    let apns = pb::SetPushTargetRequest {
+        id: "apns".into(),
+        platform: pb::PushPlatform::ApnsSandbox.into(),
+        token: "a1b2".into(),
+        topic: "com.example.ride".into(),
+        kind: pb::PushKind::Unspecified.into(),
+    };
+    let _: pb::SetPushTargetReply = dara.ok(Method::SetPushTarget, &apns);
+    let fcm = pb::SetPushTargetRequest {
+        id: "fcm".into(),
+        platform: pb::PushPlatform::Fcm.into(),
+        token: "dara-phone".into(),
+        ..Default::default()
+    };
+    let _: pb::SetPushTargetReply = dara.ok(Method::SetPushTarget, &fcm);
+    let _: pb::SetPushTargetReply = dara.ok(Method::SetPushTarget, &fcm);
+    let mut listed = dara.ok::<pb::PushTargetsReply>(Method::PushTargets, &pb::PushTargetsRequest {}).targets;
+    listed.sort_by(|x, y| x.id.cmp(&y.id));
+    assert_eq!(listed.len(), 2);
+    assert_eq!(
+        (listed[0].platform(), listed[0].kind(), listed[0].topic.as_str()),
+        (pb::PushPlatform::ApnsSandbox, pb::PushKind::Device, "com.example.ride")
+    );
+    assert_eq!((listed[1].id.as_str(), listed[1].platform()), ("fcm", pb::PushPlatform::Fcm));
+    let remove = pb::RemovePushTargetRequest { id: "fcm".into() };
+    assert!(dara.ok::<pb::RemovePushTargetReply>(Method::RemovePushTarget, &remove).removed);
+    assert!(!dara.ok::<pb::RemovePushTargetReply>(Method::RemovePushTarget, &remove).removed);
+    let no_platform = pb::SetPushTargetRequest { platform: pb::PushPlatform::Unspecified.into(), ..fcm.clone() };
+    let e = dara.call::<pb::SetPushTargetReply>(Method::SetPushTarget, &no_platform).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Invalid);
+
+    // Notifying a space where she is alone: sealed and accepted, nobody to push to.
+    let purpose = Some(pb::SealPurpose { label: "test/v1/alert".into(), sign_label: String::new() });
+    let notify = pb::NotifyRequest {
+        space: ride.clone(),
+        notify_class: pb::NotifyClass::Critical.into(),
+        payload: b"rider down".to_vec(),
+        purpose: purpose.clone(),
+        context: b"sos".to_vec(),
+        ..Default::default()
+    };
+    assert_eq!(dara.ok::<pb::NotifyReply>(Method::Notify, &notify).recipients, 0);
+    let elsewhere = pb::NotifyRequest { space: SpaceId::new_v7(1).as_bytes().to_vec(), ..notify.clone() };
+    assert_eq!(dara.call::<pb::NotifyReply>(Method::Notify, &elsewhere).unwrap_err().code(), ErrorCode::NotFound);
+
+    // A push as APNs would carry it, opened by her engine and by a throwaway in-memory one with only a bundle.
+    let seal = pb::SealForSpaceRequest {
+        space: ride.clone(),
+        purpose: purpose.clone(),
+        context: b"sos".to_vec(),
+        plaintext: b"rider down".to_vec(),
+    };
+    let sealed = dara.ok::<pb::SealForSpaceReply>(Method::SealForSpace, &seal).sealed;
+    let space = SpaceId::from_bytes(ride.as_slice().try_into().unwrap());
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sealed);
+    let push = serde_json::json!({ "aps": { "alert": { "body": "New alert" }, "mutable-content": 1 }, "teisync": {
+        "id": "n1:d:apns", "notice": "n1", "space": space.to_string(), "class": "critical", "sealed": b64,
+        "created_ms": 1 } });
+    let open = pb::OpenPushRequest {
+        bundle: Vec::new(),
+        push: serde_json::to_vec(&push).unwrap(),
+        purpose: purpose.clone(),
+        context: b"sos".to_vec(),
+    };
+    let own = dara.ok::<pb::OpenPushReply>(Method::OpenPush, &open);
+    assert_eq!(
+        (own.payload.as_slice(), own.space.as_slice(), own.notify_class()),
+        (b"rider down".as_slice(), ride.as_slice(), pb::NotifyClass::Critical)
+    );
+    assert_eq!((own.sender.len(), own.id.as_str()), (32, "n1:d:apns"));
+    let bundle = dara
+        .ok::<pb::NoticeBundleReply>(
+            Method::NoticeBundle,
+            &pb::NoticeBundleRequest { spaces: vec![ride.clone()], max_epochs: 0 },
+        )
+        .bundle;
+    let extension = Engine::open(&pb::OpenRequest { schema: "version = 1".into(), ..Default::default() });
+    let opened = extension.ok::<pb::OpenPushReply>(Method::OpenPush, &pb::OpenPushRequest { bundle, ..open.clone() });
+    assert_eq!((opened.payload.as_slice(), opened.sender), (b"rider down".as_slice(), own.sender));
+    let e = extension.call::<pb::OpenPushReply>(Method::OpenPush, &open).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::NotFound, "no bundle, and a space it doesn't know: {e:?}");
+    let junk = pb::OpenPushRequest { bundle: b"TSNB".to_vec(), ..open.clone() };
+    assert_eq!(extension.call::<pb::OpenPushReply>(Method::OpenPush, &junk).unwrap_err().code(), ErrorCode::Invalid);
+    drop(extension);
+    drop(dara);
+    drop(server);
 }

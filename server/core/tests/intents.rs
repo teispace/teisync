@@ -47,6 +47,8 @@ async fn an_offline_like_lands_once() {
         Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)).with_intents(Arc::new(intents));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "feed".into(),
         mode: SpaceMode::Server,

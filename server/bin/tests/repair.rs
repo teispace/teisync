@@ -27,10 +27,15 @@ fn member(account: AccountId, role: u16, state: MemberState) -> Member {
     Member { account, role, state }
 }
 
-/// The broken state, written straight to the server's database: what an older server left behind.
+/// The broken state, written straight to the server's database: what an older server left behind, with each space
+/// counting toward its only active admin, as the account limits migration leaves it.
 async fn seed<S: SyncStore>(store: &S, t: TenantId, spaces: &[(SpaceId, Vec<Member>)], identity: AccountId) {
     for (id, members) in spaces {
+        let admins: Vec<AccountId> =
+            members.iter().filter(|m| m.role == 1 && m.state == MemberState::Active).map(|m| m.account).collect();
         let space = NewSpace {
+            account: if let [only] = admins[..] { Some(only) } else { None },
+            capped: false,
             id: *id,
             kind: "team".into(),
             mode: SpaceMode::Readable,
@@ -152,6 +157,18 @@ subject_is_account = true
     // Ana's right id (twice) and Cy's wrong one have no identity and trace to no known account.
     assert_eq!((summary["members"].as_u64(), summary["suspect"].as_u64()), (Some(6), Some(6)), "{summary}");
 
+    let billed = async |s: SpaceId| match url.as_deref() {
+        Some(u) if u.starts_with("mysql://") => {
+            teisync_storage_mysql::MyStore::connect(u, 1).unwrap().space(t, s).await.unwrap().unwrap().account
+        }
+        Some(u) if u.starts_with("postgres") => {
+            teisync_storage_postgres::PgStore::connect(u, 1).unwrap().space(t, s).await.unwrap().unwrap().account
+        }
+        _ => {
+            let store = teisync_storage_sqlite::SqliteStore::open(server.dir.join("data.db")).await.unwrap();
+            store.space(t, s).await.unwrap().unwrap().account
+        }
+    };
     let read = async |s: SpaceId, a: AccountId| match url.as_deref() {
         Some(u) if u.starts_with("mysql://") => {
             membership(&teisync_storage_mysql::MyStore::connect(u, 1).unwrap(), t, s, a).await
@@ -166,6 +183,7 @@ subject_is_account = true
     };
     assert_eq!(read(team, w_ana).await, Some((2, MemberState::Active)), "a dry run writes nothing");
     assert_eq!(read(team, ana).await, None);
+    assert_eq!(billed(kept).await, Some(w_ana));
 
     // The repair: right accounts in, wrong ids removed, Cy left alone, Ana's own membership kept.
     let lines = repair(&server, false);
@@ -179,6 +197,8 @@ subject_is_account = true
     assert_eq!(read(kept, ana).await, Some((3, MemberState::Active)), "her own membership wins");
     assert_eq!(read(kept, w_ana).await, Some((1, MemberState::Removed)));
     assert_eq!(read(gone, ana).await, None);
+    assert_eq!(billed(kept).await, Some(ana), "the space Ana's wrong id held counts toward her now");
+    assert_eq!(billed(team).await, None);
 
     // The admin API lists the result, and the audit log has one entry per repair.
     let path = format!("/v1/admin/spaces/{team}/members?tenant={t}");

@@ -23,6 +23,8 @@ public  final class AttachPathRequest extends
     path_ = "";
     mediaType_ = "";
     name_ = "";
+    collection_ = "";
+    field_ = "";
   }
   private int bitField0_;
   public static final int SPACE_FIELD_NUMBER = 1;
@@ -338,6 +340,150 @@ public  final class AttachPathRequest extends
     checkByteStringIsUtf8(value);
     name_ = value.toStringUtf8();
     bitField0_ |= 0x00000001;
+  }
+
+  public static final int COLLECTION_FIELD_NUMBER = 6;
+  private java.lang.String collection_;
+  /**
+   * <pre>
+   * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+   * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+   * upload names the field, so the server applies the same policy. Empty for none.
+   * </pre>
+   *
+   * <code>string collection = 6;</code>
+   * @return The collection.
+   */
+  @java.lang.Override
+  public java.lang.String getCollection() {
+    return collection_;
+  }
+  /**
+   * <pre>
+   * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+   * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+   * upload names the field, so the server applies the same policy. Empty for none.
+   * </pre>
+   *
+   * <code>string collection = 6;</code>
+   * @return The bytes for collection.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getCollectionBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(collection_);
+  }
+  /**
+   * <pre>
+   * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+   * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+   * upload names the field, so the server applies the same policy. Empty for none.
+   * </pre>
+   *
+   * <code>string collection = 6;</code>
+   * @param value The collection to set.
+   */
+  private void setCollection(
+      java.lang.String value) {
+    java.util.Objects.requireNonNull(value);
+
+    collection_ = value;
+  }
+  /**
+   * <pre>
+   * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+   * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+   * upload names the field, so the server applies the same policy. Empty for none.
+   * </pre>
+   *
+   * <code>string collection = 6;</code>
+   */
+  private void clearCollection() {
+
+    collection_ = getDefaultInstance().getCollection();
+  }
+  /**
+   * <pre>
+   * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+   * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+   * upload names the field, so the server applies the same policy. Empty for none.
+   * </pre>
+   *
+   * <code>string collection = 6;</code>
+   * @param value The bytes for collection to set.
+   */
+  private void setCollectionBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    collection_ = value.toStringUtf8();
+
+  }
+
+  public static final int FIELD_FIELD_NUMBER = 7;
+  private java.lang.String field_;
+  /**
+   * <pre>
+   * The field's name in `collection`.
+   * </pre>
+   *
+   * <code>string field = 7;</code>
+   * @return The field.
+   */
+  @java.lang.Override
+  public java.lang.String getField() {
+    return field_;
+  }
+  /**
+   * <pre>
+   * The field's name in `collection`.
+   * </pre>
+   *
+   * <code>string field = 7;</code>
+   * @return The bytes for field.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString
+      getFieldBytes() {
+    return com.google.protobuf.ByteString.copyFromUtf8(field_);
+  }
+  /**
+   * <pre>
+   * The field's name in `collection`.
+   * </pre>
+   *
+   * <code>string field = 7;</code>
+   * @param value The field to set.
+   */
+  private void setField(
+      java.lang.String value) {
+    java.util.Objects.requireNonNull(value);
+
+    field_ = value;
+  }
+  /**
+   * <pre>
+   * The field's name in `collection`.
+   * </pre>
+   *
+   * <code>string field = 7;</code>
+   */
+  private void clearField() {
+
+    field_ = getDefaultInstance().getField();
+  }
+  /**
+   * <pre>
+   * The field's name in `collection`.
+   * </pre>
+   *
+   * <code>string field = 7;</code>
+   * @param value The bytes for field to set.
+   */
+  private void setFieldBytes(
+      com.google.protobuf.ByteString value) {
+    checkByteStringIsUtf8(value);
+    field_ = value.toStringUtf8();
+
   }
 
   public static com.teispace.teisync.proto.client.v1.AttachPathRequest parseFrom(
@@ -767,6 +913,154 @@ public  final class AttachPathRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+     * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+     * upload names the field, so the server applies the same policy. Empty for none.
+     * </pre>
+     *
+     * <code>string collection = 6;</code>
+     * @return The collection.
+     */
+    @java.lang.Override
+    public java.lang.String getCollection() {
+      return instance.getCollection();
+    }
+    /**
+     * <pre>
+     * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+     * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+     * upload names the field, so the server applies the same policy. Empty for none.
+     * </pre>
+     *
+     * <code>string collection = 6;</code>
+     * @return The bytes for collection.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getCollectionBytes() {
+      return instance.getCollectionBytes();
+    }
+    /**
+     * <pre>
+     * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+     * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+     * upload names the field, so the server applies the same policy. Empty for none.
+     * </pre>
+     *
+     * <code>string collection = 6;</code>
+     * @param value The collection to set.
+     * @return This builder for chaining.
+     */
+    public Builder setCollection(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setCollection(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+     * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+     * upload names the field, so the server applies the same policy. Empty for none.
+     * </pre>
+     *
+     * <code>string collection = 6;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearCollection() {
+      copyOnWrite();
+      instance.clearCollection();
+      return this;
+    }
+    /**
+     * <pre>
+     * With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+     * not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+     * upload names the field, so the server applies the same policy. Empty for none.
+     * </pre>
+     *
+     * <code>string collection = 6;</code>
+     * @param value The bytes for collection to set.
+     * @return This builder for chaining.
+     */
+    public Builder setCollectionBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setCollectionBytes(value);
+      return this;
+    }
+
+    /**
+     * <pre>
+     * The field's name in `collection`.
+     * </pre>
+     *
+     * <code>string field = 7;</code>
+     * @return The field.
+     */
+    @java.lang.Override
+    public java.lang.String getField() {
+      return instance.getField();
+    }
+    /**
+     * <pre>
+     * The field's name in `collection`.
+     * </pre>
+     *
+     * <code>string field = 7;</code>
+     * @return The bytes for field.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getFieldBytes() {
+      return instance.getFieldBytes();
+    }
+    /**
+     * <pre>
+     * The field's name in `collection`.
+     * </pre>
+     *
+     * <code>string field = 7;</code>
+     * @param value The field to set.
+     * @return This builder for chaining.
+     */
+    public Builder setField(
+        java.lang.String value) {
+      copyOnWrite();
+      instance.setField(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The field's name in `collection`.
+     * </pre>
+     *
+     * <code>string field = 7;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearField() {
+      copyOnWrite();
+      instance.clearField();
+      return this;
+    }
+    /**
+     * <pre>
+     * The field's name in `collection`.
+     * </pre>
+     *
+     * <code>string field = 7;</code>
+     * @param value The bytes for field to set.
+     * @return This builder for chaining.
+     */
+    public Builder setFieldBytes(
+        com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setFieldBytes(value);
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.AttachPathRequest)
   }
   @java.lang.Override
@@ -789,10 +1083,12 @@ public  final class AttachPathRequest extends
             "mode_",
             "mediaType_",
             "name_",
+            "collection_",
+            "field_",
           };
           java.lang.String info =
-              "\u0000\u0005\u0000\u0001\u0001\u0005\u0005\u0000\u0000\u0000\u0001\n\u0002\u0208" +
-              "\u0003\f\u0004\u0208\u0005\u1208\u0000";
+              "\u0000\u0007\u0000\u0001\u0001\u0007\u0007\u0000\u0000\u0000\u0001\n\u0002\u0208" +
+              "\u0003\f\u0004\u0208\u0005\u1208\u0000\u0006\u0208\u0007\u0208";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

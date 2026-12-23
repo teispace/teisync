@@ -58,6 +58,7 @@ fn snapshot_pages_survive_the_wire() {
             after,
             next: SnapshotPos { coll: CollectionId(3), after: Some(RecordId::new_v7(5)) },
             records: vec![teisync_merge::Record::new(CollectionId(3), RecordId::new_v7(5))],
+            kv: vec![(Seq(4), Envelope::Plain(change(space)))],
             more: true,
         };
         assert_eq!(to_client(&mut c, &mut s, page.clone()), page);
@@ -84,6 +85,7 @@ fn every_message_survives_the_wire() {
             grant(space, SpaceMode::Private, SpaceStatus::Active, None),
             grant(SpaceId::new_v7(2), SpaceMode::Server, SpaceStatus::ReadOnly, Some(space)),
             grant(SpaceId::new_v7(3), SpaceMode::Readable, SpaceStatus::Archived, None),
+            grant(SpaceId::new_v7(4), SpaceMode::Readable, SpaceStatus::Deleting, None),
         ],
     };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
@@ -255,7 +257,7 @@ fn sealed_changes_survive_the_wire_and_open() {
     let got = to_client(&mut c, &mut s, down.clone());
     assert_eq!(got, down);
     let Incoming::Changes { changes, .. } = got else { panic!() };
-    assert_eq!(open(space, &changes[0].1, &keys).unwrap(), cs);
+    assert_eq!(open(space, &changes[0].1, &keys, &[1, 2]).unwrap(), cs);
 
     // The quarantine's bytes read back too.
     assert_eq!(Envelope::from_bytes(&sealed.to_bytes().unwrap()).unwrap(), sealed);
@@ -263,11 +265,11 @@ fn sealed_changes_survive_the_wire_and_open() {
     // Tampered, wrong space mode, or no key: refused.
     let mut bad = inner.clone();
     bad.ciphertext[3] ^= 1;
-    assert!(matches!(open(space, &Envelope::Sealed(bad), &keys), Err(SealError::Crypto(_))));
-    assert!(matches!(open(space, &sealed, &NoKeys), Err(SealError::Mismatch(_))));
-    assert!(matches!(open(space, &Envelope::Plain(cs.clone()), &keys), Err(SealError::Mismatch(_))));
+    assert!(matches!(open(space, &Envelope::Sealed(bad), &keys, &[1, 2]), Err(SealError::Crypto(_))));
+    assert!(matches!(open(space, &sealed, &NoKeys, &[1, 2]), Err(SealError::Mismatch(_))));
+    assert!(matches!(open(space, &Envelope::Plain(cs.clone()), &keys, &[1, 2]), Err(SealError::Mismatch(_))));
     let stranger = keyring(space, DeviceId::new_random());
-    assert!(matches!(open(space, &sealed, &stranger), Err(SealError::NoKey(_))));
+    assert!(matches!(open(space, &sealed, &stranger, &[1, 2]), Err(SealError::NoKey(_))));
     // Plain spaces stay plain.
     assert_eq!(seal(cs.clone(), &NoKeys, &schema).unwrap(), Envelope::Plain(cs));
 }
@@ -294,7 +296,7 @@ fn sealed_series_changes_show_their_index_and_must_not_lie() {
     // The server sees the series and the chunk number, and nothing else of the body.
     let index = sealed.series_index().unwrap();
     assert_eq!(index.chunk, Some((SeriesKey { coll, parent }, 7)));
-    assert_eq!(open(space, &sealed, &keys).unwrap(), cs);
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
     // A plain change tells the same from its ops.
     assert_eq!(Envelope::Plain(cs.clone()).series_index().unwrap(), index);
     // A change with no series says nothing in its header.
@@ -316,7 +318,63 @@ fn sealed_series_changes_show_their_index_and_must_not_lie() {
         body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
     };
     let forged = SealedChange::seal(&keys.current(space).unwrap(), &keys.device_keys().unwrap(), &input).unwrap();
-    assert!(matches!(open(space, &Envelope::Sealed(forged), &keys), Err(SealError::Mismatch(_))));
+    assert!(matches!(open(space, &Envelope::Sealed(forged), &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+}
+
+#[test]
+fn sealed_latest_kv_changes_show_a_blinded_key_and_must_not_lie() {
+    use prost::Message as _;
+    use teisync_crypto::sealed::{SealInput, SealedChange};
+    use teisync_foundation::Value;
+
+    let schema = Schema::from_toml(
+        "version = 1\n[collections.position]\nid = 5\nkind = \"kv\"\nlog = \"latest\"\n\
+         [collections.prefs]\nid = 6\nkind = \"kv\"\n",
+    )
+    .unwrap();
+    let space = SpaceId::new_v7(1);
+    let put = |coll: u32, key: &[u8]| Op::KvPut {
+        coll: CollectionId(coll),
+        key: key.to_vec(),
+        value: Value::from("27.7,85.3"),
+        expires_at: None,
+    };
+    let mut cs = change(space);
+    cs.ops = vec![put(5, b"ana")];
+    let keys = keyring(space, cs.device_id);
+    let epoch = keys.current(space).unwrap();
+    let sealed = seal(cs.clone(), &keys, &schema).unwrap();
+    // The server sees the collection and the key blinded for the epoch, not the key or the value.
+    assert_eq!(sealed.kv_index().unwrap(), Some((CollectionId(5), epoch.blind_kv(5, b"ana"))));
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
+    // A kv collection that keeps its history says nothing; neither does a plain change (its ops do).
+    let mut prefs = change(space);
+    prefs.ops = vec![put(6, b"ana")];
+    assert_eq!(seal(prefs, &keys, &schema).unwrap().kv_index().unwrap(), None);
+    assert_eq!(Envelope::Plain(cs.clone()).kv_index().unwrap(), None);
+
+    // A writer whose header names another key than its body writes is caught by every member that opens it.
+    let forge = |ext: Vec<u8>| {
+        let input = SealInput {
+            change_id: cs.change_id,
+            device: cs.device_id,
+            device_seq: cs.device_seq.0,
+            hlc: cs.hlc,
+            collection: "position",
+            prev_hash: [0; 32],
+            exposed: std::collections::BTreeMap::new(),
+            ext: std::collections::BTreeMap::from([(teisync_proto::EXT_KV, ext)]),
+            body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
+        };
+        Envelope::Sealed(SealedChange::seal(&epoch, &keys.device_keys().unwrap(), &input).unwrap())
+    };
+    let other_key = forge(teisync_proto::kv_ext(CollectionId(5), epoch.blind_kv(5, b"bo")));
+    assert!(matches!(open(space, &other_key, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+    let other_coll = forge(teisync_proto::kv_ext(CollectionId(6), epoch.blind_kv(6, b"ana")));
+    assert!(matches!(open(space, &other_coll, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+    // An index that doesn't read is an error for the server as well.
+    let garbled = forge(vec![0xff]);
+    assert!(garbled.kv_index().is_err());
 }
 
 #[test]
@@ -349,7 +407,7 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
     let Envelope::Sealed(inner) = &sealed else { panic!("a private space seals") };
     let slot = Franking { record: rec, commitment }.to_bytes().to_vec();
     assert_eq!(inner.header.ext.get(&teisync_proto::EXT_FRANKING), Some(&slot));
-    assert_eq!(open(space, &sealed, &keys).unwrap(), cs);
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
     assert_eq!(teisync_client::franking_of(&cs, &schema), Some(Franking { record: rec, commitment }));
 
     // The server's stamp travels down beside the signed change, which still verifies and opens.
@@ -361,7 +419,7 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
     assert_eq!(got, down);
     let f = teisync_client::franked(&stamped).unwrap();
     assert_eq!((f.record, f.commitment, f.tag), (rec, commitment, [3; 32]));
-    assert_eq!(open(space, &stamped, &keys).unwrap(), cs);
+    assert_eq!(open(space, &stamped, &keys, &[1, 2]).unwrap(), cs);
     assert_eq!(teisync_client::franked(&sealed), None, "no tag, nothing franked");
 
     // A header whose franking the body doesn't write is caught by every member that opens it.
@@ -378,6 +436,44 @@ fields = { body = { tag = 1, type = "text" }, commitment = { tag = 2, type = "by
             body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
         };
         let forged = SealedChange::seal(&keys.current(space).unwrap(), &keys.device_keys().unwrap(), &input).unwrap();
-        assert!(matches!(open(space, &Envelope::Sealed(forged), &keys), Err(SealError::Mismatch(_))));
+        assert!(matches!(open(space, &Envelope::Sealed(forged), &keys, &[1, 2]), Err(SealError::Mismatch(_))));
     }
+}
+
+#[test]
+fn watches_watcher_counts_and_seqs_survive_the_wire() {
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let space = SpaceId::new_v7(3);
+    for m in [
+        Outgoing::Watch { space, channel: "location".into() },
+        Outgoing::Unwatch { space, channel: "location".into() },
+        Outgoing::Ephemeral {
+            space,
+            channel: "location".into(),
+            payload: vec![1],
+            ttl_ms: 9,
+            seq: 1_700_000_000_123,
+            links: vec![([7; 16], vec![1, 2, 3])],
+        },
+    ] {
+        assert_eq!(to_server(&mut c, &mut s, m.clone()), ClientFrame::Msg(m));
+    }
+    let (device, account) = (DeviceId::new_random(), AccountId::new_random());
+    let count = Incoming::Watchers { space, channel: "location".into(), device, account, watchers: 0 };
+    assert_eq!(to_client(&mut c, &mut s, count.clone()), count, "zero is a count, not an ordinary message");
+    let heard = Incoming::Ephemeral {
+        space,
+        channel: "location".into(),
+        device,
+        account,
+        payload: vec![2],
+        ttl_ms: 9,
+        seq: 1_700_000_000_124,
+    };
+    assert_eq!(to_client(&mut c, &mut s, heard.clone()), heard, "the sender's seq reaches receivers");
+    // A device that doesn't know the count reads an empty message from itself, which it drops.
+    let frame =
+        s.encode(Incoming::Watchers { space, channel: "location".into(), device, account, watchers: 2 }, [0; 16]);
+    let Some(teisync_proto::pb::frame::Body::Ephemeral(e)) = frame.unwrap().body else { panic!() };
+    assert_eq!((e.device_id, e.payload.len(), e.watchers), (device.as_bytes().to_vec(), 0, Some(2)));
 }

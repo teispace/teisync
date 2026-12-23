@@ -67,7 +67,8 @@ tenant (an app or organisation using one server)
   - `table`: records with typed fields, indexes and queries. Stored as real SQLite tables on devices.
   - `kv`: a key-value map (`key: string|bytes → value`) with last-writer-wins per key, optional TTL, no schema per
     value. Used for settings, flags, preferences, small caches and app state. A kv collection syncs, encrypts and
-    streams like any table.
+    streams like any table. With `log = "latest"` it keeps only each key's latest entry, with a TTL for the
+    collection (§5): last-known values.
   - `append`: high-volume append-only items (GPS points, sensor samples, messages), stored as immutable chunk
     records (up to 1,000 items each), not one record per item. An append collection with a `parent` (a table
     collection) holds **series** instead: each parent record (a ride) owns one series (its track) of numeric points,
@@ -127,7 +128,9 @@ apply changes in, which is what lets a server that can't read the data still ord
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
-instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5).
+instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5),
+unless the collection's `retention_days` expires them sooner on the server; later writes to an expired record are
+refused.
 
 **Money, stock, points and uniqueness** are not merge kinds. They live in `readable` or `server` spaces as named
 mutations that the server re-runs.
@@ -209,7 +212,8 @@ form lets one engine binary serve any app. The schema produces:
 - the server tables, for readable and server spaces (Postgres, MySQL and SQLite DDL);
 - the wire field maps;
 - typed APIs for the SDKs (§11);
-- the privacy manifest: every field a private space exposes to the server is listed.
+- the privacy manifest (`teisync-codegen --privacy`): every field with its class, who sees it, whether the server encrypts it,
+  what a private space exposes of it, and whether logs, events and exports may carry it (§5.1).
 
 ```toml
 [collections.note]
@@ -218,7 +222,9 @@ kind = "table"
 load = "instant"            # instant | lazy | on_demand | pinned
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
-retention_days = 0          # 0 = forever
+retention_days = 0          # days a deleted record stays in Trash on the server (§6.5); 0 = until emptied
+history_days = 0            # days each device keeps a record's history for history and undo (§8b); 0 = none
+visibility = "space"        # space | roles:[1, 2] | subject:<field>: who reads its records (§6.3.2)
 [collections.note.fields]
 title    = { tag = 1, type = "text", merge = "lww", max = 200 }
 rating   = { tag = 2, type = "f64",  merge = "lww" }
@@ -226,17 +232,46 @@ opened   = { tag = 3, type = "i64",  merge = "max" }
 tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
-file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"] }
+review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
+file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"], max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # upload policy and retention (§9)
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
+pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
+mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
+# fts = ["title", "tags"] at the collection's top level: text fields devices index for full-text search (§14.2 B6)
+
+[collections.profile]
+id = 14
+subject = "person"          # whose data a record is: an account, or any id the app gives a person (§5.1)
+[collections.profile.fields]
+person   = { tag = 1, type = "uuid", merge = "immutable" }
+nickname = { tag = 2, type = "text", class = "c2" }                                  # c0 … c4 (§5.1)
+birth    = { tag = 3, type = "text", class = "c3", server_encrypt = "subject_key" }  # or "space_key"
 
 [collections.prefs]
 id = 13
 kind = "kv"
 
+[collections.last_position] # a kv collection that keeps only each key's latest write
+id = 15
+kind = "kv"
+log = "latest"              # history (default) | latest
+ttl_ms = 86400000           # latest only: an entry lives this long after its write; absent = until replaced
+
 [spaces.team]               # a space kind; sync = "rules": devices hold only what their streams select (§6.3.1)
 sync = "rules"
+write_roles = ["admin", "writer", "coach"] # roles that write its spaces (default admin and writer), by name or id;
+                            # the server and members' devices both check it (§7.3)
+roles = { coach = 4 }       # the app's own roles (ids from 4); 1 admin, 2 writer and 3 reader are in every kind
+
+[collections.note.access]   # who creates, updates and deletes (below); read = [...] is visibility
+create = ["admin", "writer", "coach"]
+delete = ["admin"]
+[collections.note.access.groups.review]
+fields = ["review"]
+update = ["admin", "coach"] # replaces the collection's list for these fields
+# members = "external"      # its members come only from the app's identity service, through the membership feed (§8.1)
 
 [streams.my_open_notes]     # a sync rule: compiled into shared buckets on the server
 collection = "note"
@@ -249,9 +284,199 @@ per_second = 2              # per connection; a burst of twice that; default 5, 
 ttl_ms = 30000              # how long receivers keep a message; default 30000, at most 600000
 ```
 
+**Latest kv collections** (`log = "latest"`) keep only each key's latest entry: last-known values, such as each
+member's position on a family map. A write to one carries one key of it and nothing else (puts and deletes of that
+key, no other ops), and devices and the server refuse one that doesn't (`invalid`), so the server can drop a change
+once a newer one for its key arrives and a device opening the space reads one change per key instead of every put.
+`ttl_ms` (at most ten years) bounds an entry's life: devices hide it `ttl_ms` after its write's stamp, or at its own
+`expires_at` when that comes first. An import into a synced space writes such a collection one key per change. The
+server keeps one change per key (§6.5, §8.2): the one with the highest stamp, as
+devices merge, so a late write from a device that was offline is dropped at once rather than replacing a newer
+value, and the retention pass drops a key's change once `ttl_ms` has passed since its stamp. A per-put `expires_at`
+only shortens what devices show: a device behind may still hold an older entry for the key, which lapses on it no
+later than the newer one, so dropping at the TTL never leaves it showing a value that should be gone. Private spaces
+do the same by the key blinded in the sealed header (§7.2).
+
+**Roles and access** (design §14.1 Rules, #166). Each member holds one role in a space: 1 admin, 2 writer, 3
+reader in every kind, and the app's own roles a kind declares in `roles` (a name and an id from 4; a name means the
+same id in every kind that declares it, and an id has one name). A kind that declares roles takes only those and
+1-3 as members' roles (the admin API, the membership feed, and a private space's `Add`, `Invite` and `SetRole`
+entries); one that declares none takes 1-3 from the admin API and the feed, as before. A collection's `access` table
+says which roles `create`, `update` and `delete` its records, and a field group's `create` and `update` replace the
+collection's for its fields; the lists narrow the kind's `write_roles`, which stays the gate for writing at all. A
+list that isn't given lets every writing role, an empty one nobody. `Create` and `Append` create (a `Create`'s
+grouped fields need the group's `create` too), except that a `Create` of a record that is already there writes over
+it, so each of its fields needs `update` instead; `Set`, `Resolve`, `Add`, set, map and text ops and `KvPut` update;
+`Delete`, `Restore`, `Move` out and `DeleteSeries` delete. A collection with `edit_restores` takes no `delete` list
+(any edit restores there). A change is refused whole (`forbidden`) unless one role its author holds may make every
+op. `read` in a table is `visibility = "roles:[…]"` on the collection or the group's fields (§6.3.2). File uploads
+take the kind's `write_roles` as changes do.
+- **Expressions** (#166 part 2, `crates/schema/src/cel.rs`). `create_if`, `update_if` and `delete_if` on a table,
+  and `create_if` and `update_if` on a field group (replacing the collection's for its fields), are CEL-syntax
+  expressions an op must pass as well as the role list: `create_if = "has(new.signature) && size(new.work) > 0"`.
+  They see one op: `op`, `role`, `record`, `new` (the values it writes, by field name) and `changed`; never the
+  stored record, which the server and each device may hold at different points, not the account (devices know a
+  private space's authors by identity key) and not the kind (a device may not know it yet). The subset: literals, lists and maps, arithmetic, comparisons,
+  `in`, `&&`, `||` (left to right), `?:`, fields, indexing, `has`, `size`, `startsWith`, `endsWith`, `contains`; no
+  macros, comprehensions or regular expressions. The schema compiles each to a versioned stack bytecode (`IR_VERSION`
+  1, jumps only forward) that one interpreter runs on the server and on devices, within bounds: 1 KiB of source,
+  512 instructions, 32 levels, a stack of 64 (checked when it compiles and loads) and a cost budget of 4096 per run,
+  which charges what comparisons and built values read; the op's values are read in place, never copied. Any error
+  refuses the op. A role change rotates whenever an expression reads `role`. `edit_restores` takes no `delete_if`.
+- **Readable spaces.** The server checks each plain change against the author's role, the space's kind and the
+  records it holds; a mutation with a handler is the handler's to judge. Devices push and the server's refusal
+  goes to "Couldn't sync" (`forbidden`): the server is current on roles, a device may be a handshake behind.
+- **Private spaces.** The server can't read the ops. It checks `write_roles`, and the collection a sealed header
+  names against the space's **rules policy** for the change's epoch (§7.3, #166 part 3): an admin-signed list of the
+  collections fewer roles may write than `write_roles` (a role counts when it is in one of the collection's or its
+  groups' lists, or a collection list isn't given), blinded under the epoch, with those roles. Members' devices check every
+  op of a sealed change against one role its author held from the change's epoch on (§7.3, `Log::held_since`) and
+  the records they hold synced (with those the changes before it in the same run create), and refuse it otherwise,
+  as for a writer that wasn't; they also refuse a header whose collection isn't the first op's. A device checks its
+  own writes the same way before sealing, by its role in the space's log: a refused one goes to "Couldn't sync"
+  (`forbidden`), since no server could refuse it. A role change that takes any right away starts a new epoch, as a
+  demotion does.
+- **Minimum rules version.** A space kind's `min_rules` (a schema `version`, at most the schema's own) is the oldest
+  schema whose rules its spaces take. In private spaces an admin's device signs it into the rules policy, and it
+  never goes down there: the server holds back sealed changes to the space from a session whose handshake schema is
+  older (`upgrade_required`, retryable: that space waits, the device's others sync on), and a device whose schema is
+  older neither seals nor opens there (`Client::private_state` says `NeedsUpdate`). Raising it needs care (§5.2).
+- **Conformance.** The cases are data (`crates/schema/conformance/rules.toml`), run by the server and a device
+  engine against it (`server/core/tests/rules_conformance.rs`), by devices opening sealed changes
+  (`crates/client`) and by a device's own writes in a private space (`crates/store`).
+
 Schema evolution is additive: new collections, new tags, new mutation versions. Changing a field's merge kind or
 type means adding a new field and a migration mutation, never an in-place change. The handshake carries the schema
-range, so the server tells a too-old client to update rather than letting it corrupt data.
+range, so the server tells a too-old client to update rather than letting it corrupt data. §5.2 says which changes
+are safe and in what order to roll them out.
+
+### 5.2 Schema evolution: what may change, and the rollout
+
+Apps already installed keep the schema they were built with, and the server runs one schema. A server refuses a
+device whose schema version is newer than its own (`upgrade_required`, and the device stops syncing until let in),
+so the new schema goes to every server node first and the apps built with it ship after. Between the two the server
+must take what the old apps write, and every device must merge it as the others do.
+
+A worked migration (a field added, one renamed with an alias, one deprecated, a backfill, the rollout) is in
+[schema-evolution.md](schema-evolution.md).
+
+`teisync schema check <old> <new>` (`teisync_schema::evolution::check`) compares two versions: collections by id,
+fields by tag (what the wire carries), and names where backends, device tables and generated code use them. It
+reports each change as **compatible**, **needs care** (why, what to do, and the steps it adds to the rollout) or
+**breaking**, prints the rollout, and exits 1 on a breaking change (`--strict`: on needing care too). Run it in the
+app's CI against the schema of the last release.
+
+| | Changes |
+|---|---|
+| Compatible | add a collection, field, index, channel or a collection's `subject` (a field with visibility, or the schema's first encrypted field, needs care); retire a field; add an alias; `deprecated`; `load`, `retention_days`, `class`, `variants`, `fts` (devices rebuild their search index); raise a `max`, a channel limit or a kv `ttl_ms` |
+| Needs care | `server_encrypt` added (`[field_keys]` on every node first, §5.1); a kv `log` from `history` to `latest` (apps writing one key per change first; keys last written in other changes are written again, §6.5) or back; a shorter kv `ttl_ms`; visibility restricted, lifted or changed (§6.3.2); a stream added or changed (buckets built at start-up from a scan); `sync = false` to `true`; `write`, `write_roles`, `min_rules` (older apps stop sealing and opening in private spaces once an admin's device signs it), `members`, `on_delete`, `exposed`, `upload`; a field no longer retired; a lower `max` or channel limit; a channel removed; a field renamed keeping its old name in `aliases` (backends that read events, the read API or exports take the new name first); an alias dropped; a space kind from `rules` to `full` |
+| Breaking | a collection or field removed (retire it instead); a collection's id or a field's tag changed or reused; a collection renamed, or a field renamed without its old name in `aliases`; a name or alias given to another field; a collection's `kind`, `privacy`, delete policy (`edit_restores`), series `parent` or `subject` changed; `sync = true` to `false`; a field's type, merge kind, `local` or `franking` changed; `server_encrypt` removed or moved to another key; a stream removed, or needing a parameter old apps don't pass; a space kind from `full` to `rules`; the version not raised |
+
+**Renames and deprecations.** The wire carries tags, so a renamed field syncs with apps on the old schema as before;
+names are what changes. A field lists its old names in `aliases` (lower_snake_case, unique among the collection's
+names and aliases, never `id`, and never moved to another field later). The server and devices accept an alias
+wherever a field is named on the way in (backends' JSON ops, device writes, imports of an export made before the
+rename); reads, events and exports use the new name. A device renames an alias's column to the new name when it opens,
+so the column keeps its values and indexes (its raw SQL then uses the new name). Generated code has the new name, and
+a deprecated property and deprecated ops under each alias. Names on the way out change with the deploy, so backends
+that read events, the read API or exports take the new name first: with the old name in `aliases` the checker reports
+a rename as needing care, not breaking; dropping an alias needs care (only once no backend or app version in use names
+the field by it, and a device that skipped every version with the alias gets a new, empty column). `deprecated = true`
+(or the reason) marks a field's generated writes deprecated; it syncs as before until it is retired. Collections have
+no aliases: renaming one stays breaking.
+
+A breaking change is done another way: a new field (or collection) beside the old one, filled from it by a backfill
+(through the admin API in readable and server spaces, by the app in private ones), with the old one retired once no
+app version in use reads it. A rollout that adds or changes sync rules (streams, visibility) goes to every node at
+once: each new rule's buckets are built once, at the first start-up that sees it, and a node still on the old schema
+doesn't index writes into them; the rows of rules the schema no longer has are dropped afterwards
+(`Server::retire_rules`). Two versions can't show everything: a tag or id that a version before the old one used and
+dropped looks new, so retired fields stay in the file for good.
+
+### 5.1 Field classes and server-side encryption
+
+**`class`** says how sensitive a field's values are, and so where they may go besides the space itself:
+
+| Class | Meaning | Logs | Events for the app's backend (§8.5) | Exports |
+|---|---|---|---|---|
+| `c0` | Public | yes | yes | yes |
+| `c1` | Internal, not about a person | yes | yes | yes |
+| `c2` | Personal | no | yes | yes |
+| `c3` | Sensitive: harmful if exposed, or sensitive by law | no | no | yes |
+| `c4` | Secret: keys, tokens, codes | no | no | no |
+| none | The schema doesn't say | no | yes | yes |
+
+teisync's own logs never carry field values of any class (security model); the Logs column is for the apps' redaction
+lists. Exports here are the person's copy of a space (§8b), not the admin API's JSON-lines backup, which is lossless. A class can change in any schema version.
+
+**`server_encrypt`** has the server seal a field's values in its database, in readable and server spaces. Devices send
+and receive plain values, and private spaces ignore it (they are sealed end to end). The keys are held so that
+destroying one makes every copy unreadable, database backups included:
+
+- `space_key`: one key per space, destroyed with the space;
+- `subject_key`: one key per subject, across the tenant's spaces. The collection's `subject` field names the subject:
+  an account, or any id the app gives a person who has none. It is `immutable`, and the server refuses a change that
+  names another subject for a record whose fields use the key (an earlier stamp would otherwise win), so a record's values never end up
+  under two people's keys.
+
+The server merges and delivers records without opening sealed values, so these are schema errors:
+
+- `server_encrypt` with a merge kind that needs the value (`max`, `min`, `counter`, `set`, `map`, `order`). `lww`,
+  `ref`, `immutable` and `review` decide by stamp;
+- on a field that an index, a stream (`where`, `by`, `since`), `subject` or a visibility subject (§6.3.2) uses;
+- on a file (seal the file itself), with `exposed` or `franking`, or in a collection the server doesn't read.
+
+**What happens on the server** (`server/core/src/fields.rs`; key formats and backends in §7.7):
+
+- A change is judged in clear, so access rules and mutation handlers see plain values. Its encrypted fields are then
+  sealed, before it is stored or merged. The log, the materialised records (and so snapshots, windows and sync-rule
+  pages) hold only sealed values. Nulls aren't sealed.
+- Pulls, snapshots, windows, sync rules, the read API and the zip export open values on the way out, by their format: a node still on
+  the schema from before a field was encrypted opens what newer nodes seal. The bus carries small changes in clear
+  between nodes and stores nothing. The admin API's JSON-lines export is a backup of what is stored: sealed values stay
+  sealed in it.
+- **A mutation's arguments are dropped** from a change that writes to a collection with encrypted fields, or with
+  visibility (§6.3.2): they repeat field values in a shape only the app knows. The handler gets them; the log and other devices get the name and
+  version with null arguments. The ops are the truth (§4.3).
+- Refused with `invalid`: an encrypted `subject_key` field on a record with no subject yet, a subject that isn't an
+  id, another subject for a record that has one, and an op that doesn't fit an encrypted field (merging would skip
+  it, but the log would keep its value).
+- Without `[field_keys]`, a server doesn't start with a schema that has encrypted fields, and one embedding the core
+  refuses changes that write them. At start the server opens a key made for that, so a wrong key directory or master
+  key stops it before it stores anything.
+- Every push reads from the database which key is in use, so a key destroyed or made again on another node is never
+  sealed with. It never waits for the key service while it holds the space: it lets go, gets the key and starts over.
+- When a key isn't available (the key service is down, or a key file is lost), the change that needs it and the
+  device's later ones are answered `retry`, and so are reads of values sealed with it. They are never read as null:
+  a device would take that for the value.
+- A sealed value that can't be opened by anyone (damaged, or bytes a device wrote to look like one before the field was
+  encrypted) reads as null and is logged, so it can't hold up the rest of the space.
+- `[limits] max_change_bytes` counts a change as the device sent it; a space's stored bytes count what sealing adds
+  (about 70 bytes a value, and padding to 32).
+
+**Destroying a key (crypto-shredding).** `DELETE /v1/admin/subjects/{id}/key?tenant=…` destroys a subject's key,
+erasing an account (§8.1) destroys its key as a subject (on any server with `[field_keys]`, whatever its schema), and
+deleting a space destroys the space's key. From then on:
+
+- every value it sealed reads as null, with the stamp it was written at: in the log, the records, and any backup of
+  the database, whatever its age. The rest of the record stays;
+- new values for the subject are refused for good (`not_found`), so a device that was offline can't bring them back.
+  A null is accepted. `PUT` on the same path lets the subject have new values under a new key (the person came back);
+  the old ones stay unreadable. A space created again under the same id gets a new key by itself;
+- nothing is sealed with it, on any node. The node that destroyed it stops opening values at once, other nodes within
+  60 seconds.
+
+It doesn't reach:
+
+- **devices**: they keep what they have synced. Delete the records as well; a delete syncs;
+- **fields that aren't encrypted**, and values stored before their field was;
+- **what an app puts elsewhere**: key-value, append and series data, files, a notification's `disclosed` fields, and
+  share links (sealed by the device, opened with the key in the link);
+- **copies of the keys**: a backup of the key directory or the key service (§7.7).
+
+Key-value, append and series collections have no fields, so neither key applies to them. `server_encrypt` can be added
+to a field (values already stored stay plain until written again); it can't be removed from one, only retired with it,
+since the server opens old values by it.
 
 ---
 
@@ -278,12 +503,13 @@ range, so the server tells a too-old client to update rather than letting it cor
 | C→S | `Push` | change sets, ordered per space |
 | S→C | `PushResult` | per change: `accepted{seq}`, `rewritten{seq, ops}`, `duplicate{seq}` or `rejected{code, retryable}` |
 | S→C | `Changes` | space or bucket, `from..to`, change sets (envelope and ciphertext in private spaces) |
-| S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
+| S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, the change each latest kv key keeps, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
 | S→C | `Checkpoint` | seq and checksum per space or bucket; `complete` or `partial{priority}` |
 | S→C | `Window` | feed: `list_version`, ordered ids, existence filter |
 | C→S | `Fetch` | on-demand records, older pages |
 | both | `KeyEvent` | membership and key epochs (opaque to the server in private spaces) |
-| both | `Ephemeral` | presence, typing, live location; sealed in private spaces; never stored |
+| both | `Ephemeral` | presence, typing, live location; sealed in private spaces; never stored; S→C `watchers` to a sender |
+| C→S | `Watch` / `Unwatch` | this device shows an ephemeral channel (a map that is open), or no longer does |
 | S→C | `Poke` | "space S has reached seq N" (also the silent-push payload) |
 | both | `Ping` / `Pong` | keepalive (30 s; dropped at 75 s), token expiry countdown |
 | C→S | `Refresh` | new token on the open socket |
@@ -354,7 +580,12 @@ who = "members"                    # members (default) | anyone (server spaces o
   connection subscribed to a poked bucket reads it again from where that connection last left it. A membership
   change re-resolves every sync-rule subscription of the connection, so a removed member's device drops what it held.
 - **What keeps a record on the device.** A record stays while any subscription holds it, a window lists it, a local
-  change to it is pending, or its space syncs in full. A device's own write in a sync-rule space is kept until the
+  change to it is pending, or its space syncs in full. A space syncs in full on a device when the last handshake
+  granted it and it doesn't sync by rules (private spaces always do): the device follows its log, which has moved
+  past the record and wouldn't bring it back. Before its first pull such a space keeps records too, since that pull
+  brings every one. A space read only through windows (a server space the account isn't a member of) keeps a record
+  only while something above holds it. A space the account lost access to goes whole (§8b, "Spaces the account
+  lost"). A device's own write in a sync-rule space is kept until the
   next `StreamStatus` (the server answers a subscription again once the space's outbox has drained), because the
   answer then holds it if a stream selects it; otherwise it goes. Unsubscribing keeps what only that subscription
   held for the TTL. Records that age out of a `since` window are evicted on the device by the same field.
@@ -369,6 +600,70 @@ who = "members"                    # members (default) | anyone (server spaces o
   `since` is evaluated on the device as time passes, and on the server at each read (rows older than the horizon
   are sent as "out"); a record whose field is in the future stays until it ages out. Changing a rule rebuilds its
   buckets at start-up from the materialised records, which costs a scan of that collection.
+
+#### 6.3.2 Visibility (per record and per field)
+
+In readable and server spaces a collection or a field can be visible to fewer than every member:
+
+```toml
+[collections.order]
+visibility = "subject:buyer"         # space (default) | roles:[1, 2] | subject:<field>
+[collections.order.fields]
+buyer  = { tag = 1, type = "uuid" }  # the subject: a uuid or text account id, or a set or list of them
+margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
+```
+
+- **Who sees what.** `roles:[…]` is the members holding one of those roles; `subject:<field>` is the accounts the
+  record's field names (each element of a set). A field's visibility narrows its record's: a reader sees a field
+  only if it sees the record and passes the field's rule, checked on the record as stored. Role ids are numbers
+  (1 admin, 2 writer, 3 reader, others the app's).
+- **Schema errors.** Visibility on a `privacy = "private"` collection or its fields (the server can't read them),
+  on key-value or append collections, a subject field that isn't a live account-holding field, an empty role list,
+  more than 8 distinct role lists in one collection, a stream over a `subject:` collection that doesn't key on the
+  subject with `account`, a `who = "anyone"` stream over a restricted collection, a stream that filters, keys or
+  windows on a field with visibility (its buckets would tell the hidden value), and a declared stream over a
+  collection with fields visible by role (its bucket is the same for every role, so a role change wouldn't resend
+  its rows; the visibility stream has a bucket per role class).
+- **Buckets.** A *restricted* collection (any declaration other than `space`, on it or a field) never travels in its
+  space's log: the change sets the server sends (pulls, live `Changes`, the handshake's catch-up) lose its ops, and
+  bootstrap snapshots leave it out; the seqs stay, so a device's log position still moves on. Its records travel as
+  sync-rule buckets of an implicit stream `@visible/<collection>`, one stream per *role class* (which of the
+  collection's role lists hold the role) that may see the records, keyed by the subject field from `account` when
+  records have subjects. A subscriber's role and account name exactly one bucket per space, so its rows never
+  overlap. Rows of a restricted collection, from any stream, are cut to the reader's fields when read
+  (`Collection::view`), and windows list such records only to members who see them, cut the same way. The record's
+  header stays whole: its `created` and `updated` stamps (time and device, and so the accounts behind them, §8.1)
+  show that a record changed, even when the change was to a field the reader can't see.
+- **Narrowing and widening** use the frames of §6.3.1, with no `Evict` frame: a record whose subject changes gets an
+  "out" row in the old subject's bucket (the device drops it) and is sent whole to the new one; a role that loses
+  the collection resolves to no bucket there, and `StreamStatus` drops what the device held; a role that moves to
+  another class reads that class's bucket from the start with `reset`, so fields it lost go. Open connections
+  re-resolve their subscriptions and resend their windows on every membership signal, a role change included;
+  offline devices do when they subscribe again. On a device, a restricted collection's records stay only while a
+  subscription holds them, also in spaces that sync in full. Changing a declaration gives new buckets (the definition is in the rule id), built at start-up.
+- **Reads.** The read API (§8.1) gives an account the same records and fields; the backend without `subject`, and
+  the admin export, read everything (they are the app's own view). A device export holds what the device was sent.
+- **Private spaces** sync in full and sealed, so the server can't enforce visibility there: a device refuses writes
+  to restricted collections in a private space (`invalid`, from the grant's mode).
+- **On the device.** Every store subscribes to each `@visible/<collection>` when it opens, so apps don't. A
+  restricted collection's records stay only while a subscription holds them, also in spaces that sync in full: a
+  bucket removal drops them, and a snapshot bootstrap leaves them alone (it never carries them). An own write to one
+  is kept like an own write in a space that syncs by rules: after its ack (or when the log brings it back first,
+  without its restricted ops, which then come from the outbox copy), until the next `StreamStatus`, which the
+  device asks for once the space's queue drains. A write for another buyer therefore leaves the writer's device.
+  When a schema update restricts a collection the device already synced, its old records go the same way: at the next
+  `StreamStatus`, unless the subscription holds them (private spaces keep theirs). When an update lifts the
+  restriction, the device ends the subscription and keeps what it held, for good in spaces that sync in full. The
+  collection is back in the log from then on, but the changes the device already read came without its ops, and it
+  skips changes it has applied: so each readable or server space it syncs in full and has read the log of is due a
+  snapshot bootstrap (kept on the device until one ends). On its next connection it asks for one from the start at
+  its applied seq (`PullSnapshot`, no new message), with the space's log and pushes waiting until the last page, and
+  takes it like any bootstrap (§6.5) except that nothing goes: the log is there, so the snapshot only adds. Then it
+  pulls the log after it. A server that can't send one refuses it, and the space goes on from its log. The server answers such a request in
+  any readable or server space: the snapshot leaves out restricted collections and the key-value entries and series
+  chunks that only the log carries, which the device already has.
+- **Today** the server (#163 part 1) and devices (part 2) are in place; devices take a snapshot when a restriction
+  is lifted (#275).
 
 ### 6.4 Server-owned data, for offline social features
 
@@ -403,8 +698,8 @@ who = "members"                    # members (default) | anyone (server spaces o
   deletes.
 - **Compaction:** in readable and server spaces the server folds the log into a snapshot. In private spaces a member
   device builds an encrypted, signed snapshot, and the server checks its signature and checksum before trimming.
-- **Today** (`[retention]`): readable and server spaces under a schema without key-value collections. The server's
-  materialised records are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
+- **Today** (`[retention]`): readable and server spaces under a schema without series or `log = "history"` kv
+  collections. The server's materialised records, and the change each latest kv key keeps, are the snapshot. A retention pass (every `interval_secs`, on any node) drops each space's
   changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
   floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
   from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
@@ -413,10 +708,53 @@ who = "members"                    # members (default) | anyone (server spaces o
   takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
   that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
   named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
-  pulls the log after it. A brand-new device bootstraps the same way. Metrics: `teisync_retention_*`,
-  `teisync_snapshot_pages_total`, `teisync_snapshot_records_total`. Private spaces keep their whole log until the
-  member-built sealed snapshot lands; key-value entries and series chunks (§9b) are not materialised yet, so a schema
-  with either turns retention off.
+  pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
+  visibility restriction (§6.3.2), which asks for the snapshot itself. kv collections with `log = "latest"` (§5)
+  take their turn in collection order as the change each key keeps (`SnapshotPage.kv_changes`, field 11, by key
+  digest; a prune leaves those changes below the floor, §8.2), plain in readable and server spaces and sealed in
+  private ones. The device opens them like pulled changes and merges them under its outbox without moving its
+  applied seq (one it can't open waits in quarantine at seq 0), so an entry keeps its stamp, its `expires_at` and its
+  TTL from the write; after the last page it drops the entries of those collections that no page named (their
+  change lapsed and left) unless its outbox still writes them, and keeps them all while a change from the
+  snapshot waits in quarantine. Both exports read those changes too. Metrics:
+  `teisync_retention_*`, `teisync_snapshot_pages_total`, `teisync_snapshot_records_total` (records and kv entries).
+  Private spaces keep their whole log until the member-built sealed snapshot lands. Series chunks (§9b) and kv
+  collections that keep their history (`log = "history"`: the log is their history) live only in the log, so a
+  schema with either turns retention off; an app that wants a bounded log for a kv collection declares it
+  `log = "latest"` (without `ttl_ms`, an entry lives until replaced).
+- **Trash expiry** (`retention_days` on a table collection, §5): in readable and server spaces, the same pass (any
+  schema, and with `history_days = 0` too) expires the collection's records deleted more than that many days ago, by
+  the stamp that deleted them (the deleting device's clock, as Trash counts on devices), at most
+  `max_changes_per_space` per collection, space and pass; it reads the collection's Trash, which the setting keeps
+  short. An expired record leaves the records, so no snapshot names it, and is remembered (`records_expired`): a
+  later change that writes it (a late edit or restore from a device that was offline, or a create of the same id)
+  is refused for good with `not_found`, since folding it into an empty record would bring back a partial one. A
+  delete of it goes through. Every table collection is checked, so a schema that drops `retention_days` doesn't
+  bring expired records back. The log is left alone: the
+  record's history, its delete included, stays until `history_days`, so a device behind still learns of the delete.
+  Private spaces are not expired (the server can't read a delete there); a deleted series' chunks already leave the
+  log at once (§9b). Metric: `teisync_retention_expired_records_total`.
+- **Latest kv entries** (kv collections with `log = "latest"`, §5): in every space (private ones by the blinded key
+  of §7.2) a commit keeps one
+  change per key, the one with the highest stamp, and drops the rest from the log and the space's byte count (gaps
+  in the log are fine, as for deleted series). With `ttl_ms`, the same pass (any schema, and with `history_days = 0`
+  too) drops a key's change once the TTL has passed since its stamp, at most `max_changes_per_space` per space and
+  pass, so a device opening the space later downloads one change per live key. The change at the head is never
+  dropped (a device moves its place in the log by the changes it gets, so a gap at the head would have it pull
+  again and again): a late write that loses as the commit's last change stays in the log (devices merge it away)
+  until a change follows it, when the next commit that writes such keys or the pass drops it, and a lapsed change
+  at the head waits for the next change in the space. The pass runs for any schema with a latest collection. Devices hide a lapsed entry
+  themselves, so the pass's interval only bounds how long the log holds it. Snapshot pages carry each key's change
+  (above), so latest kv collections leave log retention on. A collection that was `log = "history"` and becomes
+  `log = "latest"` has no index for the changes written before the switch, so before each prune the pass reads the
+  changes it is about to drop and indexes those that write one key of a latest collection and are its newest, not
+  lapsed (`SyncStore::kv_reindex`, highest stamp wins as in a commit); the prune then keeps them, and older ones go
+  (#309). Only a change that writes one key and nothing else can be a key's (a newer write of the key drops it from
+  the log): a key last written before the switch in a change that wrote several keys, or other ops too, is gone from
+  bootstraps and exports once the window passes it, so write such keys again after the switch. In private spaces a sealed change written before the switch carries no `ext[3]`, so the server can't
+  index it; private spaces have no floor, so it stays in the log and devices merge it by stamp; a member-built
+  sealed snapshot will have to carry such keys itself. Metric:
+  `teisync_retention_expired_kv_entries_total`.
 
 ### 6.6 Ephemeral channels: presence, typing, live location
 
@@ -425,7 +763,8 @@ connected members and are never stored, logged or replayed: a device that is off
 
 - **Send:** `Client::send(space, channel, value, ttl_ms)`. Dropped while not live, since it would arrive stale. In a
   private space the engine seals it with the `ephemeral` subkey of the current epoch: `epoch (4, BE) ‖ nonce (24) ‖
-  XChaCha20-Poly1305`, AAD `"teisync/v1/ephemeral" ‖ space ‖ epoch ‖ channel ‖ 0 ‖ device`. The server routes
+  XChaCha20-Poly1305`, AAD `"teisync/v1/ephemeral" ‖ space ‖ epoch ‖ channel ‖ 0 ‖ device`, then `‖ seq (8, BE)`
+  when the message has a `seq` (below). The server routes
   ciphertext it can't read; a removed member can't open the next epoch's messages.
 - **Server:** the sender must be an active member and the channel declared; the payload must fit (sealed size in
   private spaces). The server stamps the sending device and account, so neither can be forged, and caps the TTL at
@@ -434,10 +773,46 @@ connected members and are never stored, logged or replayed: a device that is off
   that message only. Fan-out rides the space's bus topic, so it works across nodes.
 - **Leave:** when a connection closes, the server sends an empty message with TTL 0 on every channel it spoke on,
   so presence disappears at once rather than at the TTL.
+- **Order:** each message carries a `seq` the sending device picks: its clock in milliseconds, or one more than the
+  last when that is ahead, one sequence for all its channels, shared by the socket and HTTP. A floor kept in the
+  device store, raised a minute ahead at a time, keeps it rising across restarts even with the clock set back. A
+  message the app stamped (`EphemeralOut::at_ms`, over HTTP) keeps that time, so a batch sent again after a
+  failure doesn't overtake what was sent since. A receiver drops a message whose `seq` isn't above the last it kept
+  from that device (account and device), and remembers that last `seq` for 5 minutes past its message, through a
+  "left" and a reconnect, so a batch that overtakes the one before can't put an old position back. `0` means no
+  order (older devices, and the server's "left"). The server passes it through. In private spaces the seal binds
+  it, so a server can't raise a replayed message's order to hide the ones after; a message sealed without it (an
+  older device) is opened as unordered. Devices from before the order can't open private messages that carry one.
+- **From the background** (`POST /v1/ephemeral`; `Client::send_ephemeral_http(batch)`, C ABI 220): a device the
+  system keeps in the background, where it can't hold a socket (live location from a phone in a pocket), posts a
+  batch of at most 64 messages `{"messages": [{"space", "channel", "payload": "<hex>", "ttl_ms", "seq"}]}`. The token must
+  be bound to a device (server-issued sessions are; others get `403`, a removed device `401`), since the server
+  stamps the sending device. The SDK seals each message as on a socket. Only the newest message (highest `seq`,
+  then latest in the batch) per space and channel in a batch that passes the checks goes, and only it counts against the channel's rate, held per account on
+  the node and shared by its devices, whose ids the client picks (`per_second`, bursts of twice that). Devices key
+  presence by account and device, so another account naming a device's id can't replace its presence. Each message gets an answer in order, `{"results": [{"status"}]}`: `sent`, `superseded`
+  (a later one in the batch is on the same channel), `dropped` (over the rate) or `refused` with `kind` and
+  `error`, checked as on a socket. No "left" message follows an HTTP sender: its presence lapses at its TTL.
+- **Watchers** (the battery saver: a phone posts its location less often while nobody looks):
+  `Client::watch(space, channel)` returns a guard; while one is held the device tells the server `Watch` on every
+  connection (`Unwatch` when the last guard goes; C ABI 221 and 222, counted per call). The server checks the
+  channel is declared and the account an active member (a watch refused for want of membership is tried again for a
+  minute, so one sent just after an invite is accepted counts), and keeps `device/connection` in the bus's watcher
+  set for the channel (`Bus::watch`: a Valkey sorted set scored by expiry, or memory on one node), refreshed every
+  2 s and lapsing after 5 s; it leaves the set when the connection closes or the member is removed. Devices count
+  once however many connections they watch from. A connection that spoke on a channel in the last 5 minutes hears
+  how many *other* devices watch it when it first speaks there and whenever the count changes (checked every 2 s),
+  as an `Ephemeral` with `watchers` set, the receiving device's own id and no payload, so an older device drops it
+  as its own. A connection watches, and hears counts for, at most 64 channels. The HTTP answer carries `watchers`
+  per message. The device keeps the last count, `Client::watchers(space, channel)` (C ABI 223), from the connection
+  while live and from HTTP answers otherwise, and forgets it when the connection drops; it reaches a sender on a
+  connection within 5 s, and one in the background with its next post.
 - **Receive:** `Client::ephemeral()` streams other devices' messages (a device never hears itself);
   `Client::presence(space, channel)` gives each device's latest unexpired message. Presence clears when the
   connection drops, since it can no longer be kept current.
 - **Limits:** a sealed, framed message stays under the bus's 4 KiB inline limit, hence the 3 KiB cap.
+- **Share links:** a share link may follow a channel (its live part, §14.2 B4): the sending device attaches copies
+  sealed for the link's holders, who follow without an account and count as watchers.
 
 ### 6.7 Sealed notices: payloads an app relays
 
@@ -467,6 +842,13 @@ sig = Ed25519(sender's AIK, "teisync/v1/sig/" ‖ sign label ‖ 0 ‖ aad ‖ n
   of its space and epoch and nothing else (records, files and key wraps use other subkeys, and HKDF doesn't run
   backwards). The app exports again when the space's keys or members change, passes the sender's identity from
   `Client::members`, and deletes the keys when the account leaves.
+- **Notice bundles:** for a push, `Client::notice_bundle(spaces, max_epochs)` packs each private space's notice keys
+  with the identities whose notices `open_sealed` accepts (members, and a parent's members known by certificate),
+  and marks the other spaces as carrying their payload as given; `open_push(bundle, push, purpose, context)` opens
+  the push's JSON (APNs `userInfo`, FCM `data`, a Web Push body) with nothing else. A notification extension runs it
+  on a throwaway in-memory engine (C ABI `METHOD_OPEN_PUSH` with a bundle), so it never opens the app's database. The
+  bundle is a snapshot: a newer epoch fails `NOT_FOUND` until the app exports again after a sync, and a member
+  removed since still counts for the epochs it held.
 
 ---
 
@@ -486,7 +868,7 @@ Device (this install only): DSK Ed25519 (signs changes), DBK X25519 (HPKE recipi
    (from the DBK seed, "dbk-pq"), sealed at rest by the Secure Enclave or Android Keystore; plus a random 32 B key
    for the local database. ML-KEM keys derive from seeds already kept, so the key store holds nothing new.
 Space: epoch key EK[n], 32 random bytes in phase 1, or the MLS exporter output in phase 2
-   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "notify" | "wrap" | "prev")
+   HKDF(EK[n], "teisync/v1/change" | "snapshot" | "ephemeral" | "notify" | "wrap" | "prev" | "child")
 File: random 32 B file key per blob, carried inside the encrypted change
 ```
 
@@ -501,7 +883,7 @@ SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
          exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[1] = franking (§7.6),
-         ext[2] = the series index)
+         ext[2] = the series index, ext[3] = the kv index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
@@ -514,8 +896,17 @@ values and mutation names stay inside the ciphertext. The one exception is the *
 chunk number) and the series it deletes. The server needs it to drop a deleted series' chunks and refuse late ones
 (§9b). It is authenticated with the header, and every member checks it against the decrypted body and refuses a
 change whose index disagrees, so a device can't hide chunks from a delete or delete what it didn't name. It shows
-the server which parent ids have series and how many chunks, not what is in them. Readable spaces use the same envelope without encryption, still
-signed.
+the server which parent ids have series and how many chunks, not what is in them. The **kv index** (`KvIndexMsg` in
+`ext[3]`, only when the change writes one key of a kv collection with `log = "latest"`, §5) names the collection and
+the key blinded for the epoch, `HMAC(blind subkey, "teisync/v1/kv-key" ‖ collection (4, BE) ‖ key)[..16]`, so the
+server keeps one change per key without reading keys or values; members refuse a change whose body doesn't write that
+key. It shows the server which changes write the same key within an epoch; after a rotation keys blind anew, so a key
+may keep one older change per epoch until its TTL (devices merge by stamp). As with the series index, the server acts
+on it before any member opens the change: a writer whose index names a key its body doesn't write can have the
+server drop that key's change. Members then refuse the change and know which device sent it. Any writer of the space
+can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
+which in private spaces devices check. Readable spaces use the same envelope
+without encryption, still signed.
 
 ### 7.3 Membership and rotation
 
@@ -523,7 +914,60 @@ signed.
 - Phase 1 wraps epoch keys to each member account's ABK with HPKE (RFC 9180). Removing a member creates a new epoch.
   Old data is not re-encrypted.
 - A backward key chain gives new members history, if the space's policy allows.
-- A compromised device triggers "lock everything": a new ARK, and new epochs in that account's spaces.
+- **Lock everything** (#151, `Client::rotate_account`): a compromised device kept the ARK, so revoking it (below)
+  can't take the AIK away. The account moves to a **new ARK** (a new AIK, ABK and AVK; the key hierarchy is
+  unchanged):
+  1. The device makes the new ARK and an `IdentityChange`: an `IdentityLink` (old AIK and new AIK, each signing
+     the pair under its own purpose, `identity-old` and `identity-new`) and, for each device the user keeps, the
+     new ARK sealed to that device's own box key (DBK; hybrid when its certificate carries an ML-KEM key; purpose
+     `repin`, context device ‖ new AIK). Ask the user to prove who they are first (the identity provider's
+     step-up).
+  2. `PUT /v1/account/identity` (the change and the new card): the server checks the link starts at the pinned
+     identity and the card is the new one, then in one transaction re-pins the account, stores the card, deletes
+     every recovery envelope and passkey wrap (each sealed the old ARK), removes every device not kept (ending
+     their sessions) and records the change. `GET /v1/account/identity` serves the latest one, so a kept device
+     opens its grant (`Client::adopt_account_change`) and a device that stopped half way finishes.
+  3. In every private space the account is in, it posts `Repin { chain, boxk }` signed by the new AIK: the
+     member (or invitee) entry moves from the chain's first identity to its last, with the new box key and its role,
+     and the space owes a rotation as after `SetBox`; the account then starts it (`Rotate`, wrapped to the new box
+     key). The server takes a `Repin` only along changes it recorded for that account, and only with the box key
+     of its card; members check the chain's signatures and see the move (`Client::identity_changes`) as a
+     key-change notice of the same account.
+  4. The device's keyring moves to the new ARK (device seeds and epoch keys sealed under the new AVK; old epoch
+     wraps open with the old ARK, kept sealed beside them, so history stays readable), and the client stops: the
+     host keeps the new ARK and opens it again. A recovery code and passkey wraps are saved again afterwards.
+
+  *Threat model.* The adversary holds the old ARK and every key it opened. It can't sign as the account (the server
+  pins the new AIK and a member log takes only a chain the server recorded), it gets no new epoch key (each goes to
+  the new box key), and it can't open a kept device's grant (sealed to that device's own key). Limits: the identity
+  provider must also stop its sign-in, or it can't re-pin but can still pull what an account session may (sealed);
+  members see an identity change, not why; a server colluding with the old key could serve a link the old key
+  signed to a key of its own, which the account's own devices would not adopt (the grants don't open) but members
+  would follow, so apps should show the key-change notice. The server still maps an earlier identity to its account
+  (recorded changes), so wraps and removals naming it before a space hears of the move go through.
+- **Start fresh** (#151, `teisync::reset_account`): every device and the recovery code are lost, so nothing can
+  sign for the old AIK. The device makes a new ARK and sends only its card (`PUT /v1/account/reset`). On the
+  account's sign-in alone (apps ask the identity provider for a step-up first), the server does the following in
+  one transaction:
+  - re-pins the account and stores the card;
+  - deletes every recovery envelope, passkey wrap and the account box;
+  - removes every device and ends its sessions;
+  - records the change as unsigned.
+
+  It then puts a `ResetNotice` (the old AIK and the new card; a key-log record that isn't a `KeyPayload`, like an
+  invite claim) in each private space the account is in or invited to. Members' devices keep the notice when the
+  log names the old AIK and the card verifies, and show it (`Client::identity_changes`, `signed` false). They never
+  act on it alone: the old AIK signed nothing, so it proves only that the server says so. The log still names the
+  old AIK until an admin who confirmed the change with the account's owner, outside the app, removes it and adds
+  the new card. The account then gets new epochs, and the space's history only if the space hands history to new
+  members. Until then the new identity reads nothing there. `GET /v1/account/identity` serves nothing after a fresh
+  start. A user who later finds a device with the old ARK can still post a signed `Repin` (the link needs both
+  keys).
+
+  *Threat model.* Anyone holding the account's sign-in can start it fresh. That costs the owner availability (their
+  devices and recovery are gone) but no secrecy: no member adds the new card without the admin's out-of-band check,
+  and the new keys open nothing sealed before. A server that forges a notice gains nothing either, for the same
+  reason.
 - **Revoking a device** (`Client::revoke_device`) moves the account's keys on, so the device reads nothing
   written afterwards. Every device of an account holds the ARK, and the ABK derives from it, so a new epoch
   wrapped to the ABK would still open on the revoked device. Instead:
@@ -541,6 +985,15 @@ signed.
   4. The posting device holds the space until its events are applied (as for a removal, #64, #66), so it seals
      nothing more with the old epoch. A remaining device seals with the old epoch until the rotation reaches it,
      as after any rotation.
+- **A device removed by someone else** (the app's backend, `DELETE /v1/admin/accounts/{subject}/devices/{id}`,
+  or a device leaving itself) gets the same treatment from the account's remaining devices. On removal the server
+  closes the account's other live connections (reason `devices`, retry). After every (re)connect a device reads
+  `GET /v1/devices` and the account box. It runs steps 2 to 4 itself when a device listed as removed can still
+  open the box: there is no random box yet, or the current one has a grant for the removed device. A device behind
+  on the box (a new one waiting for its grant) leaves this to the others. The new box leaves the removed device
+  out, so this happens once per removal, and devices racing to do it converge on one box (`publish_or_adopt`). A
+  device that was offline checks when it next connects. No wire change: the trigger is the reconnect, not a new
+  message.
 
   Devices keep every box generation and every epoch key, so history stays readable. A device that sees a wrap to
   a box key it doesn't hold parks it and fetches the account box (`GET /v1/account/box`); a device that joined
@@ -555,7 +1008,7 @@ signed.
   whose seed is sealed only to devices it isn't. The server sees seeds and keys only sealed. Limits: (a) it holds
   the AIK, so it must also lose its sign-in: removing the device ends its server sessions (§8.3), and the identity
   provider must stop it too. One that can still sign in as the account can register a new device certificate, which the next grant would include, or
-  publish a box key of its own; only a new ARK ("lock everything") removes the AIK, and that is later work. (b)
+  publish a box key of its own; only a new ARK ("lock everything", above) removes the AIK. (b)
   Writes a remaining device seals before the rotation reaches it use the old epoch. (c) The server can withhold a
   grant or a rotation (availability, not secrecy), and a server colluding with the revoked device can replay its
   old AIK signatures; members can't tell a box move from the account's own. (d) A recovery code restores the ARK
@@ -598,7 +1051,8 @@ signed.
   invitation starts a new epoch, and the invitee gets only that key. A rotation also wraps the new key to open
   invitees.
 - **Leaving, roles and deleting** (#127). A member leaves with a `Leave` it signs itself; the server mirrors it as
-  left and stops serving the account at once. The leaver can't start the next epoch (it would know the key), so
+  left and stops serving the account at once, and the leaver's devices drop the space (§8b, "Spaces the account
+  lost"). The leaver can't start the next epoch (it would know the key), so
   the log waits: until a `Rotate` follows, any remaining member, admin or not, may post one and wrap its key to
   the members and open invitees (it becomes that epoch's rotator), and no device seals anything new with the
   current key, which the leaver still holds. Every remaining member's device does this on its own; the first post
@@ -606,7 +1060,9 @@ signed.
   another commits it) without MLS: the log entry is the proposal, the rotation the commit. An admin's `Remove`
   leaves the same wait until its rotation, which the admin posts in the same batch. A space keeps an admin: an
   admin hands the role over with `SetRole`, the last admin can't leave or step down while others remain, and the
-  last member deletes the space instead of leaving. **Deleting** is an admin's `Delete`, the log's last entry
+  last member deletes the space instead of leaving. A `SetRole` that takes writing away (from a role in the space
+  kind's `write_roles` to one outside them) comes with a `Rotate` in the same batch, as a removal does (below).
+  **Deleting** is an admin's `Delete`, the log's last entry
   (nothing applies after it), posted to `POST /v1/spaces/{id}/delete`: the server replays the log, appends the
   entry and sends it to the members' connections, then erases the space (records, changes, key log, members,
   windows, file references; files go to garbage collection) and has open connections leave it. A retry with the
@@ -639,6 +1095,120 @@ signed.
   explain triggers `PullKeys`. Accounts publish a signed **card** (AIK + ABK) when they register a device, and
   members look cards up by account (`GET /v1/accounts/{id}/card`). Any signed-in account can create a private
   space (`POST /v1/spaces`) as its first admin; the admin API can still create one for an app's backend.
+- **Opening a space the server made private** (#139, `Client::open_private_space`): a personal space with
+  `[personal_space] mode = "private"`, or a private space the admin API made with this account as admin, has no key
+  log until a device starts it. The call marks the space private on the device, so writes made before the first
+  connection wait sealed instead of going up plain, and stores a pending start beside the space's keyring state,
+  resumed on every open. The device's key task posts the log's first events once a handshake lists the space as
+  private with this account as admin; a `409` means another device of the account started it first, and its log
+  comes on the sync connection. A space's mode stays fixed: the call never migrates a readable space or re-seals
+  what was written plain, and refuses one the device already knows is readable (apps copy records into a new
+  private space themselves). A space opened before the device knew is plain again at the handshake that lists it
+  readable, unless writes made while it was private wait: those never go up plain and stay until the app discards
+  them. `Client::private_state` is the progress, a query: not opened, waiting, private, or failed (the server keeps
+  the space readable; the account isn't its admin and no log exists; the handshake didn't list the space).
+- **Write rights on devices** (#246). The server checks a sealed change's author may write; a server that colludes
+  with someone who may not would deliver it anyway, so members' devices check too, with no change to the envelope.
+  A device opens a change sealed under epoch E only if the account that certified its device (kept beside the
+  device's signing key) held a role in the space kind's `write_roles` (schema §5, default admin and writer) at some
+  entry of the log from E's `Rotate` on, following `Repin` to the account's new identity (`Log::held_since`). A
+  server took the change while its author could write, in epoch E or a later one, so this never refuses valid
+  history. A change that fails is quarantined like one without its key, and opens if the device's log was behind
+  (a promotion it hadn't seen). A removal and a demotion each start a new epoch, so a removed or demoted member
+  can only add changes under epochs in which it could still write, and a reader none while it stays one (once
+  promoted, under any epoch up to the promotion's: its device may still seal with an older key). A revoked device
+  whose account stays a writer is bounded the same way: it lacks the keys of epochs after the revocation. The
+  server refuses changes from roles outside `write_roles` in private spaces up front, so it and devices agree. Where
+  a collection has an `access` table (§5), each op also needs a role its author held from E on that may make it, and
+  a `SetRole` that takes any right away comes with a `Rotate`.
+  Limits: the kind a device checks against is the one the server lists at the handshake; a device certified
+  before devices kept the certifying account is checked as before, on its certificate alone.
+- **Rules policy** (#166 part 3). What the server enforces of a space kind's rules (§5) without reading a change is a
+  key event, `KeyPayload::Policy` (a new wire tag after the others, so devices from before skip it and their logs
+  keep verifying; it is not in the membership log's hash chain): `{ space, version, epoch, rules, min_rules,
+  writes: [(collection blinded under the epoch, roles)] }`, signed by an admin's identity (purpose `rules-policy`).
+  `version` numbers policies across the space; `rules` is the signer's schema version; `writes` lists the
+  collections fewer roles may write than `write_roles`, sorted, at most 128.
+  - **Taken** by the server and by members' devices only from an account that is an admin by the log where the policy
+    comes, for an epoch the log has reached, with a number above every one held and a `min_rules` not below the
+    one held: no downgrade. The server stores none at or below the number it holds, or with a lower minimum, and
+    answers `409`: only an admin signs one, so that is a device behind on the log (another admin's came first), which
+    syncs and builds it again. The append checks no other policy was stored since it read the newest
+    (`KeyBatch::policy_after`), so two admins racing never get the same number in. It is a key event for every member
+    (key kind 6, read with `key_event_last`; a node keeps what it read per space by the key log's head).
+  - **Enforced**: a sealed change under epoch E answers to E's newest policy. When it lists the collection the header
+    names, the author's role must be among its roles (`forbidden` otherwise); an unlisted collection, or an epoch
+    with no policy, falls back to `write_roles`. The header names the first op's collection only, so a change that
+    starts in an open collection gets past the server, and members' devices refuse it (they check every op, and a
+    header whose collection isn't the first op's). A sealed change from a session older than the newest policy's
+    `min_rules` waits (`upgrade_required`, retryable).
+  - **Signed** by admins' devices on their own: each epoch whose key the device holds and that has no policy (and
+    something to list), newest first, 16 per batch; an epoch whose policy came from older rules than the device's
+    schema and lists something else; and the newest epoch again when the kind's `min_rules` is above the space's.
+    A device on an older schema than the space's minimum signs nothing; one on an older schema than a policy's
+    `rules` never replaces it, so two admin devices don't take turns. An admin that starts an epoch puts the new
+    epoch's policy in the same batch as the `Rotate`, once the space has any policy (a server from before policies
+    refuses a batch with one, so the first goes alone).
+  - **The rotation window.** The blinding is per epoch, so a policy speaks for one epoch only. When a member who isn't
+    an admin starts an epoch (after a `Leave`, a `SetBox` or a `Follow`), that epoch has no policy until an admin's
+    device is online and signs one: until then the server checks only `write_roles` there, and a writer can get a
+    change past the server that the policy would have refused. Members' devices refuse it either way (they check the
+    full rules), so the window is about what the server stores and relays, not what members accept. An admin's
+    device signs every epoch it holds a key of that lacks one, older ones included, so once it has run, a change
+    sealed later under any of those epochs is checked too; changes the server took in the window stay. A
+    per-space blinding key in a new header slot would close the window but needs a key for members who joined
+    without history (left for a later issue).
+  - *Threat model.* The server learns which blinded collections are restricted and to which roles, per epoch (it
+    already sees roles and blinded collections). A server can withhold a policy (it then enforces less; devices still
+    check). A removed admin, with a colluding server, could have devices take a policy it signed before its removal
+    with a higher number, raising the minimum (availability, not secrecy): the server alone takes a policy only from
+    a current admin.
+- **Parent spaces** (#165, `Client::attach_space`, `Client::detach_space`). A private space can be put under another
+  private space: the parent's members are then members of it, with their role there (§8.1), and open it without a
+  wrap each. A family's bikes work this way.
+  - **One wrap per epoch for the whole parent.** A child's epoch key is sealed once as a `ChildWrap`:
+    `XChaCha20-Poly1305(HKDF(EK_parent, "teisync/v1/child"), EK_child)`, with both spaces and epochs as associated
+    data, signed by the member that made it. Whoever holds the parent's epoch key opens every child under it. So an
+    account that joins a family gets the family's keys, and with them every bike: nothing is posted to any bike. It
+    reads a bike's past as far as it got the family's. A `ChildWrap` is about 250 bytes. It is symmetric, so it is as
+    safe against a quantum computer as the hybrid wrap that brought the parent's key.
+  - **In the child's log.** `Attach { parent, parent_epoch }`, by an admin of the child who may write in the parent,
+    comes with the keys of the epochs so far. `Detach`, by an admin, waits for a rotation as a `Leave` does, and is
+    posted with it: the new key goes only to the child's own members. The log keeps the child's own members and
+    admins, and only they change it. It doesn't list the parent's.
+  - **Following the parent.** While a space has a parent, its epochs start with `Follow { epoch, parent_epoch }`
+    instead of `Rotate`. When the parent starts a new epoch (someone left the family), its children are due one too.
+    Any member of the parent may start it, as any remaining member may after a `Leave`; the first post wins. Until
+    then no device that is in the parent seals anything in the child: whoever left holds its key.
+  - **Who started an epoch is checked against the parent's log.** A child's log can't say who is in the parent, so it
+    records the author of a `Follow`, and the server and every device in the parent check that it was a member of the
+    parent in that epoch. A `Follow` by anyone else brings no key: devices in a space under a parent seal only with the
+    key of the log's newest epoch, so they wait, and one of them starts another.
+  - **Members outside the parent.** A workshop that is only in one bike doesn't see the family's log. It takes epoch
+    keys only as direct wraps from an admin of the bike, as before. When a member of the family started the epoch, an
+    admin's device posts `HandOut { epoch }` with those wraps, on its own; until then the workshop's writes wait. If
+    every admin of the bike has left the family, they detach it.
+  - **Certificates.** Members of the parent check each other's devices by the certificates posted in the parent. Each
+    device also posts its certificate once in every child it is in, so members from outside the parent, and whoever
+    the child goes to later (a buyer), can check what it wrote there. That is one certificate per device per child,
+    posted by the background task; keys still cost nothing per child.
+  - **A member who left the parent** but is in the child's own log keeps the child, as a member from outside the
+    parent: its copy of the parent's log stops where it left, so it no longer counts.
+  - **The server** mirrors `Attach` and `Detach` into the space's `parent`. It takes an entry that puts a space under
+    the parent only at the parent's newest epoch (else 409), and only with the new key sealed for the parent's
+    members. A private parent with children can't be deleted by its members or the admin API (409): the children's
+    admins detach them first. Erasing the parent's only account deletes it anyway, with the children nobody else is
+    in; an admin of a child left behind detaches it before its members change.
+
+  *Threat model.* The adversary is an account that left the parent, with every key it held, and the server helping.
+  Data sealed in a child after it follows the parent is safe from it, and in the parent's own devices that is all
+  data sealed after they heard of the removal. Limits: (a) a member outside the parent may seal under the child's old
+  epoch until the `Follow` reaches it, as after any rotation; (b) such a member can't check which accounts of the
+  parent may write, so with a colluding server an account that holds the child's current key could add changes only
+  that member's devices take (#282); (c) the server can withhold a `Follow` or a `HandOut` (availability, not secrecy).
+
+  *Compatibility.* Additive: four new log entries, one new key event and one HKDF purpose. A space that never had a
+  parent writes the bytes it wrote before. A version from before this can't read the log of a space that has one.
 - **On the device** the keyring lives in the local database: epoch keys and device seeds sealed under the AVK, the
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
@@ -716,6 +1286,52 @@ The C ABI, Swift and Kotlin have the same methods.
 - **Who sees what.** The server sees public keys, nonces and the sealed answer, never a key. N's secrets stay in
   memory and are gone when the request ends.
 
+**Trusted contacts** split the ARK among 2 to 8 other accounts, any `t` of whom (2 ≤ `t` ≤ `n`) give it back; fewer
+learn nothing about it. Shamir sharing over GF(2⁸) (the AES field) splits the 32 ARK bytes. Each contact's share is a
+hybrid wrap (§7.3) to the box key on that contact's card, with purpose `recovery-share` and context
+`owner AIK ‖ contact AIK ‖ x ‖ t`. The set (`ContactSet`: owner, threshold, one entry per contact, created time) is
+signed by the AIK. The server keeps it as the recovery method `contacts`
+(`PUT`/`GET`/`DELETE /v1/recovery/contacts`; the generic route refuses that method). It takes the set only when the
+pinned identity signed it and every contact is another registered account, at most 16 KiB. Re-pinning deletes it
+with the other recovery rows.
+
+Getting the ARK back runs the link exchange once per contact, between the owner's new device N and the contact's
+client C (`/v1/recovery/asks`, each with its own bearer token):
+
+1. N fetches the set and, while on a call with a contact, opens an ask to that contact's AIK: a random id, a fresh
+   box key and the commitment, as in a link.
+2. C lists asks to it, posts its nonce, and gets the ask with the owner's set. Only the contact asked may challenge
+   and answer, and only the owner may reveal.
+3. N reveals its nonce. The server and C check it against the commitment.
+4. Both show the six-digit code. The owner reads it out on the call, and the contact approves only when it matches
+   the code on their own screen.
+5. C opens its share from the set (with the root box key, or a later box key its ring holds). It posts a
+   `ShareAnswer`: the share HPKE-sealed to `pub_N` with purpose `recovery-share-answer` and context
+   `transcript ‖ owner AIK`, signed by C's AIK over the transcript. The server takes it only when that signature is
+   the contact's pinned identity's.
+6. N opens each answer, checks it came from the contact it asked, and with `t` shares rebuilds the ARK. It keeps the
+   ARK only if the AIK it derives is the set's owner.
+
+An ask lapses after ten minutes, an account has at most eight open, and each step is written once. The ask, every
+answer and every end go to the audit log (`recovery.contacts.ask`, `.answer`, `.cancel`). Rust:
+`Client::save_recovery_contacts(cards, t)`, `recovery_contacts`, `delete_recovery_contacts`, and on the contact's
+side `recovery_asks`, `recovery_ask_begin`, `recovery_ask_approve` and `recovery_ask_deny`.
+`teisync::contact_recovery(url, token)` gives N a `ContactRecovery` (`ask`, `code`, `collect`, `finish`). The C ABI,
+Swift and Kotlin have the same methods.
+
+*Threat model.* The same as a link, per share, with these additions:
+
+- **Collusion.** Fewer than `t` contacts, together with the server, learn nothing about the ARK. `t` colluding
+  contacts can rebuild it, and that is the trust the owner places in them.
+- **The server, or anyone holding the owner's token,** can open asks. A contact gives a share only after the owner,
+  on a call the contact recognises, reads the matching code. A contact must never approve on a code sent through the
+  app itself.
+- **A contact who loses their own keys** (start fresh) can no longer open their share. The owner should save the
+  set again with current cards.
+- **Who sees what.** The server sees the set: who the contacts are, the threshold, and wraps it can't open. A contact
+  learns it was listed only when an ask arrives. It then sees the set too, the other contacts' identities included,
+  but none of their shares.
+
 ### 7.5 At rest and in transit
 
 - **Device database:** SQLite3 Multiple Ciphers (sqlite3mc) in SQLCipher-v4-compatible mode, with a raw 32-byte key
@@ -727,7 +1343,8 @@ The C ABI, Swift and Kotlin have the same methods.
   quantum computer, and a server without it costs no extra round trip. The server terminates TLS itself when
   `[tls]` is set (certificate files reloaded while running; handshakes off the accept path, 1024 at once, 10 s
   each); otherwise the proxy in front does, and should be configured the same way.
-- **Server:** private spaces are ciphertext. Readable spaces rely on the database's own encryption at rest.
+- **Server:** private spaces are ciphertext. Readable spaces rely on the database's own encryption at rest, except the
+  fields the schema marks `server_encrypt` (§5.1), which the server seals itself.
 
 ### 7.6 Message franking
 
@@ -767,6 +1384,36 @@ shape the IETF MIMI work proposes for MLS).
 
 ---
 
+### 7.7 Server-side field encryption: keys and formats
+
+In readable and server spaces the server can seal chosen fields in its own database, with keys it can destroy (the
+schema's `server_encrypt`, #171). It protects what the server stores (the database, its backups, a stolen disk), not
+the data from the server, which holds the keys while it runs. Private spaces (§7.2) are the way to keep data from the
+server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
+
+- **Keys.** One per scope: a space, or a subject (a person) across a tenant's spaces. A key's name is
+  `tenant (16) ‖ scope code (1: 1 space, 2 subject) ‖ scope id (16) ‖ generation (4)`. Generations count from 1; a new
+  one is made only after the one before was destroyed.
+- **A sealed value** is `"tsf" 0x01 ‖ scope code ‖ scope id ‖ generation ‖ nonce (24) ‖ ciphertext`, with
+  `XChaCha20-Poly1305(HKDF(key, "teisync/v1/field/value"), nonce, padded value)`. The nonce is random. The associated
+  data is `"teisync/v1/field/value" ‖ key name ‖ space ‖ collection ‖ record ‖ field tag`, so a value copied to another
+  place doesn't open. Values are padded to a multiple of 32 bytes.
+- **What a destroy removes is never in the sync database**, since a database backup would bring it back. A
+  `FieldCipher` makes, opens and destroys keys somewhere else:
+
+  | Backend | Where a key lives | A destroy |
+  |---|---|---|
+  | `KeyDir` (local) | a file per key in a directory, sealed under a master key the operator holds (`HKDF(master, "teisync/v1/field/wrap")`, the key's name as associated data) | leaves a mark, then deletes the file; the mark stays, so the key is never made again |
+  | `KeyDir` + `AwsKms` (`store = "aws_kms"`) | as `KeyDir`, each file sealed by a symmetric AWS KMS key (`Encrypt`, with a hash of the key's name as the encryption context) instead of a master key. A KMS key per subject would cost and wait too much to destroy | as `KeyDir` |
+  | `OpenBao` (`store = "openbao"`) | the sync database keeps the key wrapped by a transit key of its own (`aes256-gcm96`, the key's name as associated data), which never leaves OpenBao or Vault | makes an empty `<name>-destroyed` transit key as the mark, then deletes the transit key |
+
+- **What bounds a destroy:** a backup of the key directory (or a snapshot of OpenBao) holds keys; after restoring
+  one, `teisync-server destroy-field-keys` destroys again what the database marks destroyed. Back it up apart from the database, and keep
+  those copies only as long as a destroyed key may linger. Losing the directory loses every encrypted field.
+- A key that is missing without a mark is an error, never taken for destroyed: the server was started with the wrong
+  directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
+  mount point of a volume that went away.
+
 ## 8. Server
 
 ### 8.1 Shape
@@ -789,6 +1436,10 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   account's key events and signals: a membership change (admin API, key events, a new space) makes the account's
   connections on every node join or leave the space's topic at once, and removing a device closes its connections
   and refuses its next handshake. A connection that lost account events re-reads its spaces from storage.
+- **Open devices hear about their spaces.** When an account joins or leaves a space, or its role or a space's
+  status changes, its connections get a new `Welcome` with the whole list of spaces (the same message as at the
+  handshake; changes close together cost one message, at most one a second). So `Client::spaces` is right without reconnecting,
+  and a device drops a space it no longer has at once (§8b, "Spaces the account lost").
 - Server code uses static dispatch (`ServerCore<S: SyncStore, B: Bus>`). `main` picks the concrete types from the
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
@@ -796,9 +1447,13 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
-  sent to clients by kind, HTTP requests by route template, and file transfers. Each connection logs inside a
-  `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when sane, echoed
-  back). Logs are text or JSON lines.
+  sent to clients by kind, HTTP requests by route template, file transfers, the database's size (sampled
+  through `SyncStore::storage_size`: catalog statistics on Postgres and MySQL, counts on SQLite), and push
+  notifications (queued, each push by sender, class and outcome, send and delivery latency, give-ups, and the
+  backlog and scheduled timers sampled through `SyncStore::notify_stats`). Each connection
+  logs inside a `conn{id}` span and each HTTP request inside `http{request_id}` (the client's `x-request-id` when
+  sane, echoed back). Logs are text or JSON lines. What logs and spans may carry goes by field class (security model
+  §6.9).
 - **Timeouts and shutdown:** a sync connection must say `Hello` within 10 s and is closed after 90 s with nothing
   from the device; an HTTP API request has 30 s; a TCP connection with no bytes either way closes after 120 s. On
   SIGTERM the server reports not ready, optionally waits for load balancers, stops accepting, sends every device
@@ -806,13 +1461,145 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   25 s for connections and requests to finish. All of it is configurable (`[timeouts]`, `[shutdown]`).
 - **Admin API** (`/v1/admin`, bearer token): create spaces, set members, write as the server, publish windows,
   plus list spaces and members a page at a time, export a space as JSON lines (space, members, changes up to the
-  head, records, then an `end` line with counts; bodies in base64), delete a space (one transaction across every
+  head, records, then an `end` line with counts; bodies in base64) or, with `?format=zip`, a readable or server
+  space as the person's readable copy (§8b; 409 for a private space), delete a space (one transaction across every
   table, then the files no other space holds; open connections leave it at once), and empty Trash (tombstones
   whose deleting change is older than N days and still in the log). It also reads a series by range
-  (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b). Every change, every
-  export and every series read goes to the audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it. The log records
-  what was done and where, never record values. A member's delete of a private space (§7.3) is recorded too, as
-  `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event as the admin API.
+  (`GET /v1/admin/spaces/{space}/series/{collection}/{parent}?from=…&to=…&limit=…`, §9b) and appends a chunk to one
+  (`POST` on the same path). Every change, every export, every records read answered and every series read or
+  append goes to the audit log (`admin_audit`, both backends) with the request id; `GET /v1/admin/audit` pages it.
+  The log records what was done and where, never record values. A member's delete of a private space (§7.3) is
+  recorded too, as `space.delete` with `"by": "member"` and the account, and writes the same `space.deleted` event
+  as the admin API.
+- **Space status** (§14.1 G9): `PUT /v1/admin/spaces/{space}/status` with `{"tenant", "status"}`, where `status` is
+  `active`, `read_only`, `frozen`, `archived` or `deleting`. Audited as `space.status`, with a `space.status` event
+  (`status`, `before`).
+
+  | Status | Meaning |
+  |---|---|
+  | `active` | Takes writes |
+  | `read_only` | Readable, no writes |
+  | `frozen` | Locked by the app's backend, for now |
+  | `archived` | Kept for history |
+  | `deleting` | Will be deleted: the backend deletes it once its grace period ends, or makes it active again |
+
+  Only an `active` space takes writes to its data: changes, files, the admin API's own writes, and notifications
+  sent by members. Members still read it in every status, and its membership still changes (a member can be removed
+  from an archived space, and its key log goes on). The statuses other than `active` are enforced alike; which one
+  it is tells the app what to show. A device keeps the changes and files it made meanwhile: the
+  server refuses them for now, not for good, and they go up when the space is active again. A file can be released in
+  any status.
+- **Member states and expiry** (§14.1 G9). A membership is `invited` (private spaces), `requested`, `active`, `left`,
+  `removed` or `banned`.
+  - **Asking to join.** A signed-in account asks to join a readable or server space with
+    `POST /v1/spaces/{space}/requests` (`Client::ask_to_join`; 202, or 200 when it is in already). That stores a
+    `requested` membership without a role: it reads and writes nothing, and the backend hears of it as `member.changed`
+    and decides through `PUT …/members`. A private space takes invitations and invite codes instead.
+  - **Banned** is removed and kept out: the account can't ask again, and a ban in a child keeps a member of the parent
+    out of it, and it can't call a server space's mutations or read its streams for anyone. The admin API sets
+    `"state"` on a member: `active`, `removed`, `requested` or `banned`. Asking and expiring change a membership only
+    if it is still as read (`SpaceUpdate::expect`), so they never undo an approval, a ban or an extension.
+  - **Expiry.** `"expires_ms"` on an active member in `PUT …/members` ends the membership then (a support grant, a trip
+    circle); `null` takes it off, and a change of state drops it. Every node checks every 2 s and removes what has
+    passed, with a `member.changed` event whose `cause` is `expired`, and the account's connections leave the space.
+    `GET …/members` shows it. Private spaces have no expiry: their members are in a signed log the server can't write.
+- **External membership** (§14.1 G9). A space kind declared `members = "external"` takes its members only from an
+  authority outside teisync (an organisation's identity service). It posts a [CloudEvents](https://cloudevents.io)
+  batch to `POST /v1/admin/membership/events` (admin token): each event of `type` `teisync.member.set`, `subject` the
+  space, a `sequence` 1, 2, 3… per `source` and space, and `data` `{"tenant", "subject", "issuer"?, "role", "state"
+  (active, removed, banned), "expires_ms"?}`.
+  - **Ordered and idempotent.** An event applies only as the next of its stream, in the transaction that sets the
+    membership (`membership_feeds` keeps the last number). One applied before answers `duplicate`; one past the next
+    answers `out_of_order` with the `expected` number, and the authority sends from there. One in its place that
+    can't apply (an unknown subject, a bad role) is refused and still takes its place. Other streams go on.
+  - **Nobody else.** For these spaces `PUT …/members` answers 409, creating one with members 400, and asking to join
+    403, and so do giving them a parent (409) and making one private (400). Erasing an account only ends its
+    membership of them, never deletes them. Each change writes `member.changed` with `cause: "external"`, and the batch
+    is audited as `members.feed`.
+- **Parent spaces** (§14.1 G9/G22). A space can have one parent (`parent` when the admin API creates it, or
+  `PUT /v1/admin/spaces/{space}/parent` with `{"tenant", "parent"}`, `null` for none; audited as `space.parent`, with
+  a `space.parent` event carrying the new `parent`).
+  - **Members.** The parent's active members are active members of the space, with the role number they have in the
+    parent. A member's own active row in the space wins, which is how one gets another role there. Any other row of
+    its own (left, removed) doesn't keep a member of the parent out. Invitations aren't inherited, and a space's own
+    members aren't members of its parent.
+  - **Nothing is copied.** Storage works it out on each read (`membership`, `members`, `account_spaces`), so joining a
+    family with fifty bikes is one row, and it can't go stale. `GET …/members` and the export list a space's own
+    members.
+  - **Live.** A membership change in a parent, and a new or cleared parent, make the connections of those concerned
+    join or leave the children at once. Events report the change that was made (`member.changed` in the parent,
+    `space.parent`), not one per child.
+  - **One level.** A parent has no parent itself, so a membership check stays at most two lookups. Storage refuses
+    anything else, and a parent that doesn't exist.
+  - **Deleting** a parent leaves its children without one, with their own members only. Erasing an account deletes
+    the children nobody else is in with the parent.
+  - **Quotas.** Spaces an account is in only through a parent don't count towards how many it may make.
+  - **Upgrade.** A `parent` stored before this only named another space, unchecked. The migration clears it, so no
+    space opens to anyone by upgrading; set it again.
+  - **Private spaces** get a parent from an admin's device (§7.3), never from the admin API: the server has no key to
+    wrap theirs with. Their parent is private too.
+- **Authors** (G1, §14.1; #156). A record's `created_by` and `updated_by` are the accounts of the devices of its
+  `created` and `updated` stamps. `updated_by` is the account of the newest stamp of any op applied to the record,
+  whether or not that op won its field: the last writer. Nothing new travels in a change or a record:
+  - **Readable and server spaces:** the server binds a device to the session's account in a space when it first
+    logs a change of the device's there (`space_authors`). It refuses changes from a device bound to another account
+    in that space or any other of the tenant, and from the server's own device id. A device that wrote in a space
+    before the server kept bindings is bound there only when its registered certificate is the account's; otherwise
+    its records name no author. Erasing an account points its bindings at the nil account: its records name no
+    author, and its device ids stay taken. Members list the bindings at `GET /v1/spaces/{space}/authors`
+    (`{"authors": [{"device", "account"}], "next"}`); devices ask for those they lack after changes arrive, keep
+    them, ask again about a device the server didn't know once it writes again, and name their own writes at once.
+  - **Private spaces:** the identity key whose device certificate the reader verified in the key log; the server's
+    account ids aren't attested there. The sealed header names the device already, so the server learns nothing.
+  - Devices show them on rows (C ABI `Row.created_by`, `Row.updated_by`: 16 bytes for an account, 32 for an
+    identity) and in export lines; the read API and the server's exports show account ids.
+  - **Leaving with one's records** (`Client::leave_with`, C ABI 330). A device operation, not a wire op:
+    - It moves the live records of `from` whose `created_by` is this account to `to`, at most 200 records per
+      change. Each becomes a create with the same id and its values as merged (other members' edits included), and a
+      `Move` tombstone in `from` names `to` (§4.6).
+    - Records others created stay, and so do kv entries and series chunks. Only records the device holds move.
+    - A record `to` already has gets only the values it lacks and comes out of Trash, so a call cut short finishes
+      on the next one without writing anything twice.
+    - The copies go first, and the server takes them, before the tombstones; a refused copy (the leaver may not
+      write `to`) stops it with the records still in `from`. It then leaves `from` when it is private and nothing
+      was refused. A readable space's membership belongs to the app's backend.
+    - Files attached to moved records stay held by `from` alone: once out of it, the leaver can't download them until
+      `to` holds them, which nothing does yet.
+- **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
+  callers that aren't syncing devices. Two routes:
+  - **Members:** `GET /v1/spaces/{space}/records/{collection}?after=…&limit=…&deleted=…`, with the account's own
+    token and under the HTTP rate limit. It serves the app and anything acting with the user's token, such as an
+    on-device AI or MCP tool.
+  - **The app's backend:** `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…&…[&subject=…&issuer=…]`,
+    with the admin token, for admin, support, export, and server-side AI or MCP tools. Each read is audited as
+    `records.read` with the collection, the count and the account read for, never values or the subject.
+  - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
+    `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
+    checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
+    fields, best first, `{"collection", "as_of", "hits": [{"score", "record"}]}`; 400 for a collection the server
+    searches nothing of. Admin searches are audited as `records.search`, without the search text.
+
+  Who sees what:
+  - **An account** (its own token, or the backend's read with `subject`, *on behalf of* it) must pass
+    `Access::can_read` (an active member by default). It then sees only the records `Access::can_read_record` lets
+    through. The default lets every record through; apps override it for rules per collection or per record (an
+    owner field). This is row-level security as an `Access` hook, the same on every backend, with no SQL policies.
+  - **The backend without `subject`** reads every record.
+
+  What each route answers:
+  - **Collections:** `collection` is a schema name or id. Only table and append collections can be read: key-value
+    and series data live in the log (400). An unknown space or collection is 404.
+  - **Pages:** pages are in record id order, 100 records by default and at most 1000. `next` is the cursor. A page
+    may come back short while `next` is set, when records were left out. Tombstones come only with `deleted=true`.
+  - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "created_by", "updated_by",
+    "fields"}`, with fields by name and values as the admin API writes them. `created_by` and `updated_by` are the
+    accounts behind the create stamp and the newest stamp (below), `null` when unknown.
+  - **Refusals:** a private space is 409, since its records are sealed, and so is a collection the schema marks
+    `privacy = "private"`. A space that syncs by rules is 403 for an account, because its streams decide what each
+    member holds; the backend can still read it whole.
+
+  Visibility (§6.3.2) applies to an account's read: it gets only the records its role and the records' subjects let
+  it see, without the fields it may not see. The backend without `subject` reads everything.
 - **Repairing memberships** (`teisync-server repair-members [--dry-run] [config.toml]`, a one-off command). Before
   2026-12-05 the admin API derived account ids from the issuer and subject even for `subject_is_account` issuers,
   so a member added by subject there pointed at an account nobody signs in as. The command reads each such
@@ -827,6 +1614,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
 - **Account erasure** (`DELETE /v1/admin/accounts/{subject}?issuer=…[&tenant=…]`), which the app's backend calls
   once its own deletion is final (after its grace period). The subject maps to the account the same way tokens do
   (`subject_is_account` included); without `tenant`, every tenant that trusts the issuer. In order:
+  - when the schema has `subject_key` fields, the account's key as a subject is destroyed (§5.1), in shared spaces
+    too;
   - every space where no one else is an active or invited member is deleted as above, with its records, log, key
     log and files;
   - in shared spaces the account's membership ends (removed) and what it wrote stays with the space;
@@ -877,11 +1666,47 @@ pub trait SpaceWrite {
 | SQLite (`rusqlite`) | single writer | Small self-hosts, tests, the simulator |
 | **Ordered KV** (`OrderedKv` trait) | `seq` key read and written inside the transaction | One generic adapter maps tables to key ranges (`tenant/space/changes/seq` …). FoundationDB and TiKV for scale; fjall or RocksDB embedded. Needs serialisable transactions and range scans. Redis/Valkey and DynamoDB only with their limits documented |
 
+Lost lock conflicts. Two transactions that lock the same rows in different orders deadlock, and the database rolls
+one back (MySQL 1213, Postgres `40P01`; a Postgres serialisation failure, `40001`, is treated the same). The
+Postgres and MySQL backends run each of their own transactions through `teisync_storage::retry_conflicts`: up to 3
+attempts, waiting 10 to 20 ms before the second and 20 to 40 ms before the third (drawn at random, so the two sides
+don't collide again in step). Only a whole transaction the method opens and commits itself, or a single statement,
+is run again, and none of them does anything outside the database. A `SpaceWrite` is never run again: its caller
+holds it open and has read from it, so a lost conflict there goes up as before. Neither is a lock wait timeout
+(MySQL 1205): it has already waited `innodb_lock_wait_timeout` behind a lock held that long. `outbox_ack` and
+`outbox_fail` aren't either: they update in chunks outside a transaction, and running the chunks again would count
+rows twice. After the last attempt the error goes up as it came, `retry`, so the client backs off as before. SQLite
+runs one write at a time and never deadlocks. `teisync_storage_retries_total{op}` counts re-runs and
+`teisync_storage_retries_exhausted_total{op}` the ones that still lost.
+
 Series (§9b) add two tables: `series` (tenant, space, collection, parent, chunk number, change seq, bytes) indexes
 each change that holds chunks of one series, and `series_deleted` remembers deleted series. A commit's
 `NewChange.series` fills the first; `CommitBatch.series_deleted`, applied after the entries, deletes the indexed
 changes from `changes`, subtracts their bytes from the space and records the series. Prune drops index rows below
-the floor; deleting a space empties both.
+the floor; deleting a space empties both. Trash expiry (§6.5) adds `records_expired` (tenant, space, collection,
+record): `trash_page` reads a collection's tombstones, `trash_expire` deletes the ones nothing wrote since and
+records them, and `SpaceWrite::expired` says which records a push writes have expired.
+
+kv collections with `log = "latest"` (§5) add `kv_latest` (tenant, space, collection, a 16-byte digest of the key,
+the change kept, its stamp, bytes and when it lapses). `NewChange.kv` names the key (`SHA-256("teisync/v1/kv-key" ‖
+collection (4, BE) ‖ key)`, first 16 bytes) and the lapse time; a commit keeps the change with the highest stamp
+per key (`plan_kv`, the same on every backend) and deletes the others from `changes`, subtracting their bytes,
+except the head, which `kv_stale` (tenant, space, change, bytes) remembers until a change follows it. `kv_expire`
+drops lapsed keys' changes and stale ones below the head under the space's lock, the soonest first. Prune leaves
+each key's kept change and its index row, below the floor too, with its bytes (a bootstrap snapshot sends them,
+§6.5; a newer write of the key or its lapse still drops them), finding them by an index on the change;
+`kv_page` reads a collection's kept changes by key
+digest, a page at a time. `kv_reindex` indexes changes already in the log (a collection switched to `latest`):
+under the space's lock, each becomes its key's kept change when it is still there, isn't a losing head, and its
+stamp beats the indexed one (`reindex_plan`). Deleting a space empties it.
+
+Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
+the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
+scope's, and `field_keys_shred` marks them destroyed and forgets what opened them; a scope that had no key gets a
+destroyed first generation, so a server about to make one loses. Rows are never deleted, not with the space or the
+account either: they are the record that a key is gone. A restored backup may say a destroyed key is in use; the key
+service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
+the one that was restored.
 
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
@@ -902,6 +1727,13 @@ Change capture from an app's existing database (Postgres logical replication, My
     the right key in it (RFC 8725 §3.10), and so is `crit` (no extensions are implemented, RFC 7515 §4.1.11). `sub` maps to
     the account by the frozen derivation, or is the account id itself (`subject_is_account`, allowed only for a
     tenant's sole issuer, so one issuer can't name another's accounts).
+  - **Provider adapters** (#191): `audience_claim` for issuers whose access tokens carry no `aud` (Cognito's
+    `client_id`, Clerk's `azp`), `claim_values` for exact claim values (Cognito `token_use`, Keycloak `typ`,
+    Supabase `role`), `roles_claim` (a name or an RFC 6901 pointer) into `Principal::roles`, informational for now.
+    Keys from one source per entry: a JWKS URL, OpenID Connect discovery (`jwks_uri` from the issuer's
+    `.well-known/openid-configuration`, which must name the issuer exactly; read on every key refresh),
+    Google's X.509 certificate map (Firebase; RSA only, the certificates' dates unchecked) or static keys; all
+    fetched kinds share the JWKS cache rules below. Tested entries per provider are in `examples/auth/`.
   - **JWKS cache:** per issuer, keys by `kid`. Fresh: answered from memory. Stale (past `max-age`, clamped to
     60 s–24 h, or `jwks_refresh_secs`): still answered from memory while one background refresh runs, so no
     request waits on the issuer for a routine refresh. An unknown `kid` (rotation) waits for a refetch, at most
@@ -918,18 +1750,87 @@ Change capture from an app's existing database (Postgres logical replication, My
   - **Grace window:** a rotated token's successor is an HMAC of it under a key derived from the session key, so a
     device that lost the answer and sends the old token again within 30 s, while the successor is unused, gets the
     same pair back. Later, or after the successor was used, reuse ends the family as above.
+  - **The app's backend removes a device** with `DELETE /v1/admin/accounts/{subject}/devices/{device}?issuer=…&tenant=…`
+    (the addressing of account erasure): the same as below, audited as `device_removed`; `204` when removed, `404`
+    when the account or device is unknown or already gone, so callers retry anything else. A registered device
+    stays removed: a token bound to it is refused on every route from then on, even before it expires (a device
+    that never registered a key loses its sessions, and its current access token lapses when it expires).
   - **Removing a device** (`DELETE /v1/devices/{id}`) ends every session bound to it and closes its connections;
     a removed registered device can't refresh or sign in bound to its id again. A member removed from a space leaves
     its live topic at once on every open connection, and the presence it shared there clears.
+- **API keys for server devices** (#191): `tsk_<key id>_<secret>` (256 random bits), made, listed, rotated and
+  revoked through `/v1/admin/api-keys`, shown once. A key signs in as one tenant's account and device (its `Hello`
+  must name that device) on sync and over HTTP; the account's memberships are its space scope, and `read_only`
+  limits it to reading frames on sync and to HTTP routes marked as reads. Storage keeps the key id and SHA-256 of the
+  secret (`api_keys`; migration 0035 on Postgres and SQLite, 0031 on MySQL), erased with the account. Revoking or
+  rotating sends the device a `Reauthenticate` signal: its connections close and sign in again under the key as it
+  is now; a key's connections re-sign in hourly regardless. The session exchange takes issuer tokens only, so no
+  session outlives a key.
+- **Support access** (#191, RFC 8693): the app's backend (admin token) asks to act for a user
+  (`/v1/admin/support/requests`: operator, reason, read-only by default, 1 h by default and at most 24 h); the user
+  decides on a device with their own sign-in (`GET /v1/support/requests`, `POST …/{id}/approve|deny|revoke`; SDK
+  `support_requests`, `approve_support`, `deny_support`, `revoke_support`, C ABI 320 to 323). After approval the
+  backend exchanges the request token (`tsr_…`) at `POST /v1/admin/support/token` (grant `token-exchange`, subject
+  token type `urn:teisync:params:oauth:token-type:support-request`) for an opaque access token (`tss_…`) acting as
+  the user's account and a fresh device of it, until the window ends; `Principal::credential` says `Support { operator }`.
+  Over HTTP only the account's data routes take it (the read API and files): never keys, recovery, identity,
+  devices, links or contacts, so even write access can't take the account's keys or remove its devices.
+  Storage keeps one row per request (`support_requests`; migration 0036 on Postgres and SQLite, 0032 on MySQL), its
+  tokens only as SHA-256, and its last use (at most once a minute); every change is one transaction through
+  `SupportRequest::apply`. Revoking refuses the token at once and closes its connections (`Reauthenticate`).
 - **Spaces and roles** are teisync data. The app's backend can create spaces and manage members through the server
   API.
 - Rate limits and quotas apply per tenant, account, device and space. Today (`[limits]`, all with safe defaults):
-  token buckets per connection, account and tenant for pushes, pulls, subscriptions, authenticated HTTP routes
-  and invite-code claims (`[limits.invite]`, one a second per account by default), held per node; the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
+  GCRA buckets (`governor`, timed by the server's clock) per client address, connection, device, account and
+  tenant for pushes, pulls, subscriptions, connects (the WebSocket upgrade per address, `Hello` per device, account
+  and tenant), API routes (per address for every route, signed in or not; the other scopes once signed in), the
+  admin API (per address), invite-code claims (`[limits.invite]`, one a second per account by default),
+  notifications and share-link reads. A request is judged narrowest first (connection, device, account, address,
+  tenant) and refused at the first dry bucket, so a client refused at its own scope never drains a bucket others
+  share (a request refused at a wider scope has spent its narrower tokens). `[[limits.tenant]]` gives a tenant its
+  own rates (every scope but the address). The address is the TCP peer's, or behind `trusted_proxies` the first
+  untrusted hop of `X-Forwarded-For` from the right (a hop that doesn't parse stops the walk at the trusted hop
+  before it); IPv6 counts per /64; a device counts within its account (so naming another's device id in `Hello`
+  drains nothing of theirs); the address scope is off by default, as
+  behind an untrusted proxy every request has one address. **Cluster-wide:** with a Valkey bus (and `cluster`, on by
+  default), a request the node lets through is judged again against shared buckets of the same scopes but the
+  connection, all or none, by one Lua GCRA script (Valkey's `TIME` is the clock; a key lapses once its bucket is
+  full again). The node's buckets have the same rates, so they only spare Valkey a call it would refuse. When
+  Valkey fails or takes longer than `cluster_timeout_ms` (50 ms), the node's judgement stands and Valkey is left
+  alone for 5 s: limits then hold per node, logged once per pause and counted per request in
+  `teisync_rate_limit_fallback_total` (never silently open, never an outage of the API). Refusals are counted in
+  `teisync_limited_total{op, scope}` and `teisync_rate_limited_total{scope, route}`. Also: the largest frame and change; the spaces an account may create; the file bytes a tenant, a space and an account store (§9; the app's backend
   sets an account its own file quota from its plan through `PUT /v1/admin/accounts/{account}/quota`).
-  A refused sync request gets `Error { kind: quota, retry_after_ms }` and the device waits at least that long; a
-  refused HTTP request gets `429` with `Retry-After`. Too large a change is rejected for good (`too_large`) and the
-  device's other changes go on. Cluster-wide limits (a Valkey script) are later.
+  **Space limits** are a space's plan, set by the app's backend through `PUT /v1/admin/spaces/{space}/limits`
+  (`{"tenant", "bytes", "records": {"<collection>": n}}`, replaced whole; `GET` reads them with the bytes stored).
+  `bytes` caps the bytes of changes the space stores, in any mode (with `max_private_space_bytes` the smaller
+  wins): a push past it waits on the device, nothing lost. `records` caps a table collection's live records in a
+  readable or server space (a private space can be held to bytes only, as the server can't count its records): a
+  change that would take a collection past its cap is refused for good with `quota` and a message starting
+  `limit_reached`, while changes that delete records, or keep the count, always go through, even past a lowered cap.
+  Records already stored stay. The backend's own writes (`/changes`) are not limited, but they count.
+  **Account limits** are caps summed across the spaces that count toward an account (#265). Each space counts toward
+  at most one account, stored on the space: the account that made it from a device, the account of a personal space,
+  the one the admin API names (`"account"` when it creates a space; a child space without one takes its parent's),
+  and, for spaces from before, the space's only active admin. Role changes move nothing. `PUT
+  /v1/admin/spaces/{space}/account` (`{"tenant", "account"}`, `null` for none) moves a space and what it holds. The
+  backend sets the caps through `PUT /v1/admin/accounts/{account}/limits` (`{"tenant", "bytes", "spaces", "records":
+  {"<collection>": n}}`, replaced whole; `GET` reads them with what the spaces hold, `used`). `bytes` caps the change
+  bytes of the account's spaces together, in any mode: a push past it waits on the device. `records` caps a table
+  collection's live records across its readable and server spaces: past it, a change is refused for good (`quota`,
+  `limit_reached`), as for a space. `spaces` caps how many spaces count toward it when a device makes a private
+  space (`quota`, `limit_reached`); the admin API and the personal space aren't held to it. A space's own cap and
+  its account's both apply. Storage keeps running totals per account (bytes, spaces, live records per collection)
+  in the same transaction as each space's own counters (commit, prune, kv expiry, space creation, move and
+  deletion). Every write to an account's totals first locks one row of them, after the space's lock, so there's no
+  deadlock and no global lock. A push takes that lock when it judges only if the account has limits, so two spaces
+  of one account can't both pass a cap. `POST /v1/admin/accounts/{account}/usage/rebuild` counts the totals again
+  from the spaces. Refusals are counted in `teisync_plan_limited_total{scope, limit}`.
+  A refused sync request (or `Hello`) gets `Error { kind: quota, retry_after_ms }` and the device closes and waits at
+  least that long; a refused HTTP request gets `429` with `Retry-After` and `retry_after_ms` in its body, which the
+  SDK keeps (`Error::retry_after`) and the bindings pass on (client.v1 `Error.retry_after_ms`, field 3). A refused
+  WebSocket upgrade is a `429` the engine treats as a failed connect (its backoff). Too large a change is rejected
+  for good (`too_large`) and the device's other changes go on.
 
 ### 8.4 Bounds and back-pressure
 
@@ -956,6 +1857,8 @@ buffers.
 | Files one garbage-collection round looks at | 100, leased for 10 minutes | The next round takes the rest at once; a node that stops leaves its lease to lapse and another retries | fixed |
 | Objects per file request | 1000 | `400` | fixed |
 | Ephemeral rate buckets per connection | one per space and declared channel | Bounded by the schema: an undeclared channel is refused | schema |
+| Rate buckets (address, device, account, tenant) | one per active key, operation and scope | Forgotten once full again (swept every 10 s), so memory follows active clients; in Valkey each key lapses once full | `[limits]` |
+| A cluster-wide rate check | 50 ms | The node's own buckets judge the request; Valkey is left alone for 5 s (`teisync_rate_limit_fallback_total`) | `[limits] cluster_timeout_ms` |
 
 On the device (the engine and the Rust SDK; the bindings sit on top of them):
 
@@ -982,7 +1885,10 @@ from **events**, so it can notify, index, moderate, count and audit.
   nothing new.
 - **Feeds.** A feed is one consumer: a signed webhook endpoint or a backend that pulls. Feeds are registered in
   storage (`event_feeds`) with a JSON definition and filters: tenant, event kinds (`record.*` matches a prefix),
-  space kinds and collections. Each feed gets its own row per event it takes, with its own delivery state
+  space kinds, spaces (ids; up to 100; only with a tenant, as space ids are per tenant) and collections. A space or
+  space-kind filter leaves out events about no space.
+  A definition with a newer field doesn't parse on an older server, which skips that feed: upgrade every node before
+  using one. Each feed gets its own row per event it takes, with its own delivery state
   (`pending`, `delivered`, `dead`), so a slow consumer never holds up another.
 - **Content.** Each event is JSON: a unique `id` (UUIDv7, the same across feeds; consumers de-duplicate by it),
   `kind`, `at_ms`, `source` (`device`, `admin`, `server`), `tenant`, `space`, `space_kind`, `space_mode`,
@@ -990,12 +1896,15 @@ from **events**, so it can notify, index, moderate, count and audit.
   change's, else the space's head). Kinds: `record.changed`, `record.deleted`, `entry.changed`, `entry.deleted`,
   `change.accepted`, `member.changed` (`member`: account, role, state; `by`: the account that made the change,
   beside the member, when an account did: a member's signed entry in a private space, or the erased account;
-  absent for the admin API; `cause: "account.erased"` when an erasure ended it), `space.created`, `space.deleted`
+  absent for the admin API; `cause: "account.erased"` when an erasure ended it, `"expired"` when its expiry did, `"external"` from the membership feed), `space.created`, `space.status`
+  (`status`, and the one `before`), `space.parent` (`parent`, absent for none), `space.deleted`
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
-  account in it was erased); `by` for the last two), `device.registered`, `device.revoked`,
-  `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
+  account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
+  device's `account` and `device`; `source: "admin"` when the app's backend removed it),
+  `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only), `notify.sent` and `notify.failed` (§14.2 B6: per recipient and platform once its pushes are final; `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, and for a failure `reason`: `gone`, `refused`, `gave_up`, `no_sender`, or `no_targets` with no platform; `source` `device`, `admin`, or `server` for a scheduled one firing; never the payload, the disclosed fields or a token). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
-  limit (`fields_omitted` says so). **Private spaces emit metadata only** (`change.accepted`: who, where, which
+  limit (`fields_omitted` says so). Fields of class `c3` or `c4` and fields the server encrypts are left out and named
+  in `fields_withheld`, since the outbox keeps events in clear (§5.1). **Private spaces emit metadata only** (`change.accepted`: who, where, which
   seq; a franked message adds its `record` and `franking` commitment and tag, §7.6), since the server can't read
   them.
 - **Order and leases.** Within a space, outbox positions follow the commit order (the space lock is held while they
@@ -1011,17 +1920,40 @@ from **events**, so it can notify, index, moderate, count and audit.
   `space.deleted`.
 - **Storage contract.** `create_space_with`, `device_register`, `device_revoke`, `space_delete`, `blob_attach`,
   `blob_release`, `blob_purge`, key appends and commits take the events to write. `outbox_lease`, `outbox_ack`, `outbox_fail` (retry at a time, or dead),
-  `outbox_requeue`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
+  `outbox_requeue`, `outbox_redo` (dead letters by position, or a replay of delivered ones too, by position range and
+  time, a page at a time), `outbox_discard`, `outbox_purge`, `outbox_read` and `outbox_stats` run delivery; `feed_put`, `feed_delete` and
   `feeds` keep the registry. Every backend runs the same conformance cases, including concurrent leases.
 - **Webhooks.** Every node runs an event worker. For each webhook feed it leases up to `batch` due events, posts
   them as `{"events": [...]}` (each with its `seq`) and acknowledges them on a 2xx. The post carries
-  `teisync-feed: <name>` and `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` keyed
-  with the feed's secret; the receiver checks it in constant time and refuses an old `t` (replay). Anything but a
+  `teisync-feed: <name>` and the [Standard Webhooks](https://www.standardwebhooks.com) headers, so any of that
+  standard's libraries verifies it: `webhook-id` (a digest of the feed and the events' positions, the same on every
+  retry of the same events), `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256 of
+  "<id>.<timestamp>.<raw body>">`. Its key is the decoded base64 of a `whsec_…` secret, or else the secret's bytes
+  (give the library `whsec_` and the secret in base64); secrets the server generates are `whsec_` and 32 random
+  bytes. The library checks it in constant time and refuses an old timestamp (replay). **Rotation:** after a
+  rotation the old secret keeps signing beside the new one for its window (admin API: `keep_old_secs`, a day by
+  default, at most 30; configuration: `old_secret` while it is listed), so `webhook-signature` holds one
+  space-separated `v1,…` per live secret, the current one first, and a receiver moves to the new secret at its own
+  pace; at most four old secrets sign. Feed definitions with these fields don't parse on a server older than this
+  one, which then skips the feed: upgrade every node before rotating or turning the older header off. The older
+  `teisync-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` is still sent, with the current
+  secret only (its receivers expect one `v1`, so for them a rotation is a cut), but it is **deprecated**: a feed turns
+  it off with `teisync_signature = false`; the default flips to off in the next minor release and the header goes in
+  2.0. Anything but a
   2xx (or no answer within `timeout_secs`) fails the whole post: each event is retried after 1 s, doubling, with
   jitter, up to `max_backoff_secs` (a `Retry-After` is honoured), and after `max_attempts` it becomes a dead letter.
   After a failure the feed sends one event at a time until one goes through, so a broken receiver costs one request
   per backoff. A post that went through but whose acknowledgement was lost is sent again when its lease ends:
-  delivery is **at least once**, and receivers de-duplicate by `id`.
+  delivery is **at least once**, and receivers de-duplicate by `id`. A feed with `format = "cloudevents"` posts a
+  [CloudEvents 1.0](https://cloudevents.io) batch instead (`application/cloudevents-batch+json`, an array): each
+  element has `specversion` `1.0`, the event's `id`, `type` `teisync.<kind>`, `source` `/teisync/tenants/<tenant>`,
+  `subject` the space when there is one, `time` (RFC 3339) and the teisync event, with its `seq`, as `data`. For
+  receivers that don't take batches (Knative, Eventarc), `format = "cloudevents_structured"` posts one such event
+  per request (`application/cloudevents+json`) and `"cloudevents_binary"` one per request in binary mode: the
+  attributes as `ce-specversion`, `ce-id`, `ce-source`, `ce-type`, `ce-subject` and `ce-time` headers and the
+  teisync event as the `application/json` body. The signatures cover the body, which holds every value the `ce-*`
+  headers repeat: verify, then read the body. The headers and signatures are the same. Each lease's events go out
+  up to 16 posts at once, one space's at a time and in order, none started too late to end within the lease.
 - **Retention and alerts.** The worker reloads the feeds and counts their backlogs every `poll_ms` (at least 200 ms,
   at most 5 s), deletes delivered events after `retain_delivered_secs` and dead letters after `retain_dead_secs`,
   and warns when a feed fills, misses events, gains dead letters or holds an event older than `alert_after_secs`.
@@ -1033,7 +1965,10 @@ from **events**, so it can notify, index, moderate, count and audit.
   (`pending`, `delivered`, `dead`, `oldest_pending_ms`, `full`, `dropped`); secrets are never shown. `PUT
   feeds/{name}` creates or replaces a feed (a webhook given no secret keeps its old one, or gets a new one, shown
   in that answer only); `DELETE feeds/{name}` removes it with its events. Feeds from the configuration file are
-  read-only here (409). A backend pulls a `pull` feed in one of two ways:
+  read-only here (409). `POST feeds/{name}/rotate {"secret"?, "keep_old_secs"?}` gives a webhook a new secret
+  (generated unless given, and then shown in that answer only); the current one signs beside it for
+  `keep_old_secs` (0: a clean cut that also ends earlier rotations' windows, for a leaked secret). `PUT` with a new secret is a clean cut; without one (or the same) it keeps the
+  rotation. A feed's listing shows each old secret's `until_ms`, never the secret. A backend pulls a `pull` feed in one of two ways:
   - **Cursor:** `GET {name}?after=&limit=` returns pending events in position order with `next`; the backend
     handles them and `POST {name}/ack {"events": [pos, …]}`. Acknowledged events leave the pending list, so reading
     again from the start never skips one that committed late.
@@ -1041,33 +1976,49 @@ from **events**, so it can notify, index, moderate, count and audit.
     the same way the worker does (one space's in order, never to two consumers at once); events not acknowledged
     within the lease come again with `attempts` raised.
 
-  Either way delivery is at least once and `id` de-duplicates. `GET {name}?state=dead` (or `delivered`) lists a
-  feed's dead letters with their `last_error`, and `POST {name}/redeliver` makes them pending again. Feed changes
-  and redeliveries are in the audit log (without secrets); reads and acknowledgements are delivery and aren't.
+  Either way delivery is at least once and `id` de-duplicates. **Dead letters** (an API; there is no UI): `GET
+  {name}?state=dead` (or `delivered`) lists a feed's dead letters with their `pos` and `last_error`; `POST
+  {name}/redeliver` makes them all pending again, or with `{"events": [pos, …]}` the listed ones; `POST
+  {name}/discard {"events": [pos, …]}` (or `{"all": true}`) deletes them. **Replay** (webhook and pull feeds alike):
+  `POST {name}/replay {"after"?, "until"?, "since_ms"?, "limit"?}` makes the feed's delivered events and dead letters
+  positioned after `after`, up to `until` and created at or after `since_ms` (an event's `at_ms`) pending again, with
+  no attempts, in position order: at most `limit` (10,000) and no more than the feed's free room (`max_pending`
+  less what is pending, as last counted; a full feed answers 409), so a replay doesn't drop new events or hold up
+  writes; `next` says where to go on. A replayed event isn't due while a later event of its space is out (leased, or
+  waiting for a retry), so one space's events still never go to two consumers at once. Only what retention still keeps can be replayed. A webhook receiver knows its events' `at_ms`;
+  positions show in the admin listing and the pull API (webhook posts leave them out: they count the whole server's
+  events). Each space's events are still delivered in position order, so a replayed one goes before that space's
+  later pending ones. Feed changes, redeliveries, discards and replays are in the audit log (without secrets); reads
+  and acknowledgements are delivery and aren't.
 - **Configuration.** `[events]` holds the worker's settings and `[[events.feeds]]` the feeds (the secret inline or
   from `secret_env`). At start the server writes them to storage marked `origin = "config"` and removes config
   feeds no longer listed, with their events.
 
-A receiver in Node (NestJS shown; any framework that keeps the raw body works):
+A receiver in Node (NestJS shown; any framework that keeps the raw body works), with the
+[`standardwebhooks`](https://www.npmjs.com/package/standardwebhooks) library:
 
 ```ts
 import { Controller, Headers, HttpCode, Post, RawBodyRequest, Req, UnauthorizedException } from '@nestjs/common';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { Webhook } from 'standardwebhooks';
 import type { Request } from 'express';
 
 // main.ts: NestFactory.create(AppModule, { rawBody: true })
+// The feed's secret as given (whsec_…); during a rotation either secret verifies a post.
+const hook = new Webhook(process.env.TEISYNC_WEBHOOK_SECRET!);
+
 @Controller('teisync')
 export class TeisyncEvents {
   @Post('events')
   @HttpCode(204)
-  async receive(@Req() req: RawBodyRequest<Request>, @Headers('teisync-signature') sig = '') {
-    const { t, v1 } = Object.fromEntries(sig.split(',').map((kv) => kv.split('=', 2)));
-    const want = createHmac('sha256', process.env.TEISYNC_WEBHOOK_SECRET!)
-      .update(`${t}.`).update(req.rawBody!).digest();
-    const got = Buffer.from(v1 ?? '', 'hex');
-    const fresh = Math.abs(Date.now() / 1000 - Number(t)) < 300;
-    if (!fresh || got.length !== want.length || !timingSafeEqual(got, want)) throw new UnauthorizedException();
-    for (const event of JSON.parse(req.rawBody!.toString('utf8')).events) {
+  async receive(@Req() req: RawBodyRequest<Request>, @Headers() headers: Record<string, string>) {
+    let body: { events: { id: string; kind: string; space: string; seq: number }[] };
+    try {
+      // Checks webhook-signature in constant time and refuses a timestamp more than 5 minutes off.
+      body = hook.verify(req.rawBody!, headers) as typeof body;
+    } catch {
+      throw new UnauthorizedException();
+    }
+    for (const event of body.events) {
       // Skip event.id if already handled (at least once); one space's events arrive in seq order.
       await this.handle(event);
     }
@@ -1083,6 +2034,16 @@ export class TeisyncEvents {
 
 - **Store:** `rusqlite` on one writer thread plus a reader pool. WAL mode; `synchronous=NORMAL` in WAL (FULL for the
   outbox file, if it's split later).
+- **Keyed on open (§7.5):** with a store key (`Config::store_key`, `OpenRequest.store_key`: the raw 32 bytes from
+  the host's key store) the store runs `PRAGMA key` before any other statement, so a new file is encrypted from its
+  first page. The codec comes from the SQLite that is linked: SQLCipher (an app's own crate turns on `rusqlite`'s
+  `bundled-sqlcipher`, or links a system SQLCipher with `bundled-sqlite` off) or sqlite3mc, which the store switches
+  to SQLCipher v4's scheme. `teisync-sqlite-sys`'s `cipher` feature (§10) builds sqlite3mc 2.8 (SQLite 3.54.1,
+  the SQLCipher scheme only, temporary files in memory) and links it in place of rusqlite's SQLite, through
+  `libsqlite3-sys`'s `in_gecko`; the prebuilt Swift and Kotlin engines are built with it, and an app with its own
+  Rust core turns it on in its crate. Without a codec the open fails with `unsupported` instead of writing in the
+  clear; a wrong key, or a plaintext file, fails with `invalid`. Moving a plaintext store into an encrypted one is
+  the app's step, before the open.
 - **Tables:** each `table` collection gets a real SQLite table with typed columns and the declared indexes. Each row
   has a `_meta` blob holding its stamps, a `_unknown` blob of fields from newer schemas, and the header columns
   (`_space`, `_deleted`, `_created_hlc`). kv collections share one `kv` table keyed by `(space, coll, key)`.
@@ -1094,6 +2055,7 @@ export class TeisyncEvents {
   | `_ts_cursor` | sync position per space |
   | `_ts_applied` | ids of changes already applied |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
+  | `_ts_left` | spaces the account lost access to, whose data the device dropped |
   | `_ts_blob` | file transfer state |
   | `_ts_blob_release` | file releases waiting to be sent |
   | `_ts_keys` | sealed key material |
@@ -1135,37 +2097,101 @@ export class TeisyncEvents {
     duplicates: target records with the same synced values under another id. A batch move is an import followed by
     `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
-- **History, undo and Trash** (#172) are device features, so they work for private spaces too:
-  - A table collection with `history_days` (0 by default, at most 3650) keeps a record's history in
-    `_ts_history`. Each change that alters the record, this device's or another's, leaves its change id, device,
-    stamp, and each field it altered from what to what, as this device saw it.
-  - `history(space, coll, rec)` lists the entries, newest first. Entries older than `history_days` go when the
-    record changes again, and so do entries past 100 for one record.
-  - `undo(change)` writes the inverse as a new change with a new stamp:
-    - registers are set back, counters get the opposite add, and set elements and map keys go back;
-    - a create is deleted, a delete restored.
-    A field changed again since is left alone and reported, as is a `max`, `min` or `immutable` field. Undo is
-    ordinary ops, so it syncs and converges like any write.
-  - `trash(space)` lists deleted records of every table collection. `restore` brings one back.
-- **Export** (#174, the person's copy of their data): `export_to(space, path)` writes a zip of stored entries.
-  - `export.json` is format `teisync-export`, version 1, a JSON object:
-    - `format`, `version`, `space` (UUID), `schema` (the app's schema version), `exported_ms`.
-    - `collections`: by name, each with `records` (`{id, fields}`, fields by name, an append record's under
-      `items`), `entries` (kv: `{key, value, expires_at?}`), and `series` (`{parent, columns, chunks}`, each chunk
-      its values row by row).
-    - `files`: `{path, value, name?, media_type, size, missing?}` for each file the data refers to.
-    - Values use the externally tagged form of `Value` (`{"Text": "…"}`, `{"I64": 3}`, `"Null"`).
-  - Each file's decrypted bytes are under `files/<blob id hex>`. A file that is neither on the device nor
-    downloadable is listed with `missing: true`.
-  - The export holds live records, local fields included, but not deleted ones, as this device reads them. That
-    makes it the way out for private spaces, which the server can't read.
-  - `import_from(path)` reads an export into a new local space (kind `import`), keeping ids. From there
-    `import_local` merges it into a space that syncs.
-  - The server exports readable and server spaces in the same format: `GET /v1/spaces/{space}/export`, for the
-    space's active admins. A space that syncs by rules may show other members less. Records come from the
-    materialised state. kv entries and series are rebuilt from the log, merged as devices merge them. Files are
-    listed by value only. A private space is refused (403): its export is made on a device. The admin API's
-    NDJSON export (`/v1/admin/spaces/{space}/export`) stays the lossless operator backup, with sealed bodies.
+- **History, undo and Trash** (#172; C ABI 380 to 382) are device features, so they work offline and in private
+  spaces, where the server can't help:
+  - A table collection with `history_days` (0 by default, at most 3650) keeps each record's history in
+    `_ts_history`. Each change that alters the record leaves its change id, device, stamp and each field it altered
+    from what to what, as this device saw it when the change applied: the device's own writes and every change it
+    applies from the server's log, which the server keeps for its own history window (§6.5). Records that reach the
+    device in a snapshot bring no history from before it.
+  - `history(space, coll, rec)` lists the entries, newest first, with each device's account when the device knows
+    it. Entries older than `history_days` are not listed; they leave the table when the record changes again and
+    when the store opens, and a record keeps at most 100. A refused or discarded change leaves the history, and a
+    record the device lets go of (a left space, a rule or window eviction, a visibility drop) takes its history with
+    it. A schema that turns `history_days` off drops the collection's history at the next open.
+  - `undo(change)` writes the inverse as a new change with a new stamp: ordinary ops that sync, converge and go
+    through the server's rules like any write; the log is never rewritten and the merge is unchanged.
+    - A register goes back only while it still holds what the change wrote, a set element or map key only while it
+      is as the change left it, and a counter gets the opposite add, so an undo never overwrites a later edit.
+    - A create goes to Trash, a delete is restored, a restore deleted again.
+    - What it leaves alone is reported: changed since, `max`, `min` and `immutable` fields (can't go back), fields of
+      a record now in Trash, and a restore of an expired record.
+    - Any change in the device's history can be undone, the user's own or another's; the app chooses what to offer
+      (entries carry the device and account). Undoing an undo redoes the change.
+  - `trash(space)` lists the deleted records that can still be restored, most recently deleted first, with when each
+    was deleted and when it expires. A collection with `retention_days` expires its Trash that many days after the
+    delete, by the delete's stamp, as the server does in readable and server spaces (§6.5). Devices apply the same
+    rule in every space, private and local ones too: an expired record isn't listed, and `restore` refuses it
+    (`not_found`, as the server would) instead of writing a change the server refuses.
+- **Export and import** (`export_space(space, path)`, `import_space(path)`; C ABI 190 and 191), the person's copy of
+  their data (GDPR, DPDP, Nepal's privacy act). An export is a zip, format `teisync-export` version 1:
+  - `data.jsonl`: one JSON line per record (`{"type":"record","collection","id","deleted","fields"}`, Trash
+    included), append chunk (`"items"`), kv entry (`"kv"`, with `key` as text or `key_bytes` when not UTF-8, and
+    `value`) and series chunk (`"series"`, with `parent`, `seq` and `points` as rows of integers), collections in id
+    order. Fields go by their schema names; values as the admin API writes them (ids as UUID text, bytes as arrays
+    of numbers, sets and lists as arrays, maps as objects, floats JSON can't hold as null). A value with no declared
+    type (an `any` field, a kv value, an append item) tags bytes as `{"$bytes": [...]}` and ids as
+    `{"$uuid": "..."}`, so they read back as they were. A file is `{"file": "files/<blob id>", "media_type", "name",
+    "size", "sha256"}`, never its key (an object is a file only with both `file` and `sha256`);
+  - `files/<blob id>`: each file's plain bytes (variants such as thumbnails are left out);
+  - `export.json`, written last: `format`, `version`, `space`, `kind`, `mode` (`private`, `readable`, `server` or
+    `local`; null when this device holds no grant for it), `schema_version`, `exported_ms`, `counts`, `files` and
+    `missing_files`.
+
+  The device exports what it holds, decrypted; files it doesn't have are downloaded and opened, and one it can't
+  get is listed rather than failing the export. The zip appears only once complete. An import reads such a zip
+  (from this device, another, or a server) into a new local space of the manifest's kind: record and append chunk
+  ids stay, values are new writes of this device (no merge state travels), series chunks are numbered again in
+  order, and files are attached in the local space. Lines, collections and fields the schema doesn't have are
+  skipped and counted; a line that doesn't fit its field's type fails the import, and the new space is deleted.
+  Later additions to the format are new keys and line types, which older readers skip.
+
+  The server writes the same zip for a readable or server space
+  (`GET /v1/admin/spaces/{space}/export?tenant=…&format=zip`, audited as `space.export` with `"format": "zip"`). A
+  private space answers 409: the server can't read it, so its members export it on a device. The lines come from
+  what the server holds, through the same JSON helpers: table and append records from the materialised records (a
+  record's live fields, as a device reads them), kv entries folded from the log with the device's merge, and series
+  chunks from the log. Within a collection, records go by id. Files come from the blob store: direct ones as
+  stored, sealed ones opened with the key in their reference. Each is gathered in a work file and checked against
+  its reference (size, SHA-256, every sealed chunk) before it goes in. Those it can't get or that don't match
+  (external, objects gone or damaged) are listed in `missing_files`. Collections marked `privacy = "private"` are
+  left out and named in the manifest's `withheld`. It is the whole space, every member's records: the backend
+  decides who receives it (`Access::can_read_record` is not applied). The zip is streamed as it is written, so the
+  server holds a page of records, one series and one file chunk at a time, plus the space's kv entries, and one file
+  on disk. While the lines are written the client gets bytes at least every 15 s. A failure (the database or the
+  object store) cuts the stream short, with no manifest.
+- **Files of a local space** are staged on the device and never queued for upload. Releasing one, or deleting the
+  space, deletes the staged copy unless an upload still waits for it (a synced space's file copied in) or another
+  local space holds it.
+- **Spaces the account lost** (left, removed, banned, or the space deleted; #304). A device learns it only from a
+  `Welcome`, the handshake's answer or the list sent again on an open connection: always the account's whole list
+  from one storage read (a failed read sends nothing, and a failed handshake is an error, never a `Welcome`). A space
+  the new list doesn't have is dropped, in the transaction that stores the list (`Store::set_grants`), when the
+  stored list had it or the device has read its log: an open connection reads a space it just joined before the
+  list that has it comes, so an account removed meanwhile never sees it listed. Such a space with a change made here
+  waits for the server's answer to that change (refused for good, or taken if the account is in after all), and a
+  later list drops the rest. Dropping a space means:
+  - each change still pending goes to "Couldn't sync" (`forbidden`, "this account no longer has access to the
+    space"), and an empty change keeps its turn in the outbox, as `discard_pending` does. The server refuses that
+    one for good, which takes the turn, so the device sequence for the space has no gap if the account comes back.
+    A turn it answers as taken was a change on its way whose answer was lost: it synced, and leaves "Couldn't sync";
+  - its records, kv entries, series, merge state (`local = true` fields too), applied change ids, quarantined
+    changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each. On an
+    open connection the device asks for its subscriptions again, since the server counts what they held as still
+    there (a server space's window the account may still read);
+  - its applied seq goes back to 0 (the device sequence stays), so if the account is back the device reads the
+    space from the start, the log from 0 or a snapshot past the floor, and nothing is missing;
+  - private spaces keep their keyring (key log, cursor, epoch keys): the key log is a signed chain the device checks
+    one event at a time and reads on from its cursor if the account is back. New epochs aren't wrapped to it, and
+    the sealed log isn't served to it, so the old keys open nothing it can still fetch.
+
+  Spaces never listed whose log the device never read (local spaces, server spaces read through windows or sync
+  rules, a private space made here that the server doesn't have yet) and spaces that are only read-only, frozen,
+  archived or being deleted are left alone. Apps hear of it in `ChangeTags::left` (`ChangesItem.left_spaces`) as it
+  happens, and `left_spaces()` (C ABI 280; kind, time, and how many changes went to "Couldn't sync") keeps each
+  space until `dismiss_left_spaces` (281) or until the account is back in it (`_ts_left`). Files queued for upload in
+  the space fail as the server refuses them. An admin who removes a member by mistake and adds them back costs that
+  device a full download.
 - **Sign-out** never loses unsynced edits silently. `flush(timeout)` pushes and waits, and returns what is left
   (changes and file uploads). `pending_summary()` lists each change still in the outbox with its space, mutation
   and the records it touches ("3 changes not synced"). `discard_pending(ids)` undoes changes at the person's
@@ -1173,9 +2199,7 @@ export class TeisyncEvents {
   change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
-  store. To keep a copy, `copy_to_local` the pending changes (or a whole space) into a local space, then
-  `wipe_keeping_local()`. It erases the same way but keeps the local spaces and the files their records refer to,
-  under a new device id.
+  store. "Keep a copy" is `copy_to_local` into a local space.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite
@@ -1221,6 +2245,41 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
+- **Upload policies** (per blob field): `max_bytes` (the largest file, its plaintext size) and `types` (media type
+  patterns: `image/png`, `image/*`, `*/*`). The device checks them before it stages a file (`attach_field`, kind
+  `too_large` or `invalid`); the upload and commit requests name the field (`field`, `collection.field`, only for a
+  field with a policy of its own) and the file's `media_type` (always for a direct file; for a sealed one only when
+  the policy has `types`, so a private file's type otherwise stays sealed), and the server checks again: past the
+  policy an upload request gets `413` (kind `too_large`) or `415` before any URL is made. The URLs bind each
+  object's size and `Content-Type` (the declared media type of a direct file, else `application/octet-stream`
+  under a typed policy; `application/octet-stream` for sealed objects): S3 stores give devices that send forms
+  (`forms: true`) a POST policy (`content-length-range`, `Content-Type`, the key), others a presigned PUT; the
+  `fs` store's signed PUT refuses more bytes or another type. The commit checks the declared size and type and the
+  bytes actually stored (a sealed file's chunks and manifest within a small sealing slack), so stores without POST
+  policies (R2: `[files] upload = "put"`, the default on an R2 endpoint) hold the limits too; stored bytes that no
+  field could take are deleted then, others stay for their uploader's own commit or the upload expiry (so a writer
+  can't delete another device's upload by committing it under a stricter field). A request that names no field, or
+  one the server's schema has no live blob field for (retired; aliases resolve), gets the loosest policy among the
+  schema's blob fields, so leaving the field out gets past no field's limits. The server can't see which field a
+  sealed record puts a file in, so a device that names a looser field than the record's gets that field's limits,
+  never more than the schema allows anywhere; and `types` bind the type a device declares, not the bytes. Tightening
+  a policy needs care in schema evolution (`field_file_policy_tightened`).
+- **Retention** (per blob field): `retain = "24h"` (a whole number of `s`, `m`, `h` or `d`; stories 24 h, chat
+  media a year). The commit gives the space's hold an expiry from the server's own schema (a hold already held
+  keeps its own; one released and committed again gets a new one), stored with the hold (`blobs.expires_ms`) and
+  scheduling the file's collection at that time (a later time already set wins: an upload's expiry, so objects
+  another device is still uploading stay; a short retention's bytes may so outlive it by up to
+  `upload_expiry_hours`). A hold past its retention, not yet collected, counts as released: committing the file
+  again takes it back with a new expiry. Past it the file can't be read through that space (`410`, kind
+  `not_found`; `404` once collected), and garbage collection forgets the hold (`file.removed`) and, once no space
+  holds the file, deletes its objects; until then it still counts for quotas.
+  The record keeps its reference: the app shows the file as expired (a fetch fails with `not_found`), since the
+  server can't rewrite a sealed record and a device clearing the field would race its other devices. A download
+  answers `expires_at_ms` (the latest expiry among the holds the caller reads the file through; absent when one
+  keeps it), and the device drops its cached copy then (`_ts_blob_expiry`; the transfer worker wakes for it, and a
+  fetch checks first); files written to a path the app chose are the app's. A field without `retain` keeps files
+  until released; an upload that names no field (or a sealed upload of a field without a policy, which names none)
+  gets no retention, so retention is as honest as the device that names the field.
 - **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
   local decrypting source.
 - **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
@@ -1310,6 +2369,15 @@ on_delete = "cascade"       # cascade (default): deleting the ride deletes its t
   collection's name or id. The server unpacks the chunks from the changes its series index points at, so a read
   costs about what a device's first download of the series does. It works for readable and server spaces only:
   a private space's chunks are sealed (409). A deleted or unknown series reads empty.
+  `POST` on the same path with `{"tenant", "columns", "values"}` (row-major, the shape `Points` takes: 1 to 64
+  columns, at most 65,536 values, column 0 not going down) appends the points as one chunk, written as the server
+  like the admin `changes` endpoint, so connected devices get it live; an app's backend seeds a demo or review
+  account's tracks this way. The chunk is numbered one past the series' last on the server (two appends at once, or
+  a device writing offline, may repeat a number, ordered by chunk id as for two devices), and the answer is
+  `{"seq", "id", "change"}` (201). Readable and server spaces only (409 for a private space: its members write
+  its series, so an app seeds a private space from the device). The parent must be a live record (404 otherwise),
+  and a deleted series takes no more chunks (404).
+  Each append is audited as `series.append` (collection, parent, number, point count; no values).
 - **Cost** (Apple M2 Pro, `benches/series.rs`, per 1,000 points of five columns): pack 25 µs, unpack 15 µs, write a
   chunk to the device store on disk 210 µs (one transaction, packing included), read 1,000 points of a two-hour
   ride back 44 µs (unpacking included).
@@ -1346,7 +2414,8 @@ teisync/
 │  ├─ storage         SyncStore trait + conformance suite
 │  ├─ storage-postgres, storage-mysql, storage-sqlite, storage-kv
 │  ├─ bus             Bus trait: memory, valkey, nats
-│  └─ blobstore       BlobStore trait: s3, fs
+│  ├─ blobstore       BlobStore trait: s3, fs
+│  └─ fieldkeys       FieldCipher trait: keys for server-side field encryption (§7.7)
 ├─ bindings/          swift, kotlin, js (wasm + node), react-native, flutter, python, dotnet, go, c (§11)
 ├─ sim/               deterministic simulation (phase H)
 ├─ xtask/             build and package: xcframework, aar, wasm, npm, wheels, size budgets, proto checks
@@ -1512,7 +2581,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | G4 | **Record ids are opaque 16 bytes.** UUIDv7 is the default, not a rule, so imported random ids stay valid. **Derived ids** for rows that must exist once: `RecordId::derived(space, coll, key) = SHA-256("teisync/v1/rid" ‖ space ‖ coll ‖ key)[..16]` (settings rows, one metric per day, one-to-one chat spaces) |
 | G1 | **The record header tracks its author and last writer.** `created` and `updated` stamps carry the device. The device maps to its account through the signed device certificate, which gives `created_by` and `updated_by` |
 | G2/G3 | **Merge kinds are additive by tag.** New kinds and ops are new enum values; old clients keep unknown ops in `_unknown` and pass them through. Planned: field `group` (fields set together as one register, such as lat/lon), `max` with a reset epoch, typed maps (`map<account, max>`), `first_wins` (the server's order decides: event capacity, username uniqueness), strict `ref`, and `Redirect` (merge duplicate records). The Seq rule becomes: "Seq never decides a field value, except in `first_wins` fields" |
-| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived), **member states** (invited, active, left, removed) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
+| G9/G22 | **Spaces have a kind** (app-defined), a **status** (active, read_only, frozen, archived, deleting), **member states** (invited, requested, active, left, removed, banned, with an expiry) and an optional **parent space**. A child inherits members and the key epoch's wrap. A project space under a team space opens for every team member |
 | G13 | **The sealed header has an extension slot** (`ext: map<u32, bytes>`, authenticated). Its first use is message franking. HKDF purposes are added for `push` and `link` |
 | G17 | **Blob objects are keyed by blob id,** not space: `{tenant}/b/{blob_id}/…`. `Move` and `Copy` never re-upload. Quotas count references per space |
 | Rules | **Roles are declared per space kind,** one role per member, with fixed numeric ids. Each collection has a read/create/update/delete table, and a CEL-syntax expression covers anything else. Expressions compile to a small versioned bytecode that one interpreter runs on the server and on devices. In private spaces the server enforces an admin-signed role-to-collection list, and every member device re-checks the full rules. A signed minimum rules version stops downgrades. Field visibility per role exists only in readable and server spaces |
@@ -1535,9 +2604,64 @@ Frozen items are settled now. Additive ones land in the phase shown.
     - shared Rust compiled to WASM (wasmtime) and run on both sides;
     - async intents that answer `queued` and are finished by the app's backend.
   - A kill switch per mutation.
-  - An `Evict` frame, plus visibility classes split into buckets for per-reader visibility (G7).
+  - Visibility classes split into buckets for per-reader visibility (G7, §6.3.2); narrowing rides on bucket
+    removals and `StreamStatus`, so no `Evict` frame was needed.
 - **B4 (E2EE):**
-  - share links with the key in the URL fragment;
+  - share links with the key in the URL fragment (#173). In place on the server:
+    - `share_links` keeps a sealed body (1 MiB at most), its expiry (a minute to 30 days), max opens and an
+      optional PIN check.
+    - Space admins make, list and revoke links (`/v1/spaces/{space}/shares`), and so does the app's backend
+      (`/v1/admin/spaces/{space}/shares`, audited).
+    - Anyone with a link reads it without an account: `GET /v1/shares/{tenant}/{id}` for its status, and
+      `POST …/open` counts an open and returns the body.
+    - A link stops opening past its expiry or its last open, once revoked, after 5 wrong PINs, or when its
+      maker is no longer an admin.
+    - Reads are `no-store` and allow any origin. They are rate-limited per link, and per tenant only for links
+      that exist (`[limits.share]`).
+    - The store decides and counts each open in one transaction. A sweep deletes lapsed links with their
+      bodies every 10 minutes.
+    - On the device (`teisync-crypto` feature `share`, SDK `Client::create_share`, `shares`, `revoke_share`,
+      `read_share`; C ABI methods 200–203; Swift and Kotlin), the app's content is sealed as follows:
+      - `secret` is 32 random bytes, carried only in the URL fragment: `{server}/s/{tenant}/{id}#{base64url(secret)}`.
+      - `id = HKDF(secret, "teisync/v1/link/id")[..16]`.
+      - `body = 0x01 ‖ nonce (12) ‖ AES-256-GCM(HKDF(secret, "teisync/v1/link/body"), nonce, payload,
+        "teisync/v1/link" ‖ id)`.
+      - `pin_check = HMAC-SHA256(HKDF(secret, "teisync/v1/link/pin"), PIN)`.
+      - The payload is JSON `{"v": 1, "type", "title", "created_ms", "body": base64}`.
+      - AES-GCM, so a browser opens it with WebCrypto alone.
+    - The reader: the server serves one static page at `/s/{tenant}/{id}`, the same for every link. Its own
+      script (`/s/reader.js`, WebCrypto only, no third-party code) checks the id against the secret, asks for the
+      PIN, opens the body and shows text, JSON or an image (PNG, JPEG, GIF, WebP). Anything else it offers as a
+      download typed `application/octet-stream`, never rendered on the server's origin. Once the link opened,
+      the page drops the fragment from the address bar. The page loads its assets by relative path, so it also
+      works under a path prefix. A strict CSP applies: its own script and style, `connect-src 'self'`, no
+      framing, no referrer.
+    - A live part (optional): the link names an ephemeral channel of its space (`ShareOptions::live`), and its
+      holders follow it without an account while the link stands:
+      - Each device that sends there for the link (the maker; another member's device the app hands the URL,
+        `Client::add_live_share`) attaches a copy of each message, sealed for the link's holders:
+        `0x01 ‖ nonce (12) ‖ AES-256-GCM(HKDF(secret, "teisync/v1/link/live"), nonce, {"v": 1, "at_ms",
+        "value"}, "teisync/v1/link/live" ‖ id ‖ channel ‖ 0 ‖ device (16) ‖ seq (8, BE))`. On a socket in
+        `Ephemeral.links` (field 10, `LinkCopy`), over HTTP in `links`; at most 8 per message. With no live link
+        nothing is sealed or sent. A copy carries when the app made the message (`at_ms`) and fits the channel
+        (twice its `max_bytes` plus 160 bytes, 3.5 KiB at most). A device stops at expiry, on its own revoke, or
+        when it lists the space's links and the link is gone.
+      - The server relays a copy only once the message passed its checks and the channel's rate, on the link's
+        bus topic in the sender's space; a stream keeps only its link's channel.
+      - The payload names the channel (`"live": {"channel"}`); the status says only whether there is one
+        (`"live": true`), and answers for such a link while it stands, with no opens left once they are spent.
+        Another device the app hands the URL gives the channel itself (`add_live_share(space, channel, url)`).
+        `POST /v1/shares/{tenant}/{id}/live` `{"proof"}` follows, as server-sent events (`live`, `message`,
+        `end` with `revoked`, `expired`, `gone` or `restart`). The proof is `SHA-256("teisync/v1/link/live" ‖ id ‖
+        sealed body)`, which only an open gives, so max opens caps who follows; the server keeps it (new columns
+        `live_channel`, `live_proof`).
+      - A revoke ends the streams at once (an end event on the bus); each also checks the link every 5 s and ends
+        at its expiry. Each stream counts as a watcher of the channel (§6.6). At most 32 streams per link and
+        10,000 per node; connects share `[limits.share]`.
+      - SDK `follow_share(url, pin)` follows from Rust as the reader does; `live_shares`, `drop_live_share`; C ABI
+        `CreateShareRequest.live_channel` (field 8), `AddLiveShare` (300), `LiveShares` (301), `DropLiveShare`
+        (302). The reader page shows each device's latest message and how old it is, and reconnects until the
+        link ends.
   - invite links that carry a key, so joining needs no member online;
   - server-side field encryption with a key service for readable spaces' sensitive fields.
 - **B5 (files):** append chunks that compact into one sealed file (GPS tracks).
@@ -1549,22 +2673,71 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - An HTTP path for backgrounded phones.
   - **Emergency alerts are stored records,** never ephemeral.
   - **`notify` worker:**
-    - APNs (`apns-h2`), FCM HTTP v1 and Web Push (`web-push-native`), which also covers UnifiedPush;
+    - APNs (HTTP/2, ES256 provider token), FCM HTTP v1 and Web Push (RFC 8291 `aes128gcm` and RFC 8292 VAPID on
+      aws-lc-rs), which also covers UnifiedPush;
     - sealed fan-out, decrypted by the notification extension;
     - declared plaintext fields for Live Activities (opt-in, coarse);
-    - dead-man alerts the server fires when a phone stops reporting;
-    - delivery and acknowledgement receipts.
+    - dead-man alerts the server fires when a phone stops reporting: scheduled notifications (`/v1/scheduled/{name}`)
+      that fire at a set time or after a silence the app's heartbeats (extends) keep restarting, or the account's
+      messages on an ephemeral channel the timer names (`extend_on`), stored so they survive restarts, and fired by
+      moving them into `notify_jobs` in one transaction; the SDK (`Client::schedule_notify`, `extend_scheduled`,
+      `cancel_scheduled`, `scheduled`; C ABI 260 to 263; `FireWhen::SilenceOn` for a channel) seals the payload for
+      the members of a private space before it leaves the device;
+    - the SDK registers this device's push targets (`Client::set_push_target`, `remove_push_target`,
+      `push_targets`), notifies at once (`Client::notify`, sealed in a private space), and opens a push that arrived
+      (`Client::open_push`, or `open_push` with a notice bundle in a notification extension); C ABI 290 to 295;
+    - delivery receipts: `notify.sent` and `notify.failed` events (§8.5) per recipient and platform, written with the
+      job's finish or retry, so the app's backend can escalate (SMS); acknowledgement by the device stays the app's.
+    - push credentials per tenant (`[[notify.tenant]]`): a tenant's own APNs key, FCM project, VAPID key, relay
+      and APNs placeholder; each platform it leaves out, and the relay, are the server's.
   - `WindowProvider` for backend-ranked feeds; a `Query` frame for search.
   - **Search:**
-    - devices: SQLite FTS5 inside the encrypted database;
-    - server: Postgres full-text search by default, with tantivy for self-hosts and Meilisearch as an option.
+    - devices: SQLite FTS5 inside the encrypted database (done for devices, #185): a table collection's
+      `fts = ["title", "notes"]` (live `text`, `list<text>` or `set<text>` fields) gives it an index `_ts_fts_<id>`
+      that triggers on `c_<name>` keep in step in the same transaction, so local writes, remote applies, snapshots,
+      evictions, purges and visibility drops all update it; records in Trash aren't indexed, and it holds only what
+      the device holds (fields withheld from the account never arrive; `local` fields, which never leave the device,
+      are indexed there). A schema that changes `fts` rebuilds it as the store opens. `Client::search(space, collection,
+      text, limit)` (and `search_snippets`) returns record ids best first (BM25): every word must match, the last as a
+      prefix while typing; FTS5 syntax in the text is taken as words. It never asks the server, so it works offline and
+      in private spaces. C ABI 350 (350 to 359 are search's);
+    - Nepali and Hindi (#185 part 2): next to the fields the index holds each word's search key
+      (`teisync_schema::search`, filled by the SQL function `teisync_search_keys` the store registers; safe Rust, no
+      custom FTS5 tokenizer, so any linked SQLite works and the server can make the same keys): a loose phonetic
+      spelling in ASCII made the same way from Devanagari and Latin letters (aspirates, retroflex and dental,
+      sibilants, v/w/b, nukta letters folded; anusvara, chandrabindu and a nasal before a consonant dropped; the
+      vowel a left out and the others folded to `i` and `u`, so vowel length and matras don't matter; doubled letters
+      once). "काठमाडौं" and "kathmandu" key to `ktmdu`, "नमस्ते" and "namaste" to `nmsti`, "हिन्दी" and "hindi" to
+      `hidi`. Keys bridge scripts and don't loosen Latin text: the index keeps the keys of Devanagari and of Latin
+      words apart (`kd`, `kl`); a word typed in Latin letters is matched as written or by the keys of Devanagari
+      words, one typed in Devanagari by the keys of both, so "cat" never finds "act". Other scripts are matched as
+      written. BM25 weighs the keys half, so the script typed ranks first. Keys are versioned: a device rebuilds its
+      index when they change;
+    - server (#185 part 3): readable and server spaces, through the read API (§8.1). Each commit writes the
+      `record_search` row of every record it touches in a collection with server-searchable `fts` fields
+      (`Collection::server_fts`: never a `privacy = "private"` collection, a `server_encrypt` field, a field of
+      class `c3` or `c4`, a field with its own visibility, or a `local` field), in the same transaction: plain ASCII
+      terms (`teisync_schema::search::server_terms`: each word as written, `wr` and its folded form, and its key,
+      `kd` or `kl` by script), so every backend's own full-text index splits them alike and Nepali and Hindi find
+      both scripts as on devices. Postgres: a generated `tsvector` (`simple`) with a GIN index; MySQL: InnoDB
+      FULLTEXT in boolean mode (terms are at least three characters and never stopwords); SQLite: FTS5 over the
+      table. Private spaces are never indexed: the server can't read them, and their devices search on their own.
+      An account finds only the records it may read (`Access::can_read_record`, visibility), as it reads them. At
+      startup the server builds the index of collections whose searchable fields changed (`search_builds` holds
+      what each was built from) and drops the rows of those it searches no more (`Server::build_search`), in the
+      background once it serves (commits index their writes meanwhile). The backend matches (the first 1000 matches by record id); the server ranks them from each
+      record's own terms (`server_score`: BM25's saturation and length, without document frequencies), since a
+      backend's ranking reads statistics of every tenant's rows and its scores would tell one tenant about another's
+      words. A record keeps at most 256 KiB of terms (Postgres refuses a `tsvector` over 1 MB). tantivy and Meilisearch are
+      deferred: they would run beside the database, fed from the event feed, and add a service to operate while
+      each backend's own index covers self-hosts; they stay the options for corpora that outgrow it.
 - **B7 and H:**
   - **Operations:**
     - a separate admin listener;
-    - a sync inspector that never shows private values;
+    - a sync inspector that never shows private values (done, #194);
     - a deletion ledger outside the main database, re-applied after a restore;
-    - device export of private data;
-    - `governor` rate limits plus a Valkey script for cluster-wide limits.
+    - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
+    - `governor` rate limits plus a Valkey script for cluster-wide limits (done, §8.3, #192).
   - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.
   - **Later P2P:** iroh, with `device_seq` and `prev_hash` kept mandatory.
 - **Moving an existing app onto teisync (B3):** table by table, behind flags.
@@ -1621,5 +2794,90 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-06 | §7.2, §7.6, §8.5: message franking: a schema franking field puts `record ‖ commitment` in the sealed header's `ext[1]`; the server tags it with `HMAC-SHA256(secret, "teisync/franking/v1\n" ‖ commitment ‖ space ‖ sender ‖ record)` for the space kinds in `[franking]`, stamps it beside the signed change (`stamps[1]`), serves it on pull and in `change.accepted`; devices keep it by record | Reporting abuse in end-to-end encrypted chats without the server reading them (#133) |
 | 2026-12-06 | §8.5: `member.changed` names the acting account (`by`) beside the member; `space.deleted` says how (`cause`: `admin`, `member`, `account.erased`) and by whom; an erasure's membership ends and deletions carry the erased account | Backends that react to membership (push fan-out, moderation, erasure) need to know who changed a space and when one is gone (#132) |
 | 2026-12-06 | §6.7: notice keys: `Client::notice_keys` exports an epoch's `notify` subkey (`NoticeKey`), `open_notice_with` opens with it | A notification extension opens sealed notices without the space's keys or the client |
+| 2026-12-17 | §7.4: trusted contacts: a signed `ContactSet` of hybrid-wrapped Shamir shares at `/v1/recovery/contacts`, shares handed back per contact through the link exchange at `/v1/recovery/asks`, audited | Recovery when every device and the code are lost (#187) |
 | 2026-12-13 | §7.4: passkey PRF recovery: one signed `PasskeyWrap` per credential, `/v1/recovery/passkeys/{ref}`, at most 16 per account, audited; the generic route refuses `passkey-*` | Recovery with the passkey a user already signs in with (#220) |
+| 2026-12-16 | §8.3: space limits: the app's backend caps a space's stored bytes (any mode) and a table collection's live records (readable and server spaces) through `/v1/admin/spaces/{space}/limits`; records past a cap are refused with `quota` (`limit_reached`), bytes past it wait | Plan limits for the apps: reminders per plan, storage per plan (#178) |
+| 2026-12-17 | §7.3: lock everything: `IdentityChange` (signed link old → new AIK, new ARK sealed to each kept device), `PUT/GET /v1/account/identity`, membership action `Repin`; the server re-pins, drops recovery wraps and devices not kept, and takes a `Repin` only along changes it recorded | A device that kept the ARK must lose the account, not just its box key (#151) |
+| 2026-12-17 | §14.2 B6: push targets: a device registers where notifications reach it (`/v1/push/targets/{id}`: APNs, APNs sandbox, FCM or Web Push; app or Live Activity), at most 8 per device, removed with the device or the account; tokens are never logged or returned | The notify worker needs addresses for each recipient device (#180, part 1) |
+| 2026-12-17 | §14.2 B6: notifications: members (and the app's backend) push a sealed notification to a space's members (`POST /v1/spaces/{space}/notify`, class `critical`, `time_sensitive`, `normal` or `background`, a collapse key and optional disclosed fields); the server queues it durably (`notify_jobs`, leased by one worker at a time), sends one push per recipient target, retries with backoff, forgets gone targets, wakes a device in the background at most every 15 minutes; first adapter: a signed relay to the app's backend | Alerts for the apps' members; platform adapters next (#180, part 2) |
+| 2026-12-17 | §7.3: start fresh: `PUT /v1/account/reset` re-pins on the sign-in alone (recorded unsigned), drops every device and recovery wrap, and puts a `ResetNotice` in each private space; members show it and an admin re-adds the card; an earlier identity still maps to its account | Every device and the recovery code lost: the account needs a new root key without the old one (#151) |
+| 2026-12-17 | §8.1, §9b: the admin API appends a chunk to a series (`POST /v1/admin/spaces/{space}/series/{collection}/{parent}`), numbered after the series' last, as the server; readable and server spaces; audited as `series.append` | An app's backend seeds tracks for demo and review accounts; private spaces are seeded on the device (#122) |
+| 2026-12-17 | §8b: the store is keyed on open: `Store::open_keyed`, `Config::store_key`, `OpenRequest.store_key` (11), Swift and Kotlin `storeKey`; fails closed without a codec | Apps keep the store encrypted at rest without a SQLite auto extension (#217) |
+| 2026-12-17 | §8b, §10: `teisync-sqlite-sys`'s `cipher` feature builds SQLite3 Multiple Ciphers (SQLCipher v4 scheme) in place of plain SQLite; the Swift and Kotlin engines ship with it | `storeKey` encrypts the store on phones, as §7.5 planned (#217) |
+| 2026-12-17 | §7.3: `Client::open_private_space` starts the key log of a space the server already made private (a private personal space), resumed across restarts; `Client::private_state` reports its progress; no mode migration | Apps write into a private personal space before the first connection (#139) |
+| 2026-12-17 | §5, §7.3: space kinds declare `write_roles` (default admin and writer); devices open a sealed change only if its author's account held one from the change's epoch on (`Log::held_since`, the certifying account kept beside each member device); a demotion rotates the epoch; the server refuses other roles in private spaces | A server colluding with a reader, a removed member or a revoked device could deliver changes members applied (#246) |
+| 2026-12-17 | §4.2 (frozen: tombstone lifetime), §5, §6.5, §8.2: `retention_days` is Trash expiry: in readable and server spaces the retention pass removes a table collection's tombstones that many days after their delete and remembers them (`records_expired`); later writes to an expired record are refused (`not_found`); the log keeps the history until `history_days` | Deleted content must not outlive the app's retention policy, and a late write to an expired record must not bring back a partial one (#152) |
+| 2026-12-17 | §8b: export a space as a zip (`teisync-export` v1: `data.jsonl`, `files/`, `export.json`) and import one into a new local space; `Client::export_space`, `Client::import_space`, C ABI 190–191, Swift and Kotlin; a local space's files stay staged on the device | People's right to their data (GDPR, DPDP, Nepal); the export round-trips into a local space (#174, part 1) |
+| 2026-12-17 | §8.1, §8b: the server exports a readable or server space in the same zip (`GET /v1/admin/spaces/{space}/export?format=zip`; 409 for a private space): lines from the materialised records and the log, files from the blob store (`BlobStore::get`), `privacy = "private"` collections withheld | The person's copy of a server-readable space without a device; a device imports it like its own (#174, part 2) |
+| 2026-12-17 | §14.2 B4: share links, server side: `share_links` (sealed body, expiry, max opens, PIN check), admins' and the backend's create/list/revoke, public status and open without an account, `[limits.share]` | Teiride responder, insurer and spectator links; the server never holds the key (#173, part 1) |
+| 2026-12-17 | §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}` | A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3) |
+| 2026-12-17 | §8.1, §8.3: the read API: `GET /v1/spaces/{space}/records/{collection}` (own token) and `GET /v1/admin/spaces/{space}/records/{collection}` (the backend, optionally on behalf of a subject), decoded records a page at a time, filtered by `Access::can_read` and the new `Access::can_read_record`; readable and server spaces; audited as `records.read`. Per-space limits plus the account file quota are the R1 plan model; account-wide caps split to #265 | Server-side reads for admin, AI, MCP, export and support under the caller's role (#178) |
+| 2026-12-17 | §6.6: ephemeral messages over HTTP from the background (`POST /v1/ephemeral`), a device-bound token, the newest per channel in a batch | Live location from a backgrounded phone (#179) |
+| 2026-12-17 | §6.6: watchers: `Watch`/`Unwatch` (frames 30 and 31), `Ephemeral.watchers` (field 8), `Bus::watch`/`Bus::watchers`, `Client::watch` and `Client::watchers`, C ABI 221–223 | The battery saver: a phone posts less often while nobody looks (#179) |
+| 2026-12-17 | §14.2 B6: scheduled notifications (dead-man alerts): `PUT /v1/scheduled/{name}` arms a sealed notification (the notify body plus `fire_at_ms` or `silence_ms`) under a name the account chooses; `POST …/extend` is the heartbeat (a silence timer becomes due `silence_ms` from then), `DELETE` cancels, `GET /v1/scheduled` lists; checked as a notify when armed, and when fired the account must still be an active member (named recipients who left are passed over; the space's status doesn't stop it); stored in `scheduled_notify` (at most 16 per account, gone with the account or the space); a timer loop on every node leases due timers and fires each by deleting it and queueing its notify job in one transaction, guarded by a generation every arm and extend raises | Teiride's check-in timers and "the phone went silent" alerts must reach the family even when the phone dies (#181, part 1) |
+| 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; devices subscribe on their own and keep restricted records only while held; private spaces refuse restricted writes; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
+| 2026-12-17 | §6.6: `Ephemeral.seq` (field 9): the sending device orders its messages per channel and receivers drop late ones; the HTTP batch takes the highest | Batches posted from the background can arrive out of order (#179) |
+| 2026-12-17 | §8.1, §8.2: `SyncStore::storage_size` (the database's bytes, and rows and bytes of the tables that grow with use) sampled into `teisync_storage_*` gauges; field classes for logs, metrics and spans | Dashboards must show storage growth, and what may reach a log store or a collector must be written down and tested (#193) |
+| 2026-12-17 | §5, §5.1: field `class` (`c0` to `c4`), `server_encrypt` (`space_key`, `subject_key`) and a collection's `subject` in the schema, with what can't be encrypted refused; the privacy manifest (`Schema::privacy_manifest`, `teisync-codegen --privacy`); §8.5: events leave sensitive and encrypted fields out (`fields_withheld`) | Apps say which fields are sensitive and which the server must seal with keys it can destroy (#171, part 1) |
+| 2026-12-17 | §5, §6.3.2, §8.1, §14.2: visibility on collections and fields (`space`, `roles:[…]`, `subject:<field>`); restricted collections leave the log and snapshots and travel as implicit `@visible/<collection>` buckets per role class and subject, rows cut per reader; windows and the read API honour it; role changes re-resolve subscriptions; no `Evict` frame, no transport change | Tithipatra birth details, Teiride buyers see their own orders (#163) |
+| 2026-12-17 | §8.1, §14.1 G9: space status: `PUT /v1/admin/spaces/{space}/status`, a `deleting` status, a `space.status` event; a space that isn't active refuses writes for now, not for good, and its members can still change; open connections get `Welcome` again when the account's spaces, roles or a space's status change (one added enum value, no new frame) | Space lifecycle (#165) |
+| 2026-12-17 | §8.1, §14.1 G9/G22: parent spaces on the server: a space's members include its parent's active members, worked out on each read; one level; set, moved and cleared through the admin API, live on open connections; an index on `spaces.parent` | Family bikes inherit family members (#165) |
+| 2026-12-17 | §7.7, §10: the formats and key backends of server-side field encryption: `teisync_crypto::field`, the `FieldCipher` trait and its local backend `KeyDir` (`server/fieldkeys`); the server doesn't use them yet | Keys whose destruction reaches database backups too (#171, part 2) |
+| 2026-12-17 | §14.2 B6: native senders: APNs (HTTP/2, ES256 provider token renewed every 50 minutes; alerts `mutable-content` with the sealed payload under `teisync` and the placeholder or disclosed text, critical and time-sensitive interruption levels, silent background pushes, live activity updates) and FCM HTTP v1 (service-account OAuth, data-only messages); the sealed payload travels as base64; the relay takes the platforms without a sender (Web Push) | Pushes without the app's backend in the path (#180, part 3) |
+| 2026-12-17 | §7.3: a device removed by the app's backend: the server closes the account's other connections, and they rekey by themselves when the removed device can still open the account box | Signing a device out from the backend must cut it off from private spaces too (#150) |
+| 2026-12-17 | §7.1, §7.3: private spaces under a parent: log entries `Attach`, `Detach`, `Follow` and `HandOut`, the key event `ChildWrap` and the HKDF purpose `child` (all additive); `Client::attach_space` and `Client::detach_space`, C ABI 230 and 231 | Joining a family opens every family bike without a wrap for each, and a sold bike gets a new key (#165) |
+| 2026-12-17 | §8.2: `field_keys` on every backend: `field_key_put`, `field_keys`, `field_keys_shred`, `field_keys_shredded` | Every node agrees on which field keys exist and which were destroyed (#171, part 3) |
+| 2026-12-17 | §5.1, §7.5, §8.1: the server seals `server_encrypt` fields in the log and the records and opens them for readers; `[field_keys]` (`store = "local"`); crypto-shredding: `DELETE` and `PUT /v1/admin/subjects/{id}/key`, with account erasure and space deletion; `teisync-server destroy-field-keys`; mutation arguments dropped from changes that write encrypted fields, or collections with visibility (§6.3.2) | Tithipatra's C3 fields: destroying a person's key reaches every copy the server has, backups included (#171, part 4) |
+| 2026-12-18 | §7.7: the OpenBao (and Vault) transit backend for field keys, `[field_keys] store = "openbao"`, `TEISYNC_OPENBAO_TOKEN` | Several nodes without a shared volume; keys in the operator's key service (#171, part 5) |
+| 2026-12-18 | §7.7: a key directory sealed by AWS KMS (`Sealer`, `AwsKms`, `[field_keys] store = "aws_kms"`), signed with the SigV4 signer already in the tree | Operators on AWS keep the master key in KMS (#171, part 6) |
+| 2026-12-18 | §8.1, §8.5, §14.1 G9: member states `requested` and `banned`, and membership expiry (`expires_ms`, removed by a sweep with `cause: expired`); asking to join (`POST /v1/spaces/{space}/requests`, `Client::ask_to_join`, C ABI 232); a ban keeps a parent's member out of the child | Support grants and trip circles end on their own; clubs take requests (#165) |
+| 2026-12-18 | §5, §8.1, §14.1 G9: external membership: a space kind's `members = "external"`, fed by `POST /v1/admin/membership/events` (CloudEvents `teisync.member.set`), applied once and in order per source and space (`membership_feeds`); nobody else changes those members | Tithipatra's organisation membership comes from its identity service (#165) |
+| 2026-12-18 | §2, §5: kv collections with `log = "latest"` and `ttl_ms`: a write carries one key of it and nothing else, refused otherwise on devices and the server; devices hide an entry `ttl_ms` after its write | Last-known values (a rider's position) that outlive the live channel, without replaying every put (#263, part 1) |
+| 2026-12-18 | §5, §6.5, §8.2: the server keeps one change per key of a `log = "latest"` kv collection in readable and server spaces (`kv_latest`, `NewChange.kv`, `plan_kv`) and the retention pass drops a key's change once its `ttl_ms` has passed (`SyncStore::kv_expire`, `Server::expire_kv`, `teisync_retention_expired_kv_entries_total`) | A device opening a space reads each key's latest value from one change, and lapsed entries leave the log (#263, part 2) |
+| 2026-12-18 | §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`) | The server keeps last-known values of private spaces without reading keys or values (#263, part 3) |
+| 2026-12-18 | §8.1, §8.2: notify metrics (`teisync_notify_*`: queued by source and class, pushes by sender, class and outcome, send and delivery latency, give-ups, throttled background pushes, scheduled timers fired) and `SyncStore::notify_stats` (queued notifications and armed timers, with the oldest and the earliest due) sampled into gauges; `Fired::Sent` carries the class | Operators must see pushes failing and dead-man alerts going out late (#193) |
+| 2026-12-18 | §6.3.2, §6.5: when a schema update lifts a visibility restriction, devices keep what the stream held and take a snapshot bootstrap of each readable or server space they sync in full (`PullSnapshot` from the start at the applied seq, no new message); the server answers it under any schema, leaving out what only the log carries | A reader who couldn't see a record gets it once it is visible to them (#275) |
+| 2026-12-18 | §6.3.1: a space syncs in full on a device when the last handshake granted it and it doesn't sync by rules (`Store::syncs_in_full`); released and window records stay there, and a restricted collection's window records go after the TTL like its released ones. `Store::cursor` and `Store::set_cursor` are gone (`_ts_space.cursor` stays, unused) | Nothing ever set the cursor these checks read, so devices dropped records from spaces they sync in full, and the log never brought them back (#301) |
+| 2026-12-18 | §8.2: prune leaves the change each key of a `log = "latest"` kv collection keeps (and its `kv_latest` row and bytes) below the floor, by a new index on the change (migrations 0031 on Postgres and SQLite, 0027 on MySQL); `SyncStore::kv_page` reads them by key digest | Bootstrap snapshots can carry kv entries, so spaces with latest kv collections can keep a bounded log (#299, part 1) |
+| 2026-12-18 | §14.2 B6: scheduled notifications in the SDK: `Client::schedule_notify` (a `Notice` whose payload is sealed with `seal_for_space` in a private space and sent as given elsewhere; refused for a space the device doesn't know yet), `extend_scheduled`, `cancel_scheduled` and `scheduled`; C ABI 260 to 263, Swift and Kotlin wrappers | Apps arm dead-man alerts from the device (#181, part 2) |
+| 2026-12-18 | §6.2, §6.5: whole-space `SnapshotPage`s carry the change each key of a `log = "latest"` kv collection keeps (`kv_changes`, field 11, additive; sealed in private spaces); devices merge them without moving the applied seq and drop unnamed entries of those collections after the last page; `keeps_records` admits latest kv collections; both exports (JSON lines and zip) read the kept changes below the floor | Devices behind the floor get the same kv values as devices that never fell behind (#299, part 2) |
+| 2026-12-18 | §6.3.1, §7.3, §8.1, §8b: a device drops a space the account lost access to (left, removed, banned, deleted): at the `Welcome` that no longer lists it, its pending changes go to "Couldn't sync" (each keeping its turn as an empty change), its data and bookkeeping go, and its applied seq returns to 0; private spaces keep their keyring; `ChangeTags::left` and `left_spaces`/`dismiss_left_spaces` (C ABI 280, 281; `ChangesItem.left_spaces = 4`) tell the app | A removed member kept reading the space on the device, and dropping only part of it left a hole if the account came back (#304) |
+| 2026-12-18 | §6.5: the retention pass drops logs under a schema whose kv collections are all `log = "latest"`; series and `log = "history"` kv collections still keep logs whole (a history kv collection's log is its history) | Spaces with latest kv collections (a ride group's last-known positions) keep a bounded log (#299, part 3) |
+| 2026-12-18 | §6.5, §8.2: before a prune, the retention pass indexes the changes it would drop that write one key of a `log = "latest"` kv collection and are its newest (`SyncStore::kv_reindex`, `reindex_plan`); private spaces can't index sealed changes without `ext[3]` and keep them in the log | A kv collection switched from `history` to `latest` keeps keys last written before the switch past the floor (#309) |
+| 2026-12-18 | §14.2 B6: a silence timer may name an ephemeral channel of its space (`PUT /v1/scheduled/{name}` with `"extend_on": {"channel"}`, declared in the schema, not with `fire_at_ms`): the arming account's messages there, from any of its devices, over a socket or `POST /v1/ephemeral`, count as extends; another account's don't. The message path only notes them in node memory (never waiting on storage); a task of the timer loop writes the timers' `heard_ms` (new columns `channel`, `heard_ms` on `scheduled_notify`) every 250 ms, at most once per `min(silence/4, 30 s)` per space and channel, the last message included; the write leaves the due time and generation alone. A timer that comes due fires only if `heard_ms + silence_ms <= now` (its delete is guarded on it too), otherwise it moves to that time. The write tells a node whether timers are there; "none" is kept 30 s, and arming one with a channel tells every node over the bus (a write that raced the arming isn't taken as an answer). `GET /v1/scheduled` lists `extend_on` and the due time the messages make | A rider's phone already streams its location; the alert should fire when that stops, without a second request on a battery-bound path (#292) |
+| 2026-12-18 | §8.3: account limits: each space counts toward at most one account (`spaces.account_id`: the device that made it, the personal space's account, or the one the admin API names; a child takes its parent's; spaces from before, their only active admin). `PUT/GET /v1/admin/accounts/{account}/limits` caps bytes, spaces and live records per table collection across them; `PUT /v1/admin/spaces/{space}/account` moves a space; `POST …/usage/rebuild` recounts. Running totals in `account_usage`, kept with each space's counters under a per-account lock row (migrations 0033 on Postgres and SQLite, 0029 on MySQL); `teisync_plan_limited_total` | Plans that cap an account's total across its spaces (#265) |
+| 2026-12-18 | §14.2 B6: the SDK arms a silence timer that the account's messages on a channel extend: `FireWhen::SilenceOn { silence, channel }` (no longer `Copy`), and `Scheduled::extend_on` lists it; C ABI `ScheduleNotifyRequest.extend_on` (field 12, with `silence_ms` only) and `ScheduledNotify.extend_on` (field 6), both additive, no new method; Swift `.silenceOn(ms, channel:)`, Kotlin `FireWhen.SilenceOn` | Apps reach channel-extended timers from the device (#292, part 2) |
 | 2026-12-05 | v2: research merged; ids, clock, merge, change format, envelope, keys, storage trait, files, SDKs fixed; kv collections and ordered-KV storage; build phases B1–B7 and H | Owner: teisync first, generic like PowerSync, fast build then harden, key-value support, SDKs for major platforms |
+| 2026-12-19 | §6.7, §14.2 B6: push in the SDK: `Client::set_push_target(id, PushTarget)` (registers or replaces one of this device's targets; the SDK names its own device), `remove_push_target`, `push_targets`; `Client::notify(space, &Notice)` (sealed in a private space as `schedule_notify` seals); `Client::open_push(push_json, purpose, context)`; `Client::notice_bundle(spaces, max_epochs)` (`NoticeBundle`: notice keys and accepted senders per private space, `"TSNB"` v1 bytes) and `open_push(bundle, …)` without a client; C ABI 290 to 295 (no new `extern` function), Swift (`TeisyncClient.openPush(bundle:push:…)` on an in-memory engine, `pushJSON(userInfo)`) and Kotlin (`TeisyncClient.openPush`, `pushJson(data)`) | Apps register for and send pushes without the HTTP API, and a notification extension opens one without the app's database (#180) |
+| 2026-12-19 | §14.2 B6: a Web Push sender (`[notify.webpush]`: a VAPID subject and P-256 key; `webpush` targets go to it instead of the relay): the message is the JSON the other senders give the app (`teisync`, `disclosed`), encrypted for the subscription in one `aes128gcm` record (RFC 8291: fresh P-256 ECDH key and salt per message, HKDF-SHA-256, AES-128-GCM; at most 3,993 bytes) with a VAPID token per push service origin (RFC 8292, ES256, 12 h, reused for an hour); `Urgency` from the class, `Topic` from the collapse key (hashed past 32 base64url characters), `TTL` a day; 403 (another VAPID key), 404 and 410 forget the target, as does a malformed subscription; endpoints that are plain `http`, `localhost`, or non-public addresses (as written, IPv6 forms that carry an IPv4 one, and every address a host name resolves to) are refused unless `allow_private_endpoints`; the gateway checks a subscription's `p256dh` is a P-256 point and `auth` 16 bytes; collapse keys are printable ASCII, so the largest notification fits one record; crypto on aws-lc-rs, not `web-push-native` | Browsers and UnifiedPush without the app's backend in the path, with no second crypto provider (#180) |
+| 2026-12-19 | §8.5, §14.2 B6: `notify.sent` and `notify.failed` events: once every push of a notification to a recipient on a platform is final, one event says whether one went through (`reason` otherwise: `gone`, `refused`, `gave_up`, `no_sender`; a recipient with no push target gets `notify.failed` with `no_targets` and no platform); fields `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, the sender as `account` with `source` `device`, `admin` or `server` (a scheduled one firing); never the payload, disclosed fields, tokens or targets; background wake-ups emit none. The queued notice keeps what it reported (`reach`, `scheduled`; additive JSON), and `notify_finish` / `notify_retry` take the events and write them in the same transaction, only when the job was there, carrying the space's head; a feed that blocks when full holds the job (every 5 s) until it drains, and a lease that only waited doesn't count as an attempt (`held`); a recipient reported as having no target hears nothing more of that notification | The app's backend escalates a push that didn't arrive (#180, part 4) |
+| 2026-12-19 | §14.2 B4: a share link's live part: a link names an ephemeral channel of its space (`ShareOptions::live`, `CreateShareRequest.live_channel` field 8); sending devices attach copies sealed under `HKDF(secret, "teisync/v1/link/live")` (AES-256-GCM, binding link id, channel, device and seq) in `Ephemeral.links` (field 10, `LinkCopy`) or HTTP `links`, relayed on the link's bus topic; the status says only whether a link has a live part; holders follow with `POST /v1/shares/{tenant}/{id}/live` and proof of an open (`SHA-256("teisync/v1/link/live" ‖ id ‖ sealed body)`, kept in new columns `live_channel`, `live_proof`) as server-sent events; a revoke ends streams at once, a check every 5 s and the expiry otherwise; followers count as watchers; `Client::add_live_share(space, channel, url)`, `live_shares`, `drop_live_share`, `follow_share`; C ABI 300 to 302; the reader page follows | Teiride's responder and spectator links show the rider's live location without an account, and the server holds only ciphertext (#173) |
+| 2026-12-19 | §8.3, §8.4: rate limits on `governor` (GCRA over the server clock) with address and device scopes, connects (`[limits.connect]`: the upgrade per address, `Hello` per device, account and tenant) and the admin API (`[limits.admin]`, per address); narrowest scope first; `[[limits.tenant]]` rates; `trusted_proxies` for `X-Forwarded-For`; cluster-wide buckets in one Valkey Lua script when the bus is Valkey (`cluster`, `cluster_timeout_ms`), falling back to per-node buckets with a 5 s pause, a warning and `teisync_rate_limit_fallback_total`; `teisync_rate_limited_total{scope, route}`; client.v1 `Error.retry_after_ms` (field 3), `Error::retry_after` in the SDK, `retryAfterMs` in Swift and Kotlin | Abuse protection per address, device and account across a cluster (#192) |
+| 2026-12-21 | §5, §7.3: roles per space kind (`[spaces.<kind>] roles = { name = id }`, ids from 4; `write_roles` by name or id) and a create/update/delete table per collection and field group (`access`, `access.groups`; `read` is visibility; a create of a record that is there is an update; no `delete` list with `edit_restores`); the server checks plain changes in readable spaces (refused: "Couldn't sync", `forbidden`); in private spaces devices check every op of others' sealed changes by one role held since its epoch, and their own before sealing (by the log's role); a role change that takes a right away rotates; the admin API, the membership feed, private logs and the C ABI take a kind's declared roles; the default access policy and file uploads leave roles to `write_roles` in readable spaces too; rule cases as data (`crates/schema/conformance/rules.toml`) | Rules per role and collection, enforced on server and devices (#166, part 1) |
+| 2026-12-21 | §8.3: issuer adapters: `audience_claim`, `claim_values`, `roles_claim` (`Principal::roles`), OpenID Connect discovery and Google's X.509 key map as key sources, one key source per tenant entry; tested `examples/auth/` entries for Auth0, Clerk, Keycloak, Firebase, Supabase, Cognito and own JWTs against mock issuers | Apps bring any OIDC or JWT issuer (#191) |
+| 2026-12-21 | §5.2: schema evolution: `teisync_schema::evolution::check` and `teisync schema check <old> <new>` (a `teisync` binary in `crates/codegen`) report each change between two schema versions as compatible, needing care or breaking, with the rollout order; exit 1 on a breaking change | Apps evolve while old versions stay installed: CI catches what old apps or stored data can't live with (#162, part 1) |
+| 2026-12-21 | §5, §5.2: a field's `aliases` (old names, accepted on the way in by the server's JSON ops, device writes and imports; a device renames the column on open) and `deprecated`; `Collection::field_named`; codegen adds deprecated properties and ops under each alias and marks a deprecated field's ops; the checker reports a rename with the old name as an alias as needing care (backends that read the old name take the new one first), not breaking. Devices also add a new field's column before creating the indexes that name it | Renames without breaking backends, device tables or generated code (#162, part 2) |
+| 2026-12-21 | §5.2: docs/schema-evolution.md, a worked migration: a field added for a type change, a rename through an alias, a deprecation, a backfill through the admin API (server mutations, #167, aren't built yet), retiring, and the rollout; golden checker cases follow its schemas | The example migration #162 asks for (#162, part 3) |
+| 2026-12-21 | §8.3: API keys for server devices (`/v1/admin/api-keys`: create, list, rotate with grace, revoke; `tsk_` keys, SHA-256 at rest, bound to a tenant, account and device, optionally read-only), `Principal::read_only` enforced on sync frames and HTTP routes (read routes opt in), a `Reauthenticate` account signal, `teisync_api_key_auth_total{result}`; `api_keys` table on all three backends | Servers sign in without a person's token (#191) |
+| 2026-12-21 | §5: CEL-syntax expressions on access tables (`create_if`, `update_if`, `delete_if`; groups' `create_if`, `update_if`) over one op (`op`, `role`, `record`, `new`, `changed`), compiled to a versioned bytecode (v1) with one bounded interpreter for the server and devices; no new dependency | Rules a role list can't say, the same on both sides (#166, part 2) |
+| 2026-12-21 | §8.3, §11.1: support access by token exchange (RFC 8693): requests from the app's backend, the user's approval on a device (`/v1/support/requests`; SDK `support_requests`, `approve_support`, `deny_support`, `revoke_support`; C ABI 320 to 323 with Swift and Kotlin wrappers), `POST /v1/admin/support/token` issuing opaque, read-only by default, revocable `tss_` tokens; `Principal::credential`, and HTTP routes take support access only where they opt in (records, files); `support_requests` on all three backends; `teisync_support_auth_total{result}` | Support helps a user only with their consent, visibly and revocably (#191) |
+| 2026-12-22 | §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}` | Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330) |
+| 2026-12-22 | §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` (the deprecated `teisync-signature` keeps one, the current secret's); generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false` | A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197) |
+| 2026-12-22 | §6.3.2, §8.1: record authors (G1): `created_by` and `updated_by` derived from the stamps' devices, with no change to the change set, `RecordMsg` or the merge; readable and server spaces bind each device to its account per space when they first log its change (`space_authors`, all three backends) and refuse another account's change under a device id bound to someone else in the tenant, an erased account's or the server's; `GET /v1/spaces/{space}/authors`; private spaces name the certifying identity from the key log; on rows (C ABI `Row` fields 7 and 8), the read API and both exports | "Who changed what", audit trails and leaving with one's own records (#156) |
+| 2026-12-22 | §8.1: leaving a space with one's records (`Client::leave_with`, C ABI method 330, Swift `leaveWith`, Kotlin `leaveWith`): the records this account created move to another space in chunks of 200 (creates with the same ids and merged values, `Move` tombstones naming the target), others' records, kv entries and series stay; copies first, tombstones only once the server took them; idempotent; a private space is left once the server has every move and refused none; files stay held by the source. A device operation, no wire op | A member leaving with their own records (#156) |
+| 2026-12-22 | §8.5: feed filter `spaces`; dead letters redelivered by position (`redeliver {"events"}`) and discarded (`POST /v1/admin/events/{feed}/discard`); replay from a cursor (`POST /v1/admin/events/{feed}/replay`: after, until, since_ms, limit; capped at the feed's free room); storage `outbox_redo`, `outbox_discard` | Per-endpoint filters, replay and a dead-letter API (#197) |
+| 2026-12-22 | §8.5: CloudEvents one event per post: `format = "cloudevents_structured"` (`application/cloudevents+json`) and `"cloudevents_binary"` (`ce-*` headers, the teisync event as the body) | Receivers that don't take CloudEvents batches (#197) |
+| 2026-12-22 | §8.5, §8.1: tenant isolation checked end to end (`server/bin/tests/tenancy.rs`: every client and admin route across two tenants, with every credential kind and colliding ids); a feed's `spaces` filter needs its `tenant`; `/v1/auth/refresh` and `/v1/auth/logout` charge only the address's rate, not the tenant named in an unchecked token | Multi-tenancy (#198, part 1) |
+| 2026-12-22 | §8.1, §8.5: admin tokens scoped to one tenant (`[[admin.tenant]]`): every admin route checks the tenant it names, routes that may leave the tenant out mean the token's, event feeds and their events only of that tenant, support exchange and the membership feed only for it; the admin API is on with tenant tokens alone | Multi-tenancy (#198, per-tenant admin token) |
+| 2026-12-22 | §8.1: a residency label per tenant (`[[tenants]] residency`) and a server `region` (a tenant labelled for another region refuses the start); `GET /v1/admin/tenants`; the label in exports (the JSON-lines `space` line, the zip's `export.json`) and in `teisync_tenants{residency}`; placement stays the operator's (a deployment per region); one schema per server, documented in operations (a schema per tenant is #343) | Multi-tenancy (#198, data residency) |
+| 2026-12-22 | §14.2 B6: per-tenant push credentials: `[[notify.tenant]]` (`id`, a configured tenant listed once; optional `apns`, `fcm`, `webpush`, `relay` tables shaped like the server's, and `placeholder`); for each platform the tenant's own adapter when it gives one, else the server's, then the tenant's relay, else the server's; checked at start; metrics labels stay the kind of sender, never the tenant; polling and retries stay server-wide | Multi-tenancy (#198, per-tenant push credentials) |
+| 2026-12-22 | §14.2 B7: the sync inspector: `GET /v1/admin/inspect` (an account's devices, connections on every node, spaces with head against each device's position, recent refusals, push results, limits, timers, API keys and support requests, and a checklist per device naming the cause) and a static page at `/v1/admin/inspector`; per-node memory merged over the bus; redacted by the classes of the security model §6.9 | Operators debugging "my phone doesn't sync" without private values (#194) |
+| 2026-12-22 | §5, §7.3: the rules policy of private spaces (#166 part 3): `KeyPayload::Policy` (new wire tag 6, admin-signed, per epoch: collections blinded under the epoch with the roles that may write them, a policy `version` and the minimum rules version `min_rules`), storage key kind 6, `key_event_last` and `KeyBatch::policy_after` (all three backends); the server refuses a sealed change whose header collection the epoch's policy keeps from the author's role, and holds back sealed changes from a session older than `min_rules` (`upgrade_required`, retryable); devices take a policy only from an admin, never lower, refuse to seal or open below `min_rules` (`PrivateState::NeedsUpdate`, client proto value 7) and refuse a header whose collection isn't the first op's; admins' devices sign policies on their own, and with their own rotations; schema `min_rules` per space kind. A non-admin's rotation leaves the new epoch on `write_roles` at the server until an admin's device signs its policy | The server enforces what it can see of the rules in private spaces, and the rules can't be downgraded (#166) |
+| 2026-12-22 | §5, §9: upload policies per blob field (#176 part 1): `max_bytes` and `types`, checked on the device (`attach_field`, `Error::File`) and by the files API (`field`, `media_type` and `forms` on upload requests, `field` and `media_type` on commits; `413`/`415`); upload URLs bind size and `Content-Type` (S3 POST policies for devices that send forms, `[files] upload = "put"` and R2 endpoints get PUTs; the `fs` store's signed `t`); the commit checks stored bytes and deletes those no field could take; requests without a known field get the schema's loosest policy; `_ts_blob.field`, `_ts_blob.media_type`; C ABI `AttachRequest`/`AttachPathRequest` `collection` (6) and `field` (7) | Direct uploads need size and type limits enforced by the store, not only the app |
+| 2026-12-22 | §8.1: the HTTP API (admin and device routes) is described in OpenAPI 3.1, generated from the handlers (`docs/openapi.json`, `teisync-server openapi`); tests fail when a route has no description, when the committed file is stale, or when a running server answers outside it | Backends in any language call the admin API (#196) |
+| 2026-12-22 | §8.1: clients for the HTTP API are generated from `docs/openapi.json` in CI with pinned generators (TypeScript: `openapi-typescript` and `openapi-fetch`; Python: `openapi-python-client`), smoke-tested against a running server and uploaded as artefacts, not committed (`clients/`). Connect/gRPC from `teisync.admin.v1` protos is deferred: JSON over HTTP reaches every language and the description gives generators the shapes; revisit when a backend needs a server stream or gRPC interop | Generated clients for backends, without a second API surface to keep equal (#196) |
+| 2026-12-22 | §5, §9: retention per blob field (#176 part 2): `retain` (`s`/`m`/`h`/`d`); the commit stores the hold's expiry (`blobs.expires_ms`: SQLite 0038, Postgres 0038, MySQL 0034; `SyncStore::blob_attach` takes it, `blob_expire`, `BlobHolder::expires_ms`) and schedules collection then (a later upload expiry wins); a commit takes back an expired hold; expired holds read `410` and are collected (`file.removed`); downloads answer `expires_at_ms` and devices drop cached copies then (`_ts_blob_expiry`); records keep their reference | Chat media keeps for a year, stories for 24 h |
+| 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
+| 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
+| 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
+| 2026-12-23 | §5, §8b: history, undo and Trash on devices (#172): `history_days` on table collections (0 to 3650; `collection_history_changed` is compatible), `_ts_history` with each change's diff of a record as the device saw it (pruned by age and to 100 per record), `history`, `undo` as compensating changes (registers while unchanged since, set elements and map keys one by one, counters by the opposite add; creates, deletes and restores flipped), `trash` with each record's expiry, and `restore` refusing a record past `retention_days` (`not_found`) in every space; C ABI 380 to 382, Swift and Kotlin | Per-record history, undo and Trash that work in private spaces, where the server can't help (Teiride G16, Tithipatra) |

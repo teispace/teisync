@@ -31,6 +31,12 @@ fields = { body = { tag = 1, type = "text" } }
 [collections.prefs]
 id = 3
 kind = "kv"
+[collections.person]
+id = 4
+[collections.person.fields]
+nick = { tag = 1, type = "text", class = "c2" }
+birth = { tag = 2, type = "text", class = "c3" }
+code = { tag = 3, type = "text", class = "c4" }
 "#;
 const NOW: u64 = 1_765_000_000_000;
 
@@ -87,7 +93,16 @@ impl World {
 
     async fn space(&self, mode: SpaceMode, kind: &str, members: Vec<Member>) -> SpaceId {
         let id = SpaceId::new_v7(NOW);
-        let ns = NewSpace { id, kind: kind.into(), mode, parent: None, created_ms: 1, members };
+        let ns = NewSpace {
+            account: None,
+            capped: false,
+            id,
+            kind: kind.into(),
+            mode,
+            parent: None,
+            created_ms: 1,
+            members,
+        };
         self.server.store().create_space(self.tenant, ns).await.unwrap();
         id
     }
@@ -124,6 +139,30 @@ fn pushed(changes: Vec<teisync_merge::ChangeSet>) -> Vec<Envelope> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sensitive_fields_stay_out_of_events() {
+    let w = World::new(Config::default()).await;
+    let alice = AccountId::new_random();
+    w.feeds(&[("values", spec(|s| s.values = vec!["*".into()])), ("bare", spec(|_| {}))]).await;
+    let member = Member { account: alice, role: ROLE_ADMIN, state: MemberState::Active };
+    let space = w.space(SpaceMode::Readable, "team", vec![member]).await;
+    let mut dev = w.device();
+    let session = w.hello(alice, &dev).await;
+    dev.write(space, |x| {
+        x.create("person", [("nick", "Sita".into()), ("birth", "1990-04-01".into()), ("code", "PIN-4821".into())])
+    })
+    .unwrap();
+    w.server.push(&session, space, pushed(dev.pending(space, 10).unwrap())).await.unwrap();
+
+    let events = w.events_of("values").await;
+    assert_eq!(events[0]["fields"], serde_json::json!({ "nick": "Sita" }));
+    assert_eq!(events[0]["fields_withheld"], serde_json::json!(["birth", "code"]));
+    let text = serde_json::to_string(&events).unwrap();
+    // Ids are random hex, so look for whole values, which no id can contain.
+    assert!(!text.contains("1990-04-01") && !text.contains("PIN-4821"), "{text}");
+    assert_eq!(w.events_of("bare").await[0].get("fields_withheld"), None, "no values asked for, none withheld");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readable_changes_emit_record_events_with_the_values_feeds_ask_for() {
     let w = World::new(Config::default()).await;
     let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
@@ -141,6 +180,16 @@ async fn readable_changes_emit_record_events_with_the_values_feeds_ask_for() {
         Member { account: bob, role: ROLE_READER, state: MemberState::Active },
     ];
     let space = w.space(SpaceMode::Readable, "team", members).await;
+    let tenant = Some(w.tenant.to_string());
+    // A feed stored before a feed of spaces had to name their tenant: it could match another tenant's space with
+    // the same id, so it takes no event about a space at all.
+    let stale = serde_json::to_string(&spec(|s| s.spaces = vec![space.to_string()])).unwrap();
+    w.server.store().feed_put(&FeedId("stale".into()), &stale, 1).await.unwrap();
+    w.feeds(&[
+        ("this-space", spec(|s| (s.spaces, s.tenant) = (vec![space.to_string()], tenant.clone()))),
+        ("another-space", spec(|s| (s.spaces, s.tenant) = (vec![SpaceId::new_v7(NOW).to_string()], tenant.clone()))),
+    ])
+    .await;
     let mut dev = w.device();
     let session = w.hello(alice, &dev).await;
 
@@ -193,6 +242,9 @@ async fn readable_changes_emit_record_events_with_the_values_feeds_ask_for() {
     assert_eq!(kinds(&w.events_of("prefs").await), vec!["entry.changed"]);
     assert_eq!(w.events_of("chats").await, Vec::<Json>::new());
     assert_eq!(w.events_of("elsewhere").await, Vec::<Json>::new());
+    assert_eq!(w.events_of("this-space").await, all, "a feed of one space takes its events");
+    assert_eq!(w.events_of("another-space").await, Vec::<Json>::new());
+    assert_eq!(w.events_of("stale").await, Vec::<Json>::new(), "spaces without a tenant take nothing");
 
     // A refused change and a retried one emit nothing; values too large for an event are left out.
     let mut reader = w.device();
@@ -270,12 +322,17 @@ async fn private_spaces_devices_and_personal_spaces_emit_metadata() {
         assert!(last.get(absent).is_none(), "{absent}");
     }
 
-    // Removing the device: one event.
-    assert!(w.server.revoke_device(w.tenant, alice, dev.device_id()).await.unwrap());
+    // Removing the device (the app's backend did): one event, naming the device and the admin.
+    let admin = teisync_server_core::Actor::admin();
+    assert!(w.server.revoke_device_as(w.tenant, alice, dev.device_id(), admin).await.unwrap());
     w.server.revoke_device(w.tenant, alice, dev.device_id()).await.unwrap();
     let ev = w.events_of("all").await;
     assert_eq!(kinds(&ev).iter().filter(|k| k.starts_with("device.")).count(), 2);
-    assert_eq!(ev.last().unwrap()["kind"], "device.revoked");
+    let last = ev.last().unwrap();
+    assert_eq!(last["kind"], "device.revoked");
+    assert_eq!(last["device"], dev.device_id().to_string().as_str());
+    assert_eq!(last["account"], alice.to_string().as_str());
+    assert_eq!(last["source"], "admin", "{last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -360,6 +417,12 @@ fn feed_definitions_are_checked() {
     assert!(FeedSpec { kind: Pull, url: Some("https://x".into()), ..FeedSpec::default() }.validate().is_err());
     assert!(FeedSpec { kind: Pull, tenant: Some("nope".into()), ..FeedSpec::default() }.validate().is_err());
     assert!(FeedSpec { kind: Pull, kinds: vec![String::new()], ..FeedSpec::default() }.validate().is_err());
+    assert!(FeedSpec { kind: Pull, spaces: vec!["not-a-space".into()], ..FeedSpec::default() }.validate().is_err());
+    let one = FeedSpec { kind: Pull, spaces: vec![SpaceId::new_v7(NOW).to_string()], ..FeedSpec::default() };
+    assert!(one.validate().is_err(), "space ids are per tenant: a feed of spaces names its tenant");
+    assert!(one.validate_as_stored().is_ok(), "one stored before can still rotate its secret");
+    let tenant = Some(TenantId::new_random().to_string());
+    assert!(FeedSpec { tenant, ..one }.validate().is_ok());
     assert!(teisync_server_core::events::valid_feed_name("search-index_1.v2"));
     for bad in ["", "has space", "slash/", &"x".repeat(65)] {
         assert!(!teisync_server_core::events::valid_feed_name(bad), "{bad}");

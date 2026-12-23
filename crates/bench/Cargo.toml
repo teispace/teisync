@@ -1,6 +1,6 @@
 [package]
 name = "teisync-bench"
-description = "Criterion benchmarks for teisync: the device store, merge, the frame codec, the server core on SQLite, file sealing and series."
+description = "Criterion benchmarks for teisync (the device store, merge, the frame codec, the server core on SQLite, file sealing and series) and the design budgets' CI gate."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,9 +9,17 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# The `budgets` binary: results as JSON, budgets as TOML, sizes compressed with deflate, the SDK it times.
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+teisync.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-schema.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+toml.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
@@ -26,6 +34,10 @@ teisync-wire.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [lib]
+bench = false
+
+[[bin]]
+name = "budgets"
 bench = false
 
 [[bench]]

@@ -1,0 +1,3 @@
+# openapi-python-client's settings for the generated package.
+project_name_override: teisync-client
+package_name_override: teisync_client

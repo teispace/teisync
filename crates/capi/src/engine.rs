@@ -15,6 +15,7 @@ use teisync_foundation::ErrorKind;
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::{AbortHandle, JoinError};
+use zeroize::Zeroizing;
 
 use crate::convert::{self, Fail, invalid};
 use crate::methods;
@@ -70,7 +71,9 @@ impl Transport for NoServer {
 impl Engine {
     /// Opens an engine from an encoded `OpenRequest`.
     pub(crate) fn open(req: &[u8]) -> Result<(Self, pb::OpenReply), Fail> {
-        let req = pb::OpenRequest::decode(req).map_err(|e| invalid(format!("OpenRequest: {e}")))?;
+        let mut req = pb::OpenRequest::decode(req).map_err(|e| invalid(format!("OpenRequest: {e}")))?;
+        // Taken first, so the key is zeroed on every way out, early failures too.
+        let store_key = Zeroizing::new(std::mem::take(&mut req.store_key));
         let schema = match req.schema_format() {
             pb::SchemaFormat::Json => Schema::from_json(&req.schema),
             pb::SchemaFormat::Unspecified | pb::SchemaFormat::Toml => Schema::from_toml(&req.schema),
@@ -100,6 +103,9 @@ impl Engine {
         let remote = Arc::new(methods::Remote::new(req.api_url.clone()));
         if !req.account_root.is_empty() {
             config = config.account_root(convert::array(&req.account_root, "account_root")?);
+        }
+        if !store_key.is_empty() {
+            config = config.store_key(convert::array(&store_key, "store_key")?);
         }
         if let Some(files) = req.files {
             let url = if files.url.is_empty() { req.api_url } else { files.url };

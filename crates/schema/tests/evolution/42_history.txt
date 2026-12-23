@@ -1,0 +1,31 @@
+# Record history on devices comes and goes freely: devices keep it from the new schema on.
+=== old
+version = 1
+[collections.note]
+id = 1
+fields = { title = { tag = 1, type = "text" } }
+[collections.task]
+id = 2
+history_days = 90
+fields = { name = { tag = 1, type = "text" } }
+=== new
+version = 2
+[collections.note]
+id = 1
+history_days = 30
+fields = { title = { tag = 1, type = "text" } }
+[collections.task]
+id = 2
+fields = { name = { tag = 1, type = "text" } }
+=== report
+schema 1 -> 2: 0 breaking, 0 needing care, 2 compatible
+
+compatible [collection_history_changed] collection note: history_days 0 -> 30
+  Devices keep record history from the new schema on: turned on, it starts with the changes that follow; a shorter window drops older entries at the next prune; turned off, the entries go.
+
+compatible [collection_history_changed] collection task: history_days 90 -> 0
+  Devices keep record history from the new schema on: turned on, it starts with the changes that follow; a shorter window drops older entries at the next prune; turned off, the entries go.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

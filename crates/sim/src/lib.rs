@@ -29,15 +29,29 @@
 //! - **sync rules:** in the space that syncs by rules, each device holds exactly the tasks its stream selects for its
 //!   account (no more: nothing it may not read, nothing that left; no less), each in the server's state, and its
 //!   position has reached the space's head;
+//! - **visibility** (design §6.3.2): readers with different roles hold exactly the orders they may see, on the board
+//!   and in the shared space (which syncs in full), the ones whose buyer is their account as orders are handed
+//!   between accounts, each cut to the fields their role sees (the board's admin gets the margin, its writer never
+//!   does), with no subscription of their own: every store reads the visibility stream;
 //! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine;
 //! - **revocation:** when the run revokes one of the first account's devices, the account moves to a new box key
 //!   and the private space to a new epoch; every other device opens it, and the revoked device, even fed the
-//!   whole key log, holds no key of that epoch or after.
+//!   whole key log, holds no key of that epoch or after;
+//! - **the history** (`history.rs`): every change set a device committed is recorded, and the converged state of
+//!   every space equals what the merge rules give for its accepted changes, worked out from that history alone (no
+//!   acknowledged write lost, none counted twice, no value nobody wrote); the server's log holds no change a device
+//!   didn't commit; and all through the run each device reads its own writes and never reads older state than it
+//!   read before.
+//!
+//! Besides drops, cuts and restarts, the network partitions groups of devices together for a while, stalls a
+//! connection past the ping timeout (its frames land late, after the device reconnected and sent them again), and
+//! the server crashes right after committing a push, before answering it. Device clocks are skewed both ways and
+//! jump forward and back during the run.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use teisync_client::{Action, Envelope, Event, Incoming, Keyring, Outgoing, PushOutcome, StoreKeyring, SyncEngine};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
@@ -45,7 +59,7 @@ use teisync_crypto::keys::{AccountKeys, DeviceCert, Secret};
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, ChangeId, Clock, CollectionId, RecordId, Seq, SpaceId, TenantId, Value,
 };
-use teisync_merge::Record;
+use teisync_merge::{KvEntry, Record};
 use teisync_schema::Schema;
 use teisync_server_core::{KeyPosted, ROLE_ADMIN, ROLE_WRITER, Server, Session};
 use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
@@ -53,11 +67,16 @@ use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
 use teisync_wire::{ClientCodec, ClientFrame, ServerCodec, decode_frame, encode_frame};
 
+mod history;
+
+use history::History;
+
 /// The app schema the simulated devices use: one of each common merge kind, and a kv collection.
 pub const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
+fts = ["title", "tags"]
 [collections.note.fields]
 title = { tag = 1, type = "text" }
 odo   = { tag = 2, type = "i64", merge = "max" }
@@ -70,10 +89,19 @@ id = 2
 kind = "kv"
 [collections.task]
 id = 3
+fts = ["status", "title"]
 [collections.task.fields]
 owner  = { tag = 1, type = "uuid" }
 status = { tag = 2, type = "text" }
 title  = { tag = 3, type = "text" }
+
+[collections.order]
+id = 4
+visibility = "subject:buyer"
+[collections.order.fields]
+buyer  = { tag = 1, type = "uuid" }
+total  = { tag = 2, type = "i64" }
+margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 
 [spaces.board]
 sync = "rules"
@@ -87,7 +115,11 @@ by = { owner = "account" }
 
 /// The stream every device subscribes to in the space that syncs by rules.
 const STREAM: &str = "my_open";
+const NOTE: CollectionId = CollectionId(1);
 const TASK: CollectionId = CollectionId(3);
+/// The visibility stream every device subscribes to: the board's orders it may see.
+const VISIBLE: &str = "@visible/order";
+const ORDER: CollectionId = CollectionId(4);
 
 /// Marks plaintext written into the private space; the server must never hold it.
 const SECRET: &str = "SECRET-";
@@ -128,6 +160,20 @@ pub struct Config {
     pub revoke: bool,
     /// Changes the server takes per push (small: devices' batches are cut and the rest come again later).
     pub max_push_changes: usize,
+    /// Chance per step that a group of devices is cut off together (a partition).
+    pub partition: f64,
+    /// Longest partition in ms.
+    pub partition_ms: u64,
+    /// Chance per step that a connection stalls (every frame on it waits) for up to [`Config::stall_ms`].
+    pub stall: f64,
+    /// Longest stall in ms: beyond the ping timeout, so the device gives up on the connection.
+    pub stall_ms: u64,
+    /// Largest skew of a device's clock from the server's, either way, in ms.
+    pub skew_ms: u64,
+    /// Chance per step that a device's clock jumps (up to 30 s forward or back).
+    pub clock_jump: f64,
+    /// Chance that the server crashes right after committing a push, before it answers.
+    pub crash_after_commit: f64,
 }
 
 impl Config {
@@ -151,8 +197,30 @@ impl Config {
             poke: r.unit() * 0.5,
             revoke: false,
             max_push_changes: [2, 7, 1000][r.below(3) as usize],
+            partition: 0.0,
+            partition_ms: 0,
+            stall: 0.0,
+            stall_ms: 0,
+            skew_ms: 0,
+            clock_jump: 0.0,
+            crash_after_commit: 0.0,
         }
         .with_revoke(&mut r)
+        .with_faults(seed)
+    }
+
+    /// Partitions, stalls, clock skew and jumps, and crashes after a commit (#206), drawn from their own stream so
+    /// the knobs above stay what they were for every seed.
+    fn with_faults(mut self, seed: u64) -> Self {
+        let mut r = Rng::new(seed ^ 0xfa17_5eed_0206_0001);
+        self.partition = if r.chance(0.6) { r.unit() * 0.004 } else { 0.0 };
+        self.partition_ms = 5_000 + r.below(175_000);
+        self.stall = if r.chance(0.6) { r.unit() * 0.006 } else { 0.0 };
+        self.stall_ms = 5_000 + r.below(55_000);
+        self.skew_ms = if r.chance(0.5) { r.below(120_000) } else { 0 };
+        self.clock_jump = if r.chance(0.4) { r.unit() * 0.004 } else { 0.0 };
+        self.crash_after_commit = if r.chance(0.4) { r.unit() * 0.02 } else { 0.0 };
+        self
     }
 
     fn with_revoke(mut self, r: &mut Rng) -> Self {
@@ -173,6 +241,8 @@ pub struct Report {
     pub board_writes: u64,
     /// Board tasks the devices held at the end (each held only what its stream selects).
     pub board_held: u64,
+    /// Board orders the devices held at the end (each only those it may see, cut to its role's fields).
+    pub orders_held: u64,
     /// Changes in the server's logs at the end.
     pub logged: u64,
     /// Frames sent either way.
@@ -189,6 +259,16 @@ pub struct Report {
     pub settle_ms: u64,
     /// Devices revoked (and the private space rekeyed).
     pub revoked: u64,
+    /// Partitions (groups of devices cut off together).
+    pub partitions: u64,
+    /// Connections stalled.
+    pub stalls: u64,
+    /// Device clock jumps.
+    pub clock_jumps: u64,
+    /// Server crashes right after committing a push, before answering it.
+    pub crashes_after_commit: u64,
+    /// Device reads the history checked (a record or kv entry, each time a device's state was read).
+    pub reads: u64,
 }
 
 /// A failed run: what broke, and the last things that happened.
@@ -251,12 +331,13 @@ impl Rng {
 #[derive(Clone, Debug)]
 struct VClock {
     now: Arc<AtomicU64>,
-    skew_ms: i64,
+    /// The device's skew, which may jump during the run (shared with its [`Device`]).
+    skew_ms: Arc<AtomicI64>,
 }
 
 impl Clock for VClock {
     fn now_ms(&self) -> u64 {
-        self.now.load(Ordering::Relaxed).saturating_add_signed(self.skew_ms)
+        self.now.load(Ordering::Relaxed).saturating_add_signed(self.skew_ms.load(Ordering::Relaxed))
     }
 }
 
@@ -272,6 +353,14 @@ impl Pipe {
         let at = at.max(self.last);
         self.last = at;
         self.frames.push_back((at, bytes));
+    }
+
+    /// Nothing on the pipe arrives before `until`, and the frames keep their order.
+    fn stall(&mut self, until: u64) {
+        for f in &mut self.frames {
+            f.0 = f.0.max(until);
+        }
+        self.last = self.last.max(until);
     }
 }
 
@@ -295,7 +384,7 @@ struct Conn {
 struct Device {
     account: usize,
     path: PathBuf,
-    skew_ms: i64,
+    skew_ms: Arc<AtomicI64>,
     store: Store,
     engine: SyncEngine,
     codec: ClientCodec,
@@ -349,6 +438,12 @@ pub struct Sim {
     trace: VecDeque<String>,
     report: Report,
     healing: bool,
+    /// Draws for partitions, stalls, clock jumps and crashes after a commit: a stream of their own, so the rest of
+    /// a seed's schedule stays what it was until the first of them.
+    faults: Rng,
+    /// The devices a partition cut off, and when it heals.
+    partition: Option<(u64, Vec<usize>)>,
+    history: History,
 }
 
 type R<T> = Result<T, String>;
@@ -379,6 +474,7 @@ impl Sim {
         let db = dir.join("server.db");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(err("runtime"))?;
         let schema = Arc::new(Schema::from_toml(SCHEMA).map_err(err("schema"))?);
+        let schema_for_history = schema.clone();
         // Ids the run makes come from the seed too, so spaces sort the same way every time.
         let mut ids = Rng::new(cfg.seed ^ 0x1d5);
         let mut id16 = || {
@@ -416,6 +512,9 @@ impl Sim {
             trace: VecDeque::new(),
             report: Report::default(),
             healing: false,
+            faults: Rng::new(cfg.seed ^ 0xfa17_0206_0000_0002),
+            partition: None,
+            history: History::new(schema_for_history, cfg.devices),
             cfg,
         };
         sim.start_server()?;
@@ -437,8 +536,10 @@ impl Sim {
             if i + 1 == sim.cfg.devices {
                 skew_ms += sim.cfg.clock_ahead_ms as i64;
             }
+            let wide = sim.cfg.skew_ms;
+            skew_ms += sim.faults.below(2 * wide + 1) as i64 - wide as i64;
             let path = sim.dir.join(format!("device-{i}.db"));
-            let dev = sim.open_device(account, path, skew_ms, None)?;
+            let dev = sim.open_device(account, path, Arc::new(AtomicI64::new(skew_ms)), None)?;
             sim.devs.push(dev);
         }
         // Register every device and publish the accounts' cards (the control plane: POST /v1/devices).
@@ -466,6 +567,8 @@ impl Sim {
         {
             let server = self.server.as_ref().ok_or("no server")?;
             let ns = NewSpace {
+                account: None,
+                capped: false,
                 id: shared,
                 kind: "shared".into(),
                 mode: SpaceMode::Readable,
@@ -475,15 +578,23 @@ impl Sim {
             };
             self.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create space"))?;
             let ns = NewSpace {
+                account: None,
+                capped: false,
                 id: self.board,
                 kind: "board".into(),
                 mode: SpaceMode::Readable,
                 parent: None,
                 created_ms: 1,
+                // Readers with different visibility: the first account administers the board, the other writes.
                 members: self
                     .accounts
                     .iter()
-                    .map(|(a, _)| Member { account: *a, role: ROLE_WRITER, state: MemberState::Active })
+                    .enumerate()
+                    .map(|(n, (a, _))| Member {
+                        account: *a,
+                        role: if n == 0 { ROLE_ADMIN } else { ROLE_WRITER },
+                        state: MemberState::Active,
+                    })
                     .collect(),
             };
             self.rt.block_on(server.store().create_space(tenant, ns)).map_err(err("create board"))?;
@@ -491,6 +602,8 @@ impl Sim {
             for (a, _) in &self.accounts {
                 let id = SpaceId::personal(tenant, *a);
                 let ns = NewSpace {
+                    account: None,
+                    capped: false,
                     id,
                     kind: "personal".into(),
                     mode: SpaceMode::Readable,
@@ -526,7 +639,7 @@ impl Sim {
     fn start_server(&mut self) -> R<()> {
         let store = self.rt.block_on(SqliteStore::open(&self.db)).map_err(err("open server db"))?;
         self.rt.block_on(store.migrate()).map_err(err("migrate"))?;
-        let clock = VClock { now: self.clock.clone(), skew_ms: 0 };
+        let clock = VClock { now: self.clock.clone(), skew_ms: Arc::new(AtomicI64::new(0)) };
         let config = teisync_server_core::Config {
             pull_rows: self.cfg.pull_rows,
             max_push_changes: self.cfg.max_push_changes,
@@ -539,14 +652,18 @@ impl Sim {
         Ok(())
     }
 
-    fn open_device(&self, account: usize, path: PathBuf, skew_ms: i64, seed: Option<u64>) -> R<Device> {
-        let clock = VClock { now: self.clock.clone(), skew_ms };
+    fn open_device(&self, account: usize, path: PathBuf, skew_ms: Arc<AtomicI64>, seed: Option<u64>) -> R<Device> {
+        let clock = VClock { now: self.clock.clone(), skew_ms: skew_ms.clone() };
         let mut store = Store::open(&path, self.schema.clone(), Arc::new(clock)).map_err(err("open device db"))?;
         let ring = Arc::new(StoreKeyring::open(&mut store, self.accounts[account].1.clone()).map_err(err("keyring"))?);
         let jitter = seed.unwrap_or_else(|| self.cfg.seed.wrapping_mul(31).wrapping_add(account as u64 + 1)) | 1;
         let engine = SyncEngine::new(jitter).with_keyring(ring.clone());
         // Every device reads its account's open tasks (the same subscription again after a restart).
         store.subscribe(STREAM, &BTreeMap::new()).map_err(err("subscribe"))?;
+        // The visibility stream needs no subscribing: every store reads it from the start.
+        if !store.subscriptions().map_err(err("subscriptions"))?.iter().any(|s| s.stream == VISIBLE) {
+            return Err(format!("a store opened without {VISIBLE}"));
+        }
         let id = store.device_id();
         Ok(Device {
             account,
@@ -838,6 +955,7 @@ impl Sim {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)] // one frame's way through the server, the bus and the faults on it
     fn deliver_up(&mut self, id: u64, bytes: &[u8]) -> R<()> {
         if self.server.is_none() {
             return Ok(());
@@ -875,7 +993,7 @@ impl Sim {
                 }
             }
             ClientFrame::Msg(Outgoing::Subscribe { id: sub, stream, params, positions, .. })
-                if self.schema.streams.contains_key(&stream) =>
+                if self.schema.streams.contains_key(&stream) || self.schema.visible(&stream).is_some() =>
             {
                 // A sync-rule subscription, answered and followed as the gateway does.
                 let Some(session) = c.session.clone() else { return Ok(()) };
@@ -906,6 +1024,17 @@ impl Sim {
         };
         let gone = c.server_gone;
         let dev = c.dev;
+        // The server crashes right after its commit, before the answer leaves: the push is in the log, and the
+        // device, which never heard back, sends it again to a server that restarted.
+        if !gone
+            && !self.healing
+            && pushed.as_ref().is_some_and(|p| !p.accepted.is_empty())
+            && self.faults.chance(self.cfg.crash_after_commit)
+        {
+            self.report.crashes_after_commit += 1;
+            self.log(format!("server crashed right after committing dev{dev}'s push on conn {id}"));
+            return self.crash_server();
+        }
         if gone {
             self.log(format!("dev{dev} late frame on dead conn {id} reached the server"));
         } else {
@@ -991,6 +1120,13 @@ impl Sim {
                 && self.devs[i].conn.is_none()
             {
                 self.devs[i].reconnect_at = None;
+                self.event(i, Event::Tick)?;
+            } else if self.devs[i].conn.is_none()
+                && self.devs[i].reconnect_at.is_none()
+                && self.devs[i].engine.next_tick_ms().is_some_and(|at| at <= self.devs[i].store_now(&self.clock))
+            {
+                // As the SDK's driver does, the host also wakes at the engine's own deadline in the device's clock:
+                // a tick at the reconnect deadline that a clock jump made early is not the last one.
                 self.event(i, Event::Tick)?;
             }
         }
@@ -1124,6 +1260,10 @@ impl Sim {
         if space == self.board {
             return self.write_task(i);
         }
+        // Orders in the shared space, which syncs in full: they still reach only their buyers.
+        if space == self.shared && self.rng.chance(0.2) {
+            return self.write_order(i, space);
+        }
         let n = 1 + self.rng.below(3);
         let mut ops = Vec::new();
         for _ in 0..n {
@@ -1170,6 +1310,7 @@ impl Sim {
             d.committed.insert(c);
             self.report.writes += 1;
             self.report.private_writes += u64::from(secret);
+            self.committed(i, space, c)?;
             self.event(i, Event::LocalWrite(space))?;
         }
         Ok(())
@@ -1178,6 +1319,9 @@ impl Sim {
     /// One random transaction on the board's tasks: tasks are created, opened and closed, handed between the two
     /// accounts, deleted and restored, so they move in and out of each account's bucket.
     fn write_task(&mut self, i: usize) -> R<()> {
+        if self.rng.chance(0.4) {
+            return self.write_order(i, self.board);
+        }
         let board = self.board;
         let n = 1 + self.rng.below(2);
         let ops: Vec<u64> = (0..n).map(|_| self.rng.next_u64()).collect();
@@ -1210,7 +1354,140 @@ impl Sim {
             d.committed.insert(c);
             self.report.writes += 1;
             self.report.board_writes += 1;
+            self.committed(i, board, c)?;
             self.event(i, Event::LocalWrite(board))?;
+        }
+        Ok(())
+    }
+
+    /// One random transaction on the orders of `board` (the board, or the shared space): created for either
+    /// account, handed between them, their margin (admins only) changed, deleted and restored, so they move between
+    /// the accounts' visibility buckets.
+    fn write_order(&mut self, i: usize, board: SpaceId) -> R<()> {
+        let r = self.rng.next_u64();
+        let buyers: Vec<AccountId> = self.accounts.iter().map(|(a, _)| *a).collect();
+        let d = &mut self.devs[i];
+        let ((), change) = d
+            .store
+            .write(board, |w| {
+                let rec = RecordId::derived(board, ORDER, &[(r % 6) as u8]);
+                let buyer = Value::Uuid(*buyers[((r >> 8) % 2) as usize].as_bytes());
+                let n = ((r >> 12) % 1000) as i64;
+                match (r >> 4) % 5 {
+                    0 => w.create_with_id(
+                        "order",
+                        rec,
+                        [("buyer", buyer), ("total", n.into()), ("margin", (n / 4).into())],
+                    ),
+                    1 => w.set("order", rec, "buyer", buyer),
+                    2 => w.set("order", rec, "margin", n),
+                    3 => w.delete("order", rec),
+                    _ => w.restore("order", rec),
+                }
+            })
+            .map_err(err("order write"))?;
+        if let Some(c) = change {
+            d.committed.insert(c);
+            self.report.writes += 1;
+            self.report.board_writes += u64::from(board == self.board);
+            self.committed(i, board, c)?;
+            self.event(i, Event::LocalWrite(board))?;
+        }
+        Ok(())
+    }
+
+    /// Records change `c` that device `i` just committed in `space`, as its outbox holds it, and checks the device
+    /// reads it back.
+    fn committed(&mut self, i: usize, space: SpaceId, c: ChangeId) -> R<()> {
+        let rows = self.devs[i]
+            .store
+            .query("SELECT body FROM _ts_outbox WHERE change_id = ?1", &[Value::Bytes(c.as_bytes().to_vec())])
+            .map_err(err("outbox"))?;
+        let Some(Value::Bytes(body)) = rows.first().and_then(|r| r.first()) else {
+            return Err(format!("dev{i}: change {c} isn't in the outbox right after its commit"));
+        };
+        let cs: teisync_merge::ChangeSet = postcard::from_bytes(body).map_err(err("outbox change"))?;
+        if cs.change_id != c || cs.space_id != space {
+            return Err(format!("dev{i}: the outbox holds change {} of space {} for {c}", cs.change_id, cs.space_id));
+        }
+        self.history.committed(i, cs)?;
+        let store = &self.devs[i].store;
+        let records = note_records(store, space)?.into_iter().map(|r| ((r.coll, r.id), r)).collect();
+        let kv = kv_entries(store, space)?.into_iter().map(|(c, k, e)| ((c, k), e)).collect();
+        self.history.reads_own_write(i, c, &[NOTE], &records, &kv)
+    }
+
+    /// Every device reads its state in the spaces it holds in full: never older than what it read before.
+    fn observe(&mut self) -> R<()> {
+        for i in 0..self.devs.len() {
+            // A revoked device stopped syncing and dropped the private space.
+            if Some(i) == self.revocation.device {
+                continue;
+            }
+            for s in self.spaces_of(i) {
+                let store = &self.devs[i].store;
+                let (records, kv) = (note_records(store, s)?, kv_entries(store, s)?);
+                self.history.read(i, s, &records, &kv, &[NOTE])?;
+            }
+        }
+        self.report.reads = self.history.reads;
+        Ok(())
+    }
+
+    /// Partitions, stalls and clock jumps: each drawn per step from the faults' own stream.
+    fn network_faults(&mut self) -> R<()> {
+        let now = self.now();
+        let n = self.devs.len() as u64;
+        match self.partition.take() {
+            Some((until, cut)) if until <= now => {
+                for &i in &cut {
+                    self.devs[i].online = Some(i) != self.revocation.device;
+                }
+                self.log(format!("partition of {cut:?} healed"));
+            }
+            Some(p) => self.partition = Some(p),
+            None if self.faults.chance(self.cfg.partition) => {
+                // A group of devices (at least one) loses the network together: a building, a train, an outage.
+                let mut cut: Vec<usize> = (0..self.devs.len()).filter(|_| self.faults.chance(0.5)).collect();
+                if cut.is_empty() {
+                    cut.push(self.faults.below(n) as usize);
+                }
+                cut.retain(|&i| self.devs[i].online);
+                let until = now + 1_000 + self.faults.below(self.cfg.partition_ms);
+                for &i in &cut {
+                    self.devs[i].online = false;
+                    self.reset(i, "partitioned")?;
+                }
+                self.report.partitions += 1;
+                self.log(format!("partition cuts off {cut:?} for {} ms", until - now));
+                self.partition = Some((until, cut));
+            }
+            None => {}
+        }
+        if self.faults.chance(self.cfg.stall) {
+            let live: Vec<u64> = self.devs.iter().filter_map(|d| d.conn).collect();
+            if !live.is_empty() {
+                let id = live[self.faults.below(live.len() as u64) as usize];
+                let until = now + 1_000 + self.faults.below(self.cfg.stall_ms);
+                if let Some(c) = self.conns.get_mut(&id) {
+                    c.up.stall(until);
+                    c.down.stall(until);
+                    let dev = c.dev;
+                    self.report.stalls += 1;
+                    self.log(format!("dev{dev} conn {id} stalls for {} ms", until - now));
+                }
+            }
+        }
+        if self.faults.chance(self.cfg.clock_jump) {
+            let i = self.faults.below(n) as usize;
+            let jump = self.faults.below(60_001) as i64 - 30_000;
+            // Within four minutes of the server either way (the last device may run further ahead by design).
+            let ahead = if i + 1 == self.devs.len() { self.cfg.clock_ahead_ms as i64 } else { 0 };
+            let skew = &self.devs[i].skew_ms;
+            let to = (skew.load(Ordering::Relaxed) + jump).clamp(-240_000, 240_000 + ahead);
+            skew.store(to, Ordering::Relaxed);
+            self.report.clock_jumps += 1;
+            self.log(format!("dev{i} clock jumps {jump} ms (skew now {to} ms)"));
         }
         Ok(())
     }
@@ -1220,7 +1497,7 @@ impl Sim {
         if let Some(id) = self.devs[i].conn.take() {
             self.drop_conn(id);
         }
-        let (account, path, skew) = (self.devs[i].account, self.devs[i].path.clone(), self.devs[i].skew_ms);
+        let (account, path, skew) = (self.devs[i].account, self.devs[i].path.clone(), self.devs[i].skew_ms.clone());
         let seed = self.rng.next_u64() | 1;
         let mut fresh = self.open_device(account, path, skew, Some(seed))?;
         let old = &mut self.devs[i];
@@ -1282,9 +1559,11 @@ impl Sim {
             if self.rng.chance(self.cfg.restart_server) && self.server.is_some() {
                 self.crash_server()?;
             }
+            self.network_faults()?;
         }
         self.deliver()?;
         self.ticks()?;
+        self.observe()?;
         if self.rng.chance(0.05) || self.healing {
             self.control()?;
         }
@@ -1309,6 +1588,7 @@ impl Sim {
         }
         // Heal: no more faults or writes; every device online; connections renewed (a network change).
         self.healing = true;
+        self.partition = None;
         self.log("healing");
         let healed_at = self.now();
         if self.server.is_none() {
@@ -1394,6 +1674,8 @@ impl Sim {
         // The board: each device holds what its stream selects. (Its position need not reach the head: writes to
         // other buckets never poke it.)
         let tasks = self.server_tasks()?;
+        let orders = self.server_orders(self.board)?;
+        let shared_orders = self.server_orders(self.shared)?;
         for i in 0..self.devs.len() {
             // A revoked device stopped syncing.
             if Some(i) == self.revocation.device {
@@ -1401,6 +1683,11 @@ impl Sim {
             }
             if held_tasks(&self.devs[i].store, self.board)? != self.board_want(&tasks, i)? {
                 return Ok(false);
+            }
+            for (space, orders) in [(self.board, &orders), (self.shared, &shared_orders)] {
+                if held_rows(&self.devs[i].store, space, "c_order")? != self.orders_want(space, orders, i)? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -1414,6 +1701,28 @@ impl Sim {
             let q = d.store.quarantined().map_or(0, |q| q.len());
             let applied: Vec<u64> =
                 self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();
+            let orders = match [self.board, self.shared]
+                .into_iter()
+                .map(|sp| {
+                    let o = self.server_orders(sp)?;
+                    Ok((held_rows(&d.store, sp, "c_order")?, self.orders_want(sp, &o, i)?))
+                })
+                .collect::<R<Vec<_>>>()
+                .map(|v| {
+                    v.into_iter().fold((BTreeMap::new(), BTreeMap::new()), |(mut h, mut w), (a, b)| {
+                        h.extend(a);
+                        w.extend(b);
+                        (h, w)
+                    })
+                }) {
+                Ok((have, want)) => format!(
+                    "orders {} extra, {} missing, {} stale",
+                    have.keys().filter(|k| !want.contains_key(*k)).count(),
+                    want.keys().filter(|k| !have.contains_key(*k)).count(),
+                    want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                ),
+                Err(e) => e,
+            };
             let board = match self
                 .server_tasks()
                 .and_then(|t| Ok((held_tasks(&d.store, self.board)?, self.board_want(&t, i)?)))
@@ -1427,7 +1736,7 @@ impl Sim {
                 Err(e) => e,
             };
             out.push(format!(
-                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, {board}",
+                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, {board}, {orders}",
                 d.engine.status(),
                 d.conn,
                 d.ring.unannounced().len()
@@ -1475,6 +1784,7 @@ impl Sim {
             }
         }
         self.report.logged = logged.len() as u64;
+        self.check_history(&spaces)?;
         for (i, d) in self.devs.iter().enumerate() {
             if let Some(c) = d.acked.iter().find(|c| !logged.contains(c)) {
                 return Err(format!("dev{i}: change {c} was acknowledged but is not in the server's log"));
@@ -1534,6 +1844,8 @@ impl Sim {
             }
         }
         self.report.board_held = held;
+        self.check_orders()?;
+        self.check_search()?;
         // The private space: every device that holds its key agrees.
         if let Some(p) = self.private {
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
@@ -1553,6 +1865,77 @@ impl Sim {
                     Some(_) => {}
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Every device's search indexes hold exactly the live records of their collection, with the text the table
+    /// holds and its search keys (#185): the triggers kept them in step through every write, apply, snapshot,
+    /// eviction and drop.
+    fn check_search(&self) -> R<()> {
+        for (i, d) in self.devs.iter().enumerate() {
+            // What each indexed column holds: text as is, a set's items joined.
+            let items =
+                "(CASE WHEN json_valid(r.tags) THEN (SELECT group_concat(value, ' ') FROM json_each(r.tags)) END)";
+            for (coll, id, cols) in [("note", 1, ["r.title", items]), ("task", 3, ["r.status", "r.title"])] {
+                let sql = format!(
+                    "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0), (SELECT count(*) FROM _ts_fts_{id}), \
+                     (SELECT count(*) FROM c_{coll} r JOIN _ts_fts_{id}_ids x ON x.space = r._space AND x.id = r.id \
+                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {a} AND f.c1 IS {b} \
+                      AND f.kd IS teisync_search_keys('d', {a}, {b}) AND f.kl IS teisync_search_keys('l', {a}, {b}))",
+                    a = cols[0],
+                    b = cols[1]
+                );
+                let row = d.store.query(&sql, &[]).map_err(|e| format!("dev{i}: {e}"))?;
+                let n = |k: usize| row.first().and_then(|r| r.get(k)).cloned().unwrap_or_default();
+                if n(0) != n(1) || n(0) != n(2) {
+                    return Err(format!(
+                        "dev{i}: {coll}'s search index is out of step: {:?} live records, {:?} indexed, {:?} matching",
+                        n(0),
+                        n(1),
+                        n(2)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The history's checks: each space's log holds only changes a device committed, and its converged records and
+    /// kv entries are what the merge rules give for its accepted changes.
+    fn check_history(&self, spaces: &[SpaceId]) -> R<()> {
+        for &s in spaces {
+            let log: Vec<ChangeId> = self.server_log(s)?.into_iter().map(|c| c.change_id).collect();
+            self.history.no_phantom_writes(s, &log)?;
+            let logged: BTreeSet<ChangeId> = log.into_iter().collect();
+            let by_id = |m: BTreeMap<Vec<u8>, Record>| -> BTreeMap<(CollectionId, RecordId), Record> {
+                m.into_values().map(|r| ((r.coll, r.id), r)).collect()
+            };
+            if s == self.board {
+                let mut records = by_id(self.server_tasks()?);
+                records.extend(by_id(self.server_orders(s)?));
+                self.history.check_space(s, &logged, &[TASK, ORDER], &records, None)?;
+                continue;
+            }
+            // Notes and kv entries as a device holds them: a fresh one that read the log in a readable space; in
+            // the private space, which the server can't read, a member device (they all agree, checked above).
+            let reference;
+            let store = if Some(s) == self.private {
+                let Some(i) = (0..self.devs.len()).find(|i| Some(*i) != self.revocation.device) else { continue };
+                &self.devs[i].store
+            } else {
+                reference = self.reference(s)?;
+                &reference
+            };
+            let mut records: BTreeMap<(CollectionId, RecordId), Record> =
+                note_records(store, s)?.into_iter().map(|r| ((r.coll, r.id), r)).collect();
+            let mut colls = vec![NOTE];
+            if s == self.shared {
+                records.extend(by_id(self.server_orders(s)?));
+                colls.push(ORDER);
+            }
+            let kv = kv_entries(store, s)?.into_iter().map(|(c, k, e)| ((c, k), e)).collect();
+            self.history.check_space(s, &logged, &colls, &records, Some(&kv))?;
         }
         Ok(())
     }
@@ -1594,7 +1977,7 @@ impl Sim {
     /// A fresh device that pulls the whole log of a readable space through a session.
     fn reference(&self, space: SpaceId) -> R<Store> {
         let server = self.server.as_ref().ok_or("no server")?;
-        let clock = VClock { now: self.clock.clone(), skew_ms: 0 };
+        let clock = VClock { now: self.clock.clone(), skew_ms: Arc::new(AtomicI64::new(0)) };
         let mut store = Store::open_in_memory(self.schema.clone(), Arc::new(clock)).map_err(err("reference"))?;
         let account = if self.personal[1] == space { self.accounts[1].0 } else { self.accounts[0].0 };
         let hello = Outgoing::Hello { device: store.device_id(), schema: 1, cursors: vec![] };
@@ -1643,6 +2026,75 @@ impl Sim {
             .collect()
     }
 
+    /// Visibility: each device holds exactly the orders its account buys, cut to its role's fields; nothing
+    /// another reader may see reached it.
+    fn check_orders(&mut self) -> R<()> {
+        let mut held = 0;
+        for space in [self.board, self.shared] {
+            let orders = self.server_orders(space)?;
+            for (i, d) in self.devs.iter().enumerate() {
+                if Some(i) == self.revocation.device {
+                    continue;
+                }
+                let want = self.orders_want(space, &orders, i)?;
+                let have = held_rows(&d.store, space, "c_order")?;
+                held += have.len() as u64;
+                if have != want {
+                    return Err(format!(
+                        "dev{i}: the orders of {space} differ from what it may see: {} extra, {} missing, {} stale",
+                        have.keys().filter(|k| !want.contains_key(*k)).count(),
+                        want.keys().filter(|k| !have.contains_key(*k)).count(),
+                        want.iter().filter(|(k, v)| have.get(*k).is_some_and(|h| h != *v)).count()
+                    ));
+                }
+            }
+        }
+        self.report.orders_held = held;
+        Ok(())
+    }
+
+    /// The orders of `space` device `i` may see, as its role and account see them (live ones: a deleted order
+    /// leaves). Every account administers the shared space; on the board only the first does.
+    fn orders_want(
+        &self,
+        space: SpaceId,
+        orders: &BTreeMap<Vec<u8>, Record>,
+        i: usize,
+    ) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let account = self.devs[i].account;
+        let reader = teisync_schema::Reader {
+            role: if account == 0 || space != self.board { ROLE_ADMIN } else { ROLE_WRITER },
+            account: self.accounts[account].0,
+        };
+        let coll = self.schema.by_id(ORDER).ok_or("no order collection")?;
+        let mut out = BTreeMap::new();
+        for (id, r) in orders {
+            if r.is_deleted() || r.created.is_none() {
+                continue;
+            }
+            if let Some(seen) = coll.view(reader, r.clone()) {
+                out.insert(id.clone(), postcard::to_stdvec(&seen).map_err(err("encode"))?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The orders of `space` as the server materialised them.
+    fn server_orders(&self, space: SpaceId) -> R<BTreeMap<Vec<u8>, Record>> {
+        let server = self.server.as_ref().ok_or("no server")?;
+        let page = self
+            .rt
+            .block_on(server.store().snapshot_page(self.tenant, space, ORDER, None, 10_000))
+            .map_err(err("snapshot"))?;
+        page.records
+            .into_iter()
+            .map(|r| {
+                let rec: Record = postcard::from_bytes(&r.body).map_err(err("server order"))?;
+                Ok((rec.id.as_bytes().to_vec(), rec))
+            })
+            .collect()
+    }
+
     /// The board's tasks as the server materialised them.
     fn server_tasks(&self) -> R<BTreeMap<Vec<u8>, Record>> {
         let server = self.server.as_ref().ok_or("no server")?;
@@ -1677,7 +2129,7 @@ impl Sim {
 
 impl Device {
     fn store_now(&self, clock: &Arc<AtomicU64>) -> u64 {
-        clock.load(Ordering::Relaxed).saturating_add_signed(self.skew_ms)
+        clock.load(Ordering::Relaxed).saturating_add_signed(self.skew_ms.load(Ordering::Relaxed))
     }
 }
 
@@ -1729,8 +2181,13 @@ fn records(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
 
 /// The board's tasks a device holds (as merge state by id), deleted ones included.
 fn held_tasks(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
+    held_rows(store, space, "c_task")
+}
+
+/// The records of one table a device holds in a space, by id, each as its merge state.
+fn held_rows(store: &Store, space: SpaceId, table: &str) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
     let sp = Value::Bytes(space.as_bytes().to_vec());
-    let rows = store.query("SELECT id, _meta FROM c_task WHERE _space = ?1", &[sp]).map_err(err("query"))?;
+    let rows = store.query(&format!("SELECT id, _meta FROM {table} WHERE _space = ?1"), &[sp]).map_err(err("query"))?;
     rows.into_iter()
         .map(|r| match (r.first(), r.get(1)) {
             (Some(Value::Bytes(id)), Some(Value::Bytes(meta))) => {
@@ -1738,6 +2195,32 @@ fn held_tasks(store: &Store, space: SpaceId) -> R<BTreeMap<Vec<u8>, Vec<u8>>> {
                 Ok((id.clone(), postcard::to_stdvec(&rec).map_err(err("encode"))?))
             }
             _ => Err("a row without id or state".to_owned()),
+        })
+        .collect()
+}
+
+/// The notes a device holds in a space, as their merge state.
+fn note_records(store: &Store, space: SpaceId) -> R<Vec<Record>> {
+    let sp = Value::Bytes(space.as_bytes().to_vec());
+    let rows = store.query("SELECT _meta FROM c_note WHERE _space = ?1", &[sp]).map_err(err("query"))?;
+    rows.into_iter()
+        .map(|r| match r.first() {
+            Some(Value::Bytes(meta)) => postcard::from_bytes(meta).map_err(err("device record")),
+            _ => Err("a row without state".to_owned()),
+        })
+        .collect()
+}
+
+/// The kv entries a device holds in a space: collection, key and merged entry.
+fn kv_entries(store: &Store, space: SpaceId) -> R<Vec<(u32, Vec<u8>, KvEntry)>> {
+    let sp = Value::Bytes(space.as_bytes().to_vec());
+    let rows = store.query("SELECT coll, key, entry FROM _ts_kv WHERE space = ?1", &[sp]).map_err(err("query kv"))?;
+    rows.into_iter()
+        .map(|r| match (r.first(), r.get(1), r.get(2)) {
+            (Some(Value::I64(c)), Some(Value::Bytes(k)), Some(Value::Bytes(e))) => {
+                Ok((*c as u32, k.clone(), postcard::from_bytes(e).map_err(err("kv entry"))?))
+            }
+            _ => Err("a kv row without collection, key or entry".to_owned()),
         })
         .collect()
 }

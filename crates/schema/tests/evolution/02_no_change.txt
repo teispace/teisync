@@ -1,0 +1,13 @@
+# Only the version moved.
+=== old
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+=== new
+version = 2
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+=== report
+schema 1 -> 2: no changes

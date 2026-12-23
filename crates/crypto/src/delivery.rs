@@ -7,6 +7,7 @@
 //!   epoch key wrapped to one account. Every kind is signed by an account identity, so a server that can only
 //!   store and relay them can't forge one: a KEM wrap on its own is unauthenticated (anyone can seal to a
 //!   public key), which is why [`SignedWrap`] carries the wrapping admin's signature.
+//! - A [`ChildWrap`] is the epoch key of a space with a parent, sealed once for all the parent's members.
 //! - An [`AccountBox`] hands an account's random box keys (made when it revokes a device) to its remaining
 //!   devices: every seed so far, sealed to each device's own box keys, signed by the account identity.
 //! - [`seal_at_rest`] and [`open_at_rest`] keep secrets on the device (epoch keys, device key seeds) sealed under
@@ -26,13 +27,14 @@ use serde::{Deserialize, Serialize};
 use teisync_foundation::{DeviceId, SpaceId};
 
 use crate::CryptoError;
+use crate::child::ChildWrap;
 use crate::keys::{
     AccountKeys, BoxKeys, BoxPublic, CertV1, CertV2, DeviceCert, DeviceKeys, EpochKey, SignPublic, Versioned,
     read_versioned, sig_serde, verify, write_v2,
 };
 use crate::membership::Entry;
 use crate::pq::PqPublic;
-use crate::prim::{Secret32, open, random, seal};
+use crate::prim::{Secret32, open_framed, seal_framed};
 use crate::wrap::{Recipient, Sealed, Wrap, open_wrap, seal_wrap, unwrap_epoch, unwrap_epoch_box, wrap_epoch};
 
 fn bytes_of<T: Serialize>(v: &T, what: &'static str) -> Result<Vec<u8>, CryptoError> {
@@ -534,6 +536,10 @@ pub enum KeyPayload {
     Device(DeviceCert),
     /// An epoch key for one account. Opaque to the server.
     Epoch(SignedWrap),
+    /// A child space's epoch key, for every member of its parent. Opaque to the server.
+    Child(ChildWrap),
+    /// The space's rules policy for one epoch, signed by an admin (design §7.3): public, the server enforces it.
+    Policy(crate::policy::Policy),
 }
 
 /// How a [`KeyPayload`] is encoded: format-1 kinds keep their tags, format 2 adds new ones.
@@ -544,6 +550,8 @@ enum PayloadWire {
     Epoch(WrapV1),
     DeviceV2(CertV2),
     EpochV2(WrapV2),
+    Child(ChildWrap),
+    Policy(crate::policy::Policy),
 }
 
 impl KeyPayload {
@@ -559,6 +567,8 @@ impl KeyPayload {
                 Versioned::V2(w) => PayloadWire::EpochV2(w),
                 Versioned::V1(w) => PayloadWire::Epoch(w),
             },
+            Self::Child(w) => PayloadWire::Child(w.clone()),
+            Self::Policy(p) => PayloadWire::Policy(p.clone()),
         };
         bytes_of(&wire, "key event")
     }
@@ -572,6 +582,8 @@ impl KeyPayload {
             PayloadWire::DeviceV2(c) => Self::Device(DeviceCert::from_wire(Versioned::V2(c))),
             PayloadWire::Epoch(w) => Self::Epoch(SignedWrap::from_v1(w)),
             PayloadWire::EpochV2(w) => Self::Epoch(SignedWrap::from_v2(w)),
+            PayloadWire::Child(w) => Self::Child(w),
+            PayloadWire::Policy(p) => Self::Policy(p),
         })
     }
 
@@ -579,6 +591,8 @@ impl KeyPayload {
     pub fn epoch(&self) -> u32 {
         match self {
             Self::Epoch(w) => w.epoch(),
+            Self::Child(w) => w.epoch(),
+            Self::Policy(p) => p.epoch(),
             Self::Member(_) | Self::Device(_) => 0,
         }
     }
@@ -591,15 +605,12 @@ fn aad(purpose: &str, ctx: &[u8]) -> Vec<u8> {
 /// Seals a secret for storage on this device under `vault` (the account's vault key): `nonce ‖ ciphertext`.
 /// `purpose` and `ctx` (such as the space and epoch) are bound in, so a sealed value can't be moved elsewhere.
 pub fn seal_at_rest(vault: &Secret32, purpose: &str, ctx: &[u8], secret: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let nonce = random::<24>()?;
-    let ct = seal(vault, &nonce, &aad(purpose, ctx), secret)?;
-    Ok([nonce.as_slice(), &ct].concat())
+    seal_framed(vault, &aad(purpose, ctx), secret)
 }
 
 /// Opens [`seal_at_rest`].
 pub fn open_at_rest(vault: &Secret32, purpose: &str, ctx: &[u8], sealed: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let (nonce, ct) = sealed.split_first_chunk::<24>().ok_or(CryptoError::Malformed("sealed secret"))?;
-    open(vault, nonce, &aad(purpose, ctx), ct)
+    open_framed(vault, &aad(purpose, ctx), sealed, "sealed secret")
 }
 
 #[cfg(test)]

@@ -1,19 +1,21 @@
-//! History, undo and Trash on devices (#172): history survives restarts and is pruned on time; undo converges.
+//! History, undo and Trash on devices (#172): history survives restarts and is pruned on time; undo converges;
+//! Trash follows `retention_days`.
 #![allow(clippy::unwrap_used, clippy::many_single_char_names)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_foundation::{Clock, Seq, SpaceId, Value};
-use teisync_schema::Schema;
-use teisync_store::{HISTORY_PER_RECORD, Store, StoreError};
+use teisync_foundation::{ChangeId, Clock, ErrorKind, Seq, SpaceId, Value};
+use teisync_schema::{HISTORY_PER_RECORD, Schema};
+use teisync_store::{SkipReason, Store, StoreError, UndoSkip};
 
 const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
 history_days = 90
-fields = { body = { tag = 1, type = "text" }, tags = { tag = 2, type = "set<text>" }, likes = { tag = 3, type = "i64", merge = "counter" }, best = { tag = 4, type = "i64", merge = "max" } }
+retention_days = 30
+fields = { body = { tag = 1, type = "text" }, tags = { tag = 2, type = "set<text>", merge = "set" }, likes = { tag = 3, type = "i64", merge = "counter" }, best = { tag = 4, type = "i64", merge = "max" }, meta = { tag = 5, type = "map<text>", merge = "map" } }
 [collections.scratch]
 id = 2
 fields = { body = { tag = 1, type = "text" } }
@@ -28,16 +30,16 @@ impl Clock for TestClock {
     }
 }
 
-fn schema() -> Arc<Schema> {
-    Arc::new(Schema::from_toml(SCHEMA).unwrap())
+fn schema_of(toml: &str) -> Arc<Schema> {
+    Arc::new(Schema::from_toml(toml).unwrap())
 }
 
 fn device_at(ms: u64) -> (Store, Arc<AtomicU64>) {
     let t = Arc::new(AtomicU64::new(ms));
-    (Store::open_in_memory(schema(), Arc::new(TestClock(t.clone()))).unwrap(), t)
+    (Store::open_in_memory(schema_of(SCHEMA), Arc::new(TestClock(t.clone()))).unwrap(), t)
 }
 
-/// Moves `cs` from `from`'s outbox to `to` (as the server would), acknowledging it at `seq`.
+/// Moves the oldest change in `from`'s outbox to `to` (as the server would), acknowledging it at `seq`.
 fn deliver(from: &mut Store, to: &mut [&mut Store], space: SpaceId, seq: u64) {
     let cs = from.pending(space, 1).unwrap().remove(0);
     from.ack(cs.change_id, Seq(seq)).unwrap();
@@ -46,12 +48,20 @@ fn deliver(from: &mut Store, to: &mut [&mut Store], space: SpaceId, seq: u64) {
     }
 }
 
+fn remove_db(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.to_path_buf().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 #[test]
 fn history_lists_who_changed_what_and_survives_a_restart() {
-    let path = std::env::temp_dir().join(format!("teisync-history-{}.db", SpaceId::new_v7(1)));
+    let path = std::env::temp_dir().join(format!("teisync-history-{}.db", ChangeId::new_random()));
     let space = SpaceId::new_v7(1);
     let t = Arc::new(AtomicU64::new(1_000));
-    let mut a = Store::open(&path, schema(), Arc::new(TestClock(t.clone()))).unwrap();
+    let mut a = Store::open(&path, schema_of(SCHEMA), Arc::new(TestClock(t.clone()))).unwrap();
     let (mut b, _) = device_at(5_000);
     let (note, created) = a.write(space, |w| w.create("note", [("body", "draft".into())])).unwrap();
     deliver(&mut a, &mut [&mut b], space, 1);
@@ -64,30 +74,48 @@ fn history_lists_who_changed_what_and_survives_a_restart() {
     assert_eq!((h[0].change_id, h[0].device), (edited.unwrap(), b.device_id()));
     assert_eq!((h[0].fields[0].field.as_str(), &h[0].fields[0].before), ("body", &Value::from("draft")));
     assert_eq!(h[0].fields[0].after, Value::from("final"));
-    assert!(h[1].created && h[1].change_id == created.unwrap());
+    assert!(h[1].created && h[1].change_id == created.unwrap() && h[1].device == a.device_id());
+    assert_eq!(b.history(space, "note", note).unwrap(), h, "both devices saw the same changes");
     assert_eq!(a.history(space, "scratch", scratch).unwrap(), vec![], "scratch keeps no history");
+    assert!(matches!(a.history(space, "nope", note), Err(StoreError::Unknown { .. })));
 
     drop(a);
-    let a = Store::open(&path, schema(), Arc::new(TestClock(t))).unwrap();
+    let a = Store::open(&path, schema_of(SCHEMA), Arc::new(TestClock(t.clone()))).unwrap();
     assert_eq!(a.history(space, "note", note).unwrap(), h, "history survives a restart");
     drop(a);
-    for suffix in ["", "-wal", "-shm"] {
-        let mut p = path.clone().into_os_string();
-        p.push(suffix);
-        let _ = std::fs::remove_file(p);
-    }
+
+    // A schema that stops keeping history drops it when the store opens.
+    let off = SCHEMA.replace("history_days = 90\n", "").replace("version = 1", "version = 2");
+    let a = Store::open(&path, schema_of(&off), Arc::new(TestClock(t.clone()))).unwrap();
+    assert_eq!(a.history(space, "note", note).unwrap(), vec![]);
+    drop(a);
+    let a = Store::open(&path, schema_of(SCHEMA), Arc::new(TestClock(t))).unwrap();
+    assert_eq!(a.history(space, "note", note).unwrap(), vec![], "gone for good");
+    drop(a);
+    remove_db(&path);
 }
 
 #[test]
 fn history_is_pruned_by_age_and_count() {
-    let (mut s, t) = device_at(1_000);
+    let path = std::env::temp_dir().join(format!("teisync-history-{}.db", ChangeId::new_random()));
+    let t = Arc::new(AtomicU64::new(1_000));
+    let mut s = Store::open(&path, schema_of(SCHEMA), Arc::new(TestClock(t.clone()))).unwrap();
     let space = SpaceId::new_v7(1);
     let (note, _) = s.write(space, |w| w.create("note", [("body", "0".into())])).unwrap();
+    let (other, _) = s.write(space, |w| w.create("note", [("body", "0".into())])).unwrap();
     t.fetch_add(91 * DAY_MS, Ordering::Relaxed);
+    assert_eq!(s.history(space, "note", other).unwrap(), vec![], "out of the window: not listed");
     s.write(space, |w| w.set("note", note, "body", "1")).unwrap();
     let h = s.history(space, "note", note).unwrap();
     assert_eq!(h.len(), 1, "the create is older than 90 days");
     assert!(!h[0].created);
+    drop(s);
+    // Opening the store drops what is out of the window, records untouched since included.
+    let s = Store::open(&path, schema_of(SCHEMA), Arc::new(TestClock(t.clone()))).unwrap();
+    let rows = s.query("SELECT count(*) FROM _ts_history", &[]).unwrap();
+    assert_eq!(rows[0][0], Value::I64(1));
+    drop(s);
+    let mut s = Store::open(&path, schema_of(SCHEMA), Arc::new(TestClock(t))).unwrap();
 
     for i in 2..(HISTORY_PER_RECORD + 10) {
         s.write(space, |w| w.set("note", note, "body", i.to_string())).unwrap();
@@ -95,6 +123,8 @@ fn history_is_pruned_by_age_and_count() {
     let h = s.history(space, "note", note).unwrap();
     assert_eq!(h.len(), HISTORY_PER_RECORD as usize);
     assert_eq!(h[0].fields[0].after, Value::from((HISTORY_PER_RECORD + 9).to_string()));
+    drop(s);
+    remove_db(&path);
 }
 
 #[test]
@@ -106,6 +136,7 @@ fn undo_converges_across_devices_and_never_overwrites_a_later_edit() {
         .write(space, |w| {
             let id = w.create("note", [("body", "one".into()), ("best", 5i64.into())])?;
             w.set_add("note", id, "tags", "x")?;
+            w.put("note", id, "meta", "k", "v")?;
             Ok(id)
         })
         .unwrap();
@@ -116,32 +147,68 @@ fn undo_converges_across_devices_and_never_overwrites_a_later_edit() {
             w.add("note", note, "likes", 4)?;
             w.set_add("note", note, "tags", "y")?;
             w.set_remove("note", note, "tags", "x")?;
+            w.put("note", note, "meta", "k", "w")?;
+            w.put("note", note, "meta", "n", "new")?;
             w.set("note", note, "best", 9i64)
         })
         .unwrap();
     deliver(&mut a, &mut [&mut b], space, 2);
+    // B likes it too, after A's edit: the undo takes back A's 4 only.
+    b.write(space, |w| w.add("note", note, "likes", 1)).unwrap();
+    deliver(&mut b, &mut [&mut a], space, 3);
 
     // B undoes A's edit: everything goes back but `best`, a `max` field.
     let undone = b.undo(edit.unwrap()).unwrap();
-    assert_eq!(undone.skipped, vec![("note".to_owned(), note, "best".to_owned())]);
-    assert!(undone.change.is_some());
-    deliver(&mut b, &mut [&mut a], space, 3);
+    let skipped: Vec<(&str, _, Option<&str>, SkipReason)> =
+        undone.skipped.iter().map(|s: &UndoSkip| (s.collection.as_str(), s.id, s.field.as_deref(), s.reason)).collect();
+    assert_eq!(skipped, [("note", note, Some("best"), SkipReason::CantGoBack)]);
+    assert!(undone.undone && undone.change.is_some() && undone.space == Some(space));
+    deliver(&mut b, &mut [&mut a], space, 4);
     for s in [&a, &b] {
         let row = s.get(space, "note", note).unwrap().unwrap();
         assert_eq!(row.get("body"), Value::from("one"));
-        assert_eq!(row.get("likes"), Value::I64(0));
+        assert_eq!(row.get("likes"), Value::I64(1));
         assert_eq!(row.get("tags"), Value::List(vec!["x".into()]));
+        assert_eq!(row.get("meta"), Value::Map([("k".to_owned(), Value::from("v"))].into()));
         assert_eq!(row.get("best"), Value::I64(9));
     }
     assert_eq!(a.get(space, "note", note).unwrap(), b.get(space, "note", note).unwrap(), "both converge");
+    // Both list the undo, written by B, as the newest change.
+    assert_eq!(a.history(space, "note", note).unwrap()[0].change_id, undone.change.unwrap());
+    assert_eq!(a.history(space, "note", note).unwrap()[0].device, b.device_id());
+
+    // Undoing the undo redoes the edit.
+    let redo = a.undo(undone.change.unwrap()).unwrap();
+    assert!(redo.undone);
+    assert_eq!(a.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("two"));
+    assert_eq!(a.get(space, "note", note).unwrap().unwrap().get("likes"), Value::I64(5));
 
     // A later edit to a field stays: undoing the older change skips it.
     let ((), retitle) = a.write(space, |w| w.set("note", note, "body", "three")).unwrap();
     a.write(space, |w| w.set("note", note, "body", "four")).unwrap();
     let undone = a.undo(retitle.unwrap()).unwrap();
-    assert_eq!((undone.change, undone.skipped.len()), (None, 1));
+    assert_eq!((undone.undone, undone.change, undone.skipped.len()), (false, None, 1));
+    assert_eq!(undone.skipped[0].reason, SkipReason::ChangedSince);
     assert_eq!(a.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("four"));
-    assert!(matches!(a.undo(teisync_foundation::ChangeId::new_random()), Err(StoreError::Unknown { .. })));
+    assert!(matches!(a.undo(ChangeId::new_random()), Err(StoreError::Unknown { .. })));
+}
+
+#[test]
+fn a_set_goes_back_element_by_element() {
+    let (mut s, _) = device_at(1_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let ((), tagged) = s
+        .write(space, |w| {
+            w.set_add("note", note, "tags", "x")?;
+            w.set_add("note", note, "tags", "y")
+        })
+        .unwrap();
+    s.write(space, |w| w.set_remove("note", note, "tags", "y")).unwrap();
+    let undone = s.undo(tagged.unwrap()).unwrap();
+    assert!(undone.undone, "x goes");
+    assert_eq!(undone.skipped[0].reason, SkipReason::ChangedSince, "y went already");
+    assert_eq!(s.get(space, "note", note).unwrap().unwrap().get("tags"), Value::List(vec![]));
 }
 
 #[test]
@@ -149,18 +216,57 @@ fn undo_takes_back_a_create_and_a_delete_and_trash_lists_what_went() {
     let (mut s, _) = device_at(1_000);
     let space = SpaceId::new_v7(1);
     let (note, created) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let (scratch, _) = s.write(space, |w| w.create("scratch", [("body", "b".into())])).unwrap();
     let ((), deleted) = s.write(space, |w| w.delete("note", note)).unwrap();
+    s.write(space, |w| w.delete("scratch", scratch)).unwrap();
     let trash = s.trash(space).unwrap();
-    assert_eq!(trash.len(), 1);
-    assert_eq!((trash[0].0.as_str(), trash[0].1.id), ("note", note));
+    assert_eq!(trash.len(), 2);
+    assert_eq!((trash[0].collection.as_str(), trash[0].row.id), ("scratch", scratch), "newest delete first");
+    assert_eq!((trash[1].collection.as_str(), trash[1].row.id), ("note", note));
+    assert_eq!(trash[1].row.get("body"), Value::from("a"), "with the values it had");
+    assert_eq!(trash[1].expires_ms, Some(trash[1].deleted_ms + 30 * DAY_MS));
+    assert_eq!(trash[0].expires_ms, None, "scratch keeps its Trash until emptied");
 
     s.undo(deleted.unwrap()).unwrap();
     assert!(!s.get(space, "note", note).unwrap().unwrap().deleted, "restored");
-    assert_eq!(s.trash(space).unwrap().len(), 0);
+    assert_eq!(s.trash(space).unwrap().len(), 1);
+    // A field edit on a record in Trash can't go back until it is restored.
+    let ((), edit) = s.write(space, |w| w.set("note", note, "body", "b")).unwrap();
+    s.write(space, |w| w.delete("note", note)).unwrap();
+    let undone = s.undo(edit.unwrap()).unwrap();
+    assert_eq!(
+        (undone.undone, undone.skipped[0].reason, undone.skipped[0].field.clone()),
+        (false, SkipReason::InTrash, None)
+    );
+    s.write(space, |w| w.restore("note", note)).unwrap();
     s.undo(created.unwrap()).unwrap();
     assert!(s.get(space, "note", note).unwrap().unwrap().deleted, "an undone create goes to Trash");
     let h = s.history(space, "note", note).unwrap();
-    assert_eq!(h.iter().map(|e| e.deleted).collect::<Vec<_>>(), [Some(true), Some(false), Some(true), None]);
+    assert_eq!(
+        h.iter().map(|e| e.deleted).collect::<Vec<_>>(),
+        [Some(true), Some(false), Some(true), None, Some(false), Some(true), None]
+    );
+}
+
+#[test]
+fn trash_expires_after_retention_days_and_an_expired_record_cant_come_back() {
+    let (mut s, t) = device_at(1_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let (scratch, _) = s.write(space, |w| w.create("scratch", [("body", "b".into())])).unwrap();
+    let ((), deleted) = s.write(space, |w| w.delete("note", note)).unwrap();
+    s.write(space, |w| w.delete("scratch", scratch)).unwrap();
+    t.fetch_add(30 * DAY_MS, Ordering::Relaxed);
+    let trash = s.trash(space).unwrap();
+    assert_eq!(trash.len(), 1, "the note expired; scratch has no retention_days");
+    assert_eq!(trash[0].row.id, scratch);
+    let refused = s.write(space, |w| w.restore("note", note)).unwrap_err();
+    assert!(matches!(refused, StoreError::Expired { .. }));
+    assert_eq!(refused.kind(), ErrorKind::NotFound, "as the server refuses it");
+    let undone = s.undo(deleted.unwrap()).unwrap();
+    assert_eq!((undone.undone, undone.skipped[0].reason), (false, SkipReason::Expired));
+    s.write(space, |w| w.restore("scratch", scratch)).unwrap();
+    assert!(!s.get(space, "scratch", scratch).unwrap().unwrap().deleted);
 }
 
 #[test]
@@ -176,4 +282,21 @@ fn a_refused_or_discarded_change_leaves_the_history() {
     let h = s.history(space, "note", note).unwrap();
     assert_eq!(h.len(), 1);
     assert!(h[0].created);
+    assert!(matches!(s.undo(refused.unwrap()), Err(StoreError::Unknown { .. })));
+}
+
+#[test]
+fn a_local_space_keeps_history_and_undo_stays_on_the_device() {
+    let (mut s, _) = device_at(1_000);
+    let space = s.create_local_space("drafts").unwrap();
+    let (note, created) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    assert_eq!(created, None, "nothing syncs from a local space");
+    let h = s.history(space, "note", note).unwrap();
+    assert_eq!(h.len(), 1);
+    let undone = s.undo(h[0].change_id).unwrap();
+    assert!(undone.undone && undone.change.is_none());
+    assert!(s.get(space, "note", note).unwrap().unwrap().deleted);
+    assert!(s.pending(space, 10).unwrap().is_empty());
+    s.delete_local_space(space).unwrap();
+    assert_eq!(s.query("SELECT count(*) FROM _ts_history", &[]).unwrap()[0][0], Value::I64(0));
 }

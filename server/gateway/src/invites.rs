@@ -28,27 +28,38 @@ use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{ErrorKind, SpaceId};
-use teisync_server_core::{CoreError, Limited, NewInvite};
+use teisync_server_core::{CoreError, Limited, NewInvite, Who};
 use teisync_storage::{StoreError, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, fail_kind, hex, limited, principal, unhex, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, limited, principal, principal_read, unhex, unhex_vec};
 
-#[derive(Deserialize)]
+/// An invitation to a private space, as an admin files it.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = NewInvite)]
 struct InviteIn {
+    /// The id derived from the invite code: 16 bytes, hex.
     id: String,
+    /// The offer sealed under the invite key, hex.
     offer: String,
+    /// The invite key sealed under the epoch key of `epoch`, hex.
     escrow: String,
+    /// The key epoch `escrow` is sealed under.
     epoch: u32,
+    /// How long the invitation stays open: a minute to 7 days, in milliseconds.
     ttl_ms: u64,
 }
 
-#[derive(Deserialize)]
+/// A claim of an invitation.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = InviteClaim)]
 struct ClaimIn {
+    /// The caller's own account card, as registered, hex.
     card: String,
+    /// The MAC under the invite key over the id and the card: 16 bytes, hex.
     mac: String,
 }
 
@@ -72,13 +83,38 @@ fn invite_refusal(e: &CoreError) -> Response {
     }
 }
 
+/// Files an invitation to a private space.
+///
+/// `POST /v1/spaces/{space}/invites`: an admin files an invitation: the offer sealed under the invite key, the
+/// invite key sealed under the epoch key of `epoch`, open for `ttl_ms` (a minute to 7 days). The invite code never
+/// reaches the server: devices send the id derived from it, sealed parts, and a MAC. 201 with when it lapses; 403
+/// when not an admin; 409 when the id is taken; 403 `kind: quota` when the space has 20 open.
+#[utoipa::path(
+    post,
+    path = "/v1/spaces/{space}/invites",
+    operation_id = "createInvite",
+    tag = "spaces",
+    params(("space" = String, Path, description = "The private space's id")),
+    request_body = InviteIn,
+    responses(
+        (status = 201, description = "Filed", body = InviteCreated),
+        (status = 403, description = "Not an admin of the space, or (`kind: quota`) the space has 20 open invitations", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+        (status = 409, description = "The id is taken", body = crate::openapi::Error),
+        (
+            status = 413, description = "The offer or escrow is too large (JSON), or the body is over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+    ),
+    security(("device" = [])),
+)]
 async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
     headers: HeaderMap,
     Json(body): Json<InviteIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -97,12 +133,37 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// An invitation just filed.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `create` writes it with `json!`
+struct InviteCreated {
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+}
+
+/// Lists a space's open invitations.
+///
+/// `GET /v1/spaces/{space}/invites`: the open ones, oldest first (admins only; who claimed one isn't shown). A
+/// read-only credential may list them.
+#[utoipa::path(
+    get,
+    path = "/v1/spaces/{space}/invites",
+    operation_id = "listInvites",
+    tag = "spaces",
+    params(("space" = String, Path, description = "The private space's id")),
+    responses(
+        (status = 200, description = "The open invitations", body = InviteList),
+        (status = 403, description = "Not an admin of the space", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal_read(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -126,12 +187,55 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// A space's open invitations.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+struct InviteList {
+    /// Oldest first.
+    invites: Vec<InviteShown>,
+}
+
+/// An open invitation.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list` writes it with `json!`
+#[schema(as = Invite)]
+struct InviteShown {
+    /// Its id: 16 bytes, hex.
+    id: String,
+    /// When it was filed (Unix milliseconds).
+    created_ms: i64,
+    /// When it lapses (Unix milliseconds).
+    expires_ms: i64,
+    /// Whether someone claimed it.
+    claimed: bool,
+}
+
+/// Revokes an invitation.
+///
+/// `DELETE /v1/spaces/{space}/invites/{id}`: revokes one (204; 404 when there is none). A claim already in the key
+/// log still reaches admin devices.
+#[utoipa::path(
+    delete,
+    path = "/v1/spaces/{space}/invites/{id}",
+    operation_id = "revokeInvite",
+    tag = "spaces",
+    params(
+        ("space" = String, Path, description = "The private space's id"),
+        ("id" = String, Path, description = "The invitation's id: 16 bytes, hex"),
+    ),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 403, description = "Not an admin of the space", body = crate::openapi::Error),
+        (status = 404, description = "No such invitation or space", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((space, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -144,17 +248,42 @@ async fn revoke<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Claims an invitation.
+///
+/// `POST /v1/invites/{id}/claim`: claims an invitation with the caller's own card (as registered) and the MAC
+/// under the invite key over the id and the card. 200 with the space and the sealed offer: the device opens the
+/// offer with the code; the claim goes to the space's key log, an admin device invites the card with a signed
+/// `Invite` entry, and the caller then accepts as for any invitation. 404 when no open invitation has the id
+/// (lapsed, revoked or never made); 409 when another account claimed it, or the caller is in the space already.
+/// Repeating a claim is safe. Claims have their own rate limit (`[limits.invite]`, on top of the HTTP one), so codes
+/// can't be guessed in bulk.
+#[utoipa::path(
+    post,
+    path = "/v1/invites/{id}/claim",
+    operation_id = "claimInvite",
+    tag = "spaces",
+    params(("id" = String, Path, description = "The id derived from the invite code: 16 bytes, hex")),
+    request_body = ClaimIn,
+    responses(
+        (status = 200, description = "Claimed", body = InviteClaimed),
+        (status = 404, description = "No open invitation has the id", body = crate::openapi::Error),
+        (status = 409, description = "Another account claimed it, or the caller is in the space already", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn claim<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<ClaimIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
-    if let Err(r) = gw.server.limiter().check(Limited::Invite, None, p.tenant, Some(p.account)) {
+    if let Err(r) =
+        gw.server.limiter().check(Limited::Invite, None, &Who::signed_in(p.tenant, p.account, p.device)).await
+    {
         return limited(&r);
     }
     let Some(id) = unhex::<16>(&id) else { return fail(StatusCode::BAD_REQUEST, "bad invitation id") };
@@ -172,3 +301,18 @@ async fn claim<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => invite_refusal(&e),
     }
 }
+
+/// A claimed invitation.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `claim` writes it with `json!`
+struct InviteClaimed {
+    /// The space it invites to.
+    space: String,
+    /// The offer sealed under the invite key, hex: the device opens it with the code.
+    offer: String,
+}
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(create, list, revoke, claim))]
+pub(crate) struct Doc;

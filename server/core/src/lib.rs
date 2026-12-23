@@ -21,11 +21,14 @@
 //! Not yet: re-running named mutations on the server, quotas and rates.
 
 mod access;
+mod contacts;
 mod devices;
 mod error;
 pub mod events;
 mod export;
+pub mod fields;
 mod franking;
+mod heard;
 mod intents;
 mod invites;
 mod json;
@@ -33,43 +36,70 @@ mod keys;
 pub mod limits;
 mod link;
 mod materialise;
+mod membership;
+pub mod notify;
+mod policy;
+mod read;
+mod record_limits;
+use policy::Policies;
+use record_limits::RecordLimits;
 pub mod rules;
+pub mod scheduled;
+mod search;
 mod series;
+mod shares;
 mod snapshot;
+mod trash;
+use trash::TrashGate;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
+pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
-pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, OnFull, SpaceRef};
+pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OldSecret, OnFull, SpaceRef};
+pub use export::{ExportCounts, ExportLines};
+pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
+pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
     InviteClaimed, MAX_INVITE_PART_BYTES, MAX_INVITE_TTL_MS, MAX_OPEN_INVITES, MIN_INVITE_TTL_MS, NewInvite,
 };
 pub use json::{ops_from_json, value as value_from_json, value_json};
 pub use keys::{
-    KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, MAX_PASSKEY_WRAPS,
-    SpaceErased,
+    IdentityReset, KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_IDENTITY_CHANGE_BYTES,
+    MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, MAX_PASSKEY_WRAPS, SpaceErased,
 };
-pub use limits::{ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates};
+pub use limits::{
+    ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates, SharedBucket, SharedFuture, SharedLimits,
+    SharedVerdict, Who,
+};
 pub use link::{LINK_TTL_MS, MAX_LINK_ANSWER_BYTES, MAX_OPEN_LINKS};
+pub use membership::{Asked, EXPIRED};
+pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};
+pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
-pub use series::{SeriesPart, SeriesRange, SeriesRead};
+pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
+pub use search::{DEFAULT_SEARCH_LIMIT, SearchBuilt, SearchHit, SearchPage, SearchQuery};
+pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
+pub use shares::{
+    MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
+};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
 use teisync_foundation::{
-    AccountId, BucketId, ChangeId, Clock, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey, SpaceGrant, SpaceId,
-    TenantId, Value, within_drift,
+    AccountId, BucketId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey,
+    SpaceGrant, SpaceId, TenantId, Value, within_drift,
 };
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
-use teisync_schema::Schema;
+use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
-    BatchEntry, CommitBatch, KnownOutcome, Limit, Member, MemberState, NewChange, NewSpace, RecordKey, Rejection,
-    SpaceInfo, SpaceMode, SpaceWrite, StoreError, SyncStore,
+    AccountHold, BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange,
+    NewSpace, RecordKey, Rejection, SpaceAuthor, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
 };
 
 /// Limits, sizes and per-account defaults.
@@ -95,6 +125,9 @@ pub struct Config {
     /// Message franking (design §7.6): which space kinds' sealed messages the server tags, with which secret.
     /// `None` (the default): no change is tagged.
     pub franking: Option<FrankingConfig>,
+    /// Whether the server pushes notifications ([`Server::notify`]): a notify worker runs with at least one way to
+    /// send them. Off (the default): requests are refused as unsupported.
+    pub notify: bool,
 }
 
 /// The kind and mode of the personal spaces a server creates.
@@ -117,6 +150,7 @@ impl Default for Config {
             personal_space: None,
             limits: Limits::default(),
             franking: None,
+            notify: false,
         }
     }
 }
@@ -134,6 +168,20 @@ pub struct Session {
     pub spaces: Vec<SpaceId>,
     /// The device's registered signing key, loaded at the handshake.
     pub sign_key: Option<SignPublic>,
+    /// The schema version the device writes, from `Hello`: a private space's rules policy may need a newer one
+    /// (design §7.3).
+    pub schema: u32,
+}
+
+/// Who sends an ephemeral message: the device and account the server stamps on it (design §6.6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sender {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The signed-in account.
+    pub account: AccountId,
+    /// The sending device.
+    pub device: DeviceId,
 }
 
 /// What a push produced.
@@ -151,6 +199,17 @@ pub struct Pushed {
     pub buckets: Vec<BucketId>,
     /// The space syncs by rules: its log goes to nobody, so the changes aren't published to its topic.
     pub rules: bool,
+    /// The limits of the app's backend that held changes back (design §8.3), one per change, for metrics.
+    pub limited: Vec<PlanLimit>,
+}
+
+/// A limit the app's backend set (design §8.3) that held something back, for metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanLimit {
+    /// Whose limit: `space` or `account`.
+    pub scope: &'static str,
+    /// Which: `bytes`, `records` or `spaces`.
+    pub limit: &'static str,
 }
 
 /// The sync server over a storage backend.
@@ -163,12 +222,29 @@ pub struct Server<S> {
     config: Config,
     limiter: Arc<Limiter>,
     events: Arc<Events>,
+    field_keys: Option<Arc<FieldKeys>>,
+    /// What this node heard on channels that extend silence timers, not yet written.
+    heard: Arc<heard::Heard>,
+    /// Private spaces' rules policies as this node read them (design §7.3).
+    policy_cache: Arc<policy::PolicyCache>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server").field("config", &self.config).finish_non_exhaustive()
     }
+}
+
+/// How often a push may stop to get keys for encrypted fields: once for what its changes need, and again for what a
+/// handler's ops turn out to.
+const KEY_ROUNDS: usize = 4;
+
+/// What one pass over a push came to.
+enum Pass {
+    /// It was answered.
+    Done(Box<Pushed>),
+    /// Nothing was written: these field keys are needed first.
+    Needs(std::collections::BTreeSet<teisync_foundation::FieldKeyScope>),
 }
 
 /// A change's fate before commit.
@@ -185,6 +261,9 @@ enum Verdict {
 
 impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
+    ///
+    /// A schema with `server_encrypt` fields (design §5.1) also needs [`Server::with_field_keys`]: without keys, changes
+    /// that write such a field are refused, never stored in clear.
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
@@ -195,6 +274,9 @@ impl<S: SyncStore> Server<S> {
             intents: Arc::new(IntentMap::new()),
             config: Config::default(),
             events: Arc::new(Events::default()),
+            field_keys: None,
+            heard: Arc::default(),
+            policy_cache: Arc::default(),
         }
     }
 
@@ -272,12 +354,15 @@ impl<S: SyncStore> Server<S> {
             return Err(CoreError::Refused(ErrorKind::Unauthorized, "this device was removed".into()));
         }
         let sign_key = registered.map(|d| SignPublic(d.sign_key));
-        let memberships = self.store.account_spaces(tenant, account).await?;
-        let mut spaces: Vec<SpaceId> = memberships.iter().map(|(s, _)| *s).collect();
+        let mut listed: Vec<(SpaceInfo, u16)> =
+            self.store.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i, m.role)).collect();
         if let Some(p) = &self.config.personal_space {
             let id = SpaceId::personal(tenant, account);
-            if !spaces.contains(&id) {
+            if !listed.iter().any(|(i, _)| i.id == id) {
                 let ns = NewSpace {
+                    // The personal space counts toward its account, but its `spaces` limit doesn't hold it back.
+                    account: Some(account),
+                    capped: false,
                     id,
                     kind: p.kind.clone(),
                     mode: p.mode,
@@ -289,30 +374,18 @@ impl<S: SyncStore> Server<S> {
                     self.events.space_created(tenant, &ns, Actor::device(account, *device), self.clock.now_ms())?;
                 match self.store.create_space_with(tenant, ns, events).await {
                     // Another device of the account made it first.
-                    Ok(()) | Err(StoreError::SpaceExists) => spaces.push(id),
+                    Ok(()) | Err(StoreError::SpaceExists) => {
+                        listed.extend(self.store.space(tenant, id).await?.map(|i| (i, ROLE_ADMIN)));
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
         }
-        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key };
-        let mut grants = Vec::with_capacity(spaces.len());
-        let mut by_rules = HashSet::new();
-        for &space in &spaces {
-            let Some(info) = self.store.space(tenant, space).await? else { continue };
-            if self.syncs_by_rules(&info) {
-                by_rules.insert(space);
-            }
-            let role =
-                memberships.iter().find(|(s, _)| *s == space).map_or(u32::from(ROLE_ADMIN), |(_, m)| u32::from(m.role));
-            grants.push(SpaceGrant {
-                space,
-                kind: info.kind,
-                mode: info.mode,
-                status: info.status,
-                role,
-                parent: info.parent,
-            });
-        }
+        let spaces: Vec<SpaceId> = listed.iter().map(|(i, _)| i.id).collect();
+        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key, schema: *schema };
+        let by_rules: HashSet<SpaceId> =
+            listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
+        let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.
@@ -333,6 +406,14 @@ impl<S: SyncStore> Server<S> {
             }
         }
         Ok((session, out))
+    }
+
+    /// The account's spaces as they are now, as the `Welcome` that replaces the list a device holds: for an open
+    /// connection whose account's spaces, roles or space statuses changed.
+    pub async fn regrant(&self, session: &Session) -> Result<Incoming, CoreError> {
+        let infos = self.store.account_space_infos(session.tenant, session.account).await?;
+        let spaces = infos.into_iter().map(|(info, m)| grant(info, m.role)).collect();
+        Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
@@ -365,15 +446,28 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Checks an ephemeral message (design §6.6) and stamps who sent it: the channel must be declared, the sender an
-    /// active member, the payload within the channel's size (sealed in private spaces). Returns the message to fan
+    /// active member, the payload within the channel's size (sealed in private spaces). The message is `(payload,
+    /// ttl_ms, seq)`; the sender's `seq` passes through. Returns the message to fan
     /// out to the space and the channel, whose rate the transport enforces. Nothing is stored.
     pub async fn ephemeral(
         &self,
         session: &Session,
         space: SpaceId,
         channel: &str,
-        payload: Vec<u8>,
-        ttl_ms: u32,
+        (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
+    ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
+        let sender = Sender { tenant: session.tenant, account: session.account, device: session.device };
+        self.ephemeral_from(sender, space, channel, (payload, ttl_ms, seq)).await
+    }
+
+    /// [`Server::ephemeral`] for a sender without a connection: a device posting over HTTP (`POST /v1/ephemeral`),
+    /// its device taken from its device-bound token.
+    pub async fn ephemeral_from(
+        &self,
+        sender: Sender,
+        space: SpaceId,
+        channel: &str,
+        (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
     ) -> Result<(Incoming, teisync_schema::Channel), CoreError> {
         let declared = self
             .schema
@@ -381,8 +475,8 @@ impl<S: SyncStore> Server<S> {
             .and_then(|s| s.channels.get(channel))
             .cloned()
             .ok_or_else(|| CoreError::Refused(ErrorKind::NotFound, format!("no channel {channel}")))?;
-        let info = self.store.space(session.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
-        let member = self.store.membership(session.tenant, space, session.account).await?;
+        let info = self.store.space(sender.tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        let member = self.store.membership(sender.tenant, space, sender.account).await?;
         if !member.is_some_and(|m| m.state == MemberState::Active) {
             return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
         }
@@ -396,15 +490,39 @@ impl<S: SyncStore> Server<S> {
             return Err(CoreError::Refused(ErrorKind::Invalid, "private spaces take sealed messages only".into()));
         }
         let ttl_ms = if ttl_ms == 0 { declared.ttl_ms } else { ttl_ms.min(declared.ttl_ms) };
+        // A message on a channel extends the account's silence timers that name it (design §14.2 B6).
+        self.hear(sender.tenant, sender.account, space, channel);
         let msg = Incoming::Ephemeral {
             space,
             channel: channel.to_owned(),
-            device: session.device,
-            account: session.account,
+            device: sender.device,
+            account: sender.account,
             payload,
             ttl_ms,
+            seq,
         };
         Ok((msg, declared))
+    }
+
+    /// Checks that the session may watch `channel` in `space` (design §6.6): the channel is declared and the
+    /// account an active member. Returns the channel.
+    pub async fn may_watch(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        channel: &str,
+    ) -> Result<teisync_schema::Channel, CoreError> {
+        let declared = self
+            .schema
+            .as_ref()
+            .and_then(|s| s.channels.get(channel))
+            .cloned()
+            .ok_or_else(|| CoreError::Refused(ErrorKind::NotFound, format!("no channel {channel}")))?;
+        let member = self.store.membership(session.tenant, space, session.account).await?;
+        if !member.is_some_and(|m| m.state == MemberState::Active) {
+            return Err(CoreError::Refused(ErrorKind::Forbidden, "not a member of this space".into()));
+        }
+        Ok(declared)
     }
 
     /// Publishes a window (design §6.4): the ordered records stream `stream` shows under `key` (`""` for
@@ -463,17 +581,52 @@ impl<S: SyncStore> Server<S> {
             return Ok((missing, Vec::new()));
         };
         let rows = self.store.records(session.tenant, w.space, &w.ids).await?;
+        // Records of restricted collections (design §6.3.2) are listed only to members who see them, cut to the
+        // fields they see; the window grants nothing past that.
+        let restricted =
+            |k: &RecordKey| self.schema.as_deref().and_then(|s| s.by_id(k.coll)).filter(|c| c.restricted());
+        let reader = if w.ids.iter().any(|k| restricted(k).is_some()) {
+            self.store
+                .membership(session.tenant, w.space, session.account)
+                .await?
+                .filter(|m| m.state == MemberState::Active)
+                .map(|m| teisync_schema::Reader { role: m.role, account: session.account })
+        } else {
+            None
+        };
         let mut records = Vec::with_capacity(rows.len());
         let mut listed = Vec::with_capacity(rows.len());
-        for row in rows.into_iter().flatten() {
-            let fp = teisync_foundation::fingerprint(&row.body);
+        let mut ids = Vec::with_capacity(rows.len());
+        for (key, row) in w.ids.iter().zip(rows) {
+            let Some(row) = row else {
+                ids.push((key.coll, key.rec));
+                continue;
+            };
+            let cut = restricted(key);
+            let (fp, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
+                // Sent as it is stored.
+                (teisync_foundation::fingerprint(&row.body), None)
+            } else {
+                let mut rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                self.open_records(session.tenant, w.space, std::slice::from_mut(&mut rec)).await?;
+                let seen = match cut {
+                    Some(c) => reader.and_then(|r| c.view(r, rec)),
+                    None => Some(rec),
+                };
+                let Some(seen) = seen else { continue };
+                let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
+                (teisync_foundation::fingerprint(&body), Some(seen))
+            };
+            ids.push((key.coll, key.rec));
             listed.push(fp);
             // The device holds this exact version already: the window only names it.
             if !have.holds(fp) {
-                records.push(postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?);
+                records.push(match rec {
+                    Some(r) => r,
+                    None => postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?,
+                });
             }
         }
-        let ids = w.ids.iter().map(|k| (k.coll, k.rec)).collect();
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
         Ok((Incoming::Window { id, space: w.space, list_version: w.version, ids, records, checksum }, listed))
     }
@@ -490,17 +643,31 @@ impl<S: SyncStore> Server<S> {
             }
             r => r?,
         };
-        let changes = page
+        let mut changes = page
             .changes
             .iter()
-            .map(|c| Ok((c.seq, decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?)))
+            .map(|c| Ok((c.seq, self.for_devices(decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?))))
             .collect::<Result<Vec<_>, CoreError>>()?;
+        self.open_changes(session.tenant, space, &mut changes).await?;
         let last = changes.last().map_or(after, |(s, _)| *s);
         let mut out = vec![Incoming::Changes { space, after, changes }];
         if page.has_more || page.head > last {
             out.push(Incoming::Poke { space, seq: page.head });
         }
         Ok(out)
+    }
+
+    /// A change as devices are sent it: without its ops on restricted collections (design §6.3.2), whose records
+    /// reach devices only through their visibility buckets. Every reader gets the same change, so it is cut once.
+    /// The seq stays, so a device's position in the log moves on even when nothing is left.
+    pub(crate) fn for_devices(&self, e: Envelope) -> Envelope {
+        match (e, self.schema.as_deref()) {
+            (Envelope::Plain(mut cs), Some(schema)) => {
+                cs.ops.retain(|op| !schema.restricted(op.collection()));
+                Envelope::Plain(cs)
+            }
+            (e, _) => e,
+        }
     }
 
     /// The space, when the session's account may read its log (a member, and not a space that syncs by rules).
@@ -545,7 +712,7 @@ impl<S: SyncStore> Server<S> {
         &self,
         session: &Session,
         space: SpaceId,
-        changes: Vec<Envelope>,
+        mut changes: Vec<Envelope>,
     ) -> Result<Pushed, CoreError> {
         // A device that registered its key after the handshake (sign-in, then registration) gets it now.
         let fresh;
@@ -556,25 +723,89 @@ impl<S: SyncStore> Server<S> {
         } else {
             session
         };
+        // One pass, unless it turns out to need a key for encrypted fields that wasn't looked up here: then it writes
+        // nothing, gets the key with the space unlocked, and starts over.
+        let mut fetched = {
+            let ops = changes.iter().filter_map(|e| match e {
+                Envelope::Plain(cs) => Some(cs.ops.as_slice()),
+                Envelope::Sealed(_) => None,
+            });
+            let ops: Vec<&[Op]> = ops.collect();
+            self.find_keys(session.tenant, space, &ops).await?
+        };
+        let policies = self.policies_for(session, space, &changes).await?;
+        for _ in 0..KEY_ROUNDS {
+            let again = self.field_keys.is_some().then(|| changes.clone());
+            match self.push_once(session, space, changes, &fetched, &policies).await? {
+                Pass::Done(pushed) => return Ok(*pushed),
+                Pass::Needs(scopes) => self.fetch_keys(session.tenant, scopes, &mut fetched).await?,
+            }
+            changes = again.ok_or(CoreError::Encode)?;
+        }
+        Err(CoreError::Refused(ErrorKind::Retry, "the keys for encrypted fields changed meanwhile; try again".into()))
+    }
+
+    /// One pass over a push, its space locked.
+    async fn push_once(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        changes: Vec<Envelope>,
+        fetched: &fields::Fetched,
+        policies: &Policies,
+    ) -> Result<Pass, CoreError> {
         let t = session.tenant;
         let member = self.store.membership(t, space, session.account).await?;
-        let mut w = self.store.begin_write(t, space).await?;
+        let mut w = match self.store.begin_write(t, space).await {
+            Ok(w) => w,
+            // The space takes no writes now. Its status can change back, so the changes wait on the device.
+            Err(e @ StoreError::NotWritable(_)) if crate::access::active(member.as_ref()) => {
+                return self.not_writable(t, space, &changes, &e).await.map(|p| Pass::Done(Box::new(p)));
+            }
+            Err(e) => return Err(e.into()),
+        };
         let info = w.space().clone();
 
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
         let known: HashMap<ChangeId, KnownOutcome> =
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
         let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
+        let wrote_here = last.contains_key(&session.device);
 
-        let mut verdicts = self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last);
+        let mut existing = self.existing_created(&mut w, &info, &changes).await?;
+        let mut verdicts =
+            self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing, policies);
+        let unbound = self.authored(&mut w, session, wrote_here, &mut verdicts).await?;
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
-        let series = series_indexes(&changes, &mut verdicts);
-        let deleted = deleted_series(&mut w, &series, &verdicts).await?;
-        let mut batch = self.batch(&info, &changes, &series, deleted, &mut verdicts)?;
+        // `stored` goes into the database; `changes`, in clear, is what devices are told.
+        let limits = w.limits().await?;
+        // Holds the account's lock to the commit when it has limits: its other spaces' pushes judge after this one.
+        let account = w.account_limits().await?;
+        let (sealed, mut batch, limited) = loop {
+            let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, fetched).await? {
+                fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
+                fields::Sealed::Changes(sealed) => Some(sealed),
+                fields::Sealed::AsTheyAre => None,
+            };
+            let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
+            let series = series_indexes(stored, &mut verdicts);
+            let deleted = deleted_series(&mut w, &series, &verdicts).await?;
+            let mut gates = self.gates(&mut w, &info, &limits, account.as_ref(), stored, &verdicts).await?;
+            let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
+            let room = Room::new(&info, &limits, account.as_ref(), self.config.limits.max_private_space_bytes);
+            let (batch, limited) = self.batch(room, &mut gates, &changes, stored, &series, deleted, &mut verdicts)?;
+            let refused = accepted.iter().zip(&verdicts).any(|(was, v)| *was && matches!(v, Verdict::Refuse(..)));
+            // What is refused here gives its records no subject, so the changes after it are sealed again without it.
+            // That refuses no more for these limits, so it ends.
+            if sealed.is_none() || !refused {
+                break (sealed, batch, limited);
+            }
+        };
+        let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
-            let accepted: Vec<&ChangeSet> = changes
+            let accepted: Vec<&ChangeSet> = stored
                 .iter()
                 .zip(&verdicts)
                 .filter_map(|(e, v)| match (e, v) {
@@ -583,28 +814,17 @@ impl<S: SyncStore> Server<S> {
                 })
                 .collect();
             let streams = self.streams_for(&info);
-            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &accepted, &streams).await?;
+            let folded = materialise::fold(&mut w, schema, &accepted, &streams).await?;
+            (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
+        }
+        // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
+        // binding wrote there before the server kept authors.
+        if unbound && !batch.entries.is_empty() {
+            batch.authors.push(SpaceAuthor { device: session.device, account: session.account });
         }
         let buckets = rules::touched(&batch.buckets);
         if !self.events.is_empty() {
-            // Each accepted change with its batch entry (refusals take entries too).
-            let mut entry = 0u32;
-            let mut emitted = Vec::new();
-            for (e, v) in changes.iter().zip(&verdicts) {
-                match v {
-                    Verdict::Accept(_) => {
-                        emitted.push((entry, e));
-                        entry += 1;
-                    }
-                    Verdict::Refuse(..) => entry += 1,
-                    _ => {}
-                }
-            }
-            let actor = Actor::device(session.account, session.device);
-            let now = self.clock.now_ms();
-            let space_ref = events::SpaceRef::from(&info);
-            batch.outbox =
-                self.events.changes(self.schema.as_deref(), t, &space_ref, actor, &emitted, &batch.records, now)?;
+            batch.outbox = self.push_events(session, &info, stored, &verdicts, &batch.records)?;
         }
 
         let (head, seqs) = if batch.entries.is_empty() {
@@ -640,12 +860,146 @@ impl<S: SyncStore> Server<S> {
             results.push((e.change_id(), outcome));
         }
         let rules = self.syncs_by_rules(&info);
-        Ok(Pushed { reply: Incoming::PushResult { space, results }, space, accepted, head, buckets, rules })
+        let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
+        let reply = Incoming::PushResult { space, results };
+        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head, buckets, rules, limited })))
+    }
+
+    /// Checks that the session's device writes for the session's account in the space being written (design §14.1,
+    /// G1). A record's authors come from its stamps' devices, so another account writing under the device's id would
+    /// write as it: every change it would accept is refused instead when the device writes for another account here
+    /// or in any other space of the tenant (an erased one's included), and so are changes from the server's own
+    /// device id, which writes for no account. Returns whether the commit binds the device to the account: a device
+    /// that wrote here before the server kept authors is bound only when its registered certificate says it is the
+    /// account's; otherwise it stays unbound and its records name no author.
+    async fn authored<W: SpaceWrite>(
+        &self,
+        w: &mut W,
+        session: &Session,
+        wrote_here: bool,
+        verdicts: &mut [Verdict],
+    ) -> Result<bool, CoreError> {
+        let refuse = |verdicts: &mut [Verdict]| {
+            for v in verdicts.iter_mut() {
+                if matches!(v, Verdict::Accept(_)) {
+                    *v = Verdict::Refuse(
+                        ErrorKind::Forbidden,
+                        "this device writes for another account in this space".into(),
+                    );
+                }
+            }
+        };
+        if session.device == server_device(session.tenant) {
+            refuse(verdicts);
+            return Ok(false);
+        }
+        match w.authors(&[session.device]).await?.first().map(|a| a.account) {
+            Some(a) if a == session.account => return Ok(false),
+            Some(_) => {
+                refuse(verdicts);
+                return Ok(false);
+            }
+            None => {}
+        }
+        if w.device_account(session.device).await?.is_some_and(|a| a != session.account) {
+            refuse(verdicts);
+            return Ok(false);
+        }
+        if !wrote_here {
+            return Ok(true);
+        }
+        let registered = self.store.device(session.tenant, session.account, session.device).await?;
+        Ok(registered.is_some_and(|d| d.revoked_ms.is_none()))
+    }
+
+    /// The answer to a push into a space that takes no writes: every change it doesn't know is refused for now.
+    async fn not_writable(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        changes: &[Envelope],
+        why: &StoreError,
+    ) -> Result<Pushed, CoreError> {
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        // A change stored before its answer was lost is done, whatever the space's status is now.
+        let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
+        let known: HashMap<ChangeId, KnownOutcome> = self
+            .store
+            .known_changes(tenant, space, &ids)
+            .await?
+            .into_iter()
+            .map(|k| (k.change_id, k.outcome))
+            .collect();
+        let refused = PushOutcome::Rejected { kind: why.kind(), message: why.to_string(), retryable: true };
+        let results =
+            ids.into_iter().map(|id| (id, known.get(&id).map_or_else(|| refused.clone(), known_outcome))).collect();
+        Ok(Pushed {
+            reply: Incoming::PushResult { space, results },
+            space,
+            accepted: Vec::new(),
+            head: info.seq,
+            buckets: Vec::new(),
+            rules: self.syncs_by_rules(&info),
+            limited: Vec::new(),
+        })
+    }
+
+    /// The events of a push's accepted changes, each with its batch entry (refusals take entries too).
+    fn push_events(
+        &self,
+        session: &Session,
+        info: &SpaceInfo,
+        stored: &[Envelope],
+        verdicts: &[Verdict],
+        records: &[teisync_storage::RecordUpsert],
+    ) -> Result<Vec<teisync_storage::NewOutboxEvent>, CoreError> {
+        // Each accepted change with its batch entry (refusals take entries too).
+        let mut entry = 0u32;
+        let mut emitted = Vec::new();
+        for (e, v) in stored.iter().zip(verdicts) {
+            match v {
+                Verdict::Accept(_) => {
+                    emitted.push((entry, e));
+                    entry += 1;
+                }
+                Verdict::Refuse(..) => entry += 1,
+                _ => {}
+            }
+        }
+        let actor = Actor::device(session.account, session.device);
+        let now = self.clock.now_ms();
+        let space_ref = events::SpaceRef::from(info);
+        self.events.changes(self.schema.as_deref(), session.tenant, &space_ref, actor, &emitted, records, now)
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
     /// handler's follow-up). Publish the result like a device's push.
-    pub async fn write_as_server(&self, tenant: TenantId, space: SpaceId, ops: Vec<Op>) -> Result<Pushed, CoreError> {
+    pub async fn write_as_server(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        mut ops: Vec<Op>,
+    ) -> Result<Pushed, CoreError> {
+        let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
+        for _ in 0..KEY_ROUNDS {
+            let again = self.field_keys.is_some().then(|| ops.clone());
+            match self.write_once(tenant, space, ops, &fetched).await? {
+                Pass::Done(pushed) => return Ok(*pushed),
+                Pass::Needs(scopes) => self.fetch_keys(tenant, scopes, &mut fetched).await?,
+            }
+            ops = again.ok_or(CoreError::Encode)?;
+        }
+        Err(CoreError::Refused(ErrorKind::Retry, "the keys for encrypted fields changed meanwhile; try again".into()))
+    }
+
+    /// One pass over a server write, its space locked.
+    async fn write_once(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        ops: Vec<Op>,
+        fetched: &fields::Fetched,
+    ) -> Result<Pass, CoreError> {
         let device = server_device(tenant);
         let mut w = self.store.begin_write(tenant, space).await?;
         let info = w.space().clone();
@@ -673,28 +1027,48 @@ impl<S: SyncStore> Server<S> {
         {
             return Err(CoreError::Refused(ErrorKind::NotFound, SERIES_DELETED.into()));
         }
-        let mut batch = CommitBatch { series_deleted: index.deleted, ..CommitBatch::default() };
         if let Some(schema) = &self.schema {
             materialise::validate(schema, &cs).map_err(|(k, why)| CoreError::Refused(k, why))?;
+        }
+        let e = Envelope::Plain(cs);
+        // What goes into the database; `e`, in clear, is what devices are told.
+        let mut verdict = [Verdict::Accept(None)];
+        let one = std::slice::from_ref(&e);
+        let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched).await?;
+        if let [Verdict::Refuse(kind, why) | Verdict::Later(kind, why)] = verdict {
+            return Err(CoreError::Refused(kind, why));
+        }
+        let sealed = match sealed {
+            fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
+            fields::Sealed::Changes(mut sealed) => sealed.pop(),
+            fields::Sealed::AsTheyAre => None,
+        };
+        let stored = sealed.as_ref().unwrap_or(&e);
+        let mut batch = CommitBatch { series_deleted: index.deleted, ..CommitBatch::default() };
+        if let (Some(schema), Envelope::Plain(cs)) = (&self.schema, stored) {
+            if let Some(gate) = TrashGate::load(&mut w, schema, [cs]).await? {
+                gate.check(cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
+            }
             let streams = self.streams_for(&info);
-            (batch.records, batch.buckets) = materialise::fold(&mut w, schema, &[&cs], &streams).await?;
+            let folded = materialise::fold(&mut w, schema, &[cs], &streams).await?;
+            (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
         let buckets = rules::touched(&batch.buckets);
-        let e = Envelope::Plain(cs);
         batch.entries.push(BatchEntry::Accept(NewChange {
             change_id: e.change_id(),
             device_id: device,
             device_seq: next,
             hlc: e.hlc(),
-            body: encode_body(&e)?,
+            body: encode_body(stored)?,
             series: index.chunk,
+            kv: kv_latest(self.schema.as_deref(), &e),
         }));
         batch.outbox = self.events.changes(
             self.schema.as_deref(),
             tenant,
             &events::SpaceRef::from(&info),
             Actor::server(device),
-            &[(0, &e)],
+            &[(0, stored)],
             &batch.records,
             now,
         )?;
@@ -702,7 +1076,9 @@ impl<S: SyncStore> Server<S> {
         let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;
         let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
         let rules = self.syncs_by_rules(&info);
-        Ok(Pushed { reply, space, accepted: vec![(seq, e)], head: out.head, buckets, rules })
+        let accepted = vec![(seq, self.for_devices(e))];
+        let limited = Vec::new();
+        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head: out.head, buckets, rules, limited })))
     }
 
     /// Registers the device certificate `cert` (postcard bytes) for `account`. `token_device` is the device the
@@ -720,7 +1096,7 @@ impl<S: SyncStore> Server<S> {
         let now_ms = self.clock.now_ms();
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         let refused = |why: &str| Err(CoreError::Refused(ErrorKind::Forbidden, why.into()));
-        let events = self.events.device(tenant, account, device, false, now_ms)?;
+        let events = self.events.device(tenant, account, device, Actor::device(account, device), false, now_ms)?;
         match self.store.device_register(tenant, account, identity.0, device, key.0, cert.to_vec(), now, events).await?
         {
             R::Registered => Ok(()),
@@ -739,13 +1115,110 @@ impl<S: SyncStore> Server<S> {
         account: AccountId,
         device: DeviceId,
     ) -> Result<bool, CoreError> {
+        self.revoke_device_as(tenant, account, device, Actor::device(account, device)).await
+    }
+
+    /// [`Server::revoke_device`], with the `device.revoked` event naming `actor` (the app's backend, say).
+    pub async fn revoke_device_as(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        device: DeviceId,
+        actor: Actor,
+    ) -> Result<bool, CoreError> {
         let now_ms = self.clock.now_ms();
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let events = self.events.device(tenant, account, device, true, now_ms)?;
+        let events = self.events.device(tenant, account, device, actor, true, now_ms)?;
         let active = self.store.device_revoke(tenant, account, device, now, events).await?;
         // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
         let ended = self.store.session_end_device(tenant, account, device).await?;
         Ok(active || ended > 0)
+    }
+
+    /// Queues a notification to members of a space (design §14.2 B6) for the notify worker. `from` is the member
+    /// sending it, who must be active in an active space; `None` is the app's backend, which may notify any space.
+    /// Recipients must be active members ([`Recipients::Members`]: all but the sender). Returns the notification's
+    /// id and how many accounts it goes to (none queues nothing).
+    pub async fn notify(
+        &self,
+        tenant: TenantId,
+        from: Option<AccountId>,
+        req: NotifyRequest,
+    ) -> Result<(String, usize), CoreError> {
+        let notice = self.notice(tenant, from, req, false).await?;
+        let n = notice.accounts.len();
+        if n > 0 {
+            let now = i64::try_from(notice.created_ms).unwrap_or(i64::MAX);
+            self.store.notify_enqueue(tenant, notice.to_bytes(), now).await?;
+        }
+        Ok((notice.id, n))
+    }
+
+    /// Checks a notification request as [`Server::notify`] does and builds the notice it queues; one with no
+    /// recipients queues nothing. Scheduled notifications go through it when armed and again when they fire.
+    /// `firing` is a scheduled one firing, armed when all of this held: the sender must still be an active member,
+    /// but the space's status doesn't stop it, and named recipients who have left are passed over, so an alert
+    /// still reaches whoever is left.
+    pub(crate) async fn notice(
+        &self,
+        tenant: TenantId,
+        from: Option<AccountId>,
+        req: NotifyRequest,
+        firing: bool,
+    ) -> Result<Notice, CoreError> {
+        let refuse = |kind, why: &str| CoreError::Refused(kind, why.to_owned());
+        if !self.config.notify {
+            return Err(refuse(ErrorKind::Unsupported, "this server sends no notifications"));
+        }
+        notify::check(&req)?;
+        let info =
+            self.store.space(tenant, req.space).await?.ok_or_else(|| refuse(ErrorKind::NotFound, "no such space"))?;
+        if from.is_some() && !firing && info.status != teisync_foundation::SpaceStatus::Active {
+            return Err(refuse(ErrorKind::Forbidden, "the space takes no notifications now"));
+        }
+        let active: HashSet<AccountId> = self
+            .store
+            .members(tenant, req.space)
+            .await?
+            .into_iter()
+            .filter(|m| m.state == teisync_storage::MemberState::Active)
+            .map(|m| m.account)
+            .collect();
+        if from.is_some_and(|a| !active.contains(&a)) {
+            return Err(refuse(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        let mut accounts: Vec<AccountId> = match req.to {
+            Recipients::Members => active.iter().copied().filter(|a| Some(*a) != from).collect(),
+            Recipients::Accounts(list) if firing => list.into_iter().filter(|a| active.contains(a)).collect(),
+            Recipients::Accounts(list) => {
+                if let Some(a) = list.iter().find(|a| !active.contains(a)) {
+                    return Err(refuse(ErrorKind::Forbidden, &format!("{a} is not a member of this space")));
+                }
+                list
+            }
+        };
+        accounts.sort_unstable();
+        accounts.dedup();
+        if accounts.len() > notify::MAX_RECIPIENTS {
+            return Err(refuse(ErrorKind::Invalid, "a notification reaches at most 1000 members"));
+        }
+        let id = uuid::Uuid::now_v7().hyphenated().to_string();
+        let now_ms = self.clock.now_ms();
+        Ok(Notice {
+            id,
+            space: req.space,
+            from,
+            accounts,
+            class: req.class,
+            collapse_key: req.collapse_key,
+            sealed: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &req.sealed),
+            disclosed: req.disclosed,
+            created_ms: now_ms,
+            done: Vec::new(),
+            scheduled: firing,
+            reach: Vec::new(),
+            held: 0,
+        })
     }
 
     /// The schema, when the server has one.
@@ -753,7 +1226,43 @@ impl<S: SyncStore> Server<S> {
         self.schema.as_ref()
     }
 
-    /// Decides each change in order; after the first change that must wait, the rest wait too.
+    /// The records the push's plain changes create that the space holds already (deleted or not), when a
+    /// collection's access table needs to know (design §14.1 Rules): creating one writes over it, an update.
+    async fn existing_created<W: SpaceWrite + Send>(
+        &self,
+        w: &mut W,
+        info: &SpaceInfo,
+        changes: &[Envelope],
+    ) -> Result<HashSet<RecordKey>, CoreError> {
+        let Some(schema) = self.schema.as_deref().filter(|_| info.mode == SpaceMode::Readable) else {
+            return Ok(HashSet::new());
+        };
+        if !schema.kind_rules(Some(&info.kind)).per_op() {
+            return Ok(HashSet::new());
+        }
+        let keys: Vec<RecordKey> = changes
+            .iter()
+            .filter_map(|e| match e {
+                Envelope::Plain(cs) => Some(cs.ops.iter()),
+                Envelope::Sealed(_) => None,
+            })
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if keys.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let rows = w.read_records(&keys).await?;
+        Ok(rows.into_iter().flatten().map(|r| r.key).collect())
+    }
+
+    /// Decides each change in order; after the first change that must wait, the rest wait too. `existing`: the
+    /// records already there that changes create; an accepted change's creates join them.
     #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
@@ -764,6 +1273,8 @@ impl<S: SyncStore> Server<S> {
         changes: &[Envelope],
         known: &HashMap<ChangeId, KnownOutcome>,
         last: &mut HashMap<DeviceId, DeviceSeq>,
+        existing: &mut HashSet<RecordKey>,
+        policies: &Policies,
     ) -> Vec<Verdict> {
         let now = self.clock.now_ms();
         let mut verdicts = Vec::with_capacity(changes.len());
@@ -773,12 +1284,7 @@ impl<S: SyncStore> Server<S> {
             let v = if let Some((kind, why)) = &stopped {
                 Verdict::Later(*kind, format!("waiting for an earlier change: {why}"))
             } else if let Some(k) = known.get(&e.change_id()) {
-                Verdict::Known(match k {
-                    KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
-                    KnownOutcome::Rejected(code) => {
-                        rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
-                    }
-                })
+                Verdict::Known(known_outcome(k))
             } else {
                 let prev = last.get(&device).copied().unwrap_or_default();
                 if device_seq <= prev {
@@ -788,9 +1294,27 @@ impl<S: SyncStore> Server<S> {
                     Verdict::Later(ErrorKind::Conflict, format!("device sequence gap: expected {}", prev.next().0))
                 } else if !within_drift(e.hlc(), now) {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
+                } else if matches!(e, Envelope::Sealed(_)) && policies.min_rules > session.schema {
+                    // The space's rules need a newer app (design §7.3). This space waits; the device's others sync on.
+                    Verdict::Later(
+                        ErrorKind::UpgradeRequired,
+                        format!(
+                            "the space's rules need schema version {} or later; this app writes {}",
+                            policies.min_rules, session.schema
+                        ),
+                    )
                 } else {
-                    match self.check(session, info, member, space, e) {
-                        Ok(ops) => Verdict::Accept(ops),
+                    match self.check(session, info, member, space, e, existing, policies) {
+                        Ok(ops) => {
+                            if let Envelope::Plain(cs) = e {
+                                let made = ops.as_deref().unwrap_or(&cs.ops).iter().filter_map(|op| match op {
+                                    Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
+                                    _ => None,
+                                });
+                                existing.extend(made);
+                            }
+                            Verdict::Accept(ops)
+                        }
                         Err((kind, why)) => Verdict::Refuse(kind, why),
                     }
                 }
@@ -808,26 +1332,54 @@ impl<S: SyncStore> Server<S> {
         verdicts
     }
 
-    /// The commit for the verdicts: accepted changes and remembered refusals. An accepted change over the size limit
+    /// What the accepted changes of a readable or server space need to be judged against its record limits, its
+    /// account's, and Trash expiry.
+    async fn gates<W: SpaceWrite + Send>(
+        &self,
+        w: &mut W,
+        info: &SpaceInfo,
+        limits: &SpaceLimits,
+        account: Option<&AccountHold>,
+        changes: &[Envelope],
+        verdicts: &[Verdict],
+    ) -> Result<Gates<'_>, CoreError> {
+        let Some(schema) = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private) else {
+            return Ok(Gates::default());
+        };
+        let accepted = || {
+            changes.iter().zip(verdicts).filter_map(|(e, v)| match (e, v) {
+                (Envelope::Plain(cs), Verdict::Accept(_)) => Some(cs),
+                _ => None,
+            })
+        };
+        let records = RecordLimits::load(w, schema, limits, account, accepted()).await?;
+        let trash = TrashGate::load(w, schema, accepted()).await?;
+        Ok(Gates { records, trash })
+    }
+
+    /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
     /// becomes a refusal (`too_large`), and so does a chunk of a series in `deleted` or deleted by an earlier
-    /// change of the batch (`not_found`, design §9b). In a private space with a size quota, the first change that
-    /// doesn't fit and everything after it wait (`quota`, retried): nothing is lost, and the device's order holds. A
-    /// change that deletes series always fits, since it frees space.
+    /// change of the batch (`not_found`, design §9b). In a space with a size quota (`[limits]` for private spaces,
+    /// the space's own `limits.bytes`, or its account's), the first change that doesn't fit and everything after it
+    /// wait (`quota`, retried): nothing is lost, and the device's order holds. A change that deletes series always
+    /// fits, since it frees space. A change that would take a collection past the space's or the account's record
+    /// limit is refused for good (`quota`, `limit_reached`), and so is one that writes a record expired from Trash
+    /// (`not_found`, design §6.5).
+    #[allow(clippy::too_many_arguments)]
     fn batch(
         &self,
-        info: &SpaceInfo,
+        mut room: Room,
+        gates: &mut Gates<'_>,
         changes: &[Envelope],
+        stored: &[Envelope],
         series: &[SeriesIndex],
         mut deleted: HashSet<SeriesKey>,
         verdicts: &mut [Verdict],
-    ) -> Result<CommitBatch, CoreError> {
+    ) -> Result<(CommitBatch, Vec<PlanLimit>), CoreError> {
         let mut batch = CommitBatch::default();
-        // The store's own cap is the ceiling: past it the whole commit would fail.
-        let max = self.config.limits.max_change_bytes.min(self.store.caps().max_value_bytes);
-        let room = self.config.limits.max_private_space_bytes.filter(|_| info.mode == SpaceMode::Private);
-        let mut used = info.bytes;
+        let mut limited = Vec::new();
         let mut full: Option<String> = None;
-        for ((e, v), index) in changes.iter().zip(verdicts.iter_mut()).zip(series) {
+        for (((sent, e), v), index) in changes.iter().zip(stored).zip(verdicts.iter_mut()).zip(series) {
             if let Some(why) = &full {
                 if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
@@ -843,20 +1395,33 @@ impl<S: SyncStore> Server<S> {
             if matches!(v, Verdict::Accept(_)) {
                 let body = encode_body(e)?;
                 let size = body.len() as u64;
-                if body.len() > max {
+                // Read from what the device sent, in clear in readable and server spaces.
+                let kv = kv_latest(self.schema.as_deref(), sent);
+                // The limit is on what the device sent: it can't know what sealing adds.
+                let sent = if std::ptr::eq(sent, e) { body.len() } else { encode_body(sent)?.len() };
+                let max = self.config.limits.max_change_bytes;
+                // The store's own cap is the ceiling: past it the whole commit would fail.
+                if sent > max || body.len() > self.store.caps().max_value_bytes {
                     // Refused for good, like any other rule: the device keeps its other changes going.
-                    let why = format!("a {}-byte change; the limit is {max} (put large values in files)", body.len());
+                    let max = max.min(self.store.caps().max_value_bytes);
+                    let why = format!("a {sent}-byte change; the limit is {max} (put large values in files)");
                     *v = Verdict::Refuse(ErrorKind::TooLarge, why);
-                } else if let Some(room) = room
-                    && index.deleted.is_empty()
-                    && used.saturating_add(size) > room
-                {
-                    let why = format!("the space is full: it stores {used} of {room} bytes");
+                } else if let Some((limit, why)) = room.full(size).filter(|_| index.deleted.is_empty()) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
+                    limited.push(limit);
                     full = Some(why);
                     continue;
+                } else if let (Some(gate), Envelope::Plain(cs)) = (&gates.trash, e)
+                    && let Err(why) = gate.check(cs)
+                {
+                    *v = Verdict::Refuse(ErrorKind::NotFound, why);
+                } else if let (Some(limits), Envelope::Plain(cs)) = (gates.records.as_mut(), e)
+                    && let Err((limit, why)) = limits.admit(cs)
+                {
+                    limited.push(limit);
+                    *v = Verdict::Refuse(ErrorKind::Quota, why);
                 } else {
-                    used = used.saturating_add(size);
+                    room.take(size);
                     batch.entries.push(BatchEntry::Accept(NewChange {
                         change_id: e.change_id(),
                         device_id: e.device(),
@@ -864,6 +1429,7 @@ impl<S: SyncStore> Server<S> {
                         hlc: e.hlc(),
                         body,
                         series: index.chunk,
+                        kv,
                     }));
                     for key in &index.deleted {
                         if deleted.insert(*key) {
@@ -882,10 +1448,11 @@ impl<S: SyncStore> Server<S> {
                 }));
             }
         }
-        Ok(batch)
+        Ok((batch, limited))
     }
 
-    /// The rules for one new change.
+    /// The rules for one new change. `policies`: a private space's rules policies, by key epoch.
+    #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
         session: &Session,
@@ -893,6 +1460,8 @@ impl<S: SyncStore> Server<S> {
         member: Option<&teisync_storage::Member>,
         space: SpaceId,
         e: &Envelope,
+        existing: &HashSet<RecordKey>,
+        policies: &Policies,
     ) -> Result<Option<Vec<Op>>, (ErrorKind, String)> {
         if e.space() != space {
             return Err((ErrorKind::Invalid, "the change is for another space".into()));
@@ -932,9 +1501,40 @@ impl<S: SyncStore> Server<S> {
         if !member.is_some_and(|m| m.state == MemberState::Active) {
             return Err((ErrorKind::Forbidden, "not a member of this space".into()));
         }
+        // The author's role must write the space kind (`write_roles`, design §7.3); in a private space members'
+        // devices refuse the change otherwise, so take only what they will open. The default access policy leaves
+        // the role to this check.
+        if info.mode != SpaceMode::Server
+            && let Some(m) = member
+            && !self.schema.as_deref().map_or(DEFAULT_WRITE_ROLES, |s| s.write_roles(&info.kind)).contains(&m.role)
+        {
+            return Err((ErrorKind::Forbidden, "this role can't write here".into()));
+        }
         self.access.can_write(info, member, e)?;
+        // Who may create, update and delete in each collection and field group (design §14.1 Rules); devices check
+        // the same before they push.
+        if let (Envelope::Plain(cs), Some(schema), Some(m)) = (e, self.schema.as_deref(), member)
+            && info.mode == SpaceMode::Readable
+        {
+            schema
+                .kind_rules(Some(&info.kind))
+                .permits_all(m.role, &cs.ops, &|coll, rec| existing.contains(&RecordKey { coll, rec }))
+                .map_err(|why| (ErrorKind::Forbidden, why))?;
+        }
         match (info.mode, e) {
-            (SpaceMode::Private, Envelope::Sealed(s)) => self.check_sealed(session, s).map(|()| None),
+            (SpaceMode::Private, Envelope::Sealed(s)) => {
+                // The admin-signed policy of the change's epoch (design §7.3): the roles that may write the
+                // collection its header names, blinded under that epoch. Without one, `write_roles` alone decide.
+                if let (Some(p), Some(m)) = (policies.by_epoch.get(&s.header.epoch), member)
+                    && p.roles_for(&s.header.collection).is_some_and(|roles| !roles.contains(&m.role))
+                {
+                    return Err((
+                        ErrorKind::Forbidden,
+                        "the space's rules policy keeps this role out of that collection".into(),
+                    ));
+                }
+                self.check_sealed(session, s).map(|()| None)
+            }
             (SpaceMode::Private, Envelope::Plain(_)) => {
                 Err((ErrorKind::Invalid, "a private space takes sealed changes only".into()))
             }
@@ -945,7 +1545,8 @@ impl<S: SyncStore> Server<S> {
         }
     }
 
-    /// The changes as the log keeps them. Rewritten calls carry the handler's ops. Accepted sealed changes that ask
+    /// The changes as the log keeps them, before sealing. Rewritten calls carry the handler's ops; a call that writes
+    /// encrypted fields loses its arguments ([`fields::drop_arguments`]). Accepted sealed changes that ask
     /// for franking in a franked space kind carry the server's tag (design §7.6), and a slot that doesn't read
     /// refuses the change. Stamps a device sent are dropped: only the server stamps.
     fn as_logged(
@@ -956,17 +1557,23 @@ impl<S: SyncStore> Server<S> {
         verdicts: &mut [Verdict],
     ) -> Vec<Envelope> {
         let franking = self.config.franking.as_ref().filter(|f| f.franks(&info.kind));
+        let schema = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private);
         changes
             .into_iter()
             .zip(verdicts.iter_mut())
             .map(|(e, v)| {
-                let mut s = match (e, &mut *v) {
-                    (Envelope::Plain(mut cs), Verdict::Accept(Some(ops))) => {
-                        cs.ops.clone_from(ops);
+                let mut s = match e {
+                    Envelope::Plain(mut cs) => {
+                        let rewritten = if let Verdict::Accept(Some(ops)) = v { Some(ops.as_slice()) } else { None };
+                        if let Some(schema) = schema {
+                            fields::drop_arguments(schema, &mut cs, rewritten);
+                        }
+                        if let Some(ops) = rewritten {
+                            ops.clone_into(&mut cs.ops);
+                        }
                         return Envelope::Plain(cs);
                     }
-                    (Envelope::Sealed(s), _) => s,
-                    (e, _) => return e,
+                    Envelope::Sealed(s) => s,
                 };
                 s.stamps.clear();
                 if let Some(f) = franking
@@ -983,6 +1590,27 @@ impl<S: SyncStore> Server<S> {
             .collect()
     }
 
+    /// The rules policies a push to a private space answers to (design §7.3): the newest one's minimum rules version,
+    /// and each sealed change's epoch's policy.
+    async fn policies_for(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        changes: &[Envelope],
+    ) -> Result<Policies, CoreError> {
+        let epochs: std::collections::BTreeSet<u32> = changes
+            .iter()
+            .filter_map(|e| match e {
+                Envelope::Sealed(s) => Some(s.header.epoch),
+                Envelope::Plain(_) => None,
+            })
+            .collect();
+        if epochs.is_empty() {
+            return Ok(Policies::default());
+        }
+        self.policies(session.tenant, space, epochs).await
+    }
+
     /// A sealed change's signature, checked with the writer's registered key and no space key.
     fn check_sealed(&self, session: &Session, s: &SealedChange) -> Result<(), (ErrorKind, String)> {
         let bad = |_| (ErrorKind::Invalid, "the sealed change's signature doesn't verify".to_owned());
@@ -994,16 +1622,68 @@ impl<S: SyncStore> Server<S> {
     }
 }
 
+/// The bytes a push may still add: to the space, against the smaller of `[limits]` (private spaces) and its own limit,
+/// and to its account's spaces together, against the account's limit.
+struct Room {
+    /// (limit, bytes stored) of the space.
+    space: Option<(u64, u64)>,
+    /// (limit, bytes stored) of the account's spaces.
+    account: Option<(u64, u64)>,
+}
+
+impl Room {
+    fn new(info: &SpaceInfo, limits: &SpaceLimits, account: Option<&AccountHold>, private: Option<u64>) -> Self {
+        let server = private.filter(|_| info.mode == SpaceMode::Private);
+        let space = match (server, limits.bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Self {
+            space: space.map(|limit| (limit, info.bytes)),
+            account: account.and_then(|h| h.limits.bytes.map(|limit| (limit, h.usage.bytes))),
+        }
+    }
+
+    /// Which limit `size` more bytes don't fit, and why, if they don't.
+    fn full(&self, size: u64) -> Option<(PlanLimit, String)> {
+        if let Some((limit, used)) = self.space.filter(|(limit, used)| used.saturating_add(size) > *limit) {
+            let why = format!("the space is full: it stores {used} of {limit} bytes");
+            return Some((PlanLimit { scope: "space", limit: "bytes" }, why));
+        }
+        let (limit, used) = self.account.filter(|(limit, used)| used.saturating_add(size) > *limit)?;
+        let why = format!("the account is full: its spaces store {used} of {limit} bytes");
+        Some((PlanLimit { scope: "account", limit: "bytes" }, why))
+    }
+
+    fn take(&mut self, size: u64) {
+        for (_, used) in self.space.iter_mut().chain(self.account.iter_mut()) {
+            *used = used.saturating_add(size);
+        }
+    }
+}
+
+/// What a push's accepted changes are judged against besides the rules, in readable and server spaces.
+#[derive(Default)]
+struct Gates<'s> {
+    /// The space's record limits (design §8.3), when the changes touch a limited collection.
+    records: Option<RecordLimits<'s>>,
+    /// The expired records the changes write (design §6.5), when there are any.
+    trash: Option<TrashGate>,
+}
+
 /// Why a chunk of a deleted series is refused.
 const SERIES_DELETED: &str = "the series was deleted";
 
 /// What each change says about series (design §7.2): from the ops of a plain change, from the authenticated
-/// header of a sealed one. A sealed change whose index doesn't read is refused.
+/// header of a sealed one. A sealed change whose series or kv index (§5) doesn't read is refused.
 fn series_indexes(changes: &[Envelope], verdicts: &mut [Verdict]) -> Vec<SeriesIndex> {
     changes
         .iter()
         .zip(verdicts.iter_mut())
         .map(|(e, v)| {
+            if e.kv_index().is_err() && matches!(v, Verdict::Accept(_)) {
+                *v = Verdict::Refuse(ErrorKind::Invalid, "the change's kv index doesn't read".into());
+            }
             e.series_index().unwrap_or_else(|_| {
                 if matches!(v, Verdict::Accept(_)) {
                     *v = Verdict::Refuse(ErrorKind::Invalid, "the change's series index doesn't read".into());
@@ -1066,6 +1746,33 @@ impl Have {
     }
 }
 
+/// What a change that writes one key of a kv collection keeping only its latest entries tells the store (design §5):
+/// the key's digest and when the entry lapses, `ttl_ms` after the change's stamp. Read from the ops of a plain change,
+/// and from the authenticated header of a sealed one (the key blinded for its epoch, §7.2), which members check
+/// against the body. A sealed change whose index doesn't read says nothing, so its key keeps every change.
+fn kv_latest(schema: Option<&Schema>, e: &Envelope) -> Option<KvLatest> {
+    let (coll, key) = match e {
+        Envelope::Plain(cs) => cs.kv_key().map(|(coll, key)| (coll, kv_digest(coll, key)))?,
+        Envelope::Sealed(_) => e.kv_index().ok().flatten()?,
+    };
+    let c = schema?.by_id(coll).filter(|c| c.latest())?;
+    Some(KvLatest { key: KvKey { coll, key }, lapses_ms: c.kv_ttl_ms().map(|ttl| e.hlc().ms().saturating_add(ttl)) })
+}
+
+/// A kv key's digest in readable and server spaces, which the server indexes:
+/// `SHA-256("teisync/v1/kv-key" ‖ collection (4, BE) ‖ key)`, the first 16 bytes.
+fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"teisync/v1/kv-key");
+    h.update(coll.0.to_be_bytes());
+    h.update(key);
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
 /// The window key for one account's own list (a personal feed).
 pub fn account_key(account: AccountId) -> String {
     format!("account:{account}")
@@ -1105,6 +1812,28 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
         Some(Envelope::Sealed(s))
     } else {
         postcard::from_bytes(body).ok().map(Envelope::Plain)
+    }
+}
+
+/// A space as its members' devices are told of it.
+fn grant(info: SpaceInfo, role: u16) -> SpaceGrant {
+    SpaceGrant {
+        space: info.id,
+        kind: info.kind,
+        mode: info.mode,
+        status: info.status,
+        role: u32::from(role),
+        parent: info.parent,
+    }
+}
+
+/// The answer to a change pushed again.
+fn known_outcome(k: &KnownOutcome) -> PushOutcome {
+    match k {
+        KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
+        KnownOutcome::Rejected(code) => {
+            rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
+        }
     }
 }
 

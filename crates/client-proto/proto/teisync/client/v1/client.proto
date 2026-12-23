@@ -185,6 +185,142 @@ enum Method {
   METHOD_PASSKEY_PRF_INPUT = 81;
   // PasskeyRefRequest -> PasskeyRefReply. Local.
   METHOD_PASSKEY_REF = 82;
+  // RotateAccountRequest -> RecoverReply. Locks everything: moves the account to a new root key (design §7.3).
+  // Needs the network, OpenRequest.account_root and api_url. The client stops: open it again with the new key.
+  METHOD_ROTATE_ACCOUNT = 83;
+  // AdoptAccountChangeRequest -> AdoptAccountChangeReply. Takes the new root key another device of the account
+  // moved it to. Needs the network, OpenRequest.account_root and api_url.
+  METHOD_ADOPT_ACCOUNT_CHANGE = 84;
+  // IdentityChangesRequest -> IdentityChangesReply. Members' identity changes in a private space. Local.
+  METHOD_IDENTITY_CHANGES = 85;
+  // ResetAccountRequest -> RecoverReply. Starts the account fresh with a new root key on its sign-in alone
+  // (design §7.3). Needs the network.
+  METHOD_RESET_ACCOUNT = 86;
+  // OpenPrivateSpaceRequest -> OpenPrivateSpaceReply. Opens a space the server already created private (a private
+  // personal space): local, before the first connection too; its key log starts in the background. Needs
+  // OpenRequest.account_root and api_url.
+  METHOD_OPEN_PRIVATE_SPACE = 160;
+  // PrivateStateRequest -> PrivateStateReply. How far a space opened with METHOD_OPEN_PRIVATE_SPACE is. Local.
+  METHOD_PRIVATE_STATE = 161;
+  // ExportSpaceRequest -> ExportSpaceReply. Writes a space as a zip of JSON lines and its files (design §8b).
+  // Downloads the files this device doesn't have.
+  METHOD_EXPORT_SPACE = 190;
+  // ImportSpaceRequest -> ImportSpaceReply. Reads such a zip into a new local space. Local: no network.
+  METHOD_IMPORT_SPACE = 191;
+  // CreateShareRequest -> CreateShareReply. Makes a share link: the content sealed under a new secret that only the
+  // returned URL's fragment carries (#173). Admins only. Needs the network.
+  METHOD_CREATE_SHARE = 200;
+  // SharesRequest -> SharesReply. A space's live share links (admins only). Needs the network.
+  METHOD_SHARES = 201;
+  // RevokeShareRequest -> RevokeShareReply. Revokes a share link; its next open fails. Needs the network.
+  METHOD_REVOKE_SHARE = 202;
+  // ReadShareRequest -> ReadShareReply. Opens a share link from its URL, as the browser reader does, and counts one
+  // open. Needs no account; needs the network.
+  METHOD_READ_SHARE = 203;
+  // SendEphemeralHttpRequest -> SendEphemeralHttpReply. Ephemeral messages over HTTP from the background (design
+  // §6.6). Needs the network, OpenRequest.api_url and a token bound to this device.
+  METHOD_SEND_EPHEMERAL_HTTP = 220;
+  // WatchRequest -> WatchReply. This device shows an ephemeral channel (a map that is open), so the devices sending
+  // on it learn someone watches. Counted per call: each WATCH is ended by one UNWATCH. Local.
+  METHOD_WATCH = 221;
+  // UnwatchRequest -> UnwatchReply. Ends one WATCH of the channel; the last one stops watching. Local.
+  METHOD_UNWATCH = 222;
+  // WatchersRequest -> WatchersReply. How many other devices watch a channel this device sends on. Local.
+  METHOD_WATCHERS = 223;
+  // 83 to 86: account key rotation (#151).
+  // SaveRecoveryContactsRequest -> SaveRecoveryContactsReply. Recovery contacts (design §7.4). Needs the network,
+  // OpenRequest.account_root and api_url.
+  METHOD_SAVE_RECOVERY_CONTACTS = 87;
+  // RecoveryContactsRequest -> RecoveryContactsReply. Needs the network, OpenRequest.account_root and api_url.
+  METHOD_RECOVERY_CONTACTS = 88;
+  // DeleteRecoveryContactsRequest -> DeleteRecoveryContactsReply. Needs the network.
+  METHOD_DELETE_RECOVERY_CONTACTS = 89;
+  // RecoveryAsksRequest -> RecoveryAsksReply. Asks to this account as a recovery contact. Needs the network.
+  METHOD_RECOVERY_ASKS = 90;
+  // RecoveryAskBeginRequest -> RecoveryAskBeginReply. As a contact: waits for the asking device; the code to compare.
+  METHOD_RECOVERY_ASK_BEGIN = 91;
+  // RecoveryAskApproveRequest -> RecoveryAskApproveReply. As a contact, after the owner read the same code.
+  METHOD_RECOVERY_ASK_APPROVE = 92;
+  // RecoveryAskDenyRequest -> RecoveryAskDenyReply. As a contact.
+  METHOD_RECOVERY_ASK_DENY = 93;
+  // ContactRecoveryStartRequest -> ContactRecoveryStartReply. On a new device with no key. Needs the network.
+  METHOD_CONTACT_RECOVERY_START = 94;
+  // ContactRecoveryAskRequest -> ContactRecoveryAskReply. Asks one contact for its share.
+  METHOD_CONTACT_RECOVERY_ASK = 95;
+  // ContactRecoveryCodeRequest -> ContactRecoveryCodeReply. Waits for the contact; the code to read to it.
+  METHOD_CONTACT_RECOVERY_CODE = 96;
+  // ContactRecoveryCollectRequest -> ContactRecoveryCollectReply. Waits for the contact's approval.
+  METHOD_CONTACT_RECOVERY_COLLECT = 97;
+  // ContactRecoveryFinishRequest -> RecoverReply. The account root key, from the threshold of shares.
+  METHOD_CONTACT_RECOVERY_FINISH = 98;
+  // ContactRecoveryCancelRequest -> ContactRecoveryCancelReply. Ends the asks still open.
+  METHOD_CONTACT_RECOVERY_CANCEL = 99;
+  // AttachSpaceRequest -> AttachSpaceReply. Puts a private space under a parent space, whose members become members
+  // of it. Needs the network and OpenRequest.api_url.
+  METHOD_ATTACH_SPACE = 230;
+  // DetachSpaceRequest -> DetachSpaceReply. Takes a private space out of its parent and starts a new key epoch. Needs
+  // the network and OpenRequest.api_url.
+  METHOD_DETACH_SPACE = 231;
+  // AskToJoinRequest -> AskToJoinReply. Asks to join a readable or server space; the app's backend decides. Needs the
+  // network and OpenRequest.api_url.
+  METHOD_ASK_TO_JOIN = 232;
+  // ScheduleNotifyRequest -> ScheduleNotifyReply. Arms or re-arms one of the account's scheduled notifications
+  // (#181): the server sends it at a set time, or once the account's devices stop extending it (a dead-man's
+  // switch). The payload is sealed on this device in a private space. Needs the network and OpenRequest.api_url.
+  METHOD_SCHEDULE_NOTIFY = 260;
+  // ExtendScheduledRequest -> ExtendScheduledReply. The heartbeat of a scheduled notification. Needs the network.
+  METHOD_EXTEND_SCHEDULED = 261;
+  // CancelScheduledRequest -> CancelScheduledReply. Cancels a scheduled notification. Needs the network.
+  METHOD_CANCEL_SCHEDULED = 262;
+  // ScheduledRequest -> ScheduledReply. The account's armed scheduled notifications. Needs the network.
+  METHOD_SCHEDULED = 263;
+  // LeftSpacesRequest -> LeftSpacesReply. The spaces this device dropped because the account lost access to them.
+  // Local.
+  METHOD_LEFT_SPACES = 280;
+  // DismissLeftSpacesRequest -> DismissLeftSpacesReply. Takes spaces off METHOD_LEFT_SPACES. Local.
+  METHOD_DISMISS_LEFT_SPACES = 281;
+  // SetPushTargetRequest -> SetPushTargetReply. Registers, or updates, where notifications reach this device (#180).
+  // Needs the network and OpenRequest.api_url.
+  METHOD_SET_PUSH_TARGET = 290;
+  // RemovePushTargetRequest -> RemovePushTargetReply. Removes one of this device's push targets. Needs the network.
+  METHOD_REMOVE_PUSH_TARGET = 291;
+  // PushTargetsRequest -> PushTargetsReply. This device's push targets, without their tokens. Needs the network.
+  METHOD_PUSH_TARGETS = 292;
+  // NotifyRequest -> NotifyReply. Notifies members of a space now; the payload is sealed on this device in a private
+  // space. Needs the network and OpenRequest.api_url.
+  METHOD_NOTIFY = 293;
+  // NoticeBundleRequest -> NoticeBundleReply. What a notification extension needs to open pushes for some spaces
+  // (METHOD_OPEN_PUSH with a bundle), and nothing else of them. Local.
+  METHOD_NOTICE_BUNDLE = 294;
+  // OpenPushRequest -> OpenPushReply. Opens a push that arrived, with this device's keys or with a bundle from
+  // METHOD_NOTICE_BUNDLE. Local: no network; with a bundle, the database isn't read either.
+  METHOD_OPEN_PUSH = 295;
+  // AddLiveShareRequest -> AddLiveShareReply. Seals copies of what this device sends on a share link's live channel
+  // for the link's holders from now on (another device made the link; #173). Needs the network.
+  METHOD_ADD_LIVE_SHARE = 300;
+  // LiveSharesRequest -> LiveSharesReply. The share links this device seals live copies for, without their secrets.
+  // Local.
+  METHOD_LIVE_SHARES = 301;
+  // DropLiveShareRequest -> DropLiveShareReply. Stops sealing live copies for a share link on this device (the link
+  // stays). Local.
+  METHOD_DROP_LIVE_SHARE = 302;
+  // SupportRequestsRequest -> SupportRequestsReply. Support operators' requests to act for this account (#191),
+  // newest first, pending and past. Needs the network and the person's own sign-in.
+  METHOD_SUPPORT_REQUESTS = 320;
+  // ApproveSupportRequest -> ApproveSupportReply. Approves a pending support request: its operator may act for this
+  // account, read-only unless it said otherwise, until it ends. Needs the network.
+  METHOD_APPROVE_SUPPORT = 321;
+  // DenySupportRequest -> DenySupportReply. Turns a pending support request down. Needs the network.
+  METHOD_DENY_SUPPORT = 322;
+  // RevokeSupportRequest -> RevokeSupportReply. Ends a pending or active support request: its access is refused at
+  // once. Needs the network.
+  METHOD_REVOKE_SUPPORT = 323;
+  // LeaveWithRequest -> LeaveWithReply. Moves the records this account created in a space to another space, then
+  // leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
+  METHOD_LEAVE_WITH = 330;
+  // SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+  // Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+  METHOD_SEARCH = 350;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -214,6 +350,8 @@ message Error {
   ErrorCode code = 1;
   // For logs and developers; not for people.
   string message = 2;
+  // How long to wait before trying again, in milliseconds, when the server said (a rate limit does); 0 otherwise.
+  uint64 retry_after_ms = 3;
 }
 
 // Opens a database and the engine around it.
@@ -241,6 +379,12 @@ message OpenRequest {
   // How long a record from a window stays on the device after no window lists it (ms); absent for the engine's
   // default (7 days). Records in spaces synced in full are never evicted.
   optional uint64 window_ttl_ms = 10;
+  // Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+  // a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+  // memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+  // v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+  // INVALID. Ignored for an in-memory database.
+  bytes store_key = 11;
 }
 
 // Where the files API is and where files are kept on this device.
@@ -471,6 +615,11 @@ message Row {
   uint64 created_hlc = 5;
   // Its newest write's hybrid clock reading.
   uint64 updated_hlc = 6;
+  // The account that created it (design §14.1, G1), when this device knows it: an account id (16 bytes) in readable
+  // and server spaces, the account's identity key (32 bytes) in private spaces; empty when unknown.
+  bytes created_by = 7;
+  // The account of its newest write (the last writer), the same way.
+  bytes updated_by = 8;
 }
 
 // Reads one record (also when in Trash).
@@ -574,6 +723,10 @@ message ChangesItem {
   repeated Touched kv = 2;
   // The reader fell behind and changes were dropped: re-run every query.
   bool lagged = 3;
+  // Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+  // device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+  // for an app that wasn't listening or fell behind.
+  repeated bytes left_spaces = 4;
 }
 
 // A collection of a space that changed.
@@ -676,6 +829,12 @@ message AttachRequest {
   string media_type = 4;
   // Its name, if it has one.
   optional string name = 5;
+  // With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+  // not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+  // upload names the field, so the server applies the same policy. Empty for none.
+  string collection = 6;
+  // The field's name in `collection`.
+  string field = 7;
 }
 
 // The file is staged.
@@ -832,7 +991,7 @@ message AddMemberRequest {
 message AddMemberReply {}
 
 // Removes a member and moves the space to a new key epoch that only the remaining members receive. The removed
-// account keeps what it could already read, and can't read anything new.
+// account can't read anything new, and its devices drop the space (METHOD_LEFT_SPACES).
 message RemoveMemberRequest {
   // The space (16 bytes).
   bytes space = 1;
@@ -934,6 +1093,9 @@ message SendRequest {
   teisync.sync.v1.ValueMsg value = 3;
   // How long receivers keep it (ms); 0 for the channel's own.
   uint32 ttl_ms = 4;
+  // METHOD_SEND_EPHEMERAL_HTTP: when the app made it (this device's clock, Unix ms; 0: when sent). It orders the
+  // message, so a batch sent again after a failure keeps its place. METHOD_SEND sends at once and ignores it.
+  uint64 at_ms = 5;
 }
 
 // The message was queued (the server enforces the channel's size and rate).
@@ -1028,6 +1190,8 @@ enum SpaceStatus {
   SPACE_STATUS_FROZEN = 3;
   // Kept for history only.
   SPACE_STATUS_ARCHIVED = 4;
+  // Being deleted: its data goes soon, and it takes no writes.
+  SPACE_STATUS_DELETING = 5;
 }
 
 // The signed-in account.
@@ -1139,6 +1303,210 @@ message PasskeyRefReply {
   // 32 bytes.
   bytes ref = 1;
 }
+
+// Locks everything: moves this account to a new root key, so a lost or revoked device that kept the old one can't
+// act as the account or read anything written from now on. The devices in `keep` get the new key (they take it with
+// ADOPT_ACCOUNT_CHANGE); every other device is removed, and every recovery envelope and passkey wrap deleted. This
+// device is always kept. Answers RecoverReply with the new root key: keep it in the platform's key store and open
+// the client again with it; this client stops. Save a new recovery code afterwards.
+message RotateAccountRequest {
+  // Devices of this account to keep (16 bytes each), as DevicesReply lists them.
+  repeated bytes keep = 1;
+}
+
+// Starts the signed-in account fresh when every device and the recovery code are lost: a new root key, and the
+// server re-pins the account to it on `token` alone. Every device is removed and every recovery envelope and
+// passkey wrap deleted; members of its private spaces see an IdentityChange with `signed` false, and an admin
+// re-adds the new card. Ask the identity provider for a step-up first. Fails with NOT_FOUND when the account has
+// no keys yet. Answers RecoverReply with the new root key: open the client with it and save a new recovery code.
+message ResetAccountRequest {
+  // The app's sign-in token for the account.
+  string token = 1;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 2;
+}
+
+// Splits this account's root key among recovery contacts: any `threshold` of them (at least 2) give it back to a
+// new device when every device and the recovery code are lost; fewer learn nothing. Replaces the contacts saved
+// before.
+message SaveRecoveryContactsRequest {
+  // The contacts' cards (AccountCardReply.card), 2 to 8.
+  repeated bytes cards = 1;
+  // How many contacts give the key back.
+  uint32 threshold = 2;
+}
+
+message SaveRecoveryContactsReply {}
+
+// This account's recovery contacts, as saved.
+message RecoveryContactsRequest {}
+
+message RecoveryContactsReply {
+  // False when the account keeps none.
+  bool present = 1;
+  // How many contacts give the key back.
+  uint32 threshold = 2;
+  // The contacts' identity keys (32 bytes each), in the order saved.
+  repeated bytes contacts = 3;
+  // When they were saved (Unix milliseconds).
+  uint64 created_ms = 4;
+}
+
+message DeleteRecoveryContactsRequest {}
+
+message DeleteRecoveryContactsReply {
+  // Whether there were any.
+  bool existed = 1;
+}
+
+// The open asks to this account as another account's recovery contact.
+message RecoveryAsksRequest {}
+
+message RecoveryAsksReply {
+  repeated RecoveryAsk asks = 1;
+}
+
+// An ask to this account as a recovery contact.
+message RecoveryAsk {
+  // Its id.
+  string id = 1;
+  // The account asking for its key back (16 bytes).
+  bytes owner = 2;
+  // When its new device made it (Unix milliseconds, the server's clock).
+  int64 created_ms = 3;
+  // When it lapses.
+  int64 expires_ms = 4;
+  // Whether this account has begun answering it.
+  bool challenged = 5;
+}
+
+// Begins answering an ask and waits for the asking device; returns the code to compare. Approve only when the
+// account's owner, on a call with this user (never through the app), reads the same digits; else deny.
+message RecoveryAskBeginRequest {
+  // RecoveryAsk.id.
+  string id = 1;
+}
+
+message RecoveryAskBeginReply {
+  // Its id, for RECOVERY_ASK_APPROVE and RECOVERY_ASK_DENY.
+  string id = 1;
+  // The six digits the owner's new device shows.
+  string code = 2;
+  // The identity key asking (32 bytes).
+  bytes owner_identity = 3;
+}
+
+// Hands this account's share to the asking device, sealed to it and signed by this account.
+message RecoveryAskApproveRequest {
+  string id = 1;
+}
+
+message RecoveryAskApproveReply {}
+
+// Turns an ask down.
+message RecoveryAskDenyRequest {
+  string id = 1;
+}
+
+message RecoveryAskDenyReply {}
+
+// Starts getting the signed-in account's keys back from its recovery contacts, on a new device with no key. Fails
+// with NOT_FOUND when the account keeps none.
+message ContactRecoveryStartRequest {
+  // The app's sign-in token for the account.
+  string token = 1;
+  // The server's base URL; empty for OpenRequest.api_url.
+  string url = 2;
+}
+
+// Takes the account's new root key after another of its devices locked everything and kept this one (or finishes a
+// move this device started).
+message AdoptAccountChangeRequest {}
+
+message AdoptAccountChangeReply {
+  // The new root key (32 bytes), for OpenRequest.account_root; empty when there is nothing to take. When set, the
+  // client stops: open it again with the new key.
+  bytes account_root = 1;
+}
+
+// The identity changes in a private space (a member locked everything and moved to a new root key), oldest first,
+// from its membership log on this device.
+message IdentityChangesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+message IdentityChangesReply {
+  repeated IdentityChange changes = 1;
+}
+
+// One member's move to a new identity: the same account, with new keys. Show it as a key-change notice.
+message IdentityChange {
+  // The identity key before (32 bytes).
+  bytes old_identity = 1;
+  // The identity key after (32 bytes).
+  bytes new_identity = 2;
+  // True when the old identity signed the move (the account locked everything): the space moved the member with
+  // its role. False for a fresh start the server reports (RESET_ACCOUNT): the space still names old_identity until
+  // an admin who confirmed it with the account's owner removes it and adds `card`.
+  bool signed = 3;
+  // The new identity's card, for a fresh start (AddMemberRequest.card); empty for a signed move.
+  bytes card = 4;
+}
+
+message ContactRecoveryStartReply {
+  // The recovery's handle in this engine, for the CONTACT_RECOVERY_* methods.
+  string session = 1;
+  // How many contacts must answer.
+  uint32 threshold = 2;
+  // The contacts' identity keys (32 bytes each).
+  repeated bytes contacts = 3;
+}
+
+// Asks one contact for its share. Call the contact, then CONTACT_RECOVERY_CODE.
+message ContactRecoveryAskRequest {
+  string session = 1;
+  // The contact's identity key (32 bytes), from ContactRecoveryStartReply.contacts.
+  bytes contact = 2;
+}
+
+message ContactRecoveryAskReply {
+  // The ask's id.
+  string id = 1;
+}
+
+// Waits for the contact to begin answering; returns the six digits to read to it.
+message ContactRecoveryCodeRequest {
+  string session = 1;
+  string id = 2;
+}
+
+message ContactRecoveryCodeReply {
+  string code = 1;
+}
+
+// Waits for the contact's approval and keeps its share.
+message ContactRecoveryCollectRequest {
+  string session = 1;
+  string id = 2;
+}
+
+message ContactRecoveryCollectReply {
+  // How many shares this device holds now.
+  uint32 collected = 1;
+}
+
+// The account keys, rebuilt from the shares collected (at least the threshold). Answers RecoverReply.
+message ContactRecoveryFinishRequest {
+  string session = 1;
+}
+
+// Ends the asks still open and forgets the recovery.
+message ContactRecoveryCancelRequest {
+  string session = 1;
+}
+
+message ContactRecoveryCancelReply {}
 
 // The account's keys.
 message RecoverReply {
@@ -1355,8 +1723,86 @@ message DeclineRequest {
 // The invitation was declined.
 message DeclineReply {}
 
-// Leaves a private space. The account stops receiving it at once and keeps what it could already read; a remaining
-// member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
+// Leaves a space with the records this account created there (design §14.1 G1, #156): each moves to `to` with the
+// same id and its values as merged (other members' edits included), and leaves a tombstone in `from` naming `to`,
+// in changes of at most 200 records. Records others created stay, and so do key-value entries and series chunks;
+// only records this device holds move. The copies in `to` go first and the server takes them (it waits up to
+// `timeout_ms` in all; sync must be on) before the tombstones in `from` do; a refused copy stops it there. In a
+// private space it then leaves, unless the server refused a change of the move.
+// A readable or server space's membership is the app's backend's, so there it stops after the moves. Files attached
+// to moved records stay held by `from` alone. Call it again when `pending` is above 0 or leaving failed:
+// it moves nothing twice. Fails with INVALID when the account isn't known yet (before the first connection, or a
+// private space without OpenRequest.account_root) or `from` and `to` are the same.
+message LeaveWithRequest {
+  // The space to leave (16 bytes).
+  bytes from = 1;
+  // The space the records go to (16 bytes).
+  bytes to = 2;
+  // How long to wait for the server, in milliseconds.
+  uint64 timeout_ms = 3;
+}
+
+// Searches the records of a table collection this device holds for text in its `fts` fields: records holding
+// every word (the last one as a prefix unless the text ends with a space; case and diacritics don't matter; FTS5
+// query syntax is taken as words), best first. Text with no word finds nothing. Records in Trash aren't found. Fails
+// with NOT_FOUND for an unknown collection and INVALID for one without `fts` fields.
+message SearchRequest {
+  // The space (16 bytes); empty searches every space.
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // What the person typed.
+  string text = 3;
+  // The most hits: 0 takes 20, at most 1000.
+  uint32 limit = 4;
+  // Asks for an excerpt of the best-matching field of each hit, marked up so.
+  SearchSnippet snippet = 5;
+}
+
+// How a search marks up each hit's excerpt.
+message SearchSnippet {
+  // Put before each matched word.
+  string open = 1;
+  // Put after each matched word.
+  string close = 2;
+  // Put where the excerpt cuts the text.
+  string ellipsis = 3;
+  // The most words in the excerpt: 0 takes 16, at most 64.
+  uint32 tokens = 4;
+}
+
+// The hits, best first.
+message SearchReply {
+  // One per record found.
+  repeated SearchHit hits = 1;
+}
+
+// One record a search found.
+message SearchHit {
+  // Its space (16 bytes).
+  bytes space = 1;
+  // Its id (16 bytes).
+  bytes id = 2;
+  // How well it matches (BM25, higher is better).
+  double score = 3;
+  // The excerpt, when the request asked for one.
+  optional string snippet = 4;
+}
+
+// What it did.
+message LeaveWithReply {
+  // The records this call marked as moved in `from`.
+  uint64 moved = 1;
+  // Changes of the two spaces the server didn't have yet when it stopped waiting.
+  uint64 pending = 2;
+  // Whether it left the space.
+  bool left = 3;
+  // Changes of a move between the two spaces the server refused (CouldntSync): while any is there, it doesn't leave.
+  uint64 refused = 4;
+}
+
+// Leaves a private space. The account stops receiving it at once, and its devices drop the space
+// (METHOD_LEFT_SPACES); a remaining member's device starts a new key epoch on its own, so the account reads nothing written after. The space keeps an
 // admin: its last admin hands the role over first (SetRoleRequest), and its last member deletes it instead
 // (DeletePrivateSpaceRequest). Fails with CONFLICT when the members changed first; try again once it has synced.
 message LeaveRequest {
@@ -1366,6 +1812,44 @@ message LeaveRequest {
 
 // The account left.
 message LeaveReply {}
+
+// Asks to join a readable or server space (a club, a team): the app's backend decides through the admin API, and the
+// space syncs once the membership is active. Fails with FORBIDDEN for an account the space banned, and INVALID for a
+// private space (those take invitations).
+message AskToJoinRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// What asking did.
+message AskToJoinReply {
+  // True when the request is stored; false when this account is in the space already.
+  bool requested = 1;
+}
+
+// Puts a private space under another one: the parent's members become members of it, with their role there, and read
+// all of it. Whoever joins the parent later opens every space under it too, and when someone leaves the parent its
+// spaces start new epochs on their own. Only an admin of the space who may write in the parent can; a parent can't
+// have a parent itself. Fails with CONFLICT when the members changed first; try again once it has synced.
+message AttachSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The parent space (16 bytes).
+  bytes parent = 2;
+}
+
+// The space is under the parent.
+message AttachSpaceReply {}
+
+// Takes a private space out of its parent (a bike is sold) and starts a new key epoch: the parent's members stop
+// receiving it at once and read nothing written after. The space's own members stay. Only an admin of the space can.
+message DetachSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space has no parent.
+message DetachSpaceReply {}
 
 // Gives a member a new role: hands the admin role over, or changes a writer to a reader. Only an admin can, and the
 // space must keep an admin.
@@ -1511,6 +1995,39 @@ message CouldntSync {
   string message = 3;
 }
 
+// The spaces this device dropped because the account lost access to them (it left, was removed or banned, or the
+// space was deleted), oldest first, so the app can tell the person. Each stays listed until
+// METHOD_DISMISS_LEFT_SPACES, or until the account is back in the space, which then syncs from the start. A space
+// that is only read-only, frozen or archived is still the account's and keeps its data.
+message LeftSpacesRequest {}
+
+// The spaces dropped.
+message LeftSpacesReply {
+  // Oldest first.
+  repeated LeftSpace spaces = 1;
+}
+
+// A space this device dropped because the account lost access to it.
+message LeftSpace {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Its kind, as the last handshake that listed it said; empty when none did (joined and lost between two lists).
+  string kind = 2;
+  // When this device dropped it (Unix ms).
+  uint64 left_ms = 3;
+  // How many changes made on this device and not yet synced went to METHOD_COULDNT_SYNC (code `forbidden`).
+  uint32 couldnt_sync = 4;
+}
+
+// Takes spaces off METHOD_LEFT_SPACES once the app has told the person. Spaces not listed are skipped.
+message DismissLeftSpacesRequest {
+  // The spaces (16 bytes each).
+  repeated bytes spaces = 1;
+}
+
+// The spaces are off the list.
+message DismissLeftSpacesReply {}
+
 // Changes from the server this device couldn't open (a missing key, a bad signature).
 message QuarantinedRequest {}
 
@@ -1558,6 +2075,12 @@ message AttachPathRequest {
   string media_type = 4;
   // Its name, if it has one.
   optional string name = 5;
+  // With `field`: the blob field the file is for. The file is stored the way the field's `upload` says (`mode` is
+  // not used) and refused at once (kind `too_large` or `invalid`) past the field's `max_bytes` or `types`; the
+  // upload names the field, so the server applies the same policy. Empty for none.
+  string collection = 6;
+  // The field's name in `collection`.
+  string field = 7;
 }
 
 // Writes a file's bytes to a path without holding the file in memory: downloaded chunk by chunk, each checked, and
@@ -1824,3 +2347,674 @@ message FrankingCommitmentReply {
   // 32 bytes.
   bytes commitment = 1;
 }
+
+// Opens a space the server already created private, such as the personal space of a server with
+// `[personal_space] mode = "private"`, or a private space the app's backend created with this account as admin. Local
+// and offline: call it before the first write. Writes wait on this device and are sealed once the space's first key
+// exists, never sent plain; the engine starts the key log once a handshake lists the space as private with this
+// account as admin, and resumes after a restart. Calling it again changes nothing. A space's mode is fixed: fails with
+// INVALID when the last handshake listed the space as readable.
+message OpenPrivateSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space is private on this device; follow it with METHOD_PRIVATE_STATE.
+message OpenPrivateSpaceReply {}
+
+// How far a space opened with METHOD_OPEN_PRIVATE_SPACE is on this device.
+message PrivateStateRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// How far a private space is on this device.
+enum PrivateState {
+  // Not sent.
+  PRIVATE_STATE_UNSPECIFIED = 0;
+  // Not private on this device: never opened here, and no key of it arrived.
+  PRIVATE_STATE_NOT_OPENED = 1;
+  // Private here without a key yet: waiting for the first connection, the server, or the key log to start. Writes
+  // wait on this device.
+  PRIVATE_STATE_WAITING = 2;
+  // This device holds a key of the space: writes are sealed and sync.
+  PRIVATE_STATE_PRIVATE = 3;
+  // Failed: the server keeps the space readable (or server mode), and a space's mode is fixed. The space is plain
+  // on this device again, unless writes made while it was private here wait: those stay here until discarded.
+  PRIVATE_STATE_NOT_PRIVATE_ON_SERVER = 4;
+  // Failed: the space has no key log yet and this account isn't its admin.
+  PRIVATE_STATE_NOT_ADMIN = 5;
+  // Failed: the last handshake didn't list the space for this account (a wrong id, or not a member).
+  PRIVATE_STATE_NOT_MEMBER = 6;
+  // The space's rules policy needs a newer schema than this app's: the device neither seals nor opens there, and
+  // its writes wait, until the app updates.
+  PRIVATE_STATE_NEEDS_UPDATE = 7;
+}
+
+// The state.
+message PrivateStateReply {
+  // Where it is.
+  PrivateState state = 1;
+}
+
+// Writes a space this device holds to a zip (design §8b): every record, append chunk, kv entry and series chunk,
+// decrypted, as JSON lines named by the schema, each file's bytes, and a manifest. A file it can't get is listed in
+// the reply, not fatal. The zip appears at the path only once complete.
+message ExportSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // Where to write the zip on this device.
+  string path = 2;
+}
+
+// What an export wrote, or an import read.
+message ExportCounts {
+  // Records of table collections (those in Trash too).
+  uint64 records = 1;
+  // Chunks of append collections without a parent.
+  uint64 items = 2;
+  // Kv entries.
+  uint64 kv = 3;
+  // Series chunks.
+  uint64 series = 4;
+  // Import only: lines and fields left out (a type, collection or field this schema doesn't have).
+  uint64 skipped = 5;
+}
+
+// The zip is at the path.
+message ExportSpaceReply {
+  // What it holds.
+  ExportCounts counts = 1;
+  // Files written into it.
+  uint64 files = 2;
+  // Blob ids (hex) of files it couldn't get (offline, or gone from the server).
+  repeated string missing_files = 3;
+}
+
+// Reads a zip made by METHOD_EXPORT_SPACE (here, on another device, or by a server) into a new local space of the
+// manifest's kind. Records keep their ids; files are attached in the new space and stay on this device. On
+// failure nothing is kept.
+message ImportSpaceRequest {
+  // The zip on this device.
+  string path = 1;
+}
+
+// The new local space.
+message ImportSpaceReply {
+  // The local space (16 bytes).
+  bytes space = 1;
+  // What it read.
+  ExportCounts counts = 2;
+  // Files attached.
+  uint64 files = 3;
+  // File fields left empty (the file wasn't in the zip).
+  uint64 missing_files = 4;
+}
+
+// Makes a share link (#173): `content` sealed under a new random secret, posted for `space`. Admins only, any
+// space mode. Anyone holding the returned URL opens it without an account, within the limits below; the server
+// never sees the secret or the content.
+message CreateShareRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The media type of `body` (`application/json`, `text/plain`, `image/jpeg`, …).
+  string content_type = 2;
+  // A short title the reader shows.
+  string title = 3;
+  // What the link shows.
+  bytes body = 4;
+  // How long the link lasts, in milliseconds (a minute to 30 days).
+  uint64 ttl_ms = 5;
+  // The most opens (0: no cap).
+  uint32 max_opens = 6;
+  // A PIN the reader must type (4 to 64 characters; empty: none). Hand it out apart from the link.
+  string pin = 7;
+  // An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
+  // then seals a copy of each message it sends there for them.
+  string live_channel = 8;
+}
+
+// A share link just made.
+message CreateShareReply {
+  // The link to hand out; its fragment carries the secret.
+  string url = 1;
+  // Its id (16 bytes), to revoke it.
+  bytes id = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+}
+
+// A space's live share links, oldest first (admins only).
+message SharesRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The live share links.
+message SharesReply {
+  // The links.
+  repeated ShareLinkInfo shares = 1;
+}
+
+// One live share link, as the space's admins see it.
+message ShareLinkInfo {
+  // Its id (16 bytes).
+  bytes id = 1;
+  // When it was made (Unix milliseconds).
+  int64 created_ms = 2;
+  // When it lapses (Unix milliseconds).
+  int64 expires_ms = 3;
+  // The most opens (0: no cap).
+  uint32 max_opens = 4;
+  // How many times it was opened.
+  uint32 opens = 5;
+  // Whether it needs a PIN.
+  bool pin = 6;
+  // Whether wrong PINs locked it.
+  bool locked = 7;
+}
+
+// Revokes a share link of `space`.
+message RevokeShareRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The link's id (16 bytes).
+  bytes id = 2;
+}
+
+// Nothing: the link is revoked.
+message RevokeShareReply {}
+
+// Seals live copies for a share link another device made, from now on.
+message AddLiveShareRequest {
+  // The space whose channel the link follows (16 bytes).
+  bytes space = 1;
+  // The link, with its fragment.
+  string url = 2;
+  // The channel the link follows (the server doesn't say which; copies on another channel reach nobody).
+  string channel = 3;
+}
+
+// The link this device now seals for.
+message AddLiveShareReply {
+  // The link.
+  LiveShare share = 1;
+}
+
+// A share link this device seals live copies for.
+message LiveShare {
+  // Its id (16 bytes).
+  bytes id = 1;
+  // The space whose channel it follows (16 bytes).
+  bytes space = 2;
+  // The channel.
+  string channel = 3;
+  // When it lapses (Unix milliseconds).
+  uint64 expires_ms = 4;
+}
+
+// The share links this device seals live copies for.
+message LiveSharesRequest {}
+
+// The links, without their secrets.
+message LiveSharesReply {
+  // The links.
+  repeated LiveShare shares = 1;
+}
+
+// Stops sealing live copies for a share link on this device.
+message DropLiveShareRequest {
+  // The link's id (16 bytes).
+  bytes id = 1;
+}
+
+// Whether this device sealed for it.
+message DropLiveShareReply {
+  // False when it didn't.
+  bool dropped = 1;
+}
+
+// Opens a share link from its URL and counts one open.
+message ReadShareRequest {
+  // The link, with its fragment.
+  string url = 1;
+  // Its PIN (empty: none).
+  string pin = 2;
+}
+
+// What the link shows.
+message ReadShareReply {
+  // The media type of `body`.
+  string content_type = 1;
+  // Its title.
+  string title = 2;
+  // The bytes.
+  bytes body = 3;
+}
+
+// A batch of ephemeral messages sent over HTTP (POST /v1/ephemeral), for an app the system keeps in the background,
+// where it can't hold the connection open. Sealed here in private spaces. Only the newest message per space and
+// channel goes, and counts against the channel's rate.
+message SendEphemeralHttpRequest {
+  // The messages, oldest first.
+  repeated SendRequest messages = 1;
+}
+
+// What the server did with one message.
+enum EphemeralDelivery {
+  // An answer this build doesn't know.
+  EPHEMERAL_DELIVERY_UNSPECIFIED = 0;
+  // Handed to the space's connected members.
+  EPHEMERAL_DELIVERY_SENT = 1;
+  // A later message in the batch is on the same space and channel; only the newest goes.
+  EPHEMERAL_DELIVERY_SUPERSEDED = 2;
+  // Over the channel's rate: dropped. The next one replaces it.
+  EPHEMERAL_DELIVERY_DROPPED = 3;
+  // Refused (see `error`): an undeclared channel, too large, not a member, or no key yet for a private space.
+  EPHEMERAL_DELIVERY_REFUSED = 4;
+}
+
+// The answer for one message.
+message EphemeralPublished {
+  // What happened to it.
+  EphemeralDelivery delivery = 1;
+  // Why, when refused.
+  Error error = 2;
+  // How many other devices watch the channel now (METHOD_WATCH), when the server could say: send less often while
+  // nobody does.
+  optional uint32 watchers = 3;
+}
+
+// One answer per message, in the order sent.
+message SendEphemeralHttpReply {
+  // The answers.
+  repeated EphemeralPublished results = 1;
+}
+
+// Watches an ephemeral channel.
+message WatchRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
+}
+
+// Watching (told to the server now, or when next connected).
+message WatchReply {}
+
+// Ends one WATCH of a channel.
+message UnwatchRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel.
+  string channel = 2;
+}
+
+// Done; UNWATCH without a WATCH left does nothing.
+message UnwatchReply {}
+
+// How many other devices watch a channel this device sends on.
+message WatchersRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The channel.
+  string channel = 2;
+}
+
+// As the server last told this device after it sent on the channel; a change reaches it within a few seconds on
+// the connection.
+message WatchersReply {
+  // Absent before the first answer.
+  optional uint32 watchers = 1;
+}
+
+// How urgent a notification is; the server maps it to each platform's priority and interruption level.
+enum NotifyClass {
+  // An ordinary notification.
+  NOTIFY_CLASS_UNSPECIFIED = 0;
+  // Breaks through Focus and silent mode where the app is allowed to (SOS, crash alerts).
+  NOTIFY_CLASS_CRITICAL = 1;
+  // Shown at once, through Focus where the user allows it (arrivals, check-ins).
+  NOTIFY_CLASS_TIME_SENSITIVE = 2;
+  // An ordinary notification.
+  NOTIFY_CLASS_NORMAL = 3;
+  // A silent wake-up for the app to sync; it may carry nothing.
+  NOTIFY_CLASS_BACKGROUND = 4;
+}
+
+// Arms, or re-arms, the account's scheduled notification `name` for the members of `space`. Arming the same name
+// again replaces it. Give exactly one of `fire_at_ms` and `silence_ms`. Fails with NOT_FOUND while this device holds
+// no key for a private space (or doesn't know the space yet), FORBIDDEN when the account or a recipient isn't an
+// active member, CONFLICT past 16 armed per account, UNSUPPORTED when the server sends no notifications, INVALID for
+// a bad name or notification.
+message ScheduleNotifyRequest {
+  // The timer's name: 1 to 64 letters, digits, `-`, `_` or `.`, unique per account.
+  string name = 1;
+  // The space (16 bytes).
+  bytes space = 2;
+  // The recipients' account ids (16 bytes each, at most 1000); empty for every member but this account.
+  repeated bytes to = 3;
+  // How urgent.
+  NotifyClass notify_class = 4;
+  // Replaces earlier notifications with the same key on the device (1 to 64 bytes; empty: none).
+  string collapse_key = 5;
+  // What the recipients' app opens (empty: none). Sealed on this device in a private space, with `purpose` and
+  // `context`, as METHOD_SEAL_FOR_SPACE seals; sent as given in any other space. At most 1,924 bytes.
+  bytes payload = 6;
+  // The seal's purpose, needed for a payload in a private space.
+  SealPurpose purpose = 7;
+  // What the payload is about, bound into the seal (at most 1024 bytes).
+  bytes context = 8;
+  // Plaintext fields the push itself shows (a Live Activity's state): text, numbers or booleans, at most 512 bytes
+  // as JSON. The server and the push service read them.
+  map<string, teisync.sync.v1.ValueMsg> disclosed = 9;
+  // Fires at this time (Unix milliseconds, at most 30 days ahead); 0 to fire after `silence_ms` instead.
+  uint64 fire_at_ms = 10;
+  // Fires once the account's devices have been silent this long (5 seconds to 7 days): arming and every
+  // METHOD_EXTEND_SCHEDULED make it due that long from then. 0 to fire at `fire_at_ms` instead.
+  uint64 silence_ms = 11;
+  // With `silence_ms`: an ephemeral channel declared in the schema whose messages from this account in the space,
+  // from any of its devices (METHOD_SEND over the connection, or METHOD_SEND_EPHEMERAL_HTTP), count as
+  // extends, so a phone that streams its location needn't send heartbeats too. Empty: only extends count.
+  string extend_on = 12;
+}
+
+// Armed.
+message ScheduleNotifyReply {
+  // When it is due (Unix milliseconds, the server's clock).
+  uint64 due_ms = 1;
+}
+
+// The heartbeat of the account's scheduled notification `name`: a silence timer becomes due its silence from now,
+// or either kind moves to `fire_at_ms`. Fails with NOT_FOUND once it fired or was cancelled.
+message ExtendScheduledRequest {
+  // The timer's name.
+  string name = 1;
+  // When it fires now (Unix milliseconds); 0 for a silence timer's silence from now. A set time needs one.
+  uint64 fire_at_ms = 2;
+}
+
+// Extended.
+message ExtendScheduledReply {
+  // When it is due (Unix milliseconds, the server's clock).
+  uint64 due_ms = 1;
+}
+
+// Cancels the account's scheduled notification `name`.
+message CancelScheduledRequest {
+  // The timer's name.
+  string name = 1;
+}
+
+// Cancelled, or already gone.
+message CancelScheduledReply {
+  // Whether it was still armed (false: it already fired, or was cancelled).
+  bool cancelled = 1;
+}
+
+// The account's armed scheduled notifications, whichever of its devices armed them.
+message ScheduledRequest {}
+
+// The armed scheduled notifications, without what they send.
+message ScheduledReply {
+  // The timers.
+  repeated ScheduledNotify scheduled = 1;
+}
+
+// One armed scheduled notification.
+message ScheduledNotify {
+  // Its name.
+  string name = 1;
+  // The space whose members it notifies (16 bytes).
+  bytes space = 2;
+  // When it fires next (Unix milliseconds, the server's clock).
+  uint64 due_ms = 3;
+  // The silence that fires it, in milliseconds; 0 for a set time.
+  uint64 silence_ms = 4;
+  // When it was first armed (Unix milliseconds).
+  uint64 created_ms = 5;
+  // The ephemeral channel whose messages extend it; empty for none.
+  string extend_on = 6;
+}
+
+// The push service a target is reached through.
+enum PushPlatform {
+  PUSH_PLATFORM_UNSPECIFIED = 0;
+  // Apple Push Notification service, production.
+  PUSH_PLATFORM_APNS = 1;
+  // APNs' sandbox, for development builds.
+  PUSH_PLATFORM_APNS_SANDBOX = 2;
+  // Firebase Cloud Messaging.
+  PUSH_PLATFORM_FCM = 3;
+  // Web Push (RFC 8030): browsers, and UnifiedPush distributors.
+  PUSH_PLATFORM_WEBPUSH = 4;
+}
+
+// What a push target shows.
+enum PushKind {
+  // The app's notifications.
+  PUSH_KIND_UNSPECIFIED = 0;
+  // The app's notifications.
+  PUSH_KIND_DEVICE = 1;
+  // A Live Activity's updates (APNs only), with the disclosed fields as its content state.
+  PUSH_KIND_LIVE_ACTIVITY = 2;
+}
+
+// Registers where notifications reach this device, or updates it: setting the same `id` again replaces it, so set it
+// whenever the platform hands the app a new token. A device holds at most 8 targets (CONFLICT past that); removing
+// the device or erasing the account removes them. INVALID for a bad id or target.
+message SetPushTargetRequest {
+  // The target's id on this device: 1 to 64 letters, digits, `-`, `_` or `.`, chosen by the app.
+  string id = 1;
+  // The push service.
+  PushPlatform platform = 2;
+  // The APNs device token (hex), the FCM registration token, or the Web Push subscription as JSON
+  // (`{"endpoint", "keys": {"p256dh", "auth"}}`).
+  string token = 3;
+  // The APNs topic (the app's bundle id); APNs only, and needed there.
+  string topic = 4;
+  // What it shows.
+  PushKind kind = 5;
+}
+
+// Set.
+message SetPushTargetReply {}
+
+// Removes one of this device's push targets.
+message RemovePushTargetRequest {
+  // The target's id.
+  string id = 1;
+}
+
+// Removed, or not there.
+message RemovePushTargetReply {
+  // Whether it was there.
+  bool removed = 1;
+}
+
+// This device's push targets.
+message PushTargetsRequest {}
+
+// The targets, without their tokens.
+message PushTargetsReply {
+  // The targets.
+  repeated PushTargetInfo targets = 1;
+}
+
+// One of this device's push targets.
+message PushTargetInfo {
+  // Its id.
+  string id = 1;
+  // The push service.
+  PushPlatform platform = 2;
+  // The APNs topic; empty for none.
+  string topic = 3;
+  // What it shows.
+  PushKind kind = 4;
+  // When it was last set (Unix milliseconds, the server's clock).
+  uint64 updated_ms = 5;
+}
+
+// Notifies members of `space` now: the server pushes it to every push target of each recipient's devices and never
+// reads a sealed payload. Fails with NOT_FOUND while this device holds no key for a private space (or doesn't know
+// the space yet), FORBIDDEN when the account or a recipient isn't an active member, RETRY over the account's notify
+// rate, UNSUPPORTED when the server sends no notifications, INVALID for a bad notification.
+message NotifyRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The recipients' account ids (16 bytes each, at most 1000); empty for every member but this account.
+  repeated bytes to = 2;
+  // How urgent.
+  NotifyClass notify_class = 3;
+  // Replaces earlier notifications with the same key on the device (1 to 64 bytes; empty: none).
+  string collapse_key = 4;
+  // What the recipients' app opens (empty: none). Sealed on this device in a private space, with `purpose` and
+  // `context`, as METHOD_SEAL_FOR_SPACE seals; sent as given in any other space. At most 1,924 bytes.
+  bytes payload = 5;
+  // The seal's purpose, needed for a payload in a private space.
+  SealPurpose purpose = 6;
+  // What the payload is about, bound into the seal (at most 1024 bytes).
+  bytes context = 7;
+  // Plaintext fields the push itself shows (a title, a Live Activity's state): text, numbers or booleans, at most
+  // 512 bytes as JSON. The server and the push service read them.
+  map<string, teisync.sync.v1.ValueMsg> disclosed = 8;
+}
+
+// Queued.
+message NotifyReply {
+  // The notification's id: every push of it carries it.
+  string id = 1;
+  // How many accounts it goes to (0: nobody to notify; nothing was queued).
+  uint32 recipients = 2;
+}
+
+// What a notification extension needs to open pushes for `spaces` (METHOD_OPEN_PUSH with `bundle`), without the
+// app's database: for each private space the notice keys of its newest epochs and the account identities whose
+// notices it accepts, for any other space that its payloads go as given. A snapshot: make it again after the device
+// syncs, keep it only where the app and its extensions read it (a shared keychain group), delete it at sign-out.
+// Fails with NOT_FOUND for a space this device doesn't know yet, INVALID past 1024 spaces or 16 epochs.
+message NoticeBundleRequest {
+  // The spaces (16 bytes each).
+  repeated bytes spaces = 1;
+  // How many of each space's newest epochs to keep (1 to 16); 0 for 2.
+  uint32 max_epochs = 2;
+}
+
+// The bundle.
+message NoticeBundleReply {
+  // Opaque bytes for METHOD_OPEN_PUSH; they hold keys: keep them as secret as the database key, and wipe copies.
+  bytes bundle = 1;
+}
+
+// Opens a push that arrived: `push` is the push as JSON (the APNs `userInfo`, the FCM `data` map, or a Web Push
+// body). With `bundle` it opens with that alone, without reading the database (a notification extension can run it
+// on an in-memory engine); without, with this device's keys. Fails with INVALID when it isn't a teisync push,
+// NOT_FOUND without a key for the space or epoch it names, FORBIDDEN when the sender isn't a member, CORRUPT when it
+// doesn't open (another purpose, context or space, or changed on the way).
+message OpenPushRequest {
+  // A bundle from METHOD_NOTICE_BUNDLE; empty to use this device's keys.
+  bytes bundle = 1;
+  // The push as JSON.
+  bytes push = 2;
+  // What it is for: the sender's seal purpose.
+  SealPurpose purpose = 3;
+  // What it is about: the sender's context.
+  bytes context = 4;
+}
+
+// The push, opened.
+message OpenPushReply {
+  // The push's id: the same on every retry, so a receiver can drop duplicates.
+  string id = 1;
+  // The notification's id, shared by all its pushes.
+  string notice = 2;
+  // The space (16 bytes).
+  bytes space = 3;
+  // The sending account as the server says (16 bytes); empty for the app's backend. In a private space trust
+  // `sender`: the seal proves it.
+  bytes from = 4;
+  // How urgent.
+  NotifyClass notify_class = 5;
+  // The collapse key; empty for none.
+  string collapse_key = 6;
+  // When it was asked for (Unix milliseconds, the server's clock).
+  uint64 created_ms = 7;
+  // The account identity that sealed it (32 bytes, a member of the space); empty when nothing was sealed.
+  bytes sender = 8;
+  // The key epoch it was sealed under (with `sender`).
+  uint32 epoch = 9;
+  // What the sender sent: opened in a private space, as given elsewhere; empty for none.
+  bytes payload = 10;
+  // The plaintext fields the push carried in the app's data (FCM, Web Push; on APNs they are in `aps`).
+  map<string, teisync.sync.v1.ValueMsg> disclosed = 11;
+}
+
+// Where a support request stands (#191).
+enum SupportStatus {
+  SUPPORT_STATUS_UNSPECIFIED = 0;
+  // Waiting for this account's answer.
+  SUPPORT_STATUS_PENDING = 1;
+  // Nobody answered in time.
+  SUPPORT_STATUS_LAPSED = 2;
+  // Approved, and the access is on until ends_ms.
+  SUPPORT_STATUS_ACTIVE = 3;
+  // Approved, and the access has ended.
+  SUPPORT_STATUS_ENDED = 4;
+  // Turned down.
+  SUPPORT_STATUS_DENIED = 5;
+  // Ended early, by this account or the app.
+  SUPPORT_STATUS_REVOKED = 6;
+}
+
+// A support operator's request to act for this account.
+message SupportRequest {
+  // Its id, for APPROVE_SUPPORT, DENY_SUPPORT and REVOKE_SUPPORT.
+  string id = 1;
+  // Who asks, as the app names its staff member.
+  string operator = 2;
+  // Why, as the operator put it.
+  string reason = 3;
+  // The access may only read; false means it may also write as this account.
+  bool read_only = 4;
+  // Where it stands.
+  SupportStatus status = 5;
+  // When it was asked for (Unix milliseconds, the server's clock).
+  uint64 created_ms = 6;
+  // When a pending request lapses.
+  uint64 expires_ms = 7;
+  // When it was decided; 0 while pending.
+  uint64 decided_ms = 8;
+  // When the access ends or ended; 0 before approval.
+  uint64 ends_ms = 9;
+  // When the access last signed in; 0 for never.
+  uint64 used_ms = 10;
+  // The device the access signs in as (16 bytes).
+  bytes device = 11;
+}
+
+message SupportRequestsRequest {}
+
+message SupportRequestsReply {
+  repeated SupportRequest requests = 1;
+}
+
+message ApproveSupportRequest {
+  // SupportRequest.id.
+  string id = 1;
+}
+
+message ApproveSupportReply {}
+
+message DenySupportRequest {
+  // SupportRequest.id.
+  string id = 1;
+}
+
+message DenySupportReply {}
+
+message RevokeSupportRequest {
+  // SupportRequest.id.
+  string id = 1;
+}
+
+message RevokeSupportReply {}

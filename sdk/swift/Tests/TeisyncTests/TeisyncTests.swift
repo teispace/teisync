@@ -7,7 +7,9 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, \
-  tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" } }
+  tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" }, \
+  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
+fts = ["body", "tags"]
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -43,6 +45,64 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(q.count, 1)
         XCTAssertEqual(q.first?.first?.textValue, "hi from Swift")
         XCTAssertEqual(q.first?.last?.i64Value, 7)
+        client.close()
+    }
+
+    func testSearch() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let (home, work) = (newSpace(), newSpace())
+        let a = try await client.write(space: home, [.create("note", ["body": .text("Trip to Pokhara")])]).created[0]
+        let b = try await client.write(space: work, [.create("note", ["body": .text("Pokhara office")])]).created[0]
+        let both = try await client.search(collection: "note", text: "pokh")
+        XCTAssertEqual(Set(both.map(\.id)), [a, b], "the last word is a prefix, in every space")
+        let inHome = try await client.search(space: home, collection: "note", text: "pokhara trip ")
+        XCTAssertEqual(inHome.map(\.id), [a])
+        XCTAssertEqual(inHome.first?.space, home)
+        XCTAssertFalse(inHome.first?.hasSnippet ?? true)
+        var marks = SearchSnippet()
+        marks.open = "<b>"
+        marks.close = "</b>"
+        let excerpt = try await client.search(space: work, collection: "note", text: "office", snippet: marks)
+        XCTAssertEqual(excerpt.first?.snippet, "Pokhara <b>office</b>")
+        let none = try await client.search(collection: "note", text: "kathmandu")
+        XCTAssertTrue(none.isEmpty)
+        // Nepali and Hindi: either script finds the other.
+        let valley = try await client.write(space: home, [.create("note", ["body": .text("काठमाडौं उपत्यका")])]).created[0]
+        let romanised = try await client.search(collection: "note", text: "kathmandu ")
+        XCTAssertEqual(romanised.map(\.id), [valley])
+        let devanagari = try await client.search(collection: "note", text: "पोखरा ")
+        XCTAssertEqual(Set(devanagari.map(\.id)), [a, b])
+        do {
+            _ = try await client.search(collection: "ride", text: "x")
+            XCTFail("ride has no fts fields")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        client.close()
+    }
+
+    func testExportAndImportIntoALocalSpace() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let id = try await client.write(space: space, [.create("note", ["body": .text("exported")])]).created[0]
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("space.zip").path
+        let out = try await client.exportSpace(space, to: path)
+        XCTAssertEqual(out.counts.records, 1)
+        XCTAssertTrue(out.missingFiles.isEmpty)
+        let back = try await client.importSpace(from: path)
+        XCTAssertEqual(back.counts.records, 1)
+        XCTAssertNotEqual(back.space, space)
+        let row = try await client.get(space: back.space, collection: "note", id: id)
+        XCTAssertEqual(row?.fields["body"]?.textValue, "exported")
+        do {
+            _ = try await client.importSpace(from: dir.appendingPathComponent("nope.zip").path)
+            XCTFail("no such file")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .io)
+        }
         client.close()
     }
 
@@ -97,6 +157,47 @@ final class TeisyncTests: XCTestCase {
         XCTAssertThrowsError(try TeisyncClient(schema: "not = [valid")) { e in
             XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
         }
+        // Leaving with one's records (#156) needs another space, and an account the server has named.
+        let space = newSpace()
+        for to in [space, newSpace()] {
+            do {
+                _ = try await client.leaveWith(from: space, to: to, timeout: 0)
+                XCTFail("expected invalid")
+            } catch let e as TeisyncError {
+                XCTAssertEqual(e.code, .invalid)
+            }
+        }
+    }
+
+    func testStoreKeyEncryptsTheStore() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("store.db").path
+        let key = Data(repeating: 1, count: 32)
+        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path, storeKey: Data(repeating: 1, count: 16))) { e in
+            XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
+        }
+
+        // The engine links SQLite3 Multiple Ciphers: the store is encrypted from its first page.
+        let space = newSpace()
+        let client = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        let device = client.deviceID
+        let id = try await client.write(space: space, [.create("note", ["body": .text("kept")])]).created[0]
+        client.close()
+        let header = try XCTUnwrap(FileManager.default.contents(atPath: path)).prefix(16)
+        XCTAssertNotEqual(header, Data("SQLite format 3\0".utf8))
+
+        // The same key reopens it; another key, or none, doesn't.
+        let again = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        XCTAssertEqual(again.deviceID, device)
+        let row = try await again.get(space: space, collection: "note", id: id)
+        XCTAssertEqual(row?.fields["body"]?.textValue, "kept")
+        again.close()
+        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path, storeKey: Data(repeating: 2, count: 32))) { e in
+            XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
+        }
+        XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path))
     }
 
     func testStreams() async throws {
@@ -231,6 +332,43 @@ final class TeisyncTests: XCTestCase {
         }
     }
 
+    func testAttachForAFieldChecksItsUploadPolicy() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let client = try TeisyncClient(
+            schema: schema, files: FilesConfig(url: "http://127.0.0.1:9", directory: dir.path))
+        let space = newSpace()
+        do {
+            _ = try await client.attach(
+                space: space, Data(count: 11), collection: "note", field: "avatar", mediaType: "image/png")
+            XCTFail("over max_bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .tooLarge)
+        }
+        do {
+            _ = try await client.attach(
+                space: space, Data("hi".utf8), collection: "note", field: "avatar", mediaType: "text/plain")
+            XCTFail("not an image")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        let value = try await client.attach(
+            space: space, Data("png".utf8), collection: "note", field: "avatar", mediaType: "image/png")
+        let back = try await client.fetch(value)
+        XCTAssertEqual(back, Data("png".utf8))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("big.png")
+        try Data(count: 11).write(to: file)
+        do {
+            _ = try await client.attach(
+                space: space, path: file.path, collection: "note", field: "avatar", mediaType: "image/png")
+            XCTFail("over max_bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .tooLarge)
+        }
+        client.close()
+    }
+
     func testAccountsAndDerivedIDs() async throws {
         let client = try TeisyncClient(schema: schema, accountRoot: Data(repeating: 7, count: 32))
         let card = try await client.accountCard()
@@ -239,8 +377,104 @@ final class TeisyncTests: XCTestCase {
         let space = newSpace()
         let hasKey = try await client.hasKey(space: space)
         XCTAssertFalse(hasKey)
+        // A space never opened private here; opening one needs the server, which starts its key log.
+        let state = try await client.privateState(space: space)
+        XCTAssertEqual(state, .notOpened)
+        do {
+            try await client.openPrivateSpace(space)
+            XCTFail("opening a private space needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         let members = try await client.members(space: space)
         XCTAssertTrue(members.isEmpty)
+        // Share links need the server; a malformed link is refused before anything is sent.
+        do {
+            _ = try await client.createShare(space: space, contentType: "text/plain", title: "t", body: Data("x".utf8))
+            XCTFail("share links need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.readShare(url: "https://example.com/s/no-fragment")
+            XCTFail("not a share link")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Live share links: none sealed for yet, and a malformed link is refused before anything is sent.
+        let none = try await client.liveShares()
+        XCTAssertTrue(none.isEmpty)
+        let dropped = try await client.dropLiveShare(id: Data(count: 16))
+        XCTAssertFalse(dropped)
+        do {
+            _ = try await client.addLiveShare(space: space, channel: "location", url: "https://example.com/s/no-fragment")
+            XCTFail("not a share link")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Scheduled notifications need the server; a bad name is refused before anything is sent.
+        do {
+            _ = try await client.scheduleNotify(
+                name: "ride", space: space, when: .silence(60_000), notifyClass: .critical,
+                payload: Data("x".utf8), label: "test/v1/alert", disclosed: ["kind": .text("ride")]
+            )
+            XCTFail("scheduled notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // One the rider's location on a channel keeps quiet goes the same way.
+        do {
+            _ = try await client.scheduleNotify(
+                name: "ride", space: space, when: .silenceOn(60_000, channel: "location"), notifyClass: .critical
+            )
+            XCTFail("scheduled notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        XCTAssertNotEqual(FireWhen.silenceOn(60_000, channel: "location"), .silence(60_000))
+        do {
+            _ = try await client.scheduleNotify(name: "ride", space: space, when: .silenceOn(60_000, channel: ""))
+            XCTFail("a channel is needed")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.extendScheduled(name: "a/b")
+            XCTFail("not a timer's name")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.scheduled()
+            XCTFail("scheduled notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Support access (#191) needs the server too: listing and deciding fail without apiURL.
+        do {
+            _ = try await client.supportRequests()
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.approveSupport(id: "00112233445566778899aabbccddeeff")
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.denySupport(id: "00112233445566778899aabbccddeeff")
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.revokeSupport(id: "00112233445566778899aabbccddeeff")
+            XCTFail("support access needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         // Sealing for a space needs its key; opening needs the key of the epoch a sealed payload names.
         do {
             _ = try await client.sealForSpace(space: space, label: "test/v1/alert", plaintext: Data("x".utf8))
@@ -274,6 +508,66 @@ final class TeisyncTests: XCTestCase {
         client.close()
     }
 
+    func testPushTargetsNeedAServerAndAnExtensionOpensWithABundle() async throws {
+        let client = try TeisyncClient(schema: schema, accountRoot: Data(repeating: 7, count: 32))
+        let space = newSpace()
+        do {
+            try await client.setPushTarget(id: "apns", platform: .apns, token: "a1b2", topic: "com.example.app")
+            XCTFail("push targets need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.pushTargets()
+            XCTFail("push targets need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            try await client.notify(space: space, notifyClass: .critical, payload: Data("x".utf8), label: "test/v1/a")
+            XCTFail("notifications need apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.noticeBundle(spaces: [space])
+            XCTFail("a space this device doesn't know")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
+
+        // A bundle for a space whose pushes carry their payload as given, built by hand: an extension opens a push
+        // with it on a throwaway engine.
+        var bundle = Data("TSNB".utf8) + Data([1, 0, 1])
+        bundle += space + Data([0, 0, 0, 0])
+        let uuid = UUID(uuid: space.withUnsafeBytes { $0.load(as: uuid_t.self) }).uuidString.lowercased()
+        let aps: [String: Any] = ["alert": ["body": "New message"], "mutable-content": 1]
+        let fields: [String: Any] = [
+            "id": "n1:d:apns", "notice": "n1", "space": uuid, "class": "time_sensitive",
+            "sealed": Data("hi".utf8).base64EncodedString(), "created_ms": 7,
+        ]
+        let userInfo: [AnyHashable: Any] = ["aps": aps, "teisync": fields]
+        let push = try TeisyncClient.pushJSON(userInfo)
+        let opened = try await TeisyncClient.openPush(bundle: bundle, push: push, label: "test/v1/a")
+        XCTAssertEqual(opened.payload, Data("hi".utf8))
+        XCTAssertEqual(opened.space, space)
+        XCTAssertEqual(opened.notifyClass, .timeSensitive)
+        XCTAssertTrue(opened.sender.isEmpty)
+        do {
+            _ = try await TeisyncClient.openPush(bundle: Data("TSNB".utf8), push: push, label: "test/v1/a")
+            XCTFail("not a bundle")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.openPush(Data("{}".utf8), label: "test/v1/a")
+            XCTFail("not a teisync push")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        client.close()
+    }
+
     func testEphemeralGrantsAndRecoveryOffline() async throws {
         let client = try TeisyncClient(schema: schema, windowTTL: 60)
         let space = newSpace()
@@ -285,6 +579,19 @@ final class TeisyncTests: XCTestCase {
         try await client.send(space: space, channel: "location", .text("27.7,85.3"))
         let present = try await client.presence(space: space, channel: "location")
         XCTAssertTrue(present.isEmpty)
+        do {
+            let here = EphemeralMessage(space: space, channel: "location", .text("27.7,85.3"))
+            _ = try await client.sendEphemeralHTTP([here])
+            XCTFail("sending over HTTP needs apiURL")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Watching works offline; no count before the server tells one.
+        try await client.watch(space: space, channel: "location")
+        try await client.unwatch(space: space, channel: "location")
+        try await client.unwatch(space: space, channel: "location")
+        let watchers = try await client.watchers(space: space, channel: "location")
+        XCTAssertNil(watchers)
         let heard = try client.ephemeral()
 
         let code = try await client.newRecoveryCode()
@@ -322,6 +629,50 @@ final class TeisyncTests: XCTestCase {
             XCTFail("recovering needs a url")
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
+        }
+        // Locking everything needs an account; so do a private space's identity changes.
+        do {
+            _ = try await client.rotateAccount(keep: [Data(repeating: 1, count: 16)])
+            XCTFail("locking everything needs an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.resetAccount(token: "t")
+            XCTFail("starting fresh needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.adoptAccountChange()
+            XCTFail("taking a new root key needs an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.identityChanges(space: Data(repeating: 1, count: 16))
+            XCTFail("private spaces need an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Recovery contacts: starting needs a url; a session or ask this engine never began isn't found.
+        do {
+            _ = try await client.contactRecoveryStart(token: "t")
+            XCTFail("recovering needs a url")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        do {
+            _ = try await client.contactRecoveryFinish(session: "nope")
+            XCTFail("no such recovery")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
+        }
+        do {
+            try await client.recoveryAskApprove(id: "nope")
+            XCTFail("no such ask")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .notFound)
         }
         do {
             _ = try await client.recover(code: code, token: "t")
@@ -376,7 +727,7 @@ final class TeisyncTests: XCTestCase {
         let invitations = try await client.invitations()
         XCTAssertTrue(invitations.isEmpty)
         let card = try await client.accountCard()
-        for attempt in 0..<10 {
+        for attempt in 0..<13 {
             do {
                 switch attempt {
                 case 0: try await client.invite(space: space, card: card.card, role: .reader, history: false)
@@ -388,6 +739,9 @@ final class TeisyncTests: XCTestCase {
                 case 6: _ = try await client.invites(space: space)
                 case 7: try await client.revokeInvite(space: space, id: Data(repeating: 1, count: 16))
                 case 8: _ = try await client.redeemInvite(code: "0000-0000-0000-0000")
+                case 9: try await client.attachSpace(space, to: Data(repeating: 2, count: 16))
+                case 10: try await client.detachSpace(space)
+                case 11: _ = try await client.askToJoin(space)
                 default: try await client.decline(space: space)
                 }
                 XCTFail("no server")
@@ -420,6 +774,15 @@ final class TeisyncTests: XCTestCase {
         XCTAssertTrue(refused.isEmpty)
         let held = try await client.quarantined()
         XCTAssertTrue(held.isEmpty)
+        let left = try await client.leftSpaces()
+        XCTAssertTrue(left.isEmpty, "no handshake yet: nothing dropped")
+        try await client.dismissLeftSpaces([space])
+        do {
+            try await client.dismissLeftSpaces([Data([1, 2, 3])])
+            XCTFail("a space id has 16 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
 
         let file = dir.appendingPathComponent("clip.bin")
         let clip = Data((0..<120_000).map { UInt8($0 % 249) })

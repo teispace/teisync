@@ -3,3 +3,7 @@ target
 **/.build
 **/.gradle
 sdk/kotlin/build
+# Deployment secrets and local configuration stay out of the build context
+deploy/.env
+deploy/teisync.toml
+**/*.env

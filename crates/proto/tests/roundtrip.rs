@@ -11,7 +11,8 @@ use teisync_foundation::{
 use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SeriesChunk, SeriesIndex, SetElement, Tally};
 use teisync_proto::pb::{self, ChangeSetMsg, ErrorCode, Frame, OpMsg, RecordMsg, frame::Body};
 use teisync_proto::{
-    COMPRESS_ABOVE, EXT_SERIES, MAX_FRAME_BYTES, ProtoError, decode_frame, encode_frame, series_ext, series_from_ext,
+    COMPRESS_ABOVE, EXT_KV, EXT_SERIES, MAX_FRAME_BYTES, ProtoError, decode_frame, encode_frame, kv_ext, kv_from_ext,
+    series_ext, series_from_ext,
 };
 
 fn every_value() -> Value {
@@ -115,6 +116,13 @@ fn series_index_round_trips_through_ext() {
     // Nothing to say: no entry; an entry that says nothing is refused.
     assert_eq!(series_ext(&SeriesIndex::default()), None);
     assert_eq!(series_from_ext(&BTreeMap::new()).unwrap(), SeriesIndex::default());
+    // The kv index: a collection and a 16-byte blinded key.
+    let mut kv = BTreeMap::new();
+    assert_eq!(kv_from_ext(&kv).unwrap(), None);
+    kv.insert(EXT_KV, kv_ext(CollectionId(5), [7; 16]));
+    assert_eq!(kv_from_ext(&kv).unwrap(), Some((CollectionId(5), [7; 16])));
+    kv.insert(EXT_KV, teisync_proto::pb::KvIndexMsg { coll: 5, key: vec![1; 3] }.encode_to_vec());
+    assert!(kv_from_ext(&kv).is_err());
     ext.insert(EXT_SERIES, Vec::new());
     assert!(series_from_ext(&ext).is_err());
 }

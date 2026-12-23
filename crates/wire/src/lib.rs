@@ -37,6 +37,7 @@ fn grant_to_pb(g: SpaceGrant) -> pb::SpaceGrant {
         SpaceStatus::ReadOnly => pb::SpaceStatus::ReadOnly,
         SpaceStatus::Frozen => pb::SpaceStatus::Frozen,
         SpaceStatus::Archived => pb::SpaceStatus::Archived,
+        SpaceStatus::Deleting => pb::SpaceStatus::Deleting,
         _ => pb::SpaceStatus::Unspecified,
     };
     pb::SpaceGrant {
@@ -63,6 +64,7 @@ fn grant_from_pb(g: pb::SpaceGrant) -> Result<SpaceGrant, ProtoError> {
         Ok(pb::SpaceStatus::ReadOnly) => SpaceStatus::ReadOnly,
         Ok(pb::SpaceStatus::Frozen) => SpaceStatus::Frozen,
         Ok(pb::SpaceStatus::Archived) => SpaceStatus::Archived,
+        Ok(pb::SpaceStatus::Deleting) => SpaceStatus::Deleting,
         _ => SpaceStatus::Active,
     };
     let parent = if g.parent_id.is_empty() {
@@ -145,6 +147,11 @@ fn record_keys_from_pb(
     keys.iter().map(|k| Ok((CollectionId(k.coll), RecordId::from_bytes(id16(&k.id, what)?)))).collect()
 }
 
+/// Change sets with their seqs, as `Changes` and snapshot pages carry them.
+fn sequenced(changes: Vec<pb::SequencedChange>) -> Result<Vec<(Seq, Envelope)>, ProtoError> {
+    changes.into_iter().map(|s| Ok((Seq(s.seq), unenvelope(s.change)?))).collect()
+}
+
 fn plain_records(records: Vec<pb::SnapshotRecord>) -> Result<Vec<Record>, ProtoError> {
     records
         .into_iter()
@@ -191,6 +198,28 @@ fn is_keys(scope: Option<&pb::Scope>) -> bool {
 
 fn unenvelope(e: Option<pb::ChangeEnvelope>) -> Result<Envelope, ProtoError> {
     e.ok_or(ProtoError::Missing("change"))?.try_into()
+}
+
+/// An ephemeral message from the server, stamped with who sent it (`watchers`: a count for its own sender).
+fn ephemeral_to_pb(
+    space: SpaceId,
+    channel: String,
+    (device, account): (DeviceId, AccountId),
+    (payload, ttl_ms, seq): (Vec<u8>, u32, u64),
+    watchers: Option<u32>,
+) -> pb::Ephemeral {
+    pb::Ephemeral {
+        space_id: space.as_bytes().to_vec(),
+        channel,
+        device_id: device.as_bytes().to_vec(),
+        payload,
+        ttl_ms,
+        account_id: account.as_bytes().to_vec(),
+        request_id: 0,
+        watchers,
+        seq,
+        links: Vec::new(),
+    }
 }
 
 fn frame(body: Body) -> pb::Frame {
@@ -394,7 +423,7 @@ impl ClientCodec {
                 })
             }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
-            Outgoing::Ephemeral { space, channel, payload, ttl_ms } => Body::Ephemeral(pb::Ephemeral {
+            Outgoing::Ephemeral { space, channel, payload, ttl_ms, seq, links } => Body::Ephemeral(pb::Ephemeral {
                 request_id: self.request(About::Ephemeral(space)),
                 space_id: space.as_bytes().to_vec(),
                 channel,
@@ -402,7 +431,16 @@ impl ClientCodec {
                 payload,
                 ttl_ms,
                 account_id: Vec::new(),
+                watchers: None,
+                seq,
+                links: links.into_iter().map(|(id, payload)| pb::LinkCopy { link_id: id.to_vec(), payload }).collect(),
             }),
+            Outgoing::Watch { space, channel } => {
+                Body::Watch(pb::Watch { space_id: space.as_bytes().to_vec(), channel })
+            }
+            Outgoing::Unwatch { space, channel } => {
+                Body::Unwatch(pb::Unwatch { space_id: space.as_bytes().to_vec(), channel })
+            }
             Outgoing::Subscribe { id, stream, params, have, have_filter, positions } => {
                 Body::Subscribe(pb::Subscribe {
                     subscription_id: id,
@@ -451,11 +489,7 @@ impl ClientCodec {
             Body::Changes(c) => Incoming::Changes {
                 space: space_of(c.scope.as_ref())?,
                 after: Seq(c.from_seq.saturating_sub(1)),
-                changes: c
-                    .changes
-                    .into_iter()
-                    .map(|s| Ok((Seq(s.seq), unenvelope(s.change)?)))
-                    .collect::<Result<_, ProtoError>>()?,
+                changes: sequenced(c.changes)?,
             },
             Body::Poke(p) if is_keys(p.scope.as_ref()) => {
                 Incoming::KeyPoke { space: space_of(p.scope.as_ref())?, seq: Seq(p.seq) }
@@ -468,6 +502,13 @@ impl ClientCodec {
                 payload: k.payload,
             },
             Body::Pong(p) => Incoming::Pong { server_ms: p.time_ms },
+            Body::Ephemeral(e) if e.watchers.is_some() => Incoming::Watchers {
+                space: SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?),
+                channel: e.channel,
+                device: DeviceId::from_bytes(id16(&e.device_id, "ephemeral.device_id")?),
+                account: AccountId::from_bytes(id16(&e.account_id, "ephemeral.account_id")?),
+                watchers: e.watchers.unwrap_or_default(),
+            },
             Body::Ephemeral(e) => Incoming::Ephemeral {
                 space: SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?),
                 channel: e.channel,
@@ -475,6 +516,7 @@ impl ClientCodec {
                 account: AccountId::from_bytes(id16(&e.account_id, "ephemeral.account_id")?),
                 payload: e.payload,
                 ttl_ms: e.ttl_ms,
+                seq: e.seq,
             },
             Body::Error(e) => Incoming::Error {
                 kind: error_kind(e.code),
@@ -502,6 +544,7 @@ impl ClientCodec {
                 after: snapshot_pos(&p.page_token, "snapshot_page.page_token")?,
                 next: snapshot_pos(&p.next_page_token, "snapshot_page.next_page_token")?,
                 records: plain_records(p.records)?,
+                kv: sequenced(p.kv_changes)?,
                 more: p.has_more,
             },
             Body::SnapshotPage(p) if p.subscription_id != 0 => {
@@ -601,13 +644,28 @@ impl ServerCodec {
             Body::Ephemeral(e) => {
                 let space = SpaceId::from_bytes(id16(&e.space_id, "ephemeral.space_id")?);
                 self.requests.insert(About::Ephemeral(space), e.request_id);
+                let links = e
+                    .links
+                    .into_iter()
+                    .map(|l| Ok((id16(&l.link_id, "ephemeral.links.link_id")?, l.payload)))
+                    .collect::<Result<Vec<_>, ProtoError>>()?;
                 ClientFrame::Msg(Outgoing::Ephemeral {
                     space,
                     channel: e.channel,
                     payload: e.payload,
                     ttl_ms: e.ttl_ms,
+                    seq: e.seq,
+                    links,
                 })
             }
+            Body::Watch(w) => ClientFrame::Msg(Outgoing::Watch {
+                space: SpaceId::from_bytes(id16(&w.space_id, "watch.space_id")?),
+                channel: w.channel,
+            }),
+            Body::Unwatch(w) => ClientFrame::Msg(Outgoing::Unwatch {
+                space: SpaceId::from_bytes(id16(&w.space_id, "unwatch.space_id")?),
+                channel: w.channel,
+            }),
             Body::Subscribe(sub) => ClientFrame::Msg(Outgoing::Subscribe {
                 id: sub.subscription_id,
                 stream: sub.stream,
@@ -667,16 +725,12 @@ impl ServerCodec {
                 payload,
                 prev_seq: prev.0,
             }),
-            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms } => {
-                Body::Ephemeral(pb::Ephemeral {
-                    space_id: space.as_bytes().to_vec(),
-                    channel,
-                    device_id: device.as_bytes().to_vec(),
-                    payload,
-                    ttl_ms,
-                    account_id: account.as_bytes().to_vec(),
-                    request_id: 0,
-                })
+            Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms, seq } => {
+                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), (payload, ttl_ms, seq), None))
+            }
+            // The receiving device's own id and no payload: a device that doesn't know `watchers` drops it as its own.
+            Incoming::Watchers { space, channel, device, account, watchers } => {
+                Body::Ephemeral(ephemeral_to_pb(space, channel, (device, account), (Vec::new(), 0, 0), Some(watchers)))
             }
             Incoming::Pong { server_ms } => {
                 Body::Pong(pb::Pong { nonce: 0, time_ms: server_ms, token_expires_in_secs: 0 })
@@ -712,10 +766,16 @@ impl ServerCodec {
                     ..snapshot_page(bucket_scope(space, bucket), upto.seq, after.encode(), upto.encode(), records, more)
                 })
             }
-            Incoming::Snapshot { space, upto, after, next, records, more } => Body::SnapshotPage(pb::SnapshotPage {
-                reset: after.is_start(),
-                ..snapshot_page(scope(space), upto, after.encode(), next.encode(), records, more)
-            }),
+            Incoming::Snapshot { space, upto, after, next, records, kv, more } => {
+                Body::SnapshotPage(pb::SnapshotPage {
+                    reset: after.is_start(),
+                    kv_changes: kv
+                        .into_iter()
+                        .map(|(s, e)| Ok(pb::SequencedChange { seq: s.0, change: Some(e.try_into()?) }))
+                        .collect::<Result<_, ProtoError>>()?,
+                    ..snapshot_page(scope(space), upto, after.encode(), next.encode(), records, more)
+                })
+            }
             Incoming::StreamStatus { id, buckets, since } => Body::StreamStatus(pb::StreamStatus {
                 subscription_id: id,
                 scopes: buckets.into_iter().map(|(s, b)| bucket_scope(s, b)).collect(),

@@ -37,6 +37,8 @@ message Frame {
     BlobPresign blob_presign = 27;
     BlobCommit blob_commit = 28;
     BlobCommitResult blob_commit_result = 29;
+    Watch watch = 30;
+    Unwatch unwatch = 31;
   }
 }
 
@@ -79,6 +81,7 @@ enum SpaceStatus {
   SPACE_STATUS_READ_ONLY = 2;
   SPACE_STATUS_FROZEN = 3;
   SPACE_STATUS_ARCHIVED = 4;
+  SPACE_STATUS_DELETING = 5;
 }
 
 // What a log position or a page refers to: a whole space, or one shared bucket of a space.
@@ -153,7 +156,8 @@ message SpaceGrant {
   uint64 epoch = 8;
 }
 
-// S to C: accepts a session.
+// S to C: accepts a session. Sent again on an open session when the account's spaces, roles or a space's status
+// change: it replaces the list.
 message Welcome {
   // The protocol version chosen for this session.
   uint32 proto_version = 1;
@@ -318,6 +322,10 @@ message SnapshotPage {
   repeated RecordKey removed = 9;
   // The device's position was too old: drop what it holds of the bucket and read it again from this page.
   bool reset = 10;
+  // For a whole space: the change each key of a kv collection that keeps only its latest entries keeps (sealed in
+  // private spaces), with its seq. The device merges them like pulled changes, and after the last page drops the
+  // entries of those collections that no page named.
+  repeated SequencedChange kv_changes = 11;
 }
 
 // S to C: a scope is consistent up to seq.
@@ -416,6 +424,43 @@ message Ephemeral {
   bytes account_id = 6;
   // C to S: chosen by the client, echoed in an Error that refuses this message.
   uint64 request_id = 7;
+  // S to C, only to a device that sends on the channel: how many other devices watch it (Watch), so it can send
+  // less often while nobody does. Such a message carries the receiving device's own id and no payload, so a device
+  // that doesn't know this field drops it as its own.
+  optional uint32 watchers = 8;
+  // Both ways: chosen by the sending device, rising per device and channel (its clock in milliseconds, or one more
+  // than the last when that is ahead), so a receiver drops a message older than the last it kept from that device;
+  // batches over HTTP can arrive out of order. 0: no order (a device that predates it, or the server's "left").
+  uint64 seq = 9;
+  // C to S: copies of this message sealed for share links that follow the channel (#173), each relayed only to that
+  // link's followers. The server drops them before the message goes to the space's devices.
+  repeated LinkCopy links = 10;
+}
+
+// A copy of an ephemeral message sealed for one share link's holders (#173): they open it with the link's live key,
+// not the space's.
+message LinkCopy {
+  // The share link (16 bytes).
+  bytes link_id = 1;
+  // The sealed copy.
+  bytes payload = 2;
+}
+
+// C to S: this device shows the channel (a map that is open), so devices sending on it learn someone watches. Held
+// while the connection lasts, until Unwatch.
+message Watch {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
+}
+
+// C to S: this device no longer shows the channel.
+message Unwatch {
+  // The space (16 bytes).
+  bytes space_id = 1;
+  // The channel, as declared in the schema.
+  string channel = 2;
 }
 
 // S to C: a scope has reached seq (also the silent-push payload).

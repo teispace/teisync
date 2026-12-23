@@ -51,6 +51,16 @@ impl VerifyKey {
         Ok(Self { kid: kid.clone(), key, algs: vec![alg] })
     }
 
+    /// The RSA key of a PEM X.509 certificate, for `RS256` under key id `kid`; `None` for anything else (another
+    /// PEM type, a non-RSA certificate, bad encoding).
+    pub(crate) fn from_x509_pem(kid: String, pem: &str) -> Option<Self> {
+        if !pem.trim_start().starts_with("-----BEGIN CERTIFICATE-----") {
+            return None;
+        }
+        let key = DecodingKey::from_rsa_pem(pem.as_bytes()).ok()?;
+        Some(Self { kid: Some(kid), key, algs: vec![Algorithm::RS256] })
+    }
+
     /// A key from a JWKS, or `None` when it isn't a usable signature key. Symmetric keys are never used.
     pub(crate) fn from_jwk(jwk: &Jwk) -> Option<Self> {
         if matches!(jwk.common.public_key_use, Some(PublicKeyUse::Encryption | PublicKeyUse::Other(_))) {

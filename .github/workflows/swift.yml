@@ -15,19 +15,23 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/swift.yml"
+  # On pull requests only when the package or what it wraps changes (macOS runners are scarce); on main for every
+  # Rust change, so a break elsewhere still shows up there.
   pull_request:
     paths:
       - "sdk/swift/**"
-      - "crates/**"
-      - "server/**"
-      - "Cargo.toml"
+      - "crates/capi/**"
+      - "crates/client-proto/**"
+      - "crates/sdk/**"
+      - "crates/sqlite-sys/**"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/swift.yml"
 
 concurrency:
-  group: swift-${{ github.ref }}
-  cancel-in-progress: true
+  group: swift-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # Superseded PR runs are cancelled; every commit on main finishes its run, so a red main names its commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

@@ -1,0 +1,13 @@
+# Clerk: tokens from a JWT template (Configure > JWT templates) named, say, "teisync", with the claim
+# {"aud": "teisync"}; devices fetch one with getToken({ template: "teisync" }). Copy this entry into teisync.toml and
+# replace the placeholders. Tested against a mock issuer of this shape (server/bin/src/config/issuer_examples.rs).
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://clerk.example.com"            # the Frontend API URL (development: https://<slug>.clerk.accounts.dev)
+audiences = ["teisync"]                          # the template's `aud`
+jwks_url = "https://clerk.example.com/.well-known/jwks.json"
+algorithms = ["RS256"]
+require_kid = true
+# Web apps can use Clerk's default session token instead: it has no `aud` but names the page's origin in `azp`,
+# so set audience_claim = "azp" and audiences to your origins. Native apps send no origin, so they need the template.
+roles_claim = "roles"                            # optional: a template claim such as {"roles": "{{org.role}}"}
