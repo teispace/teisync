@@ -23,18 +23,18 @@ use teisync_storage::row::{
     session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
-    BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
-    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
-    KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
-    NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry,
+    AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
+    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -82,7 +82,17 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0038_blob_retention.sql"),
     include_str!("migrations/0039_record_search.sql"),
     include_str!("migrations/0040_blob_uploaders.sql"),
+    include_str!("migrations/0041_account_feed.sql"),
 ];
+
+/// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
+/// (design §6.3). `clock_timestamp()`, not the transaction's start, so a long transaction's rows aren't older than
+/// they look.
+macro_rules! now_ms {
+    () => {
+        "(extract(epoch from clock_timestamp()) * 1000)::bigint"
+    };
+}
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
 const MIGRATE_LOCK: i64 = 0x0074_6569_7379_6e63;
@@ -396,8 +406,19 @@ async fn set_parent<C: GenericClient>(c: &C, t: TenantId, s: SpaceId, update: Pa
         }
         ParentUpdate::Detach => None,
     };
+    // The members of the parent it leaves lose it (the account feed lists it for them).
+    let depart = concat!(
+        "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+         SELECT DISTINCT m.tenant_id, m.account_id, c.space_id, ",
+        now_ms!(),
+        " FROM spaces c JOIN members m ON m.tenant_id = c.tenant_id AND m.space_id = c.parent
+         WHERE c.tenant_id = $1 AND c.space_id = $2
+         ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+    );
+    c.execute(depart, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
     let parent = parent.as_ref().map(|p| &p.as_bytes()[..]);
-    let sql = "UPDATE spaces SET parent = $3 WHERE tenant_id = $1 AND space_id = $2";
+    let sql =
+        concat!("UPDATE spaces SET parent = $3, changed_ms = ", now_ms!(), " WHERE tenant_id = $1 AND space_id = $2");
     c.execute(sql, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &parent]).await.pg()?;
     Ok(())
 }
@@ -620,10 +641,15 @@ async fn upsert_members<C: GenericClient>(
     let states: Vec<i16> = last.values().map(|m| m.state.code()).collect();
     let stmt = c
         .prepare_cached(
-            "INSERT INTO members (tenant_id, space_id, account_id, role, state)
-             SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::integer[], $5::smallint[])
-             ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
-               expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END",
+            concat!(
+                "INSERT INTO members (tenant_id, space_id, account_id, role, state, changed_ms)
+                 SELECT $1, $2, a, r, st, ",
+                now_ms!(),
+                " FROM UNNEST($3::bytea[], $4::integer[], $5::smallint[]) AS u (a, r, st)
+                 ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
+                   expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END,
+                   changed_ms = excluded.changed_ms"
+            ),
         )
         .await
         .pg()?;
@@ -811,8 +837,13 @@ impl SyncStore for PgStore {
             };
             let stmt = tx
                 .prepare_cached(
-                    "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
-                     VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7, $8) ON CONFLICT DO NOTHING",
+                    concat!(
+                        "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id,
+                           changed_ms)
+                         VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7, $8, ",
+                        now_ms!(),
+                        ") ON CONFLICT DO NOTHING"
+                    ),
                 )
                 .await
                 .pg()?;
@@ -911,7 +942,7 @@ impl SyncStore for PgStore {
             }
             if let Some(status) = u.status {
                 tx.execute(
-                    "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
+                    concat!("UPDATE spaces SET status = $3, changed_ms = ", now_ms!(), " WHERE tenant_id = $1 AND space_id = $2"),
                     &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
                 )
                 .await
@@ -1125,6 +1156,36 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         Ok(get::<i64>(&row, 0)? as u64)
+    }
+
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since_ms: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        let client = self.client().await?;
+        let now: i64 = client.query_one(concat!("SELECT ", now_ms!()), &[]).await.pg()?.get(0);
+        let Some(since) = since_ms else { return Ok(AccountFeed { changed: Vec::new(), now_ms: Some(now) }) };
+        let stmt = client
+            .prepare_cached(
+                "SELECT m.space_id FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = $1 AND m.account_id = $2 AND (m.changed_ms >= $3 OR s.changed_ms >= $3)
+                 UNION
+                 SELECT c.space_id FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
+                 WHERE m.tenant_id = $1 AND m.account_id = $2 AND (m.changed_ms >= $3 OR c.changed_ms >= $3)
+                 UNION
+                 SELECT space_id FROM space_departures WHERE tenant_id = $1 AND account_id = $2 AND at_ms >= $3
+                 ORDER BY 1",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..], &since]).await.pg()?;
+        let changed = rows
+            .iter()
+            .map(|r| Columns::id(r, 0, SpaceId::from_slice, "space id"))
+            .collect::<Result<_, StoreError>>()?;
+        Ok(AccountFeed { changed, now_ms: Some(now) })
     }
 
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
@@ -3012,6 +3073,10 @@ impl SyncStore for PgStore {
             set_parent(&tx, t, s, batch.parent).await?;
             upsert_members(&tx, t, s, &batch.members).await?;
             insert_events(&tx, t, s, &batch.outbox, |_| space_head).await?;
+            // The account feed lists the space again, so a member offline meanwhile learns of the new key events.
+            let moved =
+                concat!("UPDATE spaces SET changed_ms = ", now_ms!(), " WHERE tenant_id = $1 AND space_id = $2");
+            tx.execute(moved, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
             tx.commit().await.pg()?;
             Ok(KeyAppend::Appended(seqs))
         })
@@ -3825,10 +3890,29 @@ impl SyncStore for PgStore {
                 .iter()
                 .map(|r| <[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("blob id")))
                 .collect::<Result<Vec<_>, _>>()?;
+            // Everyone who could reach the space or its children through it loses them (the account feed lists them).
+            let old =
+                concat!("DELETE FROM space_departures WHERE tenant_id = $1 AND at_ms < ", now_ms!(), " - 691200000");
+            tx.execute(old, &[&&t.as_bytes()[..]]).await.pg()?;
+            let depart = concat!(
+                "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+                 SELECT DISTINCT m.tenant_id, m.account_id, x.space_id, ",
+                now_ms!(),
+                " FROM spaces x JOIN members m
+                   ON m.tenant_id = x.tenant_id AND (m.space_id = x.space_id OR m.space_id = x.parent)
+                 WHERE x.tenant_id = $1 AND (x.space_id = $2 OR x.parent = $2)
+                 ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+            );
+            tx.execute(depart, &key).await.pg()?;
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
             }
-            tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = $1 AND parent = $2", &key).await.pg()?;
+            let detach = concat!(
+                "UPDATE spaces SET parent = NULL, changed_ms = ",
+                now_ms!(),
+                " WHERE tenant_id = $1 AND parent = $2"
+            );
+            tx.execute(detach, &key).await.pg()?;
             // Last: the children's rows above are locked before the account's.
             if let Some((a, held)) = billed {
                 let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
@@ -4914,10 +4998,11 @@ impl PgWrite {
         let kv = plan_kv(batch, &plan.seqs, read_kv(c, t, s, &keys).await?, &stale);
         // The head moves first, under the row lock this write already holds.
         let stmt = c
-            .prepare_cached(
-                "UPDATE spaces SET seq = seq + $3, bytes = GREATEST(bytes + $4, 0) WHERE tenant_id = $1 AND space_id = $2
-                 RETURNING seq",
-            )
+            .prepare_cached(concat!(
+                "UPDATE spaces SET seq = seq + $3, bytes = GREATEST(bytes + $4, 0), changed_ms = ",
+                now_ms!(),
+                " WHERE tenant_id = $1 AND space_id = $2 RETURNING seq"
+            ))
             .await
             .pg()?;
         let added = (batch.change_bytes() as i64).saturating_sub(i64::try_from(kv.freed).unwrap_or(i64::MAX));

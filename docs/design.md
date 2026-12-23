@@ -52,8 +52,12 @@ tenant (an app or organisation using one server)
   sequence, the history window and quotas. A personal space is a space with one member, so there's no special case.
   Its id is derived, `SpaceId::personal(tenant, account)` = the first 16 bytes of
   `SHA-256("teisync/v1/personal" ‖ tenant ‖ account)` **[frozen]**, so a new install writes into it before it ever
-  connects; a server with `personal_space` set creates it at the account's first handshake. Devices derive the
-  account id the way the server does (`AccountId::derived(tenant, issuer, subject)`, **[frozen]**).
+  connects; a server with `personal_space` set creates it at the account's first handshake. The one space of a kind
+  two accounts share (a direct-message thread, a shared ride) has a derived id too, `SpaceId::direct(tenant, kind,
+  a, b)` = the first 16 bytes of `SHA-256("teisync/v1/direct" ‖ tenant ‖ kind ‖ 0 ‖ min(a, b) ‖ max(a, b))`
+  **[frozen]**, so both sides name it without asking the server and two devices that open it at once meet in one
+  space. Devices derive the account id the way the server does (`AccountId::derived(tenant, issuer, subject)`,
+  **[frozen]**).
   Records can move between spaces (a project handed to another team); this is an engine operation (§4.6).
 - **Space mode [frozen per space]:**
 
@@ -522,8 +526,8 @@ since the server opens old values by it.
 
 | Direction | Message | Purpose |
 |---|---|---|
-| C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors |
-| S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles |
+| C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors; or the account feed's cursor (§6.3) |
+| S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles; for the account feed, each space's heads, the next cursor, whether the list is partial, spaces left and a digest of the whole list (§6.3) |
 | C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
 | S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
 | C→S | `Push` | change sets, ordered per space |
@@ -551,6 +555,37 @@ since the server opens old values by it.
 - In **private** spaces the server can only select by space, collection, record id and exposed metadata.
 - Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
   leaves.
+- **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays the same size with hundreds
+  of them, and archived spaces sleep.
+  - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status or
+    parent change, key append and membership change, from the database's clock (not a trigger: MySQL triggers need
+    extra privileges). `SyncStore::account_spaces_since(tenant, account, since)` lists the spaces that moved for the
+    account: its own memberships (any state) whose row or space changed, the children of their spaces whose row or
+    parent membership changed, and `space_departures`: who lost a space that was deleted, or a child that left its
+    parent, which no row says any more (kept eight days). Its default keeps no feed, and the server answers as before.
+  - `Hello.account_feed` asks for it with `Hello.account_cursor` (empty the first time) and no positions. `Welcome`
+    then lists only the spaces that moved since the cursor (`partial`), each with the heads of its log and key log
+    (`SpaceGrant.head_seq`, `key_seq`), the spaces the account left (`left`), the digest of its whole list
+    (`spaces_digest`: the first 16 bytes of SHA-256 over its space ids in order, **[frozen]**) and the next cursor
+    (`account_cursor`). The server sends no changes and no pokes for them; invitations that moved get a `KeyPoke`.
+    A device without a cursor (its first handshake) sends its positions as before and gets the whole list, with
+    heads and a cursor, and its changes after it (archived spaces excepted). A cursor of another database or account,
+    or older than seven days, gets the whole list with heads and no changes: the device forgets it and connects
+    again with positions. A `Welcome` sent again on an open session without the feed is a whole list.
+  - The cursor is opaque to the device: version, `backend_epoch`, account, and the database's time at the handshake.
+    The server reads from five minutes before it, so a commit still in flight at a handshake is listed next time.
+  - The device merges a partial list into the grants it holds (the spaces left go, as any space the account lost,
+    §8b), and in the same transaction notes the heads and keeps the cursor; then it pulls each space it is behind on,
+    after a restart too. When the merged list doesn't match the digest, it forgets the cursor and connects again for
+    the whole list. A device without a cursor (the first time, or after a server answered without the feed) says
+    where it is in each space, as before.
+  - Once connected, the server sends what moved between its reads and the connection's subscriptions as another
+    partial `Welcome`, and on an open session the list sent again after a membership or status change is partial too.
+  - **Archived spaces sleep:** a device doesn't pull them from a whole list, and the connection doesn't follow them
+    live (they take no writes). A partial list that names one (it moved) has it pulled; `Client::wake_space` pulls one
+    the app opens.
+  - Measured (`server/bin/tests/feed_load.rs`, `docs/benchmarks.md`): with 500 spaces and 5 moved, `Hello` goes from
+    5.9 KB to 373 B (the token and the cursor, the same for any count) and the reconnect from 32 KiB received to 1 KiB.
 
 #### 6.3.1 Sync rules (partial replication)
 
@@ -1897,6 +1932,7 @@ buffers.
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
 | A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
@@ -2617,7 +2653,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - history and undo built from the change log.
 - **B2 (server):**
   - Server spaces are ordered **per bucket**, not by one lock (G8). Social uses one profile space per author, and comments are bucketed per post.
-  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22).
+  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22; built, §6.3).
   - The outbox feed, with webhooks as one consumer.
   - Three tiers of server mutations (G11):
     - generic schema ops;

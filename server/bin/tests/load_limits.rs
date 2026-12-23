@@ -122,7 +122,7 @@ async fn device(
     let mut codec = ClientCodec::new(token(&subject), "teisync-load/1");
     let device = DeviceId::new_random();
     let frame = |codec: &mut ClientCodec, m: Outgoing| Message::Binary(encode_frame(&codec.encode(m).unwrap()).into());
-    tx.send(frame(&mut codec, Outgoing::Hello { device, schema: 1, cursors: vec![] })).await.unwrap();
+    tx.send(frame(&mut codec, Outgoing::Hello { device, schema: 1, cursors: vec![], account: None })).await.unwrap();
     // Until Welcome.
     while let Some(Ok(msg)) = rx.next().await {
         let Message::Binary(b) = msg else { continue };

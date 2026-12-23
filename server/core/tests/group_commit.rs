@@ -86,7 +86,7 @@ async fn setup(group_commit: bool) -> Setup {
     server.write_as_server(tenant, space, vec![create]).await.unwrap();
     let mut likers = Vec::new();
     for &account in accounts.iter().chain([AccountId::new_random()].iter()) {
-        let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: vec![], account: None };
         likers.push(server.hello(tenant, account, &hello).await.unwrap().0);
     }
     let outsider = likers.pop().unwrap();
