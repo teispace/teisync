@@ -26,12 +26,12 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -75,6 +75,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0036_support_requests.sql"),
     include_str!("0037_space_authors.sql"),
     include_str!("0038_blob_retention.sql"),
+    include_str!("0039_record_search.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -3545,6 +3546,99 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn search_index(&self, t: TenantId, s: SpaceId, rows: &[(SearchUpsert, Seq)]) -> Result<(), StoreError> {
+        let rows = rows.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            // A space deleted since the scan keeps no rows.
+            let there: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM spaces WHERE tenant_id = ?1 AND space_id = ?2)",
+                    params![t.as_bytes(), s.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if there {
+                for (u, seq) in &rows {
+                    write_search(&tx, t, s, u, *seq, true)?;
+                }
+            }
+            tx.commit().db()
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> Result<Vec<RecordId>, StoreError> {
+        let Some(query) = search_match(terms) else { return Ok(Vec::new()) };
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT r.rec FROM record_search_fts JOIN record_search r ON r.id = record_search_fts.rowid
+                     WHERE record_search_fts MATCH ?4 AND r.tenant_id = ?1 AND r.space_id = ?2 AND r.coll = ?3
+                     ORDER BY r.rec LIMIT ?5",
+                )
+                .db()?;
+            let rows = stmt
+                .query_map(params![t.as_bytes(), s.as_bytes(), coll.0, query, limit.clamp(1, 1000)], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .db()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .db()?;
+            rows.iter().map(|rec| RecordId::from_slice(rec).ok_or_else(|| corrupt("record id"))).collect()
+        })
+        .await
+    }
+
+    async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {
+        call(&self.reader, move |conn| {
+            let raw: Vec<(u32, Vec<u8>)> = conn
+                .prepare_cached("SELECT coll, spec FROM search_builds ORDER BY coll")
+                .db()?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.into_iter()
+                .map(|(c, spec)| {
+                    let spec = <[u8; 16]>::try_from(spec.as_slice()).map_err(|_| corrupt("search spec"))?;
+                    Ok((CollectionId(c), spec))
+                })
+                .collect()
+        })
+        .await
+    }
+
+    async fn search_mark(&self, coll: CollectionId, spec: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO search_builds (coll, spec, built_ms) VALUES (?1, ?2, ?3)",
+                params![coll.0, spec, now_ms],
+            )
+            .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn search_forget(&self, coll: CollectionId) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx.execute("DELETE FROM record_search WHERE coll = ?1", [coll.0]).db()?;
+            tx.execute("DELETE FROM search_builds WHERE coll = ?1", [coll.0]).db()?;
+            tx.commit().db()?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
     async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
         call(&self.reader, move |conn| {
             let raw: Vec<Vec<u8>> = conn
@@ -4209,6 +4303,51 @@ fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> R
 }
 
 /// Writes one bucket row at `seq`; with `if_newer`, only over a row from an earlier commit.
+/// Writes one record's search row at `seq`; `guarded`: only over a row no later than it (a build).
+fn write_search(
+    tx: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    u: &SearchUpsert,
+    seq: Seq,
+    guarded: bool,
+) -> Result<(), StoreError> {
+    let (tb, sb, rec) = (t.as_bytes(), s.as_bytes(), u.key.rec.as_bytes());
+    if let Some(terms) = &u.terms {
+        let only = if guarded { " WHERE record_search.seq <= excluded.seq" } else { "" };
+        tx.prepare_cached(&format!(
+            "INSERT INTO record_search (tenant_id, space_id, coll, rec, seq, terms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (tenant_id, space_id, coll, rec) DO UPDATE SET seq = excluded.seq, terms = excluded.terms{only}"
+        ))
+        .db()?
+        .execute(params![tb, sb, u.key.coll.0, rec, seq.0 as i64, terms])
+        .db()?;
+    } else {
+        let guard = if guarded { " AND seq <= ?5" } else { " AND ?5 = ?5" };
+        tx.prepare_cached(&format!(
+            "DELETE FROM record_search WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4{guard}"
+        ))
+        .db()?
+        .execute(params![tb, sb, u.key.coll.0, rec, seq.0 as i64])
+        .db()?;
+    }
+    Ok(())
+}
+
+/// The FTS5 query for `terms`: each word's terms OR-ed (as prefixes when it says so), the words AND-ed. `None`
+/// when there is nothing to look for, or a term isn't clean.
+fn search_match(terms: &[SearchTerm]) -> Option<String> {
+    if terms.is_empty() || !terms.iter().all(SearchTerm::is_clean) {
+        return None;
+    }
+    let word = |t: &SearchTerm| {
+        let star = if t.prefix { "*" } else { "" };
+        let any: Vec<String> = t.any.iter().map(|a| format!("\"{a}\"{star}")).collect();
+        format!("({})", any.join(" OR "))
+    };
+    Some(terms.iter().map(word).collect::<Vec<_>>().join(" AND "))
+}
+
 fn upsert_bucket_row(
     conn: &Connection,
     t: TenantId,
@@ -4349,6 +4488,9 @@ fn commit_batch(
         .db()?
         .execute(params![tb, sb, r.key.coll.0, r.key.rec.as_bytes(), plan.head.0 as i64, r.deleted, r.body])
         .db()?;
+    }
+    for u in &batch.search {
+        write_search(&tx, t, s, u, plan.head, false)?;
     }
     for b in &batch.buckets {
         upsert_bucket_row(&tx, t, s, b, plan.head, false)?;

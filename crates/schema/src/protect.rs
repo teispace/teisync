@@ -66,9 +66,25 @@ impl Field {
     pub fn may_export(&self) -> bool {
         self.class != Some(FieldClass::C4)
     }
+
+    /// Whether the server's search index may hold its words (design §14.2 B6): one events may carry (the index is
+    /// in clear too), that reaches the server (`local` fields never do), and that every reader of its record sees
+    /// (a field with its own visibility would let a search reveal it).
+    pub fn may_index_on_server(&self) -> bool {
+        self.may_emit() && !self.local && !self.retired && self.visibility == Visibility::Space
+    }
 }
 
 impl Collection {
+    /// The `fts` fields the server indexes in readable and server spaces ([`Field::may_index_on_server`]), in `fts`
+    /// order; none for a collection that is private (`privacy = "private"`) or stays on devices.
+    pub fn server_fts(&self) -> Vec<&Field> {
+        if self.kind != CollectionKind::Table || self.privacy == Privacy::Private || !self.sync {
+            return Vec::new();
+        }
+        self.fts.iter().filter_map(|n| self.fields.get(n)).filter(|f| f.may_index_on_server()).collect()
+    }
+
     /// Whether the server encrypts any of its fields (retired ones too: their old values stay sealed).
     pub fn server_encrypts(&self) -> bool {
         self.fields.values().any(|f| f.server_encrypt.is_some())
