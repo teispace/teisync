@@ -16,6 +16,7 @@ fn error_codes_match_the_sync_protocol() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one row per method id
 fn method_ids_are_frozen() {
     let ids = [
         (Method::Open, 1),
