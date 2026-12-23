@@ -112,7 +112,7 @@ impl World {
     }
 
     async fn hello(&self, account: AccountId, dev: &Store) -> Session {
-        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
         self.server.hello(self.tenant, account, &hello).await.unwrap().0
     }
 

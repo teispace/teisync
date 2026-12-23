@@ -26,6 +26,7 @@ mod devices;
 mod error;
 pub mod events;
 mod export;
+mod feed;
 pub mod fields;
 mod franking;
 mod group;
@@ -65,6 +66,7 @@ pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OldSecret, OnFull, SpaceRef};
 pub use export::{ExportCounts, ExportLines};
+pub use feed::{FEED_MARGIN_MS, FEED_MAX_AGE_MS};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
@@ -118,6 +120,9 @@ pub struct Config {
     pub max_push_changes: usize,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
+    /// How far before a device's account-feed cursor the feed reads (design §6.3, [`FEED_MARGIN_MS`]): it must
+    /// outlast the longest write transaction, or a commit in flight at a handshake can be missed until it moves again.
+    pub feed_margin_ms: i64,
     /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
     /// local development).
     pub require_device_keys: bool,
@@ -158,6 +163,7 @@ impl Default for Config {
             limits: Limits::default(),
             franking: None,
             notify: false,
+            feed_margin_ms: FEED_MARGIN_MS,
             group_commit: true,
         }
     }
@@ -179,6 +185,9 @@ pub struct Session {
     /// The schema version the device writes, from `Hello`: a private space's rules policy may need a newer one
     /// (design §7.3).
     pub schema: u32,
+    /// `Some` on a session that reads the account feed (design §6.3): the spaces of [`Session::spaces`] that sleep
+    /// (archived), which the connection doesn't follow live until they move.
+    pub asleep: Option<Vec<SpaceId>>,
 }
 
 /// Who sends an ephemeral message: the device and account the server stamps on it (design §6.6).
@@ -377,7 +386,7 @@ impl<S: SyncStore> Server<S> {
         account: AccountId,
         hello: &Outgoing,
     ) -> Result<(Session, Vec<Incoming>), CoreError> {
-        let Outgoing::Hello { device, schema, cursors } = hello else {
+        let Outgoing::Hello { device, schema, cursors, account: feed_cursor } = hello else {
             return Err(CoreError::Protocol("the first message must be hello"));
         };
         if let Some(s) = &self.schema
@@ -422,14 +431,50 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let spaces: Vec<SpaceId> = listed.iter().map(|(i, _)| i.id).collect();
-        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key, schema: *schema };
+        let mut session = Session {
+            tenant,
+            account,
+            device: *device,
+            spaces: spaces.clone(),
+            sign_key,
+            schema: *schema,
+            asleep: None,
+        };
+        // The account feed (design §6.3): with a cursor, only what moved since, and no changes.
+        if let Some(cursor) = feed_cursor
+            && let Some(mut out) = self.feed_welcome(tenant, account, cursor, &listed).await?
+        {
+            let asleep = feed::asleep(&listed);
+            // A device without a cursor said where it is in each space: its changes come now, as without the feed,
+            // except in archived spaces, which sleep.
+            if cursor.is_empty() {
+                for (info, _) in &listed {
+                    if !asleep.contains(&info.id) && !self.syncs_by_rules(info) {
+                        let after = cursors.iter().find(|(s, _)| *s == info.id).map_or(Seq::ZERO, |(_, q)| *q);
+                        out.extend(self.pull(&session, info.id, after).await?);
+                    }
+                }
+            }
+            session.asleep = Some(asleep);
+            return Ok((session, out));
+        }
         let by_rules: HashSet<SpaceId> =
             listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
+        // A device that sent a feed cursor said nowhere where it is, and storage here keeps no feed: it forgets the
+        // cursor at this answer and connects again with its positions, so nothing is sent from the start.
+        let blind = feed_cursor.as_ref().is_some_and(|c| !c.is_empty());
         let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
-        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
+        let backend_epoch = self.store.backend_epoch().await?.0;
+        let mut out = vec![Incoming::Welcome {
+            server_ms: self.clock.now_ms(),
+            account,
+            spaces: grants,
+            feed: None,
+            backend_epoch,
+        }];
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.
-            if !by_rules.contains(&space) {
+            if !by_rules.contains(&space) && !blind {
                 let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
                 out.extend(self.pull(&session, space, after).await?);
             }
@@ -453,7 +498,14 @@ impl<S: SyncStore> Server<S> {
     pub async fn regrant(&self, session: &Session) -> Result<Incoming, CoreError> {
         let infos = self.store.account_space_infos(session.tenant, session.account).await?;
         let spaces = infos.into_iter().map(|(info, m)| grant(info, m.role)).collect();
-        Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces })
+        let backend_epoch = self.store.backend_epoch().await?.0;
+        Ok(Incoming::Welcome {
+            server_ms: self.clock.now_ms(),
+            account: session.account,
+            spaces,
+            feed: None,
+            backend_epoch,
+        })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
@@ -909,10 +961,17 @@ impl<S: SyncStore> Server<S> {
 
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
         let mut verdicts = Vec::with_capacity(changes.len());
+        // After a restore a device's sequence may go on past a gap, once (design §6.5).
+        let since = i64::try_from(self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS)).unwrap_or(i64::MAX);
+        let mut restored: Vec<DeviceId> = Vec::new();
         for (u, r) in units.iter().zip(&ranges) {
-            let part = &changes[r.clone()];
-            let (known, last, existing) = (&known, &mut last, &mut existing);
-            verdicts.extend(self.judge(u.session, &info, u.member, space, part, known, last, existing, u.policies));
+            let (part, device) = (&changes[r.clone()], u.session.device);
+            let skips = !restored.contains(&device)
+                && gap_first(device, part, &known, &last)
+                && w.restored(device, since).await?;
+            restored.extend(skips.then_some(device));
+            let (known, seqs, existing) = (&known, (&mut last, skips), &mut existing);
+            verdicts.extend(self.judge(u.session, &info, u.member, space, part, known, seqs, existing, u.policies));
         }
         let mut unbound = Vec::with_capacity(units.len());
         for ((u, r), wrote) in units.iter().zip(&ranges).zip(wrote_here) {
@@ -976,6 +1035,7 @@ impl<S: SyncStore> Server<S> {
             let folded = materialise::fold(&mut w, schema, &accepted, &streams).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
+        batch.restored = restored;
         // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
         // binding wrote there before the server kept authors.
         for ((u, r), unbound) in units.iter().zip(&ranges).zip(&unbound) {
@@ -1320,6 +1380,15 @@ impl<S: SyncStore> Server<S> {
         let active = self.store.device_revoke(tenant, account, device, now, events).await?;
         // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
         let ended = self.store.session_end_device(tenant, account, device).await?;
+        // A session of the account bound to no device may be this device's: it ends too, and the account's other
+        // devices sign in again (#188). Only for a removed device (also when a retry finds it removed already): an
+        // unknown id ends nothing.
+        let removed = active
+            || ended > 0
+            || self.store.device(tenant, account, device).await?.is_some_and(|d| d.revoked_ms.is_some());
+        if removed {
+            self.store.session_end_account(tenant, account, true).await?;
+        }
         Ok(active || ended > 0)
     }
 
@@ -1450,7 +1519,8 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Decides each change in order; after the first change that must wait, the rest wait too. `existing`: the
-    /// records already there that changes create; an accepted change's creates join them.
+    /// records already there that changes create; an accepted change's creates join them. `last`: each device's
+    /// last stored device seq, and whether the session's device may skip past a gap once (after a restore).
     #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
@@ -1460,7 +1530,7 @@ impl<S: SyncStore> Server<S> {
         space: SpaceId,
         changes: &[Envelope],
         known: &HashMap<ChangeId, KnownOutcome>,
-        last: &mut HashMap<DeviceId, DeviceSeq>,
+        (last, mut skips): (&mut HashMap<DeviceId, DeviceSeq>, bool),
         existing: &mut HashSet<RecordKey>,
         policies: &Policies,
     ) -> Vec<Verdict> {
@@ -1475,10 +1545,13 @@ impl<S: SyncStore> Server<S> {
                 Verdict::Known(known_outcome(k))
             } else {
                 let prev = last.get(&device).copied().unwrap_or_default();
+                // Only the first change past the stored seq may skip.
+                let skip = skips && device == session.device && device_seq > prev;
+                skips &= !skip;
                 if device_seq <= prev {
                     // Answered long ago and its dedupe row was pruned: the device already has the outcome's effect.
                     Verdict::Known(PushOutcome::Duplicate(info.floor))
-                } else if device_seq != prev.next() {
+                } else if device_seq != prev.next() && !skip {
                     Verdict::Later(ErrorKind::Conflict, format!("device sequence gap: expected {}", prev.next().0))
                 } else if !within_drift(e.hlc(), now) {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
@@ -1491,6 +1564,13 @@ impl<S: SyncStore> Server<S> {
                             policies.min_rules, session.schema
                         ),
                     )
+                } else if let Envelope::Sealed(s) = e
+                    && crate::access::active(member)
+                    && let Some(why) = policies.stale(s.header.epoch)
+                {
+                    // Sealed under a key a removed member holds (an offline device that hadn't heard of the
+                    // removal, #188): refused for now, so the device seals it again under the new epoch's key.
+                    Verdict::Later(ErrorKind::Conflict, why)
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
                         Ok(ops) => {
@@ -2055,6 +2135,26 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[..16]);
     out
+}
+
+/// How long after a restore a device with no sequence in a space may start past a gap: as long as devices keep
+/// what they pushed (14 days, `teisync_store::ACKED_RETAIN_MS`). A marked sequence may skip once at any time.
+const RESTORE_GRACE_MS: u64 = 14 * 86_400_000;
+
+/// Whether the first of `device`'s changes the space hasn't seen leaves a gap after its last stored device seq. After
+/// a restore the database can expect a device seq the device no longer holds (pushed after the restore point, let go
+/// of since): then that change may skip ahead, once (design §6.5), which [`SpaceWrite::restored`] decides.
+fn gap_first(
+    device: DeviceId,
+    changes: &[Envelope],
+    known: &HashMap<ChangeId, KnownOutcome>,
+    last: &HashMap<DeviceId, DeviceSeq>,
+) -> bool {
+    let prev = last.get(&device).copied().unwrap_or_default();
+    changes
+        .iter()
+        .find(|e| !known.contains_key(&e.change_id()) && e.device() == device && e.device_seq() > prev)
+        .is_some_and(|e| e.device_seq() != prev.next())
 }
 
 /// The window key for one account's own list (a personal feed).

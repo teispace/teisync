@@ -168,7 +168,7 @@ impl World {
 
     async fn device(&self) -> Dev {
         let id = DeviceId::new_random();
-        let hello = Outgoing::Hello { device: id, schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device: id, schema: 1, cursors: vec![], account: None };
         let (session, _) = self.server.hello(self.tenant, self.alice, &hello).await.unwrap();
         Dev { id, seq: 0, session }
     }
@@ -608,7 +608,7 @@ async fn without_keys_encrypted_fields_are_refused_and_the_wrong_keys_stop_the_s
     };
     fresh.create_space(w.tenant, ns).await.unwrap();
     let bare = Server::new(fresh, Some(schema.clone()), Arc::new(Wall(w.clock.clone())));
-    let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: vec![], account: None };
     let (session, _) = bare.hello(w.tenant, w.alice, &hello).await.unwrap();
     let change = |n: u64, ops| {
         Envelope::Plain(ChangeSet {

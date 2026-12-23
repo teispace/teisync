@@ -128,6 +128,14 @@ pub(crate) struct SessionsConfig {
     /// How long a refresh token lasts unused (seconds); each refresh starts a new one.
     #[serde(default = "default_refresh_ttl")]
     pub refresh_ttl_secs: u64,
+    /// How long a sign-in lasts in all, however often it is refreshed (seconds; 0: no end). Then the device signs
+    /// in with its issuer again. Sign-ins from before this setting existed have no end.
+    #[serde(default = "default_max_family")]
+    pub max_family_secs: u64,
+}
+
+fn default_max_family() -> u64 {
+    180 * 24 * 60 * 60
 }
 
 fn default_access_ttl() -> u64 {
@@ -149,6 +157,7 @@ impl SessionsConfig {
             ConfigError::Invalid("sessions.key (or TEISYNC_SESSION_KEY) must be 32 bytes of base64".into())
         })?;
         teisync_auth::Sessions::new(&self.issuer, seed, self.access_ttl_secs, self.refresh_ttl_secs)
+            .map(|s| s.with_max_family(self.max_family_secs))
             .map_err(|e| ConfigError::Invalid(e.to_string()))
     }
 }
@@ -514,6 +523,9 @@ pub(crate) struct SyncSizes {
     /// Changes per push; the rest are answered "refused for now" and the device sends them again. Also the most
     /// changes pushes that commit together take.
     pub max_push_changes: usize,
+    /// How far before a device's account-feed cursor a handshake reads (design §6.3): longer than any write
+    /// transaction lasts. Five minutes by default.
+    pub feed_margin_ms: i64,
     /// Pushes to one space that wait for its write lock at the same time share one commit (design §4.5).
     pub group_commit: bool,
 }
@@ -525,6 +537,7 @@ impl Default for SyncSizes {
             pull_rows: d.pull_rows,
             pull_bytes: d.pull_bytes,
             max_push_changes: d.max_push_changes,
+            feed_margin_ms: d.feed_margin_ms,
             group_commit: d.group_commit,
         }
     }
@@ -543,6 +556,9 @@ impl SyncSizes {
         // A device's push batch is 100 changes; smaller limits only slow it down.
         if !(100..=100_000).contains(&self.max_push_changes) {
             return Err(ConfigError::Invalid("sync.max_push_changes: 100 to 100000".into()));
+        }
+        if !(0..=86_400_000).contains(&self.feed_margin_ms) {
+            return Err(ConfigError::Invalid("sync.feed_margin_ms: 0 to 86400000".into()));
         }
         Ok(())
     }
@@ -1643,6 +1659,7 @@ impl Config {
             pull_rows: self.sync.pull_rows,
             pull_bytes: self.sync.pull_bytes,
             max_push_changes: self.sync.max_push_changes,
+            feed_margin_ms: self.sync.feed_margin_ms,
             group_commit: self.sync.group_commit,
             franking: self.franking.as_ref().map(FrankingConfig::core).transpose()?,
             notify: self.notify.is_some(),

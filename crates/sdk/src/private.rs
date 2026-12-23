@@ -734,6 +734,17 @@ impl Keys {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             self.ring.drop_claim(&mut store, space, claim.id).map_err(Error::Keys)?;
         }
+        // The app's backend removed or banned an account the log of a space this account administers names: remove it
+        // there, which starts a new epoch without it (#188). Another admin device may do the same; the server keeps
+        // one, and the other has nothing left to do once it synced.
+        for (space, who) in self.ring.removal_requests() {
+            let Ok(events) = self.ring.remove_events(space, who) else { continue };
+            match self.post(space, events).await {
+                // Posted, the log moved on (try again once synced), or refused for good (no longer an admin, say).
+                Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
         // An admin signs the rules policy each epoch owes (design §7.3): a new epoch someone else started, an older one
         // without one, or rules this app made newer. Another admin's device may post first: its conflict needs nothing.
         for space in self.ring.admin_spaces() {

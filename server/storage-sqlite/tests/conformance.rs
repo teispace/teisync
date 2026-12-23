@@ -47,4 +47,20 @@ async fn sqlite_backend_epoch_survives_reopen() {
     assert_eq!(reopened.backend_epoch().await.unwrap(), epoch);
     let again = SqliteStore::open(&db.0).await.unwrap();
     conformance::backend_epoch_is_stable(&reopened, &again).await;
+    conformance::restore_marks_device_seqs(&again).await;
+    // The epoch row deleted after a restore: `migrate` makes one and marks the
+    // sequences.
+    drop((reopened, again));
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    conn.execute("UPDATE device_seqs SET restored = 0", []).unwrap();
+    conn.execute("DELETE FROM meta WHERE key IN ('backend_epoch', 'restored_ms')", []).unwrap();
+    drop(conn);
+    let restored = SqliteStore::open(&db.0).await.unwrap();
+    restored.migrate().await.unwrap();
+    assert_ne!(restored.backend_epoch().await.unwrap(), epoch);
+    let marked: i64 = rusqlite::Connection::open(&db.0)
+        .unwrap()
+        .query_row("SELECT count(*) FROM device_seqs WHERE restored = 0", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marked, 0, "every sequence is marked");
 }
