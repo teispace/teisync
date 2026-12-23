@@ -1,0 +1,2 @@
+change: §8.5: webhook secret rotation with an overlap (`POST /v1/admin/events/feeds/{name}/rotate`, `keep_old_secs`; config `old_secret`): one signature per live secret in `webhook-signature` (the deprecated `teisync-signature` keeps one, the current secret's); generated secrets are `whsec_` + 32 random bytes; `teisync-signature` deprecated, off per feed with `teisync_signature = false`
+why: A consumer verifies with an off-the-shelf Standard Webhooks library and rotates without downtime (#197)

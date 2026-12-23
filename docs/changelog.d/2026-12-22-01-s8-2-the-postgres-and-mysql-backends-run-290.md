@@ -1,0 +1,2 @@
+change: §8.2: the Postgres and MySQL backends run a transaction that lost a deadlock (or a Postgres serialisation failure) again, up to 3 attempts with a jittered 10 to 40 ms wait, and answer `retry` only after the last; never a caller's `SpaceWrite`, a lock wait timeout, or the chunked outbox updates; `teisync_storage_retries_total{op}`, `teisync_storage_retries_exhausted_total{op}`
+why: Concurrent writes on MySQL answered 503 "try again later" to requests that would have gone through a moment later, and flaked CI (#290, #330)

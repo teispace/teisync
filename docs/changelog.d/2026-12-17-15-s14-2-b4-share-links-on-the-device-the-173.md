@@ -1,0 +1,2 @@
+change: §14.2 B4: share links on the device: the link format (`link/id`, `link/body`, `link/pin` HKDF purposes; AES-256-GCM through aws-lc-rs, feature `share`); `create_share`, `shares`, `revoke_share`, `read_share`; C ABI `CreateShare` (200), `Shares` (201), `RevokeShare` (202), `ReadShare` (203); the reader page at `/s/{tenant}/{id}`
+why: A browser opens a link with WebCrypto alone, without an account or vendored crypto code (#173, parts 2 and 3)

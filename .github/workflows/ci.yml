@@ -22,6 +22,10 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup component add rustfmt
       - run: cargo fmt --all --check
+      # The design changelog is one file per entry (docs/changelog.d/README.md): each parses, has a real date and a
+      # unique entry, and docs/design.md holds no table rows of its own.
+      - name: Design changelog entries
+        run: python3 scripts/changelog.py check
 
   clippy:
     runs-on: ubuntu-latest
