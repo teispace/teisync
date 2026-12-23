@@ -194,7 +194,37 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn granted(&self, _store: &mut Store, _grants: &[SpaceGrant]) -> Result<(), StoreError> {
         Ok(())
     }
+    /// The server was restored from a backup (a new backend epoch, design §6.5): the keyring reads every private
+    /// space's key log again from the start and, until it is back in step with the server's, seals nothing there.
+    /// The default does nothing.
+    fn restore(&self, _store: &mut Store) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// The private spaces whose key log is being read again after a restore: the engine pulls them.
+    fn resyncing(&self) -> Vec<SpaceId> {
+        Vec::new()
+    }
+    /// A pull of `space`'s key log reached the server's head: a space read again after a restore settles what the
+    /// server lost ([`CaughtUp`]).
+    fn caught_up(&self, _store: &mut Store, _space: SpaceId) -> Result<CaughtUp, StoreError> {
+        Ok(CaughtUp::Nothing)
+    }
+    /// The server refused a pull of `space`'s key log for good (the account isn't a member there).
+    fn key_refused(&self, _store: &mut Store, _space: SpaceId) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// The spaces read again after a restore whose membership the server may yet give back: a whole handshake
+    /// list that leaves them out doesn't drop them.
+    fn settling_spaces(&self) -> Vec<SpaceId> {
+        self.resyncing()
+    }
+    /// A handshake's list dropped `space` (the account is out of it): it isn't brought back in step any more.
+    fn resync_dropped(&self, _store: &mut Store, _space: SpaceId) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
+
+pub use crate::resync::CaughtUp;
 
 /// No private spaces: everything travels plain.
 #[derive(Clone, Copy, Debug, Default)]

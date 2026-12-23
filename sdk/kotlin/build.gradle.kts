@@ -60,6 +60,8 @@ android {
         }
     }
     testOptions {
+        // Robolectric (the WorkManager scheduling tests) reads the merged manifest and resources.
+        unitTests.isIncludeAndroidResources = true
         unitTests.all {
             it.systemProperty("teisync.library.path", hostLibrary.absolutePath)
             it.inputs.file(hostLibrary).withPropertyName("hostLibrary").optional()
@@ -74,8 +76,14 @@ kotlin {
 dependencies {
     api(libs.coroutines.core)
     api(libs.protobuf.kotlin.lite)
+    // Background transfers (BackgroundTransfers.kt): TransferWorker and its scheduling.
+    api(libs.work.runtime)
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)
+    testImplementation(libs.work.testing)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.mockwebserver)
 }
 
 // Builds the JNI shim for this machine, for the JVM unit tests.

@@ -18,6 +18,11 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_blob_expiry (blob BLOB PRIMARY KEY NOT NULL, expires_ms INTEGER NOT NULL) \
      WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_blob_expiry_at ON _ts_blob_expiry (expires_ms)",
+    // Transfers the host runs (background sessions, design §9): one task per object file. `dest` is set for a
+    // download (with the file's value), NULL for an upload.
+    "CREATE TABLE IF NOT EXISTS _ts_blob_task (id INTEGER PRIMARY KEY AUTOINCREMENT, blob BLOB NOT NULL, \
+     path TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, value BLOB, dest TEXT)",
+    "CREATE INDEX IF NOT EXISTS _ts_blob_task_blob ON _ts_blob_task (blob)",
     // Files a space no longer needs, waiting to tell the server (design §9, garbage collection).
     "CREATE TABLE IF NOT EXISTS _ts_blob_release (blob BLOB NOT NULL, space BLOB NOT NULL, \
      attempts INTEGER NOT NULL DEFAULT 0, next_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (blob, space)) WITHOUT ROWID",

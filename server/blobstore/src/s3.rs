@@ -162,6 +162,21 @@ impl BlobStore for S3BlobStore {
         }
     }
 
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), BlobStoreError> {
+        check_key(key)?;
+        self.s3.put(&Path::from(key), bytes.into()).await.map(drop).map_err(backend)
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, BlobStoreError> {
+        use futures_util::TryStreamExt;
+        use object_store::ObjectStore;
+        check_key(prefix)?;
+        let listed: Vec<_> = self.s3.list(Some(&Path::from(prefix))).try_collect().await.map_err(backend)?;
+        let mut out: Vec<String> = listed.into_iter().map(|m| m.location.to_string()).collect();
+        out.sort();
+        Ok(out)
+    }
+
     async fn delete_prefix(&self, prefix: &str) -> Result<u64, BlobStoreError> {
         use futures_util::StreamExt;
         use object_store::ObjectStore;

@@ -32,7 +32,7 @@ pub mod visibility;
 pub use files::{FilePolicy, FileRefusal};
 pub use model::{
     Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
-    UploadMode,
+    UploadMode, merge_name,
 };
 pub use parse::{HISTORY_PER_RECORD, MAX_HISTORY_DAYS, SchemaError};
 pub use permits::{Act, FieldGroup, KindRules, Permits, Rule};

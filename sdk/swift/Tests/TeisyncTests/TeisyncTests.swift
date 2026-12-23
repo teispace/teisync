@@ -382,6 +382,32 @@ final class TeisyncTests: XCTestCase {
         }
     }
 
+    func testBackgroundTransferPlansOffline() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let client = try TeisyncClient(
+            schema: schema, files: FilesConfig(url: "http://127.0.0.1:9", directory: dir.path))
+        let space = newSpace()
+        let photo = Data((0..<50_000).map { UInt8($0 % 251) })
+        let value = try await client.attach(space: space, photo, mediaType: "image/jpeg", name: "photo.jpg")
+        // A file this device holds needs no task: it is written at once.
+        let dest = dir.appendingPathComponent("photo.jpg").path
+        let download = try await client.planDownload(value, to: dest)
+        XCTAssertTrue(download.tasks.isEmpty)
+        XCTAssertEqual(FileManager.default.contents(atPath: dest), photo)
+        // No server to ask for URLs: the upload goes back to the queue with backoff, and the plan says when.
+        let plan = try await client.planUploads()
+        XCTAssertTrue(plan.tasks.isEmpty)
+        XCTAssertGreaterThan(plan.nextAtMs, 0)
+        XCTAssertTrue(plan.onMetered)
+        XCTAssertFalse(plan.onLowPower)
+        let state = try await client.uploadState(value)
+        XCTAssertEqual(state?.attempts, 1)
+        let report = try await client.reportTransfer(task: 99)
+        XCTAssertEqual(report.state, .unknown)
+        client.close()
+    }
+
     func testAttachForAFieldChecksItsUploadPolicy() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

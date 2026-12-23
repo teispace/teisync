@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::params;
 use teisync_foundation::{FieldTag, RecordId, SpaceId, Value};
-use teisync_merge::{FieldState, KvEntry, Op, Record};
+use teisync_merge::{FieldState, KvEntry, MergeKind, Op, Record};
 use teisync_schema::{Collection, CollectionKind, sqlite};
 
 use crate::codec::{dec, enc};
@@ -249,8 +249,12 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
                 }
             }
             FieldState::Map(keys) => {
+                // `map<max>` and `map<min>` keep each key's extreme, whatever its stamp: a put of every key whose
+                // value differs lets the merge decide.
+                let extreme = matches!(c.merge_kind(tag), Some(MergeKind::MapMax | MergeKind::MapMin));
                 for (key, (stamp, value)) in keys {
                     let newer = match have {
+                        Some(FieldState::Map(t)) if extreme => t.get(key).is_none_or(|(_, v)| v != value),
                         Some(FieldState::Map(t)) => t.get(key).is_none_or(|(s, _)| stamp > s),
                         _ => true,
                     };
@@ -276,4 +280,42 @@ fn values_key(c: &Collection, r: &Record) -> Result<Option<Vec<u8>>, StoreError>
         .filter_map(|f| r.get(f.tag).filter(|v| *v != Value::Null).map(|v| (f.tag, v)))
         .collect();
     if values.is_empty() { Ok(None) } else { Ok(Some(enc(&(r.coll, values))?)) }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use teisync_foundation::{DeviceId, Hlc, RecordId, Stamp};
+    use teisync_schema::Schema;
+
+    use super::*;
+
+    /// A `map<max>` key keeps its largest value whatever the stamps, so an import puts every key whose value
+    /// differs and lets the merge decide (a `map` key goes over only when it is newer).
+    #[test]
+    fn an_import_keeps_a_max_maps_larger_older_value() {
+        let schema = Schema::from_toml(
+            "version = 1\n[collections.c]\nid = 1\nfields = { seen = { tag = 1, type = \"map<i64>\", merge = \"map<max>\" }, \
+             notes = { tag = 2, type = \"map<i64>\" } }",
+        )
+        .unwrap();
+        let c = schema.collection("c").unwrap();
+        let at = |ms| Stamp::new(Hlc::new(ms, 0), DeviceId::from_bytes([1; 16]));
+        let record = |ms, v: i64| {
+            let mut r = Record::new(c.id, RecordId::from_bytes([2; 16]));
+            for tag in [FieldTag(1), FieldTag(2)] {
+                r.fields
+                    .insert(tag, FieldState::Map(BTreeMap::from([("ana".to_owned(), (at(ms), Some(Value::I64(v))))])));
+            }
+            r
+        };
+        let (mine, theirs) = (record(5, 9), record(10, 3));
+        let ops = merge_ops(c, &mine, Some(&theirs));
+        assert!(
+            matches!(&ops[..], [Op::Put { tag: FieldTag(1), value: Value::I64(9), .. }]),
+            "only the max map's larger, older value goes over: {ops:?}"
+        );
+    }
 }

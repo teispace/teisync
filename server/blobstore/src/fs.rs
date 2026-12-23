@@ -178,6 +178,42 @@ impl BlobStore for FsBlobStore {
         }
     }
 
+    async fn put(&self, key: &str, bytes: Vec<u8>) -> Result<(), BlobStoreError> {
+        check_key(key)?;
+        let path = self.path(key);
+        if let Some(dir) = path.parent() {
+            tokio::fs::create_dir_all(dir).await.map_err(|e| io(&e))?;
+        }
+        // Written aside, then renamed: a reader never sees half an object.
+        let tmp = path.with_extension(format!("part-{}", now_ms()));
+        tokio::fs::write(&tmp, &bytes).await.map_err(|e| io(&e))?;
+        tokio::fs::rename(&tmp, &path).await.map_err(|e| io(&e))
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, BlobStoreError> {
+        check_key(prefix)?;
+        let mut out = Vec::new();
+        let mut todo = vec![(self.path(prefix), prefix.to_owned())];
+        while let Some((d, key)) = todo.pop() {
+            let mut entries = match tokio::fs::read_dir(&d).await {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(&e)),
+            };
+            while let Some(e) = entries.next_entry().await.map_err(|e| io(&e))? {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let child = format!("{key}/{name}");
+                if e.file_type().await.map_err(|e| io(&e))?.is_dir() {
+                    todo.push((e.path(), child));
+                } else if check_key(&child).is_ok() {
+                    out.push(child);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     async fn delete_prefix(&self, prefix: &str) -> Result<u64, BlobStoreError> {
         check_key(prefix)?;
         let dir = self.path(prefix);

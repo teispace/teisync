@@ -26,7 +26,7 @@ until 1.0. Only the **[frozen]** decisions get full care up front.
 | Live | A change on one online device visible on another in < 1 s p95 |
 | Private when asked | Any space can be end-to-end encrypted; the server then stores and orders ciphertext only |
 | Cheap and battery-kind | An idle device sends only a heartbeat on an open socket; pushes coalesced; no polling; zstd |
-| Small and fast | Client library under 4 MB compressed per platform; 100 MB database opens in < 150 ms |
+| Small and fast | Client library under 4 MB compressed per platform (Android: 4.25 MB); 100 MB database opens in < 150 ms |
 | Compatible | Current protocol and the two before it; old clients never erase fields they don't know |
 | Configurable | Modes, merge kinds, load, files, keys, recovery, databases, auth: configuration, not forks |
 | Everywhere | iOS, iPadOS, macOS, Android, Windows, Linux, browser, Node/Deno/Bun; watches through their phone |
@@ -123,8 +123,9 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
+| `map<max>` / `map<min>` | `put(k, v)` | Per key, the larger or smaller value, compared as `max` and `min` compare (read receipts, each member's best). Keys are put, never deleted. Same op and state encoding as `map` |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
-| `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
+| `ref` | `set(id)` | LWW; dangling references tolerated and flagged. `strict = true`: in readable and server spaces the server refuses a write pointing it at no live record (`missing_ref`) |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
 | `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
 | `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
@@ -138,6 +139,20 @@ written; in the create when it creates the record), so every field of the group 
 group's newest write wins for all of them. Concurrent edits never mix halves of two writes. A device that didn't hold
 the record, and a backend's ops request, write the whole group or are refused. This adds no kind, op or encoding: each field still merges `lww` by itself, so devices and
 servers on older schemas converge with newer ones, and every existing kind's behaviour and bytes are unchanged.
+
+**Typed maps** (#158) add kinds without changing any: `map<max>` and `map<min>` reuse the `put` op and the `map`
+field state on the wire and in storage, and every existing kind's behaviour and bytes are unchanged. A device whose
+schema doesn't have the field keeps its state as it does any unknown tag's.
+
+**Strict refs** (`strict = true` on a ref field, #158) merge exactly as `ref`; only acceptance changes. In a readable
+or server space the server refuses a create or set (from a device or the backend) that points a strict ref at no live
+record of its target collection: `invalid`, with a message starting `missing_ref`. A target created earlier in the
+same push, or by the change itself, counts; one in Trash doesn't; null always goes through. Deleting a record strict
+refs point at is allowed, and those references dangle as any `ref` may: when a delete and a new reference race, the
+server's order decides which is refused. The server can't read private spaces, so there a strict ref is a `ref` (and a
+strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving records to another space (leaving with
+one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
+are unchanged.
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
@@ -754,6 +769,27 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   `Window.next_cursor` (9); Swift `subscribePage`, Kotlin `subscribePage`. Search over server spaces for members
   stays on the read API (`/v1/spaces/{space}/search/{collection}`, §8.1): a member's device already holds the
   spaces it reads in full and searches them itself (§14.2 B6).
+- **Window providers** (#164 part 3): the app's backend can rank a stream when a device subscribes, instead of
+  publishing its window ahead (`PUT /v1/admin/windows/{stream}`). `[window_provider]` names the streams, a URL and a
+  secret; for a subscription with no published window for its key, the account or everyone, the server posts
+  `{"type": "window.request", tenant, account, stream, params, limit, cursor}` (the app's parameters, without the
+  protocol's `@` ones), signed as event webhooks are (Standard Webhooks headers, §8.5), within `timeout_ms`. The
+  backend answers `{"space", "ids": [{"collection", "id"}], "next_cursor"}`, or `404` when it ranks no such stream
+  for the subscriber. The answer is delivered as any window (only records the device doesn't hold in their current
+  version, the existence filter, the checksum, restricted collections cut per reader), so a changed ranking sends
+  the new order and only what changed. Like a published window, the answer is the grant: any readable or server
+  space of the tenant, never a private one, at most 1000 records (and at most `limit` when the subscription pages)
+  and a 1 KiB cursor. Its pages are the backend's: `limit` and `cursor` go to it, and its `next_cursor` back to the
+  device as the window's. Every provided window has list version 1, so each answer replaces the one before and a
+  window the backend publishes later (versions from 1 up) replaces it. A failure, a timeout or a bad answer is shown
+  to the device as `retry` (logged without values). The gateway asks off the connection's loop, at most 4 windows
+  a connection at once, so a slow backend holds up only those windows; the others wait their turn, in order (a
+  device asks for all its subscriptions at once when it connects, and again when it leaves a space, as a partial
+  `Welcome` of the account feed may say). Pull to refresh and a reconnect ask again;
+  a publish of the stream and a membership change send published windows again but never call the backend (a
+  publish would otherwise make every subscribed connection call it at once). For a live change the backend
+  publishes a window of the stream, which reaches subscribed devices at once and comes first from then on.
+  In-process providers implement `teisync_server_core::WindowProvider`.
 - **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
   optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
   double-count, because writes are idempotent by `change_id`.
@@ -802,9 +838,82 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
-    own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
-    #184 part 2) re-applies. Membership and key-log events after the restore point (private spaces) are part 2 too.
+    own writes (admin API, mutations' rewrites aside). Deletes and removals among them come back from the deletion
+    ledger (below). Private spaces' key logs are below the ledger.
     The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
+  - **Deletion ledger** (#184 part 2): with a file store (`[files]`), the server's own event feed `teisync.ledger`
+    (a pull feed defined like a configuration's; `on_full = block`, so a ledger a million events behind holds the
+    writes that would add to it back rather than miss one) takes every `record.deleted`, `member.changed`,
+    `space.deleted`, `device.revoked` and `account.erased` event in the transaction of its write. A worker on each
+    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`), without an
+    erased account's `subject`, then acknowledges them. A database restore doesn't roll the file store back, so the
+    ledger outlives it. At start, after a restore the ledger wasn't applied for (`SyncStore::restore_state`,
+    `set_ledger_replayed`; `new_epoch` keeps the epoch it replaced as `restored_from`), the server notes which ledger
+    events the restored database holds (its own `teisync.ledger` outbox rows) before any task writes, reads the
+    ledger (`BlobStore::list`) and, before it serves, applies again the lines it lacks: of the epoch it had, those
+    its outbox doesn't hold (above the oldest it does); of other earlier epochs, those after its newest ledger event.
+    Oldest first: accounts erased (erased again, their spaces with them), spaces deleted, memberships that ended
+    (removed, banned, left) where the database has them going on (readable and server spaces: a private space's
+    members are in its signed log), devices revoked, and the records the app's backend deleted (`source` other than
+    `device`) after the restored log's head, where the record is there and alive: a server write stamped when the
+    delete was first made, so a later write a device pushes again still wins. What can't be applied is logged and
+    counted, and the server starts either way. Devices push their own deletes again. Trash expiry needs nothing: the
+    next retention pass expires again, by the deletes' stamps. Limits: what happened in the seconds before a crash
+    and wasn't in the ledger yet; memberships that began after the restore point, like other lost writes.
+  - **Private spaces' key logs** (#184 part 2b, `crate::resync` in `teisync-client`). Only the server says it was
+    restored, so a restore changes nothing a device verified:
+    - **Pinned:** a device never drops a membership entry or an epoch key it verified, and never seals below the
+      newest epoch it holds a key of. On a new backend epoch it reads each private space's key log again from 0,
+      comparing every membership entry with its own, and seals nothing there until the server's log extends its
+      own again.
+    - **Healed by relay:** when the server has the start of the device's log and not the rest, every member's
+      device posts back the entries it holds past the server's, in order, whoever signed them (the server takes a
+      `Member` entry another account signed from an active member, checked against its signer's account and card,
+      with the signature, chain and rights checked by the log, at its next index only), then the epoch keys wrapped
+      to it for the epochs the server lacked (the server takes another account's wrap only from its recipient), and
+      its own certificate. Sealing resumes once the server has every entry.
+    - **A fork fails closed:** when the server has another entry at an index the device has, the device keeps its log
+      and seals nothing in the space until the server's branch passes three checks against the device's own
+      verified log. Standing on the branch is followed entry by entry from what that log grants at its head: an
+      account a trusted entry adds, invites, promotes or moves to a new identity (`Repin`) gets that standing, and
+      none other; an identity the device saw move after the fork stands as the one it moved to.
+      - Every branch entry after the fork is signed with that standing. An entry that changes who is in the space or
+        with which role needs an admin by it. One that only touches its author's own keys or membership (`SetBox`,
+        its own `BindPq`, `Rotate`, `Leave`, `Decline`) needs none, so a member that never saw its own removal
+        doesn't lock the space for good by posting one. A `Follow` may come from whom the device's log of the parent
+        space says held the parent epoch it names. So an admin the device saw removed, leave or lose the role can't
+        sign a branch that brings it, or an account it controls, back.
+      - The branch gives no account another standing than that: anyone the device saw removed (or leave) is out of
+        it, and every member has the role the device's log gives it.
+      - If the device saw anyone go, lose a right with a new epoch, or move its box key or identity (a device
+        revoked) after the fork: each such move is on the branch again (a `SetBox` or `Repin` by that account), and
+        an epoch started on the branch after the last entry that put one of them out, gave a role back, or moved
+        again. Its key is one none of them, and no revoked device, holds.
+
+      Any admin's device removes again, or gives the role back, on the branch (with a new epoch when the role loses
+      a right); then devices take the branch as their log and read it again for its keys. The keys of the epochs the
+      device's own branch started after the fork are set aside (kept sealed at rest, never sealed with), so the
+      branch's keys of those numbers count.
+    - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
+      the removals they saw, with a new epoch. **The cost is availability:** a space stays locked (seals nothing, so
+      its writes wait on the device) until it heals: until the server has the device's log again, or a branch it may
+      take. It stays locked for good on a branch no admin can put right: one with an entry signed without that
+      standing (nothing drops an entry the server keeps; an honest one is an admin's entry posted by an admin that
+      never saw its own removal), or one that lacks a box move only its account can make again. That is the same
+      cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
+      leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
+      a refused key pull ends that.
+    - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
+      log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
+      current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of
+      the accounts they added). The server takes another account's certificate from an active member for an account
+      the log names. Relays go in batches of 100 entries; a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked
+      against its signer's card and identity changes as on the server now.
+    - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, the
+      history keys of an account added after the restore point when the device that posts its addition back may not
+      wrap them, and the account box (outside the key log). An entry whose check needs a card or identity change the
+      restored server lost (a `SetBox` after a box rotation, a `Repin`) is refused until the account posts its card
+      again, and the space stays sealed meanwhile (fail closed).
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2360,8 +2469,32 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   (iOS `NWPathMonitor` and Low Power Mode, Android `ConnectivityManager` and battery saver); the app sets a
   `TransferPolicy` (uploads on metered networks: yes by default; in low power: no by default). Uploads that the
   conditions don't allow wait without waking the device; releases are tiny and always go. Downloads happen when
-  the app asks. Hosts that move bytes themselves (URLSession background sessions, WorkManager) can do so later
-  without changing this state.
+  the app asks.
+- **Handed to the OS** (#177): uploads and downloads keep going while the app is suspended or killed, in an iOS
+  background `URLSession` or Android WorkManager. The engine still decides what is due, seals, retries and commits;
+  the platform only moves the bytes. `plan_uploads` (C ABI 370; 370 to 379 are background transfers') takes the due
+  uploads, asks for their URLs and returns one task per object the server doesn't hold yet: method, URL, headers,
+  the staged file to send and its size, plus the app's `TransferPolicy` for the platform to apply per request. The
+  URLs are plain `PUT`s (the commit checks the stored bytes), so each staged chunk or direct file is sent as it is;
+  a store that answers with a POST form gets the whole multipart body written beside the object. The batch asks
+  for `ttl_secs` (a day), since the OS may start a task long after the plan; the server caps it at half its
+  `upload_expiry` (12 h by default), leaving the other half for the app to be relaunched and commit before
+  uncommitted objects are collected. The file moves to state `background` with a day's lease (`_ts_blob.next_at_ms`), so this device's own
+  worker leaves it and stops at the next object if it was mid-upload; a lease that runs out (the platform lost
+  the task) makes the file due again. The platform reports each task (`report_transfer`, 372; the tasks are kept
+  in `_ts_blob_task`); after the file's last task the engine commits as its worker does, and a failure (an expired
+  URL is a 403) puts the file back in the queue with the usual backoff and says when it is due, so the next plan
+  sends only the missing objects. Late reports of tasks that no longer exist are ignored. `plan_download` (371)
+  does the same for a download to a path: a direct file is one GET into the `.part` file `fetch_to_path` resumes
+  from; for a sealed file the engine fetches the manifest itself (kept only once it opens) and plans one GET per
+  chunk into `files/down/<blob>/`, and after the last report it opens and checks every chunk and the whole-file
+  hash and renames the file into place. The downloaded chunks stay for the next plan when the network failed on
+  the way and go when one was bad, when the file is in place, when its retention ends or when it is released. Download URLs keep the usual 15 minutes: the user is waiting for them, and a
+  long-lived GET of a direct file would be a readable link. A file the device already holds is written at once.
+  iOS keeps the task-to-transfer mapping in `URLSessionTask.taskDescription` (persisted by the system with the
+  session) as well as in the engine. Only a device can prove that a transfer survives the app being killed and
+  the OS relaunching it (`handleEventsForBackgroundURLSession`); CI drives the same plan/report path with an HTTP
+  client standing in for the platform.
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
@@ -2658,7 +2791,7 @@ lines each.
 | Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
 | Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
 | New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
-| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap (§6.5) |
+| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap; private spaces' key logs are pinned on devices and healed by relay, and a fork fails closed: a space seals nothing until it heals (§6.5) |
 | Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |
@@ -2855,7 +2988,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - **Operations:**
     - a separate admin listener;
     - a sync inspector that never shows private values (done, #194);
-    - a deletion ledger outside the main database, re-applied after a restore;
+    - a deletion ledger outside the main database, re-applied after a restore (done, §6.5, #184);
     - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
     - `governor` rate limits plus a Valkey script for cluster-wide limits (done, §8.3, #192).
   - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.

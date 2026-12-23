@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use prost::Message;
 use teisync::{
     AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema,
-    SeriesRange, SpaceId, Store, TenantId, TransferConditions, TransferPolicy, keys,
+    SeriesRange, SpaceId, Store, TenantId, TransferConditions, TransferPlan, TransferPolicy, TransferReport, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
 use teisync_foundation::ErrorKind;
@@ -107,6 +107,9 @@ macro_rules! remote_methods {
             | Method::DenySupport
             | Method::RevokeSupport
             | Method::LeaveWith
+            | Method::PlanUploads
+            | Method::PlanDownload
+            | Method::ReportTransfer
     };
 }
 
@@ -153,6 +156,26 @@ impl Remote {
     }
 }
 
+/// A transfer plan as its reply.
+fn transfer_plan(p: TransferPlan) -> Vec<u8> {
+    let tasks = p.tasks.into_iter().map(|t| pb::TransferTask {
+        id: t.id,
+        upload: t.upload,
+        method: t.method,
+        url: t.url,
+        headers: t.headers.into_iter().map(|(name, value)| pb::TransferHeader { name, value }).collect(),
+        path: t.path.to_string_lossy().into_owned(),
+        size: t.size,
+    });
+    pb::TransferPlanReply {
+        tasks: tasks.collect(),
+        on_metered: p.policy.on_metered,
+        on_low_power: p.policy.on_low_power,
+        next_at_ms: p.next_at_ms.unwrap_or(0),
+    }
+    .encode_to_vec()
+}
+
 /// The method behind `method` if it waits on the server, else `None`.
 pub(crate) fn remote(method: u32) -> Option<Method> {
     match Method::try_from(method as i32) {
@@ -178,6 +201,39 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let value = convert::value(r.value)?;
             client.fetch_to_path(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?;
             pb::FetchToPathReply {}.encode_to_vec()
+        }
+        Method::PlanUploads => {
+            let max = decode::<pb::PlanUploadsRequest>(req)?.max_files;
+            let max = if max == 0 { 8 } else { max as usize };
+            transfer_plan(client.plan_uploads(max).await.map_err(sdk)?)
+        }
+        Method::PlanDownload => {
+            let r: pb::PlanDownloadRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("plan_download needs a path"));
+            }
+            let value = convert::value(r.value)?;
+            transfer_plan(client.plan_download(&value, std::path::Path::new(&r.path)).await.map_err(sdk)?)
+        }
+        Method::ReportTransfer => {
+            let r: pb::ReportTransferRequest = decode(req)?;
+            let error = (!r.ok).then_some(if r.error.is_empty() { "failed" } else { r.error.as_str() });
+            let mut out = pb::ReportTransferReply::default();
+            let state = match client.report_transfer(r.task, error).await.map_err(sdk)? {
+                TransferReport::Pending => pb::TransferState::Pending,
+                TransferReport::Done => pb::TransferState::Done,
+                TransferReport::Retry { at_ms } => {
+                    out.retry_at_ms = at_ms;
+                    pb::TransferState::Retry
+                }
+                TransferReport::Failed(why) => {
+                    out.error = why;
+                    pb::TransferState::Failed
+                }
+                _ => pb::TransferState::Unknown,
+            };
+            out.set_state(state);
+            out.encode_to_vec()
         }
         Method::ExportSpace => {
             let r: pb::ExportSpaceRequest = decode(req)?;

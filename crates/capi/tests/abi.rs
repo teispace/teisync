@@ -1009,6 +1009,28 @@ fn attach_from_and_fetch_to_a_path() {
     let empty = pb::AttachPathRequest { path: String::new(), ..req };
     assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &empty).unwrap_err().code(), ErrorCode::Invalid);
 
+    // Background transfers: a file this device holds needs no task, it is written at once.
+    let planned = dir.join("planned.bin");
+    let held = back_value(&e, &space, &file);
+    let plan = pb::PlanDownloadRequest { value: held.clone(), path: planned.display().to_string() };
+    let reply = e.call::<pb::TransferPlanReply>(Method::PlanDownload, &plan).unwrap();
+    assert_eq!(reply.tasks, vec![]);
+    assert_eq!(std::fs::read(&planned).unwrap(), clip);
+    let nowhere = pb::PlanDownloadRequest { path: String::new(), ..plan };
+    assert_eq!(e.call::<pb::TransferPlanReply>(Method::PlanDownload, &nowhere).unwrap_err().code(), ErrorCode::Invalid);
+    // Handing the upload off needs its URLs: with no server it goes back to the queue with backoff, and the plan
+    // says when to try again.
+    let reply = e.call::<pb::TransferPlanReply>(Method::PlanUploads, &pb::PlanUploadsRequest::default()).unwrap();
+    assert!(reply.tasks.is_empty() && reply.next_at_ms > 0, "{reply:?}");
+    assert!((reply.on_metered, reply.on_low_power) == (true, false), "the default policy");
+    let state = pb::UploadStateRequest { value: held };
+    let up = e.call::<pb::UploadStateReply>(Method::UploadState, &state).unwrap().state.unwrap();
+    assert_eq!(up.attempts, 1, "{up:?}");
+    // A report for a task the engine doesn't know changes nothing.
+    let report = pb::ReportTransferRequest { task: 99, ok: true, error: String::new() };
+    let r = e.call::<pb::ReportTransferReply>(Method::ReportTransfer, &report).unwrap();
+    assert_eq!(r.state(), pb::TransferState::Unknown);
+
     // The host reports the network and the app sets its policy; releasing drops the queued upload and staging.
     let c = pb::SetTransferConditionsRequest { online: true, metered: true, low_power: false };
     let _: pb::SetTransferConditionsReply = e.call(Method::SetTransferConditions, &c).unwrap();
