@@ -1,6 +1,6 @@
 //! The validated schema model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
@@ -352,6 +352,12 @@ impl Collection {
             return Vec::new();
         };
         self.live_fields().into_iter().filter(|f| f.merge_group.as_ref() == Some(group)).map(|f| f.tag).collect()
+    }
+
+    /// The fields missing from the merge groups that `written` (the fields one change writes on one record) holds
+    /// only part of; empty when every group it touches is whole.
+    pub fn merge_group_rest(&self, written: &BTreeSet<FieldTag>) -> BTreeSet<FieldTag> {
+        written.iter().flat_map(|t| self.merge_group(*t)).filter(|t| !written.contains(t)).collect()
     }
 
     /// Whether the collection's data lives only in the change log: key-value entries and series chunks, which a

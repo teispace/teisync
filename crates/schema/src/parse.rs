@@ -946,9 +946,10 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         if !is_ident(g) {
             return Err(bad(format!("field `{at}`: merge_group `{g}` must be lower_snake_case, 1–48 characters")));
         }
-        if !matches!(merge, MergeKind::Lww | MergeKind::Ref) || rf.local {
+        if !matches!(merge, MergeKind::Lww | MergeKind::Ref) || rf.local || rf.franking || ty == FieldType::Blob {
             return Err(bad(format!(
-                "field `{at}`: a merge_group holds synced last-writer-wins fields (merge lww or ref)"
+                "field `{at}`: a merge_group holds synced last-writer-wins fields (merge lww or ref), not files or \
+                 franking commitments"
             )));
         }
     }
@@ -1335,6 +1336,8 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
             (pair(g, r#"type = "i64", merge_group = "G""#), String::new(), "lower_snake_case"),
             (pair(g, r#"type = "i64", merge = "max", merge_group = "g""#), String::new(), "lww or ref"),
             (pair(g, r#"type = "i64", local = true, merge_group = "g""#), String::new(), "lww or ref"),
+            (pair(g, r#"type = "blob", merge_group = "g""#), String::new(), "not files"),
+            (pair(g, r#"type = "bytes", franking = true, merge_group = "g""#), String::new(), "not files"),
             (pair(g, &format!("{g}, visibility = \"roles:[1]\"")), String::new(), "different visibility"),
             (pair(g, g), "[collections.p.access.groups.money]\nfields = [\"x\"]\nupdate = [1]".into(), "access groups"),
         ] {

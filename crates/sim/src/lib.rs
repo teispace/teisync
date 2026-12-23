@@ -1274,10 +1274,18 @@ impl Sim {
         let secret = self.private == Some(space);
         let schema_coll = CollectionId(1);
         let d = &mut self.devs[i];
+        // Notes the device holds: it may write half of their merge group and the store writes the rest.
+        let held: Vec<bool> = ops
+            .iter()
+            .map(|r| {
+                let rec = RecordId::derived(space, schema_coll, &[(*r % 6) as u8]);
+                d.store.get(space, "note", rec).is_ok_and(|row| row.is_some())
+            })
+            .collect();
         let ((), change) = d
             .store
             .write(space, |w| {
-                for r in &ops {
+                for (r, held) in ops.iter().zip(&held) {
                     let rec = RecordId::derived(space, schema_coll, &[(*r % 6) as u8]);
                     let v = (r >> 8) % 1000;
                     let word = if secret { format!("{SECRET}{v}") } else { format!("w{v}") };
@@ -1288,8 +1296,14 @@ impl Sim {
                             [("title", word.as_str().into()), ("born", Value::I64(v as i64)), ("stars", Value::I64(1))],
                         )?,
                         1 => w.set("note", rec, "title", word.as_str())?,
-                        // Half of a merge group: the store writes the other half with it.
-                        2 => w.set("note", rec, if v % 2 == 0 { "lat" } else { "lon" }, v as f64)?,
+                        // Half of a merge group on a note the device holds (the store writes the other half with
+                        // it), or the whole group.
+                        2 => {
+                            w.set("note", rec, if v % 2 == 0 { "lat" } else { "lon" }, v as f64)?;
+                            if !held {
+                                w.set("note", rec, if v % 2 == 0 { "lon" } else { "lat" }, -(v as f64))?;
+                            }
+                        }
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,

@@ -89,6 +89,11 @@ fn a_merge_group_never_mixes_two_writes() {
     let mut a = device(1_000);
     let mut b = device(1_000);
     let (task, _) = a.write(space, |w| w.create("task", [("lat", 1.0.into())])).unwrap();
+    let created = &a.pending(space, 10).unwrap()[0].ops;
+    assert!(
+        matches!(&created[..], [Op::Create { fields, .. }] if fields.len() == 2),
+        "the rest of the group joins the create, so the change stays a create: {created:?}"
+    );
     server.sync(&mut a, space);
     server.sync(&mut b, space);
     let pos = |s: &Store| {
@@ -111,6 +116,16 @@ fn a_merge_group_never_mixes_two_writes() {
     let mixed = (Value::F64(2.0), Value::F64(3.0));
     assert_ne!(pos(&a), mixed, "one write's position wins whole");
     assert!([(Value::F64(2.0), Value::Null), (Value::F64(1.0), Value::F64(3.0))].contains(&pos(&a)), "{:?}", pos(&a));
+
+    // A device that doesn't hold the record can't fill in the rest: it writes the whole group.
+    let unknown = teisync_foundation::RecordId::new_v7(5);
+    let e = a.write(space, |w| w.set("task", unknown, "lat", 1.0)).unwrap_err();
+    assert!(e.to_string().contains("lon"), "{e}");
+    a.write(space, |w| {
+        w.set("task", unknown, "lat", 1.0)?;
+        w.set("task", unknown, "lon", 2.0)
+    })
+    .unwrap();
 }
 
 #[test]
