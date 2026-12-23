@@ -37,6 +37,8 @@ pub const MAX_CHAIN: usize = 8;
 pub const MAX_KEPT_DEVICES: usize = 32;
 /// What a [`ResetNotice`] starts with in a key log (it isn't a `KeyPayload`).
 const RESET_TAG: &[u8] = b"teisync/v1/identity-reset\0";
+/// What a [`RemovalRequest`] starts with in a key log (it isn't a `KeyPayload`).
+const REMOVAL_TAG: &[u8] = b"teisync/v1/removal-request\0";
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 struct LinkBody {
@@ -278,9 +280,44 @@ impl ResetNotice {
     }
 }
 
+/// The server's request, in a private space's key log, that the space's admins remove `account` from its signed log:
+/// the app's backend removed or banned the account in the server's member table, which ends delivery to it at once,
+/// but only an admin's device can sign the `Remove` that starts a new epoch without it (#188). Unsigned: the server
+/// says so, as the backend it trusts for membership did. Until a new epoch starts, members seal nothing new there.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RemovalRequest {
+    /// The identity the space's log names.
+    pub account: SignPublic,
+    /// When the backend removed the account (Unix milliseconds).
+    pub created_ms: u64,
+}
+
+impl RemovalRequest {
+    /// The bytes stored in the key log.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        let body = postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("removal request"))?;
+        Ok([REMOVAL_TAG, &body].concat())
+    }
+
+    /// Reads [`RemovalRequest::to_bytes`]; `None` for any other key event.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        postcard::from_bytes(b.strip_prefix(REMOVAL_TAG)?).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removal_request_reads_back_and_is_no_other_event() {
+        let account = AccountKeys::generate().unwrap().identity_public();
+        let r = RemovalRequest { account, created_ms: 7 };
+        let b = r.to_bytes().unwrap();
+        assert_eq!(RemovalRequest::from_bytes(&b), Some(r));
+        assert_eq!(ResetNotice::from_bytes(&b), None);
+        assert_eq!(RemovalRequest::from_bytes(&b[1..]), None);
+    }
 
     fn device() -> (DeviceId, DeviceKeys) {
         (DeviceId::new_random(), DeviceKeys::generate().unwrap())

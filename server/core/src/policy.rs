@@ -124,7 +124,8 @@ impl<S: SyncStore> Server<S> {
         } else {
             // Replayed once per key head: any key event moves the head, so a removal is never missed.
             let log = self.log_of(tenant, space).await?;
-            let l = (log.epoch(), log.pending_rotation());
+            let due = log.pending_rotation() || self.removal_due(tenant, space, &log).await?;
+            let l = (log.epoch(), due);
             self.policy_cache.with(|c| {
                 if let Some(e) = c.get_mut(&key).filter(|e| e.head == head) {
                     e.log = Some(l);

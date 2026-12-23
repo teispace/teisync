@@ -159,3 +159,87 @@ async fn writes_queued_offline_are_sealed_under_the_epoch_after_a_removal() {
 
     drop((a, b, c));
 }
+
+/// The app's backend bans a member of a private space (#188): delivery to it ends at once, members seal nothing new
+/// while the signed log still names it, and an admin's device removes it when it next syncs, which starts a new epoch.
+/// A write made meanwhile goes up sealed under that epoch; the banned member reads none of it, and stays banned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story: share, ban while the admin is away, admin comes back
+async fn a_backend_ban_starts_a_new_epoch_from_an_admin_device() {
+    let server = common::start(SCHEMA).await;
+    let addr = server.addr.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let tenant: TenantId = common::TENANT.parse().unwrap();
+    let names = ["alice", "bob", "carol"].map(common::subject);
+    let keys: Vec<Arc<AccountKeys>> = names.iter().map(|_| Arc::new(AccountKeys::generate().unwrap())).collect();
+    let open = |i: usize| {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(server.dir.join(format!("{}.db", names[i])))
+                .token(common::token(&names[i]))
+                .account(keys[i].clone())
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let account = |i: usize| teisync_auth::account_id(tenant, "https://auth.test", &names[i]);
+    let (a, b, c) = (open(0), open(1), open(2));
+    for x in [&a, &b, &c] {
+        live(x).await;
+    }
+    let space = a.create_private_space("group").await.unwrap();
+    eventually("alice holds the key", || a.has_key(space).unwrap()).await;
+    add(&a, space, account(1), ROLE_WRITER).await;
+    add(&a, space, account(2), ROLE_WRITER).await;
+    let (first, first_id) = a.write(space, |w| w.create("note", [("body", "first".into())])).unwrap();
+    for x in [&b, &c] {
+        eventually("the members read the first note", || body(x, space, first) == Some(Value::from("first"))).await;
+    }
+    let old_epoch = stored_epochs(&addr, space).await[&first_id.unwrap()];
+
+    // Alice, the only admin, is away when the backend bans Carol.
+    a.stop();
+    let ban = serde_json::json!({ "tenant": common::TENANT,
+        "members": [{ "subject": names[2], "role": ROLE_WRITER, "state": "banned" }] });
+    let path = format!("/v1/admin/spaces/{space}/members");
+    let (status, out) = common::http(&addr, "PUT", &path, common::ADMIN, &ban.to_string()).await;
+    assert_eq!(status, 204, "{out}");
+
+    // Bob writes meanwhile: nothing goes up under the key Carol holds.
+    let (note, note_id) = b.write(space, |w| w.create("note", [("body", "after the ban".into())])).unwrap();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let stored = stored_epochs(&addr, space).await;
+    assert!(
+        !stored.contains_key(&note_id.unwrap()),
+        "bob's note was stored under epoch {:?} while the log still named carol",
+        stored.get(&note_id.unwrap())
+    );
+    assert!(stored.values().all(|e| *e == old_epoch), "{stored:?}");
+
+    // Alice comes back: her device removes Carol, a new epoch starts, and Bob's note goes up under it.
+    a.start();
+    live(&a).await;
+    eventually("bob's note is stored", || b.read(|s| s.pending(space, 10)).unwrap().is_empty()).await;
+    let epoch = stored_epochs(&addr, space).await[&note_id.unwrap()];
+    assert!(epoch > old_epoch, "under the new epoch ({old_epoch} -> {epoch})");
+    eventually("alice reads bob's note", || body(&a, space, note) == Some(Value::from("after the ban"))).await;
+    eventually("carol is out of the log", || a.members(space).unwrap().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(body(&c, space, note), None, "carol reads nothing written after the ban");
+
+    // The backend's ban stays: the signed removal didn't turn it into a plain removal.
+    let list = format!("/v1/admin/spaces/{space}/members?tenant={}", common::TENANT);
+    let (status, out) = common::http(&addr, "GET", &list, common::ADMIN, "").await;
+    assert_eq!(status, 200, "{out}");
+    let carol = account(2).to_string();
+    let members: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let state =
+        members["members"].as_array().unwrap().iter().find(|m| m["account"] == carol.as_str()).unwrap()["state"]
+            .clone();
+    assert_eq!(state, "banned", "{out}");
+
+    drop((a, b, c));
+}

@@ -34,7 +34,7 @@ use std::collections::HashMap;
 
 use teisync_client::Incoming;
 use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
-use teisync_crypto::identity::{IdentityChange, ResetNotice};
+use teisync_crypto::identity::{IdentityChange, RemovalRequest, ResetNotice};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
@@ -434,23 +434,56 @@ impl<S: SyncStore> Server<S> {
         let mut posted = Vec::new();
         for (space, _) in spaces {
             if self.store.space(tenant, space).await?.is_some_and(|i| i.mode == SpaceMode::Private) {
-                posted.push(self.post_notice(tenant, account, space, &notice, now_ms).await?);
+                posted.push(self.post_notice(tenant, account, space, KeyEventKind::Reset, &notice, now_ms).await?);
             }
         }
         Ok(IdentityReset { revoked, posted })
     }
 
-    /// Appends a server-written notice from `account` to `space`'s key log for every active member.
+    /// Asks the admins of private `space` to remove `account` from its signed log (#188): the app's backend removed
+    /// or banned it in the member table, which ends delivery to it at once, but only an admin's device can sign the
+    /// `Remove` that starts a new epoch without it. Puts a `RemovalRequest` in the key log; until a new epoch starts,
+    /// members' devices seal nothing new there and the server takes no change sealed under the current epoch. An
+    /// admin's device signs the removal when it next syncs. `None` when the log doesn't name the account as a member.
+    pub async fn request_removal(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+    ) -> Result<Option<KeyPosted>, CoreError> {
+        let Some(identity) = self.store.account_identity(tenant, account).await? else { return Ok(None) };
+        let identity = SignPublic(identity);
+        if self.log_of(tenant, space).await?.member(&identity).is_none() {
+            return Ok(None);
+        }
+        let now_ms = self.clock.now_ms();
+        let request = RemovalRequest { account: identity, created_ms: now_ms }
+            .to_bytes()
+            .map_err(|_| CoreError::Refused(ErrorKind::Invalid, "the removal request can't be stored".into()))?;
+        self.post_notice(tenant, account, space, KeyEventKind::Removal, &request, now_ms).await.map(Some)
+    }
+
+    /// Whether `space`'s newest removal request names an account its signed log still has: then a new epoch is due,
+    /// and the current one's key is the removed account's too.
+    pub(crate) async fn removal_due(&self, tenant: TenantId, space: SpaceId, log: &Log) -> Result<bool, CoreError> {
+        let Some(ev) = self.store.key_event_last(tenant, space, KeyEventKind::Removal, None).await? else {
+            return Ok(false);
+        };
+        Ok(RemovalRequest::from_bytes(&ev.payload).is_some_and(|r| log.member(&r.account).is_some()))
+    }
+
+    /// Appends a server-written notice (`kind`) from `account` to `space`'s key log for every active member.
     async fn post_notice(
         &self,
         tenant: TenantId,
         account: AccountId,
         space: SpaceId,
+        kind: KeyEventKind,
         payload: &[u8],
         now_ms: u64,
     ) -> Result<KeyPosted, CoreError> {
         let ev = NewKeyEvent {
-            kind: KeyEventKind::Reset,
+            kind,
             member_index: None,
             recipient: None,
             sender: account,
@@ -827,6 +860,18 @@ impl<S: SyncStore> Server<S> {
                     };
                     if let Some((who, role, state)) = mirror {
                         let a = self.account_of(tenant, &mut accounts, who).await?;
+                        // The backend's ban outlives the signed removal that follows it (#188).
+                        let state = if state == MemberState::Removed
+                            && self
+                                .store
+                                .membership(tenant, space, a)
+                                .await?
+                                .is_some_and(|m| m.state == MemberState::Banned)
+                        {
+                            MemberState::Banned
+                        } else {
+                            state
+                        };
                         if matches!(state, MemberState::Removed | MemberState::Left) {
                             removed.push(a);
                         }
