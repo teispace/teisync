@@ -143,6 +143,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     share_links_open_once_under_races(store.clone()).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
+    sessions_end_account(&*store).await;
     api_keys_store_list_and_end(&*store).await;
     support_requests_decide_issue_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
@@ -1900,7 +1901,7 @@ pub async fn sessions_rotate_and_end<S: SyncStore>(store: &S) {
         expires_at_ms: later,
     };
     store.session_create(t, s(1, 1, Some(d)), now).await.unwrap();
-    let rotated = SessionRotation::Rotated { account: a, device: Some(d) };
+    let rotated = SessionRotation::Rotated { account: a, device: Some(d), family: [1; 16] };
     assert_eq!(store.session_rotate(t, [1; 32], [2; 32], later, now, 0).await.unwrap(), rotated);
     assert_eq!(store.session_rotate(t, [2; 32], [3; 32], later, now, 0).await.unwrap(), rotated, "the new one works");
     assert_eq!(
@@ -1919,7 +1920,7 @@ pub async fn sessions_rotate_and_end<S: SyncStore>(store: &S) {
     assert!(store.session_revoke(t, [10; 32]).await.unwrap());
     assert!(!store.session_revoke(t, [10; 32]).await.unwrap());
     assert_eq!(store.session_rotate(t, [10; 32], [11; 32], later, now, 0).await.unwrap(), SessionRotation::Unknown);
-    let plain = SessionRotation::Rotated { account: a, device: None };
+    let plain = SessionRotation::Rotated { account: a, device: None, family: [3; 16] };
     assert_eq!(store.session_rotate(t, [20; 32], [21; 32], later, now, 0).await.unwrap(), plain);
 
     // Expired: unknown, and gone after the next sign-in sweeps them.
@@ -1942,26 +1943,29 @@ pub async fn sessions_grace_and_devices<S: SyncStore>(store: &S) {
         expires_at_ms: now + ttl,
     };
     let rotate = |old: u8, next: u8, at: u64| store.session_rotate(t, [old; 32], [next; 32], at + ttl, at, grace);
-    let rotated = SessionRotation::Rotated { account: a, device: Some(d) };
-    let repeated = SessionRotation::Repeated { account: a, device: Some(d), expires_at_ms: now + ttl };
+    let rotated = |family: u8| SessionRotation::Rotated { account: a, device: Some(d), family: [family; 16] };
+    let repeated = SessionRotation::Repeated { account: a, device: Some(d), family: [1; 16], expires_at_ms: now + ttl };
 
     store.session_create(t, s(1, 1, Some(d)), now).await.unwrap();
-    assert_eq!(rotate(1, 2, now).await.unwrap(), rotated);
+    assert_eq!(rotate(1, 2, now).await.unwrap(), rotated(1));
     assert_eq!(rotate(1, 2, now + 10_000).await.unwrap(), repeated, "a retry gets the same successor");
     assert_eq!(rotate(1, 2, now + 20_000).await.unwrap(), repeated, "and again");
-    assert_eq!(rotate(2, 3, now + 25_000).await.unwrap(), rotated, "the successor still works");
+    assert_eq!(rotate(2, 3, now + 25_000).await.unwrap(), rotated(1), "the successor still works");
     assert_eq!(rotate(1, 2, now + 26_000).await.unwrap(), SessionRotation::Reused, "its successor was used");
     assert_eq!(rotate(3, 4, now + 27_000).await.unwrap(), SessionRotation::Unknown, "the family ended");
 
     // Past the grace window, reuse ends the family.
     store.session_create(t, s(10, 2, Some(d)), now).await.unwrap();
-    assert_eq!(rotate(10, 11, now).await.unwrap(), rotated);
+    assert_eq!(rotate(10, 11, now).await.unwrap(), rotated(2));
     assert_eq!(rotate(10, 11, now + grace + 1).await.unwrap(), SessionRotation::Reused);
     assert_eq!(rotate(11, 12, now + grace + 2).await.unwrap(), SessionRotation::Unknown);
 
     // Another successor than the one stored is no retry.
     store.session_create(t, s(20, 3, None), now).await.unwrap();
-    assert_eq!(rotate(20, 21, now).await.unwrap(), SessionRotation::Rotated { account: a, device: None });
+    assert_eq!(
+        rotate(20, 21, now).await.unwrap(),
+        SessionRotation::Rotated { account: a, device: None, family: [3; 16] }
+    );
     assert_eq!(rotate(20, 22, now + 1).await.unwrap(), SessionRotation::Reused);
     assert_eq!(rotate(21, 23, now + 2).await.unwrap(), SessionRotation::Unknown);
 
@@ -1970,7 +1974,7 @@ pub async fn sessions_grace_and_devices<S: SyncStore>(store: &S) {
     for (hash, family, device) in [(30, 4, Some(d)), (31, 5, Some(d)), (40, 6, Some(other)), (50, 7, None)] {
         store.session_create(t, s(hash, family, device), now).await.unwrap();
     }
-    assert_eq!(rotate(30, 32, now).await.unwrap(), rotated);
+    assert_eq!(rotate(30, 32, now).await.unwrap(), rotated(4));
     assert_eq!(store.session_end_device(TenantId::new_random(), a, d).await.unwrap(), 0, "per tenant");
     assert_eq!(store.session_end_device(t, AccountId::new_random(), d).await.unwrap(), 0, "per account");
     assert_eq!(store.session_end_device(t, a, d).await.unwrap(), 3);
@@ -1979,6 +1983,37 @@ pub async fn sessions_grace_and_devices<S: SyncStore>(store: &S) {
     assert_eq!(rotate(31, 34, now + 1).await.unwrap(), SessionRotation::Unknown);
     assert!(matches!(rotate(40, 41, now + 1).await.unwrap(), SessionRotation::Rotated { .. }));
     assert!(matches!(rotate(50, 51, now + 1).await.unwrap(), SessionRotation::Rotated { .. }));
+}
+
+/// Ending an account's sessions (#188): all of them (sign out everywhere), or only those issued to no device (one of
+/// its devices was removed); never another account's or tenant's.
+pub async fn sessions_end_account<S: SyncStore>(store: &S) {
+    let (t, a, b, d) =
+        (TenantId::new_random(), AccountId::new_random(), AccountId::new_random(), DeviceId::new_random());
+    let now = NOW_MS.unsigned_abs();
+    let later = now + 3_600_000;
+    let s = |hash: u8, account: AccountId, device: Option<DeviceId>| NewSession {
+        hash: [hash; 32],
+        family: [hash; 16],
+        account,
+        device,
+        expires_at_ms: later,
+    };
+    for (hash, account, device) in [(1, a, Some(d)), (2, a, None), (3, a, None), (4, b, None)] {
+        store.session_create(t, s(hash, account, device), now).await.unwrap();
+    }
+    let rotate = |old: u8| store.session_rotate(t, [old; 32], [old + 100; 32], later, now, 0);
+    assert!(matches!(rotate(2).await.unwrap(), SessionRotation::Rotated { .. }), "a used token goes too");
+    assert_eq!(store.session_end_account(TenantId::new_random(), a, false).await.unwrap(), 0, "per tenant");
+    assert_eq!(store.session_end_account(t, a, true).await.unwrap(), 3, "the two unbound families: 2, 102 and 3");
+    assert_eq!(rotate(102).await.unwrap(), SessionRotation::Unknown);
+    assert_eq!(rotate(3).await.unwrap(), SessionRotation::Unknown);
+    assert!(matches!(rotate(1).await.unwrap(), SessionRotation::Rotated { .. }), "the bound one stays");
+    assert!(matches!(rotate(4).await.unwrap(), SessionRotation::Rotated { .. }), "another account's stays");
+    assert_eq!(store.session_end_account(t, a, false).await.unwrap(), 2, "everything: 1 and its successor 101");
+    assert_eq!(rotate(101).await.unwrap(), SessionRotation::Unknown);
+    assert_eq!(store.session_end_account(t, a, false).await.unwrap(), 0);
+    assert!(matches!(rotate(104).await.unwrap(), SessionRotation::Rotated { .. }), "b signs in still");
 }
 
 /// Account cards sit next to the pinned identity and find their account by identity.

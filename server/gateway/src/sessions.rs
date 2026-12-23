@@ -9,8 +9,15 @@
 //!   answers the very same pair: the device lost the first answer. Any other reuse signs that sign-in out
 //!   everywhere (someone has a copy).
 //! - `POST /v1/auth/logout` `{"refresh_token"}`: ends that sign-in (204, also when it was already gone).
+//! - `POST /v1/auth/logout-all`, with the person's own sign-in as `Authorization`: ends every sign-in of the account,
+//!   on every device, and closes its open connections (204; `crate::devices`). The admin API does the same for an
+//!   account (`DELETE /v1/admin/accounts/{account}/sessions`).
 //!
-//! Removing a device (`DELETE /v1/devices/{id}`) ends every session bound to it. A removed registered device can
+//! A sign-in lasts at most the configured whole lifetime (`max_family_secs`) from its exchange, however often it is
+//! refreshed; then the refresh answers 401 and the device signs in with its issuer again.
+//!
+//! Removing a device (`DELETE /v1/devices/{id}`) ends every session bound to it, and every session of the account
+//! bound to no device (one of them may be the removed device's). A removed registered device can
 //! neither refresh nor sign in again bound to its id (403). Its access tokens stop working for sync at once (the
 //! handshake checks the device) and lapse within the access TTL elsewhere.
 //!
@@ -158,10 +165,8 @@ async fn exchange<S: SyncStore, A: Authenticator>(
         Ok(true) => return fail(StatusCode::FORBIDDEN, "this device was removed"),
         Err(r) => return r,
     }
-    let mut family = [0u8; 16];
-    if getrandom::fill(&mut family).is_err() {
-        return busy();
-    }
+    // The family id carries the sign-in's start, which bounds how long it may be refreshed (#188).
+    let Ok(family) = Sessions::new_family(now) else { return busy() };
     issue(&api, p.tenant, p.account, device, now, |r| NewSession {
         hash: r.hash,
         family,
@@ -202,17 +207,34 @@ async fn refresh<S: SyncStore, A: Authenticator>(
     // a rotation that went through isn't refused afterwards, which could cost the device its sign-in.
     let Some((tenant, old, next)) = api.sessions.successor(&body.refresh_token, now) else { return signed_out() };
     let grace = u64::try_from(REFRESH_GRACE.as_millis()).unwrap_or(u64::MAX);
-    let (account, device, issued, next) =
+    let (account, device, family, issued, next) =
         match api.store.session_rotate(tenant, old, next.hash, next.expires_at_ms, now, grace).await {
-            Ok(SessionRotation::Rotated { account, device }) => (account, device, now, next),
-            Ok(SessionRotation::Repeated { account, device, expires_at_ms }) => {
+            Ok(SessionRotation::Rotated { account, device, family }) => (account, device, family, now, next),
+            Ok(SessionRotation::Repeated { account, device, family, expires_at_ms }) => {
                 // The pair the device missed: the same refresh token, and the access token signed at that rotation.
                 let at = expires_at_ms.saturating_sub(api.sessions.refresh_ttl_secs().saturating_mul(1000)).min(now);
-                (account, device, at, RefreshToken { expires_at_ms, ..next })
+                (account, device, family, at, RefreshToken { expires_at_ms, ..next })
             }
             Ok(SessionRotation::Reused | SessionRotation::Unknown) => return signed_out(),
             Err(_) => return busy(),
         };
+    // Past the sign-in's whole lifetime it ends here, the new token with it; and a sign-in bound to no device ends
+    // with any device of the account removed after it began (#188), also when the removal raced this refresh.
+    let removed_since = match (device, Sessions::family_started(&family, now)) {
+        (None, Some(began)) => match api.store.account_devices(tenant, account).await {
+            Ok(devices) => {
+                devices.iter().any(|d| d.revoked_ms.is_some_and(|at| u64::try_from(at).unwrap_or(0) >= began))
+            }
+            Err(_) => return busy(),
+        },
+        _ => false,
+    };
+    if removed_since || api.sessions.family_lapsed(&family, now) {
+        return match api.store.session_revoke(tenant, next.hash).await {
+            Ok(_) => signed_out(),
+            Err(_) => busy(),
+        };
+    }
     // A device removed while this refresh ran (its sessions were deleted before the new token was stored).
     match removed(&api, tenant, account, device).await {
         Ok(false) => {}
