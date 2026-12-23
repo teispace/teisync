@@ -580,12 +580,16 @@ impl<S: SyncStore> Server<S> {
                 Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
             return Ok((missing, Vec::new()));
         };
-        let rows = self.store.records(session.tenant, w.space, &w.ids).await?;
+        let (listed_ids, next_cursor) = match window_page(&w.ids, params) {
+            Ok(page) => page,
+            Err(message) => return Ok((Incoming::StreamError { id, kind: ErrorKind::Invalid, message }, Vec::new())),
+        };
+        let rows = self.store.records(session.tenant, w.space, listed_ids).await?;
         // Records of restricted collections (design §6.3.2) are listed only to members who see them, cut to the
         // fields they see; the window grants nothing past that.
         let restricted =
             |k: &RecordKey| self.schema.as_deref().and_then(|s| s.by_id(k.coll)).filter(|c| c.restricted());
-        let reader = if w.ids.iter().any(|k| restricted(k).is_some()) {
+        let reader = if listed_ids.iter().any(|k| restricted(k).is_some()) {
             self.store
                 .membership(session.tenant, w.space, session.account)
                 .await?
@@ -597,7 +601,7 @@ impl<S: SyncStore> Server<S> {
         let mut records = Vec::with_capacity(rows.len());
         let mut listed = Vec::with_capacity(rows.len());
         let mut ids = Vec::with_capacity(rows.len());
-        for (key, row) in w.ids.iter().zip(rows) {
+        for (key, row) in listed_ids.iter().zip(rows) {
             let Some(row) = row else {
                 ids.push((key.coll, key.rec));
                 continue;
@@ -628,7 +632,10 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
-        Ok((Incoming::Window { id, space: w.space, list_version: w.version, ids, records, checksum }, listed))
+        Ok((
+            Incoming::Window { id, space: w.space, list_version: w.version, ids, records, checksum, next_cursor },
+            listed,
+        ))
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
@@ -1621,6 +1628,39 @@ impl<S: SyncStore> Server<S> {
         }
     }
 }
+
+/// A window's page as a subscription's parameters ask for it (design §6.4, queries): with neither `limit` nor
+/// `cursor`, the whole list and no cursor, as before paging; otherwise at most `limit` records (default
+/// [`DEFAULT_WINDOW_PAGE`], at most [`MAX_READ_PAGE`]) from where `cursor` says, and the cursor of the page after it
+/// (empty at the end). A cursor is the next page's offset, 8 bytes big-endian: opaque to devices.
+fn window_page<'a>(
+    ids: &'a [RecordKey],
+    params: &BTreeMap<String, Value>,
+) -> Result<(&'a [RecordKey], Vec<u8>), String> {
+    let limit = match params.get(teisync_client::LIMIT_PARAM) {
+        None => None,
+        Some(Value::I64(n)) if (1..=i64::from(MAX_READ_PAGE)).contains(n) => usize::try_from(*n).ok(),
+        Some(_) => return Err(format!("`limit` is a number from 1 to {MAX_READ_PAGE}")),
+    };
+    let from = match params.get(teisync_client::CURSOR_PARAM) {
+        None => None,
+        Some(Value::Bytes(b)) => {
+            let raw: [u8; 8] = b.as_slice().try_into().map_err(|_| "`cursor` isn't one this server gave".to_owned())?;
+            Some(usize::try_from(u64::from_be_bytes(raw)).unwrap_or(usize::MAX))
+        }
+        Some(_) => return Err("`cursor` is bytes, as `next_cursor` gave them".into()),
+    };
+    if limit.is_none() && from.is_none() {
+        return Ok((ids, Vec::new()));
+    }
+    let from = from.unwrap_or(0).min(ids.len());
+    let end = from.saturating_add(limit.unwrap_or(DEFAULT_WINDOW_PAGE)).min(ids.len());
+    let next = if end < ids.len() { (end as u64).to_be_bytes().to_vec() } else { Vec::new() };
+    Ok((&ids[from..end], next))
+}
+
+/// A window page's size when a subscription pages without saying how many (design §6.4).
+pub const DEFAULT_WINDOW_PAGE: usize = 50;
 
 /// The bytes a push may still add: to the space, against the smaller of `[limits]` (private spaces) and its own limit,
 /// and to its account's spaces together, against the account's limit.

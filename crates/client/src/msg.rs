@@ -200,6 +200,13 @@ pub enum Outgoing {
     },
 }
 
+/// The subscription parameter that asks a stream for a page after the first (design §6.4, queries): the bytes of
+/// the previous page's [`Incoming::Window::next_cursor`]. Each page is a subscription of its own, kept on the device
+/// as a window.
+pub const CURSOR_PARAM: &str = "cursor";
+/// The subscription parameter that pages a stream: at most this many records a page (an `i64`, 1 to 1000).
+pub const LIMIT_PARAM: &str = "limit";
+
 /// Server to client.
 #[derive(Clone, PartialEq, Debug)]
 #[non_exhaustive]
@@ -318,6 +325,9 @@ pub enum Incoming {
         /// device whose own sum differs holds a stale or missing record (a filter's false positive) and asks again
         /// with exact fingerprints.
         checksum: u64,
+        /// A query stream's next page (design §6.4): the `cursor` parameter that subscribes to it. Empty: no more
+        /// pages, or a stream that isn't paged.
+        next_cursor: Vec<u8>,
     },
     /// A page of one bucket of a sync-rule stream (design §6.3): records that are in it now, with their state,
     /// and records that left it since `after`, which the device drops unless something else holds them.

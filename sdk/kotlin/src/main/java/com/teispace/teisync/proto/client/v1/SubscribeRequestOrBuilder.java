@@ -85,4 +85,25 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue);
 
   com.teispace.teisync.proto.sync.v1.ValueMsg getParamsOrThrow(
       java.lang.String key);
+
+  /**
+   * <pre>
+   * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+   * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+   * </pre>
+   *
+   * <code>uint32 limit = 3;</code>
+   * @return The limit.
+   */
+  int getLimit();
+
+  /**
+   * <pre>
+   * The page after the first: the next_cursor of the page before (empty: the first page).
+   * </pre>
+   *
+   * <code>bytes cursor = 4;</code>
+   * @return The cursor.
+   */
+  com.google.protobuf.ByteString getCursor();
 }

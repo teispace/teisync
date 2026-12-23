@@ -1215,6 +1215,27 @@ public class TeisyncClient(
         return SubscribeReply.parseFrom(call(Method.METHOD_SUBSCRIBE, request)).id
     }
 
+    /**
+     * Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most [limit] records
+     * (1 to 1000; 0: the server's default page), the first page with an empty [cursor], the next with the
+     * `nextCursor` of the page before's window. Each page is a subscription of its own, kept on this device and read
+     * with [window], offline too; unsubscribe from the pages the app no longer shows.
+     */
+    public suspend fun subscribePage(
+        stream: String,
+        params: Map<String, Value> = emptyMap(),
+        limit: Int,
+        cursor: ByteString = ByteString.EMPTY,
+    ): Long {
+        val request = subscribeRequest {
+            this.stream = stream
+            this.params.putAll(params)
+            this.limit = limit
+            this.cursor = cursor
+        }
+        return SubscribeReply.parseFrom(call(Method.METHOD_SUBSCRIBE, request)).id
+    }
+
     /** Asks the server for a subscription's window again (pull to refresh). */
     public suspend fun refresh(subscription: Long) {
         call(Method.METHOD_REFRESH, refreshRequest { id = subscription })

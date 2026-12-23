@@ -2698,6 +2698,13 @@ public nonisolated struct Teisync_Client_V1_SubscribeRequest: Sendable {
   /// Its parameters.
   public var params: Dictionary<String,Teisync_Sync_V1_ValueMsg> = [:]
 
+  /// Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+  /// cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+  public var limit: UInt32 = 0
+
+  /// The page after the first: the next_cursor of the page before (empty: the first page).
+  public var cursor: Data = Data()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2840,6 +2847,10 @@ public nonisolated struct Teisync_Client_V1_Window: Sendable {
 
   /// The records, in order, as visible on this device (records not on the device are skipped).
   public var rows: [Teisync_Client_V1_Row] = []
+
+  /// A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+  /// more pages, or a stream that isn't paged.
+  public var nextCursor: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -9462,7 +9473,7 @@ nonisolated extension Teisync_Client_V1_Touched: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Teisync_Client_V1_SubscribeRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SubscribeRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}stream\0\u{1}params\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}stream\0\u{1}params\0\u{1}limit\0\u{1}cursor\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9472,6 +9483,8 @@ nonisolated extension Teisync_Client_V1_SubscribeRequest: SwiftProtobuf.Message,
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.stream) }()
       case 2: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Teisync_Sync_V1_ValueMsg>.self, value: &self.params) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.limit) }()
+      case 4: try { try decoder.decodeSingularBytesField(value: &self.cursor) }()
       default: break
       }
     }
@@ -9484,12 +9497,20 @@ nonisolated extension Teisync_Client_V1_SubscribeRequest: SwiftProtobuf.Message,
     if !self.params.isEmpty {
       try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Teisync_Sync_V1_ValueMsg>.self, value: self.params, fieldNumber: 2)
     }
+    if self.limit != 0 {
+      try visitor.visitSingularUInt32Field(value: self.limit, fieldNumber: 3)
+    }
+    if !self.cursor.isEmpty {
+      try visitor.visitSingularBytesField(value: self.cursor, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Teisync_Client_V1_SubscribeRequest, rhs: Teisync_Client_V1_SubscribeRequest) -> Bool {
     if lhs.stream != rhs.stream {return false}
     if lhs.params != rhs.params {return false}
+    if lhs.limit != rhs.limit {return false}
+    if lhs.cursor != rhs.cursor {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -9689,7 +9710,7 @@ nonisolated extension Teisync_Client_V1_WindowReply: SwiftProtobuf.Message, Swif
 
 nonisolated extension Teisync_Client_V1_Window: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Window"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}stream\0\u{1}params\0\u{1}space\0\u{3}list_version\0\u{3}updated_ms\0\u{1}error\0\u{1}rows\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}stream\0\u{1}params\0\u{1}space\0\u{3}list_version\0\u{3}updated_ms\0\u{1}error\0\u{1}rows\0\u{3}next_cursor\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9705,6 +9726,7 @@ nonisolated extension Teisync_Client_V1_Window: SwiftProtobuf.Message, SwiftProt
       case 6: try { try decoder.decodeSingularUInt64Field(value: &self.updatedMs) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self._error) }()
       case 8: try { try decoder.decodeRepeatedMessageField(value: &self.rows) }()
+      case 9: try { try decoder.decodeSingularBytesField(value: &self.nextCursor) }()
       default: break
       }
     }
@@ -9739,6 +9761,9 @@ nonisolated extension Teisync_Client_V1_Window: SwiftProtobuf.Message, SwiftProt
     if !self.rows.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.rows, fieldNumber: 8)
     }
+    if !self.nextCursor.isEmpty {
+      try visitor.visitSingularBytesField(value: self.nextCursor, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -9751,6 +9776,7 @@ nonisolated extension Teisync_Client_V1_Window: SwiftProtobuf.Message, SwiftProt
     if lhs.updatedMs != rhs.updatedMs {return false}
     if lhs._error != rhs._error {return false}
     if lhs.rows != rhs.rows {return false}
+    if lhs.nextCursor != rhs.nextCursor {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
