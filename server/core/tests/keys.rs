@@ -125,7 +125,9 @@ async fn members_post_signed_key_events_and_each_gets_its_own() {
     assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![sneaky]).await), ErrorKind::Invalid);
     let forged = log.sign(&alice.keys, Action::Remove { account: alice.keys.identity_public() }).unwrap();
     let forged = KeyPayload::Member(forged).to_bytes().unwrap();
-    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![forged]).await), ErrorKind::Forbidden);
+    // Relayed by a member (after a restore, design §6.5), it is checked as Alice's: the log refuses removing its
+    // last admin.
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![forged]).await), ErrorKind::Invalid);
     let to_carol = SignedWrap::new(
         &bob.keys,
         &EpochKey::generate(space, 0).unwrap(),
@@ -259,10 +261,11 @@ async fn the_server_takes_leaves_role_changes_and_deletes_only_as_the_log_allows
     }
     assert_eq!(rc.current(space).unwrap().epoch, 0);
 
-    // The server can't write a leave for Bob: one signed by anyone else is refused.
+    // The server can't write a leave for Bob: one signed by anyone else is checked as its signer's (a relay, design
+    // §6.5), here Alice's, the last admin's, which the log refuses.
     let log = ra.log(space).unwrap();
     let forged = KeyPayload::Member(log.sign(&alice.keys, Action::Leave).unwrap()).to_bytes().unwrap();
-    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![forged]).await), ErrorKind::Forbidden);
+    assert_eq!(refused(server.post_keys(tenant, bob.account, space, vec![forged]).await), ErrorKind::Invalid);
     // A delete never goes through the key log.
     let del = KeyPayload::Member(log.sign(&alice.keys, Action::Delete).unwrap()).to_bytes().unwrap();
     assert_eq!(refused(server.post_keys(tenant, alice.account, space, vec![del]).await), ErrorKind::Invalid);
@@ -427,7 +430,8 @@ async fn an_account_moves_to_a_new_identity_only_from_the_pinned_one() {
         .unwrap();
     log_b.apply(forged.clone()).unwrap();
     let forged = KeyPayload::Member(forged).to_bytes().unwrap();
-    assert_eq!(refused(server.post_keys(tenant, bob, space, vec![forged]).await), ErrorKind::Forbidden);
+    // Signed by an identity no account has: not Bob's, and no relay either.
+    assert_eq!(refused(server.post_keys(tenant, bob, space, vec![forged]).await), ErrorKind::Invalid);
     let posted =
         post_and_apply(&server, tenant, &w_bob, space, &mut [(&ring_a, &mut store_a), (&ring_b, &mut store_b)], rekey)
             .await;
@@ -591,4 +595,81 @@ async fn a_private_space_follows_its_parent() {
     assert_ne!(seqs_for(&posted, who[1].account), []);
     assert!(server.store().membership(tenant, bike, who[1].account).await.unwrap().is_none());
     assert!(rings[1].current(bike).is_none() && rings[0].current(bike).is_some());
+}
+
+/// After a restore the server lacks entries a member's device verified: any active member posts them back, whoever
+/// signed them, and the wraps addressed to it. Each is checked as the first time (signature, chain, rights, the next
+/// index only); a wrap to someone else, or a relay by a non-member, is refused.
+#[tokio::test]
+async fn members_relay_entries_others_signed_and_their_own_wraps() {
+    let path = std::env::temp_dir().join(format!("teisync-relay-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let server = Server::new(Arc::new(store), None, Arc::new(SystemClock));
+    let tenant = TenantId::new_random();
+    let (alice, bob, carol, dan) = (
+        register(&server, tenant, AccountKeys::generate().unwrap()).await,
+        register(&server, tenant, AccountKeys::generate().unwrap()).await,
+        register(&server, tenant, AccountKeys::generate().unwrap()).await,
+        register(&server, tenant, AccountKeys::generate().unwrap()).await,
+    );
+    let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+    let mut sa = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let mut sc = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let ra = StoreKeyring::open(&mut sa, alice.keys.clone()).unwrap();
+    let rc = StoreKeyring::open(&mut sc, carol.keys.clone()).unwrap();
+    let space = SpaceId::new_v7(9);
+    server.create_private_space(tenant, alice.account, space, "notes").await.unwrap();
+    let mut all = [(&ra, &mut sa), (&rc, &mut sc)];
+    let created = ra.create_events(space, 1).unwrap();
+    post_and_apply(&server, tenant, &alice, space, &mut all, created).await;
+    for who in [&bob, &carol] {
+        let add = ra.add_events(space, &AccountCard::new(&who.keys).unwrap(), ROLE_WRITER).unwrap();
+        post_and_apply(&server, tenant, &alice, space, &mut all, add).await;
+    }
+    // Alice removes Bob, which starts epoch 1; the server loses it (built here, never posted).
+    let remove = ra.remove_events(space, bob.keys.identity_public()).unwrap();
+    let (entries, wraps): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+        remove.iter().cloned().partition(|e| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_))));
+    let to = |who: &Who| {
+        wraps
+            .iter()
+            .find(|w| matches!(KeyPayload::from_bytes(w), Ok(KeyPayload::Epoch(w)) if w.to() == who.keys.identity_public()))
+            .cloned()
+            .unwrap()
+    };
+
+    // Not by a non-member, not out of order, and not a wrap to someone else.
+    assert_eq!(refused(server.post_keys(tenant, dan.account, space, entries.clone()).await), ErrorKind::Forbidden);
+    assert_eq!(
+        refused(server.post_keys(tenant, carol.account, space, entries[1..].to_vec()).await),
+        ErrorKind::Invalid
+    );
+    let mut first = entries.clone();
+    first.push(to(&alice));
+    assert_eq!(refused(server.post_keys(tenant, carol.account, space, first).await), ErrorKind::Forbidden);
+
+    // Carol relays Alice's entries, then her own wrap: the server mirrors the removal, and her key goes to her.
+    let posted = server.post_keys(tenant, carol.account, space, entries.clone()).await.unwrap();
+    assert_eq!(posted.seqs.len(), entries.len());
+    let m = server.store().membership(tenant, space, bob.account).await.unwrap().unwrap();
+    assert_eq!(m.state, MemberState::Removed, "the relayed removal is mirrored");
+    let mine = server.post_keys(tenant, carol.account, space, vec![to(&carol)]).await.unwrap();
+    assert_eq!(seqs_for(&mine, carol.account).len(), 1);
+    assert!(seqs_for(&mine, alice.account).iter().all(|(_, _, empty)| *empty), "Carol's key is hers");
+    // A member device's certificate is relayed too, for an account the log names only.
+    let cert = |who: &Who| {
+        let c = who.keys.certify(DeviceId::new_random(), &DeviceKeys::generate().unwrap().public(), 1);
+        KeyPayload::Device(c).to_bytes().unwrap()
+    };
+    server.post_keys(tenant, carol.account, space, vec![cert(&alice)]).await.unwrap();
+    assert_eq!(refused(server.post_keys(tenant, carol.account, space, vec![cert(&dan)]).await), ErrorKind::Forbidden);
+    // Again, at the same place: the index moved on.
+    assert_eq!(refused(server.post_keys(tenant, carol.account, space, entries).await), ErrorKind::Conflict);
+    drop(server);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
 }

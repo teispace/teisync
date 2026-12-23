@@ -33,12 +33,12 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
     NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
-    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
-    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
-    feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
+    ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
+    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
+    expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -826,6 +826,8 @@ type DeviceRow = (Vec<u8>, Vec<u8>, i64, Option<i64>);
 /// Marks every stored device sequence as restored and notes when (design §6.5).
 async fn mark_restored<Q: Queryable>(q: &mut Q, now_ms: i64) -> Result<(), StoreError> {
     q.query_drop("UPDATE device_seqs SET restored = TRUE").await.my()?;
+    // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
+    q.query_drop("DELETE FROM meta WHERE `key` = 'restored_from'").await.my()?;
     q.exec_drop(
         "INSERT INTO meta (`key`, value) VALUES ('restored_ms', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
         (b(&now_ms.to_be_bytes()),),
@@ -925,15 +927,55 @@ impl SyncStore for MyStore {
     async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
         let mut tx = self.write_tx().await?;
         let fresh = *uuid::Uuid::new_v4().as_bytes();
+        // The epoch the restored database had: the deletion ledger's lines of it compare with its log.
+        let old: Option<Vec<u8>> = tx.query_first("SELECT value FROM meta WHERE `key` = 'backend_epoch'").await.my()?;
+        mark_restored(&mut tx, now_ms).await?;
+        if let Some(old) = old {
+            tx.exec_drop(
+                "INSERT INTO meta (`key`, value) VALUES ('restored_from', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
+                (b(&old),),
+            )
+            .await
+            .my()?;
+        }
         tx.exec_drop(
             "INSERT INTO meta (`key`, value) VALUES ('backend_epoch', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
             (b(&fresh),),
         )
         .await
         .my()?;
-        mark_restored(&mut tx, now_ms).await?;
         tx.commit().await.my()?;
         Ok(BackendEpoch(fresh))
+    }
+
+    async fn restore_state(&self) -> Result<RestoreState, StoreError> {
+        let mut c = self.conn().await?;
+        let rows: Vec<(String, Vec<u8>)> = c
+            .query(
+                "SELECT `key`, value FROM meta WHERE `key` IN ('restored_ms', 'ledger_replayed_ms', 'restored_from')",
+            )
+            .await
+            .my()?;
+        let mut out = RestoreState::default();
+        for (k, raw) in rows {
+            let v = <[u8; 8]>::try_from(raw.as_slice()).ok().map(i64::from_be_bytes);
+            match k.as_str() {
+                "restored_ms" => out.restored_ms = v,
+                "restored_from" => out.restored_from = <[u8; 16]>::try_from(raw.as_slice()).ok(),
+                _ => out.replayed_ms = v,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn set_ledger_replayed(&self, restored_ms: i64) -> Result<(), StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_drop(
+            "INSERT INTO meta (`key`, value) VALUES ('ledger_replayed_ms', ?) AS new ON DUPLICATE KEY UPDATE value = new.value",
+            (b(&restored_ms.to_be_bytes()),),
+        )
+        .await
+        .my()
     }
 
     async fn create_space_with(

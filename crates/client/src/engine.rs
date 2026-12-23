@@ -8,7 +8,7 @@ use teisync_merge::{ChangeSet, Record};
 use teisync_store::{FeedList, Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
-use crate::seal::{Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
+use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -432,6 +432,15 @@ impl SyncEngine {
             if self.keyring.receive(store, space, seq, payload)? {
                 self.keys_changed(store, out)?;
             }
+            // The device took a restored server's branch of the log: it reads it again for its keys.
+            if !self.key_pulls.contains(&space)
+                && self.keyring.resyncing().contains(&space)
+                && self.keyring.key_cursor(space) == Some(Seq::ZERO)
+            {
+                self.key_gate.insert(space);
+                self.pull_keys(space, Seq::ZERO, Seq::ZERO, out);
+                return Ok(());
+            }
         }
         // An empty event ends a pull's answer.
         if payload.is_empty() && self.key_pulls.remove(&space) {
@@ -440,6 +449,15 @@ impl SyncEngine {
                 self.pull_keys(space, have, Seq::ZERO, out);
             } else {
                 self.key_wanted.remove(&space);
+                // Read again after a restore up to the server's head: it settles, or reads once more on a fork.
+                match self.keyring.caught_up(store, space)? {
+                    CaughtUp::Reread => {
+                        self.pull_keys(space, Seq::ZERO, Seq::ZERO, out);
+                        return Ok(());
+                    }
+                    CaughtUp::Changed => self.keys_changed(store, out)?,
+                    _ => {}
+                }
                 if self.key_gate.remove(&space) {
                     self.push_next(store, space, out)?;
                 }
@@ -487,6 +505,9 @@ impl SyncEngine {
             }
             About::PullKeys(space) => {
                 self.key_pulls.remove(&space);
+                // Not a member there (now): a space read again after a restore waits for the account to be let back
+                // in, and isn't kept off a handshake's list meanwhile.
+                self.keyring.key_refused(store, space)?;
                 if self.key_gate.remove(&space) {
                     self.push_next(store, space, out)?;
                 }
@@ -733,6 +754,10 @@ impl SyncEngine {
         // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
         // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
         // With the account feed the list may be only the spaces that moved: the store merges it into the whole list.
+        // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
+        let restored = self.restored(store, backend_epoch)?;
+        let settling = self.settling_grants(store, spaces, feed)?;
+        let spaces = settling.as_slice();
         let (dropped, whole, matches) = granted(store, account, spaces, feed, handshake)?;
         let listed: BTreeSet<SpaceId> = spaces.iter().map(|g| g.space).collect();
         let spaces = whole.as_deref().unwrap_or(spaces);
@@ -745,6 +770,8 @@ impl SyncEngine {
             .map(|g| g.space)
             .collect();
         for &space in &dropped {
+            // Out of the space for good: its key log isn't waited for any more.
+            self.keyring.resync_dropped(store, space)?;
             self.pulling.remove(&space);
             self.resnapshot.remove(&space);
             self.key_pulls.remove(&space);
@@ -780,11 +807,17 @@ impl SyncEngine {
             self.retry.remove(open);
         }
         self.closed = closed;
-        // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
-        let restored = self.restored(store, backend_epoch)?;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
         if opened {
             self.gate_on_keys(store, &spaces, out)?;
+        }
+        // Key logs being read again after a restore (this handshake's, or one cut short before): their writes wait.
+        // One whose pull the server refused waits to be let back in (a key poke then), without pulling again.
+        for s in self.keyring.settling_spaces() {
+            self.spaces.insert(s);
+            self.key_gate.insert(s);
+            let have = self.keyring.key_cursor(s).unwrap_or(Seq::ZERO);
+            self.pull_keys(s, have, Seq::ZERO, out);
         }
         for s in spaces {
             self.push_next(store, s, out)?;
@@ -1013,6 +1046,24 @@ impl SyncEngine {
         Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter, positions }
     }
 
+    /// The handshake's list, plus the private spaces still reading their key log after a restore that a whole list
+    /// leaves out: those aren't dropped yet, as the restore may have lost the account's membership, which an admin's
+    /// device is about to post again (design §6.5).
+    fn settling_grants(
+        &self,
+        store: &Store,
+        spaces: &[SpaceGrant],
+        feed: Option<&WelcomeFeed>,
+    ) -> Result<Vec<SpaceGrant>, StoreError> {
+        let mut out = spaces.to_vec();
+        if feed.is_none_or(|f| !f.partial) {
+            let settling = self.keyring.settling_spaces();
+            let held = store.grants()?.into_iter();
+            out.extend(held.filter(|g| settling.contains(&g.space) && !spaces.iter().any(|l| l.space == g.space)));
+        }
+        Ok(out)
+    }
+
     /// Notes the server's database id from a handshake; `true` when it changed (a restore, design §6.5), and then
     /// reads and snapshots in progress are let go of.
     fn restored(&mut self, store: &mut Store, backend_epoch: [u8; 16]) -> Result<bool, StoreError> {
@@ -1021,6 +1072,14 @@ impl SyncEngine {
             self.pulling.clear();
             self.resnapshot.clear();
             self.exact_windows.clear();
+            self.key_pulls.clear();
+            self.key_wanted.clear();
+        }
+        // Private spaces' key logs too: read again from the start, nothing sealed until they settle. Due until done,
+        // so a crash between the new epoch and this doesn't skip it.
+        if store.key_restore_due()? {
+            self.keyring.restore(store)?;
+            store.key_restore_done()?;
         }
         Ok(restored)
     }

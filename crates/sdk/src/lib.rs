@@ -82,7 +82,9 @@ pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 #[cfg(feature = "export")]
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
-pub use files::{FileMode, FileUsage, FilesConfig, TransferConditions, TransferPolicy};
+pub use files::{
+    FileMode, FileUsage, FilesConfig, TransferConditions, TransferPlan, TransferPolicy, TransferReport, TransferTask,
+};
 pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
@@ -468,6 +470,31 @@ impl teisync_client::Keyring for Ring {
         }
         self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
+    }
+    fn restore(&self, store: &mut Store) -> Result<(), StoreError> {
+        self.inner.restore(store)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+    fn resyncing(&self) -> Vec<SpaceId> {
+        self.inner.resyncing()
+    }
+    fn key_refused(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.inner.key_refused(store, space)
+    }
+    fn settling_spaces(&self) -> Vec<SpaceId> {
+        self.inner.settling_spaces()
+    }
+    fn resync_dropped(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.inner.resync_dropped(store, space)
+    }
+    /// Wakes the keys task when a space read again after a restore settles: it has entries to post again.
+    fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<teisync_client::CaughtUp, StoreError> {
+        let step = self.inner.caught_up(store, space)?;
+        if step == teisync_client::CaughtUp::Changed {
+            self.changed.notify_one();
+        }
+        Ok(step)
     }
     /// Wakes the keys task when it learns a private space's kind: an admin's device may owe it a rules policy.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
@@ -1999,6 +2026,36 @@ impl Client {
         if let Some(f) = &self.files {
             f.set_policy(policy);
         }
+    }
+
+    /// Hands up to `max_files` due uploads to the host's background transfer service (an iOS background
+    /// `URLSession`, Android WorkManager), which keeps going while the app is suspended or killed: one task per
+    /// object the server doesn't hold yet, each a request that sends a staged file. Run them, then report each with
+    /// [`Client::report_transfer`]; the engine commits a file after its last task. The files are the host's for a
+    /// day (this client's own worker leaves them) unless a failure is reported first. A file the server already
+    /// holds is committed now. Needs the network.
+    #[cfg(feature = "files")]
+    pub async fn plan_uploads(&self, max_files: usize) -> Result<TransferPlan, Error> {
+        self.files()?.plan_uploads(max_files).await
+    }
+
+    /// Plans downloading a file (a `blob` field's value) to `dest` in the host's background transfer service:
+    /// tasks that write the file's objects to the paths they name. Report each with [`Client::report_transfer`];
+    /// after the last one the engine checks the file and puts it at `dest`, as [`Client::fetch_to_path`] does. A
+    /// file this device holds is written to `dest` at once and the plan is empty. Needs the network otherwise.
+    #[cfg(feature = "files")]
+    pub async fn plan_download(&self, value: &Value, dest: &std::path::Path) -> Result<TransferPlan, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.plan_download(b, dest).await
+    }
+
+    /// Reports a task of [`Client::plan_uploads`] or [`Client::plan_download`] as done (`error` `None`: a 2xx
+    /// answer) or failed. The file's last task commits an upload or puts a download in place (needs the network
+    /// for an upload); a failed one sends the upload back to the queue with backoff
+    /// ([`TransferReport::Retry`]) or fails the download.
+    #[cfg(feature = "files")]
+    pub async fn report_transfer(&self, task: u64, error: Option<&str>) -> Result<TransferReport, Error> {
+        self.files()?.report(task, error).await
     }
 
     /// Where this device's upload of a file stands (`None`: not uploaded from here).

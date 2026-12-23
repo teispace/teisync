@@ -380,6 +380,9 @@ impl Rehearsal {
                     .all(|id| c.read(|s| s.get(space, "note", id.parse::<RecordId>().unwrap())).unwrap().is_some())
             })
             .await;
+            if name == "lost" {
+                self.delete_after_target(&mut state, space, &a).await;
+            }
         } else {
             tokio::time::sleep(Duration::from_secs(2)).await;
             assert!(!matches!(*a.status().borrow(), SyncStatus::Live), "the server is down");
@@ -391,6 +394,33 @@ impl Rehearsal {
         self.save(&state);
         let at = if online { "the server holds them" } else { "the server is down: they wait on the devices" };
         self.note(&format!("- `{name}`: 10 notes written ({at})"));
+    }
+
+    /// After the restore point (#184): Ann's device deletes one `seed` note and the backend another, through the admin
+    /// API. A restore to before them must not bring either back: the device pushes its delete again, and the server
+    /// applies the backend's again from the deletion ledger in the file store.
+    async fn delete_after_target(&self, state: &mut Json, space: SpaceId, ann: &Client) {
+        let seed: Vec<String> =
+            state["batches"]["seed"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+        let (by_device, by_backend) = (seed[0].clone(), seed[1].clone());
+        ann.write(space, |w| w.delete("note", by_device.parse().unwrap())).unwrap();
+        let ops = json!({ "tenant": TENANT, "ops": [{ "op": "delete", "collection": "note", "id": by_backend }] });
+        let (status, said) =
+            self.admin(reqwest::Method::POST, &format!("/v1/admin/spaces/{space}/changes"), Some(ops)).await;
+        assert_eq!(status, 201, "{said}");
+        let t = Instant::now();
+        loop {
+            let held = self.server_records(space).await;
+            if [&by_device, &by_backend].iter().all(|id| held.get(*id) == Some(&true)) {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(60), "the server took both deletes");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // The ledger's worker writes within a few seconds.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        state["deleted"] = json!([by_device, by_backend]);
+        self.note("- After the target: Ann's device deletes a `seed` note, and the backend another (admin API).");
     }
 
     /// The records the server holds in `space`, by id (with `deleted` when gone).
@@ -478,6 +508,17 @@ impl Rehearsal {
             start.elapsed().as_secs_f64()
         ));
 
+        // Nothing deleted after the target comes back: the device's delete is pushed again, the backend's applied
+        // again from the deletion ledger.
+        let deleted: Vec<String> =
+            state["deleted"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        let now = self.server_records(space).await;
+        let stay = deleted.iter().filter(|id| now.get(*id) == Some(&true)).count();
+        self.note(&format!(
+            "- The notes deleted after the target (by Ann's device, by the backend): {stay}/{} stay deleted.",
+            deleted.len()
+        ));
+
         // Cara's device wrote nothing after the target, but had pulled up to the end of the lost batch: does it push,
         // and does it see what is written after the restore?
         let c = self.device("cara", state["cara"].as_str().unwrap(), None);
@@ -554,6 +595,7 @@ impl Rehearsal {
 
         // What a restore must give, with #184: checked once the report has the numbers.
         assert_eq!((l2, o2), (10, 10), "the writes after the target were pushed again, and the offline ones went up");
+        assert_eq!((stay, deleted.len()), (2, 2), "nothing deleted after the target comes back");
         assert!(cara_taken == 1 && ann_sees_cara, "a device that read past the target pushes, and is seen");
         assert!(cara_sees_backend && ann_sees_backend, "the backend's write after the restore reaches every device");
         assert!(taken == 1 && live_seen, "a write after the restore reaches the other device live");

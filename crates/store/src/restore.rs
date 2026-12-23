@@ -24,6 +24,9 @@ pub const ACKED_RETAIN_BYTES: u64 = 32 << 20;
 /// The meta key of the last server database id this device synced with.
 const EPOCH: &str = "backend_epoch";
 
+/// The meta key set while the keyring has yet to read private spaces' key logs again after a restore.
+const KEYS_DUE: &str = "keys_restore_due";
+
 /// The meta key of when the kept change sets were last trimmed to [`ACKED_RETAIN_BYTES`].
 const TRIMMED: &str = "acked_trimmed_ms";
 
@@ -53,6 +56,8 @@ impl Store {
         let restored = known.is_some();
         if restored {
             tx.exec("UPDATE _ts_space SET applied_seq = 0", [])?;
+            // The keyring reads private spaces' key logs again ([`Store::key_restore_due`]), even after a crash now.
+            set_meta(&tx, KEYS_DUE, &[1])?;
             // Spaces read from their log, which may come as a snapshot (not those that sync by rules: they read
             // buckets).
             let spaces: Vec<Vec<u8>> = {
@@ -89,6 +94,18 @@ impl Store {
     /// a handshake with another (restored) one compares it before and after.
     pub fn backend_epoch(&self) -> Result<Option<Vec<u8>>, StoreError> {
         meta(&self.conn, EPOCH)
+    }
+
+    /// Whether the keyring still has to read private spaces' key logs again after a server restore (set with the
+    /// new epoch, so a crash in between doesn't skip it; [`Store::key_restore_done`] clears it).
+    pub fn key_restore_due(&self) -> Result<bool, StoreError> {
+        Ok(meta(&self.conn, KEYS_DUE)?.is_some())
+    }
+
+    /// The keyring read private spaces' key logs again after the restore.
+    pub fn key_restore_done(&mut self) -> Result<(), StoreError> {
+        self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [KEYS_DUE])?;
+        Ok(())
     }
 
     /// Change sets queued to go again after a server restore, in all spaces.

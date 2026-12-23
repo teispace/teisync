@@ -172,6 +172,7 @@ enum RoleRef {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // each is its own schema key
 struct RawField {
     tag: u32,
     #[serde(rename = "type")]
@@ -210,6 +211,8 @@ struct RawField {
     deprecated: Option<RawDeprecated>,
     #[serde(default)]
     merge_group: Option<String>,
+    #[serde(default)]
+    strict: bool,
 }
 
 /// `deprecated = true`, or the reason.
@@ -1006,6 +1009,10 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             )));
         }
     }
+    // The server checks a strict ref's target in clear: not a value it seals.
+    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
+        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -1026,6 +1033,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         local: rf.local,
         aliases: rf.aliases.clone(),
         merge_group: rf.merge_group.clone(),
+        strict: rf.strict,
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
@@ -1222,6 +1230,8 @@ fn parse_merge(s: &str) -> Option<MergeKind> {
         "ref" => MergeKind::Ref,
         "immutable" => MergeKind::Immutable,
         "review" => MergeKind::Review,
+        "map<max>" => MergeKind::MapMax,
+        "map<min>" => MergeKind::MapMin,
         _ => return None,
     })
 }
@@ -1240,6 +1250,11 @@ fn merge_fits(m: MergeKind, ty: &FieldType) -> bool {
         MergeKind::Counter => *ty == FieldType::I64,
         MergeKind::Set => matches!(ty, FieldType::Set(_)),
         MergeKind::Map => matches!(ty, FieldType::Map(_)),
+        // Each key keeps its largest (smallest) value, compared as `max` and `min` compare.
+        MergeKind::MapMax | MergeKind::MapMin => matches!(
+            ty,
+            FieldType::Map(v) if matches!(**v, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
+        ),
         MergeKind::Ref => matches!(ty, FieldType::Ref(_)),
         MergeKind::Max | MergeKind::Min | MergeKind::Order => {
             matches!(ty, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
@@ -1396,6 +1411,36 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
         ] {
             let e = schema(&fields, &rest).unwrap_err().to_string();
             assert!(e.contains(want), "{fields} {rest}: {e}");
+        }
+    }
+
+    #[test]
+    fn strict_refs() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "ref<p>", strict = true"#).unwrap();
+        assert!(s.collection("p").unwrap().fields["x"].strict);
+        for bad in [
+            r#"type = "uuid", strict = true"#,
+            r#"type = "ref<p>", strict = true, local = true"#,
+            r#"type = "ref<p>", strict = true, server_encrypt = "space_key""#,
+        ] {
+            assert!(field(bad).unwrap_err().to_string().contains("strict"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn typed_maps() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "map<i64>", merge = "map<max>""#).unwrap();
+        assert_eq!(s.collection("p").unwrap().merge_kind(FieldTag(1)), Some(MergeKind::MapMax));
+        assert_eq!(crate::merge_name(MergeKind::MapMin), "map<min>");
+        field(r#"type = "map<text>", merge = "map<min>""#).unwrap();
+        for bad in [r#"type = "map<bool>", merge = "map<max>""#, r#"type = "i64", merge = "map<max>""#] {
+            assert!(field(bad).unwrap_err().to_string().contains("doesn't fit"), "{bad}");
         }
     }
 

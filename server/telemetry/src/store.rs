@@ -14,11 +14,11 @@ use teisync_storage::{
     CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
     KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
-    SyncStore,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, RestoreState, ScannedRecord, ScheduledNotify, SearchTerm,
+    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -134,6 +134,14 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
         timed("new_epoch", self.0.new_epoch(now_ms)).await
+    }
+
+    async fn restore_state(&self) -> Result<RestoreState, StoreError> {
+        timed("restore_state", self.0.restore_state()).await
+    }
+
+    async fn set_ledger_replayed(&self, restored_ms: i64) -> Result<(), StoreError> {
+        timed("set_ledger_replayed", self.0.set_ledger_replayed(restored_ms)).await
     }
 
     async fn create_space_with(

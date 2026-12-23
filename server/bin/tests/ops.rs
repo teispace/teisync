@@ -28,8 +28,7 @@ async fn probes_metrics_request_ids_and_json_logs() {
         extra: "[log]\nformat = \"json\"\n",
         rust_log: "warn,teisync_gateway=debug",
         logs: true,
-        env: &[],
-        pool: None,
+        ..Options::default()
     };
     let server = common::start_with(SCHEMA, &opts).await;
     let (addr, metrics) = (server.addr.clone(), server.metrics.clone());

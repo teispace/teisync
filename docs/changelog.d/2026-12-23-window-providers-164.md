@@ -1,0 +1,2 @@
+change: §6.4: window providers (#164 part 3): `[window_provider]` (url, streams, secret, `timeout_ms`) asks the app's backend for a stream's window when none was published for the subscriber, signed with Standard Webhooks headers; answers are delivered as windows (diffs by fingerprint, checksum), pages pass through; `teisync_server_core::WindowProvider`, `Server::with_window_provider`
+why: Backend-ranked feeds without publishing every account's window ahead (#164)

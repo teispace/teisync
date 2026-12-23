@@ -11915,6 +11915,15 @@
           "forms": {
             "type": "boolean",
             "description": "The device sends `POST` forms (S3 POST policies); without it, it gets `PUT` URLs."
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Uploads: how long the URLs should work (seconds), for a background transfer that the OS may start late.\nCapped at half the upload expiry (the rest leaves time to commit before uncommitted objects are collected);\nnever shorter than the usual lifetime. Downloads ignore it.",
+            "minimum": 0
           }
         },
         "additionalProperties": false
