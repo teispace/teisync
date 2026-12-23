@@ -3,6 +3,9 @@
 //! admin API named `subject_is_account` accounts the way tokens do (see `repair.rs`), then exits.
 //! `teisync-server destroy-field-keys [config.toml]`: destroys again every field key the database marks destroyed, for
 //! when the key service (`[field_keys]`) was restored from a copy, then exits.
+//! `teisync-server new-epoch [config.toml]`: gives a database restored from a backup or to a point in time a new
+//! `backend_epoch` and marks its device sequences, so devices read their spaces again and push again what it lost
+//! (design §6.5), then exits. Run it after every restore, with every node stopped.
 //! `teisync-server openapi`: writes the OpenAPI description of the HTTP API (`docs/openapi.json`) to standard output.
 
 mod admin;
@@ -78,6 +81,9 @@ async fn main() -> ExitCode {
     } else if args.first().is_some_and(|a| a == "destroy-field-keys") {
         args.remove(0);
         Mode::DestroyFieldKeys
+    } else if args.first().is_some_and(|a| a == "new-epoch") {
+        args.remove(0);
+        Mode::NewEpoch
     } else {
         Mode::Serve
     };
@@ -174,6 +180,7 @@ enum Mode {
     Serve,
     RepairMembers { dry_run: bool },
     DestroyFieldKeys,
+    NewEpoch,
 }
 
 async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
@@ -211,6 +218,9 @@ async fn with_bus<S: SyncStore>(
     mode: Mode,
 ) -> Result<(), BoxError> {
     store.migrate().await?;
+    if let Mode::NewEpoch = mode {
+        return new_epoch(&store).await;
+    }
     if let Some(url) = config.bus.url.clone() {
         let options = ValkeyOptions { capacity: config.bus.capacity, ..ValkeyOptions::default() };
         let bus = ValkeyBus::connect_with(&url, options).await?;
@@ -241,7 +251,20 @@ async fn run<S: SyncStore, B: Bus>(
         }
         Mode::RepairMembers { dry_run } => repair_members(config, schema, store, bus, dry_run).await,
         Mode::DestroyFieldKeys => destroy_field_keys(&config, schema, store).await,
+        Mode::NewEpoch => new_epoch(&store).await,
     }
+}
+
+/// `new-epoch`: prints `{"backend_epoch": "<hex>"}`. Each run makes another one; devices only need it to differ from
+/// the one before the restore.
+async fn new_epoch<S: SyncStore>(store: &S) -> Result<(), BoxError> {
+    use std::io::Write;
+    let now = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
+    let epoch = store.new_epoch(now).await?;
+    let hex = api_keys::hex(&epoch.0);
+    info!(backend_epoch = %hex, "the database has a new epoch: devices read their spaces again and push what it lost");
+    writeln!(std::io::stdout(), "{}", serde_json::json!({ "backend_epoch": hex }))?;
+    Ok(())
 }
 
 /// Counts the configured tenants by residency label for the metrics, and logs the server's region.

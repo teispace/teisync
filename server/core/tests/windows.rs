@@ -75,7 +75,7 @@ async fn a_refresh_sends_only_what_changed() {
     server.publish_window(tenant, "feed", "", space, &keys).await.unwrap();
 
     let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
     let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
     let id = dev.subscribe("feed", &BTreeMap::new()).unwrap();
 
@@ -144,7 +144,7 @@ async fn a_filter_says_what_the_device_holds_and_its_mistakes_are_caught() {
     server.publish_window(tenant, "feed", "", space, &keys).await.unwrap();
 
     let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
     let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
     let id = dev.subscribe("feed", &BTreeMap::new()).unwrap();
     assert_eq!(refresh(&server, &session, &mut dev, id).await.0, 300);
@@ -217,7 +217,7 @@ async fn a_long_window_goes_a_page_at_a_time() {
     server.publish_window(tenant, "feed", "", space, &keys).await.unwrap();
 
     let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
     let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
     let page = |cursor: Option<Vec<u8>>| {
         let mut params = BTreeMap::from([(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(2))]);
@@ -361,7 +361,7 @@ async fn a_provider_ranks_the_feed_and_its_changes_send_only_what_changed() {
 
     // Anyone may subscribe: the provider's answer is the grant, as a published window is.
     let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
     let account = AccountId::new_random();
     let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
     let params = BTreeMap::from([("who".to_owned(), Value::from("me"))]);

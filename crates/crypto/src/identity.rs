@@ -25,6 +25,7 @@ use teisync_foundation::DeviceId;
 use crate::CryptoError;
 use crate::delivery::AccountCard;
 use crate::keys::{AccountKeys, DeviceKeys, SignPublic, sig_serde, verify};
+use crate::membership::{Log, ROLE_ADMIN};
 use crate::prim::Secret32;
 use crate::wrap::{Recipient, Wrap, open_wrap, seal_wrap};
 
@@ -37,6 +38,8 @@ pub const MAX_CHAIN: usize = 8;
 pub const MAX_KEPT_DEVICES: usize = 32;
 /// What a [`ResetNotice`] starts with in a key log (it isn't a `KeyPayload`).
 const RESET_TAG: &[u8] = b"teisync/v1/identity-reset\0";
+/// What a [`RemovalRequest`] starts with in a key log (it isn't a `KeyPayload`).
+const REMOVAL_TAG: &[u8] = b"teisync/v1/removal-request\0";
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 struct LinkBody {
@@ -278,9 +281,61 @@ impl ResetNotice {
     }
 }
 
+/// The server's request, in a private space's key log, that the space's admins remove `accounts` from its signed log:
+/// the app's backend removed or banned them in the server's member table, which ends delivery to them at once, but
+/// only an admin's device can sign the `Remove` that starts a new epoch without them (#188). Unsigned: the server says
+/// so, as the backend it trusts for membership did. The newest request of a space lists every account still waiting;
+/// one is settled once an entry of the log from `at` on names it. Until then members seal nothing new there.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RemovalRequest {
+    /// The identities the space's log names (members or invitees, never admins).
+    pub accounts: Vec<SignPublic>,
+    /// The log's length when the request was made.
+    pub at: u64,
+    /// When (Unix milliseconds).
+    pub created_ms: u64,
+}
+
+impl RemovalRequest {
+    /// The bytes stored in the key log.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
+        let body = postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("removal request"))?;
+        Ok([REMOVAL_TAG, &body].concat())
+    }
+
+    /// Reads [`RemovalRequest::to_bytes`]; `None` for any other key event.
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        postcard::from_bytes(b.strip_prefix(REMOVAL_TAG)?).ok()
+    }
+
+    /// The accounts `log` hasn't settled: still a member or invitee, not an admin (only another admin removes one),
+    /// and named by no entry from the request on (an admin removed it, or acted on it, since).
+    pub fn waiting(&self, log: &Log) -> Vec<SignPublic> {
+        let since = log.entries().get(usize::try_from(self.at).unwrap_or(usize::MAX)..).unwrap_or_default();
+        self.accounts
+            .iter()
+            .filter(|a| {
+                log.member(a).or_else(|| log.invitation(a)).is_some_and(|m| m.role != ROLE_ADMIN)
+                    && !since.iter().any(|e| e.names(a))
+            })
+            .copied()
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removal_request_reads_back_and_is_no_other_event() {
+        let account = AccountKeys::generate().unwrap().identity_public();
+        let r = RemovalRequest { accounts: vec![account], at: 3, created_ms: 7 };
+        let b = r.to_bytes().unwrap();
+        assert_eq!(RemovalRequest::from_bytes(&b), Some(r));
+        assert_eq!(ResetNotice::from_bytes(&b), None);
+        assert_eq!(RemovalRequest::from_bytes(&b[1..]), None);
+    }
 
     fn device() -> (DeviceId, DeviceKeys) {
         (DeviceId::new_random(), DeviceKeys::generate().unwrap())

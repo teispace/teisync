@@ -115,5 +115,6 @@ fn refused(s: &Store, spaces: &[SpaceId]) -> Result<usize, crate::StoreError> {
 
 /// How many changes of `space` are waiting for the server (counted up to a thousand).
 fn waiting(s: &Store, space: SpaceId) -> Result<usize, crate::StoreError> {
-    Ok(s.pending(space, 1000)?.len())
+    // The push queue: changes going again after a server restore count too, or leaving would drop them unsent.
+    Ok(s.pending_within(space, 1000, usize::MAX)?.len())
 }

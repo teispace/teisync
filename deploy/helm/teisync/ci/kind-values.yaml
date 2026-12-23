@@ -1,5 +1,6 @@
 # The kind smoke test (.github/workflows/kubernetes.yml): two pods on an image built from the job's binary, the
-# tenant, dev secret and admin token of server/bin/tests/common (TEISYNC_ALLOW_DEV_SECRETS=1 is in the Secret).
+# tenant, dev secret and admin token of server/bin/tests/common and the schema of server/bin/tests/cluster.rs
+# (TEISYNC_ALLOW_DEV_SECRETS=1 is in the Secret).
 existingSecret: teisync
 replicaCount: 2
 image:
@@ -21,6 +22,10 @@ schema: |
   [collections.note]
   id = 1
   fields = { body = { tag = 1, type = "text" } }
+  [channels.location]
+  max_bytes = 64
+  per_second = 10
+  ttl_ms = 60000
 config:
   log:
     level: info

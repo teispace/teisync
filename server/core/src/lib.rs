@@ -26,8 +26,10 @@ mod devices;
 mod error;
 pub mod events;
 mod export;
+mod feed;
 pub mod fields;
 mod franking;
+mod group;
 mod heard;
 mod intents;
 mod invites;
@@ -56,12 +58,16 @@ use trash::TrashGate;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use group::Waiting;
+use tokio::sync::oneshot;
+
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OldSecret, OnFull, SpaceRef};
 pub use export::{ExportCounts, ExportLines};
+pub use feed::{FEED_MARGIN_MS, FEED_MAX_AGE_MS};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
@@ -118,6 +124,9 @@ pub struct Config {
     pub max_push_changes: usize,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
+    /// How far before a device's account-feed cursor the feed reads (design §6.3, [`FEED_MARGIN_MS`]): it must
+    /// outlast the longest write transaction, or a commit in flight at a handshake can be missed until it moves again.
+    pub feed_margin_ms: i64,
     /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
     /// local development).
     pub require_device_keys: bool,
@@ -132,6 +141,9 @@ pub struct Config {
     /// Whether the server pushes notifications ([`Server::notify`]): a notify worker runs with at least one way to
     /// send them. Off (the default): requests are refused as unsupported.
     pub notify: bool,
+    /// Group commit (design §4.5): pushes to one space that wait for its write lock at the same time on this node
+    /// share one transaction, up to [`max_push_changes`](Self::max_push_changes) changes. On by default.
+    pub group_commit: bool,
 }
 
 /// The kind and mode of the personal spaces a server creates.
@@ -155,6 +167,8 @@ impl Default for Config {
             limits: Limits::default(),
             franking: None,
             notify: false,
+            feed_margin_ms: FEED_MARGIN_MS,
+            group_commit: true,
         }
     }
 }
@@ -175,6 +189,9 @@ pub struct Session {
     /// The schema version the device writes, from `Hello`: a private space's rules policy may need a newer one
     /// (design §7.3).
     pub schema: u32,
+    /// `Some` on a session that reads the account feed (design §6.3): the spaces of [`Session::spaces`] that sleep
+    /// (archived), which the connection doesn't follow live until they move.
+    pub asleep: Option<Vec<SpaceId>>,
 }
 
 /// Who sends an ephemeral message: the device and account the server stamps on it (design §6.6).
@@ -205,6 +222,10 @@ pub struct Pushed {
     pub rules: bool,
     /// The limits of the app's backend that held changes back (design §8.3), one per change, for metrics.
     pub limited: Vec<PlanLimit>,
+    /// How many pushes shared this push's commit (design §4.5): 1 when it had the commit to itself. Of a group, one
+    /// push carries the commit's [`accepted`](Self::accepted) changes, `buckets` and `limited`; the others carry
+    /// none, so the commit is published once.
+    pub group: usize,
 }
 
 /// A limit the app's backend set (design §8.3) that held something back, for metrics.
@@ -233,6 +254,8 @@ pub struct Server<S> {
     policy_cache: Arc<policy::PolicyCache>,
     /// Ranks the streams the app's backend didn't publish a window of (design §6.4).
     window_provider: Option<Arc<dyn WindowProvider>>,
+    /// Pushes waiting for their space's write lock, to commit together (design §4.5).
+    lanes: Arc<group::Lanes>,
 }
 
 impl<S> std::fmt::Debug for Server<S> {
@@ -251,6 +274,31 @@ enum Pass {
     Done(Box<Pushed>),
     /// Nothing was written: these field keys are needed first.
     Needs(std::collections::BTreeSet<teisync_foundation::FieldKeyScope>),
+}
+
+/// One device's push in a pass over its space.
+struct Unit<'a> {
+    session: &'a Session,
+    changes: Vec<Envelope>,
+    member: Option<&'a Member>,
+    fetched: &'a fields::Fetched,
+    policies: &'a Policies,
+}
+
+/// What one pass over a group of pushes came to.
+enum GroupPass {
+    /// Each push was answered, in order.
+    Done(Vec<Pushed>),
+    /// Nothing was written: these field keys are needed first.
+    Needs(std::collections::BTreeSet<teisync_foundation::FieldKeyScope>),
+    /// Nothing was written: the space takes no writes now. With the pushes' change ids.
+    NotWritable(StoreError, Vec<ChangeId>),
+}
+
+/// The answer to a push whose group pass ended before answering it (the leading request was dropped): the device
+/// sends it again, and a change that was stored meanwhile gets its first answer.
+fn group_lost() -> CoreError {
+    CoreError::Refused(ErrorKind::Retry, "the push wasn't answered; send it again".into())
 }
 
 /// A change's fate before commit.
@@ -284,6 +332,7 @@ impl<S: SyncStore> Server<S> {
             heard: Arc::default(),
             policy_cache: Arc::default(),
             window_provider: None,
+            lanes: Arc::default(),
         }
     }
 
@@ -352,7 +401,7 @@ impl<S: SyncStore> Server<S> {
         account: AccountId,
         hello: &Outgoing,
     ) -> Result<(Session, Vec<Incoming>), CoreError> {
-        let Outgoing::Hello { device, schema, cursors } = hello else {
+        let Outgoing::Hello { device, schema, cursors, account: feed_cursor } = hello else {
             return Err(CoreError::Protocol("the first message must be hello"));
         };
         if let Some(s) = &self.schema
@@ -397,14 +446,50 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let spaces: Vec<SpaceId> = listed.iter().map(|(i, _)| i.id).collect();
-        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key, schema: *schema };
+        let mut session = Session {
+            tenant,
+            account,
+            device: *device,
+            spaces: spaces.clone(),
+            sign_key,
+            schema: *schema,
+            asleep: None,
+        };
+        // The account feed (design §6.3): with a cursor, only what moved since, and no changes.
+        if let Some(cursor) = feed_cursor
+            && let Some(mut out) = self.feed_welcome(tenant, account, cursor, &listed).await?
+        {
+            let asleep = feed::asleep(&listed);
+            // A device without a cursor said where it is in each space: its changes come now, as without the feed,
+            // except in archived spaces, which sleep.
+            if cursor.is_empty() {
+                for (info, _) in &listed {
+                    if !asleep.contains(&info.id) && !self.syncs_by_rules(info) {
+                        let after = cursors.iter().find(|(s, _)| *s == info.id).map_or(Seq::ZERO, |(_, q)| *q);
+                        out.extend(self.pull(&session, info.id, after).await?);
+                    }
+                }
+            }
+            session.asleep = Some(asleep);
+            return Ok((session, out));
+        }
         let by_rules: HashSet<SpaceId> =
             listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
+        // A device that sent a feed cursor said nowhere where it is, and storage here keeps no feed: it forgets the
+        // cursor at this answer and connects again with its positions, so nothing is sent from the start.
+        let blind = feed_cursor.as_ref().is_some_and(|c| !c.is_empty());
         let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
-        let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants }];
+        let backend_epoch = self.store.backend_epoch().await?.0;
+        let mut out = vec![Incoming::Welcome {
+            server_ms: self.clock.now_ms(),
+            account,
+            spaces: grants,
+            feed: None,
+            backend_epoch,
+        }];
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.
-            if !by_rules.contains(&space) {
+            if !by_rules.contains(&space) && !blind {
                 let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
                 out.extend(self.pull(&session, space, after).await?);
             }
@@ -428,7 +513,14 @@ impl<S: SyncStore> Server<S> {
     pub async fn regrant(&self, session: &Session) -> Result<Incoming, CoreError> {
         let infos = self.store.account_space_infos(session.tenant, session.account).await?;
         let spaces = infos.into_iter().map(|(info, m)| grant(info, m.role)).collect();
-        Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces })
+        let backend_epoch = self.store.backend_epoch().await?.0;
+        Ok(Incoming::Welcome {
+            server_ms: self.clock.now_ms(),
+            account: session.account,
+            spaces,
+            feed: None,
+            backend_epoch,
+        })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
@@ -819,20 +911,18 @@ impl<S: SyncStore> Server<S> {
         &self,
         session: &Session,
         space: SpaceId,
-        mut changes: Vec<Envelope>,
+        changes: Vec<Envelope>,
     ) -> Result<Pushed, CoreError> {
         // A device that registered its key after the handshake (sign-in, then registration) gets it now.
-        let fresh;
         let session = if session.sign_key.is_none() && changes.iter().any(|e| matches!(e, Envelope::Sealed(_))) {
             let key = self.store.device_key(session.tenant, session.account, session.device).await?;
-            fresh = Session { sign_key: key.map(SignPublic), ..session.clone() };
-            &fresh
+            Session { sign_key: key.map(SignPublic), ..session.clone() }
         } else {
-            session
+            session.clone()
         };
-        // One pass, unless it turns out to need a key for encrypted fields that wasn't looked up here: then it writes
-        // nothing, gets the key with the space unlocked, and starts over.
-        let mut fetched = {
+        // Keys for encrypted fields are looked up with the space unlocked; a pass that turns out to need one that
+        // wasn't writes nothing, gets it, and starts over.
+        let fetched = {
             let ops = changes.iter().filter_map(|e| match e {
                 Envelope::Plain(cs) => Some(cs.ops.as_slice()),
                 Envelope::Sealed(_) => None,
@@ -840,57 +930,177 @@ impl<S: SyncStore> Server<S> {
             let ops: Vec<&[Op]> = ops.collect();
             self.find_keys(session.tenant, space, &ops).await?
         };
-        let policies = self.policies_for(session, space, &changes).await?;
+        let policies = self.policies_for(&session, space, &changes).await?;
+        let member = self.store.membership(session.tenant, space, session.account).await?;
+        let push = Waiting { token: 0, session, changes, member, fetched, policies, answer: oneshot::channel().0 };
+        if !self.config.group_commit {
+            return self.push_alone(space, push).await;
+        }
+        self.push_grouped(space, push).await
+    }
+
+    /// A push through its space's lane (design §4.5): it either gets its answer from the pass of another push that
+    /// leads, or leads a pass over what is queued itself.
+    async fn push_grouped(&self, space: SpaceId, mut push: Waiting) -> Result<Pushed, CoreError> {
+        let joined = self.lanes.join(push.session.tenant, space);
+        let Some(lane) = joined.lane() else { return Err(group_lost()) };
+        let (tx, mut rx) = oneshot::channel();
+        push.token = joined.token;
+        push.answer = tx;
+        lane.enqueue(push);
+        loop {
+            let leading = tokio::select! {
+                biased;
+                answer = &mut rx => return answer.unwrap_or_else(|_| Err(group_lost())),
+                leading = lane.leader.lock() => leading,
+            };
+            // An earlier leader may have answered it while this one waited for the lock.
+            match rx.try_recv() {
+                Ok(answer) => return answer,
+                Err(oneshot::error::TryRecvError::Closed) => return Err(group_lost()),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            let group = lane.take(joined.token, self.config.max_push_changes.max(1));
+            if group.is_empty() {
+                return Err(group_lost());
+            }
+            self.run_group(space, group, joined.token).await;
+            drop(leading);
+        }
+    }
+
+    /// Answers each push of `group`: in one pass when it holds several, and one by one when that pass can't finish
+    /// (it needs keys, the space takes no writes, or storage failed), so one push never fails the others. `lead` is
+    /// the leading push's token: its answer carries the whole commit's changes for the bus.
+    async fn run_group(&self, space: SpaceId, mut group: Vec<Waiting>, lead: u64) {
+        if group.len() == 1
+            && let Some(push) = group.pop()
+        {
+            let (answer, push) = push.take_answer();
+            let _ = answer.send(self.push_alone(space, push).await);
+            return;
+        }
+        let lead = group.iter().position(|w| w.token == lead).unwrap_or(0);
+        let units = group
+            .iter()
+            .map(|w| Unit {
+                session: &w.session,
+                changes: w.changes.clone(),
+                member: w.member.as_ref(),
+                fetched: &w.fetched,
+                policies: &w.policies,
+            })
+            .collect();
+        if let Ok(GroupPass::Done(pushed)) = self.push_units(space, units, lead).await {
+            for (w, p) in group.into_iter().zip(pushed) {
+                let _ = w.answer.send(Ok(p));
+            }
+            return;
+        }
+        for push in group {
+            let (answer, push) = push.take_answer();
+            let _ = answer.send(self.push_alone(space, push).await);
+        }
+    }
+
+    /// One push on its own, with as many passes as getting keys for encrypted fields takes.
+    async fn push_alone(&self, space: SpaceId, push: Waiting) -> Result<Pushed, CoreError> {
+        let Waiting { session, mut changes, member, mut fetched, policies, .. } = push;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| changes.clone());
-            match self.push_once(session, space, changes, &fetched, &policies).await? {
-                Pass::Done(pushed) => return Ok(*pushed),
-                Pass::Needs(scopes) => self.fetch_keys(session.tenant, scopes, &mut fetched).await?,
+            let unit =
+                Unit { session: &session, changes, member: member.as_ref(), fetched: &fetched, policies: &policies };
+            match self.push_units(space, vec![unit], 0).await? {
+                GroupPass::Done(mut pushed) => return pushed.pop().ok_or(CoreError::Encode),
+                GroupPass::Needs(scopes) => self.fetch_keys(session.tenant, scopes, &mut fetched).await?,
+                // The space takes no writes now. Its status can change back, so the changes wait on the device.
+                GroupPass::NotWritable(e, ids) if crate::access::active(member.as_ref()) => {
+                    return self.not_writable(session.tenant, space, ids, &e).await;
+                }
+                GroupPass::NotWritable(e, _) => return Err(e.into()),
             }
             changes = again.ok_or(CoreError::Encode)?;
         }
         Err(CoreError::Refused(ErrorKind::Retry, "the keys for encrypted fields changed meanwhile; try again".into()))
     }
 
-    /// One pass over a push, its space locked.
-    async fn push_once(
-        &self,
-        session: &Session,
-        space: SpaceId,
-        changes: Vec<Envelope>,
-        fetched: &fields::Fetched,
-        policies: &Policies,
-    ) -> Result<Pass, CoreError> {
-        let t = session.tenant;
-        let member = self.store.membership(t, space, session.account).await?;
+    /// One pass over pushes to one space, its space locked: every push's changes are judged in turn, as if each had
+    /// taken the lock after the one before, and go into one commit. `lead`: the push whose answer carries the
+    /// commit's changes, buckets and limits for the bus and metrics; the others carry none.
+    #[allow(clippy::too_many_lines)] // one transaction, in order
+    async fn push_units(&self, space: SpaceId, mut units: Vec<Unit<'_>>, lead: usize) -> Result<GroupPass, CoreError> {
+        let t = units.first().ok_or(CoreError::Encode)?.session.tenant;
         let mut w = match self.store.begin_write(t, space).await {
             Ok(w) => w,
-            // The space takes no writes now. Its status can change back, so the changes wait on the device.
-            Err(e @ StoreError::NotWritable(_)) if crate::access::active(member.as_ref()) => {
-                return self.not_writable(t, space, &changes, &e).await.map(|p| Pass::Done(Box::new(p)));
+            Err(e @ StoreError::NotWritable(_)) => {
+                let ids = units.iter().flat_map(|u| u.changes.iter().map(Envelope::change_id)).collect();
+                return Ok(GroupPass::NotWritable(e, ids));
             }
             Err(e) => return Err(e.into()),
         };
         let info = w.space().clone();
 
+        // Every push's changes in one list, each push a range of it.
+        let mut ranges = Vec::with_capacity(units.len());
+        let mut changes = Vec::new();
+        for u in &mut units {
+            let start = changes.len();
+            changes.append(&mut u.changes);
+            ranges.push(start..changes.len());
+        }
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
         let known: HashMap<ChangeId, KnownOutcome> =
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
-        let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
-        let wrote_here = last.contains_key(&session.device);
+        let mut devices: Vec<DeviceId> = units.iter().map(|u| u.session.device).collect();
+        devices.sort_unstable();
+        devices.dedup();
+        let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&devices).await?.into_iter().collect();
+        let wrote_here: Vec<bool> = units.iter().map(|u| last.contains_key(&u.session.device)).collect();
+        let authors: HashMap<DeviceId, AccountId> =
+            w.authors(&devices).await?.into_iter().map(|a| (a.device, a.account)).collect();
 
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
-        let mut verdicts =
-            self.judge(session, &info, member.as_ref(), space, &changes, &known, &mut last, &mut existing, policies);
-        let unbound = self.authored(&mut w, session, wrote_here, &mut verdicts).await?;
-        let changes = self.as_logged(session, &info, changes, &mut verdicts);
+        let mut verdicts = Vec::with_capacity(changes.len());
+        // After a restore a device's sequence may go on past a gap, once (design §6.5).
+        let since = i64::try_from(self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS)).unwrap_or(i64::MAX);
+        let mut restored: Vec<DeviceId> = Vec::new();
+        for (u, r) in units.iter().zip(&ranges) {
+            let (part, device) = (&changes[r.clone()], u.session.device);
+            let skips = !restored.contains(&device)
+                && gap_first(device, part, &known, &last)
+                && w.restored(device, since).await?;
+            restored.extend(skips.then_some(device));
+            let (known, seqs, existing) = (&known, (&mut last, skips), &mut existing);
+            verdicts.extend(self.judge(u.session, &info, u.member, space, part, known, seqs, existing, u.policies));
+        }
+        let mut unbound = Vec::with_capacity(units.len());
+        for ((u, r), wrote) in units.iter().zip(&ranges).zip(wrote_here) {
+            let author = authors.get(&u.session.device).copied();
+            unbound.push(self.authored(&mut w, u.session, wrote, author, &mut verdicts[r.clone()]).await?);
+        }
+        let changes = {
+            let mut logged = Vec::with_capacity(changes.len());
+            let mut rest = changes.into_iter();
+            for (u, r) in units.iter().zip(&ranges) {
+                let part: Vec<Envelope> = rest.by_ref().take(r.len()).collect();
+                logged.extend(self.as_logged(u.session, &info, part, &mut verdicts[r.clone()]));
+            }
+            logged
+        };
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
+        let starts: Vec<usize> = ranges.iter().skip(1).map(|r| r.start).collect();
+        // The keys each push found; any of them seals any change of the pass.
+        let fetched: std::borrow::Cow<'_, fields::Fetched> = match units.as_slice() {
+            [one] => std::borrow::Cow::Borrowed(one.fetched),
+            _ => std::borrow::Cow::Owned(units.iter().flat_map(|u| u.fetched.clone()).collect()),
+        };
         let limits = w.limits().await?;
         // Holds the account's lock to the commit when it has limits: its other spaces' pushes judge after this one.
         let account = w.account_limits().await?;
         let (sealed, mut batch, limited) = loop {
-            let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, fetched).await? {
-                fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
+            // A change waiting for a key holds back the rest of its own push only.
+            let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, &fetched, &starts).await? {
+                fields::Sealed::Needs(scopes) => return Ok(GroupPass::Needs(scopes)),
                 fields::Sealed::Changes(sealed) => Some(sealed),
                 fields::Sealed::AsTheyAre => None,
             };
@@ -900,7 +1110,8 @@ impl<S: SyncStore> Server<S> {
             let mut gates = self.gates(&mut w, &info, &limits, account.as_ref(), stored, &verdicts).await?;
             let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
             let room = Room::new(&info, &limits, account.as_ref(), self.config.limits.max_private_space_bytes);
-            let (batch, limited) = self.batch(room, &mut gates, &changes, stored, &series, deleted, &mut verdicts)?;
+            let (batch, limited) =
+                self.batch(room, &mut gates, &changes, stored, &series, deleted, &mut verdicts, &starts)?;
             let refused = accepted.iter().zip(&verdicts).any(|(was, v)| *was && matches!(v, Verdict::Refuse(..)));
             // What is refused here gives its records no subject, so the changes after it are sealed again without it.
             // That refuses no more for these limits, so it ends.
@@ -924,14 +1135,30 @@ impl<S: SyncStore> Server<S> {
             let folded = materialise::fold(&mut w, schema, &accepted, &streams).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
+        batch.restored = restored;
         // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
         // binding wrote there before the server kept authors.
-        if unbound && !batch.entries.is_empty() {
-            batch.authors.push(SpaceAuthor { device: session.device, account: session.account });
+        for ((u, r), unbound) in units.iter().zip(&ranges).zip(&unbound) {
+            let logs = verdicts[r.clone()].iter().any(|v| matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)));
+            let device = u.session.device;
+            if *unbound && logs && !batch.authors.iter().any(|a| a.device == device) {
+                batch.authors.push(SpaceAuthor { device, account: u.session.account });
+            }
         }
         let buckets = rules::touched(&batch.buckets);
         if !self.events.is_empty() {
-            batch.outbox = self.push_events(session, &info, stored, &verdicts, &batch.records)?;
+            let mut entry = 0u32;
+            for (u, r) in units.iter().zip(&ranges) {
+                let events = self.push_events(
+                    u.session,
+                    &info,
+                    &stored[r.clone()],
+                    &verdicts[r.clone()],
+                    &batch.records,
+                    &mut entry,
+                )?;
+                batch.outbox.extend(events);
+            }
         }
 
         let (head, seqs) = if batch.entries.is_empty() {
@@ -942,48 +1169,61 @@ impl<S: SyncStore> Server<S> {
             (out.head, out.seqs)
         };
 
-        let mut seqs = seqs.into_iter();
-        let mut results = Vec::with_capacity(changes.len());
-        let mut accepted = Vec::new();
-        for (e, v) in changes.into_iter().zip(verdicts) {
-            let outcome = match v {
-                Verdict::Known(o) => o,
-                Verdict::Accept(rewritten) => {
-                    let seq = seqs.next().flatten().ok_or(CoreError::Encode)?;
-                    let o = match rewritten {
-                        Some(ops) => PushOutcome::Rewritten(seq, ops),
-                        None => PushOutcome::Accepted(seq),
-                    };
-                    results.push((e.change_id(), o));
-                    accepted.push((seq, e));
-                    continue;
-                }
-                Verdict::Refuse(kind, why) => {
-                    seqs.next();
-                    rejected(kind, why)
-                }
-                Verdict::Later(kind, why) => PushOutcome::Rejected { kind, message: why, retryable: true },
-            };
-            results.push((e.change_id(), outcome));
-        }
         let rules = self.syncs_by_rules(&info);
-        let accepted = accepted.into_iter().map(|(seq, e)| (seq, self.for_devices(e))).collect();
-        let reply = Incoming::PushResult { space, results };
-        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head, buckets, rules, limited })))
+        let group = units.len();
+        let mut seqs = seqs.into_iter();
+        let mut changes = changes.into_iter();
+        let mut verdicts = verdicts.into_iter();
+        let mut accepted = Vec::new();
+        let mut pushed = Vec::with_capacity(units.len());
+        for r in &ranges {
+            let mut results = Vec::with_capacity(r.len());
+            for (e, v) in changes.by_ref().take(r.len()).zip(verdicts.by_ref().take(r.len())) {
+                let outcome = match v {
+                    Verdict::Known(o) => o,
+                    Verdict::Accept(rewritten) => {
+                        let seq = seqs.next().flatten().ok_or(CoreError::Encode)?;
+                        let o = match rewritten {
+                            Some(ops) => PushOutcome::Rewritten(seq, ops),
+                            None => PushOutcome::Accepted(seq),
+                        };
+                        results.push((e.change_id(), o));
+                        accepted.push((seq, self.for_devices(e)));
+                        continue;
+                    }
+                    Verdict::Refuse(kind, why) => {
+                        seqs.next();
+                        rejected(kind, why)
+                    }
+                    Verdict::Later(kind, why) => PushOutcome::Rejected { kind, message: why, retryable: true },
+                };
+                results.push((e.change_id(), outcome));
+            }
+            let reply = Incoming::PushResult { space, results };
+            let (accepted, buckets, limited) = (Vec::new(), Vec::new(), Vec::new());
+            pushed.push(Pushed { reply, space, accepted, head, buckets, rules, limited, group });
+        }
+        // One commit, one publish: its changes in seq order, so a device that reads it sees no gap another push of
+        // the group would fill later.
+        let lead = pushed.get_mut(lead).ok_or(CoreError::Encode)?;
+        (lead.accepted, lead.buckets, lead.limited) = (accepted, buckets, limited);
+        Ok(GroupPass::Done(pushed))
     }
 
     /// Checks that the session's device writes for the session's account in the space being written (design §14.1,
     /// G1). A record's authors come from its stamps' devices, so another account writing under the device's id would
     /// write as it: every change it would accept is refused instead when the device writes for another account here
     /// or in any other space of the tenant (an erased one's included), and so are changes from the server's own
-    /// device id, which writes for no account. Returns whether the commit binds the device to the account: a device
-    /// that wrote here before the server kept authors is bound only when its registered certificate says it is the
-    /// account's; otherwise it stays unbound and its records name no author.
+    /// device id, which writes for no account. `author`: the account the space has bound the device to, if any.
+    /// Returns whether the commit binds the device to the account: a device that wrote here before the server kept
+    /// authors is bound only when its registered certificate says it is the account's; otherwise it stays unbound
+    /// and its records name no author.
     async fn authored<W: SpaceWrite>(
         &self,
         w: &mut W,
         session: &Session,
         wrote_here: bool,
+        author: Option<AccountId>,
         verdicts: &mut [Verdict],
     ) -> Result<bool, CoreError> {
         let refuse = |verdicts: &mut [Verdict]| {
@@ -1000,7 +1240,7 @@ impl<S: SyncStore> Server<S> {
             refuse(verdicts);
             return Ok(false);
         }
-        match w.authors(&[session.device]).await?.first().map(|a| a.account) {
+        match author {
             Some(a) if a == session.account => return Ok(false),
             Some(_) => {
                 refuse(verdicts);
@@ -1024,12 +1264,11 @@ impl<S: SyncStore> Server<S> {
         &self,
         tenant: TenantId,
         space: SpaceId,
-        changes: &[Envelope],
+        ids: Vec<ChangeId>,
         why: &StoreError,
     ) -> Result<Pushed, CoreError> {
         let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
         // A change stored before its answer was lost is done, whatever the space's status is now.
-        let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
         let known: HashMap<ChangeId, KnownOutcome> = self
             .store
             .known_changes(tenant, space, &ids)
@@ -1048,10 +1287,12 @@ impl<S: SyncStore> Server<S> {
             buckets: Vec::new(),
             rules: self.syncs_by_rules(&info),
             limited: Vec::new(),
+            group: 1,
         })
     }
 
-    /// The events of a push's accepted changes, each with its batch entry (refusals take entries too).
+    /// The events of a push's accepted changes, each with its batch entry (refusals take entries too); `entry`: the
+    /// batch entry of the push's first change, moved past its last.
     fn push_events(
         &self,
         session: &Session,
@@ -1059,17 +1300,17 @@ impl<S: SyncStore> Server<S> {
         stored: &[Envelope],
         verdicts: &[Verdict],
         records: &[teisync_storage::RecordUpsert],
+        entry: &mut u32,
     ) -> Result<Vec<teisync_storage::NewOutboxEvent>, CoreError> {
-        // Each accepted change with its batch entry (refusals take entries too).
-        let mut entry = 0u32;
+        // Each accepted change with its batch entry (refusals take entries too), counting on from `entry`.
         let mut emitted = Vec::new();
         for (e, v) in stored.iter().zip(verdicts) {
             match v {
                 Verdict::Accept(_) => {
-                    emitted.push((entry, e));
-                    entry += 1;
+                    emitted.push((*entry, e));
+                    *entry += 1;
                 }
-                Verdict::Refuse(..) => entry += 1,
+                Verdict::Refuse(..) => *entry += 1,
                 _ => {}
             }
         }
@@ -1141,7 +1382,7 @@ impl<S: SyncStore> Server<S> {
         // What goes into the database; `e`, in clear, is what devices are told.
         let mut verdict = [Verdict::Accept(None)];
         let one = std::slice::from_ref(&e);
-        let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched).await?;
+        let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched, &[]).await?;
         if let [Verdict::Refuse(kind, why) | Verdict::Later(kind, why)] = verdict {
             return Err(CoreError::Refused(kind, why));
         }
@@ -1185,7 +1426,7 @@ impl<S: SyncStore> Server<S> {
         let rules = self.syncs_by_rules(&info);
         let accepted = vec![(seq, self.for_devices(e))];
         let limited = Vec::new();
-        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head: out.head, buckets, rules, limited })))
+        Ok(Pass::Done(Box::new(Pushed { reply, space, accepted, head: out.head, buckets, rules, limited, group: 1 })))
     }
 
     /// Registers the device certificate `cert` (postcard bytes) for `account`. `token_device` is the device the
@@ -1239,6 +1480,15 @@ impl<S: SyncStore> Server<S> {
         let active = self.store.device_revoke(tenant, account, device, now, events).await?;
         // After the registry says removed: a refresh racing this one sees the removal and ends what it stored.
         let ended = self.store.session_end_device(tenant, account, device).await?;
+        // A session of the account bound to no device may be this device's: it ends too, and the account's other
+        // devices sign in again (#188). Only for a removed device (also when a retry finds it removed already): an
+        // unknown id ends nothing.
+        let removed = active
+            || ended > 0
+            || self.store.device(tenant, account, device).await?.is_some_and(|d| d.revoked_ms.is_some());
+        if removed {
+            self.store.session_end_account(tenant, account, true).await?;
+        }
         Ok(active || ended > 0)
     }
 
@@ -1369,7 +1619,8 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Decides each change in order; after the first change that must wait, the rest wait too. `existing`: the
-    /// records already there that changes create; an accepted change's creates join them.
+    /// records already there that changes create; an accepted change's creates join them. `last`: each device's
+    /// last stored device seq, and whether the session's device may skip past a gap once (after a restore).
     #[allow(clippy::too_many_arguments)]
     fn judge(
         &self,
@@ -1379,7 +1630,7 @@ impl<S: SyncStore> Server<S> {
         space: SpaceId,
         changes: &[Envelope],
         known: &HashMap<ChangeId, KnownOutcome>,
-        last: &mut HashMap<DeviceId, DeviceSeq>,
+        (last, mut skips): (&mut HashMap<DeviceId, DeviceSeq>, bool),
         existing: &mut HashSet<RecordKey>,
         policies: &Policies,
     ) -> Vec<Verdict> {
@@ -1394,10 +1645,13 @@ impl<S: SyncStore> Server<S> {
                 Verdict::Known(known_outcome(k))
             } else {
                 let prev = last.get(&device).copied().unwrap_or_default();
+                // Only the first change past the stored seq may skip.
+                let skip = skips && device == session.device && device_seq > prev;
+                skips &= !skip;
                 if device_seq <= prev {
                     // Answered long ago and its dedupe row was pruned: the device already has the outcome's effect.
                     Verdict::Known(PushOutcome::Duplicate(info.floor))
-                } else if device_seq != prev.next() {
+                } else if device_seq != prev.next() && !skip {
                     Verdict::Later(ErrorKind::Conflict, format!("device sequence gap: expected {}", prev.next().0))
                 } else if !within_drift(e.hlc(), now) {
                     Verdict::Later(ErrorKind::ClockAhead, "the device clock is ahead of the server's".into())
@@ -1410,6 +1664,13 @@ impl<S: SyncStore> Server<S> {
                             policies.min_rules, session.schema
                         ),
                     )
+                } else if let Envelope::Sealed(s) = e
+                    && crate::access::active(member)
+                    && let Some(why) = policies.stale(s.header.epoch)
+                {
+                    // Sealed under a key a removed member holds (an offline device that hadn't heard of the
+                    // removal, #188): refused for now, so the device seals it again under the new epoch's key.
+                    Verdict::Later(ErrorKind::Conflict, why)
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
                         Ok(ops) => {
@@ -1468,7 +1729,7 @@ impl<S: SyncStore> Server<S> {
     /// becomes a refusal (`too_large`), and so does a chunk of a series in `deleted` or deleted by an earlier
     /// change of the batch (`not_found`, design §9b). In a space with a size quota (`[limits]` for private spaces,
     /// the space's own `limits.bytes`, or its account's), the first change that doesn't fit and everything after it
-    /// wait (`quota`, retried): nothing is lost, and the device's order holds. A change that deletes series always
+    /// in its push wait (`quota`, retried; `pushes`: where each push after the first starts): nothing is lost, and the device's order holds. A change that deletes series always
     /// fits, since it frees space. A change that would take a collection past the space's or the account's record
     /// limit is refused for good (`quota`, `limit_reached`), and so is one that writes a record expired from Trash
     /// (`not_found`, design §6.5).
@@ -1482,11 +1743,17 @@ impl<S: SyncStore> Server<S> {
         series: &[SeriesIndex],
         mut deleted: HashSet<SeriesKey>,
         verdicts: &mut [Verdict],
+        pushes: &[usize],
     ) -> Result<(CommitBatch, Vec<PlanLimit>), CoreError> {
         let mut batch = CommitBatch::default();
         let mut limited = Vec::new();
         let mut full: Option<String> = None;
-        for (((sent, e), v), index) in changes.iter().zip(stored).zip(verdicts.iter_mut()).zip(series) {
+        for (i, (((sent, e), v), index)) in changes.iter().zip(stored).zip(verdicts.iter_mut()).zip(series).enumerate()
+        {
+            // A change that didn't fit holds back the rest of its own push; the next push's may fit.
+            if pushes.contains(&i) {
+                full = None;
+            }
             if let Some(why) = &full {
                 if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
@@ -1968,6 +2235,26 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[..16]);
     out
+}
+
+/// How long after a restore a device with no sequence in a space may start past a gap: as long as devices keep
+/// what they pushed (14 days, `teisync_store::ACKED_RETAIN_MS`). A marked sequence may skip once at any time.
+const RESTORE_GRACE_MS: u64 = 14 * 86_400_000;
+
+/// Whether the first of `device`'s changes the space hasn't seen leaves a gap after its last stored device seq. After
+/// a restore the database can expect a device seq the device no longer holds (pushed after the restore point, let go
+/// of since): then that change may skip ahead, once (design §6.5), which [`SpaceWrite::restored`] decides.
+fn gap_first(
+    device: DeviceId,
+    changes: &[Envelope],
+    known: &HashMap<ChangeId, KnownOutcome>,
+    last: &HashMap<DeviceId, DeviceSeq>,
+) -> bool {
+    let prev = last.get(&device).copied().unwrap_or_default();
+    changes
+        .iter()
+        .find(|e| !known.contains_key(&e.change_id()) && e.device() == device && e.device_seq() > prev)
+        .is_some_and(|e| e.device_seq() != prev.next())
 }
 
 /// The window key for one account's own list (a personal feed).

@@ -9,10 +9,10 @@ use teisync_foundation::{
     TenantId,
 };
 use teisync_storage::{
-    AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
-    BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
-    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
-    KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
+    AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
+    BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
+    CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
+    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
     PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
     SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
@@ -71,6 +71,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
         timed("device_seqs", self.0.device_seqs(devices)).await
     }
 
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
+        timed("restored", self.0.restored(device, since_ms)).await
+    }
+
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {
         timed("authors", self.0.authors(devices)).await
     }
@@ -126,6 +130,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
     async fn backend_epoch(&self) -> Result<BackendEpoch, StoreError> {
         // Cached after the first call: timing it would only blur the histogram.
         self.0.backend_epoch().await
+    }
+
+    async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
+        timed("new_epoch", self.0.new_epoch(now_ms)).await
     }
 
     async fn create_space_with(
@@ -256,6 +264,15 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
         timed("account_space_infos", self.0.account_space_infos(t, a)).await
+    }
+
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        timed("account_spaces_since", self.0.account_spaces_since(t, a, since)).await
     }
 
     async fn known_changes(&self, t: TenantId, s: SpaceId, ids: &[ChangeId]) -> Result<Vec<KnownChange>, StoreError> {
@@ -411,6 +428,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("session_end_device", self.0.session_end_device(t, a, d)).await
     }
 
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        timed("session_end_account", self.0.session_end_account(t, a, unbound_only)).await
+    }
+
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
         timed("api_key_create", self.0.api_key_create(k)).await
     }
@@ -557,6 +578,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
         timed("blob_purge", self.0.blob_purge(t, s, blob, released_before, events)).await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        timed("blob_claim", self.0.blob_claim(t, blob, a, gc_due_ms)).await
     }
 
     async fn blob_gc_schedule(&self, t: TenantId, blob: [u8; 16], due_ms: i64) -> Result<(), StoreError> {

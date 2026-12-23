@@ -72,6 +72,22 @@ groups:
         annotations:
           summary: "Bus deliveries are lost to lag: devices catch up from the log, slower"
 
+      # Valkey doesn't answer: writes and reads go on, but live updates between nodes wait for it (operations.md,
+      # "When Valkey is away").
+      - alert: TeisyncBusPublishFailing
+        expr: sum(rate(teisync_bus_publish_errors_total[5m])) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Publishes to the bus fail: devices on other nodes don't get changes live"
+
+      - alert: TeisyncRateLimitsPerNode
+        expr: sum(rate(teisync_rate_limit_fallback_total[5m])) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Cluster rate limits fall back to per-node buckets: Valkey is slow or away"
+
       # With retention on, a change log settles at about the history window's worth of writes; doubling in a week
       # past 1 GB means writes grew, or retention isn't keeping up (see TeisyncRetentionFailing).
       - alert: TeisyncChangeLogGrowing

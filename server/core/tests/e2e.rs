@@ -1505,7 +1505,7 @@ async fn records_name_their_authors_across_devices_and_accounts() {
     w.devs[0].store.write(space, |x| x.set("note", note, "body", "forged")).unwrap();
     let forged: Vec<Envelope> = w.devs[0].store.pending(space, 10).unwrap().into_iter().map(Envelope::Plain).collect();
     for device in [phone, server_device(w.tenant)] {
-        let hello = Outgoing::Hello { device, schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device, schema: 1, cursors: vec![], account: None };
         let (session, _) = w.server.hello(w.tenant, bob, &hello).await.unwrap();
         let mut changes = forged.clone();
         if device != phone {
@@ -1532,7 +1532,7 @@ async fn push_as(
     space: SpaceId,
     changes: Vec<teisync_merge::ChangeSet>,
 ) -> PushOutcome {
-    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![], account: None };
     let (session, _) = w.server.hello(w.tenant, account, &hello).await.unwrap();
     let pushed = w.server.push(&session, space, changes.into_iter().map(Envelope::Plain).collect()).await.unwrap();
     let Incoming::PushResult { results, .. } = pushed.reply else { panic!("{:?}", pushed.reply) };

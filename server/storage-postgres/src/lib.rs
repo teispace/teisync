@@ -19,22 +19,22 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
-    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest, session_owner,
-    sql_u64,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest,
+    session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
-    BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
-    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
-    KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
-    NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry,
+    AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
+    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -81,7 +81,19 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_space_authors.sql"),
     include_str!("migrations/0038_blob_retention.sql"),
     include_str!("migrations/0039_record_search.sql"),
+    include_str!("migrations/0040_blob_uploaders.sql"),
+    include_str!("migrations/0041_account_feed.sql"),
+    include_str!("migrations/0043_restore_marks.sql"),
 ];
+
+/// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
+/// (design §6.3). `clock_timestamp()`, not the transaction's start, so a long transaction's rows aren't older than
+/// they look.
+macro_rules! now_ms {
+    () => {
+        "(extract(epoch from clock_timestamp()) * 1000)::bigint"
+    };
+}
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
 const MIGRATE_LOCK: i64 = 0x0074_6569_7379_6e63;
@@ -286,6 +298,40 @@ async fn gc_schedule<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16], due_m
     Ok(())
 }
 
+/// Binds `blob` to `a` unless an account is bound to it already, locking the binding to the end of the transaction
+/// (a binding another transaction is making or dropping is waited for); returns the account bound to it.
+async fn blob_bind<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    blob: [u8; 16],
+    a: AccountId,
+) -> Result<AccountId, StoreError> {
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO blob_uploaders (tenant_id, blob_id, account_id) VALUES ($1, $2, $3)
+             ON CONFLICT (tenant_id, blob_id) DO UPDATE SET account_id = blob_uploaders.account_id
+             RETURNING account_id",
+        )
+        .await
+        .pg()?;
+    let row = c.query_one(&stmt, &[&&t.as_bytes()[..], &&blob[..], &&a.as_bytes()[..]]).await.pg()?;
+    row.id(0, AccountId::from_slice, "account id")
+}
+
+/// Whether some space holds `blob` (a hold, released or not), as committed when the statement starts.
+async fn blob_held<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16]) -> Result<bool, StoreError> {
+    let stmt =
+        c.prepare_cached("SELECT EXISTS (SELECT 1 FROM blobs WHERE tenant_id = $1 AND blob_id = $2)").await.pg()?;
+    get(&c.query_one(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?, 0)
+}
+
+/// Forgets the account `blob` is bound to.
+async fn blob_unbind<C: GenericClient>(c: &C, t: TenantId, blob: [u8; 16]) -> Result<(), StoreError> {
+    let stmt = c.prepare_cached("DELETE FROM blob_uploaders WHERE tenant_id = $1 AND blob_id = $2").await.pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?;
+    Ok(())
+}
+
 /// The stored outcomes of `ids`, unknown ones left out.
 async fn known_changes<C: GenericClient>(
     c: &C,
@@ -361,8 +407,19 @@ async fn set_parent<C: GenericClient>(c: &C, t: TenantId, s: SpaceId, update: Pa
         }
         ParentUpdate::Detach => None,
     };
+    // The members of the parent it leaves lose it (the account feed lists it for them).
+    let depart = concat!(
+        "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+         SELECT DISTINCT m.tenant_id, m.account_id, c.space_id, ",
+        now_ms!(),
+        " FROM spaces c JOIN members m ON m.tenant_id = c.tenant_id AND m.space_id = c.parent
+         WHERE c.tenant_id = $1 AND c.space_id = $2
+         ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+    );
+    c.execute(depart, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
     let parent = parent.as_ref().map(|p| &p.as_bytes()[..]);
-    let sql = "UPDATE spaces SET parent = $3 WHERE tenant_id = $1 AND space_id = $2";
+    let sql =
+        concat!("UPDATE spaces SET parent = $3, changed_ms = ", now_ms!(), " WHERE tenant_id = $1 AND space_id = $2");
     c.execute(sql, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &parent]).await.pg()?;
     Ok(())
 }
@@ -585,10 +642,15 @@ async fn upsert_members<C: GenericClient>(
     let states: Vec<i16> = last.values().map(|m| m.state.code()).collect();
     let stmt = c
         .prepare_cached(
-            "INSERT INTO members (tenant_id, space_id, account_id, role, state)
-             SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::integer[], $5::smallint[])
-             ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
-               expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END",
+            concat!(
+                "INSERT INTO members (tenant_id, space_id, account_id, role, state, changed_ms)
+                 SELECT $1, $2, a, r, st, ",
+                now_ms!(),
+                " FROM UNNEST($3::bytea[], $4::integer[], $5::smallint[]) AS u (a, r, st)
+                 ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
+                   expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END,
+                   changed_ms = excluded.changed_ms"
+            ),
         )
         .await
         .pg()?;
@@ -710,6 +772,25 @@ async fn upsert_bucket_rows<C: GenericClient>(
     Ok(())
 }
 
+/// Marks every stored device sequence as restored and notes when (design §6.5).
+async fn mark_restored(tx: &deadpool_postgres::Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE device_seqs SET restored = true", &[]).await.pg()?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('restored_ms', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        &[&&now_ms.to_be_bytes()[..]],
+    )
+    .await
+    .pg()?;
+    Ok(())
+}
+
+/// The wall clock, for a restore `migrate` finds.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 impl SyncStore for PgStore {
     type Write<'a> = PgWrite;
 
@@ -727,6 +808,21 @@ impl SyncStore for PgStore {
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(usize::try_from(done).unwrap_or(usize::MAX)) {
             tx.batch_execute(sql).await.pg()?;
             tx.execute("INSERT INTO teisync_migrations (version) VALUES ($1)", &[&(i as i32 + 1)]).await.pg()?;
+        }
+        // No epoch in a database that holds device sequences: its `backend_epoch` row was deleted after a restore
+        // (design §6.5).
+        let restored: bool = get(
+            &tx.query_one(
+                "SELECT NOT EXISTS (SELECT 1 FROM meta WHERE key = 'backend_epoch') \
+                 AND EXISTS (SELECT 1 FROM device_seqs)",
+                &[],
+            )
+            .await
+            .pg()?,
+            0,
+        )?;
+        if restored {
+            mark_restored(&tx, wall_ms()).await?;
         }
         let fresh = uuid::Uuid::new_v4();
         let fresh = &fresh.as_bytes()[..];
@@ -759,6 +855,21 @@ impl SyncStore for PgStore {
         Ok(epoch)
     }
 
+    async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.pg()?;
+        let fresh = *uuid::Uuid::new_v4().as_bytes();
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('backend_epoch', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            &[&&fresh[..]],
+        )
+        .await
+        .pg()?;
+        mark_restored(&tx, now_ms).await?;
+        tx.commit().await.pg()?;
+        Ok(BackendEpoch(fresh))
+    }
+
     async fn create_space_with(
         &self,
         t: TenantId,
@@ -776,8 +887,13 @@ impl SyncStore for PgStore {
             };
             let stmt = tx
                 .prepare_cached(
-                    "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
-                     VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7, $8) ON CONFLICT DO NOTHING",
+                    concat!(
+                        "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id,
+                           changed_ms)
+                         VALUES ($1, $2, $3, $4, $5, $6, 0, 1, $7, $8, ",
+                        now_ms!(),
+                        ") ON CONFLICT DO NOTHING"
+                    ),
                 )
                 .await
                 .pg()?;
@@ -876,7 +992,7 @@ impl SyncStore for PgStore {
             }
             if let Some(status) = u.status {
                 tx.execute(
-                    "UPDATE spaces SET status = $3 WHERE tenant_id = $1 AND space_id = $2",
+                    concat!("UPDATE spaces SET status = $3, changed_ms = ", now_ms!(), " WHERE tenant_id = $1 AND space_id = $2"),
                     &[&&t.as_bytes()[..], &&s.as_bytes()[..], &status.code()],
                 )
                 .await
@@ -1092,6 +1208,36 @@ impl SyncStore for PgStore {
         Ok(get::<i64>(&row, 0)? as u64)
     }
 
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since_ms: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        let client = self.client().await?;
+        let now: i64 = client.query_one(concat!("SELECT ", now_ms!()), &[]).await.pg()?.get(0);
+        let Some(since) = since_ms else { return Ok(AccountFeed { changed: Vec::new(), now_ms: Some(now) }) };
+        let stmt = client
+            .prepare_cached(
+                "SELECT m.space_id FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                 WHERE m.tenant_id = $1 AND m.account_id = $2 AND (m.changed_ms >= $3 OR s.changed_ms >= $3)
+                 UNION
+                 SELECT c.space_id FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
+                 WHERE m.tenant_id = $1 AND m.account_id = $2 AND (m.changed_ms >= $3 OR c.changed_ms >= $3)
+                 UNION
+                 SELECT space_id FROM space_departures WHERE tenant_id = $1 AND account_id = $2 AND at_ms >= $3
+                 ORDER BY 1",
+            )
+            .await
+            .pg()?;
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &&a.as_bytes()[..], &since]).await.pg()?;
+        let changed = rows
+            .iter()
+            .map(|r| Columns::id(r, 0, SpaceId::from_slice, "space id"))
+            .collect::<Result<_, StoreError>>()?;
+        Ok(AccountFeed { changed, now_ms: Some(now) })
+    }
+
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
         const OWN: &str =
             "SELECT s.space_id, s.kind, s.mode, s.status, s.parent, s.seq, s.floor, s.created, s.bytes, s.account_id,
@@ -1171,6 +1317,12 @@ impl SyncStore for PgStore {
         retried("blob_attach", || async {
             let mut client = self.client().await?;
             let tx = client.transaction().await.pg()?;
+            // A file no space holds goes only to the account its upload is bound to (`blob_claim`). Binding first
+            // waits for a racing attach or claim; the holds are then read as it left them.
+            let owner = blob_bind(&tx, t, blob, a).await?;
+            if owner != a && !blob_held(&tx, t, blob).await? {
+                return Err(StoreError::BlobTaken);
+            }
             // Inserted, or a released hold taken again: one row back. Already held: none.
             let stmt = tx
                 .prepare_cached(
@@ -1196,8 +1348,35 @@ impl SyncStore for PgStore {
                 let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&tx, t, s, &events, |_| head).await?;
             }
+            // A space holds it now: the upload's binding has done its work.
+            blob_unbind(&tx, t, blob).await?;
             tx.commit().await.pg()?;
             Ok(added)
+        })
+        .await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        retried("blob_claim", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // Binding first waits for a racing attach; the holds are then read as it left them.
+            let owner = blob_bind(&tx, t, blob, a).await?;
+            let owner = if blob_held(&tx, t, blob).await? {
+                blob_unbind(&tx, t, blob).await?;
+                None
+            } else {
+                Some(owner)
+            };
+            gc_schedule(&tx, t, blob, gc_due_ms).await?;
+            tx.commit().await.pg()?;
+            Ok(owner)
         })
         .await
     }
@@ -1354,12 +1533,23 @@ impl SyncStore for PgStore {
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
         retried("blob_gc_done", || async {
-            let client = self.client().await?;
-            let stmt = client
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let stmt = tx
                 .prepare_cached("DELETE FROM blob_gc WHERE tenant_id = $1 AND blob_id = $2 AND due_ms <= $3")
                 .await
                 .pg()?;
-            client.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &leased_until_ms]).await.pg()?;
+            tx.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..], &leased_until_ms]).await.pg()?;
+            // Unless a new upload moved the schedule, the upload's binding goes with it.
+            let stmt = tx
+                .prepare_cached(
+                    "DELETE FROM blob_uploaders WHERE tenant_id = $1 AND blob_id = $2
+                     AND NOT EXISTS (SELECT 1 FROM blob_gc WHERE tenant_id = $1 AND blob_id = $2)",
+                )
+                .await
+                .pg()?;
+            tx.execute(&stmt, &[&&t.as_bytes()[..], &&blob[..]]).await.pg()?;
+            tx.commit().await.pg()?;
             Ok(())
         })
         .await
@@ -1713,6 +1903,7 @@ impl SyncStore for PgStore {
                     let expires: i64 = row.get(0);
                     let (account, device) = session_owner(&account, device.as_deref())?;
                     return Ok(SessionRotation::Repeated {
+                        family: session_family(&family)?,
                         account,
                         device,
                         expires_at_ms: u64::try_from(expires).unwrap_or(0),
@@ -1734,7 +1925,21 @@ impl SyncStore for PgStore {
             .pg()?;
             tx.commit().await.pg()?;
             let (account, device) = session_owner(&account, device.as_deref())?;
-            Ok(SessionRotation::Rotated { account, device })
+            Ok(SessionRotation::Rotated { account, device, family: session_family(&family)? })
+        })
+        .await
+    }
+
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        retried("session_end_account", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = $1 AND account_id = $2 AND (NOT $3 OR device_id IS NULL)",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &unbound_only],
+                )
+                .await
+                .pg()
         })
         .await
     }
@@ -2918,6 +3123,10 @@ impl SyncStore for PgStore {
             set_parent(&tx, t, s, batch.parent).await?;
             upsert_members(&tx, t, s, &batch.members).await?;
             insert_events(&tx, t, s, &batch.outbox, |_| space_head).await?;
+            // The account feed lists the space again, so a member offline meanwhile learns of the new key events.
+            let moved =
+                concat!("UPDATE spaces SET changed_ms = ", now_ms!(), " WHERE tenant_id = $1 AND space_id = $2");
+            tx.execute(moved, &[&&t.as_bytes()[..], &&s.as_bytes()[..]]).await.pg()?;
             tx.commit().await.pg()?;
             Ok(KeyAppend::Appended(seqs))
         })
@@ -3082,6 +3291,14 @@ impl SyncStore for PgStore {
             n += tx
                 .execute(
                     "UPDATE space_authors SET account_id = $3 WHERE tenant_id = $1 AND account_id = $2",
+                    &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&AccountId::nil().as_bytes()[..]],
+                )
+                .await
+                .pg()?;
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            n += tx
+                .execute(
+                    "UPDATE blob_uploaders SET account_id = $3 WHERE tenant_id = $1 AND account_id = $2",
                     &[&&t.as_bytes()[..], &&a.as_bytes()[..], &&AccountId::nil().as_bytes()[..]],
                 )
                 .await
@@ -3723,10 +3940,29 @@ impl SyncStore for PgStore {
                 .iter()
                 .map(|r| <[u8; 16]>::try_from(get::<&[u8]>(r, 0)?).map_err(|_| corrupt("blob id")))
                 .collect::<Result<Vec<_>, _>>()?;
+            // Everyone who could reach the space or its children through it loses them (the account feed lists them).
+            let old =
+                concat!("DELETE FROM space_departures WHERE tenant_id = $1 AND at_ms < ", now_ms!(), " - 691200000");
+            tx.execute(old, &[&&t.as_bytes()[..]]).await.pg()?;
+            let depart = concat!(
+                "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+                 SELECT DISTINCT m.tenant_id, m.account_id, x.space_id, ",
+                now_ms!(),
+                " FROM spaces x JOIN members m
+                   ON m.tenant_id = x.tenant_id AND (m.space_id = x.space_id OR m.space_id = x.parent)
+                 WHERE x.tenant_id = $1 AND (x.space_id = $2 OR x.parent = $2)
+                 ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+            );
+            tx.execute(depart, &key).await.pg()?;
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
             }
-            tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = $1 AND parent = $2", &key).await.pg()?;
+            let detach = concat!(
+                "UPDATE spaces SET parent = NULL, changed_ms = ",
+                now_ms!(),
+                " WHERE tenant_id = $1 AND parent = $2"
+            );
+            tx.execute(detach, &key).await.pg()?;
             // Last: the children's rows above are locked before the account's.
             if let Some((a, held)) = billed {
                 let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
@@ -4812,10 +5048,11 @@ impl PgWrite {
         let kv = plan_kv(batch, &plan.seqs, read_kv(c, t, s, &keys).await?, &stale);
         // The head moves first, under the row lock this write already holds.
         let stmt = c
-            .prepare_cached(
-                "UPDATE spaces SET seq = seq + $3, bytes = GREATEST(bytes + $4, 0) WHERE tenant_id = $1 AND space_id = $2
-                 RETURNING seq",
-            )
+            .prepare_cached(concat!(
+                "UPDATE spaces SET seq = seq + $3, bytes = GREATEST(bytes + $4, 0), changed_ms = ",
+                now_ms!(),
+                " WHERE tenant_id = $1 AND space_id = $2 RETURNING seq"
+            ))
             .await
             .pg()?;
         let added = (batch.change_bytes() as i64).saturating_sub(i64::try_from(kv.freed).unwrap_or(i64::MAX));
@@ -4884,7 +5121,8 @@ impl PgWrite {
                 .prepare_cached(
                     "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq)
                      SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[])
-                     ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+                     ON CONFLICT (tenant_id, space_id, device_id)
+                     DO UPDATE SET last_seq = excluded.last_seq, restored = false",
                 )
                 .await
                 .pg()?;
@@ -5122,6 +5360,25 @@ impl SpaceWrite for PgWrite {
         rows.iter()
             .map(|r| Ok((r.id(0, DeviceId::from_slice, "device id")?, DeviceSeq(get::<i64>(r, 1)? as u64))))
             .collect()
+    }
+
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let stmt = c
+            .prepare_cached(
+                "SELECT (SELECT restored FROM device_seqs WHERE tenant_id = $1 AND space_id = $2 AND device_id = $3),
+                        (SELECT value FROM meta WHERE key = 'restored_ms')",
+            )
+            .await
+            .pg()?;
+        let row = c.query_one(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &&device.as_bytes()[..]]).await.pg()?;
+        Ok(match get::<Option<bool>>(&row, 0)? {
+            Some(mark) => mark,
+            None => get::<Option<&[u8]>>(&row, 1)?
+                .and_then(|v| <[u8; 8]>::try_from(v).ok())
+                .is_some_and(|v| i64::from_be_bytes(v) >= since_ms),
+        })
     }
 
     async fn authors(&mut self, devices: &[DeviceId]) -> Result<Vec<SpaceAuthor>, StoreError> {

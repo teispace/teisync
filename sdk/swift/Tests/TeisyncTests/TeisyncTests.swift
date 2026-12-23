@@ -512,6 +512,11 @@ final class TeisyncTests: XCTestCase {
         let personal = try await client.personalSpace(tenant: tenant, account: account)
         XCTAssertEqual(personal.count, 16)
         XCTAssertNotEqual(personal, account)
+        let other = try await client.accountID(tenant: tenant, issuer: "https://auth.test", subject: "user-2")
+        let dm = try await client.directSpace(tenant: tenant, kind: "dm", account, other)
+        XCTAssertEqual(dm.count, 16)
+        let reversed = try await client.directSpace(tenant: tenant, kind: "dm", other, account)
+        XCTAssertEqual(dm, reversed)
         let settings = try await client.recordID(space: space, collection: "note", key: Data("settings".utf8))
         XCTAssertEqual(settings.count, 16)
         client.close()
@@ -788,6 +793,14 @@ final class TeisyncTests: XCTestCase {
         try await client.dismissLeftSpaces([space])
         do {
             try await client.dismissLeftSpaces([Data([1, 2, 3])])
+            XCTFail("a space id has 16 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Waking a space is a request to pull it, offline too.
+        try await client.wakeSpace(space)
+        do {
+            try await client.wakeSpace(Data([1, 2, 3]))
             XCTFail("a space id has 16 bytes")
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)

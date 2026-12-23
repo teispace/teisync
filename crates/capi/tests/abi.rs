@@ -265,6 +265,12 @@ fn write_then_read_locally() {
     );
     assert_eq!(no_fts.unwrap_err().code(), ErrorCode::Invalid);
 
+    // Waking a space that sleeps (an archived one) asks for it to be pulled; a malformed id is refused.
+    let _: pb::WakeSpaceReply =
+        e.call(Method::WakeSpace, &pb::WakeSpaceRequest { space: space.as_bytes().to_vec() }).unwrap();
+    let bad = e.call::<pb::WakeSpaceReply>(Method::WakeSpace, &pb::WakeSpaceRequest { space: vec![1, 2, 3] });
+    assert_eq!(bad.unwrap_err().code(), ErrorCode::Invalid);
+
     let del = pb::WriteRequest {
         space: space.as_bytes().to_vec(),
         ops: vec![w(write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: id.clone() }))],
@@ -454,7 +460,7 @@ fn windows_kv_entries_and_intents_locally() {
 
 #[test]
 fn derived_ids_match_the_engines() {
-    use teisync_client_proto::pb::derive_id_request::{AccountOf, Kind, PersonalSpaceOf, RecordOf};
+    use teisync_client_proto::pb::derive_id_request::{AccountOf, DirectSpaceOf, Kind, PersonalSpaceOf, RecordOf};
     use teisync_foundation::{AccountId, CollectionId, RecordId};
     let e = Engine::local();
     let derive = |kind| e.call::<pb::DeriveIdReply>(Method::DeriveId, &pb::DeriveIdRequest { kind: Some(kind) });
@@ -471,6 +477,19 @@ fn derived_ids_match_the_engines() {
         account: account.as_bytes().to_vec(),
     }));
     assert_eq!(got.unwrap().id, SpaceId::personal(tenant, account).as_bytes());
+    let other = AccountId::derived(tenant, "https://auth.test", "user-2");
+    let direct = |a: AccountId, b: AccountId| {
+        derive(Kind::DirectSpace(DirectSpaceOf {
+            tenant: tenant.as_bytes().to_vec(),
+            kind: "dm".into(),
+            a: a.as_bytes().to_vec(),
+            b: b.as_bytes().to_vec(),
+        }))
+        .unwrap()
+        .id
+    };
+    assert_eq!(direct(account, other), SpaceId::direct(tenant, "dm", account, other).as_bytes());
+    assert_eq!(direct(other, account), direct(account, other));
     let space = SpaceId::new_v7(1);
     let got = derive(Kind::Record(RecordOf {
         space: space.as_bytes().to_vec(),

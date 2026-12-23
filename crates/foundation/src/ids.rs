@@ -137,6 +137,17 @@ impl SpaceId {
     pub fn personal(tenant: TenantId, account: AccountId) -> Self {
         Self(derive16(&[b"teisync/v1/personal", tenant.as_bytes(), account.as_bytes()]))
     }
+
+    /// The one space of `kind` that two accounts share (a direct-message thread, a shared ride): the first 16 bytes
+    /// of `SHA-256("teisync/v1/direct" ‖ tenant ‖ kind ‖ 0 ‖ min(a, b) ‖ max(a, b))`. Either side gets the same id
+    /// without asking the server, so two devices that open the thread at once meet in one space. The order of
+    /// `a` and `b` doesn't matter.
+    ///
+    /// **Frozen**, like [`SpaceId::personal`].
+    pub fn direct(tenant: TenantId, kind: &str, a: AccountId, b: AccountId) -> Self {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        Self(derive16(&[b"teisync/v1/direct", tenant.as_bytes(), kind.as_bytes(), &[0], lo.as_bytes(), hi.as_bytes()]))
+    }
 }
 id16!(
     /// One install of an app (random).
@@ -204,5 +215,19 @@ mod tests {
         assert_ne!(SpaceId::personal(TenantId::from_bytes([8; 16]), a), SpaceId::personal(t, a));
     }
 
+    #[test]
+    fn direct_spaces_are_frozen_and_symmetric() {
+        let t = TenantId::from_bytes([7; 16]);
+        let (a, b) = (AccountId::from_bytes([1; 16]), AccountId::from_bytes([2; 16]));
+        let dm = SpaceId::direct(t, "dm", a, b);
+        assert_eq!(dm, SpaceId::direct(t, "dm", b, a));
+        assert_eq!(dm.to_string(), DIRECT);
+        assert_ne!(SpaceId::direct(t, "ride", a, b), dm);
+        assert_ne!(SpaceId::direct(TenantId::from_bytes([8; 16]), "dm", a, b), dm);
+        // The separator keeps a kind's last byte from passing for an account's first.
+        assert_ne!(SpaceId::direct(t, "d", a, b), SpaceId::direct(t, "dm", a, b));
+    }
+
+    const DIRECT: &str = "4e04e1fc-f0c8-ae2e-60a9-f256af2bede3";
     const PERSONAL: &str = "cf85faa9-4198-5136-f97f-5e99290a7e5b";
 }
