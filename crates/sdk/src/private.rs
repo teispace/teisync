@@ -776,22 +776,29 @@ impl Keys {
         self.resume_starts().await
     }
 
-    /// After a server restore (design §6.5): this account's membership entries the server lost go again as they
-    /// were, with the keys of the epochs they start. Another entry that got their place first ends that (the keyring
-    /// sees it arrive); one refused for good lets them go. Then this device's certificate, once a space is back in
-    /// step.
+    /// After a server restore (design §6.5): the membership entries this device verified that the server lacks go
+    /// back to it, in order, whoever signed them. Another member's device may post them first (409: they arrive here
+    /// on the sync connection); a refusal changes nothing (the space stays sealed until the server has them). Once a
+    /// space is back in step, the epoch keys this account was given for the epochs the server lacked go back, and so
+    /// does this device's certificate.
     async fn resync_posts(&self) -> Result<(), Error> {
-        for space in self.ring.resync_spaces() {
-            let Some(events) = self.ring.resync_events(space).map_err(Error::Keys)? else { continue };
+        for space in self.ring.relay_spaces() {
+            let Some(events) = self.ring.relay_events(space).map_err(Error::Keys)? else { continue };
             match self.post(space, events).await {
-                Ok(()) | Err(Error::Server { status: 409, .. }) => {}
-                // Refused for good (not a member there any more, say); a rate limit or a stale token comes again.
-                Err(Error::Server { status: 400 | 403 | 404 | 410 | 413 | 422, .. }) => {
-                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                    self.ring.resync_refused(&mut store, space)?;
-                }
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409 | 410 | 413 | 422, .. }) => {}
                 Err(e) => return Err(e),
             }
+        }
+        for space in self.ring.wrap_spaces() {
+            // One at a time: one the server refuses (its account left meanwhile, say) doesn't hold back the rest.
+            for event in self.ring.wrap_events(space) {
+                match self.post(space, vec![event]).await {
+                    Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409 | 410 | 413 | 422, .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.wraps_done(&mut store, space)?;
         }
         for space in self.ring.recert_spaces() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;

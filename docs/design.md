@@ -804,20 +804,30 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
     #184 part 2) re-applies. Private spaces' key logs below.
     The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
-  - **Private spaces' key logs** (#184 part 2b, `crate::resync` in `teisync-client`): on the new epoch each private
-    space's key log is read again from 0, every membership entry the device holds compared with the server's (the
-    common start, and the first index where the server has another entry: a fork). Once the read reaches the
-    server's head the device's log goes back to the common start; the run of this account's own entries right after
-    it is posted again exactly as it was (signed and chained, checked by the server as the first time), with the key
-    of each epoch it starts wrapped to every member again (sealed for a parent's members under a parent) and the
-    space's keys for accounts it added with history; then the device's certificate. Each entry leaves the queue when
-    the server relays it back. On a fork, or for own entries after another account's lost one, they are let go of,
-    the keys of epochs the server lacks are dropped, and removals among them are made again as new entries (with a new
-    epoch), so an account removed after the restore point stays out. Nothing is sealed in the space until it
-    settles; and a whole handshake list that leaves out a space still reading its key log doesn't drop it, as the
-    account's membership may be on its way back. Limits: an account with no device left, entries after another's
-    lost entry that nobody posts again, wraps of epochs whose rotator doesn't come back, and the account box (outside
-    the key log).
+  - **Private spaces' key logs** (#184 part 2b, `crate::resync` in `teisync-client`). Only the server says it was
+    restored, so a restore changes nothing a device verified:
+    - **Pinned:** a device never drops a membership entry or an epoch key it verified, and never seals below the
+      newest epoch it holds a key of. On a new backend epoch it reads each private space's key log again from 0,
+      comparing every membership entry with its own, and seals nothing there until the server's log extends its
+      own again.
+    - **Healed by relay:** when the server has the start of the device's log and not the rest, every member's
+      device posts back the entries it holds past the server's, in order, whoever signed them (the server takes a
+      `Member` entry another account signed from an active member, checked against its signer's account and card,
+      with the signature, chain and rights checked by the log, at its next index only), then the epoch keys wrapped
+      to it for the epochs the server lacked (the server takes another account's wrap only from its recipient), and
+      its own certificate. Sealing resumes once the server has every entry.
+    - **A fork fails closed:** when the server has another entry at an index the device has, the device keeps its log
+      and seals nothing in the space until the server's branch has every account it saw removed (or leave) after the
+      fork out of the space (or added again on the branch) and an epoch newer than any key it holds. Any admin's
+      device removes them again on the branch; then devices take the branch as their log (their keys stay) and read
+      it again for the new epoch's key. Data sealed on the branch under an epoch number the device holds another key
+      for doesn't open there.
+    - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
+      the removals they saw, with a new epoch. A whole handshake list that leaves out a space still reading its key
+      log doesn't drop it (the account's membership may be on its way back); a refused key pull ends that.
+    - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, a member's
+      key for a lost epoch when none of its devices comes back (an admin or the rotator can wrap it again), and the
+      account box (outside the key log).
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2638,7 +2648,7 @@ lines each.
 | Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
 | Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
 | New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
-| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap (§6.5) |
+| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap; private spaces' key logs are pinned on devices and healed by relay, and a fork fails closed (§6.5) |
 | Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |

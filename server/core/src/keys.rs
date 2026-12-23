@@ -783,10 +783,28 @@ impl<S: SyncStore> Server<S> {
             }
             match p {
                 KeyPayload::Member(e) => {
-                    if e.author() != identity {
+                    // An entry another account signed is relayed by a member that verified it (design §6.5): after a
+                    // restore lost it, the space's devices post back the entries they hold. It is checked as it was
+                    // the first time, against its signer's account and card; the log checks signature, chain and
+                    // rights, and takes it only at its next index.
+                    let relayed = e.author() != identity;
+                    if relayed && !me.is_some_and(|m| m.state == MemberState::Active) {
                         return Err(refused(ErrorKind::Forbidden, "a membership entry signed by another account"));
                     }
-                    if log.is_empty() && me.is_none_or(|m| m.role != ROLE_ADMIN) {
+                    let (signer, signer_card) = if relayed {
+                        let a = self.account_of(tenant, &mut accounts, e.author().0).await?;
+                        let c = self.store.account_card(tenant, a).await?.ok_or_else(|| {
+                            refused(ErrorKind::Forbidden, "the entry's signer has no card on this server")
+                        })?;
+                        let c = AccountCard::from_bytes(&c)
+                            .map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "card".into()))?;
+                        (a, c)
+                    } else {
+                        (account, card.clone())
+                    };
+                    let card = &signer_card;
+                    let identity = e.author();
+                    if log.is_empty() && (relayed || me.is_none_or(|m| m.role != ROLE_ADMIN)) {
                         return Err(refused(ErrorKind::Forbidden, "only the space's admin starts its log"));
                     }
                     // A member moves only to the box key its account published with an account box.
@@ -801,7 +819,7 @@ impl<S: SyncStore> Server<S> {
                         if *boxk != card.boxk() {
                             return Err(refused(ErrorKind::Forbidden, "a box key the account didn't publish"));
                         }
-                        let changes = self.store.identity_changes(tenant, account).await?;
+                        let changes = self.store.identity_changes(tenant, signer).await?;
                         let taken = |l: &teisync_crypto::identity::IdentityLink| {
                             changes.iter().any(|c| c.old == l.old().0 && c.new == l.new_identity().0)
                         };
@@ -818,7 +836,7 @@ impl<S: SyncStore> Server<S> {
                     }
                     match (e.action(), log.parent()) {
                         (Action::Attach { parent, parent_epoch }, _) => {
-                            self.check_parent(tenant, *parent, account).await?;
+                            self.check_parent(tenant, *parent, signer).await?;
                             self.check_under(tenant, *parent, *parent_epoch, &identity).await?;
                         }
                         (Action::Follow { parent_epoch, .. }, Some(parent)) => {
@@ -898,16 +916,25 @@ impl<S: SyncStore> Server<S> {
                 }
                 KeyPayload::Device(cert) => {
                     cert.verify().map_err(|_| invalid("device certificate: the signature doesn't verify"))?;
-                    if cert.account != identity {
+                    // Another account's certificate only as relayed by an active member (design §6.5), for an account
+                    // the log names: after a restore lost it, members post back the certificates they verified.
+                    let relayed = cert.account != identity
+                        && me.is_some_and(|m| m.state == MemberState::Active)
+                        && (log.member(&cert.account).is_some() || log.invitation(&cert.account).is_some());
+                    if cert.account != identity && !relayed {
                         return Err(refused(ErrorKind::Forbidden, "a device certificate of another account"));
                     }
                     ev.kind = KeyEventKind::Device;
                 }
                 KeyPayload::Epoch(w) => {
                     w.verify().map_err(|_| invalid("wrapped key: the signature doesn't verify"))?;
-                    if w.author() != identity {
+                    // Another account's wrap only as relayed by its recipient, an active member (design §6.5): after
+                    // a restore lost it, each member posts back the keys it was given.
+                    let to_me = w.to() == identity && me.is_some_and(|m| m.state == MemberState::Active);
+                    if w.author() != identity && !to_me {
                         return Err(refused(ErrorKind::Forbidden, "a key wrapped by another account"));
                     }
+                    let identity = w.author();
                     let recipient = log.member(&w.to()).or_else(|| log.invitation(&w.to()));
                     if w.space() != space || w.epoch() > log.epoch() || recipient.is_none() {
                         return Err(invalid("a wrapped key for another space, a future epoch or a non-member"));

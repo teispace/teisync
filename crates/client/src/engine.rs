@@ -432,6 +432,15 @@ impl SyncEngine {
             if self.keyring.receive(store, space, seq, payload)? {
                 self.keys_changed(store, out)?;
             }
+            // The device took a restored server's branch of the log: it reads it again for its keys.
+            if !self.key_pulls.contains(&space)
+                && self.keyring.resyncing().contains(&space)
+                && self.keyring.key_cursor(space) == Some(Seq::ZERO)
+            {
+                self.key_gate.insert(space);
+                self.pull_keys(space, Seq::ZERO, Seq::ZERO, out);
+                return Ok(());
+            }
         }
         // An empty event ends a pull's answer.
         if payload.is_empty() && self.key_pulls.remove(&space) {

@@ -1192,12 +1192,16 @@ impl Sim {
                 self.post_keys(i, s, &[e])?;
             }
             // After a restore, as the SDK's key task does: this account's lost entries again, then the certificate.
-            for s in self.devs[i].ring.resync_spaces() {
-                let Some(events) = self.devs[i].ring.resync_events(s).map_err(err("resync events"))? else { continue };
-                if self.post_keys_answered(i, s, &events)? {
-                    let d = &mut self.devs[i];
-                    d.ring.resync_refused(&mut d.store, s).map_err(err("resync refused"))?;
+            for s in self.devs[i].ring.relay_spaces() {
+                let Some(events) = self.devs[i].ring.relay_events(s).map_err(err("relay events"))? else { continue };
+                self.post_keys(i, s, &events)?;
+            }
+            for s in self.devs[i].ring.wrap_spaces() {
+                for event in self.devs[i].ring.wrap_events(s) {
+                    self.post_keys(i, s, &[event])?;
                 }
+                let d = &mut self.devs[i];
+                d.ring.wraps_done(&mut d.store, s).map_err(err("wraps done"))?;
             }
             for s in self.devs[i].ring.recert_spaces() {
                 let e = self.devs[i].ring.device_event(self.now()).map_err(err("device event"))?;
@@ -1886,14 +1890,29 @@ impl Sim {
             };
             out.push(format!(
                 "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, settling {} \
-                 (reading {}, posting {}), {board}, {orders}",
+                 (reading {}, relaying {}), {board}, {orders}",
                 d.engine.status(),
                 d.conn,
                 d.ring.unannounced().len(),
                 d.ring.settling(),
                 d.ring.resyncing().len(),
-                d.ring.resync_spaces().len()
+                d.ring.relay_spaces().len()
             ));
+            if let Some(p) = self.private {
+                out.push(format!(
+                    "  dev{i} private space: private {}, cursor {:?}, log {:?}, current {:?}",
+                    d.ring.is_private(p),
+                    d.ring.key_cursor(p),
+                    d.ring.log(p).map(|l| (l.len(), l.epoch())),
+                    d.ring.current(p).map(|k| k.epoch)
+                ));
+                if let Some(q) = d.store.quarantined().ok().and_then(|q| q.into_iter().next())
+                    && let Ok(env) = teisync_client::Envelope::from_bytes(&q.body)
+                {
+                    let why = teisync_client::open(q.space, &env, d.ring.as_ref(), &[1u16, 2, 3, 4][..]).err();
+                    out.push(format!("  dev{i} first quarantined now: {why:?}, device {:?}", env.device()));
+                }
+            }
         }
         out.join("; ")
     }

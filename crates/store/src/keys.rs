@@ -136,25 +136,16 @@ impl Store {
         Ok(())
     }
 
-    /// Rewinds `space`'s key log on this device after a server restore (design §6.5): the key cursor goes to
-    /// `cursor` (back too), the membership entries from index `members_from` on go, and so do the keys of `epochs`.
-    /// One transaction.
-    pub fn keyring_rewind(
-        &mut self,
-        space: SpaceId,
-        cursor: Seq,
-        members_from: Option<u64>,
-        epochs: &[u32],
-    ) -> Result<(), StoreError> {
+    /// Rewinds `space`'s key cursor to `cursor` (back too) after a server restore (design §6.5), to read its key log
+    /// again; with `members_from`, the membership entries from that index on go (the device takes another branch of
+    /// the log in their place). Epoch keys always stay. One transaction.
+    pub fn keyring_rewind(&mut self, space: SpaceId, cursor: Seq, members_from: Option<u64>) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let s = space.as_bytes();
         tx.exec("INSERT INTO _ts_key_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [s])?;
         tx.exec("UPDATE _ts_key_space SET cursor = ?2 WHERE space = ?1", params![s, cursor.0 as i64])?;
         if let Some(from) = members_from {
             tx.exec("DELETE FROM _ts_key_member WHERE space = ?1 AND idx >= ?2", params![s, from as i64])?;
-        }
-        for e in epochs {
-            tx.exec("DELETE FROM _ts_key_epoch WHERE space = ?1 AND epoch = ?2", params![s, i64::from(*e)])?;
         }
         tx.exec("DELETE FROM _ts_meta WHERE k = ?1", [format!("{HOLD}{space}")])?;
         tx.commit()?;
