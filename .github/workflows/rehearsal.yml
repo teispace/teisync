@@ -1,0 +1,192 @@
+name: rehearsal
+
+# The production runbook rehearsed on a fresh machine (#154). docs/operations.md's own shell blocks, run as written
+# (.github/rehearsal/run-doc.sh), install deploy/compose.prod.yml: Caddy issues from its internal CA as there is no
+# public name, and .github/rehearsal/edit.py makes the edits the guide leaves to a person. Two devices on the SDK
+# (server/bin/tests/rehearsal.rs) then sign in, sync, share live location, push to a stand-in for FCM and open a
+# share link, all through Caddy. Last, a point-in-time restore with deploy/pitr.sh around the devices' writes, and
+# what they do after it. The job summary has the numbers. Weekly, by hand, and on changes to the deployment files
+# or the guide.
+on:
+  pull_request:
+    paths:
+      - deploy/**
+      - docs/operations.md
+      - Dockerfile
+      - .github/rehearsal/**
+      - .github/workflows/rehearsal.yml
+      - server/bin/tests/rehearsal.rs
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: rehearsal-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  TEISYNC_REHEARSAL_DOMAIN: sync.test
+  TEISYNC_REHEARSAL_ISSUER: https://auth.rehearsal.test
+  TEISYNC_REHEARSAL_FAKES: http://127.0.0.1:8099
+  COMPOSE: docker compose -f deploy/compose.prod.yml
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rehearsal
+          cache-on-failure: true
+
+      - name: The machine
+        run: |
+          # The domain resolves here, as DNS would point it at the VM.
+          echo "127.0.0.1 $TEISYNC_REHEARSAL_DOMAIN" | sudo tee -a /etc/hosts
+          t="$RUNNER_TEMP"
+          mkdir -p "$t/devices"
+          # The app's backend signs access tokens with a P-256 key; teisync.toml gets its public half.
+          openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out "$t/issuer.pem"
+          openssl ec -in "$t/issuer.pem" -pubout -out "$t/issuer.pub.pem"
+          # Push credentials as a person downloads them: an APNs .p8 and an FCM service account's JSON (the test
+          # keys from server/bin/tests/push; the token endpoint is the stand-in's).
+          cp server/bin/tests/push/apns-test.p8 "$t/AuthKey_KEY1234567.p8"
+          python3 - "$t/service-account.json" <<'PY'
+          import json, sys
+          key = open("server/bin/tests/push/fcm-test.key.pem").read()
+          json.dump({"type": "service_account", "project_id": "rehearsal",
+                     "client_email": "sender@rehearsal.iam.gserviceaccount.com", "private_key": key,
+                     "token_uri": "http://teisync-fakes:8000/token"}, open(sys.argv[1], "w"), indent=2)
+          PY
+          {
+            echo "<the app's schema.toml>=$PWD/.github/rehearsal/schema.toml"
+            echo "<AuthKey_XXXXXXXXXX.p8>=$t/AuthKey_KEY1234567.p8"
+            echo "<service-account.json>=$t/service-account.json"
+            echo "<TEISYNC_DOMAIN>=$TEISYNC_REHEARSAL_DOMAIN"
+          } > "$t/subst"
+          {
+            echo "REHEARSAL_SUBST=$t/subst"
+            echo "REHEARSAL_ISSUER_PUB=$t/issuer.pub.pem"
+            echo "EDITOR=$PWD/.github/rehearsal/edit.py"
+            echo "TEISYNC_REHEARSAL_KEY=$t/issuer.pem"
+            echo "TEISYNC_REHEARSAL_CA=$PWD/deploy/caddy-root.crt"
+            echo "TEISYNC_REHEARSAL_DIR=$t/devices"
+            echo "TEISYNC_REHEARSAL_REPORT=$t/report.md"
+          } >> "$GITHUB_ENV"
+          echo "## Production rehearsal" > "$t/report.md"
+
+      # The devices compile while the image builds.
+      - name: Build the devices (in the background)
+        run: |
+          nohup cargo test --release --locked -p teisync-server --test rehearsal --no-run > "$RUNNER_TEMP/build.log" 2>&1 &
+
+      - name: "Guide: Production compose, configuration"
+        run: .github/rehearsal/run-doc.sh prod-config
+      - name: "Guide: push credentials"
+        run: .github/rehearsal/run-doc.sh push-credentials
+      - name: "Guide: build and start"
+        run: |
+          start=$(date +%s)
+          .github/rehearsal/run-doc.sh prod-up
+          echo "- Image build and start: $(( $(date +%s) - start )) s" >> "$TEISYNC_REHEARSAL_REPORT"
+      - name: "Guide: trust Caddy's internal CA"
+        run: .github/rehearsal/run-doc.sh internal-ca
+      - name: "Guide: check"
+        run: |
+          out="$(.github/rehearsal/run-doc.sh prod-check)"
+          echo "$out"
+          # The second check prints the status the admin API has through Caddy.
+          grep -qx 404 <<< "$out"
+
+      - name: The stand-in for FCM
+        run: |
+          docker run -d --name teisync-fakes --network teisync_default -p 127.0.0.1:8099:8000 \
+            -v "$PWD/.github/rehearsal/fakes.py:/fakes.py:ro" python:3.13-alpine python -u /fakes.py
+          for _ in $(seq 30); do curl -fsS "$TEISYNC_REHEARSAL_FAKES/seen" && break; sleep 1; done
+          echo "TEISYNC_REHEARSAL_ADMIN=$(sed -n 's/^TEISYNC_ADMIN_TOKEN=//p' deploy/.env)" >> "$GITHUB_ENV"
+
+      - name: The devices are built
+        run: |
+          while pgrep -f 'cargo test --release --locked -p teisync-server --test rehearsal' > /dev/null; do sleep 5; done
+          tail -n 5 "$RUNNER_TEMP/build.log"
+          # Fails here with the compiler's message if the background build did.
+          cargo test --release --locked -p teisync-server --test rehearsal --no-run
+
+      - name: Two devices through Caddy
+        env:
+          TEISYNC_REHEARSAL: deploy
+          HTTP_PROXY: http://127.0.0.1:8098
+        run: cargo test --release --locked -p teisync-server --test rehearsal -- --nocapture
+
+      # The restore: a base backup between the devices' first two batches, a target between the second and third,
+      # a fourth batch while the server is down, then the guide's restore.
+      - name: "Restore: the devices' first batch"
+        env:
+          TEISYNC_REHEARSAL: seed
+          HTTP_PROXY: http://127.0.0.1:8098
+        run: |
+          printf '\n### The restore\n\n' >> "$TEISYNC_REHEARSAL_REPORT"
+          cargo test --release --locked -p teisync-server --test rehearsal -- --nocapture
+      - name: "Guide: a base backup"
+        run: .github/rehearsal/run-doc.sh pitr-backup
+      - name: "Restore: a batch before the target, the target, a batch after it"
+        env:
+          HTTP_PROXY: http://127.0.0.1:8098
+        run: |
+          cargo() { command cargo test --release --locked -p teisync-server --test rehearsal -- --nocapture; }
+          TEISYNC_REHEARSAL=kept cargo
+          sleep 2
+          target="$(date -u '+%Y-%m-%d %H:%M:%S+00')"
+          sleep 2
+          TEISYNC_REHEARSAL=lost cargo
+          echo "<YYYY-MM-DD HH:MM:SS+00>=$target" >> "$REHEARSAL_SUBST"
+          echo "- The restore target: $target" >> "$TEISYNC_REHEARSAL_REPORT"
+      - name: "Restore: a batch while the server is down"
+        env:
+          TEISYNC_REHEARSAL: offline
+          HTTP_PROXY: http://127.0.0.1:8098
+        run: |
+          $COMPOSE stop teisync
+          cargo test --release --locked -p teisync-server --test rehearsal -- --nocapture
+      - name: "Guide: restore to the target"
+        run: |
+          .github/rehearsal/run-doc.sh pitr-restore | tee "$RUNNER_TEMP/restore.log"
+          echo "- \`pitr.sh restore\`: $(grep -o 'restored to .*' "$RUNNER_TEMP/restore.log")" >> "$TEISYNC_REHEARSAL_REPORT"
+      - name: "Guide: check again"
+        run: .github/rehearsal/run-doc.sh prod-check
+      - name: "Restore: what the devices do"
+        env:
+          TEISYNC_REHEARSAL: after-restore
+          HTTP_PROXY: http://127.0.0.1:8098
+        run: cargo test --release --locked -p teisync-server --test rehearsal -- --nocapture
+      - name: "pitr.sh: list and prune"
+        run: |
+          deploy/pitr.sh list
+          deploy/pitr.sh prune 1
+          deploy/pitr.sh list
+
+      - name: Summary
+        if: always()
+        run: |
+          cat "$TEISYNC_REHEARSAL_REPORT" >> "$GITHUB_STEP_SUMMARY" || true
+          cat "$TEISYNC_REHEARSAL_REPORT" || true
+      - name: Logs
+        if: failure()
+        run: |
+          $COMPOSE ps -a || true
+          for s in caddy teisync postgres valkey; do
+            echo "::group::$s"
+            $COMPOSE logs --tail 200 "$s" || true
+            echo "::endgroup::"
+          done
+          docker logs teisync-fakes || true
+          cat "$RUNNER_TEMP/build.log" | tail -n 50 || true

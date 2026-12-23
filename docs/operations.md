@@ -36,20 +36,89 @@ Four ways to run it, from the `deploy/` directory:
 The binary builds with `cargo build --release --locked -p teisync-server` and runs as
 `teisync-server /path/to/teisync.toml` (or with `TEISYNC_CONFIG` set).
 
+### A fresh machine
+
+Ubuntu 24.04 LTS at the size in [R1 on one machine](#r1-on-one-machine), with `/var/lib/docker` (every volume:
+Postgres, its backups, the files) on the data disk. Point the domain's DNS (A and AAAA) at the machine first: Caddy
+asks Let's Encrypt for a certificate as soon as it starts.
+
+```sh
+curl -fsSL https://get.docker.com | sudo sh          # Docker Engine with the compose plugin
+sudo apt-get install -y git jq
+sudo usermod -aG docker "$USER"                      # then log out and in again
+sudo ufw allow OpenSSH && sudo ufw allow 80,443/tcp && sudo ufw allow 443/udp && sudo ufw enable
+sudo git clone --branch <release tag> https://github.com/teispace/teisync /opt/teisync
+sudo chown -R "$USER": /opt/teisync && cd /opt/teisync/deploy
+```
+
+Every command from here on runs in `deploy/`. CI runs them as written, from [Production compose](#production-compose)
+to a [point-in-time restore](#point-in-time-recovery-with-the-production-compose), on a fresh machine weekly and on
+every change to `deploy/` or this guide (`.github/workflows/rehearsal.yml`); what it can't do is in
+[First release: what a person checks](#first-release-what-a-person-checks).
+
 ### Production compose
 
 `deploy/compose.prod.yml` runs Caddy, the server, Postgres and Valkey on one machine. Caddy takes ports 80 and 443,
 gets a Let's Encrypt certificate for `TEISYNC_DOMAIN` and proxies to the server; nothing else listens publicly.
 
+The secrets are made here; then fill in the rest of `.env` (`TEISYNC_DOMAIN`, `ACME_EMAIL`, `TEISYNC_IMAGE`, and the
+optional ones your configuration uses) and `teisync.toml` (your `[[tenants]]`, `[files] public_url =
+"https://<TEISYNC_DOMAIN>"`, `schema` uncommented, `[notify]`, `[events]`):
+
+<!-- rehearsal: prod-config -->
 ```sh
-cd deploy
-cp .env.example .env && chmod 600 .env       # fill in every value: openssl rand -hex 32 for each secret
-cp teisync.example.toml teisync.toml          # your [[tenants]], [files] public_url = "https://<TEISYNC_DOMAIN>", [events]
-docker compose -f compose.prod.yml build      # tag it: set TEISYNC_IMAGE in .env first (teisync-server:<commit>)
-docker compose -f compose.prod.yml up -d
-docker compose -f compose.prod.yml ps         # every service healthy
-curl -fsS https://<TEISYNC_DOMAIN>/readyz
+cp .env.example .env && chmod 600 .env
+for v in POSTGRES_PASSWORD VALKEY_PASSWORD TEISYNC_ADMIN_TOKEN TEISYNC_FILES_SECRET; do
+  sed -i "s/^$v=\$/$v=$(openssl rand -hex 32)/" .env
+done
+"${EDITOR:-nano}" .env
+cp teisync.example.toml teisync.toml
+"${EDITOR:-nano}" teisync.toml
+cp <the app's schema.toml> schema.toml        # an app without a schema: touch schema.toml
 ```
+
+Push credentials go into `.env` on one line each: the APNs key (`.p8`) with its line breaks written `\n` inside
+double quotes, which Compose turns back into line breaks, and the FCM service account's JSON compacted, in single
+quotes. `teisync.toml` then names them: `key_env = "TEISYNC_APNS_KEY"` in `[notify.apns]` (with `team_id` and
+`key_id`), `credentials_env = "TEISYNC_FCM_CREDENTIALS"` in `[notify.fcm]`.
+
+<!-- rehearsal: push-credentials -->
+```sh
+printf 'TEISYNC_APNS_KEY="%s"\n' "$(awk '{printf "%s\\n", $0}' <AuthKey_XXXXXXXXXX.p8>)" >> .env
+printf "TEISYNC_FCM_CREDENTIALS='%s'\n" "$(jq -c . <service-account.json>)" >> .env
+```
+
+Build the image (about 15 minutes on 4 vCPU; with a published release, set `TEISYNC_IMAGE` to its
+`ghcr.io/teispace/teisync-server:<version>` and run `docker compose -f compose.prod.yml pull teisync` instead) and
+start everything:
+
+<!-- rehearsal: prod-up -->
+```sh
+docker compose -f compose.prod.yml build
+docker compose -f compose.prod.yml up -d --wait   # returns once teisync and Postgres are healthy
+docker compose -f compose.prod.yml ps
+```
+
+Without a public name yet (a staging machine, the CI rehearsal), set `ACME_EMAIL=internal`: Caddy then issues from
+its own CA, and the machine trusts that CA's root for the checks below:
+
+<!-- rehearsal: internal-ca -->
+```sh
+until docker compose -f compose.prod.yml cp caddy:/data/caddy/pki/authorities/local/root.crt caddy-root.crt 2>/dev/null; do sleep 1; done
+sudo cp caddy-root.crt /usr/local/share/ca-certificates/caddy-root.crt && sudo update-ca-certificates
+```
+
+Then check, from the machine (the first `curl` waits while Caddy gets the certificate):
+
+<!-- rehearsal: prod-check -->
+```sh
+curl -fsS --retry 10 --retry-all-errors --retry-delay 3 https://<TEISYNC_DOMAIN>/readyz && echo
+curl -s -o /dev/null -w '%{http_code}\n' https://<TEISYNC_DOMAIN>/v1/admin/tenants     # 404: not public
+curl -fsS -H "Authorization: Bearer $(sed -n 's/^TEISYNC_ADMIN_TOKEN=//p' .env)" http://127.0.0.1:8080/v1/admin/tenants && echo
+```
+
+Phones can't use a machine on Caddy's own CA: the SDK trusts the public web PKI only, with roots of its own rather
+than the phone's, so the apps need the real domain and Let's Encrypt.
 
 - **Secrets** live in `deploy/.env` (git ignores it; `.env.example` lists every one with how to make it). The server
   gets every variable in it, so a feed's `secret_env` or the `AWS_*` set needs no change to the compose file.
@@ -81,8 +150,10 @@ curl -fsS https://<TEISYNC_DOMAIN>/readyz
   deleted at that commit). Devices on an SDK older than upload policies get PUTs too.
 - **Valkey** carries pub/sub between nodes and holds nothing durable, so it has no volume. One node can leave out
   `TEISYNC_BUS_URL` (and Valkey); keeping it means a second node needs no configuration change.
-- **Postgres** is tuned in the compose file for the R1 machine ([R1 on one machine](#r1-on-one-machine)); set up its
-  backups as in [Backups and restore](#backups-and-restore). The file store's volume is `teisync_files`:
+- **Postgres** is tuned in the compose file for the R1 machine ([R1 on one machine](#r1-on-one-machine)) and archives
+  its WAL to the `pgbackup` volume for point-in-time recovery: schedule `pitr.sh` as in [Point-in-time recovery with
+  the production compose](#point-in-time-recovery-with-the-production-compose). The file store's volume is
+  `teisync_files`:
   `docker run --rm -v teisync_files:/f:ro -v "$PWD":/b busybox tar czf /b/files-$(date +%F).tgz -C /f .`
 
 ### systemd
@@ -340,8 +411,7 @@ existing data.
 **With the production compose:**
 
 ```sh
-cd deploy
-git pull                                                    # the release
+git fetch --tags && git checkout <new release tag>          # the clone is on a tag, so not `git pull`
 sed -i 's/^TEISYNC_IMAGE=.*/TEISYNC_IMAGE=teisync-server:<new>/' .env
 docker compose -f compose.prod.yml build teisync
 docker compose -f compose.prod.yml exec -T postgres pg_dump -U teisync -Fc teisync > teisync-$(date +%F-%H%M).dump
@@ -428,6 +498,41 @@ re-pushing those changes automatically (design §12, "Server restored from backu
 - after a restore, delete the stored epoch before starting the server, so the restored database is told apart from
   the old one once devices check it: `DELETE FROM meta WHERE key = 'backend_epoch';` (the same on every backend; the
   server makes a new one at start).
+
+### Point-in-time recovery with the production compose
+
+Postgres in `compose.prod.yml` archives every finished WAL segment to the `pgbackup` volume (`wal/`), and at least
+one a minute when it is quiet (`archive_timeout = 60`). `deploy/pitr.sh` takes base backups into the same volume
+(`base/`) and restores from them. Take the first one once the stack is up:
+
+<!-- rehearsal: pitr-backup -->
+```sh
+./pitr.sh backup
+./pitr.sh list
+```
+
+Then daily from cron, keeping a week (`prune` keeps the newest base backups and the WAL they need):
+`15 3 * * * /opt/teisync/deploy/pitr.sh backup && /opt/teisync/deploy/pitr.sh prune 7`. Copy the `teisync_pgbackup`
+and `teisync_files` volumes (under `/var/lib/docker/volumes/`) off the machine with your backup tool, or snapshot
+the disk at your provider: a backup on the machine it protects is lost with it.
+
+To restore, name the moment in UTC, or `latest` for everything the archive has:
+
+<!-- rehearsal: pitr-restore -->
+```sh
+./pitr.sh restore '<YYYY-MM-DD HH:MM:SS+00>'
+./pitr.sh backup                              # the restored database is on a new timeline: back it up afresh
+```
+
+`restore` stops teisync, sends the WAL segment in progress to the archive while Postgres still runs, stops Postgres,
+moves its data aside to `pre-restore/<time>` in the backup volume (delete it once the restore is good), unpacks the
+newest base backup from before the target, replays the archive up to the target, promotes, deletes the stored epoch
+and starts teisync. It prints how long it took. Restore the file store to the same moment or later.
+
+**What devices do after a restore**, as the CI rehearsal measures it (two devices, writes before the base backup,
+before the target, after the target, and while the server was down; the job's summary has each run's numbers):
+
+REHEARSAL-RESULTS
 
 ## Accounts, data rights and support
 
@@ -584,3 +689,22 @@ FROM changes;
 
 Files (`store = "fs"`) take their own space on the `files` volume: plan it from the app's attachment sizes, apart
 from the database.
+
+## First release: what a person checks
+
+CI rehearses everything above on a fresh machine (`.github/workflows/rehearsal.yml`): this guide's commands, the
+production compose behind Caddy, two devices on the SDK through it (sign-in, sync both ways, live location, a push to
+a stand-in for FCM, a share link with live location opened without an account), and a point-in-time restore. What
+it can't do needs a person, once, before the apps ship:
+
+1. **A real domain and TLS.** DNS for `TEISYNC_DOMAIN` at the VM, `ACME_EMAIL` a real address, and from a phone on
+   mobile data: `https://<TEISYNC_DOMAIN>/readyz` answers, and `/v1/admin/tenants` is 404. CI's Caddy uses its own
+   CA, which the SDK doesn't trust.
+2. **The VM's size.** Install on the machine in [R1 on one machine](#r1-on-one-machine); after the first week of
+   real use, run the `bytes_per_change` query there, check `docker stats` against the memory estimates, and resize
+   the disk before 70% full.
+3. **Two phones on the Teiride app.** Sign in through Teiride's backend (its real `[[tenants]]` entry), start a ride,
+   see each other's notes and live location, open a share link in a phone's browser.
+4. **Real push credentials.** The APNs key and FCM service account in `.env` as above; a push reaches each phone,
+   locked, on iOS and Android.
+5. **Backups off the machine.** The cron line above runs, and the volumes reach your off-machine copy.

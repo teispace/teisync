@@ -2,6 +2,7 @@
 # never from this file or teisync.toml. docs/operations.md, "Production compose", walks through it.
 #   cp deploy/.env.example deploy/.env && chmod 600 deploy/.env        # fill it in
 #   cp deploy/teisync.example.toml deploy/teisync.toml                 # tenants, [files] public_url, [events]
+#   cp <the app's schema.toml> deploy/schema.toml                      # and uncomment `schema` in teisync.toml
 #   docker compose -f deploy/compose.prod.yml build
 #   docker compose -f deploy/compose.prod.yml up -d
 # The server's ports are on 127.0.0.1 only: 8080 for the app's backend on this machine (the admin API, which Caddy
@@ -42,6 +43,9 @@ services:
       TEISYNC_ADMIN_TOKEN: ${TEISYNC_ADMIN_TOKEN:?set TEISYNC_ADMIN_TOKEN in deploy/.env}
     volumes:
       - ./teisync.toml:/etc/teisync/teisync.toml:ro
+      # The app's schema, for `schema = "/etc/teisync/schema.toml"` in teisync.toml. An app without one: `touch
+      # deploy/schema.toml` and leave `schema` commented out.
+      - ./schema.toml:/etc/teisync/schema.toml:ro
       # [files] dir with store = "fs". The image owns this path as 65532, so a new volume starts writable by the
       # server. Not needed with store = "s3".
       - files:/var/lib/teisync/files
@@ -73,10 +77,37 @@ services:
       POSTGRES_USER: teisync
       POSTGRES_DB: teisync
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/.env}
+    # The backup volume's two directories, owned by postgres, before the image's own entrypoint starts it.
+    entrypoint:
+      - sh
+      - -c
+      - install -d -o postgres -g postgres /var/lib/postgresql/backup/wal /var/lib/postgresql/backup/base && exec docker-entrypoint.sh "$$@"
+      - --
     # Sized for the R1 machine (8 GB shared with the server and the app's backend; docs/operations.md, "R1 on one
     # machine"). max_connections covers teisync's pool ([storage] max_connections = 64) and room for the rest.
-    command: ["postgres", "-c", "max_connections=150", "-c", "shared_buffers=2GB", "-c", "effective_cache_size=4GB", "-c", "wal_compression=on"]
-    volumes: [pgdata:/var/lib/postgresql/data]
+    # Every finished WAL segment is archived to the pgbackup volume, and a quiet database still archives one a
+    # minute: with deploy/pitr.sh's base backups, a restore reaches any moment up to the last minute
+    # (docs/operations.md, "Backups and restore").
+    command:
+      - postgres
+      - -c
+      - max_connections=150
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=4GB
+      - -c
+      - wal_compression=on
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=test ! -f /var/lib/postgresql/backup/wal/%f && cp %p /var/lib/postgresql/backup/wal/%f
+      - -c
+      - archive_timeout=60
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Base backups (base/) and archived WAL (wal/). Copy it off this machine too.
+      - pgbackup:/var/lib/postgresql/backup
     shm_size: 256mb
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U teisync -d teisync"]
@@ -103,6 +134,7 @@ services:
 
 volumes:
   pgdata:
+  pgbackup:
   files:
   caddy_data:
   caddy_config:
