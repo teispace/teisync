@@ -43,12 +43,14 @@ mod read;
 mod record_limits;
 use policy::Policies;
 use record_limits::RecordLimits;
+use strict_refs::StrictRefs;
 pub mod rules;
 pub mod scheduled;
 mod search;
 mod series;
 mod shares;
 mod snapshot;
+mod strict_refs;
 mod trash;
 use trash::TrashGate;
 
@@ -1049,6 +1051,9 @@ impl<S: SyncStore> Server<S> {
             if let Some(gate) = TrashGate::load(&mut w, schema, [cs]).await? {
                 gate.check(cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
             }
+            if let Some(refs) = StrictRefs::load(&mut w, schema, [cs]).await? {
+                refs.check(cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
+            }
             let streams = self.streams_for(&info);
             let folded = materialise::fold(&mut w, schema, &[cs], &streams).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
@@ -1354,7 +1359,8 @@ impl<S: SyncStore> Server<S> {
         };
         let records = RecordLimits::load(w, schema, limits, account, accepted()).await?;
         let trash = TrashGate::load(w, schema, accepted()).await?;
-        Ok(Gates { records, trash })
+        let refs = StrictRefs::load(w, schema, accepted()).await?;
+        Ok(Gates { records, trash, refs })
     }
 
     /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
@@ -1393,6 +1399,7 @@ impl<S: SyncStore> Server<S> {
                 *v = Verdict::Refuse(ErrorKind::NotFound, SERIES_DELETED.into());
             }
             if matches!(v, Verdict::Accept(_)) {
+                let mut admitted = None;
                 let body = encode_body(e)?;
                 let size = body.len() as u64;
                 // Read from what the device sent, in clear in readable and server spaces.
@@ -1415,12 +1422,20 @@ impl<S: SyncStore> Server<S> {
                     && let Err(why) = gate.check(cs)
                 {
                     *v = Verdict::Refuse(ErrorKind::NotFound, why);
+                } else if let (Some(refs), Envelope::Plain(cs)) = (&gates.refs, e)
+                    && let Err(why) = refs.check(cs).map(|a| admitted = Some(a))
+                {
+                    *v = Verdict::Refuse(ErrorKind::Invalid, why);
                 } else if let (Some(limits), Envelope::Plain(cs)) = (gates.records.as_mut(), e)
                     && let Err((limit, why)) = limits.admit(cs)
                 {
                     limited.push(limit);
                     *v = Verdict::Refuse(ErrorKind::Quota, why);
                 } else {
+                    // Strict refs' targets as this change leaves them, for the changes after it.
+                    if let (Some(refs), Some(a)) = (gates.refs.as_mut(), admitted) {
+                        refs.admit(a);
+                    }
                     room.take(size);
                     batch.entries.push(BatchEntry::Accept(NewChange {
                         change_id: e.change_id(),
@@ -1669,6 +1684,8 @@ struct Gates<'s> {
     records: Option<RecordLimits<'s>>,
     /// The expired records the changes write (design §6.5), when there are any.
     trash: Option<TrashGate>,
+    /// The records strict refs point at (design §4.2), when the changes write any.
+    refs: Option<StrictRefs<'s>>,
 }
 
 /// Why a chunk of a deleted series is refused.

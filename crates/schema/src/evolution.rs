@@ -869,6 +869,18 @@ impl Checker<'_> {
             );
         }
         self.file_policy(at, of, nf);
+        match (of.strict, nf.strict) {
+            (false, true) => self.care(
+                Verdict::NeedsCare,
+                "field_strict_added",
+                at,
+                "strict no -> yes",
+                "In readable and server spaces the server refuses a write that points it at no live record \
+                 (`missing_ref`), apps on the old schema too; references already stored stay as they are.",
+            ),
+            (true, false) => self.push(Verdict::Compatible, "field_strict_removed", at, "strict yes -> no"),
+            _ => {}
+        }
         if of.class != nf.class {
             self.care(
                 Verdict::Compatible,

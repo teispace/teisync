@@ -201,6 +201,7 @@ impl FieldType {
 
 /// One field.
 #[derive(Clone, PartialEq, Debug)]
+#[allow(clippy::struct_excessive_bools)] // each is its own schema key
 pub struct Field {
     /// Its name.
     pub name: String,
@@ -246,6 +247,10 @@ pub struct Field {
     /// Deprecated (`deprecated = true`, or the reason as text): it still syncs, and generated code marks its writes
     /// deprecated. `Some("")` when no reason is given.
     pub deprecated: Option<String>,
+    /// Ref fields: strict (`strict = true`, design §4.2). In readable and server spaces the server refuses a write
+    /// that points it at no live record of the target collection (`missing_ref`); a record it points at may still be
+    /// deleted, which leaves the reference dangling as any `ref`.
+    pub strict: bool,
 }
 
 /// One collection.

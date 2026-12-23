@@ -172,6 +172,7 @@ enum RoleRef {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // each is its own schema key
 struct RawField {
     tag: u32,
     #[serde(rename = "type")]
@@ -208,6 +209,8 @@ struct RawField {
     aliases: Vec<String>,
     #[serde(default)]
     deprecated: Option<RawDeprecated>,
+    #[serde(default)]
+    strict: bool,
 }
 
 /// `deprecated = true`, or the reason.
@@ -939,6 +942,9 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             "field `{at}`: a local field is never uploaded: no franking, exposed, blob, server_encrypt or visibility"
         )));
     }
+    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local) {
+        return Err(bad(format!("field `{at}`: only synced ref fields are `strict`")));
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -958,6 +964,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         visibility: Visibility::Space,
         local: rf.local,
         aliases: rf.aliases.clone(),
+        strict: rf.strict,
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
@@ -1271,6 +1278,18 @@ kind = "append"
     fn json_matches_toml() {
         let json = r#"{"version":1,"collections":{"note":{"id":1,"fields":{"body":{"tag":1,"type":"text"}}}}}"#;
         assert_eq!(Schema::from_json(json).unwrap().collection("note").unwrap().fields.len(), 1);
+    }
+
+    #[test]
+    fn strict_refs() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "ref<p>", strict = true"#).unwrap();
+        assert!(s.collection("p").unwrap().fields["x"].strict);
+        for bad in [r#"type = "uuid", strict = true"#, r#"type = "ref<p>", strict = true, local = true"#] {
+            assert!(field(bad).unwrap_err().to_string().contains("strict"), "{bad}");
+        }
     }
 
     #[test]
