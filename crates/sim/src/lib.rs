@@ -47,6 +47,12 @@
 //! connection past the ping timeout (its frames land late, after the device reconnected and sent them again), and
 //! the server crashes right after committing a push, before answering it. Device clocks are skewed both ways and
 //! jump forward and back during the run.
+//!
+//! Some seeds restore the server (#184): its database is backed up during the run and, later, put back in place of
+//! the newer one with a new epoch (`SyncStore::new_epoch`, or the epoch row deleted for `migrate` to find, by
+//! turns), so the writes it acknowledged since the backup are gone from it. Devices see the new epoch, push again the
+//! change sets they kept and read every space again: the checks above hold all the same. A restore that would lose
+//! key events or a revocation is skipped (key logs after a restore are not handled yet).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -176,6 +182,9 @@ pub struct Config {
     pub clock_jump: f64,
     /// Chance that the server crashes right after committing a push, before it answers.
     pub crash_after_commit: f64,
+    /// Chance per step that the server's database is backed up (when no backup is held) or, once one is, that the
+    /// server is restored from it: everything it took since is lost, and the database gets a new epoch.
+    pub restore: f64,
 }
 
 impl Config {
@@ -206,6 +215,7 @@ impl Config {
             skew_ms: 0,
             clock_jump: 0.0,
             crash_after_commit: 0.0,
+            restore: 0.0,
         }
         .with_revoke(&mut r)
         .with_faults(seed)
@@ -222,6 +232,8 @@ impl Config {
         self.skew_ms = if r.chance(0.5) { r.below(120_000) } else { 0 };
         self.clock_jump = if r.chance(0.4) { r.unit() * 0.004 } else { 0.0 };
         self.crash_after_commit = if r.chance(0.4) { r.unit() * 0.02 } else { 0.0 };
+        // Drawn last, so the knobs above stay what they were for every seed.
+        self.restore = if r.chance(0.35) { 0.004 + r.unit() * 0.008 } else { 0.0 };
         self
     }
 
@@ -269,6 +281,8 @@ pub struct Report {
     pub clock_jumps: u64,
     /// Server crashes right after committing a push, before answering it.
     pub crashes_after_commit: u64,
+    /// Server restores from a backup taken earlier in the run (each with a new epoch).
+    pub restores: u64,
     /// Device reads the history checked (a record or kv entry, each time a device's state was read).
     pub reads: u64,
 }
@@ -446,7 +460,24 @@ pub struct Sim {
     /// The devices a partition cut off, and when it heals.
     partition: Option<(u64, Vec<usize>)>,
     history: History,
+    /// The backup a restore would put back, if one was taken.
+    backup: Option<Backup>,
+    /// Key events the server took (a restore that would lose some is skipped).
+    key_posts: u64,
+    /// Devices that haven't pushed again since the last restore what the server lost of theirs.
+    resyncing: BTreeSet<usize>,
 }
+
+/// A copy of the server's database, and what the control plane had done when it was taken.
+struct Backup {
+    path: PathBuf,
+    key_posts: u64,
+    revoked: Option<usize>,
+    box_pending: bool,
+}
+
+/// At most this many restores in a run.
+const MAX_RESTORES: u64 = 2;
 
 type R<T> = Result<T, String>;
 
@@ -517,6 +548,9 @@ impl Sim {
             faults: Rng::new(cfg.seed ^ 0xfa17_0206_0000_0002),
             partition: None,
             history: History::new(schema_for_history, cfg.devices),
+            backup: None,
+            key_posts: 0,
+            resyncing: BTreeSet::new(),
             cfg,
         };
         sim.start_server()?;
@@ -726,6 +760,7 @@ impl Sim {
             }
         };
         self.log(format!("dev{i} posted {} key events to {space}", posted.seqs.len()));
+        self.key_posts += 1;
         let first = posted.seqs.first().copied().unwrap_or(Seq::ZERO);
         let d = &mut self.devs[i];
         if first.0 > 0 && d.ring.key_cursor(space) == Some(Seq(first.0 - 1)) {
@@ -1177,8 +1212,14 @@ impl Sim {
             return Ok(());
         }
         let account = self.accounts[0].0;
+        self.resynced()?;
         if self.revocation.device.is_none() && self.second_added && (self.healing || self.rng.chance(0.1)) {
             let i = (1..self.devs.len()).rev().find(|i| self.devs[*i].account == 0).ok_or("no second device")?;
+            // After a restore, a device revoked before it pushed again what the server lost of its changes takes
+            // them with it, while the devices that had them keep them: the account waits until it has.
+            if self.resyncing.contains(&i) {
+                return Ok(());
+            }
             self.devs[i].online = false;
             self.reset(i, "revoked")?;
             let server = self.server.as_ref().ok_or("no server")?;
@@ -1549,6 +1590,74 @@ impl Sim {
         Ok(())
     }
 
+    /// Backs the server's database up, or, with a backup held, restores the server from it (#184): the server goes
+    /// down, the backup takes the place of its database with a new epoch, and the server comes back as after a crash.
+    fn backup_or_restore(&mut self) -> R<()> {
+        let Some(b) = self.backup.take() else {
+            if self.report.restores >= MAX_RESTORES {
+                return Ok(());
+            }
+            let path = self.dir.join(format!("backup-{}.db", self.now()));
+            let conn = rusqlite::Connection::open(&self.db).map_err(err("open for backup"))?;
+            conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(err("busy timeout"))?;
+            let to = path.to_str().ok_or("backup path")?;
+            conn.execute("VACUUM INTO ?1", [to]).map_err(err("backup"))?;
+            self.backup = Some(Backup {
+                path,
+                key_posts: self.key_posts,
+                revoked: self.revocation.device,
+                box_pending: self.revocation.box_pending,
+            });
+            self.log("server backed up");
+            return Ok(());
+        };
+        if b.key_posts != self.key_posts
+            || b.revoked != self.revocation.device
+            || b.box_pending != self.revocation.box_pending
+        {
+            self.log("restore skipped: it would lose key events or a revocation");
+            return Ok(());
+        }
+        self.crash_server()?;
+        self.report.restores += 1;
+        // A new file: the old database's connections may still be closing.
+        let db = self.dir.join(format!("server-restored-{}.db", self.report.restores));
+        std::fs::copy(&b.path, &db).map_err(err("restore copy"))?;
+        // The two ways a restore gets its new epoch, by turns.
+        let how = if (self.cfg.seed + self.report.restores).is_multiple_of(2) {
+            let conn = rusqlite::Connection::open(&db).map_err(err("open restored"))?;
+            conn.execute("DELETE FROM meta WHERE key = 'backend_epoch'", []).map_err(err("drop epoch"))?;
+            "the epoch row deleted"
+        } else {
+            let store = self.rt.block_on(SqliteStore::open(&db)).map_err(err("open restored"))?;
+            self.rt.block_on(store.migrate()).map_err(err("migrate restored"))?;
+            let now = i64::try_from(self.now()).unwrap_or(i64::MAX);
+            self.rt.block_on(store.new_epoch(now)).map_err(err("new epoch"))?;
+            "new-epoch"
+        };
+        self.db = db;
+        self.resyncing = (0..self.devs.len()).filter(|i| Some(*i) != self.revocation.device).collect();
+        self.log(format!("server restored from its backup ({how})"));
+        Ok(())
+    }
+
+    /// Lets go of the devices that are live again after a restore with nothing left to push again.
+    fn resynced(&mut self) -> R<()> {
+        let mut done = Vec::new();
+        for &i in &self.resyncing {
+            let d = &self.devs[i];
+            if d.engine.status() == teisync_client::SyncStatus::Live
+                && d.store.repush_count().map_err(err("repush"))? == 0
+            {
+                done.push(i);
+            }
+        }
+        for i in done {
+            self.resyncing.remove(&i);
+        }
+        Ok(())
+    }
+
     fn step(&mut self) -> R<()> {
         let dt = 1 + self.rng.below(250);
         self.clock.fetch_add(dt, Ordering::Relaxed);
@@ -1576,6 +1685,9 @@ impl Sim {
             }
             if self.rng.chance(self.cfg.restart_server) && self.server.is_some() {
                 self.crash_server()?;
+            }
+            if self.cfg.restore > 0.0 && self.server.is_some() && self.faults.chance(self.cfg.restore) {
+                self.backup_or_restore()?;
             }
             self.network_faults()?;
         }
@@ -1673,7 +1785,7 @@ impl Sim {
                 return Ok(false);
             }
             for s in self.spaces_of(i) {
-                if !d.store.pending(s, 1).map_err(err("pending"))?.is_empty() {
+                if !d.store.pending_within(s, 1, usize::MAX).map_err(err("pending"))?.is_empty() {
                     return Ok(false);
                 }
                 let head = self.rt.block_on(server.store().space_head(self.tenant, s)).map_err(err("head"))?;
@@ -1685,7 +1797,7 @@ impl Sim {
                 return Ok(false);
             }
             // The board: nothing waiting to go up.
-            if !d.store.pending(self.board, 1).map_err(err("pending"))?.is_empty() {
+            if !d.store.pending_within(self.board, 1, usize::MAX).map_err(err("pending"))?.is_empty() {
                 return Ok(false);
             }
         }
@@ -1714,8 +1826,11 @@ impl Sim {
     fn why_not_quiet(&self) -> String {
         let mut out = Vec::new();
         for (i, d) in self.devs.iter().enumerate() {
-            let pending: usize =
-                self.spaces_of(i).iter().map(|s| d.store.pending(*s, 1000).map_or(0, |p| p.len())).sum();
+            let pending: usize = self
+                .spaces_of(i)
+                .iter()
+                .map(|s| d.store.pending_within(*s, 1000, usize::MAX).map_or(0, |p| p.len()))
+                .sum();
             let q = d.store.quarantined().map_or(0, |q| q.len());
             let applied: Vec<u64> =
                 self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();

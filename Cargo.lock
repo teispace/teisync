@@ -4119,6 +4119,7 @@ name = "teisync-sim"
 version = "0.1.0"
 dependencies = [
  "postcard",
+ "rusqlite",
  "teisync-client",
  "teisync-crypto",
  "teisync-foundation",

@@ -600,16 +600,24 @@ destroying one reaches every database backup. Keep it that way:
   back keeps working as long as `[field_keys]` stays; a server without it refuses to start on a database that has
   field keys.
 
-**Restoring.** Restore the database, then the file store from the same point or later, then start the nodes.
-Devices that synced after the backup was taken hold changes the restored server lacks. Detecting a restore and
-re-pushing those changes automatically (design §12, "Server restored from backup") is tracked in
-[#184](https://github.com/teispace/teisync/issues/184) and not complete yet, so for now:
+**Restoring.** Restore the database, then the file store from the same point or later. Then, with every node
+stopped, give the restored database a new epoch, and start the nodes:
 
-- prefer point-in-time recovery to the latest moment you can: a device that wrote after the restore point stops
-  pushing to that space ([what devices do](#point-in-time-recovery-with-the-production-compose));
-- after a restore, delete the stored epoch before starting the server, so the restored database is told apart from
-  the old one once devices check it: `DELETE FROM meta WHERE key = 'backend_epoch';` (the same on every backend; the
-  server makes a new one at start).
+```sh
+teisync-server new-epoch teisync.toml   # prints {"backend_epoch": "…"}; with compose: run --rm teisync new-epoch …
+```
+
+(Deleting the stored epoch, `DELETE FROM meta WHERE key = 'backend_epoch';`, does the same at the next start; `deploy/pitr.sh restore` does that.) A
+restored database without a new epoch can't be told apart from the old one, and devices would be stuck: run it after
+every restore, also one to the latest moment.
+
+What devices then do (design §6.5): each one that synced with the old database sees the new epoch when it connects,
+pushes again the changes it had pushed in the last 14 days (up to 32 MiB), ahead of anything new, and reads its
+spaces from the start. The server takes back what it lost and answers `duplicate` for what it has; a device whose
+device sequence the database lost goes on past the gap. Writes accepted after the restore point come back as far as
+devices kept them: one offline for more than 14 days across the restore, a wiped device, and writes from your
+backend through the admin API after the restore point are not pushed again. So prefer point-in-time recovery to the
+latest moment you can. In the sync inspector, a device that stays `push_waiting` after a restore is worth a look.
 
 ### Point-in-time recovery with the production compose
 
@@ -649,24 +657,19 @@ they reconnect. The job's summary has each run's numbers.
   and starting the containers. Unpacking the base backup and replaying the WAL since it grow with their size; time
   your own on the VM.
 - **Up to the target** everything is back, and devices reconnect and go live at once.
-- **The epoch.** `restore` deletes the stored epoch and the server makes a new one at start; devices take it from
-  the handshake and do nothing else with it yet ([#184](https://github.com/teispace/teisync/issues/184)).
-- **Writes after the target that the server had accepted** are gone from the server and not pushed again: the
-  devices dropped them from their outboxes once accepted. They stay on the devices that made or received them.
-- **A device that wrote after the target stops syncing its writes to that space.** The server counts each device's
-  changes per space, and the restore took that count back to the target, so the device's next change leaves a gap
-  (`device sequence gap: expected N`). The server answers "later" and the device waits: what it wrote while the
-  server was down, and everything it writes after, stays in its outbox. The sync inspector shows it as
-  `push_waiting` with that message.
-- **A device that had pulled past the target misses what is written after the restore**, live and on reconnect,
-  until the space's log grows past where it had read: the restored log starts again below its position. A device
-  that wrote nothing after the target pushes normally (the server takes its writes), but the devices that had read
-  past the target don't see them, and none of them sees a write from the backend either.
+- **The epoch.** `restore` deletes the stored epoch; the server makes a new one at start and marks every device's
+  sequence as restored. Devices see it in the handshake.
+- **Writes after the target that the server had accepted** come back: each device pushes again what it had pushed in
+  the last 14 days, ahead of anything new, and the server takes what it lost (#184). What no device holds any more
+  stays lost, such as the backend's own writes through the admin API after the target.
+- **A device that wrote after the target** goes on: its sequence may skip past what the restore took back, once, so
+  what it wrote while the server was down, and after, goes up behind its re-pushes.
+- **A device that had pulled past the target** reads its spaces again from the start, so it gets what is written
+  after the restore, live and on reconnect, from devices and from the backend.
 
-So, until #184 lets devices push again what a restore lost and read again from the restored log: restore to
-`latest` whenever the database is still there (`restore` sends the WAL in progress to the archive first, so
-`latest` loses no committed write and leaves no device ahead of the log), and to an earlier moment only when losing
-the writes after it is the point, knowing the devices in those spaces stop syncing them until #184 lands.
+Restore to `latest` whenever the database is still there (`restore` sends the WAL in progress to the archive first,
+so `latest` loses no committed write). A restore to an earlier moment doesn't undo what devices wrote after it: they
+push back what they still hold. To undo bad writes, write the correction instead (or delete through the admin API).
 
 ## Accounts, data rights and support
 
