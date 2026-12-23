@@ -820,27 +820,33 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       and seals nothing in the space until the server's branch passes three checks against the device's own
       verified log. Standing on the branch is followed entry by entry from what that log grants at its head: an
       account a trusted entry adds, invites, promotes or moves to a new identity (`Repin`) gets that standing, and
-      none other.
+      none other; an identity the device saw move after the fork stands as the one it moved to.
       - Every branch entry after the fork is signed with that standing. An entry that changes who is in the space or
         with which role needs an admin by it. One that only touches its author's own keys or membership (`SetBox`,
         its own `BindPq`, `Rotate`, `Leave`, `Decline`) needs none, so a member that never saw its own removal
-        doesn't lock the space for good by posting one. A `Follow` may come from a member of the parent space by the
-        device's log. So an admin the device saw removed, leave or lose the role can't sign a branch that brings it,
-        or an account it controls, back.
-      - The branch grants no account more than that: anyone the device saw removed (or leave) is out of it, and
-        anyone it saw demoted holds no more than that role there.
-      - If the device saw anyone go after the fork, an epoch started on the branch after the last entry that put one
-        of them out.
+        doesn't lock the space for good by posting one. A `Follow` may come from whom the device's log of the parent
+        space says held the parent epoch it names. So an admin the device saw removed, leave or lose the role can't
+        sign a branch that brings it, or an account it controls, back.
+      - The branch gives no account another standing than that: anyone the device saw removed (or leave) is out of
+        it, and every member has the role the device's log gives it.
+      - If the device saw anyone go, lose a right with a new epoch, or move its box key or identity (a device
+        revoked) after the fork: each such move is on the branch again (a `SetBox` or `Repin` by that account), and
+        an epoch started on the branch after the last entry that put one of them out, gave a role back, or moved
+        again. Its key is one none of them, and no revoked device, holds.
 
-      Any admin's device removes or demotes them again on the branch; then devices take the branch as their log and
-      read it again for its keys. The keys of the epochs the device's own branch started after the fork are set aside
-      (kept sealed at rest, never sealed with), so the branch's keys of those numbers count.
+      Any admin's device removes again, or gives the role back, on the branch (with a new epoch when the role loses
+      a right); then devices take the branch as their log and read it again for its keys. The keys of the epochs the
+      device's own branch started after the fork are set aside (kept sealed at rest, never sealed with), so the
+      branch's keys of those numbers count.
     - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
       the removals they saw, with a new epoch. **The cost is availability:** a space stays locked (seals nothing, so
       its writes wait on the device) until it heals: until the server has the device's log again, or a branch it may
-      take. A branch with an entry signed without that standing never heals by itself (nothing drops an entry the
-      server keeps): the space stays locked there, as it does for a server that never comes back. A whole handshake
-      list that leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back); a refused key pull ends that.
+      take. It stays locked for good on a branch no admin can put right: one with an entry signed without that
+      standing (nothing drops an entry the server keeps; an honest one is an admin's entry posted by an admin that
+      never saw its own removal), or one that lacks a box move only its account can make again. That is the same
+      cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
+      leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
+      a refused key pull ends that.
     - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
       log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
       current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of

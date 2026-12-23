@@ -1683,8 +1683,10 @@ impl StoreKeyring {
 
     /// Whether the server's `branch` (forking from this device's `local` log at `fork`) is safe to take
     /// ([`Self::branch_standing`]): every entry on it after the fork was signed with standing this device's own log
-    /// grants, it grants no account more than that, and (when this device saw someone go after the fork) an epoch
-    /// started on it after the last entry that put one of them out. Its key is one none of them holds.
+    /// grants, and it gives no account another standing than that. Then, if this device saw anyone go, lose a role
+    /// with a new epoch, or move its box key or identity (a device revoked) after the fork, the branch has those
+    /// moves again (a `SetBox` or `Repin` by each such account) and an epoch started after the last of them: its key
+    /// is one none of them, and no revoked device, holds.
     fn fork_settled(&self, space: SpaceId, local: &[Entry], fork: u64, branch: &Log) -> bool {
         let Some(v) = self.branch_standing(space, local, fork, branch) else { return false };
         if !v.over.is_empty() {
@@ -1692,51 +1694,96 @@ impl StoreKeyring {
         }
         let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
         let after = &branch.entries()[from.min(branch.len())..];
-        let gone = crate::resync::gone(&local[from..]);
-        if gone.is_empty() {
-            // Nobody this device saw go: no key to move past.
+        let mine = &local[from..];
+        let gone = crate::resync::gone(mine);
+        // A role change this device saw start an epoch (a right taken away).
+        let narrowed: Vec<SignPublic> = mine
+            .windows(2)
+            .filter_map(|w| match (w[0].action(), w[1].action()) {
+                (Action::SetRole { account, .. }, Action::Rotate { .. } | Action::Follow { .. }) => Some(*account),
+                _ => None,
+            })
+            .collect();
+        // An account that moved its box key or identity (a device revoked, or an identity replaced).
+        let moves = |e: &Entry| matches!(e.action(), Action::SetBox { .. } | Action::Repin { .. });
+        let boxes: Vec<SignPublic> = mine.iter().filter(|e| moves(e)).map(Entry::author).collect();
+        let moved_again = |who: &SignPublic| after.iter().any(|e| e.author() == *who && moves(e));
+        if !boxes.iter().all(moved_again) {
+            return false;
+        }
+        if gone.is_empty() && narrowed.is_empty() && boxes.is_empty() {
+            // Nothing this device saw that a key must move past.
             return true;
         }
-        let last_out = after
-            .iter()
-            .rposition(|e| crate::resync::gone(std::slice::from_ref(e)).iter().any(|who| gone.contains(who)))
-            .map_or(0, |i| i + 1);
-        after[last_out..].iter().any(|e| matches!(e.action(), Action::Rotate { .. } | Action::Follow { .. }))
+        let fix = |e: &Entry| match e.action() {
+            Action::SetRole { account, .. } => narrowed.contains(account),
+            Action::SetBox { .. } | Action::Repin { .. } => boxes.contains(&e.author()),
+            _ => crate::resync::gone(std::slice::from_ref(e)).iter().any(|who| gone.contains(who)),
+        };
+        let last = after.iter().rposition(fix).map_or(0, |i| i + 1);
+        after[last..].iter().any(|e| matches!(e.action(), Action::Rotate { .. } | Action::Follow { .. }))
     }
 
     /// How the server's `branch` stands by this device's own verified log (`local`, at its head). Standing on the
     /// branch is followed entry by entry from what `local` grants: an account a trusted entry adds, invites, promotes
-    /// or moves to a new identity (`Repin`) gets that standing, and none other. An entry after the fork counts only
-    /// if its author's standing by that is enough for it: an entry that only touches its author's own keys or
-    /// membership (`SetBox`, binding its own ML-KEM key, `Rotate`, `Leave`, `Decline`) needs none (an honest member
-    /// that never saw its removal may post one), a `Follow` may come from a member of the parent space by this
-    /// device's log, and anything that changes who is in the space or with which role needs the author to be an
-    /// admin by it. So an admin this device saw removed, leave or lose the role after the fork can't sign a branch
-    /// that brings it, or an account it controls, back. `None` when an entry doesn't count; otherwise the accounts
-    /// the branch grants more standing than that (to remove or demote again there).
+    /// or moves to a new identity (`Repin`) gets that standing, and none other; an identity this device saw move after
+    /// the fork stands as the one it moved to. An entry after the fork counts only if its author's standing by that is
+    /// enough for it: an entry that only touches its author's own keys or membership (`SetBox`, binding its own
+    /// ML-KEM key, `Rotate`, `Leave`, `Decline`) needs none (an honest member that never saw its removal may post
+    /// one), a `Follow` may come from whom this device's log of the parent space says held its epoch, and anything
+    /// that changes who is in the space or with which role needs the author to be an admin by it. So an admin this
+    /// device saw removed, leave or lose the role after the fork can't sign a branch that brings it, or an account it
+    /// controls, back. `None` when an entry doesn't count (the space stays locked on that branch); otherwise the
+    /// accounts the branch gives another standing than that (to remove, or give their role back, there).
     fn branch_standing(&self, space: SpaceId, local: &[Entry], fork: u64, branch: &Log) -> Option<BranchStanding> {
+        type Trust = BTreeMap<[u8; 32], (u16, bool)>;
         let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
         let head = Log::replay(space, local.iter().cloned()).ok()?;
-        let parent = self.read(|s| self.parent_log(s, &head).cloned()).flatten();
+        let parent = head.parent().and_then(|p| self.read(|s| s.logs.get(&p).cloned()).flatten());
         // What this device's log grants now: (role, whether a member rather than an invitee).
-        let mut trust: BTreeMap<[u8; 32], (u16, bool)> = head.members().map(|(a, m)| (a.0, (m.role, true))).collect();
+        let mut trust: Trust = head.members().map(|(a, m)| (a.0, (m.role, true))).collect();
         trust.extend(head.invited().map(|(a, m)| (a.0, (m.role, false))));
-        let is_admin = |t: &BTreeMap<[u8; 32], (u16, bool)>, who: &SignPublic| {
-            t.get(&who.0).is_some_and(|(role, member)| *member && *role == ROLE_ADMIN)
+        // Identities this device saw move after the fork, to the identity they moved to.
+        let mut moved: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
+        for e in &local[from..] {
+            if let Action::Repin { chain, .. } = e.action() {
+                for link in chain {
+                    moved.insert(link.old().0, e.author().0);
+                }
+            }
+        }
+        // The key `who` stands under: itself, or the identity this device saw it move to.
+        let id = |t: &Trust, who: &SignPublic| {
+            let mut k = who.0;
+            for _ in 0..=moved.len() {
+                if t.contains_key(&k) {
+                    break;
+                }
+                match moved.get(&k) {
+                    Some(n) => k = *n,
+                    None => break,
+                }
+            }
+            k
         };
         let mut on_branch = Log::replay(space, local[..from].iter().cloned()).ok()?;
         for e in branch.entries().get(from..).unwrap_or_default() {
             let author = e.author();
+            let mine = trust.get(&id(&trust, &author)).copied();
             let counts = match e.action() {
                 Action::SetBox { .. } | Action::Rotate { .. } | Action::Leave | Action::Decline => true,
                 Action::BindPq { account, .. } if *account == author => true,
-                Action::Accept => trust.contains_key(&author.0),
-                Action::Follow { .. } => {
-                    trust.get(&author.0).is_some_and(|(_, member)| *member)
-                        || parent.as_ref().is_some_and(|p| p.member(&author).is_some())
+                Action::Accept => mine.is_some(),
+                Action::Follow { parent_epoch, .. } => {
+                    mine.is_some_and(|(_, member)| member)
+                        || parent.as_ref().is_some_and(|p| {
+                            p.epoch() >= *parent_epoch && p.held_since(&author, *parent_epoch, |_| true)
+                        })
                 }
-                Action::Repin { chain, .. } => chain.first().is_some_and(|l| trust.contains_key(&l.old().0)),
-                _ => is_admin(&trust, &author),
+                Action::Repin { chain, .. } => {
+                    mine.is_some() || chain.first().is_some_and(|l| trust.contains_key(&id(&trust, &l.old())))
+                }
+                _ => mine.is_some_and(|(role, member)| member && role == ROLE_ADMIN),
             };
             if !counts {
                 return None;
@@ -1744,47 +1791,50 @@ impl StoreKeyring {
             on_branch.apply(e.clone()).ok()?;
             match e.action() {
                 Action::Add { account, role, .. } => {
-                    trust.insert(account.0, (*role, true));
+                    trust.insert(id(&trust, account), (*role, true));
                 }
                 Action::Invite { account, role, .. } => {
-                    trust.insert(account.0, (*role, false));
+                    trust.insert(id(&trust, account), (*role, false));
                 }
                 Action::SetRole { account, role } => {
-                    if let Some(t) = trust.get_mut(&account.0) {
+                    if let Some(t) = trust.get_mut(&id(&trust, account)) {
                         t.0 = *role;
                     }
                 }
                 Action::Remove { account } => {
-                    trust.remove(&account.0);
+                    trust.remove(&id(&trust, account));
                 }
                 Action::Leave | Action::Decline => {
-                    trust.remove(&author.0);
+                    trust.remove(&id(&trust, &author));
                 }
                 Action::Accept => {
-                    if let Some(t) = trust.get_mut(&author.0) {
+                    if let Some(t) = trust.get_mut(&id(&trust, &author)) {
                         t.1 = true;
                     }
                 }
-                Action::Repin { chain, .. } => {
-                    if let Some(t) = chain.first().and_then(|l| trust.remove(&l.old().0)) {
+                Action::Repin { chain, .. } if !trust.contains_key(&author.0) => {
+                    if let Some(t) = chain.first().and_then(|l| trust.remove(&id(&trust, &l.old()))) {
                         trust.insert(author.0, t);
                     }
                 }
                 _ => {}
             }
         }
-        // Who the branch puts higher than this device's log lets it: an account it should have out, or with less.
+        // Who the branch gives another standing than this device's log: out there, only invited there, or with
+        // another role.
         let mut over = Vec::new();
-        for (who, m) in on_branch
+        for (who, (role, member)) in on_branch
             .members()
             .map(|(a, m)| (a, (m.role, true)))
             .chain(on_branch.invited().map(|(a, m)| (a, (m.role, false))))
         {
-            match trust.get(&who.0) {
-                // Out by this device's log, or only invited there: out again on the branch.
+            match trust.get(&id(&trust, &who)) {
                 None => over.push((who, None)),
-                Some(&(_, false)) if m.1 => over.push((who, None)),
-                Some(&(role, _)) if m.0 == ROLE_ADMIN && role != ROLE_ADMIN => over.push((who, Some(role))),
+                Some(&(_, false)) if member => over.push((who, None)),
+                Some(&(mine, true)) if member && mine != role => over.push((who, Some(mine))),
+                Some(&(mine, false)) if mine != role && (mine == ROLE_ADMIN || role == ROLE_ADMIN) => {
+                    over.push((who, None));
+                }
                 Some(_) => {}
             }
         }
@@ -1807,8 +1857,9 @@ impl StoreKeyring {
         self.fork_over(space).into_iter().filter_map(|(who, role)| role.is_none().then_some(who)).collect()
     }
 
-    /// The accounts a forked space's server branch gives a higher role than this device's log does (a demotion the
-    /// restore lost), with the role to give back: an admin's device posts [`Self::set_role_events`] for each.
+    /// The accounts a forked space's server branch gives another role than this device's log does (a role change the
+    /// restore lost, such as a demotion), with the role to give back: an admin's device posts
+    /// [`Self::set_role_events`] for each.
     pub fn fork_demotions(&self) -> Vec<(SpaceId, SignPublic, u16)> {
         let forked: Vec<SpaceId> = self
             .read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Forked).map(|(sp, _)| *sp).collect())
@@ -3275,6 +3326,60 @@ mod tests {
             assert_eq!(caught, CaughtUp::Reread, "taken (demoted: {demote})");
             assert!(k.log(space).unwrap().member(&bob.identity_public()).is_none_or(|m| m.role == 2));
         }
+    }
+
+    /// A lost demotion of a writer to a reader, with the epoch it started: the branch is taken only once an admin
+    /// gives the role back there and an epoch starts after it.
+    #[test]
+    fn a_fork_waits_for_a_lost_narrowing_and_its_epoch() {
+        let (mut sa, mut sc) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let (dan, erin) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let space = SpaceId::new_v7(6);
+        let mut before: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        feed(&alice, &mut sa, space, &before, 0);
+        for (card, role) in [(AccountCard::new(&dan).unwrap(), 2), (carol.card().unwrap(), 2)] {
+            let add = alice.add_events(space, &card, role).unwrap();
+            feed(&alice, &mut sa, space, &add, before.len() as u64);
+            before.extend(add);
+        }
+        // Dan goes from writer to reader (role 3 doesn't write): a new epoch, lost by the restore.
+        let lost = alice.set_role_events(space, dan.identity_public(), 3, &[1, 2]).unwrap();
+        assert_eq!(before_len(&lost), 2, "the role change and its epoch");
+        let mut after = before.clone();
+        after.extend(lost);
+        catch_up(&carol, &mut sc, space, &after);
+        let mut branch =
+            Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+        let mut server = before.clone();
+        server.push(signed(
+            &mut branch,
+            &alice.account,
+            Action::Add { account: erin.identity_public(), boxk: erin.box_public(), role: 2 },
+        ));
+        let open = |server: &[Vec<u8>]| {
+            let mut st = store();
+            let k = StoreKeyring::open(&mut st, carol.account.clone()).unwrap();
+            catch_up(&k, &mut st, space, &after);
+            grant_private(&mut st, space);
+            k.restore(&mut st).unwrap();
+            feed(&k, &mut st, space, server, 0);
+            let caught = k.caught_up(&mut st, space).unwrap();
+            (k, caught)
+        };
+        let (k, caught) = open(&server);
+        assert_eq!(caught, CaughtUp::Changed, "locked");
+        assert_eq!(k.fork_over(space), vec![(dan.identity_public(), Some(3))]);
+        server.push(signed(&mut branch, &alice.account, Action::SetRole { account: dan.identity_public(), role: 3 }));
+        let (k, caught) = open(&server);
+        assert_eq!(caught, CaughtUp::Changed, "the role is back, but no epoch after it yet");
+        assert_eq!(k.fork_over(space), vec![]);
+        let next = branch.epoch() + 1;
+        server.push(signed(&mut branch, &alice.account, Action::Rotate { epoch: next }));
+        let (k, caught) = open(&server);
+        assert_eq!(caught, CaughtUp::Reread, "taken");
+        assert_eq!(k.log(space).unwrap().member(&dan.identity_public()).unwrap().role, 3);
     }
 
     /// The number of membership entries in a list of key events.
