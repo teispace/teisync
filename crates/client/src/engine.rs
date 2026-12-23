@@ -601,10 +601,18 @@ impl SyncEngine {
                     store.rewritten(change, seq, ops)?;
                 }
                 PushOutcome::Rejected { retryable: true, .. } if progress => break,
-                PushOutcome::Rejected { retryable: true, .. } => {
+                PushOutcome::Rejected { retryable: true, kind, .. } => {
                     // FIFO: later changes of this space wait behind this one, and it goes up again after a
                     // growing pause (the server's clock catches up with ours, a busy server recovers).
                     retry_later = true;
+                    // A private space's conflict may be a key epoch this device hasn't heard of (#188): its key log
+                    // is read again before the change is sealed anew.
+                    if kind == ErrorKind::Conflict
+                        && self.keyring.is_private(space)
+                        && let Some(have) = self.keyring.key_cursor(space)
+                    {
+                        self.pull_keys(space, have, Seq::ZERO, out);
+                    }
                     let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
                     let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
                     self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
@@ -709,6 +717,7 @@ impl SyncEngine {
             self.resnapshot.remove(&space);
             self.key_pulls.remove(&space);
             self.key_wanted.remove(&space);
+            self.key_gate.remove(&space);
             self.retry.remove(&space);
             if store.pending(space, 1)?.is_empty() {
                 self.spaces.remove(&space);

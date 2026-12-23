@@ -1596,14 +1596,18 @@ impl StoreKeyring {
                     return None;
                 }
                 // A device id another account certified here stays its: a member can't put its own key on someone
-                // else's device and have their changes refused, or its own taken as theirs (#188). The account that
-                // moved to a new identity (`Repin`) certifies its devices again.
+                // else's device and have their changes refused, or its own taken as theirs (#188). Only the identity
+                // that account moved to (`Repin`, followed from it) certifies the device again; the id is free once
+                // neither it nor any identity it moved to is a member.
                 if let Some(prev) = st.certified_by.get(&(space, device))
                     && *prev != cert.account
-                    && (log.member(prev).is_some() || log.parents_since(0).next().is_some())
-                    && !repinned(log, &cert.account)
                 {
-                    return None;
+                    let line = moved_from(log, *prev);
+                    if !line.contains(&cert.account)
+                        && (line.iter().any(|a| log.member(a).is_some()) || log.parents_since(0).next().is_some())
+                    {
+                        return None;
+                    }
                 }
                 Some(Applied::Device(device, public.sign, cert.account))
             }
@@ -1791,9 +1795,18 @@ enum Applied {
     Policy(Policy),
 }
 
-/// Whether `who` moved to its identity in `log` (`Repin`, which it signs).
-fn repinned(log: &Log, who: &SignPublic) -> bool {
-    log.entries().iter().any(|e| e.author() == *who && matches!(e.action(), Action::Repin { .. }))
+/// `who`, then each identity it moved to in `log` (`Repin`), in order.
+fn moved_from(log: &Log, who: SignPublic) -> Vec<SignPublic> {
+    let moves = log.identity_changes();
+    let mut line = vec![who];
+    while line.len() <= moves.len() {
+        let Some(at) = line.last().copied() else { break };
+        match moves.iter().find(|(old, _)| *old == at) {
+            Some((_, new)) if !line.contains(new) => line.push(*new),
+            _ => break,
+        }
+    }
+    line
 }
 
 /// Whether any entry of `log` names `who`: as its author, or as the account an action is about.
@@ -2214,6 +2227,19 @@ mod tests {
         assert!(d3.epoch(space, 1).is_none(), "the old root opens nothing new");
         let m = bob.log(space).unwrap().member(&new.identity_public()).unwrap();
         assert_eq!(m.role, 2);
+
+        // Device certificates (#188): the new identity certifies Alice's device again, and can't take Bob's.
+        let certified = |id| bob.read(|s| s.certified_by.get(&(space, id)).copied()).flatten();
+        let bob_cert = bob.device_event(8).unwrap();
+        log.push(bob_cert);
+        catch_up(&bob, &mut sb, space, &log);
+        let again = d1.device_event(8).unwrap();
+        let taken = KeyPayload::Device(new.certify(sb.device_id(), &d1.device.public(), 8)).to_bytes().unwrap();
+        log.extend([again, taken]);
+        catch_up(&bob, &mut sb, space, &log);
+        assert_eq!(certified(s1.device_id()), Some(new.identity_public()), "the moved identity certifies its device");
+        assert_eq!(certified(sb.device_id()), Some(bob.account().identity_public()), "and takes no one else's");
+        assert_eq!(bob.device_public(space, sb.device_id()), Some(bob.device.public().sign));
     }
 
     #[test]
