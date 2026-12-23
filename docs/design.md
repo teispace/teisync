@@ -2112,9 +2112,12 @@ export class TeisyncEvents {
   spaces, where the server can't help:
   - A table collection with `history_days` (0 by default, at most 3650) keeps each record's history in
     `_ts_history`. Each change that alters the record leaves its change id, device, stamp and each field it altered
-    from what to what, as this device saw it when the change applied: the device's own writes and every change it
-    applies from the server's log, which the server keeps for its own history window (§6.5). Records that reach the
-    device in a snapshot bring no history from before it.
+    from what to what: the device's own writes as written, and every change from the server's log (which the server
+    keeps for its own history window, §6.5) against the confirmed state, in the server's order, so what a pending
+    change hides or a refused one shows never gets in. Once the server confirms one of the device's own changes (or
+    re-runs it with other ops), its entry is redone the same way, keeping what never reaches the server (`local`
+    fields, `sync = false` collections). Records that reach the device in a snapshot bring no history from before
+    it.
   - `history(space, coll, rec)` lists the entries, newest first, with each device's account when the device knows
     it. Entries older than `history_days` are not listed; they leave the table when the record changes again and
     when the store opens, and a record keeps at most 100. A refused or discarded change leaves the history, and a
@@ -2122,9 +2125,11 @@ export class TeisyncEvents {
     it. A schema that turns `history_days` off drops the collection's history at the next open.
   - `undo(change)` writes the inverse as a new change with a new stamp: ordinary ops that sync, converge and go
     through the server's rules like any write; the log is never rewritten and the merge is unchanged.
-    - A register goes back only while it still holds what the change wrote, a set element or map key only while it
-      is as the change left it, and a counter gets the opposite add, so an undo never overwrites a later edit.
-    - A create goes to Trash, a delete is restored, a restore deleted again.
+    - A register or map key goes back only while it still holds the change's write (by its stamp), a merge group
+      whole or not at all, a set element only while it is as the change left it, and a counter gets the opposite
+      add, so an undo never overwrites a later edit.
+    - A create goes to Trash and a restore is deleted again while nothing wrote the record since; a delete is
+      restored.
     - What it leaves alone is reported: changed since, `max`, `min` and `immutable` fields (can't go back), fields of
       a record now in Trash, and a restore of an expired record.
     - Any change in the device's history can be undone, the user's own or another's; the app chooses what to offer
@@ -2892,4 +2897,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
-| 2026-12-23 | §5, §8b: history, undo and Trash on devices (#172): `history_days` on table collections (0 to 3650; `collection_history_changed` is compatible), `_ts_history` with each change's diff of a record as the device saw it (pruned by age and to 100 per record), `history`, `undo` as compensating changes (registers while unchanged since, set elements and map keys one by one, counters by the opposite add; creates, deletes and restores flipped), `trash` with each record's expiry, and `restore` refusing a record past `retention_days` (`not_found`) in every space; C ABI 380 to 382, Swift and Kotlin | Per-record history, undo and Trash that work in private spaces, where the server can't help (Teiride G16, Tithipatra) |
+| 2026-12-23 | §5, §8b: history, undo and Trash on devices (#172): `history_days` on table collections (0 to 3650; `collection_history_changed` is compatible), `_ts_history` with each change's diff of a record as the device saw it (pruned by age and to 100 per record), `history`, history of server changes from the confirmed state, `undo` as compensating changes (registers, map keys and merge groups while they hold the change's write, set elements one by one, counters by the opposite add; creates and restores while not written since, deletes), `trash` with each record's expiry, and `restore` refusing a record past `retention_days` (`not_found`) in every space; C ABI 380 to 382, Swift and Kotlin | Per-record history, undo and Trash that work in private spaces, where the server can't help (Teiride G16, Tithipatra) |

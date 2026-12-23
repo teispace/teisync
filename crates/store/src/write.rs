@@ -22,6 +22,8 @@ pub struct Writer<'a> {
     mutation: Option<MutationCall>,
     tags: ChangeTags,
     counted: CountedIn,
+    /// The wall clock when the write started (ms): Trash expiry is counted by it, as `Store::trash` counts.
+    now_ms: u64,
     before: crate::history::Before,
     /// Records this transaction wrote merge group fields of, and whether the device held them before it.
     held: BTreeMap<(CollectionId, RecordId), bool>,
@@ -40,6 +42,7 @@ impl<'a> Writer<'a> {
         space: SpaceId,
         stamp: Stamp,
         change: ChangeId,
+        now_ms: u64,
     ) -> Self {
         Self {
             conn,
@@ -51,6 +54,7 @@ impl<'a> Writer<'a> {
             mutation: None,
             tags: ChangeTags::default(),
             counted: CountedIn::new(),
+            now_ms,
             before: crate::history::Before::default(),
             held: BTreeMap::new(),
         }
@@ -311,7 +315,7 @@ impl<'a> Writer<'a> {
     pub fn restore(&mut self, coll: &str, rec: RecordId) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
         if let Some(r) = load_visible(self.conn, self.schema, self.space, cid, rec)?
-            && crate::history::expired(c, &r, self.stamp.hlc.ms())
+            && crate::history::expired(c, &r, self.now_ms)
         {
             return Err(StoreError::Expired { collection: c.name.clone(), id: rec });
         }

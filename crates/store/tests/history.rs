@@ -238,14 +238,29 @@ fn undo_takes_back_a_create_and_a_delete_and_trash_lists_what_went() {
         (undone.undone, undone.skipped[0].reason, undone.skipped[0].field.clone()),
         (false, SkipReason::InTrash, None)
     );
-    s.write(space, |w| w.restore("note", note)).unwrap();
-    s.undo(created.unwrap()).unwrap();
-    assert!(s.get(space, "note", note).unwrap().unwrap().deleted, "an undone create goes to Trash");
+    let ((), restored) = s.write(space, |w| w.restore("note", note)).unwrap();
+    // Written since: the create stays.
+    let undone = s.undo(created.unwrap()).unwrap();
+    assert_eq!(
+        (undone.undone, undone.skipped[0].reason, undone.skipped[0].field.clone()),
+        (false, SkipReason::ChangedSince, None)
+    );
+    // The restore was the last write: it goes back to Trash.
+    let undone = s.undo(restored.unwrap()).unwrap();
+    assert!(undone.undone && undone.skipped.is_empty());
+    assert!(s.get(space, "note", note).unwrap().unwrap().deleted);
     let h = s.history(space, "note", note).unwrap();
     assert_eq!(
         h.iter().map(|e| e.deleted).collect::<Vec<_>>(),
         [Some(true), Some(false), Some(true), None, Some(false), Some(true), None]
     );
+    // A create nothing wrote since goes to Trash.
+    let (fresh, made) = s.write(space, |w| w.create("note", [("body", "c".into())])).unwrap();
+    assert!(s.undo(made.unwrap()).unwrap().undone);
+    assert!(s.get(space, "note", fresh).unwrap().unwrap().deleted, "an undone create goes to Trash");
+    // Undoing it again finds it gone: nothing to do, and it says why.
+    let again = s.undo(made.unwrap()).unwrap();
+    assert_eq!((again.undone, again.skipped[0].reason), (false, SkipReason::ChangedSince));
 }
 
 #[test]
@@ -323,4 +338,91 @@ fields = { lat = { tag = 1, type = "f64", merge_group = "pos" }, lon = { tag = 2
     let cs = s.pending(space, 10).unwrap();
     let last = cs.last().unwrap();
     assert_eq!(last.ops.len(), 2, "the undo writes the whole group");
+}
+
+#[test]
+fn a_merge_group_written_since_stays_whole() {
+    let toml = r#"
+version = 1
+[collections.place]
+id = 1
+history_days = 30
+fields = { lat = { tag = 1, type = "f64", merge_group = "pos" }, lon = { tag = 2, type = "f64", merge_group = "pos" } }
+"#;
+    let mut s = Store::open_in_memory(schema_of(toml), Arc::new(TestClock(Arc::new(AtomicU64::new(1_000))))).unwrap();
+    let space = SpaceId::new_v7(1);
+    let (p, _) = s.write(space, |w| w.create("place", [("lat", 0.0.into()), ("lon", 0.0.into())])).unwrap();
+    let ((), moved) = s
+        .write(space, |w| {
+            w.set("place", p, "lat", 1.0)?;
+            w.set("place", p, "lon", 1.0)
+        })
+        .unwrap();
+    // A later edit moves lat only; lon is written again with the value it had.
+    s.write(space, |w| w.set("place", p, "lat", 2.0)).unwrap();
+    let undone = s.undo(moved.unwrap()).unwrap();
+    assert!(!undone.undone);
+    assert_eq!(undone.skipped.iter().map(|k| k.reason).collect::<Vec<_>>(), [SkipReason::ChangedSince; 2]);
+    let row = s.get(space, "place", p).unwrap().unwrap();
+    assert_eq!((row.get("lat"), row.get("lon")), (Value::F64(2.0), Value::F64(1.0)), "never half of each edit");
+}
+
+#[test]
+fn history_follows_what_the_server_confirmed() {
+    let (mut a, _) = device_at(1_000);
+    let (mut b, _) = device_at(2_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = a.write(space, |w| w.create("note", [("body", "a".into()), ("likes", 0i64.into())])).unwrap();
+    deliver(&mut a, &mut [&mut b], space, 1);
+    // A's pending edit, which the server will refuse, and B's edit that the server takes meanwhile.
+    let ((), refused) = a.write(space, |w| w.set("note", note, "body", "bad")).unwrap();
+    let ((), ok) = b.write(space, |w| w.set("note", note, "body", "ok")).unwrap();
+    deliver(&mut b, &mut [&mut a], space, 2);
+    a.reject(refused.unwrap(), "forbidden", "no").unwrap();
+    let h = a.history(space, "note", note).unwrap();
+    assert_eq!(h[0].change_id, ok.unwrap());
+    assert_eq!(h[0].fields[0].before, Value::from("a"), "the refused value never was");
+    a.undo(ok.unwrap()).unwrap();
+    assert_eq!(a.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("a"));
+
+    // The server re-runs a change and replaces its ops: its entry follows what the server made of it.
+    let ((), liked) = a.write(space, |w| w.add("note", note, "likes", 5)).unwrap();
+    let liked = liked.unwrap();
+    assert_eq!(a.history(space, "note", note).unwrap()[0].fields[0].after, Value::I64(5));
+    for cs in a.pending(space, 10).unwrap().iter().filter(|cs| cs.change_id != liked) {
+        a.ack(cs.change_id, Seq(3)).unwrap();
+    }
+    let ops = vec![teisync_merge::Op::Add {
+        coll: teisync_foundation::CollectionId(1),
+        rec: note,
+        tag: teisync_foundation::FieldTag(3),
+        delta: 3,
+    }];
+    a.rewritten(liked, Seq(4), ops).unwrap();
+    let h = a.history(space, "note", note).unwrap();
+    assert_eq!(
+        (h[0].change_id, h[0].fields[0].before.clone(), h[0].fields[0].after.clone()),
+        (liked, Value::I64(0), Value::I64(3))
+    );
+    a.undo(liked).unwrap();
+    assert_eq!(a.get(space, "note", note).unwrap().unwrap().get("likes"), Value::I64(0));
+}
+
+#[test]
+fn undoing_a_restore_with_an_edit_takes_back_both() {
+    let (mut s, _) = device_at(1_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    s.write(space, |w| w.delete("note", note)).unwrap();
+    let ((), back) = s
+        .write(space, |w| {
+            w.restore("note", note)?;
+            w.set("note", note, "body", "b")
+        })
+        .unwrap();
+    let undone = s.undo(back.unwrap()).unwrap();
+    assert!(undone.undone && undone.skipped.is_empty());
+    let row = s.get(space, "note", note).unwrap().unwrap();
+    assert!(row.deleted);
+    assert_eq!(row.get("body"), Value::from("a"));
 }

@@ -7872,10 +7872,11 @@ public nonisolated struct Teisync_Client_V1_FieldChange: Sendable {
   fileprivate var _after: Teisync_Sync_V1_ValueMsg? = nil
 }
 
-/// Undoes a change in a record's history: each field it altered goes back to its earlier value, a record it created
-/// goes to Trash, one it deleted is restored and one it restored deleted again. A register goes back only while it
-/// still holds what the change wrote, a set element or map key while it is as the change left it, and a counter gets
-/// the opposite add, so an undo never overwrites a later edit. NOT_FOUND when the change isn't in any history here.
+/// Undoes a change in a record's history: each field it altered goes back to its earlier value, one it deleted is
+/// restored, and a record it created or restored goes to Trash while nothing wrote it since. A register or map key
+/// goes back only while it still holds the change's write, a merge group whole or not at all, a set element while it
+/// is as the change left it, and a counter gets the opposite add, so an undo never overwrites a later edit. NOT_FOUND
+/// when the change isn't in any history here.
 public nonisolated struct Teisync_Client_V1_UndoRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for

@@ -277,11 +277,12 @@ impl Store {
         space: SpaceId,
         f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
     ) -> Result<(R, Option<ChangeId>), StoreError> {
-        let hlc = self.clock.now(self.wall.now_ms());
+        let wall = self.wall.now_ms();
+        let hlc = self.clock.now(wall);
         let stamp = Stamp::new(hlc, self.device);
         let change = ChangeId::new_random();
         let tx = self.conn.transaction()?;
-        let mut w = Writer::new(&tx, &self.schema, space, stamp, change);
+        let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall);
         let out = f(&mut w)?;
         let (mut ops, mut mutation, tags, before) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {
@@ -294,7 +295,7 @@ impl Store {
                 "series chunks are written alone: one series per write, no other ops".into(),
             ));
         }
-        before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
+        before.record(&tx, &self.schema, space, change, stamp, wall)?;
         // Local-only data is applied above and never enters the outbox: a local space keeps everything, a
         // `sync = false` collection its ops, and a `local = true` field its values (kept aside for rebuilds).
         local::save_local_fields(&tx, &self.schema, space, &ops)?;
@@ -490,9 +491,13 @@ impl Store {
         series::unwrite(&tx, space, &touched, &mut tags)?;
         let stamp = Stamp::new(cs.hlc, cs.device_id);
         let mut counted = CountedIn::new();
+        // Its history entry is redone from what the server made of it.
+        let mut before = crate::history::Before::confirmed(true);
         for op in &cs.ops {
+            before.note(&tx, &self.schema, space, op)?;
             apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
         }
+        before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
         mark_applied(&tx, space, change, seq, false)?;
         touched.extend(cs.ops);
         tags.merge(rebuild(&tx, &self.schema, space, &touched)?);
@@ -747,15 +752,16 @@ pub(crate) fn apply_one(
     }
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
-    let mut before = crate::history::Before::default();
+    // History follows the confirmed state, in the server's order: what a pending change of ours hides or a refused
+    // one shows never gets in. Our own change's entry, written with it, is redone from it.
+    let mut before = crate::history::Before::confirmed(own);
     for op in cs.ops.iter().chain(&hidden) {
+        before.note(conn, schema, space, op)?;
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
-            before.note(conn, schema, space, op)?;
             apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
         }
     }
-    // Our own changes went into the history when they were written.
     before.record(conn, schema, space, cs.change_id, stamp, now_ms)?;
     mark_applied(conn, space, cs.change_id, seq, advance)?;
     Ok(tags)

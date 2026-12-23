@@ -2,17 +2,18 @@
 //! and what a device shows without asking it.
 //!
 //! In a table collection with `history_days`, every change that alters a record, this device's or another's, leaves
-//! an entry in `_ts_history`: the change, its device and stamp, and each field it altered from what to what, as this
-//! device saw it when the change applied. That covers what this device wrote and every change it applied from the
-//! server's log, which the server keeps for its own history window. Entries older than `history_days` are not
-//! listed, and leave the table when the record changes again and when the store opens; a record keeps at most
-//! [`HISTORY_PER_RECORD`] of them. A refused or discarded change leaves the history with its effect.
+//! an entry in `_ts_history`: the change, its device and stamp, and each field it altered from what to what. A local
+//! write's entry is what it did to the visible state; a change from the server's log (which the server keeps for its
+//! own history window) is diffed against the confirmed state, in the server's order, and so is one of this device's
+//! changes once the server confirms it (see [`Before`]). Entries older than `history_days` are not listed, and leave
+//! the table when the record changes again and when the store opens; a record keeps at most [`HISTORY_PER_RECORD`]
+//! of them. A refused or discarded change leaves the history.
 //!
 //! [`Store::undo`] writes the inverse of a change as a new change with a new stamp: ordinary ops, so it syncs,
 //! converges and goes through the server's rules like any write, and the change log is never rewritten. A register
-//! goes back only while it still holds what the change wrote, a set element or map key only while it is as the
-//! change left it, and a counter gets the opposite add; so an undo never overwrites a later edit. What it leaves
-//! alone is reported in [`Undone::skipped`].
+//! or map key goes back only while it still holds the change's write (by its stamp), a merge group whole or not at
+//! all, a set element only while it is as the change left it, and a counter gets the opposite add; so an undo never
+//! overwrites a later edit. What it leaves alone is reported in [`Undone::skipped`].
 //!
 //! [`Store::trash`] lists deleted records that can still be restored: a collection with `retention_days` expires its
 //! Trash that many days after the delete, by the delete's stamp, as the server does in readable and server spaces
@@ -24,14 +25,14 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, params};
 use teisync_foundation::{ChangeId, CollectionId, DeviceId, FieldTag, Hlc, RecordId, SpaceId, Stamp, Value};
-use teisync_merge::{MergeKind, Op, Record};
+use teisync_merge::{FieldState, MergeKind, Op, Record};
 use teisync_schema::{Collection, CollectionKind, HISTORY_PER_RECORD, Schema};
 
 use crate::authors::{Author, Authors};
 use crate::codec::{dec, enc};
 use crate::read::Row;
 use crate::sql::Cached;
-use crate::store::load_visible;
+use crate::store::{load_base, load_visible};
 use crate::{Store, StoreError};
 
 const DAY_MS: u64 = 86_400_000;
@@ -163,10 +164,37 @@ fn cutoff(c: &Collection, now_ms: u64) -> i64 {
 }
 
 /// Records touched by a change, as they were before it, in the collections that keep history.
+///
+/// A local write notes the visible state, so the entry shows at once (and in local spaces, where nothing is
+/// confirmed). A change from the server notes the confirmed state instead ([`Before::confirmed`]): history follows
+/// the server's order, so what a pending change hides or a refused one shows never gets in, and the entry of one of
+/// this device's changes is redone from what the server confirmed (its re-run mutation's ops included).
 #[derive(Debug, Default)]
-pub(crate) struct Before(BTreeMap<(CollectionId, RecordId), Option<Record>>);
+pub(crate) struct Before {
+    /// Notes and diffs the confirmed state.
+    confirmed: bool,
+    /// Replaces the entries written with the change on this device.
+    replaces: bool,
+    recs: BTreeMap<(CollectionId, RecordId), Option<Record>>,
+}
 
 impl Before {
+    /// For a change the server delivered or confirmed; `own` when this device wrote it.
+    pub(crate) fn confirmed(own: bool) -> Self {
+        Self { confirmed: true, replaces: own, recs: BTreeMap::new() }
+    }
+
+    fn load(
+        &self,
+        conn: &Connection,
+        schema: &Schema,
+        space: SpaceId,
+        coll: CollectionId,
+        id: RecordId,
+    ) -> Result<Option<Record>, StoreError> {
+        if self.confirmed { load_base(conn, space, coll, id) } else { load_visible(conn, schema, space, coll, id) }
+    }
+
     /// Notes the record `op` is about to change, the first time the change touches it.
     pub(crate) fn note(
         &mut self,
@@ -176,11 +204,11 @@ impl Before {
         op: &Op,
     ) -> Result<(), StoreError> {
         let (Some(c), Some(id)) = (schema.by_id(op.collection()), op.record()) else { return Ok(()) };
-        if c.history_days == 0 || c.kind != CollectionKind::Table || self.0.contains_key(&(c.id, id)) {
+        if c.history_days == 0 || c.kind != CollectionKind::Table || self.recs.contains_key(&(c.id, id)) {
             return Ok(());
         }
-        let rec = load_visible(conn, schema, space, c.id, id)?;
-        self.0.insert((c.id, id), rec);
+        let rec = self.load(conn, schema, space, c.id, id)?;
+        self.recs.insert((c.id, id), rec);
         Ok(())
     }
 
@@ -194,29 +222,59 @@ impl Before {
         stamp: Stamp,
         now_ms: u64,
     ) -> Result<(), StoreError> {
+        // What the server never sees stays as written here: whole records of `sync = false` collections, and
+        // `local = true` fields.
+        let mut kept: BTreeMap<(CollectionId, RecordId), Diff> = BTreeMap::new();
+        if self.replaces {
+            let rows: Vec<(u32, Vec<u8>, Vec<u8>)> = {
+                let mut st = conn.prepare_cached("SELECT coll, id, diff FROM _ts_history WHERE change_id = ?1")?;
+                st.query_map([change.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (coll, id, diff) in rows {
+                let (Some(c), Some(id)) = (schema.by_id(CollectionId(coll)), RecordId::from_slice(&id)) else {
+                    continue;
+                };
+                let mut diff: Diff = dec(&diff)?;
+                if c.sync {
+                    diff = Diff {
+                        created: false,
+                        deleted: None,
+                        fields: diff
+                            .fields
+                            .into_iter()
+                            .filter(|(t, ..)| c.field_by_tag(*t).is_some_and(|f| f.local))
+                            .collect(),
+                    };
+                }
+                kept.insert((c.id, id), diff);
+            }
+            forget_change(conn, change)?;
+        }
         let s = space.as_bytes().as_slice();
-        for ((coll, id), before) in self.0 {
+        let keys: std::collections::BTreeSet<(CollectionId, RecordId)> =
+            self.recs.keys().chain(kept.keys()).copied().collect();
+        for (coll, id) in keys {
             let Some(c) = schema.by_id(coll) else { continue };
-            let after = load_visible(conn, schema, space, coll, id)?;
-            let was_deleted = before.as_ref().is_some_and(Record::is_deleted);
-            let is_deleted = after.as_ref().is_some_and(Record::is_deleted);
-            let fields: Vec<(FieldTag, Value, Value)> = c
-                .live_fields()
-                .into_iter()
-                .filter_map(|f| {
-                    let b = before.as_ref().and_then(|r| r.get(f.tag)).unwrap_or(Value::Null);
-                    let a = after.as_ref().and_then(|r| r.get(f.tag)).unwrap_or(Value::Null);
-                    (a != b).then_some((f.tag, b, a))
-                })
-                .collect();
-            let created = before.as_ref().is_none_or(|r| r.created.is_none())
-                && after.as_ref().is_some_and(|r| r.created.is_some());
-            let diff = Diff { created, deleted: (was_deleted != is_deleted).then_some(is_deleted), fields };
+            let mut diff = match self.recs.get(&(coll, id)) {
+                Some(before) => {
+                    let after = self.load(conn, schema, space, coll, id)?;
+                    diff_of(c, before.as_ref(), after.as_ref())
+                }
+                None => Diff { created: false, deleted: None, fields: Vec::new() },
+            };
+            if let Some(k) = kept.remove(&(coll, id)) {
+                diff.created |= k.created;
+                diff.deleted = diff.deleted.or(k.deleted);
+                let have: Vec<FieldTag> = diff.fields.iter().map(|(t, ..)| *t).collect();
+                diff.fields.extend(k.fields.into_iter().filter(|(t, ..)| !have.contains(t)));
+                diff.fields.sort_by_key(|(t, ..)| *t);
+            }
             if !diff.created && diff.deleted.is_none() && diff.fields.is_empty() {
                 continue;
             }
             conn.exec(
-                "INSERT OR IGNORE INTO _ts_history (space, coll, id, change_id, hlc, device, diff) \
+                "INSERT OR REPLACE INTO _ts_history (space, coll, id, change_id, hlc, device, diff) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     s,
@@ -237,6 +295,26 @@ impl Before {
             )?;
         }
         Ok(())
+    }
+}
+
+/// What a change did to a record: from `before` to `after`.
+fn diff_of(c: &Collection, before: Option<&Record>, after: Option<&Record>) -> Diff {
+    let was_deleted = before.is_some_and(Record::is_deleted);
+    let is_deleted = after.is_some_and(Record::is_deleted);
+    let fields = c
+        .live_fields()
+        .into_iter()
+        .filter_map(|f| {
+            let b = before.and_then(|r| r.get(f.tag)).unwrap_or(Value::Null);
+            let a = after.and_then(|r| r.get(f.tag)).unwrap_or(Value::Null);
+            (a != b).then_some((f.tag, b, a))
+        })
+        .collect();
+    Diff {
+        created: before.is_none_or(|r| r.created.is_none()) && after.is_some_and(|r| r.created.is_some()),
+        deleted: (was_deleted != is_deleted).then_some(is_deleted),
+        fields,
     }
 }
 
@@ -327,86 +405,67 @@ impl Store {
     /// Undoes `change`, one in a record's history (this device's or another's), with a new change: each field it
     /// altered goes back to its earlier value, a record it created goes to Trash, one it deleted is restored and one
     /// it restored is deleted again. What changed again since is left alone and listed in [`Undone::skipped`], so an
-    /// undo never overwrites a later edit; undoing the undo redoes the change. Only records of collections with
-    /// `history_days` are undone. [`StoreError::Unknown`] when the change isn't in any history (never seen here,
-    /// refused, or pruned).
+    /// undo never overwrites a later edit: a register (and each field of a merge group, which goes back whole or not
+    /// at all) while it still holds this change's write, a map key likewise, a set element while it is as the change
+    /// left it, and a record's create or restore while nothing wrote the record since; a counter gets the opposite
+    /// add. Undoing the undo redoes the change. Only records of collections with `history_days` are undone.
+    /// [`StoreError::Unknown`] when the change isn't in any history (never seen here, refused, or pruned).
     pub fn undo(&mut self, change: ChangeId) -> Result<Undone, StoreError> {
         let rows: Vec<UndoRow> = {
-            let mut st =
-                self.conn.prepare_cached("SELECT space, coll, id, diff FROM _ts_history WHERE change_id = ?1")?;
-            st.query_map([change.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<_, _>>()?
+            let mut st = self
+                .conn
+                .prepare_cached("SELECT space, coll, id, diff, hlc, device FROM _ts_history WHERE change_id = ?1")?;
+            st.query_map([change.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })?
+            .collect::<Result<_, _>>()?
         };
-        let Some(space) = rows.first().and_then(|r| SpaceId::from_slice(&r.0)) else {
+        let corrupt = || StoreError::Corrupt("history row".into());
+        let Some(first) = rows.first() else {
             return Err(StoreError::Unknown { what: "change", name: change.to_string() });
         };
+        let space = SpaceId::from_slice(&first.0).ok_or_else(corrupt)?;
+        let hlc = Hlc::from_u64(u64::try_from(first.4).map_err(|_| corrupt())?);
+        let stamp = Stamp::new(hlc, DeviceId::from_slice(&first.5).ok_or_else(corrupt)?);
         let schema = self.schema.clone();
         let now_ms = self.now_ms();
         let mut out = Undone { space: Some(space), ..Undone::default() };
         let mut plan: Vec<(String, RecordId, Inverse)> = Vec::new();
-        for (_, coll, id, diff) in &rows {
+        for (_, coll, id, diff, ..) in &rows {
             let (Some(c), Some(id)) = (schema.by_id(CollectionId(*coll)), RecordId::from_slice(id)) else { continue };
             if c.history_days == 0 {
                 continue;
             }
             let diff: Diff = dec(diff)?;
             let now = load_visible(&self.conn, &schema, space, c.id, id)?;
-            let skip = |field: Option<&str>, reason| UndoSkip {
-                collection: c.name.clone(),
-                id,
-                field: field.map(str::to_owned),
-                reason,
-            };
-            let gone = now.as_ref().is_none_or(Record::is_deleted);
-            if diff.created || diff.deleted == Some(false) {
-                // A create or a restore: back to Trash.
-                if !gone {
-                    plan.push((c.name.clone(), id, Inverse::Delete));
-                }
-                continue;
-            }
-            let mut restoring = false;
-            if diff.deleted == Some(true) {
-                match &now {
-                    Some(r) if r.is_deleted() && expired(c, r, now_ms) => {
-                        out.skipped.push(skip(None, SkipReason::Expired));
-                    }
-                    Some(r) if r.is_deleted() => {
-                        plan.push((c.name.clone(), id, Inverse::Restore));
-                        restoring = true;
-                    }
-                    _ => out.skipped.push(skip(None, SkipReason::ChangedSince)),
-                }
-            }
-            if diff.fields.is_empty() {
-                continue;
-            }
-            if gone && !restoring {
-                out.skipped.push(skip(None, SkipReason::InTrash));
-                continue;
-            }
-            for (tag, before, after) in diff.fields {
-                let Some(f) = c.field_by_tag(tag) else { continue };
-                if f.retired || matches!(f.merge, MergeKind::Max | MergeKind::Min | MergeKind::Immutable) {
-                    out.skipped.push(skip(Some(&f.name), SkipReason::CantGoBack));
-                    continue;
-                }
-                let current = now.as_ref().and_then(|r| r.get(tag)).unwrap_or(Value::Null);
-                let steps = field_back(f.merge, &before, &after, &current);
-                if steps.partial {
-                    out.skipped.push(skip(Some(&f.name), SkipReason::ChangedSince));
-                }
-                plan.extend(steps.ops.into_iter().map(|s| (c.name.clone(), id, Inverse::Field(f.name.clone(), s))));
-            }
+            plan_record(c, id, diff, now.as_ref(), change, stamp, now_ms, &mut plan, &mut out.skipped);
         }
         if plan.is_empty() {
             return Ok(out);
         }
-        let ((), id) = self.write(space, |w| {
+        let (done, id) = self.write(space, |w| {
+            let mut done = 0usize;
+            // A record that left Trash for good while this ran keeps the rest of its undo too.
+            let mut expired_now: Vec<RecordId> = Vec::new();
             for (coll, id, inv) in &plan {
+                if expired_now.contains(id) {
+                    continue;
+                }
                 match inv {
                     Inverse::Delete => w.delete(coll, *id)?,
-                    Inverse::Restore => w.restore(coll, *id)?,
+                    Inverse::Restore => match w.restore(coll, *id) {
+                        Err(StoreError::Expired { .. }) => {
+                            expired_now.push(*id);
+                            out.skipped.push(UndoSkip {
+                                collection: coll.clone(),
+                                id: *id,
+                                field: None,
+                                reason: SkipReason::Expired,
+                            });
+                            continue;
+                        }
+                        r => r?,
+                    },
                     Inverse::Field(field, step) => match step {
                         Step::Set(v) => w.set(coll, *id, field, v.clone())?,
                         Step::Add(n) => w.add(coll, *id, field, *n)?,
@@ -416,10 +475,11 @@ impl Store {
                         Step::Del(k) => w.del_key(coll, *id, field, k)?,
                     },
                 }
+                done += 1;
             }
-            Ok(())
+            Ok(done)
         })?;
-        out.undone = true;
+        out.undone = done > 0;
         out.change = id;
         Ok(out)
     }
@@ -449,11 +509,90 @@ impl Store {
     }
 }
 
+/// Plans the undo of `change` (stamped `stamp`) on one record, `diff` being what it did there and `now` the record as
+/// it is: the steps go to `plan`, what stays to `skipped`.
+#[allow(clippy::too_many_arguments)]
+fn plan_record(
+    c: &Collection,
+    id: RecordId,
+    diff: Diff,
+    now: Option<&Record>,
+    change: ChangeId,
+    stamp: Stamp,
+    now_ms: u64,
+    plan: &mut Vec<(String, RecordId, Inverse)>,
+    skipped: &mut Vec<UndoSkip>,
+) {
+    let skip = |field: Option<&str>, reason| UndoSkip {
+        collection: c.name.clone(),
+        id,
+        field: field.map(str::to_owned),
+        reason,
+    };
+    let gone = now.is_none_or(Record::is_deleted);
+    // Something wrote the record after the change.
+    let written_since = now.is_some_and(|r| r.updated > stamp);
+    if diff.created {
+        // A create goes to Trash, unless it went or was written since.
+        if gone || written_since {
+            skipped.push(skip(None, SkipReason::ChangedSince));
+        } else {
+            plan.push((c.name.clone(), id, Inverse::Delete));
+        }
+        return;
+    }
+    let mut restoring = false;
+    match diff.deleted {
+        Some(true) => match now {
+            Some(r) if r.is_deleted() && expired(c, r, now_ms) => {
+                skipped.push(skip(None, SkipReason::Expired));
+            }
+            Some(r) if r.is_deleted() => {
+                plan.push((c.name.clone(), id, Inverse::Restore));
+                restoring = true;
+            }
+            _ => skipped.push(skip(None, SkipReason::ChangedSince)),
+        },
+        Some(false) if gone || written_since => skipped.push(skip(None, SkipReason::ChangedSince)),
+        Some(false) => plan.push((c.name.clone(), id, Inverse::Delete)),
+        None => {}
+    }
+    if diff.fields.is_empty() {
+        return;
+    }
+    if gone && !restoring {
+        skipped.push(skip(None, SkipReason::InTrash));
+        return;
+    }
+    let state = |tag: FieldTag| now.and_then(|r| r.fields.get(&tag));
+    // A merge group goes back whole: only while every field of it still holds this change's write.
+    let group_moved = |tag: FieldTag| {
+        let group = c.merge_group(tag);
+        !group.is_empty() && group.iter().any(|t| register_stamp(state(*t)) != Some(stamp))
+    };
+    for (tag, before, after) in diff.fields {
+        let Some(f) = c.field_by_tag(tag) else { continue };
+        if f.retired || matches!(f.merge, MergeKind::Max | MergeKind::Min | MergeKind::Immutable) {
+            skipped.push(skip(Some(&f.name), SkipReason::CantGoBack));
+            continue;
+        }
+        if group_moved(tag) {
+            skipped.push(skip(Some(&f.name), SkipReason::ChangedSince));
+            continue;
+        }
+        let steps = field_back(f.merge, &before, &after, state(tag), change, stamp);
+        if steps.partial {
+            skipped.push(skip(Some(&f.name), SkipReason::ChangedSince));
+        }
+        plan.extend(steps.ops.into_iter().map(|s| (c.name.clone(), id, Inverse::Field(f.name.clone(), s))));
+    }
+}
+
 /// A history row as `history` reads it: change, stamp, device, diff.
 type EntryRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>);
 
-/// A history row as `undo` reads it: space, collection, record, diff.
-type UndoRow = (Vec<u8>, u32, Vec<u8>, Vec<u8>);
+/// A history row as `undo` reads it: space, collection, record, diff, stamp, device.
+type UndoRow = (Vec<u8>, u32, Vec<u8>, Vec<u8>, i64, Vec<u8>);
 
 /// One step of an undo.
 enum Inverse {
@@ -479,9 +618,25 @@ struct Back {
     partial: bool,
 }
 
-/// What takes a field back: a counter by the opposite add, a set by element and a map by key while each is as the
-/// change left it, a register while it still holds what the change wrote.
-fn field_back(kind: MergeKind, before: &Value, after: &Value, current: &Value) -> Back {
+/// The stamp of a register's (or a `review` field's) current write.
+fn register_stamp(state: Option<&FieldState>) -> Option<Stamp> {
+    match state? {
+        FieldState::Register { stamp, .. } | FieldState::Review { stamp, .. } => Some(*stamp),
+        _ => None,
+    }
+}
+
+/// What takes a field back from `after` to `before`, given its state now: a counter by the opposite add; a set by
+/// element, each while it is as the change left it (an element the change added, while no one else added it since);
+/// a map by key and a register while they still hold the write of `change`, stamped `stamp`.
+fn field_back(
+    kind: MergeKind,
+    before: &Value,
+    after: &Value,
+    state: Option<&FieldState>,
+    change: ChangeId,
+    stamp: Stamp,
+) -> Back {
     let mut back = Back { ops: Vec::new(), partial: false };
     match kind {
         MergeKind::Counter => {
@@ -493,16 +648,22 @@ fn field_back(kind: MergeKind, before: &Value, after: &Value, current: &Value) -
         }
         MergeKind::Set => {
             let items = |v: &Value| if let Value::List(l) = v { l.clone() } else { Vec::new() };
-            let (b, a, now) = (items(before), items(after), items(current));
+            let (b, a) = (items(before), items(after));
+            let elems = match state {
+                Some(FieldState::Set(m)) => Some(m),
+                _ => None,
+            };
+            let elem = |e: &Value| elems.and_then(|m| m.get(&e.canonical())).filter(|el| !el.adds.is_empty());
             for e in a.iter().filter(|e| !b.contains(e)) {
-                if now.contains(e) {
-                    back.ops.push(Step::SetRemove(e.clone()));
-                } else {
-                    back.partial = true;
+                // Added by the change: it goes while that add is the only one.
+                match elem(e) {
+                    Some(el) if el.adds.iter().all(|c| *c == change) => back.ops.push(Step::SetRemove(e.clone())),
+                    _ => back.partial = true,
                 }
             }
             for e in b.iter().filter(|e| !a.contains(e)) {
-                if now.contains(e) {
+                // Removed by the change: it comes back while no one added it again.
+                if elem(e).is_some() {
                     back.partial = true;
                 } else {
                     back.ops.push(Step::SetAdd(e.clone()));
@@ -511,25 +672,26 @@ fn field_back(kind: MergeKind, before: &Value, after: &Value, current: &Value) -
         }
         MergeKind::Map => {
             let entries = |v: &Value| if let Value::Map(m) = v { m.clone() } else { BTreeMap::new() };
-            let (b, a, now) = (entries(before), entries(after), entries(current));
-            let keys: std::collections::BTreeSet<&String> = b.keys().chain(a.keys()).collect();
-            for k in keys {
-                let (was, is) = (b.get(k), a.get(k));
-                if was == is {
-                    continue;
-                }
-                if now.get(k) != is {
+            let (b, a) = (entries(before), entries(after));
+            let keys = match state {
+                Some(FieldState::Map(m)) => Some(m),
+                _ => None,
+            };
+            let changed: std::collections::BTreeSet<&String> =
+                b.keys().chain(a.keys()).filter(|k| b.get(*k) != a.get(*k)).collect();
+            for k in changed {
+                if keys.and_then(|m| m.get(k)).map(|(s, _)| *s) != Some(stamp) {
                     back.partial = true;
                     continue;
                 }
-                back.ops.push(match was {
+                back.ops.push(match b.get(k) {
                     Some(v) => Step::Put(k.clone(), v.clone()),
                     None => Step::Del(k.clone()),
                 });
             }
         }
         _ => {
-            if current == after {
+            if register_stamp(state) == Some(stamp) {
                 back.ops.push(Step::Set(before.clone()));
             } else {
                 back.partial = true;
