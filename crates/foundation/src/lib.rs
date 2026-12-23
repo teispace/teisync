@@ -20,7 +20,7 @@ mod value;
 pub use bloom::{BLOOM_MAX_BYTES, Bloom};
 pub use bucket::{BucketId, BucketPos};
 pub use cursor::{Cursor, CursorError};
-pub use digest::{fingerprint, fingerprint_sum};
+pub use digest::{fingerprint, fingerprint_sum, spaces_digest};
 pub use error::ErrorKind;
 pub use field_key::{FieldKeyName, FieldKeyScope};
 pub use hlc::{Clock, Hlc, HlcClock, HlcError, MAX_DRIFT_MS, Stamp, SystemClock, within_drift};

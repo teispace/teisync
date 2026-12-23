@@ -325,6 +325,34 @@ TEISYNC_DATABASE_URL=postgres://… TEISYNC_R1_POOL=64 cargo test -p teisync-ser
 - The Mac is shared with other work (load average 13–20 during these runs), and the devices run on it too, so a real
   server node does better. Every connection stayed open in every run and no delivery was missed.
 
+### Account feed: reconnecting with hundreds of spaces (`server/bin/tests/feed_load.rs`)
+
+The acceptance test of #183: one account in N readable spaces (each with a change), a device that holds them all,
+then 5 of them move while it is away. It reconnects, first as before (a position per space in `Hello`, the whole list
+in `Welcome` and a catch-up answer per space), then with the account feed (one cursor in `Hello`, only the spaces that
+moved in `Welcome`, with their heads, and a pull for each). Bytes are frames on the wire (zstd), the time is from
+sending `Hello` until the 5 spaces are caught up; median of 5 reconnects each way. SQLite, one node, on the Mac below
+with other work running, measured on 2026-12-23.
+
+```sh
+cargo test -p teisync-server --release --test feed_load -- --ignored --nocapture
+TEISYNC_FEED_SPACES=2000 TEISYNC_FEED_MOVED=20 cargo test -p teisync-server --release --test feed_load -- --ignored --nocapture
+```
+
+| Spaces | `Hello` before / with the feed | `Welcome` before / with | Received in all before / with | Caught up before / with |
+|---|---|---|---|---|
+| 100 | 1,461 B / 373 B | 1.2 KiB / 0.3 KiB | 7.0 KiB / 1.1 KiB | 10.2 ms / 2.2 ms |
+| 500 | 5,906 B / 373 B | 5.5 KiB / 0.3 KiB | 32.4 KiB / 1.1 KiB | 37.8 ms / 8.5 ms |
+| 1,000 | 11,730 B / 373 B | 11.0 KiB / 0.3 KiB | 64.3 KiB / 1.1 KiB | 70.5 ms / 13.6 ms |
+
+- **`Hello` stays the same size** however many spaces the account has: the sign-in token and a 41-byte cursor. The
+  `Welcome` and what follows grow with what moved, not with the account.
+- The time with the feed still grows a little with the space count: the server reads the account's whole list (one
+  query, for the session and the digest) and the spaces that moved (one query). Without the feed it also reads and
+  answers each space's log.
+- On a phone the round trips dominate: the feed adds one (the pulls after `Welcome`), and saves the bytes above on
+  every reconnect.
+
 ### Hot space: many devices like one post (`server/bin/tests/load_hot.rs`)
 
 The acceptance test of #164: 500 devices (one account each, all writers in one readable space) like one post, each

@@ -306,6 +306,7 @@ struct ServerOp {
     erase_account,
     remove_device,
     remove_devices,
+    end_sessions,
     set_quota,
     get_quota,
     list_tenants,
@@ -331,6 +332,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .route("/v1/admin/trash/purge", post(purge_trash::<S, A, B>))
         .route("/v1/admin/accounts/{account}", delete(erase_account::<S, A, B>))
         .route("/v1/admin/accounts/{account}/devices/{device}", delete(remove_device::<S, A, B>))
+        .route("/v1/admin/accounts/{account}/sessions", delete(end_sessions::<S, A, B>))
         .route("/v1/admin/devices/remove", post(remove_devices::<S, A, B>))
         .route("/v1/admin/accounts/{account}/quota", put(set_quota::<S, A, B>).get(get_quota::<S, A, B>))
         .route("/v1/admin/audit", get(audit_log::<S, A, B>))
@@ -761,6 +763,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
         let update = SpaceUpdate { members: members.to_vec(), expiries, events, ..SpaceUpdate::default() };
         self.store.update_space(tenant, space, update).await?;
         self.gw.publish_members(tenant, space, members).await;
+        // A private space's members are in its signed log: removing or banning one here ends delivery at once, and
+        // asks an admin's device to sign the removal that starts a new epoch without it (#188).
+        if info.mode == SpaceMode::Private
+            && members.iter().any(|m| matches!(m.state, MemberState::Removed | MemberState::Banned))
+            && let Some(posted) = self.gw.server.request_removal(tenant, space).await?
+        {
+            self.gw.publish_keys(tenant, posted).await;
+        }
         Ok(())
     }
 
@@ -1543,6 +1553,53 @@ async fn remove_device<S: SyncStore, A: Authenticator, B: Bus>(
     } else {
         Err(fail(StatusCode::NOT_FOUND, "no such active device"))
     }
+}
+
+/// Signs an account out everywhere.
+///
+/// `DELETE /v1/admin/accounts/{subject}/sessions?issuer=…&tenant=…`: ends every server session of the account, on
+/// every device (the user asked to sign out everywhere, or the backend suspects a stolen sign-in), and closes the
+/// account's open connections. Its devices sign in with their issuer again; access tokens already issued lapse within the access TTL. Answers `{"ended": n}`, the
+/// refresh tokens deleted (0 when there were none).
+#[utoipa::path(
+    delete,
+    path = "/v1/admin/accounts/{account}/sessions",
+    operation_id = "endAccountSessions",
+    tag = "admin-accounts",
+    params(
+        ("account" = String, Path, description = "The subject (`sub`) the account signs in with"),
+        EraseQuery,
+    ),
+    responses(
+        (status = 200, description = "The account's sessions ended", body = SessionsEnded),
+    ),
+    security(("admin" = [])),
+)]
+async fn end_sessions<S: SyncStore, A: Authenticator, B: Bus>(
+    State(a): State<Arc<Admin<S, A, B>>>,
+    Path(subject): Path<String>,
+    Query(q): Query<EraseQuery>,
+    rid: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let scope = a.guard(&headers)?;
+    let accounts = a.subject_accounts(scope, q.tenant.as_deref(), q.issuer.as_deref(), &subject)?;
+    let mut ended = 0u64;
+    for (tenant, account) in accounts {
+        let n = a.store.session_end_account(tenant, account, false).await.map_err(|e| store_fail(&e))?;
+        a.gw.publish_signed_out(tenant, account).await;
+        a.audit(rid.clone(), Some(tenant), "sessions.end", account, serde_json::json!({ "ended": n })).await;
+        ended = ended.saturating_add(n);
+    }
+    Ok(Json(serde_json::json!({ "ended": ended })).into_response())
+}
+
+/// What `DELETE /v1/admin/accounts/{account}/sessions` answers.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: the handler writes it with `json!`
+pub(crate) struct SessionsEnded {
+    /// The refresh tokens deleted.
+    ended: u64,
 }
 
 /// The most devices one `POST /v1/admin/devices/remove` takes.

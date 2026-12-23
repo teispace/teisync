@@ -49,7 +49,7 @@ fn fixture(name: &str) -> Fixture {
     };
     rt.block_on(server.store().create_space(tenant, ns)).unwrap();
     let device = DeviceId::new_random();
-    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device, schema: 1, cursors: vec![], account: None };
     let (session, _) = rt.block_on(server.hello(tenant, account, &hello)).unwrap();
     Fixture { rt, server, session, space, device, dir }
 }

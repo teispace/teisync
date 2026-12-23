@@ -518,3 +518,72 @@ async fn a_blob_id_alone_neither_attaches_nor_downloads_a_file() {
     drop(c);
     drop(server);
 }
+
+/// A file no space holds yet is its first uploader's (#188). Records sync before their files finish uploading, so a
+/// member who sees a record's blob id may neither get upload URLs for it nor commit it into a space of their own
+/// before the owner commits it; the owner then uploads and commits as usual, and the member reads it from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_still_uploading_is_its_uploaders_alone() {
+    let server = common::start(SCHEMA).await;
+    let addr = server.addr.clone();
+    let (owner, eve) = (format!("owner-{}", uuid::Uuid::new_v4()), format!("eve-{}", uuid::Uuid::new_v4()));
+    let space_of = |who: &[&str]| {
+        let members: Vec<_> = who.iter().map(|w| serde_json::json!({ "subject": w, "role": 1 })).collect();
+        let body = serde_json::json!({ "tenant": TENANT, "kind": "papers", "mode": "readable", "members": members });
+        let addr = addr.clone();
+        async move {
+            let (status, out) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body.to_string()).await;
+            assert_eq!(status, 201, "{out}");
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse::<SpaceId>().unwrap()
+        }
+    };
+    // Eve is a member of the shared space, so she sees the record that names the file, and has a space of her own.
+    let (shared, evil) = (space_of(&[&owner, &eve]).await, space_of(&[&eve]).await);
+    let blob = uuid::Uuid::new_v4().simple().to_string();
+    let bytes = b"a private scan";
+    let upload = |s: SpaceId| {
+        serde_json::json!({ "operation": "upload", "space": s.to_string(), "blob": blob,
+            "objects": [{ "kind": "d", "size": bytes.len() }] })
+        .to_string()
+    };
+    let commit = |s: SpaceId| {
+        serde_json::json!({ "space": s.to_string(), "blob": blob, "size": bytes.len(), "objects": [{ "kind": "d" }] })
+            .to_string()
+    };
+    let (owner_token, eve_token) = (token(&owner), token(&eve));
+
+    // A refused request binds nothing: eve's commit of objects nobody uploaded yet doesn't take the file.
+    let (status, out) = http(&addr, "POST", "/v1/files/commit", &eve_token, &commit(evil)).await;
+    assert_eq!(status, 409, "{out}");
+    // The owner asks to upload first: the file is bound to the owner's account.
+    let (status, urls) = http(&addr, "POST", "/v1/files/batch", &owner_token, &upload(shared)).await;
+    assert_eq!(status, 200, "{urls}");
+    // Eve gets no upload URLs for it, in her space or the shared one.
+    for s in [evil, shared] {
+        let (status, out) = http(&addr, "POST", "/v1/files/batch", &eve_token, &upload(s)).await;
+        assert_eq!(status, 403, "eve uploads into the owner's file: {out}");
+    }
+
+    // The owner uploads the bytes.
+    let urls: serde_json::Value = serde_json::from_str(&urls).unwrap();
+    let action = &urls["objects"][0]["action"];
+    let method = reqwest::Method::from_bytes(action["method"].as_str().unwrap().as_bytes()).unwrap();
+    let mut put = reqwest::Client::new().request(method, action["url"].as_str().unwrap()).body(bytes.to_vec());
+    for h in action["headers"].as_array().into_iter().flatten() {
+        put = put.header(h[0].as_str().unwrap(), h[1].as_str().unwrap());
+    }
+    let sent = put.send().await.unwrap();
+    assert!(sent.status().is_success(), "{:?}", sent.text().await);
+    // Every object is stored, and still eve commits it nowhere before the owner does.
+    for s in [evil, shared] {
+        let (status, out) = http(&addr, "POST", "/v1/files/commit", &eve_token, &commit(s)).await;
+        assert_eq!(status, 403, "eve commits the owner's file: {out}");
+    }
+    let (status, out) = http(&addr, "POST", "/v1/files/commit", &owner_token, &commit(shared)).await;
+    assert_eq!(status, 204, "{out}");
+
+    // Held by the shared space now: eve reads it there, so she may add it to her own.
+    let (status, out) = http(&addr, "POST", "/v1/files/commit", &eve_token, &commit(evil)).await;
+    assert_eq!(status, 204, "{out}");
+    drop(server);
+}

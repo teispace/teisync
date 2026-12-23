@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{AccountId, CollectionId, RecordId, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
+use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
@@ -25,50 +25,71 @@ impl Store {
     pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<Vec<SpaceId>, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
-        // Each candidate once, with the kind the last list said (empty when no list had it), and whether one did.
-        let before: Vec<(Vec<u8>, String, bool)> = {
-            let mut st = tx.prepare_cached(
-                "SELECT space, max(kind), max(listed) FROM (SELECT space, kind, 1 AS listed FROM _ts_grant \
-                 UNION ALL SELECT space, '', 0 FROM _ts_space WHERE applied_seq > 0 \
-                 UNION ALL SELECT space, '', 0 FROM _ts_boot) \
-                 WHERE space NOT IN (SELECT space FROM _ts_local_space) GROUP BY space",
-            )?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
-        };
-        let mut tags = ChangeTags::default();
-        for (space, kind, listed) in before {
-            let Some(space) = SpaceId::from_slice(&space) else { continue };
-            if grants.iter().any(|g| g.space == space) {
-                continue;
-            }
-            // Never listed, and written here: its changes go up first, and the server's answer to them decides
-            // (refused for good, or taken if the account is in after all); a later list drops the rest.
-            if !listed && pending_in(&tx, space)? {
-                continue;
-            }
-            tags.merge(drop_left(&tx, &self.schema, space, &kind, now)?);
-        }
-        set_meta(&tx, "account", account.as_bytes())?;
-        tx.exec("DELETE FROM _ts_grant", [])?;
-        {
-            let mut st = tx.prepare_cached(
-                "INSERT INTO _ts_grant (space, kind, mode, status, role, parent) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for g in grants {
-                st.execute(params![
-                    g.space.as_bytes().as_slice(),
-                    g.kind,
-                    g.mode.code(),
-                    g.status.code(),
-                    g.role,
-                    g.parent.map(|p| p.as_bytes().to_vec()),
-                ])?;
-                tx.exec("DELETE FROM _ts_left WHERE space = ?1", [g.space.as_bytes()])?;
-            }
-        }
+        let tags = replace_grants(&tx, &self.schema, account, grants, now)?;
         tx.commit()?;
         self.notify(&tags);
         Ok(tags.left.into_iter().collect())
+    }
+
+    /// Takes a `Welcome` that answered the account feed (design §6.3), in one transaction: with a partial list, the
+    /// listed spaces replace or join the grants held and the spaces `left` go, which makes the account's whole
+    /// list; a full list replaces them. Then, as [`Store::set_grants`] with that whole list, what the account lost
+    /// is dropped. Each listed space's heads are noted ([`Store::noted_heads`]) and the cursor is kept for the next
+    /// handshake, so a stop before the pulls end loses nothing. When the whole list doesn't match the server's
+    /// digest, the cursor is forgotten instead: the next handshake brings the full list.
+    pub fn apply_feed(&mut self, account: AccountId, list: &FeedList<'_>) -> Result<FeedApplied, StoreError> {
+        let now = self.now_ms();
+        let tx = self.conn.transaction()?;
+        let whole: Vec<SpaceGrant> = if list.partial {
+            let mut held = read_grants(&tx)?;
+            held.retain(|g| !list.left.contains(&g.space) && !list.grants.iter().any(|l| l.space == g.space));
+            held.extend(list.grants.iter().cloned());
+            held
+        } else {
+            list.grants.to_vec()
+        };
+        let tags = replace_grants(&tx, &self.schema, account, &whole, now)?;
+        for (g, (head, keys)) in list.grants.iter().zip(list.heads) {
+            tx.exec(
+                "INSERT INTO _ts_head (space, head, keys) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (space) DO UPDATE SET head = excluded.head, keys = excluded.keys",
+                params![g.space.as_bytes().as_slice(), sql_seq(*head), sql_seq(*keys)],
+            )?;
+        }
+        let matches = list.digest.is_none_or(|d| d == teisync_foundation::spaces_digest(whole.iter().map(|g| g.space)));
+        if matches {
+            set_meta(&tx, "account_cursor", list.cursor)?;
+        } else {
+            tx.exec("DELETE FROM _ts_meta WHERE k = 'account_cursor'", [])?;
+        }
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(FeedApplied { dropped: tags.left.into_iter().collect(), grants: whole, matches })
+    }
+
+    /// The account-feed cursor from the last handshake that answered it, if any (design §6.3).
+    pub fn account_cursor(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        meta(&self.conn, "account_cursor")
+    }
+
+    /// Forgets the account-feed cursor: the next handshake says where the device is in each space, and gets the full
+    /// list (a server that answered without the feed).
+    pub fn forget_account_cursor(&mut self) -> Result<(), StoreError> {
+        self.conn.exec("DELETE FROM _ts_meta WHERE k = 'account_cursor'", [])?;
+        Ok(())
+    }
+
+    /// The heads of each space's log and key log the last feed `Welcome`s listed, in space order: a space whose log
+    /// is past what the device applied needs a pull, even after a restart.
+    pub fn noted_heads(&self) -> Result<Vec<(SpaceId, Seq, Seq)>, StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT space, head, keys FROM _ts_head ORDER BY space")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+        rows.map(|row| {
+            let (space, head, keys) = row?;
+            let space = SpaceId::from_slice(&space).ok_or_else(|| StoreError::Corrupt("space id".into()))?;
+            Ok((space, Seq(head.max(0) as u64), Seq(keys.max(0) as u64)))
+        })
+        .collect()
     }
 
     /// The signed-in account, once a handshake told it.
@@ -78,38 +99,7 @@ impl Store {
 
     /// The spaces the account belonged to at the last handshake, by kind then id.
     pub fn grants(&self) -> Result<Vec<SpaceGrant>, StoreError> {
-        let mut st = self
-            .conn
-            .prepare_cached("SELECT space, kind, mode, status, role, parent FROM _ts_grant ORDER BY kind, space")?;
-        let rows = st.query_map([], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i16>(2)?,
-                r.get::<_, i16>(3)?,
-                r.get::<_, u32>(4)?,
-                r.get::<_, Option<Vec<u8>>>(5)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (space, kind, mode, status, role, parent) = row?;
-            // A row a newer engine wrote with a mode or status this one doesn't know is skipped.
-            let (Some(space), Some(mode), Some(status)) =
-                (SpaceId::from_slice(&space), SpaceMode::from_code(mode), SpaceStatus::from_code(status))
-            else {
-                continue;
-            };
-            out.push(SpaceGrant {
-                space,
-                kind,
-                mode,
-                status,
-                role,
-                parent: parent.and_then(|p| SpaceId::from_slice(&p)),
-            });
-        }
-        Ok(out)
+        read_grants(&self.conn)
     }
 
     /// The kind the last handshake listed `space` as, if it did.
@@ -173,6 +163,123 @@ impl Store {
         let kind = self.space_kind(space)?;
         Ok(kind.map_or(DEFAULT_WRITE_ROLES, |k| self.schema.write_roles(&k)).to_vec())
     }
+}
+
+/// [`Store::set_grants`] in a transaction of the caller's: replaces the grants with `grants` and drops what the
+/// account lost. Returns what listeners hear of.
+fn replace_grants(
+    tx: &rusqlite::Transaction<'_>,
+    schema: &teisync_schema::Schema,
+    account: AccountId,
+    grants: &[SpaceGrant],
+    now: u64,
+) -> Result<ChangeTags, StoreError> {
+    // Each candidate once, with the kind the last list said (empty when no list had it), and whether one did.
+    let before: Vec<(Vec<u8>, String, bool)> = {
+        let mut st = tx.prepare_cached(
+            "SELECT space, max(kind), max(listed) FROM (SELECT space, kind, 1 AS listed FROM _ts_grant \
+             UNION ALL SELECT space, '', 0 FROM _ts_space WHERE applied_seq > 0 \
+             UNION ALL SELECT space, '', 0 FROM _ts_boot) \
+             WHERE space NOT IN (SELECT space FROM _ts_local_space) GROUP BY space",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    let mut tags = ChangeTags::default();
+    for (space, kind, listed) in before {
+        let Some(space) = SpaceId::from_slice(&space) else { continue };
+        if grants.iter().any(|g| g.space == space) {
+            continue;
+        }
+        // Never listed, and written here: its changes go up first, and the server's answer to them decides
+        // (refused for good, or taken if the account is in after all); a later list drops the rest.
+        if !listed && pending_in(tx, space)? {
+            continue;
+        }
+        tags.merge(drop_left(tx, schema, space, &kind, now)?);
+    }
+    set_meta(tx, "account", account.as_bytes())?;
+    tx.exec("DELETE FROM _ts_grant", [])?;
+    {
+        let mut st = tx.prepare_cached(
+            "INSERT INTO _ts_grant (space, kind, mode, status, role, parent) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for g in grants {
+            st.execute(params![
+                g.space.as_bytes().as_slice(),
+                g.kind,
+                g.mode.code(),
+                g.status.code(),
+                g.role,
+                g.parent.map(|p| p.as_bytes().to_vec()),
+            ])?;
+            tx.exec("DELETE FROM _ts_left WHERE space = ?1", [g.space.as_bytes()])?;
+        }
+    }
+    // Heads noted for spaces no longer listed would have them pulled again and again.
+    tx.exec("DELETE FROM _ts_head WHERE space NOT IN (SELECT space FROM _ts_grant)", [])?;
+    Ok(tags)
+}
+
+/// The grants held, by kind then id.
+fn read_grants(conn: &rusqlite::Connection) -> Result<Vec<SpaceGrant>, StoreError> {
+    let mut st =
+        conn.prepare_cached("SELECT space, kind, mode, status, role, parent FROM _ts_grant ORDER BY kind, space")?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, Vec<u8>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i16>(2)?,
+            r.get::<_, i16>(3)?,
+            r.get::<_, u32>(4)?,
+            r.get::<_, Option<Vec<u8>>>(5)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (space, kind, mode, status, role, parent) = row?;
+        // A row a newer engine wrote with a mode or status this one doesn't know is skipped.
+        let (Some(space), Some(mode), Some(status)) =
+            (SpaceId::from_slice(&space), SpaceMode::from_code(mode), SpaceStatus::from_code(status))
+        else {
+            continue;
+        };
+        out.push(SpaceGrant { space, kind, mode, status, role, parent: parent.and_then(|p| SpaceId::from_slice(&p)) });
+    }
+    Ok(out)
+}
+
+/// A seq as SQLite stores it.
+fn sql_seq(seq: Seq) -> i64 {
+    i64::try_from(seq.0).unwrap_or(i64::MAX)
+}
+
+/// A `Welcome` that answered the account feed (design §6.3), for [`Store::apply_feed`].
+#[derive(Clone, Copy, Debug)]
+pub struct FeedList<'a> {
+    /// The spaces listed.
+    pub grants: &'a [SpaceGrant],
+    /// Per listed space, in the same order: the heads of its log and key log.
+    pub heads: &'a [(Seq, Seq)],
+    /// Only the spaces that moved since the device's cursor; otherwise all of them.
+    pub partial: bool,
+    /// With `partial`: the spaces the account left.
+    pub left: &'a [SpaceId],
+    /// With `partial`: the digest of the account's whole list ([`teisync_foundation::spaces_digest`]).
+    pub digest: Option<[u8; 16]>,
+    /// The cursor for the next handshake.
+    pub cursor: &'a [u8],
+}
+
+/// What [`Store::apply_feed`] did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FeedApplied {
+    /// The spaces the account lost, whose data this device dropped.
+    pub dropped: Vec<SpaceId>,
+    /// The account's whole list now.
+    pub grants: Vec<SpaceGrant>,
+    /// The whole list matches the server's digest; when not, the cursor was forgotten and the device should connect
+    /// again for the full list.
+    pub matches: bool,
 }
 
 #[cfg(test)]
