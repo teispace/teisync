@@ -629,7 +629,12 @@ erased, removed members removed, deleted spaces and the records your backend del
   means later for `ledger/`), and keep it in your file store backups;
 - the event feed `teisync.ledger` is the server's own: leave it alone in the admin API (the server defines it again at
   start);
-- without `[files]` there is no ledger: only devices push back what they deleted.
+- without `[files]` there is no ledger: only devices push back what they deleted;
+- if the file store is unreachable for long, the ledger backs up in the database; a million events behind, writes
+  that would add to it (deletes, membership changes, erasures) are answered "try again later" until it drains, rather
+  than go unrecorded. Watch the `teisync.ledger` feed's backlog in `GET /v1/admin/events/feeds` and the server's log
+  (`the deletion ledger couldn't be written`);
+- the ledger keeps ids, never an erased account's subject: an erasure applied again names the account only.
 
 ### Point-in-time recovery with the production compose
 
