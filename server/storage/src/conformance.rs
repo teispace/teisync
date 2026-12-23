@@ -2,7 +2,9 @@
 //!
 //! Each check makes its own tenant and spaces with random ids, so the checks can share one database and run
 //! again on a database that already holds data. Call [`run_all`] from a backend's tests,
-//! [`backend_epoch_is_stable`] with two stores opened on the same database, and, on a backend whose transactions
+//! [`backend_epoch_is_stable`] with two stores opened on the same database, then [`restore_marks_device_seqs`] in
+//! the same test (it changes the database's epoch, so nothing else may read it meanwhile), and, on a backend whose
+//! transactions
 //! can deadlock, [`deadlock_loser_runs_again`] with a [`LockHolder`] on its own connection.
 //!
 //! These are test functions: they panic on a failed check.
@@ -3114,6 +3116,58 @@ pub async fn backend_epoch_is_stable<S: SyncStore>(first: &S, reopened: &S) {
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
     reopened.migrate().await.unwrap();
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
+}
+
+/// A restore (design §6.5): [`SyncStore::new_epoch`] gives the database a new epoch and marks every stored device
+/// sequence; a marked device's first entry skips ahead of the gap when the batch names it (never back, and never
+/// without it), and its commit clears the mark. A device with no sequence in a restored database may skip too.
+/// Changes the epoch of the whole database: run it where nothing else reads the epoch meanwhile.
+pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (a, b, kept) = (DeviceId::new_random(), DeviceId::new_random(), DeviceId::new_random());
+    let before: Vec<_> = [change(a, 1, vec![1]), change(a, 2, vec![2]), change(kept, 1, vec![3])].into();
+    commit(store, t, s, accepts(&before)).await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(!w.restored(a, NOW_MS).await.unwrap(), "no restore since its last commit");
+    drop(w);
+
+    let old = store.backend_epoch().await.unwrap();
+    let epoch = store.new_epoch(NOW_MS).await.unwrap();
+    assert_ne!(epoch, old);
+    assert_ne!(epoch.0, [0; 16]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(w.restored(a, NOW_MS).await.unwrap());
+    assert!(w.restored(b, NOW_MS).await.unwrap(), "no sequence in a database restored since");
+    assert!(!w.restored(b, NOW_MS + 1).await.unwrap(), "not after its grace");
+    assert_eq!(w.device_seqs(&[a]).await.unwrap(), vec![(a, DeviceSeq(2))], "the sequence itself stays");
+    drop(w);
+
+    // Not named: a gap is refused as ever. A seq at or below the stored one never goes, named or not.
+    let gap = change(a, 6, vec![6]);
+    let e = commit(store, t, s, accepts(std::slice::from_ref(&gap))).await.unwrap_err();
+    assert!(matches!(e, StoreError::DeviceSeqGap { expected: DeviceSeq(3), .. }), "{e:?}");
+    let back = CommitBatch { restored: vec![a], ..accepts(&[change(a, 2, vec![])]) };
+    assert!(matches!(commit(store, t, s, back).await.unwrap_err(), StoreError::DeviceSeqGap { .. }));
+    // Named: the first entry skips ahead, the next follows on, and the mark is gone.
+    let next = change(a, 7, vec![7]);
+    let out = commit(store, t, s, CommitBatch { restored: vec![a], ..accepts(&[gap, next]) }).await.unwrap();
+    assert_eq!(out.seqs, vec![Some(Seq(4)), Some(Seq(5))]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.device_seqs(&[a]).await.unwrap(), vec![(a, DeviceSeq(7))]);
+    assert!(!w.restored(a, NOW_MS).await.unwrap(), "its commit cleared the mark");
+    assert!(w.restored(kept, NOW_MS).await.unwrap(), "the others keep theirs");
+    drop(w);
+    let e = commit(store, t, s, accepts(&[change(a, 9, vec![])])).await.unwrap_err();
+    assert!(matches!(e, StoreError::DeviceSeqGap { expected: DeviceSeq(8), .. }), "{e:?}");
+    // A device the restore found nothing of starts where it goes on.
+    let out = commit(store, t, s, CommitBatch { restored: vec![b], ..accepts(&[change(b, 4, vec![])]) }).await;
+    assert_eq!(out.unwrap().seqs, vec![Some(Seq(6))]);
+
+    // `migrate` on a database whose epoch row was deleted after a restore marks it too; here it finds the epoch
+    // and changes nothing.
+    store.migrate().await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(!w.restored(a, NOW_MS).await.unwrap());
 }
 
 /// Spaces and members list in id order, a page at a time, per tenant.

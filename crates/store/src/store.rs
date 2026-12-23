@@ -414,6 +414,10 @@ impl Store {
             tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
+        if advance && !changes.is_empty() {
+            // Read from the log after a restore: no snapshot replaces what it applied (design §6.5).
+            tx.exec("DELETE FROM _ts_restored WHERE space = ?1", [space.as_bytes()])?;
+        }
         for q in quarantine {
             tx.exec(
                 "INSERT OR REPLACE INTO _ts_quarantine (change_id, space, seq, reason, body) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -427,14 +431,35 @@ impl Store {
         Ok(tags)
     }
 
+    /// The server already had one of our changes, at `seq` (a `Duplicate` in `PushResult`). As [`Store::ack`], except
+    /// for a change going again after a server restore (design §6.5): it only leaves its queue, since the space as the
+    /// server has it holds it already (in a snapshot read again, or in the log still to come).
+    pub fn ack_duplicate(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
+        if outbox_get(&self.conn, change)?.is_some() {
+            return self.ack(change, seq);
+        }
+        let tx = self.conn.transaction()?;
+        let tags = crate::restore::repush_held(&tx, &self.schema, change)?;
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(())
+    }
+
     /// The server accepted one of our changes at `seq` (from `PushResult`).
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
-        let Some((space, cs)) = outbox_get(&self.conn, change)? else { return Ok(()) };
+        let Some((space, cs)) = outbox_get(&self.conn, change)? else {
+            let tx = self.conn.transaction()?;
+            let tags = crate::restore::repush_taken(&tx, &self.schema, change, seq, None)?;
+            tx.commit()?;
+            self.notify(&tags);
+            return Ok(());
+        };
         if is_discarded(&cs) {
             // The server took its turn. If it had the change itself already (it was on its way when discarded), the
             // stream brings it here like another device's change: it isn't marked applied.
             let tx = self.conn.transaction()?;
             tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+            crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
             crate::left::synced_after_all(&tx, change, space)?;
             tx.commit()?;
             return Ok(());
@@ -461,7 +486,12 @@ impl Store {
     /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
-        let Some((cs, tags)) = unpend(&tx, &self.schema, change, false)? else { return Ok(ChangeTags::default()) };
+        let Some((cs, tags)) = unpend(&tx, &self.schema, change, false)? else {
+            let tags = crate::restore::repush_refused(&tx, &self.schema, change, code, message)?;
+            tx.commit()?;
+            self.notify(&tags);
+            return Ok(tags);
+        };
         // A discarded change the server refused had nothing in it to show.
         if !is_discarded(&cs) {
             tx.exec(
@@ -478,8 +508,14 @@ impl Store {
     /// The server accepted one of our changes at `seq` but replaced its ops with its own (a re-run mutation).
     pub fn rewritten(&mut self, change: ChangeId, seq: Seq, ops: Vec<Op>) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
-        let Some((space, mut cs)) = outbox_get(&tx, change)? else { return Ok(ChangeTags::default()) };
+        let Some((space, mut cs)) = outbox_get(&tx, change)? else {
+            let tags = crate::restore::repush_taken(&tx, &self.schema, change, seq, Some(ops))?;
+            tx.commit()?;
+            self.notify(&tags);
+            return Ok(tags);
+        };
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
+        crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
         if is_discarded(&cs) {
             crate::left::synced_after_all(&tx, change, space)?;
         }
@@ -499,17 +535,27 @@ impl Store {
         Ok(tags)
     }
 
-    /// Up to `limit` pending change sets of `space`, oldest first (upload is FIFO per space).
+    /// Up to `limit` pending change sets of `space`, oldest first (upload is FIFO per space): what this device wrote
+    /// that the server hasn't taken. Changes going again after a server restore aren't among them (they synced
+    /// once; see [`Store::pending_within`]).
     pub fn pending(&self, space: SpaceId, limit: usize) -> Result<Vec<ChangeSet>, StoreError> {
-        self.pending_within(space, limit, usize::MAX)
+        self.queue(space, limit, usize::MAX, false)
     }
 
-    /// The oldest pending change sets of `space`: at most `limit` of them, and no more than `max_bytes` of stored
-    /// bodies in all, except that the first always comes (so one large change still goes, alone). Rows past the
-    /// budget are never read.
+    /// The push queue of `space`, oldest first: the change sets going again after a server restore (design §6.5),
+    /// then the pending ones. At most `limit` of them, and no more than `max_bytes` of stored bodies in all, except
+    /// that the first always comes (so one large change still goes, alone). Rows past the budget are never read.
     pub fn pending_within(&self, space: SpaceId, limit: usize, max_bytes: usize) -> Result<Vec<ChangeSet>, StoreError> {
-        let mut st = self.conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n LIMIT ?2")?;
-        let mut rows = st.query(params![space.as_bytes(), limit as i64])?;
+        self.queue(space, limit, max_bytes, true)
+    }
+
+    fn queue(&self, space: SpaceId, limit: usize, max_bytes: usize, again: bool) -> Result<Vec<ChangeSet>, StoreError> {
+        // Change sets going again after a server restore come first: they are older than the outbox.
+        let mut st = self.conn.prepare_cached(
+            "SELECT body FROM (SELECT 0 AS q, device_seq AS o, body FROM _ts_repush WHERE space = ?1 AND ?3 \
+             UNION ALL SELECT 1, n, body FROM _ts_outbox WHERE space = ?1) ORDER BY q, o LIMIT ?2",
+        )?;
+        let mut rows = st.query(params![space.as_bytes(), limit as i64, again])?;
         let (mut out, mut bytes) = (Vec::new(), 0usize);
         while let Some(row) = rows.next()? {
             let body: Vec<u8> = row.get(0)?;
@@ -522,9 +568,16 @@ impl Store {
         Ok(out)
     }
 
-    /// Spaces with pending changes.
+    /// Spaces with pending changes (see [`Store::pending`]).
     pub fn pending_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT DISTINCT space FROM _ts_outbox")?;
+        let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
+    }
+
+    /// Spaces with a push queue (see [`Store::pending_within`]).
+    pub fn push_spaces(&self) -> Result<Vec<SpaceId>, StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT space FROM _ts_outbox UNION SELECT space FROM _ts_repush")?;
         let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
     }
@@ -672,7 +725,7 @@ pub(crate) fn is_discarded(cs: &ChangeSet) -> bool {
     cs.ops.is_empty() && cs.mutation.is_none()
 }
 
-fn mark_applied(
+pub(crate) fn mark_applied(
     conn: &Connection,
     space: SpaceId,
     change: ChangeId,
@@ -721,8 +774,16 @@ pub(crate) fn apply_one(
     // Our own change, back from the stream before its ack. The server sends changes without the ops of restricted
     // collections (design §6.3.2), so those come from the outbox copy, and only a subscription keeps their records
     // (as after an ack).
-    let mine = outbox_get(conn, cs.change_id)?;
+    // One going again after a server restore has its pushed copy in that queue.
+    let mine = match outbox_get(conn, cs.change_id)? {
+        Some(m) => Some(m),
+        None => crate::restore::queued(conn, cs.change_id)?,
+    };
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    if let Some((_, sent)) = &mine {
+        // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).
+        crate::restore::keep_acked(conn, space, sent, now_ms)?;
+    }
     let hidden: Vec<Op> = mine
         .map(|(_, m)| m.ops.into_iter().filter(|op| op.record().is_some() && schema.restricted(op.collection())))
         .into_iter()
@@ -758,7 +819,7 @@ pub(crate) fn apply_one(
 pub(crate) type CountedIn = BTreeMap<(CollectionId, RecordId), Counted>;
 
 /// Every device skips an op that can't apply in the same way, so a refused op isn't an error here.
-fn apply_base(
+pub(crate) fn apply_base(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
@@ -966,7 +1027,13 @@ pub(crate) fn flush_visible(
 /// Rebuilds the visible state of every record and kv entry `ops` touch: base plus the remaining pending ops.
 /// The space's outbox, oldest first.
 pub(crate) fn pending_of(conn: &Connection, space: SpaceId) -> Result<Vec<ChangeSet>, StoreError> {
-    let mut st = conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n")?;
+    // A change going again after a server restore whose effects aren't in the confirmed state (a snapshot replaced
+    // it, design §6.5) is on top too, until the server takes it.
+    let mut st = conn.prepare_cached(
+        "SELECT body FROM (SELECT 0 AS q, device_seq AS o, body FROM _ts_repush r WHERE space = ?1 AND NOT EXISTS \
+         (SELECT 1 FROM _ts_applied a WHERE a.change_id = r.change_id) \
+         UNION ALL SELECT 1, n, body FROM _ts_outbox WHERE space = ?1) ORDER BY q, o",
+    )?;
     let rows = st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
     rows.map(|b| dec(&b?)).collect()
 }

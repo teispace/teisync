@@ -248,6 +248,9 @@ pub enum Incoming {
         /// The account feed, to a `Hello` that asked for it from a server that keeps one; `None` otherwise and on
         /// every `Welcome` sent again on an open session (a full list).
         feed: Option<Box<WelcomeFeed>>,
+        /// The server database's id (`backend_epoch`); all zeros if the server sent none. A new one means the
+        /// server was restored from a backup.
+        backend_epoch: [u8; 16],
     },
     /// Results for one `Push`, in the same order.
     PushResult {
