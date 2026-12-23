@@ -236,5 +236,8 @@ would see nothing until the rides are written again.
 - **Visibility and sync rules** (design §6.3): new or changed streams and visibility get new buckets, built once at
   the first start-up that sees them. Deploy those schemas to every node at once, not node by node. Restricting a
   collection takes it out of the log, so phones on the old schema stop receiving it until they update.
+- **Fields joining a merge group** (design §4.2, `field_merge_group_joined`): fields merge last-writer-wins one by
+  one either way, so nothing diverges, but apps on the old schema still write them apart. The group holds whole once
+  every app version that writes those fields is built with it. Leaving a group is compatible.
 - **Anything the check calls breaking** gets the same treatment as `distance`: a new field (or collection) beside the
   old one, a backfill, then retiring the old one.

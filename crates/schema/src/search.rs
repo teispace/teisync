@@ -29,6 +29,9 @@
 /// Bumped whenever the keys of some word change: devices rebuild their search indexes then.
 pub const KEYS_VERSION: u32 = 1;
 
+/// Bumped whenever the server's terms of some record change ([`server_terms`]): servers rebuild their index then.
+const SERVER_FORMAT: u32 = 1;
+
 /// The shortest key used: one letter would match too much.
 const MIN_KEY: usize = 2;
 
@@ -374,6 +377,156 @@ fn is_independent(c: char) -> bool {
     ('\u{0904}'..='\u{0914}').contains(&c) || matches!(c, '\u{0960}' | '\u{0961}')
 }
 
+/// The most bytes of terms the server keeps for one record: words past it aren't searched on the server. Postgres
+/// refuses a `tsvector` over 1 MB, and a record that big would otherwise fail every commit.
+pub const MAX_SERVER_TERMS: usize = 256 * 1024;
+
+/// The terms the server's search index holds for a record's searchable texts, separated by spaces (design §14.2 B6).
+/// Plain ASCII words every backend's full-text index splits the same way (Postgres `simple`, MySQL InnoDB FULLTEXT,
+/// SQLite FTS5), at least three characters long (MySQL's shortest) and never one of MySQL's default stopwords (no
+/// stopword starts with `wr`, `kd` or `kl`): each word as written, `wr` and its folded form (lowercase, Latin
+/// diacritics folded, any other letter as `u` and its code point in hex), and its key, `kd` or `kl` and the key by
+/// the word's script. At most [`MAX_SERVER_TERMS`] bytes: the words of a longer text after that aren't kept.
+pub fn server_terms<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    let mut push = |term: &str| {
+        if out.len() + term.len() + 1 > MAX_SERVER_TERMS {
+            return false;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(term);
+        true
+    };
+    for text in texts {
+        for word in words(text) {
+            let written = written_term(word);
+            if written.len() > 2 && !push(&written) {
+                return out;
+            }
+            let tag = match script(word) {
+                Some(Script::Devanagari) => "kd",
+                Some(Script::Latin) => "kl",
+                None => continue,
+            };
+            for k in word_keys(word, false) {
+                if !push(&format!("{tag}{k}")) {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How well a record's `terms` ([`server_terms`]) match `query` ([`server_query`]), from the record alone (no
+/// statistics of other records, which may be other tenants'): for each word, its occurrences (a key counts half),
+/// saturating and weighed by the record's length as BM25 does, without the inverse document frequency. Higher is
+/// better; 0 when nothing matches.
+pub fn server_score(terms: &str, query: &[ServerTerm]) -> f64 {
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    /// A typical record's terms, standing in for the average length BM25 would take from every record.
+    const TYPICAL: f64 = 50.0;
+    let tokens: Vec<&str> = terms.split(' ').filter(|t| !t.is_empty()).collect();
+    let norm = 1.0 - B + B * tokens.len() as f64 / TYPICAL;
+    let mut score = 0.0;
+    for word in query {
+        let mut f = 0.0;
+        for token in &tokens {
+            let hit = |alt: &String| if word.prefix { token.starts_with(alt.as_str()) } else { *token == alt.as_str() };
+            if word.any.first().is_some_and(hit) {
+                f += 1.0;
+            } else if word.any.iter().skip(1).any(hit) {
+                f += 0.5;
+            }
+        }
+        score += f * (K1 + 1.0) / (f + K1 * norm);
+    }
+    score
+}
+
+/// One word of a server search: a record matches it when its terms hold any of `any`, each as a prefix when
+/// `prefix` (the word is still being typed).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ServerTerm {
+    /// The terms that match the word: as written, and by key ([`server_terms`]).
+    pub any: Vec<String>,
+    /// Whether each term is a prefix.
+    pub prefix: bool,
+}
+
+/// What a server search for `text` looks for, one [`ServerTerm`] per word, every one of which must match: the word
+/// as written, or by its key, a word typed in Latin letters among the keys of Devanagari words and one typed in
+/// Devanagari among the keys of both. The last word is a prefix unless the text ends after it. Empty when there is
+/// no word.
+pub fn server_query(text: &str) -> Vec<ServerTerm> {
+    let all: Vec<&str> = words(text).collect();
+    let typing = text.chars().next_back().is_some_and(in_word);
+    let last = all.len().saturating_sub(1);
+    all.iter()
+        .enumerate()
+        .map(|(n, word)| {
+            let prefix = typing && n == last;
+            let mut any = vec![written_term(word)];
+            let tags: &[&str] = match script(word) {
+                Some(Script::Devanagari) => &["kd", "kl"],
+                Some(Script::Latin) => &["kd"],
+                None => &[],
+            };
+            for key in query_keys(word, prefix) {
+                any.extend(tags.iter().map(|t| format!("{t}{key}")));
+            }
+            ServerTerm { any, prefix }
+        })
+        .collect()
+}
+
+/// A word as written, as a server term: `wr`, then each character folded (ASCII letters and digits as they are,
+/// Latin letters without their accents, any other letter or digit as `u` and its code point in hex; marks inside a
+/// word with them, zero-width joiners left out). A prefix of a word gives a prefix of its term.
+fn written_term(word: &str) -> String {
+    let mut out = String::from("wr");
+    for c in word.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if let Some(f) = fold_latin(c).filter(|f| !f.is_empty()) {
+            out.push_str(f);
+        } else if matches!(c, 'ṁ' | 'ṃ') {
+            out.push('m');
+        } else if matches!(c, '\u{0300}'..='\u{036F}' | '\u{200C}' | '\u{200D}') {
+            // Latin combining accents fold away, as precomposed ones do.
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "u{:04x}", u32::from(c));
+        }
+    }
+    out
+}
+
+/// What the server's index of collection `c` is built from, as an id: its id, the fields it indexes
+/// ([`Collection::server_fts`]) and the rules of [`server_terms`]. `None` when the server indexes nothing of it. A
+/// server builds the index again when the id changes.
+pub fn server_spec(c: &crate::Collection) -> Option<[u8; 16]> {
+    use sha2::{Digest, Sha256};
+    let fields = c.server_fts();
+    if fields.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"teisync search v1");
+    h.update(c.id.0.to_be_bytes());
+    for f in fields {
+        h.update(f.tag.0.to_be_bytes());
+    }
+    h.update(KEYS_VERSION.to_be_bytes());
+    h.update(SERVER_FORMAT.to_be_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&h.finalize()[..16]);
+    Some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +615,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn server_terms_are_ascii_words_both_scripts_meet_in() {
+        assert_eq!(server_terms(["Trip to Kathmandu!"]), "wrtrip kltrip wrto kltu wrkathmandu klktmdu");
+        assert_eq!(
+            server_terms(["नमस्ते"]),
+            "wru0928u092eu0938u094du0924u0947 kdnmsti",
+            "Devanagari as code points, then its key"
+        );
+        assert_eq!(server_terms(["Café a 2080"]), "wrcafe klkpi wra wr2080", "no key for one letter or digits");
+        assert_eq!(server_terms(["w"]), "wrw", "never MySQL's stopword www");
+        let long = "word ".repeat(100_000);
+        let capped = server_terms([long.as_str()]);
+        assert!(capped.len() <= MAX_SERVER_TERMS && capped.len() > MAX_SERVER_TERMS - 16, "{}", capped.len());
+        let all = server_terms(["काठमाडौं हिन्दी zindagi Kāṭhmāḍauṃ"]);
+        assert!(all.split(' ').all(|t| t.len() >= 3 && t.bytes().all(|b| b.is_ascii_alphanumeric())), "{all}");
+
+        // A Latin word looks among the keys of Devanagari words; a Devanagari word among both.
+        let q = server_query("kathmandu हिन्दी");
+        assert_eq!(q[0], ServerTerm { any: vec!["wrkathmandu".into(), "kdktmdu".into()], prefix: false });
+        assert_eq!(q[1].any[1..], ["kdhidi".to_owned(), "klhidi".to_owned()]);
+        assert!(q[1].prefix && q[1].any[0].starts_with("wru0939"));
+
+        // Scores come from the record alone: more of a word ranks higher, a key counts less, a longer record less.
+        let kathmandu = server_query("kathmandu ");
+        let score = |terms: &str| server_score(terms, &kathmandu);
+        assert!(score("wrkathmandu wrkathmandu") > score("wrkathmandu"));
+        assert!(score("wrkathmandu") > score("kdktmdu"));
+        assert!(score("wrkathmandu") > score(&format!("wrkathmandu {}", "wrother ".repeat(200))));
+        assert!(score("kdktmdu") > 0.0 && score("wrother") == 0.0);
+        assert!(server_score("wrkathmandu", &server_query("kath")) > 0.0, "a prefix");
+        assert!(server_query("kath ").iter().all(|t| !t.prefix));
+        assert_eq!(server_query(" - "), Vec::<ServerTerm>::new());
+        // A prefix of a word gives a prefix of its term, in either script.
+        assert!(written_term("काठमाडौं").starts_with(&written_term("काठ")));
+    }
+
+    #[test]
+    fn the_server_spec_follows_what_it_indexes() {
+        let s = |fields: &str, fts: &str| {
+            crate::Schema::from_toml(&format!("version = 1\n[collections.n]\nid = 1\nfields = {{ {fields} }}\n{fts}"))
+                .unwrap()
+        };
+        let plain = "a = { tag = 1, type = \"text\" }, b = { tag = 2, type = \"text\" }";
+        let one = server_spec(&s(plain, "fts = [\"a\"]").collections["n"]).unwrap();
+        assert_eq!(server_spec(&s(plain, "fts = [\"a\"]").collections["n"]), Some(one));
+        assert_ne!(server_spec(&s(plain, "fts = [\"a\", \"b\"]").collections["n"]), Some(one));
+        assert_eq!(server_spec(&s(plain, "").collections["n"]), None);
+        // Never what the server can't read or others may not see.
+        let hidden = "a = { tag = 1, type = \"text\", class = \"c3\" }, b = { tag = 2, type = \"text\", local = true }, \
+                      c = { tag = 3, type = \"text\", visibility = \"roles:[1]\" }";
+        let c = s(hidden, "fts = [\"a\", \"b\", \"c\"]");
+        assert_eq!(c.collections["n"].server_fts().len(), 0);
+        assert_eq!(server_spec(&c.collections["n"]), None);
+        let private = s(plain, "fts = [\"a\"]\nprivacy = \"private\"");
+        assert_eq!(server_spec(&private.collections["n"]), None);
     }
 
     #[test]
