@@ -123,6 +123,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
+| `map<max>` / `map<min>` | `put(k, v)` | Per key, the larger or smaller value, compared as `max` and `min` compare (read receipts, each member's best). Keys are put, never deleted. Same op and state encoding as `map` |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
@@ -138,6 +139,10 @@ written; in the create when it creates the record), so every field of the group 
 group's newest write wins for all of them. Concurrent edits never mix halves of two writes. A device that didn't hold
 the record, and a backend's ops request, write the whole group or are refused. This adds no kind, op or encoding: each field still merges `lww` by itself, so devices and
 servers on older schemas converge with newer ones, and every existing kind's behaviour and bytes are unchanged.
+
+**Typed maps** (#158) add kinds without changing any: `map<max>` and `map<min>` reuse the `put` op and the `map`
+field state on the wire and in storage, and every existing kind's behaviour and bytes are unchanged. A device whose
+schema doesn't have the field keeps its state as it does any unknown tag's.
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`

@@ -1,0 +1,25 @@
+# Typed maps (design §4.2): `map<max>` and `map<min>` are merge kinds of their own, so turning a map into one is breaking.
+=== old
+version = 1
+[collections.chat]
+id = 1
+[collections.chat.fields]
+read_up_to = { tag = 1, type = "map<i64>" }
+=== new
+version = 2
+[collections.chat]
+id = 1
+[collections.chat.fields]
+read_up_to = { tag = 1, type = "map<i64>", merge = "map<max>" }
+best = { tag = 2, type = "map<f64>", merge = "map<min>" }
+=== report
+schema 1 -> 2: 1 breaking, 0 needing care, 1 compatible
+
+breaking [field_merge_changed] chat.read_up_to: merge map -> map<max>
+  Devices on either schema would merge concurrent writes differently and diverge. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+compatible [field_added] chat.best: added (tag 2, map<f64>)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

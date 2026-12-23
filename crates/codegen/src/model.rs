@@ -31,8 +31,11 @@ pub(crate) enum Writes {
     Counter,
     /// A set: `add` and `remove` an element.
     Set,
-    /// A map: `put` and `del` a key.
-    Map,
+    /// A map: `put` a key, and `del` one (not in `map<max>` and `map<min>`, whose keys are only put).
+    Map {
+        /// Whether keys are deleted.
+        del: bool,
+    },
 }
 
 /// One field of a record.
@@ -193,7 +196,8 @@ fn writes(kind: MergeKind) -> Writes {
     match kind {
         MergeKind::Counter => Writes::Counter,
         MergeKind::Set => Writes::Set,
-        MergeKind::Map => Writes::Map,
+        MergeKind::Map => Writes::Map { del: true },
+        MergeKind::MapMax | MergeKind::MapMin => Writes::Map { del: false },
         MergeKind::Review => Writes::Review,
         _ => Writes::Register,
     }
@@ -225,7 +229,7 @@ pub(crate) fn records(schema: &Schema, reserved: &[&str]) -> Result<Vec<Record>,
                 )));
             }
             let prop = escape(plain, reserved);
-            let merge = format!("{:?}", f.merge).to_lowercase();
+            let merge = teisync_schema::merge_name(f.merge);
             let mut aliases = Vec::new();
             for a in &f.aliases {
                 if !is_identifier(a) {
