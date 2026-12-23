@@ -37,6 +37,9 @@ pub struct Window {
     pub error: Option<String>,
     /// The records, in order, as visible on this device.
     pub rows: Vec<Row>,
+    /// A query stream's next page (design §6.4): pass it as the `cursor` parameter of a subscription to the same
+    /// stream and parameters. `None`: no more pages, or a stream that isn't paged.
+    pub next_cursor: Option<Vec<u8>>,
 }
 
 /// A subscription to (re)send.
@@ -240,6 +243,20 @@ impl Store {
         ids: &[(CollectionId, RecordId)],
         records: &[Record],
     ) -> Result<ChangeTags, StoreError> {
+        self.apply_window_page(id, space, list_version, ids, records, &[])
+    }
+
+    /// [`Store::apply_window`] for a page of a query stream (design §6.4), with the cursor of the next page (empty:
+    /// none).
+    pub fn apply_window_page(
+        &mut self,
+        id: u64,
+        space: SpaceId,
+        list_version: u64,
+        ids: &[(CollectionId, RecordId)],
+        records: &[Record],
+        next_cursor: &[u8],
+    ) -> Result<ChangeTags, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
         let held: Option<i64> = tx
@@ -268,13 +285,15 @@ impl Store {
             }
         }
         tx.exec(
-            "UPDATE _ts_sub SET space = ?2, list_version = ?3, ids = ?4, updated_ms = ?5, error = NULL WHERE id = ?1",
+            "UPDATE _ts_sub SET space = ?2, list_version = ?3, ids = ?4, updated_ms = ?5, error = NULL, \
+             next_cursor = ?6 WHERE id = ?1",
             params![
                 i64::try_from(id).unwrap_or(-1),
                 space.as_bytes(),
                 i64::try_from(list_version).unwrap_or(i64::MAX),
                 enc(&list)?,
-                i64::try_from(now).unwrap_or(i64::MAX)
+                i64::try_from(now).unwrap_or(i64::MAX),
+                (!next_cursor.is_empty()).then_some(next_cursor)
             ],
         )?;
         tx.commit()?;
@@ -317,16 +336,19 @@ impl Store {
 
     /// A subscription's list with its records as this device shows them (records not on the device are skipped).
     pub fn window(&self, id: u64) -> Result<Option<Window>, StoreError> {
-        type Raw = (String, Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>, i64, Option<String>);
+        type Raw = (String, Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>, i64, Option<String>, Option<Vec<u8>>);
         let raw: Option<Raw> = self
             .conn
             .row(
-                "SELECT stream, params, space, list_version, ids, updated_ms, error FROM _ts_sub WHERE id = ?1",
+                "SELECT stream, params, space, list_version, ids, updated_ms, error, next_cursor FROM _ts_sub \
+                 WHERE id = ?1",
                 params![i64::try_from(id).unwrap_or(-1)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )
             .optional()?;
-        let Some((stream, params, space, list_version, ids, updated_ms, error)) = raw else { return Ok(None) };
+        let Some((stream, params, space, list_version, ids, updated_ms, error, next_cursor)) = raw else {
+            return Ok(None);
+        };
         let space =
             space.map(|b| SpaceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("space id".into()))).transpose()?;
         let ids: Ids = ids.map(|b| dec(&b)).transpose()?.unwrap_or_default();
@@ -348,6 +370,7 @@ impl Store {
             updated_ms: u64::try_from(updated_ms).unwrap_or_default(),
             error,
             rows,
+            next_cursor,
         }))
     }
 }

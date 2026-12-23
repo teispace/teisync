@@ -199,6 +199,7 @@ import com.teispace.teisync.proto.client.v1.stopRequest
 import com.teispace.teisync.proto.client.v1.subscribeRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
+import com.teispace.teisync.proto.client.v1.wakeSpaceRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -1196,6 +1197,15 @@ public class TeisyncClient(
         call(Method.METHOD_DISMISS_LEFT_SPACES, dismissLeftSpacesRequest { this.spaces.addAll(spaces) })
     }
 
+    /**
+     * Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
+     * synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected) and
+     * kept up while the client runs.
+     */
+    public suspend fun wakeSpace(space: ByteString) {
+        call(Method.METHOD_WAKE_SPACE, wakeSpaceRequest { this.space = space })
+    }
+
     /** Changes from the server this device couldn't open (a missing key, a bad signature). */
     public suspend fun quarantined(): List<Quarantined> =
         QuarantinedReply.parseFrom(call(Method.METHOD_QUARANTINED, quarantinedRequest {})).changesList
@@ -1275,6 +1285,27 @@ public class TeisyncClient(
         val request = subscribeRequest {
             this.stream = stream
             this.params.putAll(params)
+        }
+        return SubscribeReply.parseFrom(call(Method.METHOD_SUBSCRIBE, request)).id
+    }
+
+    /**
+     * Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most [limit] records
+     * (1 to 1000), the first page with an empty [cursor], the next with the
+     * `nextCursor` of the page before's window. Each page is a subscription of its own, kept on this device and read
+     * with [window], offline too; unsubscribe from the pages the app no longer shows.
+     */
+    public suspend fun subscribePage(
+        stream: String,
+        params: Map<String, Value> = emptyMap(),
+        limit: Int,
+        cursor: ByteString = ByteString.EMPTY,
+    ): Long {
+        val request = subscribeRequest {
+            this.stream = stream
+            this.params.putAll(params)
+            this.limit = limit
+            this.cursor = cursor
         }
         return SubscribeReply.parseFrom(call(Method.METHOD_SUBSCRIBE, request)).id
     }
@@ -2236,6 +2267,20 @@ public class TeisyncClient(
             personalSpace = DeriveIdRequestKt.personalSpaceOf {
                 this.tenant = tenant
                 this.account = account
+            }
+        }
+
+    /**
+     * The one space of [kind] two accounts share (a direct-message thread, a shared ride): both sides derive the same
+     * id without asking the server, whichever account comes first.
+     */
+    public suspend fun directSpace(tenant: ByteString, kind: String, a: ByteString, b: ByteString): ByteString =
+        derive {
+            directSpace = DeriveIdRequestKt.directSpaceOf {
+                this.tenant = tenant
+                this.kind = kind
+                this.a = a
+                this.b = b
             }
         }
 

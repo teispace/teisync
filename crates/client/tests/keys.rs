@@ -40,6 +40,8 @@ fn key_events_apply_in_order_and_gaps_pull() {
             server_ms: 0,
             account: teisync_foundation::AccountId::from_bytes([1; 16]),
             spaces: vec![],
+            feed: None,
+            backend_epoch: [0; 16],
         }),
     );
 

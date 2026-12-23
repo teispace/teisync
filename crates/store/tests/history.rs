@@ -439,3 +439,76 @@ fn an_old_delete_isnt_undone_over_a_later_one() {
     assert_eq!((undone.undone, undone.skipped[0].reason), (false, SkipReason::ChangedSince));
     assert!(s.get(space, "note", note).unwrap().unwrap().deleted, "the later delete stands");
 }
+
+const RESTORED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+history_days = 90
+fields = { body = { tag = 1, type = "text" }, tags = { tag = 2, type = "set<text>", merge = "set" }, draft = { tag = 3, type = "text", local = true } }
+"#;
+
+/// After a server restore (#184), the changes going again keep one history entry each (a device's local fields
+/// included), an undo stays undone, and one the server refuses leaves the history with its effects.
+#[test]
+fn changes_going_again_after_a_restore_keep_one_entry_and_an_undo_stays() {
+    let t = Arc::new(AtomicU64::new(1_000));
+    let schema = schema_of(RESTORED);
+    let mut s = Store::open_in_memory(schema.clone(), Arc::new(TestClock(t))).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let (note, created) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let ((), edited) = s
+        .write(space, |w| {
+            w.set("note", note, "body", "b")?;
+            w.set("note", note, "draft", "mine")
+        })
+        .unwrap();
+    let ((), tagged) = s.write(space, |w| w.set_add("note", note, "tags", "x")).unwrap();
+    let mut sent = s.pending(space, 10).unwrap();
+    for (i, cs) in sent.iter().enumerate() {
+        s.ack(cs.change_id, Seq(i as u64 + 1)).unwrap();
+    }
+    let undone = s.undo(edited.unwrap()).unwrap();
+    let undo = undone.change.unwrap();
+    sent.extend(s.pending(space, 10).unwrap());
+    s.ack(undo, Seq(4)).unwrap();
+    let body = |s: &Store| s.get(space, "note", note).unwrap().unwrap().get("body");
+    assert_eq!(body(&s), Value::from("a"));
+    let before: Vec<_> = s.history(space, "note", note).unwrap();
+    assert_eq!(before.len(), 4);
+
+    // The server is restored to just after the create, its log starting above 0: the space comes back as a snapshot.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    assert_eq!(s.repush_count().unwrap(), 4);
+    let coll = schema.by_id(teisync_foundation::CollectionId(1)).unwrap();
+    let mut rec = teisync_merge::Record::new(coll.id, note);
+    rec.apply_change(&sent[0], &|t| coll.merge_kind(t), coll.delete);
+    s.apply_snapshot(space, Seq(1), true, b"", b"end", &[rec], false).unwrap();
+    assert_eq!(body(&s), Value::from("a"), "the queued changes stay on top, the undo last");
+
+    // The server had the create; the edit comes back on the stream before its answer; the tag is refused; the undo
+    // is taken.
+    s.ack_duplicate(created.unwrap(), Seq(1)).unwrap();
+    s.apply_remote(space, &[(Seq(2), sent[1].clone())]).unwrap();
+    s.ack(edited.unwrap(), Seq(2)).unwrap();
+    s.reject(tagged.unwrap(), "forbidden", "no").unwrap();
+    s.ack(undo, Seq(3)).unwrap();
+    s.apply_remote(space, &[(Seq(3), sent[3].clone())]).unwrap();
+    assert_eq!(s.repush_count().unwrap(), 0);
+    assert_eq!(body(&s), Value::from("a"), "the edit going again doesn't undo the undo");
+    assert_eq!(s.get(space, "note", note).unwrap().unwrap().get("tags"), Value::Null, "the refused tag left");
+
+    let after = s.history(space, "note", note).unwrap();
+    let ids: Vec<_> = after.iter().map(|e| e.change_id).collect();
+    assert_eq!(ids, vec![undo, edited.unwrap(), created.unwrap()], "one entry each; the refused one left");
+    let edit = &after[1];
+    let fields: Vec<_> = edit.fields.iter().map(|f| (f.field.as_str(), f.before.clone(), f.after.clone())).collect();
+    assert_eq!(
+        fields,
+        vec![("body", Value::from("a"), Value::from("b")), ("draft", Value::Null, Value::from("mine"))],
+        "the edit's entry keeps the local field it wrote"
+    );
+    assert_eq!(after[0].fields[0].before, Value::from("b"));
+    assert_eq!(after[0].fields[0].after, Value::from("a"));
+}

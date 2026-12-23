@@ -56,6 +56,10 @@ pub enum StoreError {
     /// Stored data couldn't be decoded.
     #[error("stored data is damaged: {0}")]
     Corrupt(String),
+    /// The file no space holds yet is bound to another account's upload
+    /// ([`SyncStore::blob_claim`](crate::SyncStore::blob_claim)): only that account may commit it. Nothing was written.
+    #[error("the file is another account's upload")]
+    BlobTaken,
     /// A limit the app's backend set was reached (design §8.3); the message starts with `limit_reached`.
     #[error("{0}")]
     LimitReached(String),
@@ -82,7 +86,7 @@ impl StoreError {
             Self::SpaceExists | Self::DuplicateChange(_) | Self::MemberChanged | Self::FeedOrder { .. } => {
                 ErrorKind::Conflict
             }
-            Self::NotWritable(_) => ErrorKind::Forbidden,
+            Self::NotWritable(_) | Self::BlobTaken => ErrorKind::Forbidden,
             Self::DeviceSeqGap { .. } | Self::Invalid(_) => ErrorKind::Invalid,
             Self::TooLarge(_) => ErrorKind::TooLarge,
             Self::Pruned { .. } => ErrorKind::MustResync,
@@ -103,6 +107,7 @@ mod tests {
         assert_eq!(StoreError::Pruned { floor: Seq(3) }.kind(), ErrorKind::MustResync);
         assert_eq!(StoreError::NotWritable(SpaceStatus::Frozen).kind(), ErrorKind::Forbidden);
         assert_eq!(StoreError::LimitReached("limit_reached".into()).kind(), ErrorKind::Quota);
+        assert_eq!(StoreError::BlobTaken.kind(), ErrorKind::Forbidden);
         let e = StoreError::backend(ErrorKind::Retry, "serialization failure");
         assert_eq!(e.kind(), ErrorKind::Retry);
         assert_eq!(e.to_string(), "retry: serialization failure");

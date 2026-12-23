@@ -263,7 +263,7 @@ fn held_in(conn: &Connection, id: u64, space: SpaceId) -> Result<Vec<Key>, Store
 
 /// How `space` syncs on this device, from the last handshake's grants: `None` when no grant lists it (never
 /// granted, or the account left it). A private space syncs in full whatever its kind says.
-fn sync_of(conn: &Connection, schema: &Schema, space: SpaceId) -> Result<Option<SyncMode>, StoreError> {
+pub(crate) fn sync_of(conn: &Connection, schema: &Schema, space: SpaceId) -> Result<Option<SyncMode>, StoreError> {
     let grant: Option<(String, i16)> = conn
         .row("SELECT kind, mode FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;

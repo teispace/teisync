@@ -146,7 +146,7 @@ impl World {
     /// A signed-in device: a session, and a store that knows the account's spaces.
     async fn device(&self, account: AccountId) -> (Session, Store) {
         let dev = Store::open_in_memory(self.schema.clone(), self.clock.clone()).unwrap();
-        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
         let (session, out) = self.server.hello(self.tenant, account, &hello).await.unwrap();
         let Incoming::Welcome { spaces, .. } = &out[0] else { panic!() };
         let mut dev = dev;
@@ -333,6 +333,10 @@ async fn spaces_access_and_parameters_bound_what_a_subscription_reads() {
     let id = da.subscribe("list_recent", &BTreeMap::new()).unwrap();
     assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
     let id = da.subscribe("list_recent", &BTreeMap::from([("list".to_owned(), Value::I64(3))])).unwrap();
+    assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
+    // A rule stream is read whole: asking it for a page is refused (design §6.4, queries).
+    let paged = BTreeMap::from([(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(10))]);
+    let id = da.subscribe("my_open_tasks", &paged).unwrap();
     assert_eq!(sync(&w.server, &sa, &mut da, id).await.error, Some(ErrorKind::Invalid));
     // An unknown stream isn't a rule (it may be a window).
     assert!(w.server.subscribe_rules(&sa, 9, "nope", &BTreeMap::new(), &[], None).await.unwrap().is_none());

@@ -994,6 +994,630 @@ public  final class DeriveIdRequest extends
     }
   }
 
+  public interface DirectSpaceOfOrBuilder extends
+      // @@protoc_insertion_point(interface_extends:teisync.client.v1.DeriveIdRequest.DirectSpaceOf)
+      com.google.protobuf.MessageLiteOrBuilder {
+
+    /**
+     * <pre>
+     * The tenant (16 bytes).
+     * </pre>
+     *
+     * <code>bytes tenant = 1;</code>
+     * @return The tenant.
+     */
+    com.google.protobuf.ByteString getTenant();
+
+    /**
+     * <pre>
+     * The app's space kind.
+     * </pre>
+     *
+     * <code>string kind = 2;</code>
+     * @return The kind.
+     */
+    java.lang.String getKind();
+    /**
+     * <pre>
+     * The app's space kind.
+     * </pre>
+     *
+     * <code>string kind = 2;</code>
+     * @return The bytes for kind.
+     */
+    com.google.protobuf.ByteString
+        getKindBytes();
+
+    /**
+     * <pre>
+     * One account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes a = 3;</code>
+     * @return The a.
+     */
+    com.google.protobuf.ByteString getA();
+
+    /**
+     * <pre>
+     * The other account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes b = 4;</code>
+     * @return The b.
+     */
+    com.google.protobuf.ByteString getB();
+  }
+  /**
+   * <pre>
+   * The space of `kind` that accounts `a` and `b` share in `tenant` (the order of `a` and `b` doesn't matter).
+   * </pre>
+   *
+   * Protobuf type {@code teisync.client.v1.DeriveIdRequest.DirectSpaceOf}
+   */
+  public  static final class DirectSpaceOf extends
+      com.google.protobuf.GeneratedMessageLite<
+          DirectSpaceOf, DirectSpaceOf.Builder> implements
+      // @@protoc_insertion_point(message_implements:teisync.client.v1.DeriveIdRequest.DirectSpaceOf)
+      DirectSpaceOfOrBuilder {
+    private DirectSpaceOf() {
+      tenant_ = com.google.protobuf.ByteString.EMPTY;
+      kind_ = "";
+      a_ = com.google.protobuf.ByteString.EMPTY;
+      b_ = com.google.protobuf.ByteString.EMPTY;
+    }
+    public static final int TENANT_FIELD_NUMBER = 1;
+    private com.google.protobuf.ByteString tenant_;
+    /**
+     * <pre>
+     * The tenant (16 bytes).
+     * </pre>
+     *
+     * <code>bytes tenant = 1;</code>
+     * @return The tenant.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getTenant() {
+      return tenant_;
+    }
+    /**
+     * <pre>
+     * The tenant (16 bytes).
+     * </pre>
+     *
+     * <code>bytes tenant = 1;</code>
+     * @param value The tenant to set.
+     */
+    private void setTenant(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      tenant_ = value;
+    }
+    /**
+     * <pre>
+     * The tenant (16 bytes).
+     * </pre>
+     *
+     * <code>bytes tenant = 1;</code>
+     */
+    private void clearTenant() {
+
+      tenant_ = getDefaultInstance().getTenant();
+    }
+
+    public static final int KIND_FIELD_NUMBER = 2;
+    private java.lang.String kind_;
+    /**
+     * <pre>
+     * The app's space kind.
+     * </pre>
+     *
+     * <code>string kind = 2;</code>
+     * @return The kind.
+     */
+    @java.lang.Override
+    public java.lang.String getKind() {
+      return kind_;
+    }
+    /**
+     * <pre>
+     * The app's space kind.
+     * </pre>
+     *
+     * <code>string kind = 2;</code>
+     * @return The bytes for kind.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getKindBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(kind_);
+    }
+    /**
+     * <pre>
+     * The app's space kind.
+     * </pre>
+     *
+     * <code>string kind = 2;</code>
+     * @param value The kind to set.
+     */
+    private void setKind(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      kind_ = value;
+    }
+    /**
+     * <pre>
+     * The app's space kind.
+     * </pre>
+     *
+     * <code>string kind = 2;</code>
+     */
+    private void clearKind() {
+
+      kind_ = getDefaultInstance().getKind();
+    }
+    /**
+     * <pre>
+     * The app's space kind.
+     * </pre>
+     *
+     * <code>string kind = 2;</code>
+     * @param value The bytes for kind to set.
+     */
+    private void setKindBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      kind_ = value.toStringUtf8();
+
+    }
+
+    public static final int A_FIELD_NUMBER = 3;
+    private com.google.protobuf.ByteString a_;
+    /**
+     * <pre>
+     * One account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes a = 3;</code>
+     * @return The a.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getA() {
+      return a_;
+    }
+    /**
+     * <pre>
+     * One account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes a = 3;</code>
+     * @param value The a to set.
+     */
+    private void setA(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      a_ = value;
+    }
+    /**
+     * <pre>
+     * One account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes a = 3;</code>
+     */
+    private void clearA() {
+
+      a_ = getDefaultInstance().getA();
+    }
+
+    public static final int B_FIELD_NUMBER = 4;
+    private com.google.protobuf.ByteString b_;
+    /**
+     * <pre>
+     * The other account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes b = 4;</code>
+     * @return The b.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getB() {
+      return b_;
+    }
+    /**
+     * <pre>
+     * The other account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes b = 4;</code>
+     * @param value The b to set.
+     */
+    private void setB(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      b_ = value;
+    }
+    /**
+     * <pre>
+     * The other account (16 bytes).
+     * </pre>
+     *
+     * <code>bytes b = 4;</code>
+     */
+    private void clearB() {
+
+      b_ = getDefaultInstance().getB();
+    }
+
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        java.nio.ByteBuffer data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        java.nio.ByteBuffer data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        com.google.protobuf.ByteString data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        com.google.protobuf.ByteString data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(byte[] data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        byte[] data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseDelimitedFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseDelimitedFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        com.google.protobuf.CodedInputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf parseFrom(
+        com.google.protobuf.CodedInputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static Builder newBuilder() {
+      return (Builder) DEFAULT_INSTANCE.createBuilder();
+    }
+    public static Builder newBuilder(com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf prototype) {
+      return DEFAULT_INSTANCE.createBuilder(prototype);
+    }
+
+    /**
+     * <pre>
+     * The space of `kind` that accounts `a` and `b` share in `tenant` (the order of `a` and `b` doesn't matter).
+     * </pre>
+     *
+     * Protobuf type {@code teisync.client.v1.DeriveIdRequest.DirectSpaceOf}
+     */
+    public static final class Builder extends
+        com.google.protobuf.GeneratedMessageLite.Builder<
+          com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf, Builder> implements
+        // @@protoc_insertion_point(builder_implements:teisync.client.v1.DeriveIdRequest.DirectSpaceOf)
+        com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOfOrBuilder {
+      // Construct using com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.newBuilder()
+      private Builder() {
+        super(DEFAULT_INSTANCE);
+      }
+
+
+      /**
+       * <pre>
+       * The tenant (16 bytes).
+       * </pre>
+       *
+       * <code>bytes tenant = 1;</code>
+       * @return The tenant.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getTenant() {
+        return instance.getTenant();
+      }
+      /**
+       * <pre>
+       * The tenant (16 bytes).
+       * </pre>
+       *
+       * <code>bytes tenant = 1;</code>
+       * @param value The tenant to set.
+       * @return This builder for chaining.
+       */
+      public Builder setTenant(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setTenant(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The tenant (16 bytes).
+       * </pre>
+       *
+       * <code>bytes tenant = 1;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearTenant() {
+        copyOnWrite();
+        instance.clearTenant();
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The app's space kind.
+       * </pre>
+       *
+       * <code>string kind = 2;</code>
+       * @return The kind.
+       */
+      @java.lang.Override
+      public java.lang.String getKind() {
+        return instance.getKind();
+      }
+      /**
+       * <pre>
+       * The app's space kind.
+       * </pre>
+       *
+       * <code>string kind = 2;</code>
+       * @return The bytes for kind.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getKindBytes() {
+        return instance.getKindBytes();
+      }
+      /**
+       * <pre>
+       * The app's space kind.
+       * </pre>
+       *
+       * <code>string kind = 2;</code>
+       * @param value The kind to set.
+       * @return This builder for chaining.
+       */
+      public Builder setKind(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setKind(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The app's space kind.
+       * </pre>
+       *
+       * <code>string kind = 2;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearKind() {
+        copyOnWrite();
+        instance.clearKind();
+        return this;
+      }
+      /**
+       * <pre>
+       * The app's space kind.
+       * </pre>
+       *
+       * <code>string kind = 2;</code>
+       * @param value The bytes for kind to set.
+       * @return This builder for chaining.
+       */
+      public Builder setKindBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setKindBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * One account (16 bytes).
+       * </pre>
+       *
+       * <code>bytes a = 3;</code>
+       * @return The a.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getA() {
+        return instance.getA();
+      }
+      /**
+       * <pre>
+       * One account (16 bytes).
+       * </pre>
+       *
+       * <code>bytes a = 3;</code>
+       * @param value The a to set.
+       * @return This builder for chaining.
+       */
+      public Builder setA(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setA(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * One account (16 bytes).
+       * </pre>
+       *
+       * <code>bytes a = 3;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearA() {
+        copyOnWrite();
+        instance.clearA();
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The other account (16 bytes).
+       * </pre>
+       *
+       * <code>bytes b = 4;</code>
+       * @return The b.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getB() {
+        return instance.getB();
+      }
+      /**
+       * <pre>
+       * The other account (16 bytes).
+       * </pre>
+       *
+       * <code>bytes b = 4;</code>
+       * @param value The b to set.
+       * @return This builder for chaining.
+       */
+      public Builder setB(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setB(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The other account (16 bytes).
+       * </pre>
+       *
+       * <code>bytes b = 4;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearB() {
+        copyOnWrite();
+        instance.clearB();
+        return this;
+      }
+
+      // @@protoc_insertion_point(builder_scope:teisync.client.v1.DeriveIdRequest.DirectSpaceOf)
+    }
+    @java.lang.Override
+    @java.lang.SuppressWarnings({"ThrowNull"})
+    protected final java.lang.Object dynamicMethod(
+        com.google.protobuf.GeneratedMessageLite.MethodToInvoke method,
+        java.lang.Object arg0, java.lang.Object arg1) {
+      switch (method) {
+        case NEW_MUTABLE_INSTANCE: {
+          return new com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf();
+        }
+        case NEW_BUILDER: {
+          return new Builder();
+        }
+        case BUILD_MESSAGE_INFO: {
+            java.lang.Object[] objects = new java.lang.Object[] {
+              "tenant_",
+              "kind_",
+              "a_",
+              "b_",
+            };
+            java.lang.String info =
+                "\u0000\u0004\u0000\u0000\u0001\u0004\u0004\u0000\u0000\u0000\u0001\n\u0002\u0208" +
+                "\u0003\n\u0004\n";
+            return newMessageInfo(DEFAULT_INSTANCE, info, objects);
+        }
+        case GET_DEFAULT_INSTANCE: {
+          return DEFAULT_INSTANCE;
+        }
+        case GET_PARSER: {
+          com.google.protobuf.Parser<com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf> parser = PARSER;
+          if (parser == null) {
+            synchronized (com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.class) {
+              parser = PARSER;
+              if (parser == null) {
+                parser =
+                    new DefaultInstanceBasedParser<com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf>(
+                        DEFAULT_INSTANCE);
+                PARSER = parser;
+              }
+            }
+          }
+          return parser;
+        }
+        case GET_MEMOIZED_IS_INITIALIZED: {
+          return (byte) 1;
+        }
+        // SET_MEMOIZED_IS_INITIALIZED is never called for this message.
+        // So it can do anything. Combine with default case for smaller codegen.
+        case SET_MEMOIZED_IS_INITIALIZED:
+      }
+      // Should never happen. Generates tight code to throw an exception.
+      throw null;
+    }
+
+
+    // @@protoc_insertion_point(class_scope:teisync.client.v1.DeriveIdRequest.DirectSpaceOf)
+    private static final com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf DEFAULT_INSTANCE;
+    static {
+      DirectSpaceOf defaultInstance = new DirectSpaceOf();
+      // New instances are implicitly immutable so no need to make
+      // immutable.
+      DEFAULT_INSTANCE = defaultInstance;
+      com.google.protobuf.GeneratedMessageLite.registerDefaultInstance(
+        DirectSpaceOf.class, defaultInstance);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf getDefaultInstance() {
+      return DEFAULT_INSTANCE;
+    }
+
+    private static volatile com.google.protobuf.Parser<DirectSpaceOf> PARSER;
+
+    public static com.google.protobuf.Parser<DirectSpaceOf> parser() {
+      return DEFAULT_INSTANCE.getParserForType();
+    }
+  }
+
   public interface RecordOfOrBuilder extends
       // @@protoc_insertion_point(interface_extends:teisync.client.v1.DeriveIdRequest.RecordOf)
       com.google.protobuf.MessageLiteOrBuilder {
@@ -1534,6 +2158,7 @@ public  final class DeriveIdRequest extends
     ACCOUNT(1),
     PERSONAL_SPACE(2),
     RECORD(3),
+    DIRECT_SPACE(4),
     KIND_NOT_SET(0);
     private final int value;
     private KindCase(int value) {
@@ -1552,6 +2177,7 @@ public  final class DeriveIdRequest extends
         case 1: return ACCOUNT;
         case 2: return PERSONAL_SPACE;
         case 3: return RECORD;
+        case 4: return DIRECT_SPACE;
         case 0: return KIND_NOT_SET;
         default: return null;
       }
@@ -1778,6 +2404,76 @@ public  final class DeriveIdRequest extends
    */
   private void clearRecord() {
     if (kindCase_ == 3) {
+      kindCase_ = 0;
+      kind_ = null;
+    }
+  }
+
+  public static final int DIRECT_SPACE_FIELD_NUMBER = 4;
+  /**
+   * <pre>
+   * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+   */
+  @java.lang.Override
+  public boolean hasDirectSpace() {
+    return kindCase_ == 4;
+  }
+  /**
+   * <pre>
+   * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf getDirectSpace() {
+    if (kindCase_ == 4) {
+       return (com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf) kind_;
+    }
+    return com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.getDefaultInstance();
+  }
+  /**
+   * <pre>
+   * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+   */
+  private void setDirectSpace(com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf value) {
+    java.util.Objects.requireNonNull(value);
+    kind_ = value;
+    kindCase_ = 4;
+  }
+  /**
+   * <pre>
+   * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+   */
+  private void mergeDirectSpace(com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf value) {
+    java.util.Objects.requireNonNull(value);
+    if (kindCase_ == 4 &&
+        kind_ != com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.getDefaultInstance()) {
+      kind_ = com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.newBuilder((com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf) kind_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      kind_ = value;
+    }
+    kindCase_ = 4;
+  }
+  /**
+   * <pre>
+   * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+   */
+  private void clearDirectSpace() {
+    if (kindCase_ == 4) {
       kindCase_ = 0;
       kind_ = null;
     }
@@ -2112,6 +2808,78 @@ public  final class DeriveIdRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+     */
+    @java.lang.Override
+    public boolean hasDirectSpace() {
+      return instance.hasDirectSpace();
+    }
+    /**
+     * <pre>
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf getDirectSpace() {
+      return instance.getDirectSpace();
+    }
+    /**
+     * <pre>
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+     */
+    public Builder setDirectSpace(com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf value) {
+      copyOnWrite();
+      instance.setDirectSpace(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+     */
+    public Builder setDirectSpace(
+        com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.Builder builderForValue) {
+      copyOnWrite();
+      instance.setDirectSpace(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+     */
+    public Builder mergeDirectSpace(com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf value) {
+      copyOnWrite();
+      instance.mergeDirectSpace(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The one space of a kind two accounts share (a direct-message thread, a shared ride).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.DeriveIdRequest.DirectSpaceOf direct_space = 4;</code>
+     */
+    public Builder clearDirectSpace() {
+      copyOnWrite();
+      instance.clearDirectSpace();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.DeriveIdRequest)
   }
   @java.lang.Override
@@ -2133,10 +2901,11 @@ public  final class DeriveIdRequest extends
             com.teispace.teisync.proto.client.v1.DeriveIdRequest.AccountOf.class,
             com.teispace.teisync.proto.client.v1.DeriveIdRequest.PersonalSpaceOf.class,
             com.teispace.teisync.proto.client.v1.DeriveIdRequest.RecordOf.class,
+            com.teispace.teisync.proto.client.v1.DeriveIdRequest.DirectSpaceOf.class,
           };
           java.lang.String info =
-              "\u0000\u0003\u0001\u0000\u0001\u0003\u0003\u0000\u0000\u0000\u0001<\u0000\u0002<" +
-              "\u0000\u0003<\u0000";
+              "\u0000\u0004\u0001\u0000\u0001\u0004\u0004\u0000\u0000\u0000\u0001<\u0000\u0002<" +
+              "\u0000\u0003<\u0000\u0004<\u0000";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
-use teisync_store::{Franked, Quarantined, SnapshotTook, Store, StoreError};
+use teisync_store::{FeedList, Franked, Quarantined, SnapshotTook, Store, StoreError};
 
-use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
+use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
 use crate::seal::{Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
@@ -64,6 +64,9 @@ pub enum Event {
         /// Copies already sealed for the share links that follow the channel: `(link id, sealed copy)`.
         links: Vec<([u8; 16], Vec<u8>)>,
     },
+    /// The app opened a space that sleeps (an archived space, design §6.3): its log and key log are pulled now, or on
+    /// connecting, and kept up while the engine runs. Does nothing for a space that syncs by rules.
+    Wake(SpaceId),
     /// This device shows an ephemeral channel (a map that is open): told to the server now and on every connection
     /// until [`Event::Unwatch`], so devices sending on it learn someone watches.
     Watch {
@@ -158,6 +161,9 @@ pub struct SyncEngine {
     resnapshot: BTreeSet<SpaceId>,
     key_pulls: BTreeSet<SpaceId>,
     key_wanted: BTreeMap<SpaceId, Seq>,
+    /// Private spaces whose pushes wait, on a new connection, until their key log caught up: a device back online
+    /// seals nothing under a key a member removed meanwhile still holds (#188).
+    key_gate: BTreeSet<SpaceId>,
     /// Spaces whose next change the server asked us to push again later (`clock_ahead`, `retry_after`, a busy
     /// server): when, and how many refusals in a row.
     retry: BTreeMap<SpaceId, (u64, u32)>,
@@ -177,6 +183,10 @@ pub struct SyncEngine {
     resubscribe: BTreeSet<u64>,
     /// The ephemeral channels this device shows, told to the server on every connection.
     watching: BTreeSet<(SpaceId, String)>,
+    /// Sleeping spaces the app opened ([`Event::Wake`]): pulled like any other while the engine runs.
+    woken: BTreeSet<SpaceId>,
+    /// The connection's hello sent an account-feed cursor (and no positions).
+    sent_cursor: bool,
     /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted). It refuses their
     /// changes for now, so they are tried again with growing pauses, and at once when it lists the space as active.
     closed: BTreeSet<SpaceId>,
@@ -194,6 +204,7 @@ impl SyncEngine {
             resnapshot: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
+            key_gate: BTreeSet::new(),
             retry: BTreeMap::new(),
             failures: 0,
             reconnect_at_ms: 0,
@@ -205,6 +216,8 @@ impl SyncEngine {
             exact_windows: BTreeSet::new(),
             resubscribe: BTreeSet::new(),
             watching: BTreeSet::new(),
+            woken: BTreeSet::new(),
+            sent_cursor: false,
             closed: BTreeSet::new(),
         }
     }
@@ -272,19 +285,9 @@ impl SyncEngine {
                     self.conn = Conn::Handshaking;
                     self.last_heard_ms = now_ms;
                     self.last_ping_ms = now_ms;
-                    self.spaces.extend(store.pending_spaces()?);
-                    // Spaces that sync by rules have no log position: their buckets come through subscriptions.
-                    let mut cursors = Vec::with_capacity(self.spaces.len());
-                    for s in &self.spaces {
-                        if !store.syncs_by_rules(*s)? {
-                            cursors.push((*s, store.applied_seq(*s)?));
-                        }
-                    }
-                    out.push(Action::Send(Outgoing::Hello {
-                        device: store.device_id(),
-                        schema: store.schema().version,
-                        cursors,
-                    }));
+                    self.spaces.extend(store.push_spaces()?);
+                    let hello = self.hello(store)?;
+                    out.push(Action::Send(hello));
                 } else {
                     // A link nobody asked for (a stale timer, a stop meanwhile): it never says hello, so close it.
                     out.push(Action::Close);
@@ -341,6 +344,7 @@ impl SyncEngine {
                     out.push(Action::Send(Outgoing::Unwatch { space, channel }));
                 }
             }
+            Event::Wake(space) => self.wake(store, space, &mut out)?,
         }
         self.update_status(&mut out);
         Ok(out)
@@ -367,6 +371,7 @@ impl SyncEngine {
         self.resnapshot.clear();
         self.key_pulls.clear();
         self.key_wanted.clear();
+        self.key_gate.clear();
         self.resubscribe.clear();
     }
 
@@ -374,10 +379,25 @@ impl SyncEngine {
     fn keys_changed(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
         self.reopen_quarantined(store)?;
         if self.conn == Conn::Live {
-            self.spaces.extend(store.pending_spaces()?);
+            self.spaces.extend(store.push_spaces()?);
             let spaces: Vec<_> = self.spaces.iter().copied().collect();
             for s in spaces {
                 self.push_next(store, s, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Back online with private changes waiting in `spaces`: their key log is read to the end first (a removal while
+    /// offline starts a new epoch), then they are sealed and pushed (#188).
+    fn gate_on_keys(&mut self, store: &Store, spaces: &[SpaceId], out: &mut Vec<Action>) -> Result<(), StoreError> {
+        for &s in spaces {
+            if self.keyring.is_private(s)
+                && let Some(have) = self.keyring.key_cursor(s)
+                && !store.pending(s, 1)?.is_empty()
+            {
+                self.key_gate.insert(s);
+                self.pull_keys(s, have, Seq::ZERO, out);
             }
         }
         Ok(())
@@ -420,6 +440,9 @@ impl SyncEngine {
                 self.pull_keys(space, have, Seq::ZERO, out);
             } else {
                 self.key_wanted.remove(&space);
+                if self.key_gate.remove(&space) {
+                    self.push_next(store, space, out)?;
+                }
             }
         }
         Ok(())
@@ -439,7 +462,7 @@ impl SyncEngine {
             About::Push(space) => {
                 // The batch in flight goes to "Couldn't sync" with the reason; later changes follow their own fate.
                 let n = self.in_flight.remove(&space).unwrap_or(0);
-                for cs in store.pending(space, n)? {
+                for cs in store.pending_within(space, n, usize::MAX)? {
                     store.reject(cs.change_id, kind.code(), message)?;
                 }
                 self.push_next(store, space, out)?;
@@ -464,6 +487,9 @@ impl SyncEngine {
             }
             About::PullKeys(space) => {
                 self.key_pulls.remove(&space);
+                if self.key_gate.remove(&space) {
+                    self.push_next(store, space, out)?;
+                }
             }
             // An undeclared channel, a payload too large, or not a member: the app's bug to see, nothing to undo.
             About::Ephemeral(_) => {}
@@ -581,19 +607,31 @@ impl SyncEngine {
         let mut progress = false;
         for (change, outcome) in results {
             match outcome {
-                PushOutcome::Accepted(seq) | PushOutcome::Duplicate(seq) => {
+                PushOutcome::Accepted(seq) => {
                     progress = true;
                     store.ack(change, seq)?;
+                }
+                PushOutcome::Duplicate(seq) => {
+                    progress = true;
+                    store.ack_duplicate(change, seq)?;
                 }
                 PushOutcome::Rewritten(seq, ops) => {
                     progress = true;
                     store.rewritten(change, seq, ops)?;
                 }
                 PushOutcome::Rejected { retryable: true, .. } if progress => break,
-                PushOutcome::Rejected { retryable: true, .. } => {
+                PushOutcome::Rejected { retryable: true, kind, .. } => {
                     // FIFO: later changes of this space wait behind this one, and it goes up again after a
                     // growing pause (the server's clock catches up with ours, a busy server recovers).
                     retry_later = true;
+                    // A private space's conflict may be a key epoch this device hasn't heard of (#188): its key log
+                    // is read again before the change is sealed anew.
+                    if kind == ErrorKind::Conflict
+                        && self.keyring.is_private(space)
+                        && let Some(have) = self.keyring.key_cursor(space)
+                    {
+                        self.pull_keys(space, have, Seq::ZERO, out);
+                    }
                     let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
                     let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
                     self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
@@ -686,24 +724,48 @@ impl SyncEngine {
         server_ms: u64,
         account: AccountId,
         spaces: &[SpaceGrant],
+        (feed, backend_epoch): (Option<&WelcomeFeed>, [u8; 16]),
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         store.set_server_time(server_ms);
+        let handshake = self.conn != Conn::Live;
         // A space the last list had and this one doesn't: the account lost access (design §8b). The store dropped
         // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
         // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
-        let dropped = store.set_grants(account, spaces)?;
+        // With the account feed the list may be only the spaces that moved: the store merges it into the whole list.
+        let (dropped, whole, matches) = granted(store, account, spaces, feed, handshake)?;
+        let listed: BTreeSet<SpaceId> = spaces.iter().map(|g| g.space).collect();
+        let spaces = whole.as_deref().unwrap_or(spaces);
+        // Archived spaces sleep (design §6.3): nothing pulls them until they move (a partial list names them) or the
+        // app wakes one.
+        let asleep: BTreeSet<SpaceId> = spaces
+            .iter()
+            .filter(|g| g.status == SpaceStatus::Archived && !self.woken.contains(&g.space))
+            .filter(|g| !(feed.is_some_and(|f| f.partial) && listed.contains(&g.space)))
+            .map(|g| g.space)
+            .collect();
         for &space in &dropped {
             self.pulling.remove(&space);
             self.resnapshot.remove(&space);
             self.key_pulls.remove(&space);
             self.key_wanted.remove(&space);
+            self.key_gate.remove(&space);
             self.retry.remove(&space);
-            if store.pending(space, 1)?.is_empty() {
+            if store.pending_within(space, 1, usize::MAX)?.is_empty() {
                 self.spaces.remove(&space);
             }
         }
         self.keyring.granted(store, spaces)?;
+        // The server didn't take the cursor (another database, too old, or it keeps no feed), or the merged list
+        // isn't the server's (the store forgot the cursor): connect again, saying where the device is in each space,
+        // for the whole list and the changes the device lacks.
+        let refused = handshake && self.sent_cursor && !feed.is_some_and(|f| f.partial);
+        if refused || !matches {
+            store.forget_account_cursor()?;
+            out.push(Action::Close);
+            self.lost(out);
+            return Ok(());
+        }
         // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
         // refused under the old answer are tried again.
         self.reopen_quarantined(store)?;
@@ -718,9 +780,29 @@ impl SyncEngine {
             self.retry.remove(open);
         }
         self.closed = closed;
+        // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
+        let restored = self.restored(store, backend_epoch)?;
         let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        if opened {
+            self.gate_on_keys(store, &spaces, out)?;
+        }
         for s in spaces {
             self.push_next(store, s, out)?;
+        }
+        if restored {
+            self.read_again(store, out)?;
+        }
+        if let Some(f) = feed {
+            // Without a cursor the hello said where the device is, and the changes follow the list, except in
+            // archived spaces: those the app woke are pulled.
+            let inline = handshake && !f.partial;
+            let woken: BTreeSet<SpaceId> = whole
+                .iter()
+                .flatten()
+                .filter(|g| g.status == SpaceStatus::Archived && self.woken.contains(&g.space))
+                .map(|g| g.space)
+                .collect();
+            self.catch_up(store, &asleep, (!inline, &woken), out)?;
         }
         if !opened {
             // A space was dropped with what windows and subscriptions held there, which the server still counts as
@@ -759,8 +841,8 @@ impl SyncEngine {
 
     fn receive(&mut self, store: &mut Store, msg: Incoming, out: &mut Vec<Action>) -> Result<(), StoreError> {
         match msg {
-            Incoming::Welcome { server_ms, account, spaces } => {
-                self.welcome(store, server_ms, account, &spaces, out)?;
+            Incoming::Welcome { server_ms, account, spaces, feed, backend_epoch } => {
+                self.welcome(store, server_ms, account, &spaces, (feed.as_deref(), backend_epoch), out)?;
             }
             Incoming::Pong { server_ms } => store.set_server_time(server_ms),
             Incoming::Ephemeral { space, channel, device, account, payload, ttl_ms, seq } => {
@@ -773,8 +855,8 @@ impl SyncEngine {
                     out.push(Action::Watchers { space, channel, watchers });
                 }
             }
-            Incoming::Window { id, space, list_version, ids, records, checksum } => {
-                store.apply_window(id, space, list_version, &ids, &records)?;
+            Incoming::Window { id, space, list_version, ids, records, checksum, next_cursor } => {
+                store.apply_window_page(id, space, list_version, &ids, &records, &next_cursor)?;
                 // The server skipped a record the device's filter wrongly claimed (or a version changed in
                 // between): ask once more with exact fingerprints, which can't be wrong that way.
                 if checksum != 0 && store.window_checksum(id)? != checksum && self.exact_windows.insert(id) {
@@ -931,6 +1013,109 @@ impl SyncEngine {
         Outgoing::Subscribe { id: sub.id, stream: sub.stream, params: sub.params, have, have_filter, positions }
     }
 
+    /// Notes the server's database id from a handshake; `true` when it changed (a restore, design §6.5), and then
+    /// reads and snapshots in progress are let go of.
+    fn restored(&mut self, store: &mut Store, backend_epoch: [u8; 16]) -> Result<bool, StoreError> {
+        let restored = store.note_backend_epoch(backend_epoch)?;
+        if restored {
+            self.pulling.clear();
+            self.resnapshot.clear();
+            self.exact_windows.clear();
+        }
+        Ok(restored)
+    }
+
+    /// After a handshake with a server whose database id changed (it was restored from a backup or to a point in
+    /// time, design §6.5): the store has queued the changes this device pushed lately to go again and set every
+    /// space to be read from the start; this asks for each log (a space that syncs by rules reads its subscriptions
+    /// again, from no positions, as the handshake sends them).
+    fn read_again(&mut self, store: &mut Store, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        let spaces: Vec<_> = self.spaces.iter().copied().collect();
+        for s in spaces {
+            if !store.syncs_by_rules(s)? {
+                self.pull(s, Seq::ZERO, out);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pulls what the account feed says this device is behind on (design §6.3): each space whose log or key log
+    /// head, as the feed's handshakes listed it, is past what the device holds, except the spaces in `asleep`.
+    /// The handshake's first message. With an account-feed cursor (design §6.3) the server lists only the spaces
+    /// that moved, so it carries no positions and stays the same size however many spaces the account has. Without
+    /// one (the first time, or a server without the feed) it says where the device is in each space. Spaces that
+    /// sync by rules have no log position: their buckets come through subscriptions.
+    fn hello(&mut self, store: &Store) -> Result<Outgoing, StoreError> {
+        let account = store.account_cursor()?;
+        self.sent_cursor = account.is_some();
+        let mut cursors = Vec::new();
+        if account.is_none() {
+            for s in &self.spaces {
+                if !store.syncs_by_rules(*s)? {
+                    cursors.push((*s, store.applied_seq(*s)?));
+                }
+            }
+        }
+        Ok(Outgoing::Hello {
+            device: store.device_id(),
+            schema: store.schema().version,
+            cursors,
+            account: Some(account.unwrap_or_default()),
+        })
+    }
+
+    /// The app opened `space`: pulled now if live (on connecting otherwise), and kept up from then on.
+    fn wake(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        if self.woken.insert(space) && self.conn == Conn::Live {
+            let heads = store.noted_heads()?.into_iter().find(|(s, ..)| *s == space);
+            let (head, keys) = heads.map_or((Seq::ZERO, Seq::ZERO), |(_, h, k)| (h, k));
+            // Past what was noted too: an archived space isn't followed live.
+            let have = store.applied_seq(space)?;
+            self.catch_up_one(store, space, (head.max(Seq(have.0 + 1)), keys), out)?;
+        }
+        Ok(())
+    }
+
+    /// With `data` false, only key logs and the logs of the spaces in `also`: the other changes come with the
+    /// handshake.
+    fn catch_up(
+        &mut self,
+        store: &mut Store,
+        asleep: &BTreeSet<SpaceId>,
+        (data, also): (bool, &BTreeSet<SpaceId>),
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        for (space, head, keys) in store.noted_heads()? {
+            if asleep.contains(&space) {
+                continue;
+            }
+            let head = if data || also.contains(&space) { head } else { Seq::ZERO };
+            self.catch_up_one(store, space, (head, keys), out)?;
+        }
+        Ok(())
+    }
+
+    /// Pulls one space's log and key log up to `heads`, if the device is behind them.
+    fn catch_up_one(
+        &mut self,
+        store: &mut Store,
+        space: SpaceId,
+        (head, keys): (Seq, Seq),
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        let have = store.applied_seq(space)?;
+        if head > have && !self.resnapshot.contains(&space) && !store.syncs_by_rules(space)? {
+            self.spaces.insert(space);
+            self.pull(space, have, out);
+        }
+        if let Some(have) = self.keyring.key_cursor(space)
+            && keys > have
+        {
+            self.pull_keys(space, have, keys, out);
+        }
+        Ok(())
+    }
+
     fn pull(&mut self, space: SpaceId, after: Seq, out: &mut Vec<Action>) {
         if self.pulling.insert(space) {
             out.push(Action::Send(Outgoing::Pull { space, after }));
@@ -939,7 +1124,11 @@ impl SyncEngine {
 
     fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
-        if self.conn != Conn::Live || self.in_flight.contains_key(&space) || waiting || self.resnapshot.contains(&space)
+        if self.conn != Conn::Live
+            || self.in_flight.contains_key(&space)
+            || waiting
+            || self.resnapshot.contains(&space)
+            || self.key_gate.contains(&space)
         {
             return Ok(());
         }
@@ -983,5 +1172,35 @@ impl SyncEngine {
             self.status = s;
             out.push(Action::Status(s));
         }
+    }
+}
+
+/// The grants of a `Welcome` taken: the spaces dropped, the whole list when the account feed sent only part of it,
+/// and whether the merged list matches the server's.
+#[allow(clippy::type_complexity)]
+fn granted(
+    store: &mut Store,
+    account: AccountId,
+    spaces: &[SpaceGrant],
+    feed: Option<&WelcomeFeed>,
+    handshake: bool,
+) -> Result<(Vec<SpaceId>, Option<Vec<SpaceGrant>>, bool), StoreError> {
+    if let Some(f) = feed {
+        let list = FeedList {
+            grants: spaces,
+            heads: &f.heads,
+            partial: f.partial,
+            left: &f.left,
+            digest: f.digest,
+            cursor: &f.cursor,
+        };
+        let done = store.apply_feed(account, &list)?;
+        Ok((done.dropped, Some(done.grants), done.matches))
+    } else {
+        // A handshake answered without the feed: the next one says where the device is in each space.
+        if handshake {
+            store.forget_account_cursor()?;
+        }
+        Ok((store.set_grants(account, spaces)?, None, true))
     }
 }

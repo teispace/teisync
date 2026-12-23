@@ -144,6 +144,58 @@ public object SubscribeRequestKt {
       .clear() {
          _builder.clearParams()
        }
+
+    /**
+     * ```
+     * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+     * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+     * ```
+     *
+     * `uint32 limit = 3;`
+     */
+    public var limit: kotlin.Int
+      @kotlin.jvm.JvmName("getLimit")
+        get() = _builder.limit
+      @kotlin.jvm.JvmName("setLimit")
+        set(value) {
+        _builder.limit = value
+      }
+    /**
+     * ```
+     * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+     * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+     * ```
+     *
+     * `uint32 limit = 3;`
+     */
+    public fun clearLimit() {
+      _builder.clearLimit()
+    }
+
+    /**
+     * ```
+     * The page after the first: the next_cursor of the page before (empty: the first page).
+     * ```
+     *
+     * `bytes cursor = 4;`
+     */
+    public var cursor: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getCursor")
+        get() = _builder.cursor
+      @kotlin.jvm.JvmName("setCursor")
+        set(value) {
+        _builder.cursor = value
+      }
+    /**
+     * ```
+     * The page after the first: the next_cursor of the page before (empty: the first page).
+     * ```
+     *
+     * `bytes cursor = 4;`
+     */
+    public fun clearCursor() {
+      _builder.clearCursor()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.SubscribeRequest.copy(block: `com.teispace.teisync.proto.client.v1`.SubscribeRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.SubscribeRequest =

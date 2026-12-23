@@ -84,7 +84,9 @@ pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_c
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
-use teisync_foundation::{AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, SpaceId, TenantId, Value};
+use teisync_foundation::{
+    AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus, TenantId, Value,
+};
 use teisync_server_core::{ConnBuckets, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who};
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -294,6 +296,8 @@ struct Conn {
     op: &'static str,
     /// The error being sent is a routine end of the connection, not a refusal for the inspector.
     quiet: bool,
+    /// When the connection opened (the server's wall clock, Unix milliseconds).
+    since_ms: u64,
 }
 
 /// Close reasons that end a connection in the normal course (the device reconnects), not refusals.
@@ -511,9 +515,10 @@ fn op_name(msg: &Outgoing) -> &'static str {
     }
 }
 
-/// Counts each pushed change's outcome.
-fn count_push(reply: &Incoming) {
-    let Incoming::PushResult { results, .. } = reply else { return };
+/// Counts each pushed change's outcome, and how many pushes shared the push's commit.
+fn count_push(p: &Pushed) {
+    metrics().push_group(p.group);
+    let Incoming::PushResult { results, .. } = &p.reply else { return };
     for (_, o) in results {
         metrics().push_change(match o {
             PushOutcome::Accepted(_) => "accepted",
@@ -530,6 +535,24 @@ fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
     let kind = e.kind();
     if matches!(kind, ErrorKind::Internal | ErrorKind::Io | ErrorKind::Corrupt | ErrorKind::Retry) {
         tracing::warn!(op, kind = kind.code(), error = %e, "request failed");
+    }
+}
+
+/// The account feed a `Welcome` answered with, if any.
+fn feed_of(welcome: Option<&Incoming>) -> Option<&teisync_client::WelcomeFeed> {
+    match welcome {
+        Some(Incoming::Welcome { feed: Some(f), .. }) => Some(f),
+        _ => None,
+    }
+}
+
+/// The spaces a feed `Welcome` lists that aren't archived.
+fn listed_awake(welcome: Option<&Incoming>) -> Vec<SpaceId> {
+    match welcome {
+        Some(Incoming::Welcome { spaces, .. }) => {
+            spaces.iter().filter(|g| g.status != SpaceStatus::Archived).map(|g| g.space).collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -605,6 +628,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             cell: None,
             op: "hello",
             quiet: false,
+            since_ms: self.clock.now_ms(),
         };
 
         // Held for the connection's life: shutdown reaches it, and the drain counts it.
@@ -670,7 +694,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         //    account's own topic (key events for it).
         let (bus_tx, mut bus_rx) = mpsc::channel::<(Option<SpaceId>, Delivery)>(self.bounds.send_frames);
         let mut live = Live { tx: bus_tx, forwarders: HashMap::new() };
-        let topics = std::iter::once(None).chain(session.spaces.iter().copied().map(Some));
+        // Archived spaces of a feed session sleep: not followed until they move (design §6.3).
+        let awake = session.spaces.iter().copied().filter(|s| !session.asleep.as_ref().is_some_and(|a| a.contains(s)));
+        let topics = std::iter::once(None).chain(awake.map(Some));
         for space in topics.collect::<Vec<_>>() {
             if !self.forward(session.tenant, session.account, space, &mut live).await {
                 metrics().request("hello", false, start.elapsed());
@@ -688,11 +714,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         tracing::debug!("connection open");
         let covered = Covered::of(&welcome);
         let granted = welcome.first().cloned();
+        // The account feed's cursor, once the device reads it: what moved since is sent as a partial list.
+        let mut feed_cursor = feed_of(granted.as_ref()).map(|f| f.cursor.clone());
         if !conn.send(welcome).await {
             return;
         }
         // The catch-up was read before the subscriptions above: what was committed in between reached neither.
-        if !self.poke_past(&mut conn, &session, &covered).await {
+        if let Some(cursor) = &mut feed_cursor {
+            if !self.feed_past(&mut conn, &session, cursor, granted.as_ref()).await {
+                return;
+            }
+        } else if !self.poke_past(&mut conn, &session, &covered).await {
             return;
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
@@ -711,8 +743,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let mut idle_at = Instant::now() + self.timeouts.idle;
         // When to send the account's list of spaces again, after something about them changed.
         let mut regrant_at: Option<Instant> = None;
-        // A change between the handshake's reads and the subscriptions above reached neither.
+        // A change between the handshake's reads and the subscriptions above reached neither (a feed session
+        // heard of it above).
         let mut regranted = match self.server.regrant(&session).await {
+            _ if feed_cursor.is_some() => Instant::now(),
             Ok(now) if same_grants(granted.as_ref(), &now) => Instant::now(),
             Ok(now) => {
                 if !conn.send(vec![now]).await {
@@ -823,6 +857,28 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 () = tokio::time::sleep_until(regrant_at.unwrap_or(expires)), if regrant_at.is_some() => {
                     regranted = Instant::now();
                     regrant_at = None;
+                    if let Some(cursor) = &mut feed_cursor {
+                        match self.server.feed_since(&session, cursor).await {
+                            Ok(Some(list)) => {
+                                if let Some(f) = feed_of(list.first()) {
+                                    cursor.clone_from(&f.cursor);
+                                }
+                                let moved = listed_awake(list.first());
+                                if !conn.send(list).await {
+                                    return;
+                                }
+                                // A sleeping space that moved (made active again) is followed from now on.
+                                if moved.iter().any(|s| !live.follows(*s))
+                                    && !self.refollow(&mut conn, &mut session, &mut live, &mut eph).await
+                                {
+                                    return;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => regrant_at = Some(regranted + REGRANT_EVERY),
+                        }
+                        continue;
+                    }
                     match self.server.regrant(&session).await {
                         Ok(list) => {
                             if !conn.send(vec![list]).await {
@@ -914,6 +970,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
+                    Some(signal::Signal::SignedOut(account)) if account == session.account => {
+                        conn.close("signed_out", ErrorKind::Unauthorized, "signed out everywhere: sign in again").await
+                    }
                     // Another device of the account was removed: reconnecting has this device check the account's
                     // devices and move its keys on if the removed one still holds them (design §7.3).
                     Some(signal::Signal::DeviceRemoved(_)) => {
@@ -923,6 +982,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(
                         signal::Signal::Regranted(_)
                         | signal::Signal::AccountErased(_)
+                        | signal::Signal::SignedOut(_)
                         | signal::Signal::Reauthenticate(_),
                     )
                     | None => true,
@@ -947,22 +1007,39 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         live: &mut Live,
         eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
-        let Ok(now) = self.server.store().account_spaces(session.tenant, session.account).await else {
+        let Ok(now) = self.server.store().account_space_infos(session.tenant, session.account).await else {
             return conn.close("error", ErrorKind::Retry, "reconnect").await;
         };
-        let now: Vec<SpaceId> = now.into_iter().map(|(s, _)| s).collect();
+        // A feed session leaves archived spaces asleep (design §6.3).
+        let archived: Vec<SpaceId> =
+            now.iter().filter(|(i, _)| i.status == SpaceStatus::Archived).map(|(i, _)| i.id).collect();
+        let now: Vec<SpaceId> = now.into_iter().map(|(i, _)| i.id).collect();
         for gone in session.spaces.clone().into_iter().filter(|s| !now.contains(s)) {
             live.leave(session, gone);
             eph.leave(gone).await;
+        }
+        if let Some(asleep) = &mut session.asleep {
+            asleep.retain(|s| now.contains(s));
         }
         for space in now {
             if live.follows(space) {
                 continue;
             }
+            if !session.spaces.contains(&space) {
+                session.spaces.push(space);
+            }
+            if let Some(asleep) = &mut session.asleep {
+                if archived.contains(&space) {
+                    if !asleep.contains(&space) {
+                        asleep.push(space);
+                    }
+                    continue;
+                }
+                asleep.retain(|s| *s != space);
+            }
             if !self.forward(session.tenant, session.account, Some(space), live).await {
                 return conn.close("error", ErrorKind::Retry, "the server is busy").await;
             }
-            session.spaces.push(space);
             let mut pokes = Vec::new();
             if let Ok(h) = self.server.store().space_head(session.tenant, space).await {
                 pokes.push(Incoming::Poke { space, seq: h.seq });
@@ -978,6 +1055,44 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             }
         }
         true
+    }
+
+    /// For a session that reads the account feed (design §6.3): what moved after the handshake's reads, as a partial
+    /// list, leaving out the spaces the handshake's list already named as they are; `cursor` moves on. Called once
+    /// the connection follows its spaces, so anything later arrives as a live event; `false` ends the connection.
+    async fn feed_past(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        cursor: &mut Vec<u8>,
+        granted: Option<&Incoming>,
+    ) -> bool {
+        let mut list = match self.server.feed_since(session, cursor).await {
+            Ok(Some(list)) => list,
+            Ok(None) => return true,
+            Err(_) => return conn.close("error", ErrorKind::Retry, "reconnect").await,
+        };
+        let mut quiet = false;
+        if let Some(Incoming::Welcome { spaces, feed: Some(f), .. }) = list.first_mut() {
+            cursor.clone_from(&f.cursor);
+            if let Some(Incoming::Welcome { spaces: had, feed: Some(had_feed), .. }) = granted {
+                let sent: HashMap<SpaceId, (&SpaceGrant, (Seq, Seq))> =
+                    had.iter().zip(had_feed.heads.iter().copied()).map(|(g, h)| (g.space, (g, h))).collect();
+                let (mut kept, mut heads) = (Vec::new(), Vec::new());
+                for (g, h) in std::mem::take(spaces).into_iter().zip(std::mem::take(&mut f.heads)) {
+                    if sent.get(&g.space) != Some(&(&g, h)) {
+                        kept.push(g);
+                        heads.push(h);
+                    }
+                }
+                (*spaces, f.heads) = (kept, heads);
+            }
+            quiet = spaces.is_empty() && f.left.is_empty();
+        }
+        if quiet && list.len() == 1 {
+            return true;
+        }
+        conn.send(list).await
     }
 
     /// Pokes what moved on after a handshake's catch-up was read: a space's log or key log whose head is now
@@ -1001,7 +1116,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         pokes.is_empty() || conn.send(pokes).await
     }
 
-    /// After lost account events: follows the account's spaces from storage, and pokes every key log.
+    /// After lost account events: does what a lost signal would have (from storage: this device removed, the
+    /// account erased, another of its devices removed), follows the account's spaces from storage, and pokes every
+    /// key log.
     async fn resync(
         &self,
         conn: &mut Conn,
@@ -1009,6 +1126,23 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         live: &mut Live,
         eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
+        // Signals lost while the bus was away: storage says what they would have. Fail closed when it can't.
+        let Ok(devices) = self.server.store().account_devices(session.tenant, session.account).await else {
+            return conn.close("error", ErrorKind::Retry, "reconnect").await;
+        };
+        let mine = devices.iter().find(|d| d.device == session.device);
+        if mine.is_some_and(|d| d.revoked_ms.is_some()) {
+            return conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await;
+        }
+        if mine.is_none() && session.sign_key.is_some() {
+            // Registered at the handshake and gone now: erasing the account removes its devices.
+            return conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await;
+        }
+        let since = i64::try_from(conn.since_ms).unwrap_or(i64::MAX);
+        if devices.iter().any(|d| d.device != session.device && d.revoked_ms.is_some_and(|at| at >= since)) {
+            // As for `DeviceRemoved` of another device: reconnecting has this one check where its keys are.
+            return conn.close("devices", ErrorKind::Retry, "a device of this account was removed").await;
+        }
         if !self.refollow(conn, session, live, eph).await {
             return false;
         }
@@ -1167,7 +1301,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         match result {
             Ok((replies, pushed)) => {
                 if let Some(p) = &pushed {
-                    count_push(&p.reply);
+                    count_push(p);
                     for l in &p.limited {
                         metrics().plan_limited(l.scope, l.limit);
                     }
@@ -1419,6 +1553,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// account are not disturbed.
     pub async fn publish_reauthenticate(&self, tenant: TenantId, account: AccountId, device: DeviceId) {
         self.signal(tenant, account, signal::Signal::Reauthenticate(device)).await;
+    }
+
+    /// Closes every open connection of an account signed out everywhere (#188): its server sessions ended.
+    pub async fn publish_signed_out(&self, tenant: TenantId, account: AccountId) {
+        self.signal(tenant, account, signal::Signal::SignedOut(account)).await;
     }
 
     /// Closes every open connection of an erased account.

@@ -1163,6 +1163,15 @@ public enum Method
    * <code>METHOD_TRASH = 382;</code>
    */
   METHOD_TRASH(382),
+  /**
+   * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  METHOD_WAKE_SPACE(400),
   UNRECOGNIZED(-1),
   ;
 
@@ -2313,6 +2322,15 @@ public enum Method
    * <code>METHOD_TRASH = 382;</code>
    */
   public static final int METHOD_TRASH_VALUE = 382;
+  /**
+   * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  public static final int METHOD_WAKE_SPACE_VALUE = 400;
 
 
   @java.lang.Override
@@ -2474,6 +2492,7 @@ public enum Method
       case 380: return METHOD_HISTORY;
       case 381: return METHOD_UNDO;
       case 382: return METHOD_TRASH;
+      case 400: return METHOD_WAKE_SPACE;
       default: return null;
     }
   }

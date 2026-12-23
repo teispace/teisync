@@ -420,6 +420,7 @@ pub(crate) enum Cmd {
     KeysChanged,
     Watch(SpaceId, String),
     Unwatch(SpaceId, String),
+    Wake(SpaceId),
 }
 
 /// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).
@@ -837,6 +838,13 @@ impl Client {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
     }
 
+    /// Opens a space that sleeps (design §6.3): an archived space isn't pulled until it moves, so a device that
+    /// never synced it has none of its records. Call it when the person opens one; it is pulled now (or once
+    /// connected) and kept up to date while the client runs. Does nothing for other spaces, which sync anyway.
+    pub fn wake_space(&self, space: SpaceId) {
+        let _ = self.cmds.send(Cmd::Wake(space));
+    }
+
     /// The signed-in account, once the server has told it (after the first connection).
     pub fn account(&self) -> Result<Option<AccountId>, Error> {
         self.read(Store::account)
@@ -859,6 +867,29 @@ impl Client {
         let id = self.store.lock().unwrap_or_else(PoisonError::into_inner).subscribe(stream, params)?;
         let _ = self.cmds.send(Cmd::Subscribed(id));
         Ok(id)
+    }
+
+    /// Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most `limit`
+    /// records (1 to 1000; 0: 50), the first page with an empty `cursor`, the next with the [`Window::next_cursor`] of the
+    /// page before. Each page is a subscription of its own (the same stream, params, limit and cursor give the same
+    /// id), kept on this device as a window and read with [`Client::window`], offline too; unsubscribe from the pages
+    /// the app no longer shows, and their records go after the window TTL.
+    pub fn subscribe_page(
+        &self,
+        stream: &str,
+        params: &std::collections::BTreeMap<String, Value>,
+        limit: u32,
+        cursor: &[u8],
+    ) -> Result<u64, Error> {
+        let mut params = params.clone();
+        let limit = if limit == 0 { teisync_client::DEFAULT_PAGE } else { limit };
+        params.insert(teisync_client::LIMIT_PARAM.into(), Value::I64(i64::from(limit)));
+        if cursor.is_empty() {
+            params.remove(teisync_client::CURSOR_PARAM);
+        } else {
+            params.insert(teisync_client::CURSOR_PARAM.into(), Value::Bytes(cursor.to_vec()));
+        }
+        self.subscribe(stream, &params)
     }
 
     /// Asks the server for the subscription's window again (pull to refresh).
