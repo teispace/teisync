@@ -29,7 +29,7 @@ use teisync_storage::{DeviceLink, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, fail_kind, hex, principal, unhex, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, person, unhex, unhex_vec};
 
 /// A new device's request to be linked.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -164,7 +164,7 @@ fn nonce(s: &str) -> Result<[u8; 32], Response> {
 
 macro_rules! principal_or_return {
     ($gw:expr, $headers:expr) => {
-        match principal(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
+        match person(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
             Ok(p) => p,
             Err(r) => return r,
         }
@@ -194,7 +194,7 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<OpenIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = match link_id(&body.id) {
         Ok(id) => id,
         Err(r) => return r,
@@ -223,7 +223,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     match gw.server.links(p.tenant, p.account).await {
         Ok(links) => {
             let links: Vec<_> = links
@@ -264,7 +264,7 @@ async fn one<S: SyncStore, A: Authenticator, B: Bus>(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = match link_id(&id) {
         Ok(id) => id,
         Err(r) => return r,
@@ -298,7 +298,7 @@ async fn challenge<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<NonceIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let (id, n) = match (link_id(&id), nonce(&body.nonce)) {
         (Ok(id), Ok(n)) => (id, n),
         (Err(r), _) | (_, Err(r)) => return r,
@@ -333,7 +333,7 @@ async fn reveal<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<NonceIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let (id, n) = match (link_id(&id), nonce(&body.nonce)) {
         (Ok(id), Ok(n)) => (id, n),
         (Err(r), _) | (_, Err(r)) => return r,
@@ -369,7 +369,7 @@ async fn answer<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<AnswerIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = match link_id(&id) {
         Ok(id) => id,
         Err(r) => return r,
@@ -401,7 +401,7 @@ async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = match link_id(&id) {
         Ok(id) => id,
         Err(r) => return r,

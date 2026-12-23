@@ -72,8 +72,9 @@ pub(crate) async fn principal_read<A: Authenticator, S: SyncStore>(
 }
 
 /// [`principal`] for the routes only the person themself may call: their own sign-in (`Credential::Token`), never an
-/// API key (a long-lived server credential, #328) nor support access (#330). Resetting the identity, changing it,
-/// the recovery material and removing devices take this: a leaked key mustn't wipe or take over an account (#188).
+/// API key (a long-lived server credential, #328) nor support access (#330). The account's identity and box key, its
+/// recovery material (codes, passkey wraps, contacts and their asks), device links and removing devices take this:
+/// a leaked key mustn't wipe or take over an account, nor bring a device of its own into it (#188).
 pub(crate) async fn person<A: Authenticator, S: SyncStore>(
     auth: &A,
     store: &S,
@@ -85,7 +86,7 @@ pub(crate) async fn person<A: Authenticator, S: SyncStore>(
     if p.credential != Credential::Token {
         return Err(fail(
             StatusCode::FORBIDDEN,
-            "only the person's own sign-in can change the account's identity, recovery or devices",
+            "only the person's own sign-in can change the account's identity, recovery, links or devices",
         ));
     }
     Ok(p)
