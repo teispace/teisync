@@ -52,12 +52,9 @@ impl Store {
         for (g, (head, keys)) in list.grants.iter().zip(list.heads) {
             tx.exec(
                 "INSERT INTO _ts_head (space, head, keys) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT (space) DO UPDATE SET head = max(head, excluded.head), keys = max(keys, excluded.keys)",
+                 ON CONFLICT (space) DO UPDATE SET head = excluded.head, keys = excluded.keys",
                 params![g.space.as_bytes().as_slice(), sql_seq(*head), sql_seq(*keys)],
             )?;
-        }
-        for s in tags.left.iter().chain(list.left) {
-            tx.exec("DELETE FROM _ts_head WHERE space = ?1", [s.as_bytes().as_slice()])?;
         }
         let matches = list.digest.is_none_or(|d| d == teisync_foundation::spaces_digest(whole.iter().map(|g| g.space)));
         if matches {
@@ -218,6 +215,8 @@ fn replace_grants(
             tx.exec("DELETE FROM _ts_left WHERE space = ?1", [g.space.as_bytes()])?;
         }
     }
+    // Heads noted for spaces no longer listed would have them pulled again and again.
+    tx.exec("DELETE FROM _ts_head WHERE space NOT IN (SELECT space FROM _ts_grant)", [])?;
     Ok(tags)
 }
 

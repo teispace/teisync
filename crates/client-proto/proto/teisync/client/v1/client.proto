@@ -1028,6 +1028,8 @@ message DeriveIdRequest {
     PersonalSpaceOf personal_space = 2;
     // The one record for a key in a collection of a space.
     RecordOf record = 3;
+    // The one space of a kind two accounts share (a direct-message thread, a shared ride).
+    DirectSpaceOf direct_space = 4;
   }
 
   // The account for `subject` at `issuer` in `tenant`.
@@ -1046,6 +1048,18 @@ message DeriveIdRequest {
     bytes tenant = 1;
     // The account (16 bytes).
     bytes account = 2;
+  }
+
+  // The space of `kind` that accounts `a` and `b` share in `tenant` (the order of `a` and `b` doesn't matter).
+  message DirectSpaceOf {
+    // The tenant (16 bytes).
+    bytes tenant = 1;
+    // The app's space kind.
+    string kind = 2;
+    // One account (16 bytes).
+    bytes a = 3;
+    // The other account (16 bytes).
+    bytes b = 4;
   }
 
   // The record for `key` in `collection` of `space`.

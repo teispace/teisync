@@ -380,6 +380,19 @@ fn set_parent(conn: &Connection, t: TenantId, s: SpaceId, update: ParentUpdate) 
         }
         ParentUpdate::Detach => None,
     };
+    // The members of the parent it leaves lose it (the account feed lists it for them).
+    conn.execute(
+        concat!(
+            "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+             SELECT DISTINCT m.tenant_id, m.account_id, c.space_id, ",
+            now_ms!(),
+            " FROM spaces c JOIN members m ON m.tenant_id = c.tenant_id AND m.space_id = c.parent
+             WHERE c.tenant_id = ?1 AND c.space_id = ?2
+             ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+        ),
+        params![t.as_bytes(), s.as_bytes()],
+    )
+    .db()?;
     conn.execute(
         concat!("UPDATE spaces SET parent = ?3, changed_ms = ", now_ms!(), " WHERE tenant_id = ?1 AND space_id = ?2"),
         params![t.as_bytes(), s.as_bytes(), parent.as_ref().map(SpaceId::as_bytes)],
@@ -796,6 +809,8 @@ impl SyncStore for SqliteStore {
                      UNION
                      SELECT c.space_id FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
                      WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND (m.changed_ms >= ?3 OR c.changed_ms >= ?3)
+                     UNION
+                     SELECT space_id FROM space_departures WHERE tenant_id = ?1 AND account_id = ?2 AND at_ms >= ?3
                      ORDER BY 1",
                 )
                 .db()?;
@@ -3293,6 +3308,25 @@ impl SyncStore for SqliteStore {
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
+            // Everyone who could reach the space or its children through it loses them (the account feed lists them).
+            tx.execute(
+                concat!("DELETE FROM space_departures WHERE tenant_id = ?1 AND at_ms < ", now_ms!(), " - 691200000"),
+                [t.as_bytes()],
+            )
+            .db()?;
+            tx.execute(
+                concat!(
+                    "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+                     SELECT DISTINCT m.tenant_id, m.account_id, x.space_id, ",
+                    now_ms!(),
+                    " FROM spaces x JOIN members m
+                       ON m.tenant_id = x.tenant_id AND (m.space_id = x.space_id OR m.space_id = x.parent)
+                     WHERE x.tenant_id = ?1 AND (x.space_id = ?2 OR x.parent = ?2)
+                     ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+                ),
+                key,
+            )
+            .db()?;
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }

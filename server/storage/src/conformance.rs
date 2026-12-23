@@ -233,6 +233,9 @@ pub async fn account_feed_lists_what_changed<S: SyncStore>(store: &S) {
     let parent = make(vec![active], None).await;
     let quiet_child = make(vec![], Some(parent)).await;
     let busy_child = make(vec![], Some(parent)).await;
+    let detached = make(vec![], Some(parent)).await;
+    let deleted = make(vec![active], None).await;
+    let deleted_child = make(vec![], Some(deleted)).await;
     let regroled = make(vec![active], None).await;
     let regroled_child = make(vec![], Some(regroled)).await;
     let someone_else = make(vec![Member { account: AccountId::new_random(), ..active }], None).await;
@@ -256,9 +259,27 @@ pub async fn account_feed_lists_what_changed<S: SyncStore>(store: &S) {
     store.update_space(t, regroled, promoted).await.unwrap();
     fill(store, t, someone_else, 1, 8).await;
     let invited = make(vec![Member { state: MemberState::Invited, ..active }], None).await;
+    // Spaces it can't reach any more leave no row behind but a departure: a child that left its parent, a space
+    // deleted (and the child it had, detached from it).
+    let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };
+    store.update_space(t, detached, detach).await.unwrap();
+    store.space_delete(t, deleted, vec![]).await.unwrap();
 
     let feed = store.account_spaces_since(t, a, Some(cursor)).await.unwrap();
-    let mut want = vec![written, archived, left, keyed, attached, busy_child, regroled, regroled_child, invited];
+    let mut want = vec![
+        written,
+        archived,
+        left,
+        keyed,
+        attached,
+        busy_child,
+        regroled,
+        regroled_child,
+        invited,
+        detached,
+        deleted,
+        deleted_child,
+    ];
     want.sort();
     assert_eq!(feed.changed, want, "{untouched}, {quiet_child} and {someone_else} stay out");
     assert!(feed.now_ms.unwrap() >= cursor);

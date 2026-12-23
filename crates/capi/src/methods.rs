@@ -1441,6 +1441,10 @@ fn derive_id(client: &Client, req: pb::DeriveIdRequest) -> Result<Vec<u8>, Fail>
     let id = match req.kind.ok_or_else(|| invalid("say which id to derive"))? {
         Kind::Account(a) => *AccountId::derived(tenant(&a.tenant)?, &a.issuer, &a.subject).as_bytes(),
         Kind::PersonalSpace(p) => *SpaceId::personal(tenant(&p.tenant)?, convert::account(&p.account)?).as_bytes(),
+        Kind::DirectSpace(d) => {
+            let (a, b) = (convert::account(&d.a)?, convert::account(&d.b)?);
+            *SpaceId::direct(tenant(&d.tenant)?, &d.kind, a, b).as_bytes()
+        }
         Kind::Record(r) => {
             let space = convert::space(&r.space)?;
             let coll = client

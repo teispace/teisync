@@ -2087,6 +2087,17 @@ public final class TeisyncClient: @unchecked Sendable {
         return try await derive(.personalSpace(p))
     }
 
+    /// The one space of `kind` two accounts share (a direct-message thread, a shared ride): both sides derive the
+    /// same id without asking the server, whichever account comes first.
+    public func directSpace(tenant: Data, kind: String, _ a: Data, _ b: Data) async throws -> Data {
+        var d = Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf()
+        d.tenant = tenant
+        d.kind = kind
+        d.a = a
+        d.b = b
+        return try await derive(.directSpace(d))
+    }
+
     /// The id of the one record for `key` in a collection of a space (settings rows, one-to-one chats): every
     /// device derives the same id, so concurrent creates merge into one record.
     public func recordID(space: Data, collection: String, key: Data) async throws -> Data {

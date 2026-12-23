@@ -3358,6 +3358,15 @@ public nonisolated struct Teisync_Client_V1_DeriveIdRequest: Sendable {
     set {kind = .record(newValue)}
   }
 
+  /// The one space of a kind two accounts share (a direct-message thread, a shared ride).
+  public var directSpace: Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf {
+    get {
+      if case .directSpace(let v)? = kind {return v}
+      return Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf()
+    }
+    set {kind = .directSpace(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   /// Which id.
@@ -3368,6 +3377,8 @@ public nonisolated struct Teisync_Client_V1_DeriveIdRequest: Sendable {
     case personalSpace(Teisync_Client_V1_DeriveIdRequest.PersonalSpaceOf)
     /// The one record for a key in a collection of a space.
     case record(Teisync_Client_V1_DeriveIdRequest.RecordOf)
+    /// The one space of a kind two accounts share (a direct-message thread, a shared ride).
+    case directSpace(Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf)
 
   }
 
@@ -3402,6 +3413,29 @@ public nonisolated struct Teisync_Client_V1_DeriveIdRequest: Sendable {
 
     /// The account (16 bytes).
     public var account: Data = Data()
+
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+    public init() {}
+  }
+
+  /// The space of `kind` that accounts `a` and `b` share in `tenant` (the order of `a` and `b` doesn't matter).
+  public nonisolated struct DirectSpaceOf: Sendable {
+    // SwiftProtobuf.Message conformance is added in an extension below. See the
+    // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+    // methods supported on all messages.
+
+    /// The tenant (16 bytes).
+    public var tenant: Data = Data()
+
+    /// The app's space kind.
+    public var kind: String = String()
+
+    /// One account (16 bytes).
+    public var a: Data = Data()
+
+    /// The other account (16 bytes).
+    public var b: Data = Data()
 
     public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -10591,7 +10625,7 @@ nonisolated extension Teisync_Client_V1_RemoveMemberReply: SwiftProtobuf.Message
 
 nonisolated extension Teisync_Client_V1_DeriveIdRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".DeriveIdRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}account\0\u{3}personal_space\0\u{1}record\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}account\0\u{3}personal_space\0\u{1}record\0\u{3}direct_space\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10638,6 +10672,19 @@ nonisolated extension Teisync_Client_V1_DeriveIdRequest: SwiftProtobuf.Message, 
           self.kind = .record(v)
         }
       }()
+      case 4: try {
+        var v: Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .directSpace(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .directSpace(v)
+        }
+      }()
       default: break
       }
     }
@@ -10660,6 +10707,10 @@ nonisolated extension Teisync_Client_V1_DeriveIdRequest: SwiftProtobuf.Message, 
     case .record?: try {
       guard case .record(let v)? = self.kind else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    }()
+    case .directSpace?: try {
+      guard case .directSpace(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
     }()
     case nil: break
     }
@@ -10743,6 +10794,51 @@ nonisolated extension Teisync_Client_V1_DeriveIdRequest.PersonalSpaceOf: SwiftPr
   public static func ==(lhs: Teisync_Client_V1_DeriveIdRequest.PersonalSpaceOf, rhs: Teisync_Client_V1_DeriveIdRequest.PersonalSpaceOf) -> Bool {
     if lhs.tenant != rhs.tenant {return false}
     if lhs.account != rhs.account {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = Teisync_Client_V1_DeriveIdRequest.protoMessageName + ".DirectSpaceOf"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tenant\0\u{1}kind\0\u{1}a\0\u{1}b\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self.tenant) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 3: try { try decoder.decodeSingularBytesField(value: &self.a) }()
+      case 4: try { try decoder.decodeSingularBytesField(value: &self.b) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.tenant.isEmpty {
+      try visitor.visitSingularBytesField(value: self.tenant, fieldNumber: 1)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 2)
+    }
+    if !self.a.isEmpty {
+      try visitor.visitSingularBytesField(value: self.a, fieldNumber: 3)
+    }
+    if !self.b.isEmpty {
+      try visitor.visitSingularBytesField(value: self.b, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf, rhs: Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf) -> Bool {
+    if lhs.tenant != rhs.tenant {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.a != rhs.a {return false}
+    if lhs.b != rhs.b {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

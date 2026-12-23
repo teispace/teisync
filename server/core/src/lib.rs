@@ -420,11 +420,14 @@ impl<S: SyncStore> Server<S> {
         }
         let by_rules: HashSet<SpaceId> =
             listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
+        // A device that sent a feed cursor said nowhere where it is, and storage here keeps no feed: it forgets the
+        // cursor at this answer and connects again with its positions, so nothing is sent from the start.
+        let blind = feed_cursor.as_ref().is_some_and(|c| !c.is_empty());
         let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
         let mut out = vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants, feed: None }];
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.
-            if !by_rules.contains(&space) {
+            if !by_rules.contains(&space) && !blind {
                 let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
                 out.extend(self.pull(&session, space, after).await?);
             }

@@ -734,10 +734,11 @@ impl SyncEngine {
             }
         }
         self.keyring.granted(store, spaces)?;
-        // The server didn't take the cursor (another database, too old), or the merged list isn't the server's (the
-        // store forgot the cursor): connect again, saying where the device is in each space, for the whole list and
-        // the changes the device lacks.
-        if feed.is_some_and(|f| handshake && !f.partial && self.sent_cursor) || !matches {
+        // The server didn't take the cursor (another database, too old, or it keeps no feed), or the merged list
+        // isn't the server's (the store forgot the cursor): connect again, saying where the device is in each space,
+        // for the whole list and the changes the device lacks.
+        let refused = handshake && self.sent_cursor && !feed.is_some_and(|f| f.partial);
+        if refused || !matches {
             store.forget_account_cursor()?;
             out.push(Action::Close);
             self.lost(out);
@@ -762,9 +763,16 @@ impl SyncEngine {
             self.push_next(store, s, out)?;
         }
         if let Some(f) = feed {
-            // Without a cursor the hello said where the device is, and the changes follow the list.
+            // Without a cursor the hello said where the device is, and the changes follow the list, except in
+            // archived spaces: those the app woke are pulled.
             let inline = handshake && !f.partial;
-            self.catch_up(store, &asleep, !inline, out)?;
+            let woken: BTreeSet<SpaceId> = whole
+                .iter()
+                .flatten()
+                .filter(|g| g.status == SpaceStatus::Archived && self.woken.contains(&g.space))
+                .map(|g| g.space)
+                .collect();
+            self.catch_up(store, &asleep, (!inline, &woken), out)?;
         }
         if !opened {
             // A space was dropped with what windows and subscriptions held there, which the server still counts as
@@ -1012,19 +1020,20 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// With `data` false, only key logs: the changes come with the handshake.
+    /// With `data` false, only key logs and the logs of the spaces in `also`: the other changes come with the
+    /// handshake.
     fn catch_up(
         &mut self,
         store: &mut Store,
         asleep: &BTreeSet<SpaceId>,
-        data: bool,
+        (data, also): (bool, &BTreeSet<SpaceId>),
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         for (space, head, keys) in store.noted_heads()? {
             if asleep.contains(&space) {
                 continue;
             }
-            let head = if data { head } else { Seq::ZERO };
+            let head = if data || also.contains(&space) { head } else { Seq::ZERO };
             self.catch_up_one(store, space, (head, keys), out)?;
         }
         Ok(())

@@ -228,10 +228,11 @@ fn marks_with(n: usize, per: usize, last: &str) -> String {
 }
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
-/// (design §6.3).
+/// (design §6.3). The seconds from `UNIX_TIMESTAMP()`, which no session time zone touches (converting `NOW()` back
+/// would be an hour off in a daylight-saving fall-back), and the milliseconds from `NOW(6)`'s fraction.
 macro_rules! now_ms {
     () => {
-        "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)"
+        "CAST(UNIX_TIMESTAMP() * 1000 + FLOOR(MICROSECOND(NOW(6)) / 1000) AS SIGNED)"
     };
 }
 
@@ -435,6 +436,16 @@ async fn set_parent<Q: Queryable>(q: &mut Q, t: TenantId, s: SpaceId, update: Pa
         }
         ParentUpdate::Detach => None,
     };
+    // The members of the parent it leaves lose it (the account feed lists it for them).
+    let depart = concat!(
+        "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+         SELECT * FROM (SELECT DISTINCT m.tenant_id, m.account_id, c.space_id, ",
+        now_ms!(),
+        " AS at_ms FROM spaces c JOIN members m ON m.tenant_id = c.tenant_id AND m.space_id = c.parent
+         WHERE c.tenant_id = ? AND c.space_id = ?) AS d
+         ON DUPLICATE KEY UPDATE at_ms = d.at_ms"
+    );
+    q.exec_drop(depart, (b(t.as_bytes()), b(s.as_bytes()))).await.my()?;
     let parent = opt_b(parent.as_ref().map(|p| &p.as_bytes()[..]));
     let sql =
         concat!("UPDATE spaces SET parent = ?, changed_ms = ", now_ms!(), " WHERE tenant_id = ? AND space_id = ?");
@@ -1148,8 +1159,22 @@ impl SyncStore for MyStore {
                  UNION
                  SELECT c.space_id FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
                  WHERE m.tenant_id = ? AND m.account_id = ? AND (m.changed_ms >= ? OR c.changed_ms >= ?)
+                 UNION
+                 SELECT space_id FROM space_departures WHERE tenant_id = ? AND account_id = ? AND at_ms >= ?
                  ORDER BY 1",
-                (tb.clone(), ab.clone(), since, since, tb, ab, since, since),
+                vec![
+                    tb.clone(),
+                    ab.clone(),
+                    Value::from(since),
+                    Value::from(since),
+                    tb.clone(),
+                    ab.clone(),
+                    Value::from(since),
+                    Value::from(since),
+                    tb,
+                    ab,
+                    Value::from(since),
+                ],
             )
             .await
             .my()?;
@@ -3885,6 +3910,20 @@ impl SyncStore for MyStore {
                 .iter()
                 .map(|id| <[u8; 16]>::try_from(id.as_slice()).map_err(|_| corrupt("blob id")))
                 .collect::<Result<Vec<_>, _>>()?;
+            // Everyone who could reach the space or its children through it loses them (the account feed lists them).
+            let old =
+                concat!("DELETE FROM space_departures WHERE tenant_id = ? AND at_ms < ", now_ms!(), " - 691200000");
+            tx.exec_drop(old, (b(t.as_bytes()),)).await.my()?;
+            let depart = concat!(
+                "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+                 SELECT * FROM (SELECT DISTINCT m.tenant_id, m.account_id, x.space_id, ",
+                now_ms!(),
+                " AS at_ms FROM spaces x JOIN members m
+                   ON m.tenant_id = x.tenant_id AND (m.space_id = x.space_id OR m.space_id = x.parent)
+                 WHERE x.tenant_id = ? AND (x.space_id = ? OR x.parent = ?)) AS d
+                 ON DUPLICATE KEY UPDATE at_ms = d.at_ms"
+            );
+            tx.exec_drop(depart, (b(t.as_bytes()), b(s.as_bytes()), b(s.as_bytes()))).await.my()?;
             for table in SPACE_TABLES {
                 tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
                     .await

@@ -1145,6 +1145,13 @@ fn with_the_account_feed_a_handshake_carries_no_positions_and_pulls_only_what_mo
     // The app opens the archived space: it is pulled.
     act(&mut devs, &mut server, 1, Event::Wake(old), 10_001);
     assert_eq!(devs[1].store.applied_seq(old).unwrap(), Seq(1));
+
+    // A new device whose app opened the archived space before its first handshake pulls it too.
+    devs.push(device(&clock, 3));
+    let d = &mut devs[2];
+    d.engine.handle(&mut d.store, 10_002, Event::Wake(old)).unwrap();
+    act(&mut devs, &mut server, 2, Event::Start, 10_002);
+    assert_eq!(devs[2].store.applied_seq(old).unwrap(), Seq(1));
 }
 
 #[test]
@@ -1159,8 +1166,9 @@ fn a_cursor_the_server_rejects_or_a_list_that_doesnt_add_up_brings_the_whole_lis
     act(&mut devs, &mut server, 1, Event::Start, 1_002);
     assert!(devs[1].store.account_cursor().unwrap().is_some());
 
-    for (reject, wrong) in [(true, false), (false, true)] {
-        (server.reject_cursor, server.wrong_digest) = (reject, wrong);
+    // The cursor refused, a list that doesn't add up, a server without the feed.
+    for (reject, wrong, feed) in [(true, false, true), (false, true, true), (false, false, false)] {
+        (server.reject_cursor, server.wrong_digest, server.feed) = (reject, wrong, feed);
         devs[1].online = false;
         let d = &mut devs[1];
         d.engine.handle(&mut d.store, 2_000, Event::Disconnected).unwrap();
@@ -1171,7 +1179,7 @@ fn a_cursor_the_server_rejects_or_a_list_that_doesnt_add_up_brings_the_whole_lis
         assert_eq!(server.hellos.len(), hellos + 1);
         assert!(server.hellos.last().unwrap().1.as_ref().is_some_and(|c| !c.is_empty()));
         assert_eq!(devs[1].store.account_cursor().unwrap(), None);
-        (server.reject_cursor, server.wrong_digest) = (false, false);
+        (server.reject_cursor, server.wrong_digest, server.feed) = (false, false, true);
         act(&mut devs, &mut server, 1, Event::Tick, 20_000);
         assert_eq!(server.hellos.last(), Some(&(1, Some(vec![]))), "positions, no cursor");
         assert!(devs[1].store.account_cursor().unwrap().is_some());

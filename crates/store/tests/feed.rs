@@ -76,6 +76,11 @@ fn feed_welcomes_merge_grants_and_keep_the_cursor() {
     let one = [grant(1, SpaceStatus::Active)];
     s.apply_feed(a, &list(&one, &[(Seq(5), Seq(0))], b"c4")).unwrap();
     assert_eq!(spaces(&s), vec![(id(1), SpaceStatus::Active)]);
+    assert_eq!(s.noted_heads().unwrap(), vec![(id(1), Seq(5), Seq(0))], "the others' heads go with them");
+    // A list without the feed drops heads too.
+    s.set_grants(a, &[]).unwrap();
+    assert_eq!(s.noted_heads().unwrap(), vec![]);
+    s.apply_feed(a, &list(&one, &[(Seq(5), Seq(0))], b"c4")).unwrap();
 
     // Heads and the cursor survive a restart; a cursor can be forgotten.
     drop(s);

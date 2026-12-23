@@ -4,3 +4,12 @@
 ALTER TABLE spaces ADD COLUMN IF NOT EXISTS changed_ms bigint NOT NULL DEFAULT 0;
 ALTER TABLE members ADD COLUMN IF NOT EXISTS changed_ms bigint NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS members_by_account ON members (tenant_id, account_id);
+-- Who lost a space that is gone (deleted) or a child that left its parent: rows the account feed can no longer
+-- find through members and spaces. Kept for a little longer than a feed cursor lives.
+CREATE TABLE IF NOT EXISTS space_departures (
+    tenant_id bytea NOT NULL,
+    account_id bytea NOT NULL,
+    space_id bytea NOT NULL,
+    at_ms bigint NOT NULL,
+    PRIMARY KEY (tenant_id, account_id, space_id)
+);

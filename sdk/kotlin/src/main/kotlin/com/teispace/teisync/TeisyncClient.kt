@@ -2206,6 +2206,20 @@ public class TeisyncClient(
         }
 
     /**
+     * The one space of [kind] two accounts share (a direct-message thread, a shared ride): both sides derive the same
+     * id without asking the server, whichever account comes first.
+     */
+    public suspend fun directSpace(tenant: ByteString, kind: String, a: ByteString, b: ByteString): ByteString =
+        derive {
+            directSpace = DeriveIdRequestKt.directSpaceOf {
+                this.tenant = tenant
+                this.kind = kind
+                this.a = a
+                this.b = b
+            }
+        }
+
+    /**
      * The id of the one record for [key] in a collection of a space (settings rows, one-to-one chats): every device
      * derives the same id, so concurrent creates merge into one record.
      */

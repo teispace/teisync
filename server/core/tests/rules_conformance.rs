@@ -178,8 +178,8 @@ async fn on_a_device(w: &World, case: &Case) {
                     queue.extend(engine.handle(&mut store, now, Event::Connected).unwrap());
                     continue;
                 }
-                Action::Send(Outgoing::Hello { device, schema, cursors, account: None }) => {
-                    let hello = Outgoing::Hello { device, schema, cursors, account: None };
+                Action::Send(Outgoing::Hello { device, schema, cursors, account: feed }) => {
+                    let hello = Outgoing::Hello { device, schema, cursors, account: feed };
                     let (s, out) = w.server.hello(w.tenant, account, &hello).await.unwrap();
                     session = Some(s);
                     out
