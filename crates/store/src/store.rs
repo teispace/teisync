@@ -771,6 +771,9 @@ pub(crate) fn apply_one(
         .optional()?
         .unwrap_or(false);
     if seen {
+        for op in &cs.ops {
+            recent::seen_again(conn, schema, space, op, seq)?;
+        }
         if advance {
             advance_seq(conn, space, seq)?;
         }

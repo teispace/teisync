@@ -79,6 +79,12 @@ pub(crate) async fn fetch(
     keys: &[(CollectionId, RecordId)],
     opened: bool,
 ) -> Result<ChangeTags, Error> {
+    // The server database the fetch is asked of: an answer from before a restore (design §6.5) is of the old log.
+    let epoch = {
+        let Some(s) = store.upgrade() else { return Ok(ChangeTags::default()) };
+        let s = s.lock().unwrap_or_else(PoisonError::into_inner);
+        s.backend_epoch()?
+    };
     let api = http.api();
     let ask = pb::Fetch {
         scope: Some(pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }),
@@ -121,5 +127,10 @@ pub(crate) async fn fetch(
     }
     let Some(s) = store.upgrade() else { return Ok(ChangeTags::default()) };
     let mut s = s.lock().unwrap_or_else(PoisonError::into_inner);
+    if epoch.is_some() && s.backend_epoch()? != epoch {
+        // The server was restored meanwhile (the first id noted is no restore): the records stay evicted, and are
+        // fetched again from the new one.
+        return Err(Error::Network("the server was restored during the fetch".into()));
+    }
     Ok(s.fetched(space, Seq(page.snapshot_seq), &records, &gone, &chunks, opened)?)
 }

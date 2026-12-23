@@ -579,7 +579,10 @@ since the server opens old values by it.
     record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
     device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
     again), so nothing that arrived during a fetch is lost, and a change applied twice changes nothing (§4.2). After
-    a server restore (§6.5) the seqs skipped are of the old log and are forgotten; the new log's count from then on.
+    a server restore (§6.5) the seqs skipped are of the old log and are forgotten: those of the new log count, a
+    skipped change met again at a new seq among them, and an answer the old server sent is not taken. A change of its
+    own the device pushes again leaves an evicted record evicted, and a whole snapshot drops the markers of records it
+    doesn't name.
     A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
     arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the

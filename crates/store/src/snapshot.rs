@@ -184,6 +184,23 @@ fn drop_unseen(
         })
         .collect::<Result<Vec<Key>, StoreError>>()?
     };
+    // A record evicted for its age (load by recency) that the snapshot didn't name is gone from the server too
+    // (after a restore to an earlier time, say): its marker goes, unless a change to it waits here.
+    let waiting = crate::recent::waiting(conn, space)?;
+    let evicted: Vec<(u32, Vec<u8>)> = {
+        let mut st = conn.prepare_cached(
+            "SELECT e.coll, e.id FROM _ts_evicted e WHERE e.space = ?1 AND NOT EXISTS \
+             (SELECT 1 FROM _ts_boot_seen s WHERE s.space = e.space AND s.coll = e.coll AND s.id = e.id)",
+        )?;
+        let rows = st.query_map([space.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (coll, id) in evicted {
+        let id = RecordId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("evicted record id".into()))?;
+        if !waiting.contains(&id) {
+            crate::recent::unmark(conn, space, teisync_foundation::CollectionId(coll), id)?;
+        }
+    }
     // Snapshots never carry a restricted collection (design §6.3.2): its records stay while a subscription holds
     // them.
     let gone = gone.into_iter().filter(|(_, c, _)| !schema.restricted(*c));

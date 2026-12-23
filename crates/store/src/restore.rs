@@ -85,6 +85,12 @@ impl Store {
         Ok(restored)
     }
 
+    /// The server database id (`backend_epoch`) last noted, if any. A request answered by one server and taken after
+    /// a handshake with another (restored) one compares it before and after.
+    pub fn backend_epoch(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        meta(&self.conn, EPOCH)
+    }
+
     /// Change sets queued to go again after a server restore, in all spaces.
     pub fn repush_count(&self) -> Result<u64, StoreError> {
         let n: i64 = self.conn.row("SELECT count(*) FROM _ts_repush", [], |r| r.get(0))?;
@@ -164,13 +170,17 @@ pub(crate) fn repush_taken(
         None if applied => Vec::new(),
         None => cs.ops,
     };
-    let (stamp, mut counted) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new());
+    let (stamp, mut counted, mut tags) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new(), ChangeTags::default());
     for op in &apply {
-        apply_base(conn, schema, space, op, stamp, change, &mut counted)?;
+        // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
+        if !crate::recent::skip(conn, schema, space, op, seq, &mut tags)? {
+            apply_base(conn, schema, space, op, stamp, change, &mut counted)?;
+        }
     }
     mark_applied(conn, space, change, seq, false)?;
     touched.extend(apply);
-    rebuild(conn, schema, space, &touched)
+    tags.merge(rebuild(conn, schema, space, &touched)?);
+    Ok(tags)
 }
 
 /// The server already had a change queued to go again: it leaves the queue, and the confirmed state stays as it is

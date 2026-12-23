@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId, SpaceMode, Value};
+use teisync_foundation::{CollectionId, FieldTag, RecordId, Seq, SpaceId, SpaceMode, Value};
 use teisync_merge::{Op, Record};
 use teisync_schema::{Collection, CollectionKind, Privacy, Schema, SyncMode, sqlite};
 
@@ -239,29 +239,9 @@ pub(crate) fn skip(
     seq: Seq,
     tags: &mut ChangeTags,
 ) -> Result<bool, StoreError> {
-    let (coll, id) = match op.series_chunk() {
-        Some((key, _)) => {
-            let parent =
-                schema.by_id(key.coll).and_then(|c| c.parent.as_ref()).and_then(|p| schema.collection(&p.collection));
-            match parent {
-                Some(p) => (p, key.parent),
-                None => return Ok(false),
-            }
-        }
-        None => match (schema.by_id(op.collection()), op.record()) {
-            (Some(c), Some(id)) => (c, id),
-            _ => return Ok(false),
-        },
-    };
-    let Some((_, by)) = coll.load.recent() else { return Ok(false) };
-    if !is_evicted(conn, space, coll.id, id)? {
-        return Ok(false);
-    }
+    let Some((coll, id, by)) = evicted_target(conn, schema, space, op)? else { return Ok(false) };
     let (s, i) = (space.as_bytes().as_slice(), id.as_bytes().as_slice());
-    conn.exec(
-        "UPDATE _ts_evicted SET seq = max(seq, ?4) WHERE space = ?1 AND coll = ?2 AND id = ?3",
-        params![s, coll.id.0, i, seq.0 as i64],
-    )?;
+    raise(conn, space, coll.id, id, seq)?;
     let written = match op {
         Op::Create { fields, .. } => fields.iter().find(|(t, _)| *t == by).map(|(_, v)| v),
         Op::Set { tag, value, .. } if *tag == by => Some(value),
@@ -285,6 +265,55 @@ pub(crate) fn skip(
         tags.record(space, coll.id, id);
     }
     Ok(true)
+}
+
+/// A change this device skipped for a record it evicted, met again at `seq` (a log read again after a server
+/// restore, where the change has a new seq): a fetch is taken only from past it, as when it was skipped.
+pub(crate) fn seen_again(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    op: &Op,
+    seq: Seq,
+) -> Result<(), StoreError> {
+    if let Some((coll, id, _)) = evicted_target(conn, schema, space, op)? {
+        raise(conn, space, coll.id, id, seq)?;
+    }
+    Ok(())
+}
+
+/// The evicted record an op is about (a chunk: its series' parent), with its collection and `by` field's tag.
+fn evicted_target<'a>(
+    conn: &Connection,
+    schema: &'a Schema,
+    space: SpaceId,
+    op: &Op,
+) -> Result<Option<(&'a Collection, RecordId, FieldTag)>, StoreError> {
+    let (coll, id) = match op.series_chunk() {
+        Some((key, _)) => {
+            let parent =
+                schema.by_id(key.coll).and_then(|c| c.parent.as_ref()).and_then(|p| schema.collection(&p.collection));
+            match parent {
+                Some(p) => (p, key.parent),
+                None => return Ok(None),
+            }
+        }
+        None => match (schema.by_id(op.collection()), op.record()) {
+            (Some(c), Some(id)) => (c, id),
+            _ => return Ok(None),
+        },
+    };
+    let Some((_, by)) = coll.load.recent() else { return Ok(None) };
+    Ok(is_evicted(conn, space, coll.id, id)?.then_some((coll, id, by)))
+}
+
+/// Keeps `seq` as the highest skipped for an evicted record, if it is higher.
+fn raise(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId, seq: Seq) -> Result<(), StoreError> {
+    conn.exec(
+        "UPDATE _ts_evicted SET seq = max(seq, ?4) WHERE space = ?1 AND coll = ?2 AND id = ?3",
+        params![space.as_bytes(), coll.0, id.as_bytes(), seq.0 as i64],
+    )?;
+    Ok(())
 }
 
 /// Whether records of `c` in `space` may be evicted: `c` loads by recency, isn't restricted or private, and the

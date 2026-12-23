@@ -398,7 +398,72 @@ fn after_a_server_restore_a_fetch_is_judged_against_the_new_log() {
     // The server is restored to seq 1, losing the like: its answer as of seq 1 is all there is, and is taken,
     // although the old log's seq 5 is higher.
     assert!(s.note_backend_epoch([2; 16]).unwrap());
-    s.fetched(space, Seq(1), &[restored], &[], &[], true).unwrap();
+    s.fetched(space, Seq(1), std::slice::from_ref(&restored), &[], &[], true).unwrap();
     assert!(!s.is_evicted(space, "ride", old).unwrap());
     assert_eq!(title(&s, space, old), Some(Value::from("old ride")));
+
+    // Once more, with the like pushed again before the fetch: it lands at the new log's seq 2, and the device,
+    // which skipped it once (so takes it as seen), still takes no answer from before it.
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let c = Server::default().change(space, start, vec![ride(old, "old ride", start)]);
+    s.apply_remote(space, &[c]).unwrap();
+    wall.0.store(later, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    s.apply_remote(space, &changes).unwrap();
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    let (_, like) = changes.last().unwrap().clone();
+    s.apply_remote(space, &[(Seq(2), like)]).unwrap();
+    s.fetched(space, Seq(1), &[restored], &[], &[], true).unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap(), "the answer lacks the like");
+    s.fetched(space, Seq(2), &[server.records[&old].clone()], &[], &[], true).unwrap();
+    assert_eq!(s.get(space, "ride", old).unwrap().unwrap().get("likes"), Value::I64(1));
+}
+
+#[test]
+fn a_change_pushed_again_after_a_restore_leaves_an_evicted_record_evicted() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(1);
+    let c = server.change(space, start, vec![ride(id, "ride", start)]);
+    s.apply_remote(space, &[c]).unwrap();
+    // A title written 80 days on, taken at seq 2; 11 days later the ride is past its 90 days and goes.
+    wall.0.store(start + 80 * DAY, Ordering::Relaxed);
+    let ((), mine) = s.write(space, |w| w.set("ride", id, "title", "mine")).unwrap();
+    s.ack(mine.unwrap(), Seq(2)).unwrap();
+    wall.0.store(start + 91 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+
+    // The server is restored to seq 1 and the space read again as a snapshot. Before a page names the ride, the
+    // title goes again and is taken: the server holds it now, so the ride stays evicted, not a record with a title
+    // and nothing else.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    s.apply_snapshot(space, Seq(1), true, b"", b"next", &[], true).unwrap();
+    s.ack(mine.unwrap(), Seq(2)).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+    assert_eq!(title(&s, space, id), None);
+}
+
+#[test]
+fn a_snapshot_forgets_evicted_records_the_server_no_longer_has() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    let mut server = Server::default();
+    let (kept, lost) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    let changes = vec![
+        server.change(space, start, vec![ride(kept, "kept", start)]),
+        server.change(space, start, vec![ride(lost, "lost", start)]),
+    ];
+    s.apply_remote(space, &changes).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert_eq!(s.evicted(space, "ride", 0).unwrap().len(), 2);
+
+    // A whole snapshot names only one of them (the other was lost to a restore): the other isn't listed any more.
+    let records = vec![server.records[&kept].clone()];
+    s.apply_snapshot(space, Seq(1), true, b"", b"", &records, false).unwrap();
+    assert_eq!(s.evicted(space, "ride", 0).unwrap(), vec![(kept, start as i64)]);
 }
