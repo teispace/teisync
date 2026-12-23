@@ -38,15 +38,15 @@ server or holds a copy of its database.
 
 | # | Severity | Area | Finding | Status |
 |---|---|---|---|---|
-| 1 | High | Removal | A device that was offline when a member was removed sealed its queued writes under the epoch the removed member holds, and the server took them. A removed member with a copy of the server's data (a backup, a colluding operator) could read them | Fixed (#386) |
-| 2 | High | Invites | An invite code's claim acted more than once. A used claim (put in the key log again by a server, or read by a new admin device catching up the log) made an admin device invite the claimant again, with keys, after they had been removed or had left | Fixed (#386) |
+| 1 | High | Removal | A device that was offline when a member was removed sealed its queued writes under the epoch the removed member holds, and the server took them. A removed member with a copy of the server's data (a backup, a colluding operator) could read them | Fixed (#386, landed with #396) |
+| 2 | High | Invites | An invite code's claim acted more than once. A used claim (put in the key log again by a server, or read by a new admin device catching up the log) made an admin device invite the claimant again, with keys, after they had been removed or had left | Fixed (#386, landed with #396) |
 | 3 | High | API keys | A full (not read-only) API key could reset the account's identity, change it or its box, read, replace or delete its recovery material, drive device links and recovery asks, and remove its devices: a leaked key could take over or wipe an account | Fixed (#387) |
-| 4 | Medium | Removal | Between a rotation's log entry and the wrap of its key, or while a device waited for a new account box, a device sealed under the newest key it held, which the removed member or revoked device holds too | Fixed (#386) |
-| 5 | Medium | Device certificates | Any member could certify another account's device id with its own key; every member's device then replaced that device's key, so the device's changes stopped opening | Fixed (#386) |
+| 4 | Medium | Removal | Between a rotation's log entry and the wrap of its key, or while a device waited for a new account box, a device sealed under the newest key it held, which the removed member or revoked device holds too | Fixed (#386, landed with #396) |
+| 5 | Medium | Device certificates | Any member could certify another account's device id with its own key; every member's device then replaced that device's key, so the device's changes stopped opening | Fixed (#386, landed with #396) |
 | 6 | Medium | Files | Anyone who knew a file's blob id could add it to a space of their own and then download it, or upload objects into it. The extra hold also kept the file from deletion and retention | Fixed (#390) |
-| 7 | Medium | Removal | The admin API can remove or ban a member of a private space in the server's member table only. No `Remove` is signed and no new epoch starts, so the account keeps the current key, and remaining devices still wrap later epochs to it (it is still in the signed log). Only an honest server's delivery check stops it | Fix in review (#396) |
+| 7 | Medium | Removal | The admin API can remove or ban a member of a private space in the server's member table only. No `Remove` is signed and no new epoch starts, so the account keeps the current key, and remaining devices still wrap later epochs to it (it is still in the signed log). Only an honest server's delivery check stops it | Fixed (#396) |
 | 8 | Medium | Sessions | A session exchanged with no device (none passed, none named by the issuer) is bound to none. Removing a device doesn't end it, there is no account-wide sign-out, and a refresh family has no absolute lifetime | Fixed (#392) |
-| 9 | Low | Epoch keys | A second signed wrap of an epoch this device holds, with another key, replaced it (an admin or the epoch's rotator could split who reads what) | Fixed (#386) |
+| 9 | Low | Epoch keys | A second signed wrap of an epoch this device holds, with another key, replaced it (an admin or the epoch's rotator could split who reads what) | Fixed (#386, landed with #396) |
 | 10 | Low | Notifications | Any active member, readers included, may send any class (`critical` too) to every member; an unknown recipient's error says whether an account is a member | Documented |
 | 11 | Low | Rate limits | The address scope is off by default, so failed sign-ins, refreshes, unknown API keys and admin-token guesses are unlimited (secrets are 256-bit and admin tokens ≥ 32 characters: a load lever, not a guessing one) | Documented |
 | 12 | Low | JWKS | The loopback filter on discovered `jwks_uri` compares host strings (`127.0.0.2`, `[::ffff:127.0.0.1]` and private addresses pass). The issuer is the operator's choice | Documented |
@@ -86,8 +86,8 @@ server or holds a copy of its database.
   new identity (`Repin`).
 - **6.** `may_take`: a file some space holds already is added or uploaded to only by someone who reads it there.
 - **9.** The first key of an epoch stays.
-- **7.** A backend's removal or ban of an account a private space's log names puts a `RemovalRequest` in the
-  key log. Members' devices seal nothing new there and the server takes no change under the current epoch until an
+- **7.** A backend's removal or ban of an account a private space's log names (a member or invitee, never an
+  admin) puts a `RemovalRequest` in the key log. Members' devices seal nothing new there and the server takes no change under the current epoch until an
   admin's device removes the account, which starts a new epoch. The ban stays a ban.
 - **8.**
   - Removing a device ends the account's sessions bound to no device, also when a retry or a racing refresh comes
@@ -154,7 +154,7 @@ Removal: §4.
 | The app's backend bans a member of a private space while its only admin is away: members seal nothing new, the admin's device removes the member when it comes back (a new epoch), a write made meanwhile goes up under it, the banned member reads none, and stays banned | `server/bin/tests/removal.rs` `a_backend_ban_starts_a_new_epoch_from_an_admin_device`; `keys::tests::a_backend_removal_holds_writes_until_an_admin_device_removes_the_account` |
 | Removing a device ends the account's sign-ins bound to no device; signing out everywhere ends every sign-in and closes the account's connections; a sign-in ends after its whole lifetime | `server/bin/tests/sessions.rs` `sign_ins_end_with_a_device_everywhere_and_after_their_lifetime`; `end_access.rs` `signing_out_everywhere_closes_the_accounts_connections` |
 
-Findings 7, 8 and 23 were found open by this review; their fixes are #396, #392 and #395. Finding 15
+Findings 7, 8 and 23 were found open by this review and fixed in #396, #392 and #395. Finding 15
 needs a colluding server.
 
 ## 5. Out of scope

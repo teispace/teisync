@@ -367,8 +367,7 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   key could add changes that only such a member's devices take (#282). It can't give them an epoch key.
 
 - **R11–R13** (a backend's removal of a private-space member, sessions bound to no device, files before their first
-  commit), found open by the review of 2026-12-23: their fixes are #396, #392 and #395. What #395 leaves open is in
-  §6.5.
+  commit), found open by the review of 2026-12-23, are fixed (#396, #392, #395). What #395 leaves open is in §6.5.
 
 ## 8. Keeping this page true
 
