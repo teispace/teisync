@@ -1,0 +1,2 @@
+change: §8.1: clients for the HTTP API are generated from `docs/openapi.json` in CI with pinned generators (TypeScript: `openapi-typescript` and `openapi-fetch`; Python: `openapi-python-client`), smoke-tested against a running server and uploaded as artefacts, not committed (`clients/`). Connect/gRPC from `teisync.admin.v1` protos is deferred: JSON over HTTP reaches every language and the description gives generators the shapes; revisit when a backend needs a server stream or gRPC interop
+why: Generated clients for backends, without a second API surface to keep equal (#196)
