@@ -169,7 +169,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Expired or not-yet-valid token | S | `exp`, `nbf` and `iat` against the server's clock, with leeway (60 s default) | `tenant.rs` `principal` |
 | Forged `kid` floods the issuer with JWKS fetches | D | One refetch per issuer every 30 s; stale keys serve meanwhile; fail closed past `jwks_max_stale_secs` | `jwks.rs` |
 | Stolen refresh token | S | Rotation on each use; reuse of a rotated token ends the whole family; only SHA-256 hashes are stored; 30 s grace for a lost answer | `sessions.rs` |
-| Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228). This holds for credentials bound to a device: a session exchanged without `device` is bound to none and outlives a device's removal (R12) | `server/gateway` `principal` |
+| Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228). This holds for credentials bound to a device: a session bound to no device (none passed at exchange, none named by the issuer) outlives a device's removal (R12) | `server/gateway` `principal` |
 | Stolen or leaked API key | S | 256-bit random secret, stored as SHA-256 only (no slow hash needed at that entropy); bound to one tenant, account and device; optionally read-only (sync reads only, HTTP routes marked as reads only, so new routes refuse it by default); revocation refuses it on every route and closes the device's connections on every node at once, with an hourly re-sign-in as a backstop; never exchangeable for a session; never the person: it can't reset or change the account's identity or box, read or change its recovery material, passkey wraps, contact set or recovery asks, link a device or remove one (`rest::person`, #188); refused once its tenant leaves the configuration; `tsk_` prefix for secret scanners; shown once. An unknown key costs one indexed lookup before any per-account limit: where clients are untrusted, turn on the address scope of `[limits]` | `server/bin/src/api_keys.rs`; `server/gateway/src/rest.rs` `principal`; `lib.rs` `reads` |
 | Support staff act for a user without consent, or beyond it | S/E/R | Nothing is issued until the user approves on their own device with their own sign-in (an API key or support access can't approve); the access token is opaque (`tss_`), stored as SHA-256, checked on every use, read-only unless the request asked for more and the user approved that request, bounded to the approved window (at most 24 h), acts as its own device of the account, can't become a session, and over HTTP is taken only by data routes that opt in (the read API, files), never keys, recovery, identity, devices or links, so it never gets the account's keys; the user sees when it was last used and revokes it at once; the request token (`tsr_`) is useless without approval and the admin token; every step audited | `server/bin/src/support.rs`; `server/gateway/src/support.rs`; `SupportRequest::apply` |
 | Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `guard` |
@@ -244,7 +244,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Blob store reads files | I | Per-file random keys, carried in the sealed change; sealed chunks and manifest | `crates/blobs` |
 | Chunk swapped or reordered | T | Chunks bound to the manifest and their index | `crates/blobs` |
 | Deduplication across spaces leaks equality | I | Content-defined chunking keyed per space | `crates/blobs` |
-| Someone who learned a file's id adds it to a space of their own, downloads it, or keeps it from deletion | I | A file some space holds already is added or uploaded to only by someone who reads it there (#188). Not closed: a file no space holds yet (uploaded, not yet committed) goes to whoever commits it first, so a member who sees its record before the upload finishes can take its id (tracked on #188) | `server/gateway/src/files.rs` `may_take` |
+| Someone who learned a file's id adds it to a space of their own, downloads it, or keeps it from deletion | I | A file some space holds already is added or uploaded to only by someone who reads it there (#188). Not closed: a file no space holds yet (uploaded, not yet committed) goes to whoever commits it first, so a member who sees its record before the upload finishes can take its id (R13) | `server/gateway/src/files.rs` `may_take` |
 
 ### 6.6 Devices
 
@@ -370,9 +370,13 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   No `Remove` is signed and no epoch starts: the account still holds the current key, and members' devices still
   wrap later epochs to it, as the signed log still names it. Remove members of private spaces from an admin's device
   (`remove_account`), which starts a new epoch. Tracked on #188.
-- **R12. A session not bound to a device outlives the device's removal.** `POST /v1/auth/exchange` takes `device`
-  as optional. Without it, the session is bound to no device, removing a device doesn't end it, and its refresh
-  family renews without an absolute end. Pass `device` at exchange. Tracked on #188.
+- **R12. A session bound to no device outlives the device's removal.** `POST /v1/auth/exchange` takes `device` as
+  optional, and a device the issuer names in the ID token wins over it. With neither, the session is bound to no
+  device: removing a device doesn't end it, and its refresh family renews with no absolute end. Pass `device` at
+  exchange (or have the issuer name it). Tracked on #188.
+- **R13. A file before its first commit.** A file no space holds yet (uploaded, not yet committed) goes to whoever
+  commits it first. A member who sees its record before the upload finishes can take its id or plant objects under
+  it, and the owner's commit is then refused. Binding a blob id to its first uploader closes it. Tracked on #188.
 
 ## 8. Keeping this page true
 

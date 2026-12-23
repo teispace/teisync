@@ -45,7 +45,7 @@ server or holds a copy of its database.
 | 5 | Medium | Device certificates | Any member could certify another account's device id with its own key; every member's device then replaced that device's key, so the device's changes stopped opening | Fixed (#386) |
 | 6 | Medium | Files | Anyone who knew a file's blob id could add it to a space of their own and then download it, or upload objects into it. The extra hold also kept the file from deletion and retention | Fixed (#390) |
 | 7 | Medium | Removal | The admin API can remove or ban a member of a private space in the server's member table only. No `Remove` is signed and no new epoch starts, so the account keeps the current key, and remaining devices still wrap later epochs to it (it is still in the signed log). Only an honest server's delivery check stops it | Open: options on #188 |
-| 8 | Medium | Sessions | A session exchanged without `device` is bound to no device. Removing a device doesn't end it, there is no account-wide sign-out, and a refresh family has no absolute lifetime | Open: options on #188 |
+| 8 | Medium | Sessions | A session exchanged with no device (none passed, none named by the issuer) is bound to none. Removing a device doesn't end it, there is no account-wide sign-out, and a refresh family has no absolute lifetime | Open: options on #188 |
 | 9 | Low | Epoch keys | A second signed wrap of an epoch this device holds, with another key, replaced it (an admin or the epoch's rotator could split who reads what) | Fixed (#386) |
 | 10 | Low | Notifications | Any active member, readers included, may send any class (`critical` too) to every member; an unknown recipient's error says whether an account is a member | Documented |
 | 11 | Low | Rate limits | The address scope is off by default, so failed sign-ins, refreshes, unknown API keys and admin-token guesses are unlimited (secrets are 256-bit and admin tokens ≥ 32 characters: a load lever, not a guessing one) | Documented |
@@ -135,8 +135,12 @@ Removal: §4.
 | A removed member loses the space on its devices and reads it from the start if it comes back | `server/bin/tests/left_space.rs` |
 | A banned account can't ask to join again | `server/bin/tests/member_states.rs` |
 
-Two gaps remain, findings 7 and 8. A backend's removal of a private-space member doesn't start a new epoch. A
-session not bound to a device outlives the device's removal. Finding 15 needs a colluding server.
+Three gaps remain open, findings 7, 8 and 23:
+- A backend's removal of a private-space member doesn't start a new epoch.
+- A session bound to no device outlives the device's removal.
+- A file not yet committed goes to whoever commits it first.
+
+Finding 15 needs a colluding server.
 
 ## 5. Out of scope
 
@@ -157,11 +161,12 @@ session not bound to a device outlives the device's removal. Finding 15 needs a 
    Findings 2, 5 and 9 came from here.
 2. **Removal under a dishonest server.** What a server that withholds or reorders key events can make a remaining
    device do (R1, R3), and findings 7 and 8.
-3. **The hybrid KEM combiner and its wire form** (#128), and the downgrade rules for wraps and account boxes.
-4. **The sealed change and its checks on devices** (`seal.rs` `open`): header and body agreement, the series and
+3. **Files before their first commit** (finding 23): who may commit or upload under a blob id no space holds yet.
+4. **The hybrid KEM combiner and its wire form** (#128), and the downgrade rules for wraps and account boxes.
+5. **The sealed change and its checks on devices** (`seal.rs` `open`): header and body agreement, the series and
    kv indexes, franking.
-5. **Credentials.** API keys, support access and admin tokens against the routes each reaches, with finding 3's
+6. **Credentials.** API keys, support access and admin tokens against the routes each reaches, with finding 3's
    fix and finding 17.
-6. **Recovery.** Recovery codes, passkey wraps, trusted contacts (Shamir and the asking device's code) and device
+7. **Recovery.** Recovery codes, passkey wraps, trusted contacts (Shamir and the asking device's code) and device
    linking.
-7. **The C ABI boundary.** What crosses it and how long secrets live in memory (finding 14).
+8. **The C ABI boundary.** What crosses it and how long secrets live in memory (finding 14).
