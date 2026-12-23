@@ -176,6 +176,7 @@ pub(crate) fn window(w: Window) -> pb::Window {
         updated_ms: w.updated_ms,
         error: w.error,
         rows: w.rows.into_iter().map(row).collect(),
+        next_cursor: w.next_cursor.unwrap_or_default(),
     }
 }
 

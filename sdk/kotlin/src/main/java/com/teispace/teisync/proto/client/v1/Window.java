@@ -23,6 +23,7 @@ public  final class Window extends
     space_ = com.google.protobuf.ByteString.EMPTY;
     error_ = "";
     rows_ = emptyProtobufList();
+    nextCursor_ = com.google.protobuf.ByteString.EMPTY;
   }
   private int bitField0_;
   public static final int ID_FIELD_NUMBER = 1;
@@ -577,6 +578,48 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
   private void removeRows(int index) {
     ensureRowsIsMutable();
     rows_.remove(index);
+  }
+
+  public static final int NEXT_CURSOR_FIELD_NUMBER = 9;
+  private com.google.protobuf.ByteString nextCursor_;
+  /**
+   * <pre>
+   * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+   * more pages, or a stream that isn't paged.
+   * </pre>
+   *
+   * <code>bytes next_cursor = 9;</code>
+   * @return The nextCursor.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getNextCursor() {
+    return nextCursor_;
+  }
+  /**
+   * <pre>
+   * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+   * more pages, or a stream that isn't paged.
+   * </pre>
+   *
+   * <code>bytes next_cursor = 9;</code>
+   * @param value The nextCursor to set.
+   */
+  private void setNextCursor(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    nextCursor_ = value;
+  }
+  /**
+   * <pre>
+   * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+   * more pages, or a stream that isn't paged.
+   * </pre>
+   *
+   * <code>bytes next_cursor = 9;</code>
+   */
+  private void clearNextCursor() {
+
+    nextCursor_ = getDefaultInstance().getNextCursor();
   }
 
   public static com.teispace.teisync.proto.client.v1.Window parseFrom(
@@ -1268,6 +1311,49 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+     * more pages, or a stream that isn't paged.
+     * </pre>
+     *
+     * <code>bytes next_cursor = 9;</code>
+     * @return The nextCursor.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getNextCursor() {
+      return instance.getNextCursor();
+    }
+    /**
+     * <pre>
+     * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+     * more pages, or a stream that isn't paged.
+     * </pre>
+     *
+     * <code>bytes next_cursor = 9;</code>
+     * @param value The nextCursor to set.
+     * @return This builder for chaining.
+     */
+    public Builder setNextCursor(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setNextCursor(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+     * more pages, or a stream that isn't paged.
+     * </pre>
+     *
+     * <code>bytes next_cursor = 9;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearNextCursor() {
+      copyOnWrite();
+      instance.clearNextCursor();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.Window)
   }
   @java.lang.Override
@@ -1295,10 +1381,11 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             "error_",
             "rows_",
             com.teispace.teisync.proto.client.v1.Row.class,
+            "nextCursor_",
           };
           java.lang.String info =
-              "\u0000\b\u0000\u0001\u0001\b\b\u0001\u0001\u0000\u0001\u0003\u0002\u0208\u00032\u0004" +
-              "\n\u0005\u0003\u0006\u0003\u0007\u1208\u0000\b\u001b";
+              "\u0000\t\u0000\u0001\u0001\t\t\u0001\u0001\u0000\u0001\u0003\u0002\u0208\u00032\u0004" +
+              "\n\u0005\u0003\u0006\u0003\u0007\u1208\u0000\b\u001b\t\n";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

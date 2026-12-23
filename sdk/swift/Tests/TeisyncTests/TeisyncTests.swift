@@ -297,6 +297,15 @@ final class TeisyncTests: XCTestCase {
         let window = try await client.window(id)
         XCTAssertEqual(window?.stream, "comments")
         XCTAssertEqual(window?.listVersion, 0)
+        // A page is a subscription of its own; no next page before the server answers.
+        let cursor = Data([0, 0, 0, 0, 0, 0, 0, 20])
+        let page = try await client.subscribePage(
+            stream: "comments", params: ["post": .text("p1")], limit: 20, cursor: cursor)
+        XCTAssertNotEqual(page, id)
+        let paged = try await client.window(page)
+        XCTAssertEqual(paged?.params["@cursor"]?.bytesValue, cursor)
+        XCTAssertEqual(paged?.nextCursor, Data())
+        try await client.unsubscribe(page)
         try await client.refresh(id)
         try await client.unsubscribe(id)
         let gone = try await client.window(id)

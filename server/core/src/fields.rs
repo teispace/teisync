@@ -672,8 +672,10 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Seals the encrypted fields of the accepted changes, before anything is stored or merged. A change that can't be
-    /// sealed becomes a refusal. One whose key isn't available waits, and so does everything after it: a device's
-    /// changes are stored in its order.
+    /// sealed becomes a refusal. One whose key isn't available waits, and so does everything after it in its push: a
+    /// device's changes are stored in its order. `pushes`: where each push after the first starts, when the changes
+    /// are several devices' pushes committing together (design §4.5).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn seal_changes<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
@@ -682,6 +684,7 @@ impl<S: SyncStore> Server<S> {
         changes: &[Envelope],
         verdicts: &mut [Verdict],
         fetched: &Fetched,
+        pushes: &[usize],
     ) -> Result<Sealed, CoreError> {
         let Some(schema) = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private) else {
             return Ok(Sealed::AsTheyAre);
@@ -719,7 +722,10 @@ impl<S: SyncStore> Server<S> {
         };
         let mut out = Vec::with_capacity(changes.len());
         let mut waits = false;
-        for (e, v) in changes.iter().zip(verdicts.iter_mut()) {
+        for (i, (e, v)) in changes.iter().zip(verdicts.iter_mut()).enumerate() {
+            if pushes.contains(&i) {
+                waits = false;
+            }
             if waits && matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
                 *v = Verdict::Later(ErrorKind::Retry, format!("waiting for an earlier change: {NO_KEY_NOW}"));
             }

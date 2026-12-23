@@ -126,6 +126,15 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
 | kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
 
+**Merge groups** (fields that change together: lat/lon, an amount and its currency, a birth date, time and place):
+fields of a table collection that name one `merge_group` (lww or ref fields, not files or franking commitments, read
+by the same members, in the same `access` group; at least two) merge as one write. The device store writes a group
+whole: a transaction that writes part of it also writes the rest, with the values the device shows (null for one never
+written; in the create when it creates the record), so every field of the group carries the change's one stamp and the
+group's newest write wins for all of them. Concurrent edits never mix halves of two writes. A device that didn't hold
+the record, and a backend's ops request, write the whole group or are refused. This adds no kind, op or encoding: each field still merges `lww` by itself, so devices and
+servers on older schemas converge with newer ones, and every existing kind's behaviour and bytes are unchanged.
+
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
 instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5),
@@ -195,6 +204,22 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
    - write the change row, the materialised records (readable and server spaces), the dedupe row and outbox events.
 3. Commit, then publish on the bus: the change itself when under 4 KB, otherwise a `Poke`.
 
+**Today** (#164 part 1): group commit is per node. Each push joins its space's queue on the node it reached; whoever
+takes the queue's turn runs every push waiting there (up to `[sync] max_push_changes` changes) as one pass under one
+lock and one commit, judging each push as if it had taken the lock after the one before (its own device, membership,
+rules policy and author binding), and answers each with its own results. A group holds one push per device (the
+leader's own first), so a device's pushes keep their order and a change sent twice is judged against its first
+answer. A change that waits for a field key, or doesn't fit the space's or account's bytes, holds back the rest of
+its own push only. One push of the group carries the commit's changes in seq order, so the commit
+is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
+the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
+take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
+`teisync_push_group` (pushes that shared each push's commit). Many devices liking one post no longer wait for a
+lock take and a commit each: on SQLite the space took 145,000 to 234,000 likes a minute from 500 devices with a
+mean lock wait under 0.2 ms, against 55,000 to 100,000 and 260 to 480 ms without it (`docs/benchmarks.md`). Ordering
+per bucket (G8, §14.2) is not built: one post is one bucket, so it wouldn't help the hottest case, and the log's
+single order is what devices' positions, checkpoints and checksums rely on.
+
 ### 4.6 Moving records between spaces
 
 `Move` writes a tombstone with `moved_to` in the source space, and a create with `moved_from` in the target. In
@@ -236,6 +261,8 @@ file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"]
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
+lat      = { tag = 12, type = "f64", merge_group = "place" }  # fields that change together merge as one write (§4.2)
+lon      = { tag = 13, type = "f64", merge_group = "place" }
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 # fts = ["title", "tags"] at the collection's top level: text fields devices index for full-text search (§14.2 B6)
@@ -676,6 +703,21 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   `Window` carries a checksum, the wrapping sum of the listed records' fingerprints: a device whose own sum differs
   asks once more with exact fingerprints, which can't be wrong that way. A mismatch costs a resend, never a stale
   record.
+- **Queries** (`Query { stream, params, cursor }`, #164 part 2): a long list goes a page at a time. A page is a
+  `Subscribe` whose parameters carry `@limit` (1 to 1000) and, after the first page, `@cursor`: the bytes of the
+  page before's `Window.next_cursor` (proto field 8, empty on the last page). Parameter names starting with `@` are
+  the protocol's. So each page is a subscription of its own, kept on the device as a window like any other: its
+  records are cached under the same eviction class (`cache`, kept while a window lists them, then for the window
+  TTL), it reads offline, its existence filter and checksum work as above, and pull to refresh asks for the same
+  page again. A subscription without `@limit` or `@cursor` gets the whole list, as before. The server pages the
+  windows the app's backend publishes: a cursor names the list version, the offset and the last record the page
+  before listed (opaque to devices), so when the list is published again between two pages the next page goes on
+  after that record, and when that record left the list the page is refused with `conflict` and the app loads the
+  list from the first page. Sync-rule streams have no pages (refused `invalid`): they are read whole, by bucket. SDK: `Client::subscribe_page(stream, params,
+  limit, cursor)` and `Window::next_cursor`; C ABI: `SubscribeRequest.limit`/`cursor` (fields 3, 4) and
+  `Window.next_cursor` (9); Swift `subscribePage`, Kotlin `subscribePage`. Search over server spaces for members
+  stays on the read API (`/v1/spaces/{space}/search/{collection}`, §8.1): a member's device already holds the
+  spaces it reads in full and searches them itself (§14.2 B6).
 - **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
   optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
   double-count, because writes are idempotent by `change_id`.
@@ -685,7 +727,12 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 ### 6.5 Bootstrap, checkpoints, compaction
 
 - **Bootstrap = snapshot + tail:** snapshot pages at seq S, hot data first by priority, then the log from S. Pages are
-  immutable, so they can be cached by a CDN for server spaces.
+  immutable, so they can be cached by a CDN for server spaces. A server-built SQLite file for new devices of large
+  readable spaces (#164) is not built: devices apply 60,000 to 110,000 records a second, the device database is four
+  to five times the records' size (so the file would send more bytes than the pages), and it would tie the server
+  to the device store's private layout, its migrations and each reader's visibility (`docs/benchmarks.md`, "A new
+  device brings down a large space"). What costs a phone is a pull's round trip per page, which pipelining or larger
+  pages for a device far behind would cut.
 - **Checkpoints:** the UI shows remote data only at checkpoint boundaries, never half a space. A device's own writes
   show at once.
 - **Checksums** are additive 64-bit sums per space and bucket. In private spaces they cover ciphertext hashes, so a
@@ -2876,4 +2923,8 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
+| 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
+| 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |
+| 2026-12-23 | §6.5: a server-built SQLite file to bootstrap large readable spaces (#164 part 4) is deferred, with measurements (`load_bootstrap`): applying isn't the cost, the file would be larger than the pages, and it would bind the server to the device store's layout; round trips per page are the cost to cut | A new device of a large space must be quick without a second bootstrap format |
+| 2026-12-23 | §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot` | 10k likes a minute on one post must not serialise on the space lock |
 | 2026-12-23 | §9, §11: background transfers handed to the OS (#177 part 1): `Client::plan_uploads`, `plan_download` and `report_transfer` (C ABI 370 to 372; `PlanUploadsRequest`, `PlanDownloadRequest`, `TransferPlanReply`, `ReportTransferRequest`/`Reply`), the `background` upload state with a day's lease, `_ts_blob_task`, the batch's optional `ttl_secs` for uploads (capped at half the `upload_expiry`) | Uploads and downloads must continue while iOS suspends the app or either OS kills it; the engine stays the source of truth and the platform moves the bytes |

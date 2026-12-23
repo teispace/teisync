@@ -454,3 +454,67 @@ async fn background_transfers_are_planned_run_by_the_host_and_committed() {
     drop((a, b));
     drop(server);
 }
+
+/// A file's id alone gives nothing (#188): someone outside the space that holds it can't add it to a space of their
+/// own (which would keep it from deletion) nor upload into it, and so can't download it. A member of that space
+/// adds it to another space as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_blob_id_alone_neither_attaches_nor_downloads_a_file() {
+    let server = common::start(SCHEMA).await;
+    let (addr, dir) = (server.addr.clone(), server.dir.clone());
+    let (owner, eve) = (format!("owner-{}", uuid::Uuid::new_v4()), format!("eve-{}", uuid::Uuid::new_v4()));
+    let space_of = |who: &str| {
+        let (addr, who) = (addr.clone(), who.to_owned());
+        async move {
+            let body = format!(
+                r#"{{"tenant":"{TENANT}","kind":"papers","mode":"readable","members":[{{"subject":"{who}","role":1}}]}}"#
+            );
+            let (status, out) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+            assert_eq!(status, 201, "{out}");
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse::<SpaceId>().unwrap()
+        }
+    };
+    let (space, second, evil) = (space_of(&owner).await, space_of(&owner).await, space_of(&eve).await);
+
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let files = FilesConfig { url: format!("http://{addr}"), dir: dir.join("owner-files") };
+    let c = Client::open(
+        Config::new(schema).token(token(&owner)).files(files),
+        WsTransport::new(format!("ws://{addr}/v1/sync")),
+    )
+    .unwrap();
+    c.start();
+    tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
+        .await
+        .unwrap()
+        .unwrap();
+    let p = c.attach(space, b"a private scan", FileMode::Direct, "image/png", None).unwrap();
+    c.write(space, |w| w.create("paper", [("photo", p.clone())])).unwrap();
+    until("the upload", || c.upload_state(&p).unwrap() == Some(UploadState::Done)).await;
+    let Value::Blob(bytes) = &p else { panic!("not a file") };
+    let blob = teisync_blobs::BlobRef::from_bytes(bytes).unwrap().blob_id.to_hex();
+
+    let commit = |s: SpaceId| {
+        serde_json::json!({ "space": s.to_string(), "blob": blob, "size": 14, "objects": [{ "kind": "d" }] })
+            .to_string()
+    };
+    let upload = serde_json::json!({ "operation": "upload", "space": evil.to_string(), "blob": blob,
+        "objects": [{ "kind": "v", "name": "thumb", "size": 4 }] })
+    .to_string();
+    let download =
+        serde_json::json!({ "operation": "download", "blob": blob, "objects": [{ "kind": "d" }] }).to_string();
+    let eve_token = token(&eve);
+    let (status, out) = http(&addr, "POST", "/v1/files/commit", &eve_token, &commit(evil)).await;
+    assert_eq!(status, 403, "eve adds the owner's file to her space: {out}");
+    let (status, out) = http(&addr, "POST", "/v1/files/batch", &eve_token, &upload).await;
+    assert_eq!(status, 403, "eve uploads into the owner's file: {out}");
+    let (status, out) = http(&addr, "POST", "/v1/files/batch", &eve_token, &download).await;
+    assert_eq!(status, 404, "eve downloads the owner's file: {out}");
+
+    // The owner reads it in the first space, so may add it to the second.
+    let owner_token = token(&owner);
+    let (status, out) = http(&addr, "POST", "/v1/files/commit", &owner_token, &commit(second)).await;
+    assert_eq!(status, 204, "{out}");
+    drop(c);
+    drop(server);
+}

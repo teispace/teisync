@@ -374,6 +374,9 @@ message Window {
   // The wrapping sum of the fingerprints of every listed record's state (0: not given): a device whose own sum
   // differs asks again with exact fingerprints.
   fixed64 checksum = 7;
+  // A query stream's next page (design §6.4): pass it back as the `cursor` parameter of another subscription to the
+  // same stream and parameters. Empty: no more pages, or a stream that isn't paged.
+  bytes next_cursor = 8;
 }
 
 // C to S: asks for records on demand or for older pages.

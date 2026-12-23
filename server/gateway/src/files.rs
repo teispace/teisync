@@ -434,6 +434,24 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         }
     }
 
+    /// Whether `p` may add `blob` to a space, or upload its objects: a file no space holds yet is whoever uploads it,
+    /// and one some space holds already only someone who reads it there ([`Self::can_read`]). A blob id alone (seen
+    /// in a record, or in a space left since) gives neither the file's bytes nor a hold that keeps it from deletion
+    /// (#188). Not closed: a file no space holds yet (its upload hasn't been committed) is taken by whoever commits
+    /// it first, and the check isn't in the commit's transaction; binding a blob id to its first uploader closes both.
+    async fn may_take(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
+        let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(unavailable)?;
+        if holders.is_empty() {
+            return Ok(());
+        }
+        match self.can_read(p, blob).await {
+            Ok(_) => Ok(()),
+            // Busy, or every hold it reads the file through has expired: said as such.
+            Err(r) if matches!(r.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE) => Err(r),
+            Err(_) => Err(fail(StatusCode::FORBIDDEN, "the file belongs to a space this account doesn't read")),
+        }
+    }
+
     /// Whether `p` may download `blob`: a member of a space that holds it, its retention not passed. Returns the
     /// file's expiry for `p`: the latest among those holds, `None` when one of them keeps it (`410` when every
     /// hold `p` reads it through has expired).
@@ -552,6 +570,9 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
             Ok(s) => s,
             Err(r) => return r,
         };
+        if let Err(r) = f.may_take(&p, blob).await {
+            return r;
+        }
         policy = match f.upload_policy(body.field.as_deref(), body.media_type.as_deref()) {
             Ok(p) => p,
             Err(r) => return r,
@@ -697,6 +718,9 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     let Some(blob) = unhex::<16>(&body.blob).map(BlobId::from_bytes) else {
         return fail(StatusCode::BAD_REQUEST, "bad blob");
     };
+    if let Err(r) = f.may_take(&p, blob).await {
+        return r;
+    }
     if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
         return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
     }
