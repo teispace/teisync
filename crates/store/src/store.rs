@@ -414,6 +414,10 @@ impl Store {
             tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
+        if advance && !changes.is_empty() {
+            // Read from the log after a restore: no snapshot replaces what it applied (design §6.5).
+            tx.exec("DELETE FROM _ts_restored WHERE space = ?1", [space.as_bytes()])?;
+        }
         for q in quarantine {
             tx.exec(
                 "INSERT OR REPLACE INTO _ts_quarantine (change_id, space, seq, reason, body) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -770,7 +774,11 @@ pub(crate) fn apply_one(
     // Our own change, back from the stream before its ack. The server sends changes without the ops of restricted
     // collections (design §6.3.2), so those come from the outbox copy, and only a subscription keeps their records
     // (as after an ack).
-    let mine = outbox_get(conn, cs.change_id)?;
+    // One going again after a server restore has its pushed copy in that queue.
+    let mine = match outbox_get(conn, cs.change_id)? {
+        Some(m) => Some(m),
+        None => crate::restore::queued(conn, cs.change_id)?,
+    };
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
     if let Some((_, sent)) = &mine {
         // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).

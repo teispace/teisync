@@ -734,7 +734,7 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
       private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
-      each sync-rule subscription reads its buckets again with a reset. From the log, what it holds stays and
+      each sync-rule subscription reads its buckets again with a reset (what it held shows again as its pages come). From the log, what it holds stays and
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
       each add once and a delete it saw stays. Below the restored server's floor the space comes as a snapshot,
       which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what

@@ -7,9 +7,10 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, Seq, SpaceId, Stamp};
 use teisync_merge::{ChangeSet, Op};
-use teisync_schema::Schema;
+use teisync_schema::{Schema, SyncMode};
 
 use crate::codec::{dec, enc};
+use crate::rules::sync_of;
 use crate::sql::Cached;
 use crate::store::{CountedIn, apply_base, mark_applied, meta, rebuild, set_meta};
 use crate::{ChangeTags, Store, StoreError};
@@ -52,7 +53,19 @@ impl Store {
         let restored = known.is_some();
         if restored {
             tx.exec("UPDATE _ts_space SET applied_seq = 0", [])?;
-            tx.exec("INSERT OR IGNORE INTO _ts_restored (space) SELECT space FROM _ts_space", [])?;
+            // Spaces read from their log, which may come as a snapshot (not those that sync by rules: they read
+            // buckets).
+            let spaces: Vec<Vec<u8>> = {
+                let mut st = tx.prepare("SELECT space FROM _ts_space")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for s in spaces {
+                let space = SpaceId::from_slice(&s).ok_or_else(|| StoreError::Corrupt("space id".into()))?;
+                if sync_of(&tx, &self.schema, space)? != Some(SyncMode::Rules) {
+                    tx.exec("INSERT OR IGNORE INTO _ts_restored (space) VALUES (?1)", [s])?;
+                }
+            }
             // A bucket no server makes: each subscription is read again from the start with a reset, which lets go
             // of what its old positions held and the restored server no longer selects.
             tx.exec("UPDATE _ts_rule_pos SET bucket = zeroblob(16)", [])?;
@@ -106,6 +119,13 @@ pub(crate) fn keep_acked(conn: &Connection, space: SpaceId, cs: &ChangeSet, now_
     Ok(())
 }
 
+/// A change queued to go again after a restore, as it was pushed (with the ops of restricted collections).
+pub(crate) fn queued(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
+    let body: Option<Vec<u8>> =
+        conn.row("SELECT body FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
+    body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
+}
+
 /// A change queued to go again after a restore, taken off the queue: its space, the change set, and whether its
 /// effects are in the confirmed state (it is marked applied: no snapshot replaced that state since).
 fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet, bool)>, StoreError> {
@@ -121,7 +141,12 @@ fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSe
 
 /// The server took a change queued to go again at `seq`, with `ops` when it re-ran a mutation and wrote its own.
 /// Its effects go into the confirmed state unless they are there already; the server's own ops go there either
-/// way, on top. Nothing happens for a change that isn't queued.
+/// way, on top (with the change's id and stamp, so a counter it already counted doesn't count again). Nothing
+/// happens for a change that isn't queued.
+///
+/// During a snapshot read the answer to a push comes before any page the server read after taking it (one
+/// connection, in order): a page read before it lacks the change and this adds it; one read after overwrites the
+/// record with the server's state, which has it.
 pub(crate) fn repush_taken(
     conn: &Connection,
     schema: &Schema,

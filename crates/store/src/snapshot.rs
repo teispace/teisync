@@ -75,8 +75,7 @@ impl Store {
             // other devices push again of what the server lost must apply once more on top of it; the changes this
             // device has queued to go again are applied when the server takes them.
             tx.exec(
-                "DELETE FROM _ts_applied WHERE space = ?1 AND EXISTS (SELECT 1 FROM _ts_restored WHERE space = ?1) \
-                 AND NOT EXISTS (SELECT 1 FROM _ts_resnap WHERE space = ?1)",
+                "DELETE FROM _ts_applied WHERE space = ?1 AND EXISTS (SELECT 1 FROM _ts_restored WHERE space = ?1)",
                 [s],
             )?;
             tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
