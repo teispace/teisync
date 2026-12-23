@@ -260,4 +260,26 @@ async fn a_long_window_goes_a_page_at_a_time() {
     let big = BTreeMap::from([(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(5000))]);
     let (refused, _) = server.subscribe(&session, 11, "feed", &big, &Have::new(vec![], &[])).await.unwrap();
     assert!(matches!(refused, Incoming::StreamError { .. }));
+
+    // The list is published again with a new post on top between two pages: the second page goes on after the
+    // last post the first listed, so nothing shows twice or is skipped.
+    let first = page(None);
+    let (reply, _) = server.subscribe(&session, 12, "feed", &first, &Have::new(vec![], &[])).await.unwrap();
+    let Incoming::Window { ids, next_cursor, .. } = reply else { panic!("{reply:?}") };
+    assert_eq!(ids.iter().map(|(_, r)| *r).collect::<Vec<_>>(), posts[..2]);
+    let fresh = RecordId::new_v7(9);
+    let create = Op::Create { coll: POST, rec: fresh, fields: vec![(FieldTag(1), Value::from("new post"))] };
+    server.write_as_server(tenant, space, vec![create]).await.unwrap();
+    let mut republished = vec![RecordKey { coll: POST, rec: fresh }];
+    republished.extend(keys.iter().copied());
+    server.publish_window(tenant, "feed", "", space, &republished).await.unwrap();
+    let second = page(Some(next_cursor.clone()));
+    let (reply, _) = server.subscribe(&session, 13, "feed", &second, &Have::new(vec![], &[])).await.unwrap();
+    let Incoming::Window { ids, .. } = reply else { panic!("{reply:?}") };
+    assert_eq!(ids.iter().map(|(_, r)| *r).collect::<Vec<_>>(), posts[2..4]);
+    // When the post the first page ended on has left the list, the app starts over.
+    let without: Vec<RecordKey> = republished.iter().copied().filter(|k| k.rec != posts[1]).collect();
+    server.publish_window(tenant, "feed", "", space, &without).await.unwrap();
+    let (reply, _) = server.subscribe(&session, 14, "feed", &second, &Have::new(vec![], &[])).await.unwrap();
+    assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::Conflict, .. }), "{reply:?}");
 }

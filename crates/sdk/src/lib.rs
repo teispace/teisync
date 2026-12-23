@@ -837,7 +837,7 @@ impl Client {
     }
 
     /// Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most `limit`
-    /// records (1 to 1000; 0: the server's default page), the first page with an empty `cursor`, the next with the [`Window::next_cursor`] of the
+    /// records (1 to 1000; 0: 50), the first page with an empty `cursor`, the next with the [`Window::next_cursor`] of the
     /// page before. Each page is a subscription of its own (the same stream, params, limit and cursor give the same
     /// id), kept on this device as a window and read with [`Client::window`], offline too; unsubscribe from the pages
     /// the app no longer shows, and their records go after the window TTL.
@@ -849,11 +849,8 @@ impl Client {
         cursor: &[u8],
     ) -> Result<u64, Error> {
         let mut params = params.clone();
-        if limit == 0 {
-            params.remove(teisync_client::LIMIT_PARAM);
-        } else {
-            params.insert(teisync_client::LIMIT_PARAM.into(), Value::I64(i64::from(limit)));
-        }
+        let limit = if limit == 0 { teisync_client::DEFAULT_PAGE } else { limit };
+        params.insert(teisync_client::LIMIT_PARAM.into(), Value::I64(i64::from(limit)));
         if cursor.is_empty() {
             params.remove(teisync_client::CURSOR_PARAM);
         } else {

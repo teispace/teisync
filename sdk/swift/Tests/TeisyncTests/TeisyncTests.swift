@@ -303,7 +303,7 @@ final class TeisyncTests: XCTestCase {
             stream: "comments", params: ["post": .text("p1")], limit: 20, cursor: cursor)
         XCTAssertNotEqual(page, id)
         let paged = try await client.window(page)
-        XCTAssertEqual(paged?.params["cursor"]?.bytesValue, cursor)
+        XCTAssertEqual(paged?.params["@cursor"]?.bytesValue, cursor)
         XCTAssertEqual(paged?.nextCursor, Data())
         try await client.unsubscribe(page)
         try await client.refresh(id)

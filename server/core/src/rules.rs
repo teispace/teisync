@@ -90,6 +90,11 @@ impl<S: SyncStore> Server<S> {
         let refuse = |kind, message: String| {
             Ok(Some(RuleAnswer { msgs: vec![Incoming::StreamError { id, kind, message }], positions: Vec::new() }))
         };
+        // A sync-rule stream is read whole, bucket by bucket; it has no pages (design §6.4, queries).
+        if params.contains_key(teisync_client::LIMIT_PARAM) || params.contains_key(teisync_client::CURSOR_PARAM) {
+            let why = format!("{name} syncs by rules and has no pages: subscribe without a limit or cursor");
+            return refuse(teisync_foundation::ErrorKind::Invalid, why);
+        }
         // The stream that stands for the subscription (its collection and its `since` window).
         let any = match (declared, visible) {
             (Some(s), _) => s,

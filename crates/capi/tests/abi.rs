@@ -414,8 +414,8 @@ fn windows_kv_entries_and_intents_locally() {
     let paged = e.call::<pb::SubscribeReply>(Method::Subscribe, &page).unwrap().id;
     assert_ne!(paged, id);
     let w = e.call::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id: paged }).unwrap().window.unwrap();
-    assert_eq!(w.params.get("limit"), Some(&Value::I64(20).into()));
-    assert_eq!(w.params.get("cursor"), Some(&Value::Bytes(vec![0, 0, 0, 0, 0, 0, 0, 20]).into()));
+    assert_eq!(w.params.get("@limit"), Some(&Value::I64(20).into()));
+    assert_eq!(w.params.get("@cursor"), Some(&Value::Bytes(vec![0, 0, 0, 0, 0, 0, 0, 20]).into()));
     assert!(w.next_cursor.is_empty(), "no page after it before the server answers");
     let _: pb::UnsubscribeReply = e.call(Method::Unsubscribe, &pb::UnsubscribeRequest { id: paged }).unwrap();
     let w = e.call::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).unwrap().window.unwrap();

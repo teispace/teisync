@@ -398,7 +398,7 @@ class TeisyncClientTest {
             val page = client.subscribePage("comments", params, limit = 20, cursor = cursor)
             assertNotEquals(id, page)
             val paged = client.window(page)!!
-            assertEquals(cursor, paged.paramsMap["cursor"]!!.bytesValue)
+            assertEquals(cursor, paged.paramsMap["@cursor"]!!.bytesValue)
             assertTrue(paged.nextCursor.isEmpty)
             client.unsubscribe(page)
             client.refresh(id)

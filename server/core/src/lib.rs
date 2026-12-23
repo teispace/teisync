@@ -580,9 +580,9 @@ impl<S: SyncStore> Server<S> {
                 Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
             return Ok((missing, Vec::new()));
         };
-        let (listed_ids, next_cursor) = match window_page(&w.ids, params) {
+        let (listed_ids, next_cursor) = match window_page(&w.ids, w.version, params) {
             Ok(page) => page,
-            Err(message) => return Ok((Incoming::StreamError { id, kind: ErrorKind::Invalid, message }, Vec::new())),
+            Err((kind, message)) => return Ok((Incoming::StreamError { id, kind, message }, Vec::new())),
         };
         let rows = self.store.records(session.tenant, w.space, listed_ids).await?;
         // Records of restricted collections (design §6.3.2) are listed only to members who see them, cut to the
@@ -1629,38 +1629,95 @@ impl<S: SyncStore> Server<S> {
     }
 }
 
-/// A window's page as a subscription's parameters ask for it (design §6.4, queries): with neither `limit` nor
-/// `cursor`, the whole list and no cursor, as before paging; otherwise at most `limit` records (default
-/// [`DEFAULT_WINDOW_PAGE`], at most [`MAX_READ_PAGE`]) from where `cursor` says, and the cursor of the page after it
-/// (empty at the end). A cursor is the next page's offset, 8 bytes big-endian: opaque to devices.
+/// A window's page as a subscription's parameters ask for it (design §6.4, queries): with neither
+/// [`LIMIT_PARAM`](teisync_client::LIMIT_PARAM) nor [`CURSOR_PARAM`](teisync_client::CURSOR_PARAM), the whole list
+/// and no cursor, as before paging; otherwise at most `limit` records (default
+/// [`DEFAULT_PAGE`](teisync_client::DEFAULT_PAGE)) from where the cursor says, and the cursor of the page after it
+/// (empty at the end). A cursor names the list version, the next page's offset and the last record listed before it
+/// (36 bytes, opaque to devices): when the list was published again since, the page goes on after that record
+/// wherever it is now, and when it left the list the page is refused (`conflict`: load the list from the start).
 fn window_page<'a>(
     ids: &'a [RecordKey],
+    version: u64,
     params: &BTreeMap<String, Value>,
-) -> Result<(&'a [RecordKey], Vec<u8>), String> {
+) -> Result<WindowPage<'a>, (ErrorKind, String)> {
+    let invalid = |why: &str| (ErrorKind::Invalid, why.to_owned());
+    let max = teisync_client::MAX_PAGE;
     let limit = match params.get(teisync_client::LIMIT_PARAM) {
         None => None,
-        Some(Value::I64(n)) if (1..=i64::from(MAX_READ_PAGE)).contains(n) => usize::try_from(*n).ok(),
-        Some(_) => return Err(format!("`limit` is a number from 1 to {MAX_READ_PAGE}")),
+        Some(Value::I64(n)) if (1..=i64::from(max)).contains(n) => usize::try_from(*n).ok(),
+        Some(_) => return Err(invalid(&format!("`@limit` is a number from 1 to {max}"))),
     };
     let from = match params.get(teisync_client::CURSOR_PARAM) {
         None => None,
         Some(Value::Bytes(b)) => {
-            let raw: [u8; 8] = b.as_slice().try_into().map_err(|_| "`cursor` isn't one this server gave".to_owned())?;
-            Some(usize::try_from(u64::from_be_bytes(raw)).unwrap_or(usize::MAX))
+            let c = PageCursor::decode(b).ok_or_else(|| invalid("`@cursor` isn't one this server gave"))?;
+            if c.version == version {
+                Some(usize::try_from(c.offset).unwrap_or(usize::MAX).min(ids.len()))
+            } else {
+                let at = ids.iter().position(|k| *k == c.last).ok_or_else(|| {
+                    let why = "the list changed since the page before: load it again from the first page";
+                    (ErrorKind::Conflict, why.to_owned())
+                })?;
+                Some(at + 1)
+            }
         }
-        Some(_) => return Err("`cursor` is bytes, as `next_cursor` gave them".into()),
+        Some(_) => return Err(invalid("`@cursor` is bytes, as `next_cursor` gave them")),
     };
     if limit.is_none() && from.is_none() {
         return Ok((ids, Vec::new()));
     }
     let from = from.unwrap_or(0).min(ids.len());
-    let end = from.saturating_add(limit.unwrap_or(DEFAULT_WINDOW_PAGE)).min(ids.len());
-    let next = if end < ids.len() { (end as u64).to_be_bytes().to_vec() } else { Vec::new() };
+    let page = limit.unwrap_or(teisync_client::DEFAULT_PAGE as usize);
+    let end = from.saturating_add(page).min(ids.len());
+    let next = match end.checked_sub(1).and_then(|i| ids.get(i)) {
+        Some(&last) if end < ids.len() => {
+            PageCursor { version, offset: u64::try_from(end).unwrap_or(u64::MAX), last }.encode()
+        }
+        _ => Vec::new(),
+    };
     Ok((&ids[from..end], next))
 }
 
-/// A window page's size when a subscription pages without saying how many (design §6.4).
-pub const DEFAULT_WINDOW_PAGE: usize = 50;
+/// A page of a published window's ids, and the cursor of the page after it (empty at the end).
+type WindowPage<'a> = (&'a [RecordKey], Vec<u8>);
+
+/// Where the next page of a published window starts (see [`window_page`]).
+struct PageCursor {
+    version: u64,
+    offset: u64,
+    last: RecordKey,
+}
+
+impl PageCursor {
+    const LEN: usize = 8 + 8 + 4 + 16;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend_from_slice(&self.version.to_be_bytes());
+        out.extend_from_slice(&self.offset.to_be_bytes());
+        out.extend_from_slice(&self.last.coll.0.to_be_bytes());
+        out.extend_from_slice(self.last.rec.as_bytes());
+        out
+    }
+
+    fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::LEN {
+            return None;
+        }
+        let (version, rest) = b.split_at(8);
+        let (offset, rest) = rest.split_at(8);
+        let (coll, rec) = rest.split_at(4);
+        Some(Self {
+            version: u64::from_be_bytes(version.try_into().ok()?),
+            offset: u64::from_be_bytes(offset.try_into().ok()?),
+            last: RecordKey {
+                coll: CollectionId(u32::from_be_bytes(coll.try_into().ok()?)),
+                rec: teisync_foundation::RecordId::from_bytes(rec.try_into().ok()?),
+            },
+        })
+    }
+}
 
 /// The bytes a push may still add: to the space, against the smaller of `[limits]` (private spaces) and its own limit,
 /// and to its account's spaces together, against the account's limit.

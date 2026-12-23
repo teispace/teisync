@@ -1217,7 +1217,7 @@ public class TeisyncClient(
 
     /**
      * Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most [limit] records
-     * (1 to 1000; 0: the server's default page), the first page with an empty [cursor], the next with the
+     * (1 to 1000), the first page with an empty [cursor], the next with the
      * `nextCursor` of the page before's window. Each page is a subscription of its own, kept on this device and read
      * with [window], offline too; unsubscribe from the pages the app no longer shows.
      */

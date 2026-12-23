@@ -202,10 +202,15 @@ pub enum Outgoing {
 
 /// The subscription parameter that asks a stream for a page after the first (design §6.4, queries): the bytes of
 /// the previous page's [`Incoming::Window::next_cursor`]. Each page is a subscription of its own, kept on the device
-/// as a window.
-pub const CURSOR_PARAM: &str = "cursor";
-/// The subscription parameter that pages a stream: at most this many records a page (an `i64`, 1 to 1000).
-pub const LIMIT_PARAM: &str = "limit";
+/// as a window. Parameters whose names start with `@` are the protocol's, never an app's.
+pub const CURSOR_PARAM: &str = "@cursor";
+/// The subscription parameter that pages a stream: at most this many records a page (an `i64`, 1 to
+/// [`MAX_PAGE`]).
+pub const LIMIT_PARAM: &str = "@limit";
+/// The most records a page of a stream holds.
+pub const MAX_PAGE: u32 = 1000;
+/// A page's size when a subscription pages without saying how many.
+pub const DEFAULT_PAGE: u32 = 50;
 
 /// Server to client.
 #[derive(Clone, PartialEq, Debug)]
