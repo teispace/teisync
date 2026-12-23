@@ -44,20 +44,27 @@ pub(crate) fn spawn(
     });
 }
 
-/// Fetches every due record, a batch at a time, until none is due or a round changes nothing.
+/// Fetches every due record, a batch per space at a time, until none is due or a round changes nothing. A space
+/// whose fetch fails is left until the next change wakes the task; the others go on. Returns the first error.
 pub(crate) async fn fetch_due(http: &Http, store: &Weak<Mutex<Store>>) -> Result<(), Error> {
     let mut last = None;
+    let mut failed = std::collections::BTreeSet::new();
+    let mut first = None;
     loop {
-        let due = {
+        let mut due = {
             let Some(s) = store.upgrade() else { return Ok(()) };
             let s = s.lock().unwrap_or_else(PoisonError::into_inner);
             s.due_fetches(BATCH)?
         };
+        due.retain(|space, _| !failed.contains(space));
         if due.is_empty() || last.as_ref() == Some(&due) {
-            return Ok(());
+            return first.map_or(Ok(()), Err);
         }
         for (space, keys) in &due {
-            fetch(http, store, *space, keys, false).await?;
+            if let Err(e) = fetch(http, store, *space, keys, false).await {
+                failed.insert(*space);
+                first.get_or_insert(e);
+            }
         }
         last = Some(due);
     }

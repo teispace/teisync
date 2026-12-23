@@ -543,8 +543,8 @@ since the server opens old values by it.
   else = "lazy" }` (`by` a live `i64` field of Unix milliseconds; the window a whole number of hours or days, at
   least one day; `else` only `lazy` so far) keeps on a device only the records whose `by` is within the window: a
   chat list's last month, a rider's last 90 days. Older ones leave the device with their merge state and the chunks
-  of their series (a ride's track); `_ts_evicted` keeps each one's id, `by` value, Trash state, the highest seq of a
-  change skipped since, and whether it is due. `Client::evicted(space, collection, limit)` lists them newest first,
+  of their series (a ride's track); `_ts_evicted` keeps each one's id, `by` field and value, Trash state (followed as
+  other devices delete and restore it), the highest seq of a change skipped since, and whether it is due. `Client::evicted(space, collection, limit)` lists them newest first,
   and `Client::open_record(space, collection, id)` (`get` for any other record) fetches one from
   `POST /v1/spaces/{space}/fetch` (§8.1); an opened record stays for the window TTL. A record stays while it is
   pinned, has a change waiting to upload, is held by a subscription or listed by a window, or has no `by` value.
@@ -562,7 +562,9 @@ since the server opens old values by it.
     write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
     arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
-    window or widens it. Search (§14.2 B6) follows by its triggers.
+    window, widens it or dates by another field; a space whose fetch fails waits for the next change, the others go
+    on. A whole record that arrives otherwise (a snapshot, a window, a bucket) is an ordinary record again. Only a
+    series' chunks leave a fetch's changes. Search (§14.2 B6) follows by its triggers.
   - **Storage.** What stays of an evicted record is its marker (about 60 bytes) and the ids of the changes it
     applied (`_ts_applied`, kept for every change). A simulated five-year account (a ride a day with a 300-point
     track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after five, against 0.82 MB and

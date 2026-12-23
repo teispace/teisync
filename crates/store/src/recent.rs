@@ -108,19 +108,26 @@ impl Store {
     }
 
     /// Evicted records due to come back without being opened (a change made them recent, a pin, a schema that keeps
-    /// them), at most `limit`, by space.
+    /// them), at most `limit` in each space, by space.
     pub fn due_fetches(&self, limit: usize) -> Result<BTreeMap<SpaceId, Vec<(CollectionId, RecordId)>>, StoreError> {
+        let spaces: Vec<Vec<u8>> = {
+            let mut st = self.conn.prepare_cached("SELECT DISTINCT space FROM _ts_evicted WHERE due = 1")?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
         let mut st = self.conn.prepare_cached(
-            "SELECT space, coll, id FROM _ts_evicted WHERE due = 1 ORDER BY space, coll, id LIMIT ?1",
+            "SELECT coll, id FROM _ts_evicted WHERE due = 1 AND space = ?1 ORDER BY coll, id LIMIT ?2",
         )?;
-        let rows = st.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
-            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?))
-        })?;
         let mut out: BTreeMap<SpaceId, Vec<(CollectionId, RecordId)>> = BTreeMap::new();
-        for row in rows {
-            let (s, c, i) = row?;
-            if let (Some(s), Some(i)) = (SpaceId::from_slice(&s), RecordId::from_slice(&i)) {
-                out.entry(s).or_default().push((CollectionId(c), i));
+        for s in spaces {
+            let Some(space) = SpaceId::from_slice(&s) else { continue };
+            let rows = st.query_map(params![s, i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+                Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            for row in rows {
+                let (c, i) = row?;
+                if let Some(i) = RecordId::from_slice(&i) {
+                    out.entry(space).or_default().push((CollectionId(c), i));
+                }
             }
         }
         Ok(out)
@@ -213,7 +220,7 @@ pub(crate) fn is_evicted(
         .is_some())
 }
 
-fn unmark(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId) -> Result<(), StoreError> {
+pub(crate) fn unmark(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId) -> Result<(), StoreError> {
     conn.exec(
         "DELETE FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
         params![space.as_bytes(), coll.0, id.as_bytes()],
@@ -260,6 +267,16 @@ pub(crate) fn skip(
         Op::Set { tag, value, .. } if *tag == by => Some(value),
         _ => None,
     };
+    match op {
+        Op::Delete { .. } | Op::Restore { .. } => {
+            let deleted = matches!(op, Op::Delete { .. });
+            conn.exec(
+                "UPDATE _ts_evicted SET deleted = ?4 WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![s, coll.id.0, i, deleted],
+            )?;
+        }
+        _ => {}
+    }
     if let Some(Value::I64(v)) = written {
         conn.exec(
             "UPDATE _ts_evicted SET due = 1, by_ms = ?4 WHERE space = ?1 AND coll = ?2 AND id = ?3",
@@ -286,14 +303,14 @@ fn evictable(conn: &Connection, schema: &Schema, c: &Collection, space: SpaceId)
 }
 
 /// Whether `record`, from a bootstrap snapshot of `space`, is old enough to store as evicted rather than whole (and
-/// the device doesn't hold it already: the next pass decides then). Returns its `by` value then.
+/// the device doesn't hold it already: the next pass decides then). Returns its `by` field's tag and value then.
 pub(crate) fn too_old(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     now_ms: u64,
     record: &Record,
-) -> Result<Option<i64>, StoreError> {
+) -> Result<Option<(u32, i64)>, StoreError> {
     let Some(c) = schema.by_id(record.coll) else { return Ok(None) };
     let Some((within, by)) = c.load.recent() else { return Ok(None) };
     let Some(Value::I64(v)) = record.get(by) else { return Ok(None) };
@@ -308,22 +325,23 @@ pub(crate) fn too_old(
             |_| Ok(()),
         )
         .optional()?;
-    Ok(held.is_none().then_some(v))
+    Ok(held.is_none().then_some((by.0, v)))
 }
 
-/// Remembers a record as evicted, with its `by` value and whether it was in Trash.
+/// Remembers a record as evicted, with its `by` field's tag and value and whether it was in Trash.
 pub(crate) fn mark(
     conn: &Connection,
     space: SpaceId,
     coll: CollectionId,
     id: RecordId,
-    by: i64,
+    (tag, by): (u32, i64),
     deleted: bool,
 ) -> Result<(), StoreError> {
     conn.exec(
-        "INSERT INTO _ts_evicted (space, coll, id, by_ms, deleted, seq, due) VALUES (?1, ?2, ?3, ?4, ?5, 0, 0) \
-         ON CONFLICT (space, coll, id) DO UPDATE SET by_ms = excluded.by_ms, deleted = excluded.deleted",
-        params![space.as_bytes(), coll.0, id.as_bytes(), by, deleted],
+        "INSERT INTO _ts_evicted (space, coll, id, by_tag, by_ms, deleted, seq, due) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0) ON CONFLICT (space, coll, id) DO UPDATE SET by_tag = excluded.by_tag, \
+         by_ms = excluded.by_ms, deleted = excluded.deleted",
+        params![space.as_bytes(), coll.0, id.as_bytes(), tag, by, deleted],
     )?;
     Ok(())
 }
@@ -353,11 +371,12 @@ fn evict_old(
     };
     for coll in colls {
         match schema.by_id(CollectionId(coll)).and_then(|c| c.load.recent()) {
-            Some((within, _)) => {
+            // Dated by another field now: the stored dates say nothing, so each comes back to be dated again.
+            Some((within, by)) => {
                 let cutoff = i64::try_from(now_ms.saturating_sub(within)).unwrap_or(i64::MAX);
                 conn.exec(
-                    "UPDATE _ts_evicted SET due = 1 WHERE coll = ?1 AND by_ms >= ?2 AND due = 0",
-                    params![coll, cutoff],
+                    "UPDATE _ts_evicted SET due = 1 WHERE coll = ?1 AND (by_ms >= ?2 OR by_tag <> ?3) AND due = 0",
+                    params![coll, cutoff, by.0],
                 )?
             }
             None => conn.exec("UPDATE _ts_evicted SET due = 1 WHERE coll = ?1 AND due = 0", [coll])?,
@@ -427,7 +446,7 @@ fn evict_old(
                     params![s, child, i],
                 )?;
             }
-            mark(conn, space, c.id, id, by, deleted)?;
+            mark(conn, space, c.id, id, (f.tag.0, by), deleted)?;
             tags.record(space, c.id, id);
         }
     }

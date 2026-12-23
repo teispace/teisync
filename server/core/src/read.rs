@@ -260,8 +260,13 @@ impl<S: SyncStore> Server<S> {
                     let page =
                         self.store.series_chunks(tenant, space, series, after, crate::series::INDEX_PAGE).await?;
                     for row in &page {
-                        if let Some(set) = self.indexed_change(tenant, space, row).await? {
-                            out.series.push((row.change, set));
+                        // Only the chunks of this series go: nothing else of the change is the reader's to see.
+                        // (A schema with series keeps the log whole, so an indexed change is never pruned.)
+                        if let Some(mut set) = self.indexed_change(tenant, space, row).await? {
+                            set.ops.retain(|op| op.series_chunk().is_some_and(|(k, _)| k == series));
+                            if !set.ops.is_empty() {
+                                out.series.push((row.change, set));
+                            }
                         }
                     }
                     match page.last() {

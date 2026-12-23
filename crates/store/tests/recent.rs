@@ -307,3 +307,66 @@ fn a_bootstrap_stores_old_records_as_evicted_and_private_spaces_keep_theirs() {
     s.evict_old().unwrap();
     assert_eq!(s.list(private, "ride", false).unwrap().len(), 1);
 }
+
+#[test]
+fn trash_whole_records_and_a_new_by_field_keep_the_markers_true() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    let mut server = Server::default();
+    let [a, b] = [1u8, 2].map(|n| RecordId::from_bytes([n; 16]));
+    let made = [a, b].map(|id| server.change(space, start, vec![ride(id, "r", start)]));
+    s.apply_remote(space, &made).unwrap();
+    wall.0.store(start + 91 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let listed = |s: &Store| s.evicted(space, "ride", 0).unwrap().into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+    assert_eq!(listed(&s), vec![a, b]);
+
+    // Another device trashes `a`, then restores it: the list follows, though the record isn't here.
+    let del = server.change(space, start, vec![Op::Delete { coll: RIDE, rec: a }]);
+    s.apply_remote(space, &[del]).unwrap();
+    assert_eq!(listed(&s), vec![b]);
+    let back = server.change(space, start, vec![Op::Restore { coll: RIDE, rec: a }]);
+    s.apply_remote(space, &[back]).unwrap();
+    assert_eq!(listed(&s), vec![a, b]);
+
+    // A bootstrap snapshot that sends `b` whole (a pending write keeps it from going back to evicted) makes it an
+    // ordinary record: later changes apply.
+    s.write(space, |w| w.set("ride", b, "title", "mine")).unwrap();
+    s.apply_snapshot(space, Seq(9), true, b"", b"", &[server.records[&b].clone()], false).unwrap();
+    assert!(!s.is_evicted(space, "ride", b).unwrap());
+    let like = server.change(space, start, vec![Op::Add { coll: RIDE, rec: b, tag: FieldTag(3), delta: 1 }]);
+    s.apply_remote(space, &[like]).unwrap();
+    assert_eq!(s.get(space, "ride", b).unwrap().unwrap().get("likes"), Value::I64(1));
+}
+
+#[test]
+fn a_schema_that_dates_records_by_another_field_makes_them_due() {
+    let dir = std::env::temp_dir().join(format!("teisync-recent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("store.db");
+    let _ = std::fs::remove_file(&path);
+    let start = 1_600_000_000_000;
+    let wall = Arc::new(Wall(AtomicU64::new(start + 91 * DAY)));
+    let space = SpaceId::new_v7(1);
+    let g = SpaceGrant {
+        space,
+        kind: "team".into(),
+        mode: SpaceMode::Readable,
+        status: SpaceStatus::Active,
+        role: 2,
+        parent: None,
+    };
+    let id = RecordId::from_bytes([1; 16]);
+    {
+        let mut s = Store::open(&path, Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall.clone()).unwrap();
+        s.set_grants(AccountId::new_random(), &[g]).unwrap();
+        let c = Server::default().change(space, start, vec![ride(id, "r", start)]);
+        s.apply_remote(space, &[c]).unwrap();
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap() && s.due_fetches(10).unwrap().is_empty());
+    }
+    let v2 = SCHEMA.replace("version = 1", "version = 2").replace("by = \"started\"", "by = \"likes\"");
+    let mut s = Store::open(&path, Arc::new(Schema::from_toml(&v2).unwrap()), wall).unwrap();
+    s.evict_old().unwrap();
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
+}

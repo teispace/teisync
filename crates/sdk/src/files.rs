@@ -267,6 +267,19 @@ impl Files {
         if self.staging(&id).exists() {
             return Err(invalid("the file hasn't uploaded yet, so this device holds its only copy"));
         }
+        {
+            // A local space's file (copied in from a synced space, so cached rather than staged) has no other copy
+            // once that space lets go of it.
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.upload_state(id)?.is_some() {
+                return Err(invalid("the file hasn't uploaded yet, so this device holds its only copy"));
+            }
+            for l in store.local_spaces()? {
+                if blob_ids(&store, l.space)?.contains(&id) {
+                    return Err(invalid("a local space holds the file: this device keeps its only copy"));
+                }
+            }
+        }
         let cached = self.cached(&id);
         match std::fs::metadata(&cached) {
             Ok(m) => {

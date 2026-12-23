@@ -991,9 +991,13 @@ pub(crate) fn rebuild_records(
     let mut tags = ChangeTags::default();
     for (coll, id) in recs {
         let base = load_base(conn, space, coll, id)?;
-        // An evicted record shows again only once the server sends it whole.
-        if base.is_none() && recent::is_evicted(conn, space, coll, id)? {
-            continue;
+        // An evicted record shows again only once the server sends it whole (a fetch, a snapshot, a window, a
+        // bucket): then it is an ordinary record again.
+        if schema.by_id(coll).is_some_and(|c| c.load.recent().is_some()) && recent::is_evicted(conn, space, coll, id)? {
+            if base.is_none() {
+                continue;
+            }
+            recent::unmark(conn, space, coll, id)?;
         }
         let mut rec = base.unwrap_or_else(|| Record::new(coll, id));
         let (kind_of, policy) = kinds(schema, coll);
