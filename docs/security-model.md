@@ -31,7 +31,7 @@ operator.
 | **A user's own devices** | Everything the account holds | — (a lost or stolen device is an attacker once revoked, §6.6) |
 | **Other members of a private space** | Reading the space while they are members; writing as their role allows | Reading after removal; forging another member's change; changing membership beyond their role |
 | **The teisync server and its operator** | Availability, ordering, and server-enforced checks (§3) | Reading private content; forging a member's change; adding a member or device to a private space unnoticed |
-| **The app's backend** (admin API) | Accounts, quotas, space plans, readable-space data, removing devices and accounts | Reading private content (it has no keys); adding members to a private space's key log |
+| **The app's backend** (admin API) | Accounts, quotas, space plans, readable-space data, removing devices and accounts, and members of private spaces (an admin's device signs the removal it asks for) | Reading private content (it has no keys); adding members to a private space's key log |
 | **The identity provider (OIDC/JWT issuer)** | Saying who signed in | Unlocking keys: signing in is not unlocking (§4.3) |
 | **The network** | Nothing | Everything: TLS 1.3 only (`rustls` on aws-lc-rs, hybrid X25519MLKEM768 first) |
 | **Anyone on the internet** | Nothing | Everything: every route but health is authenticated, and limits apply (§6.8) |
@@ -169,7 +169,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Expired or not-yet-valid token | S | `exp`, `nbf` and `iat` against the server's clock, with leeway (60 s default) | `tenant.rs` `principal` |
 | Forged `kid` floods the issuer with JWKS fetches | D | One refetch per issuer every 30 s; stale keys serve meanwhile; fail closed past `jwks_max_stale_secs` | `jwks.rs` |
 | Stolen refresh token | S | Rotation on each use; reuse of a rotated token ends the whole family; only SHA-256 hashes are stored; 30 s grace for a lost answer | `sessions.rs` |
-| Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228). This holds for credentials bound to a device: a session bound to no device (none passed at exchange, none named by the issuer) outlives a device's removal (R12) | `server/gateway` `principal` |
+| Token for a removed device | S | A removed registered device is refused on every route even before its token expires (#228). Removing a device also ends the account's sessions bound to no device (none passed at exchange, none named by the issuer), also when a refresh races the removal; `POST /v1/auth/logout-all` and the admin API's `DELETE /v1/admin/accounts/{account}/sessions` end every sign-in of an account and close its connections; a sign-in ends after `[sessions] max_family_secs` (180 days) however often it is refreshed (#392). Access tokens already issued lapse within the access TTL | `server/gateway` `principal`; `server/core` `revoke_device_as`; `server/gateway/src/sessions.rs` |
 | Stolen or leaked API key | S | 256-bit random secret, stored as SHA-256 only (no slow hash needed at that entropy); bound to one tenant, account and device; optionally read-only (sync reads only, HTTP routes marked as reads only, so new routes refuse it by default); revocation refuses it on every route and closes the device's connections on every node at once, with an hourly re-sign-in as a backstop; never exchangeable for a session; never the person: it can't reset or change the account's identity or box, read or change its recovery material, passkey wraps, contact set or recovery asks, link a device or remove one (`rest::person`, #188); refused once its tenant leaves the configuration; `tsk_` prefix for secret scanners; shown once. An unknown key costs one indexed lookup before any per-account limit: where clients are untrusted, turn on the address scope of `[limits]` | `server/bin/src/api_keys.rs`; `server/gateway/src/rest.rs` `principal`; `lib.rs` `reads` |
 | Support staff act for a user without consent, or beyond it | S/E/R | Nothing is issued until the user approves on their own device with their own sign-in (an API key or support access can't approve); the access token is opaque (`tss_`), stored as SHA-256, checked on every use, read-only unless the request asked for more and the user approved that request, bounded to the approved window (at most 24 h), acts as its own device of the account, can't become a session, and over HTTP is taken only by data routes that opt in (the read API, files), never keys, recovery, identity, devices or links, so it never gets the account's keys; the user sees when it was last used and revokes it at once; the request token (`tsr_`) is useless without approval and the admin token; every step audited | `server/bin/src/support.rs`; `server/gateway/src/support.rs`; `SupportRequest::apply` |
 | Admin token guessed or timed | S/E | Constant-time comparison. The token's length can leak; use a long random token | `admin.rs` `guard` |
@@ -188,6 +188,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Server adds a member to a private space | E | Membership is a hash-chained log signed by admins. The server's member table controls delivery only; an account the log doesn't name gets no epoch key | `membership.rs` |
 | Server rolls back or forks the key log | T | Hash chain and indexes. A fork shows as a conflict on devices that saw the other branch. It is not detected across devices that never compare (R3) | `membership.rs` |
 | Removed member keeps reading | I | Removal starts a new epoch wrapped only to the remaining members | `Keys::change`, `rekey` |
+| The app's backend removes or bans a member of a private space (admin API), but the signed log still names it | I | The server puts a `RemovalRequest` in the key log: members' devices seal nothing new and the server takes no change under the current epoch until an admin's device removes the account, which starts a new epoch; the ban stays a ban (#396). The backend is trusted for membership: a server can ask admins' devices to remove a member, as it can stop delivering to one | `crates/crypto/src/identity.rs` `RemovalRequest`; `removal_requests` in `crates/client/src/keys.rs`; `server/core/src/keys.rs` `request_removal` |
 | A device seals under a key a removed member or revoked device holds (it was offline during the removal, or the new epoch's key hasn't reached it) | I | Devices seal only with the key of the log's epoch, and nothing while a rotation is due or that key is missing; after a reconnect a private space with writes waiting reads its key log to the end before sealing; the server refuses for now (`conflict`, retryable) a change sealed under an older epoch, or under the current one while a rotation is due, and the device seals it again (#188) | `current` in `crates/client/src/keys.rs`; `key_gate` in `crates/client/src/engine.rs`; `server/core/src/policy.rs` `stale` |
 | A member puts its own key on another account's device | S/D | A device id another account certified in the space stays that account's (unless it moved to a new identity, `Repin`) | `check` (`KeyPayload::Device`) in `crates/client/src/keys.rs` |
 | A second wrap swaps an epoch's key | T/D | The first key of an epoch stays | `check` (`KeyPayload::Epoch`) in `crates/client/src/keys.rs` |
@@ -205,7 +206,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Server redirects a claimed code to its own account | S | The claim carries a MAC under the invite key, which the server never sees (derived from the code, one-way) | `invite.rs` |
 | Code guessed | S | 80 bits; claims rate-limited per account (`[limits.invite]`); single use; expiry | `server/core/src/invites.rs` |
 | Offer changed (space, role) | T | Sealed under the invite key; the admin device checks it before writing the signed `Invite` | `invite.rs` |
-| A used claim acts again (the server puts it in the log once more, or a new admin device reads it on its way through the log) and invites back someone removed | E/I | A claim acts only for an account the space's log never named; a former member comes back by an admin's invitation (#188) | `checked_claim` in `crates/client/src/keys.rs` |
+| A used claim acts again (the server puts it in the log once more, or a new admin device reads it on its way through the log) and invites back someone removed | E/I | A claim acts once: devices remember the invite ids of the genuine claims they saw (MAC checked), so the same invite's claim again is dropped, and a kept claim acts only while no entry since it came names the claimant. A former member comes back by a new code (#386) | `checked_claim` in `crates/client/src/keys.rs` |
 
 ### 6.3a Share links (#173)
 
@@ -244,7 +245,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | Blob store reads files | I | Per-file random keys, carried in the sealed change; sealed chunks and manifest | `crates/blobs` |
 | Chunk swapped or reordered | T | Chunks bound to the manifest and their index | `crates/blobs` |
 | Deduplication across spaces leaks equality | I | Content-defined chunking keyed per space | `crates/blobs` |
-| Someone who learned a file's id adds it to a space of their own, downloads it, or keeps it from deletion | I | A file some space holds already is added or uploaded to only by someone who reads it there (#188). Not closed: a file no space holds yet (uploaded, not yet committed) goes to whoever commits it first, so a member who sees its record before the upload finishes can take its id (R13) | `server/gateway/src/files.rs` `may_take` |
+| Someone who learned a file's id adds it to a space of their own, downloads it, or keeps it from deletion | I | A file some space holds already is added or uploaded to only by someone who reads it there (#188). Not closed: a file no space holds yet (uploaded, not yet committed) goes to whoever commits it first, and is bound to the account that first asked to upload it: only that account commits it, checked in the commit's transaction (#395). Not closed: a member who sees the record before the owner's device first asks to upload can take the id (integrity and availability, not confidentiality) | `server/gateway/src/files.rs` `may_take` |
 
 ### 6.6 Devices
 
@@ -365,18 +366,9 @@ Known gaps, in rough order of weight. Each is either accepted by design or track
   doesn't see the parent's log, on purpose. With a colluding server, an account that holds the child's current epoch
   key could add changes that only such a member's devices take (#282). It can't give them an epoch key.
 
-- **R11. A backend's removal of a private-space member is server-enforced only.** The admin API can set a member of
-  a private space to removed or banned in the server's member table, which stops delivery to that account at once.
-  No `Remove` is signed and no epoch starts: the account still holds the current key, and members' devices still
-  wrap later epochs to it, as the signed log still names it. Remove members of private spaces from an admin's device
-  (`remove_account`), which starts a new epoch. Tracked on #188.
-- **R12. A session bound to no device outlives the device's removal.** `POST /v1/auth/exchange` takes `device` as
-  optional, and a device the issuer names in the ID token wins over it. With neither, the session is bound to no
-  device: removing a device doesn't end it, and its refresh family renews with no absolute end. Pass `device` at
-  exchange (or have the issuer name it). Tracked on #188.
-- **R13. A file before its first commit.** A file no space holds yet (uploaded, not yet committed) goes to whoever
-  commits it first. A member who sees its record before the upload finishes can take its id or plant objects under
-  it, and the owner's commit is then refused. Binding a blob id to its first uploader closes it. Tracked on #188.
+- **R11–R13** (a backend's removal of a private-space member, sessions bound to no device, files before their first
+  commit), found open by the review of 2026-12-23: their fixes are #396, #392 and #395. What #395 leaves open is in
+  §6.5.
 
 ## 8. Keeping this page true
 
