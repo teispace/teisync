@@ -51,6 +51,7 @@ impl Transport for Stalled {
                     server_ms: 1,
                     account: AccountId::new_random(),
                     spaces: vec![grant],
+                    feed: None,
                     backend_epoch: [0; 16],
                 };
                 far.tx.send(encode_frame(&codec.encode(welcome, [0; 16]).unwrap())).await.unwrap();

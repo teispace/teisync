@@ -307,10 +307,113 @@ kind of sender, never the tenant.
 
 ## Several nodes
 
-Every node gets the same configuration and the same `[bus] url`. Sync connections are long-lived, so the load
-balancer needs no stickiness: a device that reconnects elsewhere resumes from its cursor. Background work (event
-delivery, retention, file collection) runs on every node and is coordinated through the database, so passes are
-idempotent. Files must use `store = "s3"` once there is more than one node.
+Run several nodes behind a load balancer, sharing one database and one Valkey (or Redis). Every node gets the
+same configuration:
+
+- the same `[bus] url`;
+- the same tenants, admin tokens, `[sessions] key`, `[files]` secret, schema and `[field_keys]` store.
+
+A token or URL signed by one node must check out on every other. Files must use `store = "s3"`.
+[Kubernetes](kubernetes.md) has a chart that sets this up.
+
+### What each node keeps, and what they share
+
+The database is the truth. The bus only makes delivery fast, at most once: a node that misses events re-reads
+storage.
+
+| What | Where | Across nodes |
+|---|---|---|
+| Records, change logs, members, devices, keys, the event outbox, push jobs, timers | The database | Shared |
+| A device's sync connection | One node, for as long as the connection lasts | A reconnect may land on any node and resumes from the device's cursor |
+| Accepted changes reaching connected devices; access changes (joined, left, device removed, account erased, sign in again); key events; sync-rule and window pokes | Valkey pub/sub. Changes up to 4 KiB travel whole, larger ones as a poke and the device pulls | Every node that has a subscriber to the topic gets each event. A node that falls behind, or reconnects to Valkey, re-reads storage |
+| Ephemeral messages (presence, live location) and share-link live streams | Valkey pub/sub | Lossy by design. Followers of a share link are capped per node (32 per link, 10,000 in all) |
+| Watcher counts | A Valkey sorted set per channel. Entries last 5 s and are refreshed every 2 s | Shared |
+| Rate limits | Shared buckets in Valkey, one script call per request (`[limits] cluster`). Each node also keeps its own buckets | Shared; per node when Valkey doesn't answer ([Rate limits](#rate-limits)) |
+| Push notifications and scheduled timers | Every node runs a sender and a timer loop. Each takes jobs under database leases (`FOR UPDATE SKIP LOCKED`): pushes 32 at a time for 120 s, timers 64 at a time for 30 s | Shared. A job whose node died is taken again when its lease ends. Background wakes are throttled per node, so a device may get one per node in 15 minutes |
+| Event delivery (webhooks, pull feeds) | Every node runs a deliverer. Leases are per feed in the database, never handing out an event while an earlier one of its space is still out | Shared, in order per space, at least once |
+| Retention, Trash expiry, file collection, expired share links and memberships | Every node, on a timer | Passes are idempotent; file collection takes files under leases |
+| Migrations | Whichever node starts first, under a database lock | Once |
+| The sync inspector's recent events | Each node's memory | `GET /v1/admin/inspect` asks every node over the bus and waits up to 750 ms |
+| Field-key cache (`server_encrypt`) | Each node's memory | A node stops opening values under a destroyed key within 60 s. Writes never trust the cache |
+| JWKS, push senders' tokens, the TLS certificate | Each node | Each fetches or reads its own |
+
+### Load balancing
+
+- **No sticky sessions.** Any node serves any device, at any layer (TCP, HTTP or WebSocket). A device keeps one
+  WebSocket open to one node and reconnects anywhere.
+- **Balancing connections.** Connections are long-lived, so they don't rebalance by themselves. A node added to the
+  cluster takes new connections only: devices reconnecting after a network change, an app start, or a drain. Prefer
+  least-connections balancing where the load balancer offers it.
+- **Health checks.** Point the load balancer's health check at `/readyz`. Allow WebSocket upgrades on `/v1/sync`,
+  with an idle timeout above 30 s (devices ping every 30 s).
+
+### Deploys
+
+Restart nodes one at a time ([Shutdown and rolling restarts](#shutdown-and-rolling-restarts)). Each restart moves one
+node's devices. Each device gets a retry hint spread over 0.5 to 3 s before its connection closes with 1012, so the
+devices don't all arrive at once. R1's load test connected 10,000 devices to one node in 11 to 23 s.
+
+A write a device sent just before its node went away, cleanly or not, is either accepted (committed before the
+answer) or still in the device's outbox, and the device pushes it again on its next connection. Pushes are
+idempotent. `server/bin/tests/cluster.rs` checks this: it kills a node with SIGKILL in the middle of 200 writes, the
+device reconnects to the other node, and every write arrives.
+
+### Background work
+
+Push senders, timer loops and event deliverers run on every node, so adding nodes adds senders. Their throughput is
+mostly the push services' and webhook receivers' latency, at 32 pushes or one batch of events per lease and node.
+Nothing needs to be pinned to one node.
+
+- A push job or event batch whose node dies is sent again when its lease ends: 120 s for pushes, `2 × timeout_secs
+  + 5 s` for webhooks. Delivery is at least once for both; receivers deduplicate events by `id`.
+- Push backlog gauges and storage size are sampled by every node from the same database: take the `max` across
+  nodes, not the sum.
+
+### Valkey
+
+**Sizing.** Valkey holds no data of record, so turn off snapshots and the append-only file (`--save ""
+--appendonly no`, as the compose file does). Its load:
+
+- **Publishes.** One per accepted push, per ephemeral message and per access change. Each is delivered to every
+  node with a subscriber to the topic, so traffic grows with writes × nodes.
+- **Script calls.** One per request with cluster rate limits on.
+- **Memory.** Watcher sets and rate buckets, both with TTLs: tens of megabytes for R1's 10,000 devices.
+
+A single small instance carries R1 many times over. Watch its CPU and network first.
+
+**What a node expects of it.**
+
+- One endpoint, `redis://` without TLS. Keep it on a private network.
+- A managed service whose failover keeps one address works.
+- Valkey Cluster (sharded) isn't supported.
+
+### When Valkey is away
+
+A node that can't reach Valkey at start exits, and the orchestrator starts it again. Once nodes are running, a
+Valkey outage or restart degrades them; they keep serving:
+
+| | While Valkey is away | When it's back |
+|---|---|---|
+| Readiness | Nodes stay ready. `/readyz` answers 200 with `{"storage": true, "bus": false}` | `ready` |
+| Pushes, pulls, the HTTP and admin APIs | Unaffected: storage | |
+| New connections | Accepted; devices sync from storage | |
+| Live updates between devices | Stop, also between devices on the same node: publishes go through Valkey. Failures count in `teisync_bus_publish_errors_total` | Each node reconnects (backoff 50 ms to 5 s), subscribes its topics again and marks every subscriber lagged. Every device is poked to pull, and gets what it missed |
+| Ephemeral messages, watcher counts | Dropped; counts unknown | Rebuilt within 2 s |
+| Access changes | Signals are lost. Storage refuses a removed member's pulls and pushes at once | Each connection re-reads its account's spaces and devices. A connection whose device was removed, whose account was erased, or whose account lost another device meanwhile closes as the signal would have had it |
+| Rate limits | Per node after `cluster_timeout_ms` (50 ms), with a 5 s pause between tries (`teisync_rate_limit_fallback_total`) | Shared again |
+| The sync inspector | Shows this node only | |
+| Timers extended by channel messages | Nodes learn of a newly armed timer within 30 s instead of at once | |
+
+A partition that drops packets silently is noticed when a publish or subscribe to Valkey times out (5 s): the node
+then reconnects as above. `server/bin/tests/cluster.rs` cuts Valkey away from two running nodes and checks the rows
+above: readiness, a device connecting and syncing meanwhile, the catch-up afterwards, and a device removed meanwhile. The alerts
+`TeisyncBusPublishFailing` and `TeisyncRateLimitsPerNode` (`deploy/observability/alerts.yml`) fire while it lasts.
+
+### The database
+
+`[storage] max_connections` is per node: nodes × it must fit the database's `max_connections`, with room for
+migrations and your own tools, or put a pooler in front. Writes scale with the database, not with nodes: add nodes
+for connections and CPU, and database capacity for the write rate ([Capacity notes](#capacity-notes)).
 
 ### Rate limits
 
@@ -363,8 +466,10 @@ the tenants labelled for it, and route each app's devices to its region's URL.
 
 ## Health, metrics and alerts
 
-- `/healthz`: the process is up. `/readyz`: storage answers and the node isn't draining. Point the load balancer at
-  `/readyz` and the orchestrator's liveness check at `/healthz`. In containers, `teisync-server probe 127.0.0.1:9464`
+- `/healthz`: the process is up. `/readyz`: storage answers and the node isn't draining (200 `ready`; 200 with
+  `{"storage": true, "bus": false}` while Valkey is away, since the node still serves: [When Valkey is
+  away](#when-valkey-is-away)). Point the load balancer at `/readyz` and the orchestrator's liveness check at
+  `/healthz`. In containers, `teisync-server probe 127.0.0.1:9464`
   does the same check.
 - Scrape `/metrics` on every node and load `deploy/observability/alerts.yml`; see [metrics](metrics.md) for each
   metric and the dashboard. With `[notify]` on, the push alerts watch give-ups, failing senders, a stuck queue and

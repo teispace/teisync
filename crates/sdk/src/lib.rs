@@ -419,6 +419,7 @@ pub(crate) enum Cmd {
     KeysChanged,
     Watch(SpaceId, String),
     Unwatch(SpaceId, String),
+    Wake(SpaceId),
 }
 
 /// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).
@@ -810,6 +811,13 @@ impl Client {
     /// Takes spaces off [`Client::left_spaces`] once the app has told the person.
     pub fn dismiss_left_spaces(&self, spaces: &[SpaceId]) -> Result<(), Error> {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
+    }
+
+    /// Opens a space that sleeps (design §6.3): an archived space isn't pulled until it moves, so a device that
+    /// never synced it has none of its records. Call it when the person opens one; it is pulled now (or once
+    /// connected) and kept up to date while the client runs. Does nothing for other spaces, which sync anyway.
+    pub fn wake_space(&self, space: SpaceId) {
+        let _ = self.cmds.send(Cmd::Wake(space));
     }
 
     /// The signed-in account, once the server has told it (after the first connection).

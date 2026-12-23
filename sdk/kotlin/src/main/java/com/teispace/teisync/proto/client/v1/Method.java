@@ -1136,6 +1136,15 @@ public enum Method
    * <code>METHOD_SEARCH = 350;</code>
    */
   METHOD_SEARCH(350),
+  /**
+   * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  METHOD_WAKE_SPACE(400),
   UNRECOGNIZED(-1),
   ;
 
@@ -2259,6 +2268,15 @@ public enum Method
    * <code>METHOD_SEARCH = 350;</code>
    */
   public static final int METHOD_SEARCH_VALUE = 350;
+  /**
+   * <pre>
+   * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+   * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+   * </pre>
+   *
+   * <code>METHOD_WAKE_SPACE = 400;</code>
+   */
+  public static final int METHOD_WAKE_SPACE_VALUE = 400;
 
 
   @java.lang.Override
@@ -2417,6 +2435,7 @@ public enum Method
       case 323: return METHOD_REVOKE_SUPPORT;
       case 330: return METHOD_LEAVE_WITH;
       case 350: return METHOD_SEARCH;
+      case 400: return METHOD_WAKE_SPACE;
       default: return null;
     }
   }

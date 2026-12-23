@@ -4,7 +4,8 @@
 //! pub/sub connection owned by a background task. The task subscribes a channel when a topic gets its first local
 //! subscriber and unsubscribes when the last one leaves. When the pub/sub connection drops, it reconnects with
 //! backoff, subscribes every live topic again, and sends [`Delivery::Lagged`](crate::Delivery::Lagged) to every
-//! subscriber, since events published meanwhile were lost.
+//! subscriber, since events published meanwhile were lost. A topic subscribed while it reconnects is taken at once
+//! and joins that resubscription, so a node keeps taking devices (which sync from storage) while Valkey is away.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -284,11 +285,14 @@ impl Task {
                 command = self.commands.recv() => match command {
                     None => return Exit::Done,
                     Some(Upstream::Subscribe(topic, reply)) => {
-                        let result = match timeout(self.options.command_timeout, sink.subscribe(topic.channel())).await {
-                            Ok(done) => done.map_err(BusError::from),
-                            Err(_) => Err(BusError::Connection("subscribe timed out".into())),
-                        };
-                        let _ = reply.send(result);
+                        let done = timeout(self.options.command_timeout, sink.subscribe(topic.channel())).await;
+                        // The hub holds the topic either way. A subscribe that fails or hangs means the connection
+                        // is gone, even when no error said so (a silent partition): reconnect, which subscribes
+                        // every held topic again and marks them lagged, as while reconnecting.
+                        let _ = reply.send(Ok(()));
+                        if !matches!(done, Ok(Ok(()))) {
+                            return Exit::Disconnected;
+                        }
                     }
                     Some(Upstream::Unsubscribe(topic)) => {
                         if !self.hub.contains(&topic) {
@@ -321,8 +325,11 @@ impl Task {
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command? {
+                    // The hub holds the topic already, and the new connection subscribes every topic the hub
+                    // holds, then marks them all lagged: the subscriber re-reads storage then. Until then it hears
+                    // nothing, as every subscriber doesn't, but a device can connect and sync from storage meanwhile.
                     Upstream::Subscribe(_, reply) => {
-                        let _ = reply.send(Err(BusError::Connection("reconnecting to the bus".into())));
+                        let _ = reply.send(Ok(()));
                     }
                     // Topics are subscribed again from the hub when the connection is back.
                     Upstream::Unsubscribe(_) => {}

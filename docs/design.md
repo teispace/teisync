@@ -52,8 +52,12 @@ tenant (an app or organisation using one server)
   sequence, the history window and quotas. A personal space is a space with one member, so there's no special case.
   Its id is derived, `SpaceId::personal(tenant, account)` = the first 16 bytes of
   `SHA-256("teisync/v1/personal" ‖ tenant ‖ account)` **[frozen]**, so a new install writes into it before it ever
-  connects; a server with `personal_space` set creates it at the account's first handshake. Devices derive the
-  account id the way the server does (`AccountId::derived(tenant, issuer, subject)`, **[frozen]**).
+  connects; a server with `personal_space` set creates it at the account's first handshake. The one space of a kind
+  two accounts share (a direct-message thread, a shared ride) has a derived id too, `SpaceId::direct(tenant, kind,
+  a, b)` = the first 16 bytes of `SHA-256("teisync/v1/direct" ‖ tenant ‖ kind ‖ 0 ‖ min(a, b) ‖ max(a, b))`
+  **[frozen]**, so both sides name it without asking the server and two devices that open it at once meet in one
+  space. Devices derive the account id the way the server does (`AccountId::derived(tenant, issuer, subject)`,
+  **[frozen]**).
   Records can move between spaces (a project handed to another team); this is an engine operation (§4.6).
 - **Space mode [frozen per space]:**
 
@@ -522,8 +526,8 @@ since the server opens old values by it.
 
 | Direction | Message | Purpose |
 |---|---|---|
-| C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors |
-| S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles |
+| C→S | `Hello` | `proto_version`, client build, device id, auth token, known `backend_epoch`, cursors; or the account feed's cursor (§6.3) |
+| S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles; for the account feed, each space's heads, the next cursor, whether the list is partial, spaces left and a digest of the whole list (§6.3) |
 | C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
 | S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
 | C→S | `Push` | change sets, ordered per space |
@@ -551,6 +555,37 @@ since the server opens old values by it.
 - In **private** spaces the server can only select by space, collection, record id and exposed metadata.
 - Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
   leaves.
+- **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays the same size with hundreds
+  of them, and archived spaces sleep.
+  - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status or
+    parent change, key append and membership change, from the database's clock (not a trigger: MySQL triggers need
+    extra privileges). `SyncStore::account_spaces_since(tenant, account, since)` lists the spaces that moved for the
+    account: its own memberships (any state) whose row or space changed, the children of their spaces whose row or
+    parent membership changed, and `space_departures`: who lost a space that was deleted, or a child that left its
+    parent, which no row says any more (kept eight days). Its default keeps no feed, and the server answers as before.
+  - `Hello.account_feed` asks for it with `Hello.account_cursor` (empty the first time) and no positions. `Welcome`
+    then lists only the spaces that moved since the cursor (`partial`), each with the heads of its log and key log
+    (`SpaceGrant.head_seq`, `key_seq`), the spaces the account left (`left`), the digest of its whole list
+    (`spaces_digest`: the first 16 bytes of SHA-256 over its space ids in order, **[frozen]**) and the next cursor
+    (`account_cursor`). The server sends no changes and no pokes for them; invitations that moved get a `KeyPoke`.
+    A device without a cursor (its first handshake) sends its positions as before and gets the whole list, with
+    heads and a cursor, and its changes after it (archived spaces excepted). A cursor of another database or account,
+    or older than seven days, gets the whole list with heads and no changes: the device forgets it and connects
+    again with positions. A `Welcome` sent again on an open session without the feed is a whole list.
+  - The cursor is opaque to the device: version, `backend_epoch`, account, and the database's time at the handshake.
+    The server reads from five minutes before it, so a commit still in flight at a handshake is listed next time.
+  - The device merges a partial list into the grants it holds (the spaces left go, as any space the account lost,
+    §8b), and in the same transaction notes the heads and keeps the cursor; then it pulls each space it is behind on,
+    after a restart too. When the merged list doesn't match the digest, it forgets the cursor and connects again for
+    the whole list. A device without a cursor (the first time, or after a server answered without the feed) says
+    where it is in each space, as before.
+  - Once connected, the server sends what moved between its reads and the connection's subscriptions as another
+    partial `Welcome`, and on an open session the list sent again after a membership or status change is partial too.
+  - **Archived spaces sleep:** a device doesn't pull them from a whole list, and the connection doesn't follow them
+    live (they take no writes). A partial list that names one (it moved) has it pulled; `Client::wake_space` pulls one
+    the app opens.
+  - Measured (`server/bin/tests/feed_load.rs`, `docs/benchmarks.md`): with 500 spaces and 5 moved, `Hello` goes from
+    5.9 KB to 373 B (the token and the cursor, the same for any count) and the reconnect from 32 KiB received to 1 KiB.
 
 #### 6.3.1 Sync rules (partial replication)
 
@@ -1520,7 +1555,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   configuration.
 - **Observability:** `tracing` with OpenTelemetry and Prometheus metrics. Never field values. Never ids as metric
   labels. Today: `/metrics` (OpenMetrics text) on a separate listener; `/healthz` (process) and `/readyz` (storage
-  and bus answer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
+  answers and not draining; the bus is reported, not required, so a Valkey outage takes no node out of its load
+  balancer) on both listeners, and `teisync-server probe [addr]` asks `/readyz` for container health checks in
   the distroless image (nonroot, read-only, amd64 and arm64); connections, frames, requests and their latency, pushed changes by outcome,
   bus lag and publish failures, storage latency and failures per call (`MeteredStore` wraps any backend), errors
   sent to clients by kind, HTTP requests by route template, file transfers, the database's size (sampled
@@ -1926,6 +1962,7 @@ buffers.
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
 | A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
@@ -2646,7 +2683,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - history and undo built from the change log.
 - **B2 (server):**
   - Server spaces are ordered **per bucket**, not by one lock (G8). Social uses one profile space per author, and comments are bucketed per post.
-  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22).
+  - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22; built, §6.3).
   - The outbox feed, with webhooks as one consumer.
   - Three tiers of server mutations (G11):
     - generic schema ops;
@@ -2929,8 +2966,10 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
+| 2026-12-22 | §8.1: `/readyz` requires storage only (the bus is reported in its body); a bus subscription asked for while Valkey reconnects is taken at once and joins the resubscription (then lags, so the subscriber re-reads storage); a subscribe that fails or times out on a live connection reconnects it the same way; an account topic that lags or pokes re-reads the account's devices and closes the connection as a lost signal would have (this device removed, the account erased, another device removed since the connection opened) | A Valkey outage took every node out of its load balancer and refused new connections although storage could serve them, and a device removed while the bus was away stayed connected (#195) |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
 | 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |
 | 2026-12-23 | §6.5: a server-built SQLite file to bootstrap large readable spaces (#164 part 4) is deferred, with measurements (`load_bootstrap`): applying isn't the cost, the file would be larger than the pages, and it would bind the server to the device store's layout; round trips per page are the cost to cut | A new device of a large space must be quick without a second bootstrap format |
 | 2026-12-23 | §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot` | 10k likes a minute on one post must not serialise on the space lock |
+| 2026-12-23 | §2, §6.2, §6.3, §8.4: account feed (#183): `changed_ms` on spaces and members and the `space_departures` table (Postgres/SQLite 0041, MySQL 0037; `members_by_account` on Postgres and SQLite) and `SyncStore::account_spaces_since` on all three backends; `Hello.account_feed`/`account_cursor` (10, 11), `Welcome.account_cursor`/`partial`/`left`/`spaces_digest` (8 to 11), `SpaceGrant.head_seq` filled and `key_seq` (9), all additive; a partial `Welcome` after the handshake and on regrants for feed sessions; archived spaces sleep (not pulled from a whole list, not followed live), `Client::wake_space`, C ABI `METHOD_WAKE_SPACE` (400), Swift `wakeSpace`, Kotlin `wakeSpace`; device table `_ts_head`; `[sync] feed_margin_ms`; `spaces_digest` and `SpaceId::direct` **[frozen]** (C ABI `DeriveIdRequest.direct_space`, Swift `directSpace`, Kotlin `directSpace`) | A rider with hundreds of spaces reconnects with one cursor instead of a position per space, and hears only of the few that moved |
 | 2026-12-23 | §6.5, §12: restore safety (#184 part 1): `teisync-server new-epoch` (and `migrate` on a database whose `backend_epoch` row was deleted) gives a restored database a new epoch and marks every device sequence (`device_seqs.restored`, migrations 0043/0043/0039 on SQLite/Postgres/MySQL); a marked device's first change past its stored seq may skip the gap once (`SpaceWrite::restored`, `CommitBatch::restored`); devices keep accepted change sets 14 days / 32 MiB (`_ts_acked`), and on a new epoch in `Welcome` push them again ahead of the outbox and read every space from the start. No wire change | After a point-in-time restore to an earlier time, devices that wrote after the target were stuck on a device sequence gap and devices past the restored head pulled nothing (the rehearsal of #376) |

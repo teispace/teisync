@@ -2113,7 +2113,7 @@ impl Sim {
         let clock = VClock { now: self.clock.clone(), skew_ms: Arc::new(AtomicI64::new(0)) };
         let mut store = Store::open_in_memory(self.schema.clone(), Arc::new(clock)).map_err(err("reference"))?;
         let account = if self.personal[1] == space { self.accounts[1].0 } else { self.accounts[0].0 };
-        let hello = Outgoing::Hello { device: store.device_id(), schema: 1, cursors: vec![] };
+        let hello = Outgoing::Hello { device: store.device_id(), schema: 1, cursors: vec![], account: None };
         let (session, _) = self.rt.block_on(server.hello(self.tenant, account, &hello)).map_err(err("hello"))?;
         let mut after = Seq::ZERO;
         loop {

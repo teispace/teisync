@@ -26,6 +26,7 @@ mod devices;
 mod error;
 pub mod events;
 mod export;
+mod feed;
 pub mod fields;
 mod franking;
 mod group;
@@ -65,6 +66,7 @@ pub use devices::check_cert;
 pub use error::CoreError;
 pub use events::{Actor, EventLimits, Events, FeedKind, FeedSpec, FileEvent, Format, OldSecret, OnFull, SpaceRef};
 pub use export::{ExportCounts, ExportLines};
+pub use feed::{FEED_MARGIN_MS, FEED_MAX_AGE_MS};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
 pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
@@ -118,6 +120,9 @@ pub struct Config {
     pub max_push_changes: usize,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
+    /// How far before a device's account-feed cursor the feed reads (design §6.3, [`FEED_MARGIN_MS`]): it must
+    /// outlast the longest write transaction, or a commit in flight at a handshake can be missed until it moves again.
+    pub feed_margin_ms: i64,
     /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
     /// local development).
     pub require_device_keys: bool,
@@ -158,6 +163,7 @@ impl Default for Config {
             limits: Limits::default(),
             franking: None,
             notify: false,
+            feed_margin_ms: FEED_MARGIN_MS,
             group_commit: true,
         }
     }
@@ -179,6 +185,9 @@ pub struct Session {
     /// The schema version the device writes, from `Hello`: a private space's rules policy may need a newer one
     /// (design §7.3).
     pub schema: u32,
+    /// `Some` on a session that reads the account feed (design §6.3): the spaces of [`Session::spaces`] that sleep
+    /// (archived), which the connection doesn't follow live until they move.
+    pub asleep: Option<Vec<SpaceId>>,
 }
 
 /// Who sends an ephemeral message: the device and account the server stamps on it (design §6.6).
@@ -377,7 +386,7 @@ impl<S: SyncStore> Server<S> {
         account: AccountId,
         hello: &Outgoing,
     ) -> Result<(Session, Vec<Incoming>), CoreError> {
-        let Outgoing::Hello { device, schema, cursors } = hello else {
+        let Outgoing::Hello { device, schema, cursors, account: feed_cursor } = hello else {
             return Err(CoreError::Protocol("the first message must be hello"));
         };
         if let Some(s) = &self.schema
@@ -422,16 +431,50 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let spaces: Vec<SpaceId> = listed.iter().map(|(i, _)| i.id).collect();
-        let session = Session { tenant, account, device: *device, spaces: spaces.clone(), sign_key, schema: *schema };
+        let mut session = Session {
+            tenant,
+            account,
+            device: *device,
+            spaces: spaces.clone(),
+            sign_key,
+            schema: *schema,
+            asleep: None,
+        };
+        // The account feed (design §6.3): with a cursor, only what moved since, and no changes.
+        if let Some(cursor) = feed_cursor
+            && let Some(mut out) = self.feed_welcome(tenant, account, cursor, &listed).await?
+        {
+            let asleep = feed::asleep(&listed);
+            // A device without a cursor said where it is in each space: its changes come now, as without the feed,
+            // except in archived spaces, which sleep.
+            if cursor.is_empty() {
+                for (info, _) in &listed {
+                    if !asleep.contains(&info.id) && !self.syncs_by_rules(info) {
+                        let after = cursors.iter().find(|(s, _)| *s == info.id).map_or(Seq::ZERO, |(_, q)| *q);
+                        out.extend(self.pull(&session, info.id, after).await?);
+                    }
+                }
+            }
+            session.asleep = Some(asleep);
+            return Ok((session, out));
+        }
         let by_rules: HashSet<SpaceId> =
             listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
+        // A device that sent a feed cursor said nowhere where it is, and storage here keeps no feed: it forgets the
+        // cursor at this answer and connects again with its positions, so nothing is sent from the start.
+        let blind = feed_cursor.as_ref().is_some_and(|c| !c.is_empty());
         let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
         let backend_epoch = self.store.backend_epoch().await?.0;
-        let mut out =
-            vec![Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants, backend_epoch }];
+        let mut out = vec![Incoming::Welcome {
+            server_ms: self.clock.now_ms(),
+            account,
+            spaces: grants,
+            feed: None,
+            backend_epoch,
+        }];
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.
-            if !by_rules.contains(&space) {
+            if !by_rules.contains(&space) && !blind {
                 let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
                 out.extend(self.pull(&session, space, after).await?);
             }
@@ -456,7 +499,13 @@ impl<S: SyncStore> Server<S> {
         let infos = self.store.account_space_infos(session.tenant, session.account).await?;
         let spaces = infos.into_iter().map(|(info, m)| grant(info, m.role)).collect();
         let backend_epoch = self.store.backend_epoch().await?.0;
-        Ok(Incoming::Welcome { server_ms: self.clock.now_ms(), account: session.account, spaces, backend_epoch })
+        Ok(Incoming::Welcome {
+            server_ms: self.clock.now_ms(),
+            account: session.account,
+            spaces,
+            feed: None,
+            backend_epoch,
+        })
     }
 
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as

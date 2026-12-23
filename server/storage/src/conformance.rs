@@ -105,6 +105,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     kv_reindex_indexes_older_changes(&*store).await;
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
+    account_feed_lists_what_changed(&*store).await;
     records_and_snapshot_pages(&*store).await;
     buckets_page_index_and_prune(&*store).await;
     search_rows_match_and_follow_writes(&*store).await;
@@ -212,6 +213,83 @@ pub async fn space_authors_bind_once<S: SyncStore>(store: &S) {
     // Deleting the space forgets them all.
     store.space_delete(t, s, vec![]).await.unwrap();
     assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+}
+
+/// The account feed lists the spaces that moved for an account since a time in the database's clock: commits,
+/// status and parent changes, key appends and membership changes (its own, in any state, or a parent's), and children
+/// that moved under a parent it belongs to; never untouched spaces or another account's.
+pub async fn account_feed_lists_what_changed<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let a = AccountId::new_random();
+    let active = Member { account: a, role: 1, state: MemberState::Active };
+    let make = async |members: Vec<Member>, parent: Option<SpaceId>| {
+        let ns = NewSpace { parent, ..new_space(SpaceMode::Readable, members) };
+        let id = ns.id;
+        store.create_space(t, ns).await.unwrap();
+        id
+    };
+    let written = make(vec![active], None).await;
+    let archived = make(vec![active], None).await;
+    let left = make(vec![active], None).await;
+    let keyed = make(vec![active], None).await;
+    let untouched = make(vec![active], None).await;
+    let attached = make(vec![active], None).await;
+    let parent = make(vec![active], None).await;
+    let quiet_child = make(vec![], Some(parent)).await;
+    let busy_child = make(vec![], Some(parent)).await;
+    let detached = make(vec![], Some(parent)).await;
+    let deleted = make(vec![active], None).await;
+    let deleted_child = make(vec![], Some(deleted)).await;
+    let regroled = make(vec![active], None).await;
+    let regroled_child = make(vec![], Some(regroled)).await;
+    let someone_else = make(vec![Member { account: AccountId::new_random(), ..active }], None).await;
+
+    let clock = store.account_spaces_since(t, a, None).await.unwrap();
+    assert_eq!(clock.changed, vec![], "no time, no list");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let cursor = store.account_spaces_since(t, a, None).await.unwrap().now_ms.unwrap();
+    assert!(cursor > clock.now_ms.unwrap());
+    assert_eq!(store.account_spaces_since(t, a, Some(cursor)).await.unwrap().changed, vec![]);
+
+    fill(store, t, written, 1, 8).await;
+    store.set_space_status(t, archived, SpaceStatus::Archived).await.unwrap();
+    let gone = Member { state: MemberState::Left, ..active };
+    commit(store, t, left, CommitBatch { members: vec![gone], ..CommitBatch::default() }).await.unwrap();
+    store.key_append(t, keyed, KeyBatch::default()).await.unwrap();
+    let attach = SpaceUpdate { parent: ParentUpdate::Attach(parent), ..SpaceUpdate::default() };
+    store.update_space(t, attached, attach).await.unwrap();
+    fill(store, t, busy_child, 1, 8).await;
+    let promoted = SpaceUpdate { members: vec![Member { role: 2, ..active }], ..SpaceUpdate::default() };
+    store.update_space(t, regroled, promoted).await.unwrap();
+    fill(store, t, someone_else, 1, 8).await;
+    let invited = make(vec![Member { state: MemberState::Invited, ..active }], None).await;
+    // Spaces it can't reach any more leave no row behind but a departure: a child that left its parent, a space
+    // deleted (and the child it had, detached from it).
+    let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };
+    store.update_space(t, detached, detach).await.unwrap();
+    store.space_delete(t, deleted, vec![]).await.unwrap();
+
+    let feed = store.account_spaces_since(t, a, Some(cursor)).await.unwrap();
+    let mut want = vec![
+        written,
+        archived,
+        left,
+        keyed,
+        attached,
+        busy_child,
+        regroled,
+        regroled_child,
+        invited,
+        detached,
+        deleted,
+        deleted_child,
+    ];
+    want.sort();
+    assert_eq!(feed.changed, want, "{untouched}, {quiet_child} and {someone_else} stay out");
+    assert!(feed.now_ms.unwrap() >= cursor);
+    assert_eq!(store.account_spaces_since(TenantId::new_random(), a, Some(cursor)).await.unwrap().changed, vec![]);
+    let later = feed.now_ms.unwrap() + 60_000;
+    assert_eq!(store.account_spaces_since(t, a, Some(later)).await.unwrap().changed, vec![]);
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.

@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
+use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, FieldTag, RecordId, Seq,
     SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Value,
@@ -25,7 +25,7 @@ use teisync_proto::{PROTO_VERSION, ProtoError};
 
 pub use teisync_proto::{decode_frame, encode_frame};
 
-fn grant_to_pb(g: SpaceGrant) -> pb::SpaceGrant {
+fn grant_to_pb(g: SpaceGrant, (head, keys): (Seq, Seq)) -> pb::SpaceGrant {
     let mode = match g.mode {
         SpaceMode::Private => pb::SpaceMode::Private,
         SpaceMode::Readable => pb::SpaceMode::Readable,
@@ -44,11 +44,12 @@ fn grant_to_pb(g: SpaceGrant) -> pb::SpaceGrant {
         space_id: g.space.as_bytes().to_vec(),
         mode: mode as i32,
         role: g.role,
-        head_seq: 0,
+        head_seq: head.0,
         status: status as i32,
         kind: g.kind,
         parent_id: g.parent.map(|p| p.as_bytes().to_vec()).unwrap_or_default(),
         epoch: 0,
+        key_seq: keys.0,
     }
 }
 
@@ -79,6 +80,56 @@ fn grant_from_pb(g: pb::SpaceGrant) -> Result<SpaceGrant, ProtoError> {
         status,
         role: g.role,
         parent,
+    })
+}
+
+/// A `Welcome` the server sends; with the account feed (design §6.3), each space's heads and the feed's fields.
+fn welcome_to_pb(
+    server_ms: u64,
+    account: AccountId,
+    spaces: Vec<SpaceGrant>,
+    feed: Option<Box<WelcomeFeed>>,
+    backend_epoch: [u8; 16],
+) -> pb::Welcome {
+    let feed = feed.map(|f| *f).unwrap_or_default();
+    let heads = feed.heads.iter().copied().chain(std::iter::repeat((Seq::ZERO, Seq::ZERO)));
+    pb::Welcome {
+        proto_version: PROTO_VERSION,
+        server_time_ms: server_ms,
+        backend_epoch: backend_epoch.to_vec(),
+        limits: None,
+        spaces: spaces.into_iter().zip(heads).map(|(g, h)| grant_to_pb(g, h)).collect(),
+        account_id: account.as_bytes().to_vec(),
+        token_expires_in_secs: 0,
+        account_cursor: feed.cursor,
+        partial: feed.partial,
+        left: feed.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        spaces_digest: feed.digest.map(|d| d.to_vec()).unwrap_or_default(),
+    }
+}
+
+/// A `Welcome` the client receives. The account feed's answer carries a cursor, and each space's heads.
+fn welcome_from_pb(w: pb::Welcome, backend_epoch: [u8; 16]) -> Result<Incoming, ProtoError> {
+    let feed = if w.account_cursor.is_empty() {
+        None
+    } else {
+        let left = w.left.iter().map(|s| Ok(SpaceId::from_bytes(id16(s, "welcome.left")?)));
+        let digest =
+            if w.spaces_digest.is_empty() { None } else { Some(id16(&w.spaces_digest, "welcome.spaces_digest")?) };
+        Some(Box::new(WelcomeFeed {
+            partial: w.partial,
+            left: left.collect::<Result<_, ProtoError>>()?,
+            digest,
+            heads: w.spaces.iter().map(|g| (Seq(g.head_seq), Seq(g.key_seq))).collect(),
+            cursor: w.account_cursor,
+        }))
+    };
+    Ok(Incoming::Welcome {
+        server_ms: w.server_time_ms,
+        account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
+        spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
+        feed,
+        backend_epoch,
     })
 }
 
@@ -374,7 +425,7 @@ impl ClientCodec {
     /// The frame for a message the client sends.
     pub fn encode(&mut self, msg: Outgoing) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
-            Outgoing::Hello { device, schema, cursors } => Body::Hello(pb::Hello {
+            Outgoing::Hello { device, schema, cursors, account } => Body::Hello(pb::Hello {
                 proto_version: PROTO_VERSION,
                 min_proto: PROTO_VERSION,
                 client_build: self.client_build.clone(),
@@ -387,6 +438,8 @@ impl ClientCodec {
                     .collect(),
                 schema_min: schema,
                 schema_max: schema,
+                account_feed: account.is_some(),
+                account_cursor: account.unwrap_or_default(),
             }),
             Outgoing::Push { space, changes } => {
                 let request_id = self.request(About::Push(space));
@@ -477,12 +530,7 @@ impl ClientCodec {
                 if backend_epoch != [0; 16] {
                     self.backend_epoch = backend_epoch;
                 }
-                Incoming::Welcome {
-                    server_ms: w.server_time_ms,
-                    account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
-                    spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
-                    backend_epoch,
-                }
+                welcome_from_pb(w, backend_epoch)?
             }
             Body::PushResult(r) => {
                 let Some(About::Push(space)) = self.requests.remove(&r.request_id) else {
@@ -620,6 +668,7 @@ impl ServerCodec {
                         device: DeviceId::from_bytes(id16(&h.device_id, "hello.device_id")?),
                         schema: h.schema_max,
                         cursors,
+                        account: h.account_feed.then_some(h.account_cursor),
                     },
                     auth_token: h.auth_token,
                     backend_epoch,
@@ -696,15 +745,9 @@ impl ServerCodec {
     /// The frame for a message the server sends. `backend_epoch` and `server_ms` stamp handshakes and pongs.
     pub fn encode(&mut self, msg: Incoming, backend_epoch: [u8; 16]) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
-            Incoming::Welcome { server_ms, account, spaces, .. } => Body::Welcome(pb::Welcome {
-                proto_version: PROTO_VERSION,
-                server_time_ms: server_ms,
-                backend_epoch: backend_epoch.to_vec(),
-                limits: None,
-                spaces: spaces.into_iter().map(grant_to_pb).collect(),
-                account_id: account.as_bytes().to_vec(),
-                token_expires_in_secs: 0,
-            }),
+            Incoming::Welcome { server_ms, account, spaces, feed, .. } => {
+                Body::Welcome(welcome_to_pb(server_ms, account, spaces, feed, backend_epoch))
+            }
             Incoming::PushResult { space, results } => Body::PushResult(pb::PushResult {
                 request_id: self.requests.remove(&About::Push(space)).unwrap_or(0),
                 outcomes: results.into_iter().map(|(c, o)| outcome_to_pb(c, o)).collect::<Result<_, _>>()?,

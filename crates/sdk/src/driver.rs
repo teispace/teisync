@@ -124,6 +124,7 @@ impl Driver {
                     Some(Cmd::KeysChanged) => Some(Event::KeysChanged),
                     Some(Cmd::Watch(space, channel)) => Some(Event::Watch { space, channel }),
                     Some(Cmd::Unwatch(space, channel)) => Some(Event::Unwatch { space, channel }),
+                    Some(Cmd::Wake(space)) => Some(Event::Wake(space)),
                     Some(Cmd::Token(t)) => { self.codec.auth_token = t; None }
                 },
                 frame = recv(&mut self.link) => {
@@ -332,6 +333,7 @@ mod tests {
             server_ms: 0,
             account: AccountId::new_random(),
             spaces: vec![],
+            feed: None,
             backend_epoch: [0; 16],
         };
 
@@ -434,6 +436,7 @@ mod tests {
             server_ms: 0,
             account: AccountId::new_random(),
             spaces: vec![],
+            feed: None,
             backend_epoch: [0; 16],
         })
         .await;

@@ -35,7 +35,8 @@ async fn hello(addr: &str, user: &str, device: DeviceId, schema: u32) -> Incomin
     let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let (mut tx, mut rx) = ws.split();
     let mut codec = ClientCodec::new(token(user), "teisync-test/1");
-    let frame = encode_frame(&codec.encode(Outgoing::Hello { device, schema, cursors: vec![] }).unwrap());
+    let frame =
+        encode_frame(&codec.encode(Outgoing::Hello { device, schema, cursors: vec![], account: None }).unwrap());
     tx.send(Message::Binary(frame.into())).await.unwrap();
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(5), rx.next()).await.unwrap().unwrap().unwrap();
