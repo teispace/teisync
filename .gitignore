@@ -6,3 +6,7 @@
 
 # Agent worktrees (local only)
 /.claude/worktrees/
+
+# Deployment secrets and local configuration (deploy/.env.example and deploy/teisync.example.toml are the templates)
+/deploy/.env
+/deploy/teisync.toml

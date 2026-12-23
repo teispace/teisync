@@ -1,52 +1,55 @@
-//! The account feed: a handshake lists only the spaces that changed since the device's cursor, pokes them, and says
-//! which spaces the account left; without a cursor (or with one from elsewhere) it lists everything.
+//! The account feed (design §6.3): a handshake lists only the spaces that moved since the device's cursor, with
+//! their heads and no changes, and says which spaces the account left; without a cursor (or with one from
+//! elsewhere, or too old) it lists every space. Archived spaces sleep.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;
 
-use teisync_client::{Incoming, Outgoing};
+use teisync_client::{Incoming, Outgoing, WelcomeFeed};
 use teisync_foundation::{
     AccountId, CollectionId, DeviceId, FieldTag, RecordId, Seq, SpaceId, SpaceStatus, SystemClock, TenantId, Value,
+    spaces_digest,
 };
 use teisync_merge::Op;
-use teisync_server_core::{Config, Server};
+use teisync_server_core::{Config, FEED_MARGIN_MS, FEED_MAX_AGE_MS, Server, Session};
 use teisync_storage::{KeyBatch, Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 
-struct Feed {
-    welcomed: Vec<SpaceId>,
-    poked: Vec<SpaceId>,
-    cursor: Vec<u8>,
-    complete: bool,
-    left: Vec<SpaceId>,
+struct Answer {
+    session: Session,
+    listed: Vec<SpaceId>,
+    heads: Vec<(Seq, Seq)>,
+    feed: WelcomeFeed,
 }
 
-async fn hello(server: &Server<SqliteStore>, t: TenantId, a: AccountId, cursor: Option<Vec<u8>>) -> Feed {
-    let msg = Outgoing::Hello { device: DeviceId::new_random(), schema: 0, cursors: vec![], account: cursor };
-    let (_, out) = server.hello(t, a, &msg).await.unwrap();
-    let mut feed = Feed { welcomed: vec![], poked: vec![], cursor: vec![], complete: false, left: vec![] };
-    let mut saw_feed = false;
+async fn hello(server: &Server<SqliteStore>, t: TenantId, a: AccountId, cursor: Vec<u8>) -> Answer {
+    let msg = Outgoing::Hello { device: DeviceId::new_random(), schema: 0, cursors: vec![], account: Some(cursor) };
+    let (session, out) = server.hello(t, a, &msg).await.unwrap();
+    let mut answer = None;
     for m in out {
-        assert!(!saw_feed, "the feed's message comes last: {m:?}");
         match m {
-            Incoming::Welcome { spaces, .. } => feed.welcomed = spaces.iter().map(|g| g.space).collect(),
-            Incoming::Poke { space, .. } => feed.poked.push(space),
-            Incoming::AccountFeed { cursor, complete, left } => {
-                (feed.cursor, feed.complete, feed.left) = (cursor, complete, left);
-                saw_feed = true;
+            Incoming::Welcome { spaces, feed: Some(feed), .. } => {
+                let listed = spaces.iter().map(|g| g.space).collect();
+                answer = Some((listed, feed.heads.clone(), *feed));
             }
-            Incoming::Changes { .. } => panic!("the feed pokes; it never sends changes"),
-            _ => {}
+            Incoming::Changes { .. } | Incoming::Poke { .. } => panic!("the feed sends heads, never changes: {m:?}"),
+            Incoming::KeyPoke { .. } => {}
+            other => panic!("{other:?}"),
         }
     }
-    assert!(saw_feed);
-    feed.welcomed.sort();
-    feed.poked.sort();
-    feed
+    let (listed, heads, feed) = answer.unwrap();
+    Answer { session, listed, heads, feed }
+}
+
+/// The cursor with its time moved by `ms`.
+fn shift(cursor: &[u8], ms: i64) -> Vec<u8> {
+    let (head, time) = cursor.split_at(cursor.len() - 8);
+    let t = i64::from_be_bytes(time.try_into().unwrap()) + ms;
+    [head, &t.to_be_bytes()].concat()
 }
 
 #[tokio::test]
-async fn a_handshake_lists_only_what_changed_since_the_cursor() {
+async fn a_handshake_lists_only_what_moved_since_the_cursor() {
     let path = std::env::temp_dir().join(format!("teisync-feed-{}.db", uuid::Uuid::new_v4()));
     let store = SqliteStore::open(&path).await.unwrap();
     store.migrate().await.unwrap();
@@ -58,6 +61,8 @@ async fn a_handshake_lists_only_what_changed_since_the_cursor() {
     for _ in 0..4 {
         let id = SpaceId::new_v7(1);
         let ns = NewSpace {
+            account: None,
+            capped: false,
             id,
             kind: "list".into(),
             mode: SpaceMode::Readable,
@@ -71,23 +76,30 @@ async fn a_handshake_lists_only_what_changed_since_the_cursor() {
     ids.sort();
     let [written, archived, left, quiet] = [ids[0], ids[1], ids[2], ids[3]];
 
-    // No cursor: everything, complete.
-    let first = hello(&server, t, a, Some(vec![])).await;
-    assert_eq!((first.welcomed.clone(), first.complete), (ids.clone(), true));
-    assert_eq!(first.poked, ids);
-    assert_eq!(first.cursor.len(), 41);
+    // No cursor: everything, with heads, and a cursor.
+    let first = hello(&server, t, a, vec![]).await;
+    let mut listed = first.listed.clone();
+    listed.sort();
+    assert_eq!((listed, first.feed.partial, first.feed.digest), (ids.clone(), false, None));
+    assert_eq!(first.heads, vec![(Seq::ZERO, Seq::ZERO); 4]);
+    assert_eq!(first.feed.cursor.len(), 41);
+    assert_eq!(first.session.asleep, Some(vec![]));
 
-    // Nothing changed: the cursor's margin lists the spaces again for a few minutes, so move the cursor's clock
-    // instead of waiting: a cursor from another server database or account gets the complete list.
-    let mut foreign = first.cursor.clone();
+    // A cursor from another server database or account gets the whole list.
+    let mut foreign = first.feed.cursor.clone();
     foreign[1] ^= 1;
-    assert!(hello(&server, t, a, Some(foreign)).await.complete);
-    assert!(hello(&server, t, AccountId::new_random(), Some(first.cursor.clone())).await.complete);
+    assert!(!hello(&server, t, a, foreign).await.feed.partial);
+    assert!(!hello(&server, t, AccountId::new_random(), first.feed.cursor.clone()).await.feed.partial);
+    // So does one older than a week.
+    let old = shift(&first.feed.cursor, -FEED_MAX_AGE_MS - 1);
+    assert!(!hello(&server, t, a, old).await.feed.partial);
 
-    // A cursor from the future (as if the margin had passed) lists only what changes after it.
-    let ahead = shift(&first.cursor, 5 * 60_000 + 1);
-    let none = hello(&server, t, a, Some(ahead.clone())).await;
-    assert_eq!((none.welcomed, none.poked, none.complete, none.left), (vec![], vec![], false, vec![]));
+    // Within the margin the spaces are listed again; past it (as if minutes had passed), nothing moved.
+    assert_eq!(hello(&server, t, a, first.feed.cursor.clone()).await.listed.len(), 4);
+    let ahead = shift(&first.feed.cursor, FEED_MARGIN_MS + 1);
+    let none = hello(&server, t, a, ahead.clone()).await;
+    assert_eq!((none.listed, none.feed.partial, none.feed.left), (vec![], true, vec![]));
+    assert_eq!(none.feed.digest, Some(spaces_digest(ids.clone())));
 
     let ops = vec![Op::Create {
         coll: CollectionId(1),
@@ -99,16 +111,27 @@ async fn a_handshake_lists_only_what_changed_since_the_cursor() {
     let gone = Member { state: MemberState::Left, ..me };
     server.store().key_append(t, left, KeyBatch { members: vec![gone], ..KeyBatch::default() }).await.unwrap();
 
-    let next = hello(&server, t, a, Some(ahead)).await;
-    assert_eq!(next.welcomed, vec![written, archived], "{quiet} is not listed");
-    assert_eq!(next.poked, vec![written, archived]);
-    assert_eq!((next.complete, next.left), (false, vec![left]));
-    assert_eq!(server.store().space(t, written).await.unwrap().unwrap().seq, Seq(1));
-}
+    let next = hello(&server, t, a, ahead.clone()).await;
+    let mut listed = next.listed.clone();
+    listed.sort();
+    assert_eq!(listed, vec![written, archived], "{quiet} is not listed");
+    assert_eq!((next.feed.partial, next.feed.left.clone()), (true, vec![left]));
+    assert_eq!(next.feed.digest, Some(spaces_digest([written, archived, quiet])));
+    let head = |s| next.heads[next.listed.iter().position(|l| *l == s).unwrap()];
+    assert_eq!(head(written), (Seq(1), Seq::ZERO));
+    // Archived spaces sleep: the connection doesn't follow them.
+    assert_eq!(next.session.asleep, Some(vec![archived]));
 
-/// The cursor with its time moved by `ms`.
-fn shift(cursor: &[u8], ms: i64) -> Vec<u8> {
-    let (head, time) = cursor.split_at(cursor.len() - 8);
-    let t = i64::from_be_bytes(time.try_into().unwrap()) + ms;
-    [head, &t.to_be_bytes()].concat()
+    // An open session hears of what moved since its last cursor, and of nothing when nothing did.
+    let later = server.feed_since(&next.session, &ahead).await.unwrap().unwrap();
+    assert!(matches!(&later[0], Incoming::Welcome { spaces, .. } if spaces.len() == 2));
+    let future = shift(&next.feed.cursor, FEED_MARGIN_MS + 1);
+    assert_eq!(server.feed_since(&next.session, &future).await.unwrap(), None);
+
+    // A device that doesn't ask for the feed is answered as before: changes, no feed.
+    let legacy = Outgoing::Hello { device: DeviceId::new_random(), schema: 0, cursors: vec![], account: None };
+    let (_, out) = server.hello(t, a, &legacy).await.unwrap();
+    assert!(matches!(&out[0], Incoming::Welcome { feed: None, .. }));
+    assert!(out.iter().any(|m| matches!(m, Incoming::Changes { space, .. } if *space == written)));
+    let _ = std::fs::remove_file(&path);
 }

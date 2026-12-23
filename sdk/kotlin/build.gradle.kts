@@ -5,7 +5,8 @@
 // committed (scripts/gen.sh).
 //
 // `./gradlew test` runs the JVM unit tests against the real engine: the `cargoBuildHost` task builds the shim for
-// this machine (target/debug/libteisync_jni.{dylib,so}) and the tests load it through JNI. Pass
+// this machine (target/debug/libteisync_jni.{dylib,so}) and the tests load it through JNI. Like the Android
+// libraries, it links SQLite3 Multiple Ciphers (teisync-sqlite-sys's `cipher` feature), so `storeKey` works. Pass
 // -Pteisync.hostLibrary=/path/to/lib to use a library built elsewhere (the cargo build is then skipped).
 //
 // Releases: scripts/release.sh builds the Android libraries and publishes the AAR, its sources, javadoc and POM as
@@ -81,7 +82,10 @@ dependencies {
 val cargoBuildHost = tasks.register<Exec>("cargoBuildHost") {
     description = "Builds libteisync_jni for this machine (target/debug) for the JVM unit tests."
     workingDir = repoRoot
-    commandLine("cargo", "build", "-p", "teisync-jni", "--lib")
+    commandLine(
+        "cargo", "build", "-p", "teisync-jni", "-p", "teisync-sqlite-sys", "--features", "teisync-sqlite-sys/cipher",
+        "--lib",
+    )
     onlyIf { !hostLibraryProperty.isPresent }
 }
 

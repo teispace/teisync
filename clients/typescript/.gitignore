@@ -1,0 +1,3 @@
+# Generated from docs/openapi.json (`npm run generate`); CI uploads it as an artefact.
+/schema.d.ts
+/node_modules/

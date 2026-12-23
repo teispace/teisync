@@ -22,6 +22,7 @@ public  final class SubscribeRequest extends
     SubscribeRequestOrBuilder {
   private SubscribeRequest() {
     stream_ = "";
+    cursor_ = com.google.protobuf.ByteString.EMPTY;
   }
   public static final int STREAM_FIELD_NUMBER = 1;
   private java.lang.String stream_;
@@ -205,6 +206,86 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
   private java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg>
   getMutableParamsMap() {
     return internalGetMutableParams();
+  }
+
+  public static final int LIMIT_FIELD_NUMBER = 3;
+  private int limit_;
+  /**
+   * <pre>
+   * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+   * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+   * </pre>
+   *
+   * <code>uint32 limit = 3;</code>
+   * @return The limit.
+   */
+  @java.lang.Override
+  public int getLimit() {
+    return limit_;
+  }
+  /**
+   * <pre>
+   * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+   * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+   * </pre>
+   *
+   * <code>uint32 limit = 3;</code>
+   * @param value The limit to set.
+   */
+  private void setLimit(int value) {
+    
+    limit_ = value;
+  }
+  /**
+   * <pre>
+   * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+   * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+   * </pre>
+   *
+   * <code>uint32 limit = 3;</code>
+   */
+  private void clearLimit() {
+
+    limit_ = 0;
+  }
+
+  public static final int CURSOR_FIELD_NUMBER = 4;
+  private com.google.protobuf.ByteString cursor_;
+  /**
+   * <pre>
+   * The page after the first: the next_cursor of the page before (empty: the first page).
+   * </pre>
+   *
+   * <code>bytes cursor = 4;</code>
+   * @return The cursor.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getCursor() {
+    return cursor_;
+  }
+  /**
+   * <pre>
+   * The page after the first: the next_cursor of the page before (empty: the first page).
+   * </pre>
+   *
+   * <code>bytes cursor = 4;</code>
+   * @param value The cursor to set.
+   */
+  private void setCursor(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    cursor_ = value;
+  }
+  /**
+   * <pre>
+   * The page after the first: the next_cursor of the page before (empty: the first page).
+   * </pre>
+   *
+   * <code>bytes cursor = 4;</code>
+   */
+  private void clearCursor() {
+
+    cursor_ = getDefaultInstance().getCursor();
   }
 
   public static com.teispace.teisync.proto.client.v1.SubscribeRequest parseFrom(
@@ -507,6 +588,89 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+     * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+     * </pre>
+     *
+     * <code>uint32 limit = 3;</code>
+     * @return The limit.
+     */
+    @java.lang.Override
+    public int getLimit() {
+      return instance.getLimit();
+    }
+    /**
+     * <pre>
+     * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+     * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+     * </pre>
+     *
+     * <code>uint32 limit = 3;</code>
+     * @param value The limit to set.
+     * @return This builder for chaining.
+     */
+    public Builder setLimit(int value) {
+      copyOnWrite();
+      instance.setLimit(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+     * cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+     * </pre>
+     *
+     * <code>uint32 limit = 3;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearLimit() {
+      copyOnWrite();
+      instance.clearLimit();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * The page after the first: the next_cursor of the page before (empty: the first page).
+     * </pre>
+     *
+     * <code>bytes cursor = 4;</code>
+     * @return The cursor.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getCursor() {
+      return instance.getCursor();
+    }
+    /**
+     * <pre>
+     * The page after the first: the next_cursor of the page before (empty: the first page).
+     * </pre>
+     *
+     * <code>bytes cursor = 4;</code>
+     * @param value The cursor to set.
+     * @return This builder for chaining.
+     */
+    public Builder setCursor(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setCursor(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The page after the first: the next_cursor of the page before (empty: the first page).
+     * </pre>
+     *
+     * <code>bytes cursor = 4;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearCursor() {
+      copyOnWrite();
+      instance.clearCursor();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.SubscribeRequest)
   }
   @java.lang.Override
@@ -526,9 +690,12 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             "stream_",
             "params_",
             ParamsDefaultEntryHolder.defaultEntry,
+            "limit_",
+            "cursor_",
           };
           java.lang.String info =
-              "\u0000\u0002\u0000\u0000\u0001\u0002\u0002\u0001\u0000\u0000\u0001\u0208\u00022";
+              "\u0000\u0004\u0000\u0000\u0001\u0004\u0004\u0001\u0000\u0000\u0001\u0208\u00022\u0003" +
+              "\u000b\u0004\n";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

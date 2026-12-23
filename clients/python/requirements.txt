@@ -1,0 +1,2 @@
+# The generator for the Python client, pinned (CI installs it into its own virtualenv).
+openapi-python-client==0.30.0

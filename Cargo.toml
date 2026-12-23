@@ -22,11 +22,13 @@ teisync-merge = { path = "crates/merge", version = "0.1.0" }
 teisync-proto = { path = "crates/proto", version = "0.1.0" }
 teisync-schema = { path = "crates/schema", version = "0.1.0" }
 teisync-store = { path = "crates/store", version = "0.1.0" }
+teisync-sqlite-sys = { path = "crates/sqlite-sys", version = "0.1.0" }
 teisync = { path = "crates/sdk", version = "0.1.0" }
 teisync-auth = { path = "server/auth", version = "0.1.0" }
 teisync-blobs = { path = "crates/blobs", version = "0.1.0" }
 teisync-blobstore = { path = "server/blobstore", version = "0.1.0" }
 teisync-bus = { path = "server/bus", version = "0.1.0" }
+teisync-fieldkeys = { path = "server/fieldkeys", version = "0.1.0" }
 teisync-gateway = { path = "server/gateway", version = "0.1.0" }
 teisync-server-core = { path = "server/core", version = "0.1.0" }
 teisync-storage = { path = "server/storage", version = "0.1.0" }
@@ -38,8 +40,10 @@ teisync-wire = { path = "crates/wire", version = "0.1.0" }
 # Third-party (one version for the whole workspace)
 aead-stream = { version = "0.6.0", features = ["alloc"] }
 axum = { version = "0.8.9", default-features = false }
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
+cc = "1.13.0"
 deadpool-postgres = "0.15.0"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
@@ -47,6 +51,8 @@ ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 fastcdc = { version = "5.0.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
+# Rate limits (GCRA); the server's own clock drives it, so no quanta.
+governor = { version = "0.10.4", default-features = false, features = ["std", "dashmap"] }
 hkdf = "0.13.0"
 hmac = "0.13.0"
 hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
@@ -54,6 +60,9 @@ jni = { version = "0.22.4", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace", "reqwest-blocking-client"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 object_store = { version = "0.14.2", default-features = false }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 prometheus-client = "0.26.0"
@@ -67,8 +76,13 @@ rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 webpki-roots = "1.0.12"
 rusqlite = "0.43.0"
+# The libsqlite3-sys that rusqlite uses: teisync-sqlite-sys sets its `in_gecko` feature (keep the two in step).
+libsqlite3-sys = "0.40.0"
+# SQLite3 Multiple Ciphers 2.8.0 on SQLite 3.54.1, the SQLite that libsqlite3-sys 0.40 has bindings for.
+sqlite3mc-src = "208.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+standardwebhooks = "1.4.2"
 sha2 = "0.11.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
@@ -79,9 +93,15 @@ x25519-dalek = { version = "3.0.0", default-features = false, features = ["stati
 zeroize = { version = "1.9.2", features = ["derive"] }
 toml = "1.2.3"
 tracing = "0.1.44"
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi", "json"] }
+# The OpenAPI description of the server's HTTP API (server crates only, never the SDK).
+utoipa = { version = "6.0.0", default-features = false, features = ["macros", "preserve_order", "preserve_path_order"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "v7"] }
 zstd = { version = "0.14.5", default-features = false }
+# The export archive (teisync's `export` feature): stored and deflated entries only; flate2's pure-Rust backend.
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"            # allowed only in the FFI crates, for generated scaffolding
@@ -112,7 +132,10 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 
-# Mobile and browser libraries: smallest size (client budget: under 4 MB compressed per platform).
+# Mobile and browser libraries: smallest size (client budget: under 4 MB compressed per platform). Cargo skips LTO
+# for a library that also builds an rlib (teisync-capi and teisync-jni do), so the release scripts build the one crate
+# type they ship with `cargo rustc --crate-type cdylib|staticlib` (sdk/kotlin/scripts/build-android.sh,
+# sdk/swift/scripts/build-xcframework.sh).
 [profile.release-small]
 inherits = "release"
 opt-level = "z"

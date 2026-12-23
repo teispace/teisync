@@ -23,6 +23,7 @@ on:
       - "crates/capi/**"
       - "crates/client-proto/**"
       - "crates/sdk/**"
+      - "crates/sqlite-sys/**"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/swift.yml"

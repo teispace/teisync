@@ -24,6 +24,9 @@ impl Drop for TempDb {
     }
 }
 
+// No `conformance::deadlock_loser_runs_again` here: SQLite runs one write transaction at a time, so two can't take
+// row locks in opposite orders and deadlock; a busy database waits (`busy_timeout`) instead.
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_passes_the_conformance_suite() {
     let db = TempDb::new();

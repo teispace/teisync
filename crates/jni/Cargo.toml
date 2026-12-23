@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+# Ships inside the Android AAR (sdk/kotlin), not on crates.io.
+publish = false
 
 [lib]
 # cdylib is libteisync_jni.so (Android, cargo-ndk) and the host library the Kotlin JVM tests load; rlib lets a host
@@ -15,6 +17,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 jni.workspace = true
 teisync-capi.workspace = true
+# A direct dependency only so that `cargo rustc -p teisync-jni` can turn on `teisync-sqlite-sys/cipher`
+# (sdk/kotlin/scripts/build-android.sh). Not a feature of this crate: `--all-features` would then put the whole
+# workspace on SQLite3 Multiple Ciphers.
+teisync-sqlite-sys.workspace = true
 
 [dev-dependencies]
 prost.workspace = true

@@ -139,3 +139,135 @@ async fn uploads_follow_the_network_releases_free_quota_and_downloads_resume() {
     drop((a, b));
     drop(server);
 }
+
+const POLICY_SCHEMA: &str = r#"
+version = 1
+[collections.post]
+id = 1
+[collections.post.fields]
+photo = { tag = 1, type = "blob", upload = "direct", max_bytes = 1000, types = ["image/*"] }
+doc = { tag = 2, type = "blob", max_bytes = 100000 }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_policies_refuse_on_the_device_and_name_the_field_to_the_server() {
+    let server = common::start(POLICY_SCHEMA).await;
+    let (addr, dir) = (server.addr.clone(), server.dir.clone());
+    let user = format!("user-{}", uuid::Uuid::new_v4());
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"posts","mode":"readable","members":[{{"subject":"{user}","role":1}}]}}"#
+    );
+    let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{body}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let schema = Arc::new(Schema::from_toml(POLICY_SCHEMA).unwrap());
+    let url = format!("ws://{addr}/v1/sync");
+    let open = |name: &str| {
+        let files = FilesConfig { url: format!("http://{addr}"), dir: dir.join(name) };
+        Client::open(Config::new(schema.clone()).token(token(&user)).files(files), WsTransport::new(&url)).unwrap()
+    };
+    let (a, b) = (open("a-files"), open("b-files"));
+    for c in [&a, &b] {
+        c.start();
+        tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // Refused on the device, before anything is staged: too large, another type, a field that isn't one.
+    let err = a.attach_field(space, "post", "photo", &[1; 1001], "image/png", None).unwrap_err();
+    assert_eq!(err.kind(), teisync::ErrorKind::TooLarge, "{err}");
+    let err = a.attach_field(space, "post", "photo", &[1; 10], "text/plain", None).unwrap_err();
+    assert!(matches!(err, teisync::Error::File(_)), "{err}");
+    assert!(a.attach_field(space, "post", "nope", &[1; 10], "image/png", None).is_err());
+    // A file attached for no field gets the loosest policy (`doc`'s 100000 bytes), as on the server.
+    let err = a.attach(space, &vec![1; 100_001], FileMode::Sealed, "image/png", None).unwrap_err();
+    assert_eq!(err.kind(), teisync::ErrorKind::TooLarge, "{err}");
+    let path = dir.join("big.bin");
+    std::fs::write(&path, vec![1u8; 100_001]).unwrap();
+    assert!(a.attach_field_path(space, "post", "doc", &path, "application/pdf", None).is_err());
+    assert_eq!(std::fs::read_dir(dir.join("a-files").join("up")).unwrap().count(), 0, "nothing was staged");
+
+    // Within the policy: stored the way the field says (direct), uploaded under the field's policy, fetched.
+    let png: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+    let photo = a.attach_field(space, "post", "photo", &png, "image/png", Some("p.png".into())).unwrap();
+    let Value::Blob(bytes) = &photo else { panic!("not a file") };
+    assert_eq!(teisync_blobs::BlobRef::from_bytes(bytes).unwrap().mode(), teisync_blobs::Mode::Direct);
+    std::fs::write(&path, vec![2u8; 100_000]).unwrap();
+    let doc = a.attach_field_path(space, "post", "doc", &path, "application/pdf", None).unwrap();
+    a.write(space, |w| w.create("post", [("photo", photo.clone()), ("doc", doc.clone())])).unwrap();
+    until("the uploads", || {
+        a.upload_state(&photo).unwrap() == Some(UploadState::Done)
+            && a.upload_state(&doc).unwrap() == Some(UploadState::Done)
+    })
+    .await;
+    assert_eq!(b.fetch(&photo).await.unwrap(), png);
+    assert_eq!(b.fetch(&doc).await.unwrap(), vec![2u8; 100_000]);
+
+    drop((a, b));
+    drop(server);
+}
+
+const STORY_SCHEMA: &str = r#"
+version = 1
+[collections.story]
+id = 1
+[collections.story.fields]
+media = { tag = 1, type = "blob", upload = "direct", retain = "3s" }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_ends_reads_and_devices_drop_their_copies() {
+    let server = common::start(STORY_SCHEMA).await;
+    let (addr, dir) = (server.addr.clone(), server.dir.clone());
+    let user = format!("user-{}", uuid::Uuid::new_v4());
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"stories","mode":"readable","members":[{{"subject":"{user}","role":1}}]}}"#
+    );
+    let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{body}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let schema = Arc::new(Schema::from_toml(STORY_SCHEMA).unwrap());
+    let url = format!("ws://{addr}/v1/sync");
+    let open = |name: &str| {
+        let files = FilesConfig { url: format!("http://{addr}"), dir: dir.join(name) };
+        Client::open(Config::new(schema.clone()).token(token(&user)).files(files), WsTransport::new(&url)).unwrap()
+    };
+    let (a, b) = (open("a-files"), open("b-files"));
+    for c in [&a, &b] {
+        c.start();
+        tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    let story = a.attach_field(space, "story", "media", b"a story", "image/png", None).unwrap();
+    let (rec, _) = a.write(space, |w| w.create("story", [("media", story.clone())])).unwrap();
+    until("the upload", || a.upload_state(&story).unwrap() == Some(UploadState::Done)).await;
+    let mut row = None;
+    until("the story on b", || {
+        row = b.read(|s| s.get(space, "story", rec)).unwrap();
+        row.is_some()
+    })
+    .await;
+    let value = row.unwrap().get("media");
+    assert_eq!(b.fetch(&value).await.unwrap(), b"a story");
+    let Value::Blob(bytes) = &value else { panic!("not a file") };
+    let cached =
+        dir.join("b-files").join("cache").join(teisync_blobs::BlobRef::from_bytes(bytes).unwrap().blob_id.to_hex());
+    assert!(cached.exists(), "b keeps a copy");
+
+    // Three seconds after the commit the server stops serving it, and b's copy goes without b asking.
+    until("b drops its copy", || !cached.exists()).await;
+    let e = b.fetch(&value).await.unwrap_err();
+    assert_eq!(e.kind(), teisync::ErrorKind::NotFound, "{e}");
+    // The record keeps its reference: the app shows the story as expired.
+    assert!(b.read(|s| s.get(space, "story", rec)).unwrap().is_some());
+
+    drop((a, b));
+    drop(server);
+}

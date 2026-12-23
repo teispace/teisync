@@ -10,10 +10,18 @@ yanked = "deny"
 version = 2
 allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0", "Apache-2.0 WITH LLVM-exception", "BSL-1.0", "CDLA-Permissive-2.0"]
 confidence-threshold = 0.9
+# The SQLite3 Multiple Ciphers amalgamation (teisync-sqlite-sys's `cipher`) carries one block under the Unlicense,
+# a public-domain dedication; the rest is MIT, CC0-1.0 and public-domain SQLite.
+exceptions = [{ allow = ["Unlicense"], crate = "sqlite3mc-src" }]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# A path-only dev-dependency isn't a wildcard: cargo drops it from the published package (teisync-sqlite-sys's on
+# teisync-store, which depends on it).
+allow-wildcard-paths = true
+# One crypto provider: aws-lc-rs (docs/supply-chain.md).
+deny = [{ crate = "ring", reason = "aws-lc-rs is the one crypto provider" }]
 
 [sources]
 unknown-registry = "deny"

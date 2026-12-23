@@ -1,0 +1,7 @@
+# kubectl apply -k deploy/kubernetes, or a base for your own overlay (patch the ConfigMap's teisync.toml, the
+# replicas, the image).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: teisync
+resources:
+  - teisync.yaml

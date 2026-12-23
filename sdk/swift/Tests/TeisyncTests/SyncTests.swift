@@ -34,7 +34,8 @@ final class SyncTests: XCTestCase {
         let subject = "swift-\(UUID().uuidString.lowercased())"
         let token = hs256(["iss": s.issuer, "sub": subject, "aud": "teisync"], secret: s.secret)
         let open = {
-            try TeisyncClient(schema: syncSchema, token: token, serverURL: "ws://\(s.addr)/v1/sync")
+            try TeisyncClient(
+                schema: syncSchema, token: token, serverURL: "ws://\(s.addr)/v1/sync", apiURL: "http://\(s.addr)")
         }
         let (phone, watch) = (try open(), try open())
         defer {
@@ -64,6 +65,14 @@ final class SyncTests: XCTestCase {
         try await eventually("the track reaches the other device") {
             let read = try await watch.readSeries(space: space, collection: "track", parent: ride)
             return read.parts.flatMap(\.points.values) == points
+        }
+        // Who wrote it (design §14.1, G1): the account, on the device that wrote it and, once the server has named
+        // the device, on the other.
+        let mine = try await phone.get(space: space, collection: "ride", id: ride)
+        XCTAssertEqual(mine?.createdBy, account)
+        XCTAssertEqual(mine?.updatedBy, account)
+        try await eventually("the other device names the ride's author") {
+            try await watch.get(space: space, collection: "ride", id: ride)?.createdBy == account
         }
         let range = try await watch.readSeries(space: space, collection: "track", parent: ride, from: 10_000, to: 12_000)
         XCTAssertEqual(range.parts.flatMap(\.points.values), [10_000, 277_000_950, 11_000, 277_001_045])

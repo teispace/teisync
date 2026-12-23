@@ -1,0 +1,16 @@
+{{- include "teisync.validate" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "teisync.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "teisync.labels" . | nindent 4 }}
+data:
+  # Rendered from the chart's `config` value (deploy/helm/teisync/values.yaml); secrets come from the environment.
+  teisync.toml: |
+    {{- include "teisync.toml" (dict "path" "" "table" (include "teisync.config" . | fromYaml)) | trim | nindent 4 }}
+  {{- if .Values.schema }}
+  {{ include "teisync.schemaFile" . }}: |
+    {{- .Values.schema | trim | nindent 4 }}
+  {{- end }}

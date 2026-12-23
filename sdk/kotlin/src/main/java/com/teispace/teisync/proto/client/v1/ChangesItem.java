@@ -21,6 +21,7 @@ public  final class ChangesItem extends
   private ChangesItem() {
     records_ = emptyProtobufList();
     kv_ = emptyProtobufList();
+    leftSpaces_ = emptyProtobufList();
   }
   public static final int RECORDS_FIELD_NUMBER = 1;
   private com.google.protobuf.Internal.ProtobufList<com.teispace.teisync.proto.client.v1.Touched> records_;
@@ -334,6 +335,120 @@ public  final class ChangesItem extends
   private void clearLagged() {
 
     lagged_ = false;
+  }
+
+  public static final int LEFT_SPACES_FIELD_NUMBER = 4;
+  private com.google.protobuf.Internal.ProtobufList<com.google.protobuf.ByteString> leftSpaces_;
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @return A list containing the leftSpaces.
+   */
+  @java.lang.Override
+  public java.util.List<com.google.protobuf.ByteString>
+      getLeftSpacesList() {
+    return leftSpaces_;
+  }
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @return The count of leftSpaces.
+   */
+  @java.lang.Override
+  public int getLeftSpacesCount() {
+    return leftSpaces_.size();
+  }
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @param index The index of the element to return.
+   * @return The leftSpaces at the given index.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getLeftSpaces(int index) {
+    return leftSpaces_.get(index);
+  }
+  private void ensureLeftSpacesIsMutable() {
+    com.google.protobuf.Internal.ProtobufList<com.google.protobuf.ByteString> tmp = leftSpaces_;
+    if (!tmp.isModifiable()) {
+      leftSpaces_ =
+          com.google.protobuf.GeneratedMessageLite.mutableCopy(tmp);
+     }
+  }
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @param index The index to set the value at.
+   * @param value The leftSpaces to set.
+   */
+  private void setLeftSpaces(
+      int index, com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  ensureLeftSpacesIsMutable();
+    leftSpaces_.set(index, value);
+  }
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @param value The leftSpaces to add.
+   */
+  private void addLeftSpaces(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  ensureLeftSpacesIsMutable();
+    leftSpaces_.add(value);
+  }
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @param values The leftSpaces to add.
+   */
+  private void addAllLeftSpaces(
+      java.lang.Iterable<? extends com.google.protobuf.ByteString> values) {
+    ensureLeftSpacesIsMutable();
+    com.google.protobuf.AbstractMessageLite.addAll(
+        values, leftSpaces_);
+  }
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   */
+  private void clearLeftSpaces() {
+    leftSpaces_ = emptyProtobufList();
   }
 
   public static com.teispace.teisync.proto.client.v1.ChangesItem parseFrom(
@@ -777,6 +892,117 @@ public  final class ChangesItem extends
       return this;
     }
 
+    /**
+     * <pre>
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes left_spaces = 4;</code>
+     * @return A list containing the leftSpaces.
+     */
+    @java.lang.Override
+    public java.util.List<com.google.protobuf.ByteString>
+        getLeftSpacesList() {
+      return java.util.Collections.unmodifiableList(
+          instance.getLeftSpacesList());
+    }
+    /**
+     * <pre>
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes left_spaces = 4;</code>
+     * @return The count of leftSpaces.
+     */
+    @java.lang.Override
+    public int getLeftSpacesCount() {
+      return instance.getLeftSpacesCount();
+    }
+    /**
+     * <pre>
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes left_spaces = 4;</code>
+     * @param index The index of the element to return.
+     * @return The leftSpaces at the given index.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getLeftSpaces(int index) {
+      return instance.getLeftSpaces(index);
+    }
+    /**
+     * <pre>
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes left_spaces = 4;</code>
+     * @param value The leftSpaces to set.
+     * @return This builder for chaining.
+     */
+    public Builder setLeftSpaces(
+        int index, com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setLeftSpaces(index, value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes left_spaces = 4;</code>
+     * @param value The leftSpaces to add.
+     * @return This builder for chaining.
+     */
+    public Builder addLeftSpaces(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.addLeftSpaces(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes left_spaces = 4;</code>
+     * @param values The leftSpaces to add.
+     * @return This builder for chaining.
+     */
+    public Builder addAllLeftSpaces(
+        java.lang.Iterable<? extends com.google.protobuf.ByteString> values) {
+      copyOnWrite();
+      instance.addAllLeftSpaces(values);
+      return this;
+    }
+    /**
+     * <pre>
+     * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+     * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+     * for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes left_spaces = 4;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearLeftSpaces() {
+      copyOnWrite();
+      instance.clearLeftSpaces();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.ChangesItem)
   }
   @java.lang.Override
@@ -798,10 +1024,11 @@ public  final class ChangesItem extends
             "kv_",
             com.teispace.teisync.proto.client.v1.Touched.class,
             "lagged_",
+            "leftSpaces_",
           };
           java.lang.String info =
-              "\u0000\u0003\u0000\u0000\u0001\u0003\u0003\u0000\u0002\u0000\u0001\u001b\u0002\u001b" +
-              "\u0003\u0007";
+              "\u0000\u0004\u0000\u0000\u0001\u0004\u0004\u0000\u0003\u0000\u0001\u001b\u0002\u001b" +
+              "\u0003\u0007\u0004\u001c";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

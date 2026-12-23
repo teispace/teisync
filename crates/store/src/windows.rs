@@ -37,6 +37,9 @@ pub struct Window {
     pub error: Option<String>,
     /// The records, in order, as visible on this device.
     pub rows: Vec<Row>,
+    /// A query stream's next page (design §6.4): pass it as the `cursor` parameter of a subscription to the same
+    /// stream and parameters. `None`: no more pages, or a stream that isn't paged.
+    pub next_cursor: Option<Vec<u8>>,
 }
 
 /// A subscription to (re)send.
@@ -112,17 +115,25 @@ impl Store {
         self.window_ttl_ms = ttl_ms;
     }
 
-    /// Evicts window records nobody needs any more: not in any window for longer than the window TTL, in a space
-    /// this device doesn't sync in full (it never pulled it), and with no local change waiting. Runs after every
-    /// window; returns what went, so views showing one of them refresh.
+    /// Evicts window records nobody needs any more: not in any window for longer than the window TTL, held by no
+    /// subscription, in a space this device doesn't sync in full ([`Store::syncs_in_full`]; or of a restricted
+    /// collection, design §6.3.2, which the log never carries), and with no local change waiting. A record whose
+    /// space syncs in full stays, and only its listing goes. Runs after every window; returns what went, so views
+    /// showing one of them refresh.
     pub fn evict_windows(&mut self) -> Result<ChangeTags, StoreError> {
-        let cutoff = self.now_ms().saturating_sub(self.window_ttl_ms);
+        let now = self.now_ms();
+        // An own write acknowledged, or a record last listed (by a window, or held by a subscription since ended),
+        // after the time it is now was so before the clock went back: its TTL counts from now, not from a time that
+        // may be far ahead.
+        let at = i64::try_from(now).unwrap_or(i64::MAX);
+        self.conn.exec("UPDATE _ts_own SET at_ms = ?1 WHERE at_ms > ?1", [at])?;
+        self.conn.exec("UPDATE _ts_listed SET at_ms = ?1 WHERE at_ms > ?1", [at])?;
+        let cutoff = now.saturating_sub(self.window_ttl_ms);
         let own = self.evict_own(cutoff)?;
         let tx = self.conn.transaction()?;
         let expired: Vec<(Vec<u8>, u32, Vec<u8>)> = {
             let mut st = tx.prepare_cached(
                 "SELECT l.space, l.coll, l.id FROM _ts_listed l WHERE l.at_ms < ?1 AND NOT EXISTS \
-                 (SELECT 1 FROM _ts_space s WHERE s.space = l.space AND s.cursor IS NOT NULL) AND NOT EXISTS \
                  (SELECT 1 FROM _ts_held h WHERE h.space = l.space AND h.coll = l.coll AND h.id = l.id)",
             )?;
             st.query_map(params![i64::try_from(cutoff).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -145,6 +156,7 @@ impl Store {
             }
         }
         let mut tags = own;
+        let mut full: BTreeMap<SpaceId, bool> = BTreeMap::new();
         let mut pending: BTreeMap<Vec<u8>, BTreeSet<(u32, RecordId)>> = BTreeMap::new();
         for (space_b, coll, id_b) in expired {
             let (Some(space), Some(id)) = (SpaceId::from_slice(&space_b), RecordId::from_slice(&id_b)) else {
@@ -153,7 +165,22 @@ impl Store {
             if listed.contains(&(space_b.clone(), coll, id_b.clone())) {
                 continue;
             }
-
+            if !self.schema.restricted(CollectionId(coll)) {
+                let in_full = match full.entry(space) {
+                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        *e.insert(crate::rules::syncs_in_full(&tx, &self.schema, space)?)
+                    }
+                };
+                if in_full {
+                    // The log keeps it; the listing has run its course.
+                    tx.exec(
+                        "DELETE FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                        params![space_b, coll, id_b],
+                    )?;
+                    continue;
+                }
+            }
             if !pending.contains_key(&space_b) {
                 let touched = pending_of(&tx, space)?
                     .iter()
@@ -215,6 +242,20 @@ impl Store {
         ids: &[(CollectionId, RecordId)],
         records: &[Record],
     ) -> Result<ChangeTags, StoreError> {
+        self.apply_window_page(id, space, list_version, ids, records, &[])
+    }
+
+    /// [`Store::apply_window`] for a page of a query stream (design §6.4), with the cursor of the next page (empty:
+    /// none).
+    pub fn apply_window_page(
+        &mut self,
+        id: u64,
+        space: SpaceId,
+        list_version: u64,
+        ids: &[(CollectionId, RecordId)],
+        records: &[Record],
+        next_cursor: &[u8],
+    ) -> Result<ChangeTags, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
         let held: Option<i64> = tx
@@ -243,13 +284,15 @@ impl Store {
             }
         }
         tx.exec(
-            "UPDATE _ts_sub SET space = ?2, list_version = ?3, ids = ?4, updated_ms = ?5, error = NULL WHERE id = ?1",
+            "UPDATE _ts_sub SET space = ?2, list_version = ?3, ids = ?4, updated_ms = ?5, error = NULL, \
+             next_cursor = ?6 WHERE id = ?1",
             params![
                 i64::try_from(id).unwrap_or(-1),
                 space.as_bytes(),
                 i64::try_from(list_version).unwrap_or(i64::MAX),
                 enc(&list)?,
-                i64::try_from(now).unwrap_or(i64::MAX)
+                i64::try_from(now).unwrap_or(i64::MAX),
+                (!next_cursor.is_empty()).then_some(next_cursor)
             ],
         )?;
         tx.commit()?;
@@ -292,16 +335,19 @@ impl Store {
 
     /// A subscription's list with its records as this device shows them (records not on the device are skipped).
     pub fn window(&self, id: u64) -> Result<Option<Window>, StoreError> {
-        type Raw = (String, Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>, i64, Option<String>);
+        type Raw = (String, Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>, i64, Option<String>, Option<Vec<u8>>);
         let raw: Option<Raw> = self
             .conn
             .row(
-                "SELECT stream, params, space, list_version, ids, updated_ms, error FROM _ts_sub WHERE id = ?1",
+                "SELECT stream, params, space, list_version, ids, updated_ms, error, next_cursor FROM _ts_sub \
+                 WHERE id = ?1",
                 params![i64::try_from(id).unwrap_or(-1)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )
             .optional()?;
-        let Some((stream, params, space, list_version, ids, updated_ms, error)) = raw else { return Ok(None) };
+        let Some((stream, params, space, list_version, ids, updated_ms, error, next_cursor)) = raw else {
+            return Ok(None);
+        };
         let space =
             space.map(|b| SpaceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("space id".into()))).transpose()?;
         let ids: Ids = ids.map(|b| dec(&b)).transpose()?.unwrap_or_default();
@@ -323,6 +369,7 @@ impl Store {
             updated_ms: u64::try_from(updated_ms).unwrap_or_default(),
             error,
             rows,
+            next_cursor,
         }))
     }
 }

@@ -18,9 +18,14 @@
 mod engine;
 mod keys;
 mod msg;
+mod policy;
 mod seal;
 
 pub use engine::{Action, Event, PUSH_BATCH, PUSH_BATCH_BYTES, SyncEngine, SyncStatus};
-pub use keys::{Invitation, KeysError, NewInvite, StoreKeyring, Unsealed};
-pub use msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
-pub use seal::{Envelope, Keyring, MemoryKeyring, NoKeys, SealError, franked, franking_of, open, seal};
+pub use keys::{IdentityMove, Invitation, KeysError, NewInvite, StoreKeyring, Unsealed};
+pub use msg::{
+    About, CURSOR_PARAM, DEFAULT_PAGE, Incoming, LIMIT_PARAM, MAX_PAGE, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed,
+};
+pub use seal::{
+    Envelope, HeldRules, Keyring, MemoryKeyring, NoKeys, SealError, Writers, franked, franking_of, open, seal,
+};

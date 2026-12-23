@@ -13,6 +13,11 @@ const ENGINE_DDL: &[&str] = &[
      objects TEXT NOT NULL, staged TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, \
      next_at_ms INTEGER NOT NULL DEFAULT 0, error TEXT, created_ms INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_blob_due ON _ts_blob (state, next_at_ms)",
+    // When the server stops keeping a file this device downloaded (its field's retention, design §9): its cached
+    // copy goes then.
+    "CREATE TABLE IF NOT EXISTS _ts_blob_expiry (blob BLOB PRIMARY KEY NOT NULL, expires_ms INTEGER NOT NULL) \
+     WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_blob_expiry_at ON _ts_blob_expiry (expires_ms)",
     // Files a space no longer needs, waiting to tell the server (design §9, garbage collection).
     "CREATE TABLE IF NOT EXISTS _ts_blob_release (blob BLOB NOT NULL, space BLOB NOT NULL, \
      attempts INTEGER NOT NULL DEFAULT 0, next_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (blob, space)) WITHOUT ROWID",
@@ -34,12 +39,19 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_own (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
-    // The highest head a poke told per space (design §6.3): a space behind it is pulled after a restart.
-    "CREATE TABLE IF NOT EXISTS _ts_head (space BLOB PRIMARY KEY NOT NULL, head INTEGER NOT NULL) WITHOUT ROWID",
+    // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
+    // behind them is pulled, after a restart too.
+    "CREATE TABLE IF NOT EXISTS _ts_head (space BLOB PRIMARY KEY NOT NULL, head INTEGER NOT NULL, keys INTEGER NOT NULL) \
+     WITHOUT ROWID",
     // The account's spaces at the last handshake.
     "CREATE TABLE IF NOT EXISTS _ts_grant (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, \
      status INTEGER NOT NULL, role INTEGER NOT NULL, parent BLOB) WITHOUT ROWID",
-    // Per space: the device's last device_seq, the cursor, and the highest server seq applied.
+    // Spaces the account lost access to, whose data this device dropped, until the app dismisses them or the account
+    // is back in the space: its kind, when, and how many pending changes went to "Couldn't sync".
+    "CREATE TABLE IF NOT EXISTS _ts_left (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, left_ms INTEGER NOT NULL, \
+     couldnt_sync INTEGER NOT NULL) WITHOUT ROWID",
+    // Per space: the device's last device_seq and the highest server seq applied. `cursor` is unused (nothing ever
+    // set it; whether a space syncs in full comes from its grant, `Store::syncs_in_full`), kept so the layout stays.
     "CREATE TABLE IF NOT EXISTS _ts_space (space BLOB PRIMARY KEY NOT NULL, device_seq INTEGER NOT NULL DEFAULT 0, \
      cursor BLOB, applied_seq INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
     // A bootstrap snapshot in progress (design §6.5): its seq and where the next page starts; and the records its
@@ -48,6 +60,9 @@ const ENGINE_DDL: &[&str] = &[
      WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_boot_seen (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Spaces due a snapshot bootstrap although their log is there: a schema lifted a visibility restriction
+    // (design §6.3.2), and the log this device read left that collection's records out.
+    "CREATE TABLE IF NOT EXISTS _ts_resnap (space BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID",
     // Change sets waiting for upload, FIFO per space.
     "CREATE TABLE IF NOT EXISTS _ts_outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, change_id BLOB UNIQUE NOT NULL, \
      space BLOB NOT NULL, body BLOB NOT NULL)",
@@ -66,6 +81,9 @@ const ENGINE_DDL: &[&str] = &[
     // Spaces that live only on this device (design §8b, local-only data): nothing written in them syncs.
     "CREATE TABLE IF NOT EXISTS _ts_local_space (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, \
      created_ms INTEGER NOT NULL) WITHOUT ROWID",
+    // Fields marked `local = true`: their merge state, kept on this device across merges and rebuilds.
+    "CREATE TABLE IF NOT EXISTS _ts_local_field (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     tag INTEGER NOT NULL, state BLOB NOT NULL, PRIMARY KEY (space, coll, id, tag)) WITHOUT ROWID",
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",
@@ -85,13 +103,38 @@ const ENGINE_DDL: &[&str] = &[
      PRIMARY KEY (space, epoch)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_key_member (space BLOB NOT NULL, idx INTEGER NOT NULL, entry BLOB NOT NULL, \
      PRIMARY KEY (space, idx)) WITHOUT ROWID",
+    // A member device's signing key and the account that certified it (NULL: stored before it was kept).
     "CREATE TABLE IF NOT EXISTS _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
-     PRIMARY KEY (space, device)) WITHOUT ROWID",
+     account BLOB, PRIMARY KEY (space, device)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_franking (space BLOB NOT NULL, id BLOB NOT NULL, commitment BLOB NOT NULL, \
      tag BLOB NOT NULL, PRIMARY KEY (space, id)) WITHOUT ROWID",
+    // The account each device that wrote a record here writes for, in readable and server spaces (design §14.1,
+    // G1): NULL until the server named it, empty when the server knows none.
+    "CREATE TABLE IF NOT EXISTS _ts_author (space BLOB NOT NULL, device BLOB NOT NULL, author BLOB, \
+     PRIMARY KEY (space, device)) WITHOUT ROWID",
 ];
 
-/// Prepares a connection: pragmas, engine tables, collection tables, and columns a newer schema added.
+/// Columns added to engine tables after they first shipped: (table, column, type). A database made before gets
+/// them when it opens; rows it holds read NULL there.
+const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
+    ("_ts_key_device", "account", "BLOB"),
+    // The blob field a queued upload is for and its media type (design §9, upload policies).
+    ("_ts_blob", "field", "TEXT"),
+    ("_ts_blob", "media_type", "TEXT"),
+    // A query stream's next page (design §6.4).
+    ("_ts_sub", "next_cursor", "BLOB"),
+];
+
+/// The columns `table` has.
+fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
+    Ok(conn
+        .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Prepares a connection: pragmas, engine tables (with the columns added since), collection tables, columns a newer
+/// schema renamed (from a field's alias) or added, indexes, and search indexes.
 pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; \
@@ -101,28 +144,95 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
     for s in ENGINE_DDL {
         tx.execute(s, [])?;
     }
-    for s in sqlite::schema_ddl(schema) {
-        tx.execute(&s, [])?;
-    }
-    for c in schema.collections.values().filter(|c| c.kind == CollectionKind::Table) {
-        let table = sqlite::table_name(c);
-        let existing: Vec<String> = tx
-            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        for f in c.live_fields() {
-            if !existing.iter().any(|e| e == &f.name) {
-                tx.execute(
-                    &format!(
-                        "ALTER TABLE {table} ADD COLUMN {} {}",
-                        sqlite::quote(&f.name),
-                        sqlite::column_type(&f.ty)
-                    ),
-                    [],
-                )?;
-            }
+    for (table, column, ty) in ENGINE_COLUMNS {
+        if !columns(&tx, table)?.iter().any(|c| c == column) {
+            tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
         }
     }
+    for c in schema.collections.values() {
+        // The table first, then the columns renamed or added since it was made, then its indexes, which may name
+        // them.
+        let mut ddl = sqlite::collection_ddl(c).into_iter();
+        if let Some(table) = ddl.next() {
+            tx.execute(&table, [])?;
+        }
+        if c.kind == CollectionKind::Table {
+            let table = sqlite::table_name(c);
+            for s in sqlite::renamed_columns(c, &columns(&tx, &table)?) {
+                tx.execute(&s, [])?;
+            }
+            let existing = columns(&tx, &table)?;
+            for f in c.live_fields() {
+                if !existing.iter().any(|e| e == &f.name) {
+                    tx.execute(
+                        &format!(
+                            "ALTER TABLE {table} ADD COLUMN {} {}",
+                            sqlite::quote(&f.name),
+                            sqlite::column_type(&f.ty)
+                        ),
+                        [],
+                    )?;
+                }
+            }
+        }
+        for s in ddl {
+            tx.execute(&s, [])?;
+        }
+    }
+    crate::fts::prepare(&tx, schema)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_renamed_field_keeps_its_column_and_a_new_one_its_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        let v1 = Schema::from_toml(
+            "version = 1\n[collections.ride]\nid = 1\nfields = { distance = { tag = 1, type = \"i64\" } }\n\
+             [collections.ride.indexes]\nby_distance = [\"distance\"]",
+        )
+        .unwrap();
+        prepare(&conn, &v1).unwrap();
+        conn.execute("INSERT INTO c_ride (id, _space, distance) VALUES (x'01', x'02', 42)", []).unwrap();
+        let v2 = Schema::from_toml(
+            "version = 2\n[collections.ride]\nid = 1\nfields = { distance_m = { tag = 1, type = \"i64\", aliases = \
+             [\"distance\"] }, climb = { tag = 2, type = \"i64\" } }\n[collections.ride.indexes]\n\
+             by_distance = [\"distance_m\"]\nby_climb = [\"climb\"]",
+        )
+        .unwrap();
+        prepare(&conn, &v2).unwrap();
+        prepare(&conn, &v2).unwrap();
+        let cols = columns(&conn, "c_ride").unwrap();
+        assert!(cols.iter().any(|c| c == "distance_m") && !cols.iter().any(|c| c == "distance"), "{cols:?}");
+        let d: i64 = conn.query_row("SELECT distance_m FROM c_ride", [], |r| r.get(0)).unwrap();
+        assert_eq!(d, 42, "the value stays in the renamed column");
+        let plan: String = conn
+            .query_row("EXPLAIN QUERY PLAN SELECT id FROM c_ride WHERE _space = x'02' AND climb = 1", [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("c_ride_by_climb"), "an index on a field the table didn't have: {plan}");
+    }
+
+    #[test]
+    fn a_database_made_before_gets_the_added_columns_and_keeps_its_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
+             PRIMARY KEY (space, device)) WITHOUT ROWID",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO _ts_key_device (space, device, sign) VALUES (x'01', x'02', x'03')", []).unwrap();
+        let schema = Schema::from_toml("version = 1").unwrap();
+        prepare(&conn, &schema).unwrap();
+        prepare(&conn, &schema).unwrap();
+        assert!(columns(&conn, "_ts_key_device").unwrap().iter().any(|c| c == "account"));
+        let account: Option<Vec<u8>> = conn.query_row("SELECT account FROM _ts_key_device", [], |r| r.get(0)).unwrap();
+        assert_eq!(account, None, "the old row stays, with no account");
+    }
 }

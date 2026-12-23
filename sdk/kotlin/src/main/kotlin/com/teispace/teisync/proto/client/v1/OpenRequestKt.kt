@@ -321,6 +321,39 @@ public object OpenRequestKt {
     public fun hasWindowTtlMs(): kotlin.Boolean {
       return _builder.hasWindowTtlMs()
     }
+
+    /**
+     * ```
+     * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+     * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+     * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+     * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+     * INVALID. Ignored for an in-memory database.
+     * ```
+     *
+     * `bytes store_key = 11;`
+     */
+    public var storeKey: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getStoreKey")
+        get() = _builder.storeKey
+      @kotlin.jvm.JvmName("setStoreKey")
+        set(value) {
+        _builder.storeKey = value
+      }
+    /**
+     * ```
+     * Encrypts the database file at rest under this raw key (32 bytes), applied before any other statement; empty for
+     * a plaintext database. Keep it in the platform's key store and pass it at every open: the engine keeps it in
+     * memory only. The codec comes from the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher
+     * v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
+     * INVALID. Ignored for an in-memory database.
+     * ```
+     *
+     * `bytes store_key = 11;`
+     */
+    public fun clearStoreKey() {
+      _builder.clearStoreKey()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.OpenRequest.copy(block: `com.teispace.teisync.proto.client.v1`.OpenRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.OpenRequest =

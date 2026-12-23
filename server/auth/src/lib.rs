@@ -12,6 +12,7 @@
 //! What this crate does not do: it ignores keys embedded in the token header (`jwk`, `jku`, `x5u`, `x5c`), never
 //! accepts `alg: none`, and never accepts HMAC tokens against keys from a JWKS.
 
+mod api_key;
 mod config;
 mod error;
 mod jwks;
@@ -23,6 +24,10 @@ use std::future::Future;
 
 use teisync_foundation::{AccountId, DeviceId, TenantId};
 
+pub use api_key::{
+    API_KEY_PREFIX, NewApiKey, OpaqueKind, api_key_hash, hashes_match, new_api_key, new_opaque, new_opaque_for,
+    parse_api_key, parse_opaque,
+};
 pub use config::{
     Algorithm, DEFAULT_LEEWAY_SECS, JWKS_DEFAULT_MAX_STALE_SECS, JWKS_MAX_CACHE_SECS, JWKS_MAX_KEYS,
     JWKS_MIN_CACHE_SECS, JWKS_MIN_REFETCH_SECS, KeySource, StaticKey, TenantConfig,
@@ -49,6 +54,35 @@ pub struct Principal {
     pub expires_at_ms: u64,
     /// The token's scopes (`scope`, space-separated, or `scp`), in token order.
     pub scopes: Vec<String>,
+    /// The token's roles, from the tenant's [`TenantConfig::roles_claim`], in token order; empty when it maps none.
+    /// Informational: access checks use teisync's own space roles, not these.
+    pub roles: Vec<String>,
+    /// The credential may only read: on sync, only reading frames; over HTTP, only routes marked as reads (a
+    /// read-only API key, #191).
+    pub read_only: bool,
+    /// When a connection must sign in again although the credential stays valid (Unix milliseconds): a backstop
+    /// for long-lived credentials such as API keys, whose revocation is checked at sign-in. The connection then
+    /// closes with `retry`, so the device reconnects on its own. `None` for tokens that simply expire.
+    pub renew_at_ms: Option<u64>,
+    /// What signed in: a person's token, an API key, or support access acting for the account.
+    pub credential: Credential,
+}
+
+/// The kind of credential behind a [`Principal`]. Some actions (approving support access, say) take a person's own
+/// token only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Credential {
+    /// A token from an issuer, or a session the server issued for one: the person themself.
+    #[default]
+    Token,
+    /// An API key of a server device (#191).
+    ApiKey,
+    /// Support access the user approved, acting for them (RFC 8693's actor, #191).
+    Support {
+        /// Who acts, as the app's backend named its staff member.
+        operator: String,
+    },
 }
 
 /// Checks a bearer token and says who it belongs to.

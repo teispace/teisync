@@ -1,0 +1,19 @@
+# Once a schema encrypts a field, the nodes have field keys: another encrypted field is compatible.
+=== old
+version = 1
+[collections.profile]
+id = 1
+fields = { ssn = { tag = 1, type = "text", server_encrypt = "space_key" } }
+=== new
+version = 2
+[collections.profile]
+id = 1
+fields = { ssn = { tag = 1, type = "text", server_encrypt = "space_key" }, phone = { tag = 2, type = "text", server_encrypt = "space_key" } }
+=== report
+schema 1 -> 2: 0 breaking, 0 needing care, 1 compatible
+
+compatible [field_added] profile.phone: added (tag 2, text, server_encrypt space_key)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

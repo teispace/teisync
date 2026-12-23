@@ -1,0 +1,24 @@
+# One pod with its files on a volume, behind a Gateway API route, on IPv6.
+existingSecret: teisync
+replicaCount: 1
+listenAddress: "::"
+persistence:
+  enabled: true
+  size: 50Gi
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: public
+      namespace: gateway-system
+  hostnames: [sync.example.com]
+shutdown:
+  delaySeconds: 15
+config:
+  files:
+    store: fs
+    public_url: https://sync.example.com
+  tenants:
+    - id: 0193a1b2-0000-7000-8000-000000000001
+      issuer: https://auth.example.com
+      audiences: [teisync]
+      discovery: true

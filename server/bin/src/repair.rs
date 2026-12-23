@@ -12,6 +12,8 @@
 //!   of exactly one known account's id, so nothing is guessed;
 //! - the right account gets the wrong one's role and state, unless it already has a membership of that space (that
 //!   one is kept); the wrong one is removed. Both go in one write, with `member.changed` events and an audit entry.
+//!   A space that counts toward the wrong id for account limits (a migration gave it its only active admin) counts
+//!   toward the right account from then on, with what it holds.
 //!
 //! Removed memberships are left alone, so a second run changes nothing. Suspects that match no known account are
 //! reported, not touched: most are accounts that never registered a device key; one that is wrong can be fixed by
@@ -137,11 +139,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                     continue;
                 };
                 // Read again: an earlier fix in this run, or a write since the scan, may have changed it.
-                let Some(now) = self.store.membership(tenant, space, m.account).await? else { continue };
+                let Some(now) = self.store.own_membership(tenant, space, m.account).await? else { continue };
                 if now.state == MemberState::Removed {
                     continue;
                 }
-                let kept = self.store.membership(tenant, space, right).await?;
+                let kept = self.store.own_membership(tenant, space, right).await?;
+                let billed = self.store.space(tenant, space).await?.is_some_and(|i| i.account == Some(m.account));
                 let mut changes = vec![Member { state: MemberState::Removed, ..now }];
                 if kept.is_none() {
                     changes.push(Member { account: right, ..now });
@@ -154,12 +157,20 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Admin<S, A, B> {
                     "role": now.role,
                     "state": crate::admin::state_name(now.state),
                     "kept": kept.map(|k| crate::admin::member_json(&k)),
+                    "account_moved": billed,
                     "applied": !dry_run,
                 });
                 writeln!(out, "{line}")?;
                 if !dry_run {
                     self.write_members(tenant, space, &changes, Actor::admin()).await?;
-                    let detail = serde_json::json!({ "from": m.account.to_string(), "to": right.to_string() });
+                    if billed {
+                        self.store.set_space_account(tenant, space, Some(right)).await?;
+                    }
+                    let detail = serde_json::json!({
+                        "from": m.account.to_string(),
+                        "to": right.to_string(),
+                        "account_moved": billed,
+                    });
                     self.audit(None, Some(tenant), "members.repair", space, detail).await;
                 }
                 report.remapped += 1;

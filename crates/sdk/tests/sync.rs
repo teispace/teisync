@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use teisync::{AccountId, BoxFuture, Client, Config, Link, Schema, Seq, SpaceId, SyncStatus, Transport, Value};
+use teisync::{
+    AccountId, BoxFuture, Client, Config, Link, PendingTarget, Schema, Seq, SpaceId, SyncStatus, Transport, Value,
+};
 use teisync_client::Incoming;
 use teisync_foundation::{SystemClock, TenantId};
 use teisync_server_core::{ROLE_ADMIN, Server};
@@ -99,6 +101,8 @@ async fn clients_sync_through_the_server() {
     let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
     let ns = NewSpace {
+        account: None,
+        capped: false,
         id: space,
         kind: "notes".into(),
         mode: SpaceMode::Readable,
@@ -177,6 +181,69 @@ async fn a_personal_space_takes_writes_before_the_first_connection() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_out_flushes_lists_discards_and_wipes() {
+    let path = std::env::temp_dir().join(format!("teisync-sdk-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)));
+    let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "notes".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
+    };
+    server.store().create_space(tenant, ns).await.unwrap();
+    let (pokes, _) = broadcast::channel(64);
+    let transport = || Loopback { server: server.clone(), tenant, account, pokes: pokes.clone() };
+    let db = std::env::temp_dir().join(format!("teisync-device-{}.db", uuid::Uuid::new_v4()));
+    let a = Client::open(Config::new(schema.clone()).token("t").path(&db), transport()).unwrap();
+
+    // Three changes written offline: a flush can't move them, and the summary says what they are.
+    let mut notes = Vec::new();
+    for body in ["one", "two", "three"] {
+        notes.push(a.write(space, |w| w.create("note", [("body", body.into())])).unwrap());
+    }
+    let left = a.flush(Duration::from_millis(100)).await.unwrap();
+    assert_eq!((left.changes, left.uploads), (3, 0));
+    let summary = a.pending_summary().unwrap();
+    assert_eq!(summary.len(), 3, "3 changes not synced");
+    assert_eq!(summary[1].touches[0].collection, "note");
+    assert_eq!(summary[1].touches[0].target, PendingTarget::Record(notes[1].0));
+
+    // The person discards the second; the others sync once a flush runs with sync on.
+    a.discard_pending(&[summary[1].change_id]).unwrap();
+    assert!(a.read(|s| s.get(space, "note", notes[1].0)).unwrap().is_none());
+    a.start();
+    let left = a.flush(Duration::from_secs(10)).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(a.pending_summary().unwrap(), vec![]);
+    let b = Client::open(Config::new(schema.clone()).token("t"), transport()).unwrap();
+    b.start();
+    eventually(|| b.read(|s| s.get(space, "note", notes[2].0)).unwrap().is_some()).await;
+    assert!(b.read(|s| s.get(space, "note", notes[0].0)).unwrap().is_some());
+    assert!(b.read(|s| s.get(space, "note", notes[1].0)).unwrap().is_none(), "the discarded change never left");
+
+    // A wipe leaves nothing on the device.
+    a.wipe().unwrap();
+    assert!(!db.exists());
+    assert!(a.read(|s| s.get(space, "note", notes[0].0)).unwrap().is_none());
+    assert!(a.unsynced().unwrap().is_empty());
+
+    drop((a, b));
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// `wss://` needs a TLS crypto provider; connecting to a closed local port must fail as a network error, not a
 /// provider panic or "no process-level CryptoProvider".
 #[tokio::test]
@@ -184,4 +251,25 @@ async fn wss_has_a_crypto_provider() {
     let r = teisync::WsTransport::new("wss://127.0.0.1:9/v1/sync").connect().await;
     let msg = r.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(!msg.contains("CryptoProvider"), "{msg}");
+}
+
+/// A transport that never connects.
+struct Offline;
+
+impl Transport for Offline {
+    fn connect(&self) -> BoxFuture<'_, std::io::Result<Link>> {
+        Box::pin(async { Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "offline")) })
+    }
+}
+
+/// A store key needs a SQLite with a codec; the bundled one has none, so the open fails closed (`unsupported`)
+/// instead of writing the database in the clear, and the config's debug form never shows the key.
+#[tokio::test]
+async fn a_store_key_without_a_codec_fails_closed() {
+    let path = std::env::temp_dir().join(format!("teisync-sdk-{}.db", uuid::Uuid::new_v4()));
+    let config = Config::new(Arc::new(Schema::from_toml(SCHEMA).unwrap())).path(&path).store_key([0xc3; 32]);
+    assert!(!format!("{config:?}").to_lowercase().contains("c3c3"));
+    let err = Client::open(config, Offline).unwrap_err();
+    assert_eq!(err.kind(), teisync::ErrorKind::Unsupported, "{err}");
+    let _ = std::fs::remove_file(&path);
 }

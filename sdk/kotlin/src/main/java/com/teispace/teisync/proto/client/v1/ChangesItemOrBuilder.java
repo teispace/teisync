@@ -71,4 +71,39 @@ public interface ChangesItemOrBuilder extends
    * @return The lagged.
    */
   boolean getLagged();
+
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @return A list containing the leftSpaces.
+   */
+  java.util.List<com.google.protobuf.ByteString> getLeftSpacesList();
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @return The count of leftSpaces.
+   */
+  int getLeftSpacesCount();
+  /**
+   * <pre>
+   * Spaces the account lost access to (it left, was removed or banned, or the space was deleted), whose data this
+   * device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
+   * for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes left_spaces = 4;</code>
+   * @param index The index of the element to return.
+   * @return The leftSpaces at the given index.
+   */
+  com.google.protobuf.ByteString getLeftSpaces(int index);
 }

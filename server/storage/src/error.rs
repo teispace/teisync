@@ -14,6 +14,17 @@ pub enum StoreError {
     /// A space with this id already exists in this tenant.
     #[error("space already exists")]
     SpaceExists,
+    /// A membership wasn't as the update expected ([`SpaceUpdate::expect`](crate::SpaceUpdate::expect)): it changed
+    /// meanwhile. Nothing was written.
+    #[error("a membership changed meanwhile")]
+    MemberChanged,
+    /// A membership feed's event isn't the next of its stream: `expected` is the next one. One below it was applied
+    /// before.
+    #[error("the feed expects event {expected}")]
+    FeedOrder {
+        /// The next event's number.
+        expected: u64,
+    },
     /// The space doesn't accept writes in its current status.
     #[error("space is {0:?}")]
     NotWritable(SpaceStatus),
@@ -45,6 +56,9 @@ pub enum StoreError {
     /// Stored data couldn't be decoded.
     #[error("stored data is damaged: {0}")]
     Corrupt(String),
+    /// A limit the app's backend set was reached (design §8.3); the message starts with `limit_reached`.
+    #[error("{0}")]
+    LimitReached(String),
     /// The database failed. `kind` says whether to retry (serialisation conflicts, lost connections).
     #[error("{kind}: {source}")]
     Backend {
@@ -65,12 +79,15 @@ impl StoreError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::SpaceNotFound => ErrorKind::NotFound,
-            Self::SpaceExists | Self::DuplicateChange(_) => ErrorKind::Conflict,
+            Self::SpaceExists | Self::DuplicateChange(_) | Self::MemberChanged | Self::FeedOrder { .. } => {
+                ErrorKind::Conflict
+            }
             Self::NotWritable(_) => ErrorKind::Forbidden,
             Self::DeviceSeqGap { .. } | Self::Invalid(_) => ErrorKind::Invalid,
             Self::TooLarge(_) => ErrorKind::TooLarge,
             Self::Pruned { .. } => ErrorKind::MustResync,
             Self::Corrupt(_) => ErrorKind::Corrupt,
+            Self::LimitReached(_) => ErrorKind::Quota,
             Self::Backend { kind, .. } => *kind,
         }
     }
@@ -85,6 +102,7 @@ mod tests {
         assert_eq!(StoreError::SpaceNotFound.kind(), ErrorKind::NotFound);
         assert_eq!(StoreError::Pruned { floor: Seq(3) }.kind(), ErrorKind::MustResync);
         assert_eq!(StoreError::NotWritable(SpaceStatus::Frozen).kind(), ErrorKind::Forbidden);
+        assert_eq!(StoreError::LimitReached("limit_reached".into()).kind(), ErrorKind::Quota);
         let e = StoreError::backend(ErrorKind::Retry, "serialization failure");
         assert_eq!(e.kind(), ErrorKind::Retry);
         assert_eq!(e.to_string(), "retry: serialization failure");

@@ -15,18 +15,28 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::{Registry, Unit};
 use teisync_foundation::ErrorKind;
+use teisync_storage::StorageSize;
 
 type L1 = [(&'static str, &'static str); 1];
 type L2 = [(&'static str, &'static str); 2];
+type L3 = [(&'static str, &'static str); 3];
 type Http = [(&'static str, Cow<'static, str>); 3];
 type Route = [(&'static str, Cow<'static, str>); 1];
+type ScopeRoute = [(&'static str, Cow<'static, str>); 2];
 /// An event feed's name: the operator names feeds, a handful per deployment.
 type FeedL = [(&'static str, Cow<'static, str>); 1];
+/// A residency label: the operator names a few regions (never a tenant id).
+type ResidencyL = [(&'static str, Cow<'static, str>); 1];
 type Timings<L> = Family<L, Histogram, fn() -> Histogram>;
 
 /// Latency buckets: 0.5 ms to about 16 s.
 fn latency() -> Histogram {
     Histogram::new(exponential_buckets(0.0005, 2.0, 16))
+}
+
+/// Notification delivery buckets, from queued to taken by the platform, retries included: 50 ms to about 1.8 h.
+fn delivery() -> Histogram {
+    Histogram::new(exponential_buckets(0.05, 2.0, 18))
 }
 
 /// Every metric the server keeps.
@@ -45,8 +55,18 @@ pub struct Metrics {
     bus_publish_errors: Counter,
     storage_seconds: Timings<L1>,
     storage_errors: Family<L2, Counter>,
+    storage_retries: Family<L1, Counter>,
+    storage_retries_exhausted: Family<L1, Counter>,
+    storage_database_bytes: Gauge,
+    storage_table_rows: Family<L1, Gauge>,
+    storage_table_bytes: Family<L1, Gauge>,
     errors: Family<L1, Counter>,
     limited: Family<L2, Counter>,
+    rate_limited: Family<ScopeRoute, Counter>,
+    rate_limit_fallback: Counter,
+    plan_limited: Family<L2, Counter>,
+    api_key_auth: Family<L1, Counter>,
+    support_auth: Family<L1, Counter>,
     http_requests: Family<Http, Counter>,
     http_seconds: Timings<Route>,
     files: Family<L2, Counter>,
@@ -64,8 +84,23 @@ pub struct Metrics {
     snapshot_pages: Counter,
     snapshot_records: Counter,
     retention_pruned: Counter,
+    retention_expired: Counter,
+    retention_expired_kv: Counter,
     retention_passes: Family<L1, Counter>,
     retention_pass_seconds: Histogram,
+    notify_queued: Family<L2, Counter>,
+    notify_pushes: Family<L3, Counter>,
+    notify_given_up: Family<L2, Counter>,
+    notify_throttled: Counter,
+    notify_send_seconds: Timings<L1>,
+    notify_delivery_seconds: Timings<L1>,
+    notify_jobs_pending: Gauge,
+    notify_oldest_pending: Gauge,
+    notify_jobs_overdue: Gauge,
+    notify_scheduled_armed: Gauge,
+    notify_scheduled_overdue: Gauge,
+    notify_scheduled_fired: Family<L1, Counter>,
+    tenants: Family<ResidencyL, Gauge>,
 }
 
 static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
@@ -79,6 +114,17 @@ pub fn metrics() -> &'static Metrics {
 /// A process-unique id for a connection or a request, for log correlation (never a metric label).
 pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Storage retries count into `teisync_storage_retries_total` and `teisync_storage_retries_exhausted_total`.
+impl teisync_storage::RetryObserver for Metrics {
+    fn retried(&self, op: &'static str) {
+        self.storage_retried(op);
+    }
+
+    fn exhausted(&self, op: &'static str) {
+        self.storage_retries_exhausted(op);
+    }
 }
 
 /// Whether a result went through.
@@ -104,8 +150,18 @@ impl Metrics {
             bus_publish_errors: Counter::default(),
             storage_seconds: Family::new_with_constructor(latency),
             storage_errors: Family::default(),
+            storage_retries: Family::default(),
+            storage_retries_exhausted: Family::default(),
+            storage_database_bytes: Gauge::default(),
+            storage_table_rows: Family::default(),
+            storage_table_bytes: Family::default(),
             errors: Family::default(),
             limited: Family::default(),
+            rate_limited: Family::default(),
+            rate_limit_fallback: Counter::default(),
+            plan_limited: Family::default(),
+            api_key_auth: Family::default(),
+            support_auth: Family::default(),
             http_requests: Family::default(),
             http_seconds: Family::new_with_constructor(latency),
             files: Family::default(),
@@ -123,8 +179,23 @@ impl Metrics {
             snapshot_pages: Counter::default(),
             snapshot_records: Counter::default(),
             retention_pruned: Counter::default(),
+            retention_expired: Counter::default(),
+            retention_expired_kv: Counter::default(),
             retention_passes: Family::default(),
             retention_pass_seconds: Histogram::new(exponential_buckets(0.01, 2.0, 16)),
+            notify_queued: Family::default(),
+            notify_pushes: Family::default(),
+            notify_given_up: Family::default(),
+            notify_throttled: Counter::default(),
+            notify_send_seconds: Family::new_with_constructor(latency),
+            notify_delivery_seconds: Family::new_with_constructor(delivery),
+            notify_jobs_pending: Gauge::default(),
+            notify_oldest_pending: Gauge::default(),
+            notify_jobs_overdue: Gauge::default(),
+            notify_scheduled_armed: Gauge::default(),
+            notify_scheduled_overdue: Gauge::default(),
+            notify_scheduled_fired: Family::default(),
+            tenants: Family::default(),
         };
         let r = &mut registry;
         r.register("connections_open", "Open sync connections", m.connections_open.clone());
@@ -139,8 +210,62 @@ impl Metrics {
         r.register("bus_publish_errors", "Bus publishes that failed", m.bus_publish_errors.clone());
         r.register_with_unit("storage", "Storage call latency, by operation", Unit::Seconds, m.storage_seconds.clone());
         r.register("storage_errors", "Storage calls that failed, by operation and kind", m.storage_errors.clone());
+        r.register(
+            "storage_retries",
+            "Storage transactions run again after losing a lock conflict (deadlock, lock wait timeout, serialisation \
+             failure), by operation",
+            m.storage_retries.clone(),
+        );
+        r.register(
+            "storage_retries_exhausted",
+            "Storage transactions that lost a lock conflict on their last attempt and were answered with retry, by \
+             operation",
+            m.storage_retries_exhausted.clone(),
+        );
+        r.register_with_unit(
+            "storage_database",
+            "The database's size on disk, as last sampled",
+            Unit::Bytes,
+            m.storage_database_bytes.clone(),
+        );
+        r.register(
+            "storage_table_rows",
+            "Rows in the tables that grow with use, by table, as last sampled (estimates on Postgres and MySQL)",
+            m.storage_table_rows.clone(),
+        );
+        r.register_with_unit(
+            "storage_table",
+            "Bytes on disk of the tables that grow with use, indexes included, by table, as last sampled",
+            Unit::Bytes,
+            m.storage_table_bytes.clone(),
+        );
         r.register("errors", "Errors and refusals sent to clients, by kind", m.errors.clone());
         r.register("limited", "Requests refused by a rate limit, by operation and scope", m.limited.clone());
+        r.register(
+            "rate_limited",
+            "Requests refused by a rate limit, by scope and route (an HTTP route template or sync:<operation>)",
+            m.rate_limited.clone(),
+        );
+        r.register(
+            "rate_limit_fallback",
+            "Requests judged by this node's buckets alone because the cluster's (Valkey) didn't answer in time",
+            m.rate_limit_fallback.clone(),
+        );
+        r.register(
+            "plan_limited",
+            "Changes and spaces held back by a limit the app's backend set, by scope and limit",
+            m.plan_limited.clone(),
+        );
+        r.register(
+            "api_key_auth",
+            "Sign-ins with an API key, by result (ok, unknown, ended, wrong_secret, unavailable)",
+            m.api_key_auth.clone(),
+        );
+        r.register(
+            "support_auth",
+            "Sign-ins with support access acting for a user, by result (ok, unknown, ended, wrong_secret, unavailable)",
+            m.support_auth.clone(),
+        );
         r.register("http_requests", "HTTP requests, by route, method and status", m.http_requests.clone());
         r.register_with_unit("http_request", "HTTP request latency, by route", Unit::Seconds, m.http_seconds.clone());
         r.register("file_requests", "File API requests, by operation and outcome", m.files.clone());
@@ -174,11 +299,25 @@ impl Metrics {
             "Bootstrap snapshot pages sent to devices behind the floor",
             m.snapshot_pages.clone(),
         );
-        r.register("snapshot_records", "Records sent in bootstrap snapshot pages", m.snapshot_records.clone());
+        r.register(
+            "snapshot_records",
+            "Records and kv entries sent in bootstrap snapshot pages",
+            m.snapshot_records.clone(),
+        );
         r.register(
             "retention_pruned_changes",
             "Changes dropped from logs past the history window",
             m.retention_pruned.clone(),
+        );
+        r.register(
+            "retention_expired_records",
+            "Records expired from Trash under their collection's retention_days",
+            m.retention_expired.clone(),
+        );
+        r.register(
+            "retention_expired_kv_entries",
+            "Entries of kv collections with log = latest dropped from logs once their ttl_ms passed",
+            m.retention_expired_kv.clone(),
         );
         r.register("retention_passes", "Retention passes, by outcome", m.retention_passes.clone());
         r.register_with_unit(
@@ -187,6 +326,72 @@ impl Metrics {
             Unit::Seconds,
             m.retention_pass_seconds.clone(),
         );
+        r.register(
+            "notify_queued",
+            "Notifications queued for the notify worker, by source and class",
+            m.notify_queued.clone(),
+        );
+        r.register(
+            "notify_pushes",
+            "Push attempts (one notification to one target), by sender, class and outcome",
+            m.notify_pushes.clone(),
+        );
+        r.register(
+            "notify_given_up",
+            "Pushes still failing at a notification's last attempt, by sender and class",
+            m.notify_given_up.clone(),
+        );
+        r.register(
+            "notify_throttled",
+            "Background pushes held back by the once-per-15-minutes limit per device",
+            m.notify_throttled.clone(),
+        );
+        r.register_with_unit(
+            "notify_send",
+            "Push send latency, by sender",
+            Unit::Seconds,
+            m.notify_send_seconds.clone(),
+        );
+        r.register_with_unit(
+            "notify_delivery",
+            "Time from queued to taken by the platform, retries included, by class",
+            Unit::Seconds,
+            m.notify_delivery_seconds.clone(),
+        );
+        r.register(
+            "notify_jobs_pending",
+            "Notifications waiting for the notify worker (queued, in flight or due for a retry), as last sampled",
+            m.notify_jobs_pending.clone(),
+        );
+        r.register_with_unit(
+            "notify_oldest_pending",
+            "Age of the oldest notification waiting, as last sampled",
+            Unit::Seconds,
+            m.notify_oldest_pending.clone(),
+        );
+        r.register_with_unit(
+            "notify_jobs_overdue",
+            "How far past its due time the earliest waiting notification is, as last sampled (0 when none is late)",
+            Unit::Seconds,
+            m.notify_jobs_overdue.clone(),
+        );
+        r.register(
+            "notify_scheduled_armed",
+            "Scheduled notifications armed, as last sampled",
+            m.notify_scheduled_armed.clone(),
+        );
+        r.register_with_unit(
+            "notify_scheduled_overdue",
+            "How far past its due time the earliest scheduled notification is, as last sampled (0 when none is late)",
+            Unit::Seconds,
+            m.notify_scheduled_overdue.clone(),
+        );
+        r.register(
+            "notify_scheduled_fired",
+            "Scheduled notifications the timer loop handled, by result",
+            m.notify_scheduled_fired.clone(),
+        );
+        r.register("tenants", "Configured tenants, by residency label (`none` when unlabelled)", m.tenants.clone());
         Self { registry, ..m }
     }
 
@@ -198,17 +403,24 @@ impl Metrics {
         out
     }
 
-    /// One bootstrap snapshot page with `records` records went to a device.
+    /// One bootstrap snapshot page with `records` records and kv entries went to a device.
     pub fn snapshot_page(&self, records: usize) {
         self.snapshot_pages.inc();
         self.snapshot_records.inc_by(records as u64);
     }
 
-    /// A retention pass ended: how many changes it dropped, and whether every space was handled.
-    pub fn retention_pass(&self, pruned: u64, ok: bool, took: Duration) {
+    /// A retention pass ended: how many changes it dropped, how many records it expired from Trash, and whether
+    /// every space was handled.
+    pub fn retention_pass(&self, pruned: u64, expired: u64, ok: bool, took: Duration) {
         self.retention_pruned.inc_by(pruned);
+        self.retention_expired.inc_by(expired);
         self.retention_passes.get_or_create(&[("outcome", outcome(ok))]).inc();
         self.retention_pass_seconds.observe(took.as_secs_f64());
+    }
+
+    /// A retention pass dropped `n` lapsed entries of kv collections that keep only their latest entries.
+    pub fn retention_kv_expired(&self, n: u64) {
+        self.retention_expired_kv.inc_by(n);
     }
 
     /// A connection completed its handshake.
@@ -259,15 +471,64 @@ impl Metrics {
         }
     }
 
+    /// A storage transaction lost a lock conflict and runs again.
+    pub fn storage_retried(&self, op: &'static str) {
+        self.storage_retries.get_or_create(&[("op", op)]).inc();
+    }
+
+    /// A storage transaction lost a lock conflict on its last attempt.
+    pub fn storage_retries_exhausted(&self, op: &'static str) {
+        self.storage_retries_exhausted.get_or_create(&[("op", op)]).inc();
+    }
+
+    /// The database's size, as just sampled.
+    pub fn storage_size(&self, size: &StorageSize) {
+        let g = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        self.storage_database_bytes.set(g(size.database_bytes));
+        for t in &size.tables {
+            let l = [("table", t.table)];
+            self.storage_table_rows.get_or_create(&l).set(g(t.rows));
+            self.storage_table_bytes.get_or_create(&l).set(g(t.bytes));
+        }
+    }
+
     /// An error or refusal of this kind went to a client.
     pub fn error(&self, kind: ErrorKind) {
         self.errors.get_or_create(&[("kind", kind.code())]).inc();
     }
 
-    /// A rate limit refused an `op` request (`push`, `pull`, `subscribe`, `http`) in `scope` (`connection`,
-    /// `account`, `tenant`).
+    /// A rate limit refused an `op` request (`push`, `pull`, `subscribe`, `http`, `connect`, `admin`…) in `scope`
+    /// (`ip`, `connection`, `device`, `account`, `tenant`).
     pub fn limited(&self, op: &'static str, scope: &'static str) {
         self.limited.get_or_create(&[("op", op), ("scope", scope)]).inc();
+    }
+
+    /// A rate limit refused a request in `scope` on `route`: an HTTP route template (`/v1/devices/{device}`), never
+    /// a path, or `sync:<operation>` for the sync protocol.
+    pub fn rate_limited(&self, scope: &'static str, route: Cow<'static, str>) {
+        self.rate_limited.get_or_create(&[("scope", Cow::Borrowed(scope)), ("route", route)]).inc();
+    }
+
+    /// The cluster's rate limits (Valkey) didn't answer in time: a request was judged by this node's alone.
+    pub fn rate_limit_fallback(&self) {
+        self.rate_limit_fallback.inc();
+    }
+
+    /// A sign-in with an API key: `result` is `ok`, `unknown` (no such key), `ended` (revoked, rotated away or
+    /// expired), `wrong_secret` or `unavailable` (storage failed). Never labelled by key.
+    pub fn api_key_auth(&self, result: &'static str) {
+        self.api_key_auth.get_or_create(&[("result", result)]).inc();
+    }
+
+    /// A sign-in with support access (#191): `result` as for [`Metrics::api_key_auth`]. Never labelled by request.
+    pub fn support_auth(&self, result: &'static str) {
+        self.support_auth.get_or_create(&[("result", result)]).inc();
+    }
+
+    /// A limit the app's backend set held a change or a new space back: `scope` is `space` or `account`, `limit`
+    /// is `bytes`, `records` or `spaces`.
+    pub fn plan_limited(&self, scope: &'static str, limit: &'static str) {
+        self.plan_limited.get_or_create(&[("scope", scope), ("limit", limit)]).inc();
     }
 
     /// An HTTP request finished. `route` is the matched route template (`/v1/devices/{device}`), never a path.
@@ -298,6 +559,74 @@ impl Metrics {
         if n > 0 {
             self.file_gc.get_or_create(&[("result", what)]).inc_by(n);
         }
+    }
+}
+
+/// The notify worker's backlog, as last sampled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotifyBacklog {
+    /// Notifications waiting: queued, in flight or due for a retry.
+    pub pending: u64,
+    /// How old the oldest of them is, in seconds: retries included, so it grows while one is retried.
+    pub oldest_secs: u64,
+    /// How far past its due time the earliest of them is, in seconds (0 when none is late): a healthy worker
+    /// takes each one when it comes due.
+    pub overdue_secs: u64,
+    /// Scheduled notifications armed.
+    pub armed: u64,
+    /// How far past its due time the earliest scheduled notification is, in seconds (0 when none is late).
+    pub timer_overdue_secs: u64,
+}
+
+impl Metrics {
+    /// A notification was queued. `source` is who asked (`member`, `backend`, `scheduled`), `class` its class
+    /// (`critical`, `time_sensitive`, `normal`, `background`).
+    pub fn notify_queued(&self, source: &'static str, class: &'static str) {
+        self.notify_queued.get_or_create(&[("source", source), ("class", class)]).inc();
+    }
+
+    /// One push went to `sender` (`apns`, `fcm`, `relay`, or `none` when nothing sends to its platform) in `took`,
+    /// with `outcome` (`sent`, `retry`, `failed`, `gone`).
+    pub fn notify_push(&self, sender: &'static str, class: &'static str, outcome: &'static str, took: Duration) {
+        self.notify_pushes.get_or_create(&[("sender", sender), ("class", class), ("outcome", outcome)]).inc();
+        self.notify_send_seconds.get_or_create(&[("sender", sender)]).observe(took.as_secs_f64());
+    }
+
+    /// A notification of `class` reached a platform `after` it was queued.
+    pub fn notify_delivered(&self, class: &'static str, after: Duration) {
+        self.notify_delivery_seconds.get_or_create(&[("class", class)]).observe(after.as_secs_f64());
+    }
+
+    /// `n` pushes to `sender` were given up on: still failing at the notification's last attempt.
+    pub fn notify_given_up(&self, sender: &'static str, class: &'static str, n: u64) {
+        self.notify_given_up.get_or_create(&[("sender", sender), ("class", class)]).inc_by(n);
+    }
+
+    /// `n` background pushes were held back by the per-device limit.
+    pub fn notify_throttled(&self, n: u64) {
+        self.notify_throttled.inc_by(n);
+    }
+
+    /// The timer loop handled a scheduled notification: `sent` (queued), `dropped`, `moved` (extended or
+    /// cancelled since the lease) or `error` (it fires when its lease ends).
+    pub fn notify_scheduled_fired(&self, result: &'static str) {
+        self.notify_scheduled_fired.get_or_create(&[("result", result)]).inc();
+    }
+
+    /// How many configured tenants carry each residency label (`none` for those without one).
+    pub fn tenants(&self, residency: &str, n: u64) {
+        let l = [("residency", Cow::Owned(residency.to_owned()))];
+        self.tenants.get_or_create(&l).set(i64::try_from(n).unwrap_or(i64::MAX));
+    }
+
+    /// The notify backlog, as just sampled.
+    pub fn notify_backlog(&self, b: NotifyBacklog) {
+        let g = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        self.notify_jobs_pending.set(g(b.pending));
+        self.notify_oldest_pending.set(g(b.oldest_secs));
+        self.notify_jobs_overdue.set(g(b.overdue_secs));
+        self.notify_scheduled_armed.set(g(b.armed));
+        self.notify_scheduled_overdue.set(g(b.timer_overdue_secs));
     }
 }
 
@@ -380,7 +709,25 @@ mod tests {
         m.event_delivery("hooks", 1, false, Duration::from_millis(4));
         m.events_dead_lettered("hooks", 1);
         m.events_dropped("hooks", 5);
+        m.storage_size(&teisync_storage::storage_size(4096, [("changes".to_owned(), 7, 2048)]));
         m.event_backlog("gone", FeedBacklog::default());
+        m.notify_queued("member", "critical");
+        m.notify_push("apns", "critical", "sent", Duration::from_millis(5));
+        m.notify_push("relay", "normal", "gone", Duration::from_millis(5));
+        m.notify_delivered("critical", Duration::from_millis(80));
+        m.notify_given_up("fcm", "normal", 2);
+        m.notify_throttled(3);
+        m.notify_scheduled_fired("sent");
+        m.tenants("eu", 2);
+        m.notify_backlog(NotifyBacklog {
+            pending: 4,
+            oldest_secs: 12,
+            overdue_secs: 2,
+            armed: 6,
+            timer_overdue_secs: 1,
+        });
+        m.storage_retried("session_create");
+        m.storage_retries_exhausted("session_create");
         m.forget_feed("gone");
         let text = m.encode();
         assert!(!text.contains("feed=\"gone\""), "{text}");
@@ -391,6 +738,8 @@ mod tests {
             "teisync_requests_total{op=\"push\",outcome=\"ok\"}",
             "teisync_request_seconds_bucket{le=",
             "teisync_storage_errors_total{op=\"begin_write\",kind=\"retry\"}",
+            "teisync_storage_retries_total{op=\"session_create\"} 1",
+            "teisync_storage_retries_exhausted_total{op=\"session_create\"} 1",
             "teisync_errors_total{kind=\"quota\"}",
             "teisync_http_requests_total{route=\"/v1/devices/{device}\",method=\"DELETE\",status=\"204\"}",
             "teisync_events_pending{feed=\"hooks\"} 3",
@@ -401,6 +750,24 @@ mod tests {
             "teisync_events_dead_lettered_total{feed=\"hooks\"} 1",
             "teisync_events_dropped_total{feed=\"hooks\"} 5",
             "teisync_event_delivery_seconds_count{feed=\"hooks\"} 2",
+            "teisync_storage_database_bytes 4096",
+            "teisync_storage_table_rows{table=\"changes\"} 7",
+            "teisync_storage_table_bytes{table=\"changes\"} 2048",
+            "teisync_storage_table_rows{table=\"outbox\"} 0",
+            "teisync_notify_queued_total{source=\"member\",class=\"critical\"} 1",
+            "teisync_notify_pushes_total{sender=\"apns\",class=\"critical\",outcome=\"sent\"} 1",
+            "teisync_notify_pushes_total{sender=\"relay\",class=\"normal\",outcome=\"gone\"} 1",
+            "teisync_notify_send_seconds_count{sender=\"apns\"} 1",
+            "teisync_notify_delivery_seconds_count{class=\"critical\"} 1",
+            "teisync_notify_given_up_total{sender=\"fcm\",class=\"normal\"} 2",
+            "teisync_notify_throttled_total 3",
+            "teisync_notify_scheduled_fired_total{result=\"sent\"} 1",
+            "teisync_notify_jobs_pending 4",
+            "teisync_notify_oldest_pending_seconds 12",
+            "teisync_notify_jobs_overdue_seconds 2",
+            "teisync_notify_scheduled_armed 6",
+            "teisync_notify_scheduled_overdue_seconds 1",
+            "teisync_tenants{residency=\"eu\"} 2",
         ] {
             assert!(text.contains(line), "{line} missing from:\n{text}");
         }
