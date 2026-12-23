@@ -440,36 +440,53 @@ impl<S: SyncStore> Server<S> {
         Ok(IdentityReset { revoked, posted })
     }
 
-    /// Asks the admins of private `space` to remove `account` from its signed log (#188): the app's backend removed
-    /// or banned it in the member table, which ends delivery to it at once, but only an admin's device can sign the
-    /// `Remove` that starts a new epoch without it. Puts a `RemovalRequest` in the key log; until a new epoch starts,
-    /// members' devices seal nothing new there and the server takes no change sealed under the current epoch. An
-    /// admin's device signs the removal when it next syncs. `None` when the log doesn't name the account as a member.
-    pub async fn request_removal(
-        &self,
-        tenant: TenantId,
-        space: SpaceId,
-        account: AccountId,
-    ) -> Result<Option<KeyPosted>, CoreError> {
-        let Some(identity) = self.store.account_identity(tenant, account).await? else { return Ok(None) };
-        let identity = SignPublic(identity);
-        if self.log_of(tenant, space).await?.member(&identity).is_none() {
-            return Ok(None);
+    /// Asks the admins of private `space` to remove the accounts its signed log still names that the app's backend
+    /// removed or banned (#188): the member table ends delivery to them at once, but only an admin's device can sign
+    /// the `Remove` that starts a new epoch without them. Puts a `RemovalRequest` listing every such account (members
+    /// and invitees, under any identity they had; never admins, whom only another admin removes) in the key log; until
+    /// each is settled, members' devices seal nothing new there and the server takes no change sealed under the
+    /// current epoch. `None` when there is none.
+    pub async fn request_removal(&self, tenant: TenantId, space: SpaceId) -> Result<Option<KeyPosted>, CoreError> {
+        let log = self.log_of(tenant, space).await?;
+        let mut accounts = HashMap::new();
+        let mut waiting = Vec::new();
+        for (identity, m) in log.members().chain(log.invited()) {
+            if m.role == ROLE_ADMIN {
+                continue;
+            }
+            let Ok(account) = self.account_of(tenant, &mut accounts, identity.0).await else { continue };
+            if self
+                .store
+                .membership(tenant, space, account)
+                .await?
+                .is_some_and(|m| matches!(m.state, MemberState::Removed | MemberState::Banned))
+            {
+                waiting.push((identity, account));
+            }
         }
+        let Some(&(_, sender)) = waiting.first() else { return Ok(None) };
         let now_ms = self.clock.now_ms();
-        let request = RemovalRequest { account: identity, created_ms: now_ms }
+        let request = RemovalRequest {
+            accounts: waiting.iter().map(|(identity, _)| *identity).collect(),
+            at: log.len() as u64,
+            created_ms: now_ms,
+        };
+        let request = request
             .to_bytes()
             .map_err(|_| CoreError::Refused(ErrorKind::Invalid, "the removal request can't be stored".into()))?;
-        self.post_notice(tenant, account, space, KeyEventKind::Removal, &request, now_ms).await.map(Some)
+        if request.len() > MAX_KEY_EVENT_BYTES {
+            return Err(refused(ErrorKind::TooLarge, "too many removals at once: an admin removes them"));
+        }
+        self.post_notice(tenant, sender, space, KeyEventKind::Removal, &request, now_ms).await.map(Some)
     }
 
-    /// Whether `space`'s newest removal request names an account its signed log still has: then a new epoch is due,
-    /// and the current one's key is the removed account's too.
+    /// Whether `space`'s newest removal request lists an account its signed log hasn't settled: then a new epoch is
+    /// due, and the current one's key is that account's too.
     pub(crate) async fn removal_due(&self, tenant: TenantId, space: SpaceId, log: &Log) -> Result<bool, CoreError> {
         let Some(ev) = self.store.key_event_last(tenant, space, KeyEventKind::Removal, None).await? else {
             return Ok(false);
         };
-        Ok(RemovalRequest::from_bytes(&ev.payload).is_some_and(|r| log.member(&r.account).is_some()))
+        Ok(RemovalRequest::from_bytes(&ev.payload).is_some_and(|r| !r.waiting(log).is_empty()))
     }
 
     /// Appends a server-written notice (`kind`) from `account` to `space`'s key log for every active member.

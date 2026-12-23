@@ -123,9 +123,8 @@ struct State {
     claim_ids: Vec<(SpaceId, Vec<u8>)>,
     /// Checked notices of members that started fresh ([`ResetNotice`]), in the order they arrived.
     resets: Vec<(SpaceId, Vec<u8>)>,
-    /// The backend's requests to remove an account a space's log names ([`RemovalRequest`]): the log's length when
-    /// each came (8 bytes, big-endian), then the request. One is pending while the log names the account as a member
-    /// and no entry since names it.
+    /// The newest request of each space to remove accounts the app's backend removed ([`RemovalRequest`]): it lists
+    /// every account still waiting, and one is settled once an entry of the log from the request on names it.
     removals: Vec<(SpaceId, Vec<u8>)>,
     /// The account's earlier root keys, oldest first (it moved to a new identity): wraps made to them before a
     /// space heard of the move still open here.
@@ -231,8 +230,6 @@ const MAX_CLAIM_IDS: usize = 4096;
 const MAX_CLAIMS: usize = 256;
 /// The most fresh-start notices kept.
 const MAX_RESETS: usize = 256;
-/// The most removal requests kept pending.
-const MAX_REMOVALS: usize = 256;
 
 fn parked_bytes(parked: &[(SpaceId, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1311,7 +1308,8 @@ impl StoreKeyring {
     /// had, so it can still read what was written before, but nothing after.
     pub fn remove_events(&self, space: SpaceId, member: SignPublic) -> Result<Vec<Vec<u8>>, KeysError> {
         let mut log = self.admin_log(space)?;
-        if log.member(&member).is_none() {
+        // A member, or an invitation taken back (an invitee may hold the current key already).
+        if log.member(&member).is_none() && log.invitation(&member).is_none() {
             return Err(KeysError::Membership("not a member"));
         }
         let remove = log.sign(&self.account, Action::Remove { account: member })?;
@@ -1407,7 +1405,7 @@ impl StoreKeyring {
         // removed or left since: a new device reads a used claim on its way through the log). A former member who
         // claims a new code comes back.
         let since = since.and_then(|at| log.entries().get(at..)).unwrap_or_default();
-        (log.member(&who).is_none() && log.invitation(&who).is_none() && !since.iter().any(|e| names(e, &who)))
+        (log.member(&who).is_none() && log.invitation(&who).is_none() && !since.iter().any(|e| e.names(&who)))
             .then_some((offer, card))
     }
 
@@ -1416,14 +1414,11 @@ impl StoreKeyring {
     pub fn removal_requests(&self) -> Vec<(SpaceId, SignPublic)> {
         let pending: Vec<(SpaceId, SignPublic)> = self
             .read(|s| {
-                Some(
-                    s.removals
-                        .iter()
-                        .filter_map(|(sp, kept)| Some((*sp, pending_removal(s.logs.get(sp)?, kept)?)))
-                        .collect(),
-                )
+                s.removals
+                    .iter()
+                    .flat_map(|(sp, _)| waiting_removals(s, *sp).into_iter().map(|who| (*sp, who)))
+                    .collect()
             })
-            .flatten()
             .unwrap_or_default();
         pending.into_iter().filter(|(space, _)| self.admin_log(*space).is_ok()).collect()
     }
@@ -1847,43 +1842,15 @@ fn moved_from(log: &Log, who: SignPublic) -> Vec<SignPublic> {
     line
 }
 
-/// Whether `e` names `who`: as its author, or as the account its action is about.
-fn names(e: &Entry, who: &SignPublic) -> bool {
-    e.author() == *who
-        || match e.action() {
-            Action::Add { account, .. }
-            | Action::Invite { account, .. }
-            | Action::Remove { account }
-            | Action::SetRole { account, .. }
-            | Action::BindPq { account, .. } => account == who,
-            _ => false,
-        }
-}
-
-/// The account a kept removal request (`removals`) names, while it is pending in `log`: the log names it as a member,
-/// and no entry since the request came names it (an admin acted on it, or on the account, since).
-fn pending_removal(log: &Log, kept: &[u8]) -> Option<SignPublic> {
-    let (at, request) = kept.split_first_chunk::<8>()?;
-    let at = usize::try_from(u64::from_be_bytes(*at)).ok()?;
-    let r = RemovalRequest::from_bytes(request)?;
-    let since = log.entries().get(at..).unwrap_or_default();
-    (log.member(&r.account).is_some() && !since.iter().any(|e| names(e, &r.account))).then_some(r.account)
-}
-
-/// Whether `space` has a removal request pending: its current key is the removed account's too.
-fn removal_due(s: &State, space: SpaceId) -> bool {
-    s.logs
-        .get(&space)
-        .is_some_and(|log| s.removals.iter().any(|(sp, kept)| *sp == space && pending_removal(log, kept).is_some()))
-}
-
-/// The kept removal requests still pending, in any space.
-fn live_removals(s: &State) -> Vec<(SpaceId, Vec<u8>)> {
+/// The accounts the newest removal request of `space` lists that its log hasn't settled.
+fn waiting_removals(s: &State, space: SpaceId) -> Vec<SignPublic> {
+    let Some(log) = s.logs.get(&space) else { return Vec::new() };
     s.removals
         .iter()
-        .filter(|(sp, kept)| s.logs.get(sp).is_some_and(|log| pending_removal(log, kept).is_some()))
-        .cloned()
-        .collect()
+        .find(|(sp, _)| *sp == space)
+        .and_then(|(_, b)| RemovalRequest::from_bytes(b))
+        .map(|r| r.waiting(log))
+        .unwrap_or_default()
 }
 
 /// A kept claim (`claims`): the log's length when it came, and the claim. A claim kept before positions were (it
@@ -1917,7 +1884,7 @@ impl Keyring for StoreKeyring {
             }
             // The backend removed an account the log still names: an admin's device removes it, and writes wait for
             // the epoch that starts then (#188).
-            if removal_due(s, space) {
+            if !waiting_removals(s, space).is_empty() {
                 return None;
             }
             // The space hasn't heard this account moved to a new root key: the old one holds the current key.
@@ -2053,18 +2020,11 @@ impl Keyring for StoreKeyring {
             self.read(|s| Self::checked_reset(s, space, &n, payload))
                 .unwrap_or(false)
                 .then(|| Applied::Reset(payload.to_vec()))
-        } else if let Some(r) = RemovalRequest::from_bytes(payload) {
-            // The backend removed an account the log names, as the server reports it: nothing new is sealed here until
-            // a new epoch starts without it, which an admin's device starts by removing it (#188).
-            self.read(|s| {
-                let log = s.logs.get(&space)?;
-                let kept = [&(log.len() as u64).to_be_bytes()[..], payload].concat();
-                let fresh = !s.removals.iter().any(|(sp, k)| {
-                    *sp == space && s.logs.get(sp).and_then(|l| pending_removal(l, k)) == Some(r.account)
-                });
-                (fresh && pending_removal(log, &kept).is_some()).then_some(Applied::Removal(kept))
-            })
-            .flatten()
+        } else if RemovalRequest::from_bytes(payload).is_some() {
+            // The backend removed accounts the log names, as the server reports it: nothing new is sealed here until a
+            // new epoch starts without them, which an admin's device starts by removing them (#188). The newest request
+            // of a space lists every account still waiting: it replaces the one before.
+            self.read(|s| s.logs.contains_key(&space)).unwrap_or(false).then(|| Applied::Removal(payload.to_vec()))
         } else if let Some(claim) = InviteClaim::from_bytes(payload) {
             // An invite code's claim, put in the log by the server: an admin device checks it and acts on it, once.
             // Every device remembers the ids it saw, so the same invite's claim put in the log again is dropped (#188).
@@ -2112,10 +2072,9 @@ impl Keyring for StoreKeyring {
                 store.set_keyring_secret(RESETS, &parked_bytes(&resets))?;
             }
             Some(Applied::Removal(b)) => {
-                // Those no longer pending go as a new one comes.
-                let mut removals = self.read(live_removals).unwrap_or_default();
+                let mut removals = self.read(|s| s.removals.clone()).unwrap_or_default();
+                removals.retain(|(sp, _)| *sp != space);
                 removals.push((space, b.clone()));
-                removals.drain(..removals.len().saturating_sub(MAX_REMOVALS));
                 store.set_keyring_secret(REMOVALS, &parked_bytes(&removals))?;
             }
             Some(Applied::Parked(p)) => {
@@ -2175,10 +2134,8 @@ impl Keyring for StoreKeyring {
                 Some(Applied::Claim(b)) => s.claims.push((space, b)),
                 Some(Applied::Reset(b)) => s.resets.push((space, b)),
                 Some(Applied::Removal(b)) => {
-                    s.removals = live_removals(s);
+                    s.removals.retain(|(sp, _)| *sp != space);
                     s.removals.push((space, b));
-                    let over = s.removals.len().saturating_sub(MAX_REMOVALS);
-                    s.removals.drain(..over);
                 }
                 Some(Applied::Policy(p)) => s.policies.entry(space).or_default().take(&p),
                 // Kept above.
@@ -2893,9 +2850,12 @@ mod tests {
         catch_up(&bob, &mut sb, space, &log);
         assert_eq!(bob.current(space).unwrap().epoch, 0);
 
-        // A request about someone the log doesn't name changes nothing.
+        let at = |k: &StoreKeyring| k.log(space).unwrap().len() as u64;
+        // A request about someone the log doesn't name, or about an admin (only another admin removes one), changes
+        // nothing.
         let stranger = AccountKeys::generate().unwrap().identity_public();
-        let odd = RemovalRequest { account: stranger, created_ms: 1 }.to_bytes().unwrap();
+        let admin = alice.account().identity_public();
+        let odd = RemovalRequest { accounts: vec![stranger, admin], at: at(&alice), created_ms: 1 }.to_bytes().unwrap();
         log.push(odd);
         catch_up(&bob, &mut sb, space, &log);
         catch_up(&alice, &mut sa, space, &log);
@@ -2903,7 +2863,9 @@ mod tests {
         assert_eq!(alice.removal_requests(), Vec::new());
 
         // The backend removed Carol: the server puts its request in the log. Nobody seals with epoch 0 any more.
-        let request = RemovalRequest { account: carol_keys.identity_public(), created_ms: 2 }.to_bytes().unwrap();
+        let request = RemovalRequest { accounts: vec![carol_keys.identity_public()], at: at(&alice), created_ms: 2 }
+            .to_bytes()
+            .unwrap();
         log.push(request.clone());
         catch_up(&bob, &mut sb, space, &log);
         catch_up(&alice, &mut sa, space, &log);
@@ -2924,10 +2886,18 @@ mod tests {
         assert_eq!(alice.removal_requests(), Vec::new(), "done");
 
         // The same request put in the log again asks for nothing: Carol is out.
-        log.push(request);
+        log.push(request.clone());
         catch_up(&bob, &mut sb, space, &log);
         catch_up(&alice, &mut sa, space, &log);
         assert_eq!(bob.current(space).unwrap().epoch, 1);
+        assert_eq!(alice.removal_requests(), Vec::new());
+
+        // Alice adds Carol back: the old request, put in the log again, is settled by the entries since it was made.
+        log.extend(alice.add_events(space, &carol.card().unwrap(), 2).unwrap());
+        log.push(request);
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+        assert!(bob.current(space).is_some(), "writes go on");
         assert_eq!(alice.removal_requests(), Vec::new());
     }
 
