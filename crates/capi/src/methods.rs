@@ -685,11 +685,27 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         Method::CreateShare => {
             let r: pb::CreateShareRequest = decode(req)?;
             let content = teisync::ShareContent { content_type: r.content_type, title: r.title, body: r.body };
+            let files = r
+                .files
+                .into_iter()
+                .map(|f| {
+                    let teisync::Value::Blob(file) = convert::value(f.value)? else {
+                        return Err(invalid("a share link's file is a `blob` field's value"));
+                    };
+                    Ok(teisync::ShareFile {
+                        file,
+                        field: Some(f.field).filter(|s| !s.is_empty()),
+                        name: Some(f.name).filter(|s| !s.is_empty()),
+                        variants: f.variants,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let options = teisync::ShareOptions {
                 ttl: std::time::Duration::from_millis(r.ttl_ms),
                 max_opens: Some(r.max_opens).filter(|&n| n > 0),
                 pin: Some(r.pin).filter(|p| !p.is_empty()),
                 live: Some(r.live_channel).filter(|c| !c.is_empty()),
+                files,
             };
             let made = client.create_share(convert::space(&r.space)?, &content, &options).await.map_err(sdk)?;
             pb::CreateShareReply { url: made.url.clone(), id: made.id.to_vec(), expires_ms: made.expires_ms }

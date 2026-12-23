@@ -113,7 +113,7 @@ fn content() -> ShareContent {
 }
 
 fn options(max_opens: Option<u32>, live: Option<&str>) -> ShareOptions {
-    ShareOptions { ttl: Duration::from_secs(3600), max_opens, pin: None, live: live.map(str::to_owned) }
+    ShareOptions { ttl: Duration::from_secs(3600), max_opens, pin: None, live: live.map(str::to_owned), files: vec![] }
 }
 
 /// Waits for the stream's end, skipping messages; its reason.

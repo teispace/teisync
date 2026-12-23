@@ -622,30 +622,7 @@ impl Files {
                 .map_err(|e| Fail::Retry(e.to_string()))?;
             for (o, out) in group.iter().zip(out.objects) {
                 let Some(a) = out.action else { continue };
-                // Streamed from the staged file with its length (object stores refuse chunked uploads), so a
-                // large direct file never sits in memory.
-                let file = tokio::fs::File::open(Path::new(&u.new.staged).join(staged_name(o)))
-                    .await
-                    .map_err(|e| Fail::Never(format!("staged file: {e}")))?;
-                let bytes = tokio_util::io::ReaderStream::new(file);
-                let method =
-                    reqwest::Method::from_bytes(a.method.as_bytes()).map_err(|e| Fail::Never(e.to_string()))?;
-                let mut req = if method == reqwest::Method::POST {
-                    // An S3 POST policy: the form's fields, then the bytes as its last part.
-                    let form = Form::new(&a.fields, o.size);
-                    self.http
-                        .post(&a.url)
-                        .header(reqwest::header::CONTENT_TYPE, form.content_type())
-                        .header(reqwest::header::CONTENT_LENGTH, form.len())
-                        .body(reqwest::Body::wrap_stream(form.body(bytes)))
-                } else {
-                    let req = self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, o.size);
-                    req.body(reqwest::Body::wrap_stream(bytes))
-                };
-                for (k, v) in &a.headers {
-                    req = req.header(k, v);
-                }
-                check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await?;
+                self.put(&a, &Path::new(&u.new.staged).join(staged_name(o)), o.size).await?;
             }
         }
         let objects = serde_json::to_value(&u.new.objects).map_err(|e| Fail::Never(e.to_string()))?;
@@ -656,6 +633,89 @@ impl Files {
             Err(Fail::Never(why)) if why.starts_with("409") => Err(Fail::Retry(why)),
             r => r.map(|_| ()),
         }
+    }
+
+    /// Uploads the object at `path` (`size` bytes) as presigned by `a`, streamed with its length (object stores
+    /// refuse chunked uploads), so a large file never sits in memory.
+    async fn put(&self, a: &Presigned, path: &Path, size: u64) -> Result<(), Fail> {
+        let file = tokio::fs::File::open(path).await.map_err(|e| Fail::Never(format!("staged file: {e}")))?;
+        let bytes = tokio_util::io::ReaderStream::new(file);
+        let method = reqwest::Method::from_bytes(a.method.as_bytes()).map_err(|e| Fail::Never(e.to_string()))?;
+        let mut req = if method == reqwest::Method::POST {
+            // An S3 POST policy: the form's fields, then the bytes as its last part.
+            let form = Form::new(&a.fields, size);
+            self.http
+                .post(&a.url)
+                .header(reqwest::header::CONTENT_TYPE, form.content_type())
+                .header(reqwest::header::CONTENT_LENGTH, form.len())
+                .body(reqwest::Body::wrap_stream(form.body(bytes)))
+        } else {
+            let req = self.http.request(method, &a.url).header(reqwest::header::CONTENT_LENGTH, size);
+            req.body(reqwest::Body::wrap_stream(bytes))
+        };
+        for (k, v) in &a.headers {
+            req = req.header(k, v);
+        }
+        check(req.send().await.map_err(|e| Fail::Retry(e.to_string()))?).await.map(drop)
+    }
+
+    /// A directory of its own for the copies one share link is being made with (gone once it is made).
+    #[cfg(feature = "share")]
+    pub(crate) fn link_dir(&self) -> Result<PathBuf, Error> {
+        let dir = self.dir.join("up").join(format!("link-{}", hex(&rand_id())));
+        std::fs::create_dir_all(&dir).map_err(invalid)?;
+        Ok(dir)
+    }
+
+    /// Uploads a share link's file copy at `path` (`size` bytes) to `space`, then commits it for link `link`
+    /// (`POST /v1/files/commit` with `share`): one direct object, checked against `field`'s upload policy, with
+    /// `media_type` sent only when that policy needs it.
+    #[cfg(feature = "share")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upload_link_copy(
+        &self,
+        space: SpaceId,
+        link: [u8; 16],
+        blob: [u8; 16],
+        path: &Path,
+        size: u64,
+        field: Option<&str>,
+        media_type: &str,
+    ) -> Result<(), Error> {
+        let typed = match field.and_then(|f| f.split_once('.')) {
+            Some(f) => !self.field_policy(Some(f))?.1.types.is_empty(),
+            None => false,
+        };
+        let policy = |mut v: serde_json::Value| {
+            if let Some(f) = field {
+                v["field"] = f.into();
+            }
+            if typed && teisync_schema::files::valid_media_type(media_type) {
+                v["media_type"] = media_type.into();
+            }
+            v
+        };
+        let token = self.token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let o = FileObject { kind: "d".into(), name: String::new(), size };
+        let (space, blob) = (space.to_string(), hex(&blob));
+        let batch = serde_json::json!({
+            "operation": "upload", "space": space, "blob": blob, "objects": [&o], "forms": true,
+        });
+        let post = |path: &str, body: serde_json::Value| {
+            self.http.post(format!("{}{path}", self.url)).bearer_auth(&token).json(&body).send()
+        };
+        let out = crate::http::json(post("/v1/files/batch", policy(batch)).await).await?;
+        let action = out.pointer("/objects/0/action").filter(|a| !a.is_null()).cloned();
+        if let Some(a) = action {
+            let a: Presigned = serde_json::from_value(a).map_err(invalid)?;
+            self.put(&a, path, size).await.map_err(|(Fail::Retry(why) | Fail::Never(why))| {
+                Error::Network(format!("couldn't upload a share link's file: {why}"))
+            })?;
+        }
+        let commit = serde_json::json!({
+            "space": space, "blob": blob, "size": size, "objects": [&o], "share": hex(&link),
+        });
+        crate::http::json(post("/v1/files/commit", policy(commit)).await).await.map(drop)
     }
 
     /// Downloads objects (in order) through one batch.

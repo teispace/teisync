@@ -63,6 +63,8 @@ mod scheduled;
 #[cfg(feature = "share")]
 mod share;
 #[cfg(feature = "share")]
+mod share_files;
+#[cfg(feature = "share")]
 mod share_live;
 mod signout;
 #[cfg(feature = "http")]
@@ -94,7 +96,9 @@ pub use push::{
 #[cfg(feature = "http")]
 pub use scheduled::{FireWhen, MAX_SCHEDULED_NAME, Notice, NotifyClass, NotifyTo, Scheduled};
 #[cfg(feature = "share")]
-pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_share};
+pub use share::{CreatedShare, ShareContent, ShareFile, ShareLinkInfo, ShareOptions, read_share};
+#[cfg(feature = "share")]
+pub use share_files::{SharedFile, read_share_files};
 #[cfg(feature = "share")]
 pub use share_live::{LiveEvent, LiveFollow, LiveMessage, LiveShare, follow_share};
 pub use signout::Unsynced;
@@ -102,8 +106,8 @@ pub use signout::Unsynced;
 pub use support::{SupportRequest, SupportStatus};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
-    AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
-    SpaceId, SpaceMode, SpaceStatus, SystemClock, TenantId, Value,
+    AccountId, BlobRefBytes, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError,
+    SpaceGrant, SpaceId, SpaceMode, SpaceStatus, SystemClock, TenantId, Value,
 };
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
@@ -1489,6 +1493,11 @@ impl Client {
     /// a browser without an account, within `options` (expiry, opens, PIN); the server never sees the secret or the
     /// content. Hand out a PIN apart from the link. Needs [`Config::server`] and [`Config::account`], and the
     /// network.
+    ///
+    /// With [`ShareOptions::files`], each file (and the variants it names) is copied for the link, sealed under a key
+    /// only the link's URL gives, and uploaded once the link is made; if an upload fails, the link is revoked and
+    /// the error returned. Needs [`Config::files`] then. The copies count for the account's and the space's file
+    /// quotas until the link lapses or is revoked.
     #[cfg(feature = "share")]
     pub async fn create_share(
         &self,
@@ -1498,7 +1507,31 @@ impl Client {
     ) -> Result<CreatedShare, Error> {
         let k = self.keys()?;
         let (http, url, token) = k.http_parts();
-        let (made, secret) = share::create(&http, &url, &token, space, content, options, k.now_ms()).await?;
+        share::check(options)?;
+        let secret = teisync_crypto::share::ShareSecret::generate().map_err(|e| Error::Keys(e.into()))?;
+        #[cfg(feature = "files")]
+        let copies = if options.files.is_empty() {
+            None
+        } else {
+            Some(share_files::prepare(self.files()?, &secret, &options.files).await?)
+        };
+        #[cfg(not(feature = "files"))]
+        if !options.files.is_empty() {
+            return Err(Error::NotConfigured("files in a share link need the files feature"));
+        }
+        #[cfg(feature = "files")]
+        let list = copies.as_ref().map_or(&[][..], |c| &c.list[..]);
+        #[cfg(not(feature = "files"))]
+        let list = &[][..];
+        let made = share::create(&http, &url, &token, space, content, options, k.now_ms(), &secret, list).await?;
+        #[cfg(feature = "files")]
+        if let Some(c) = &copies
+            && let Err(e) = share_files::upload(self.files()?, space, made.id, c).await
+        {
+            // Holders would find files missing: take the link back (its copies' holds go with it).
+            let _ = share::revoke(&http, &url, &token, space, made.id).await;
+            return Err(e);
+        }
         if let Some(channel) = &options.live {
             let share = LiveShare {
                 id: made.id,

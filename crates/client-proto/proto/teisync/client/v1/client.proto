@@ -2472,6 +2472,23 @@ message CreateShareRequest {
   // An ephemeral channel of the space the link's holders also follow live while it lasts (empty: none); this device
   // then seals a copy of each message it sends there for them.
   string live_channel = 8;
+  // Files the link shows too (a photo, papers; 100 copies at most, variants included). Each is copied for the link,
+  // sealed under a key only the link's URL gives, and uploaded with it; if an upload fails, the link is revoked.
+  // Needs the files API. The copies count for the account's and the space's file quotas until the link goes.
+  repeated ShareFile files = 9;
+}
+
+// A file a share link shows: the device copies it for the link. The file's own key never leaves the device.
+message ShareFile {
+  // The file: a `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+  // The blob field it is held in (`collection.field`), whose upload policy checks the copy (empty: the loosest).
+  string field = 2;
+  // The name the reader offers it under (empty: the file's own name).
+  string name = 3;
+  // Variants of the file to copy too when it has them (`thumb`); the reader shows the first image among them in
+  // the file's place until the file itself is asked for.
+  repeated string variants = 4;
 }
 
 // A share link just made.

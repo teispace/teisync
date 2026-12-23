@@ -701,6 +701,13 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
         return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
     }
+    let link = match body.share.as_deref().map(|l| copy_for(f, &p, space, l, *blob.as_bytes(), &body.objects)) {
+        Some(check) => match check.await {
+            Ok(l) => Some(l),
+            Err(r) => return r,
+        },
+        None => None,
+    };
     let policy = match f.upload_policy(body.field.as_deref(), body.media_type.as_deref()) {
         Ok(p) => p,
         Err(r) => return r,
@@ -741,8 +748,13 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     let id = *blob.as_bytes();
     let now = f.clock.now_ms() as i64;
     let expires = policy.retain_ms.map(|r| now.saturating_add(i64::try_from(r).unwrap_or(i64::MAX)));
-    if let Some(link) = body.share.as_deref() {
-        return commit_copy(f, &p, space, link, id, &body, now, expires).await;
+    if let Some(link) = link {
+        return match f.store.share_file_attach(p.tenant, space, link, id, body.size, p.account, now, expires).await {
+            Ok(ShareFileAttach::Attached) => StatusCode::NO_CONTENT.into_response(),
+            Ok(ShareFileAttach::NoLink) => fail(StatusCode::NOT_FOUND, "no such share link in this space"),
+            Ok(_) => fail(StatusCode::CONFLICT, "that file id is held already"),
+            Err(e) => unavailable(e),
+        };
     }
     let events = match f.file_events(FileEvent::Added, p.tenant, space, actor(&p), &id, body.size).await {
         Ok(e) => e,
@@ -754,43 +766,32 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     }
 }
 
-/// Commits a share link's file copy (#173): the space holds it for link `link` alone. Only the space's admins (who
-/// handle its links) commit one; the link must stand in that space, hold fewer than [`MAX_SHARE_FILES`] copies, and
-/// the copy's id must be held nowhere else. Copies raise no file events: they aren't the app's files.
-#[allow(clippy::too_many_arguments)]
-async fn commit_copy<S: SyncStore, A: Authenticator, BS: BlobStore>(
+/// Checks a commit of a share link's file copy (#173) before anything else: `link` is an id, the copy one direct
+/// object, the caller an admin of the space (who handle its links), and the link holds fewer than
+/// [`MAX_SHARE_FILES`] copies. The link's id. Copies raise no file events: they aren't the app's files.
+async fn copy_for<S: SyncStore, A: Authenticator, BS: BlobStore>(
     f: &Files<S, A, BS>,
     p: &Principal,
     space: SpaceId,
     link: &str,
     blob: [u8; 16],
-    body: &CommitIn,
-    now: i64,
-    retained: Option<i64>,
-) -> Response {
-    let Some(link) = unhex::<16>(link) else { return fail(StatusCode::BAD_REQUEST, "share must be 16 bytes of hex") };
-    if !matches!(&body.objects[..], [o] if o.kind == "d") {
-        return fail(StatusCode::BAD_REQUEST, "a share link's file copy is one direct object");
+    objects: &[ObjectIn],
+) -> Result<[u8; 16], Response> {
+    let link = unhex::<16>(link).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "share must be 16 bytes of hex"))?;
+    if !matches!(objects, [o] if o.kind == "d") {
+        return Err(fail(StatusCode::BAD_REQUEST, "a share link's file copy is one direct object"));
     }
     match f.store.membership(p.tenant, space, p.account).await {
         Ok(Some(m)) if m.state == MemberState::Active && m.role == ROLE_ADMIN => {}
-        Ok(_) => return fail(StatusCode::FORBIDDEN, "only the space's admins add files to its share links"),
-        Err(e) => return unavailable(e),
+        Ok(_) => return Err(fail(StatusCode::FORBIDDEN, "only the space's admins add files to its share links")),
+        Err(e) => return Err(unavailable(e)),
     }
-    match f.store.share_files(p.tenant, link).await {
-        Ok(held) if held.len() >= MAX_SHARE_FILES && !held.iter().any(|(b, _)| *b == blob) => {
-            let why = format!("a share link holds at most {MAX_SHARE_FILES} files");
-            return fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, &why);
-        }
-        Ok(_) => {}
-        Err(e) => return unavailable(e),
+    let held = f.store.share_files(p.tenant, link).await.map_err(unavailable)?;
+    if held.len() >= MAX_SHARE_FILES && !held.iter().any(|(b, _)| *b == blob) {
+        let why = format!("a share link holds at most {MAX_SHARE_FILES} files");
+        return Err(fail_kind(StatusCode::FORBIDDEN, ErrorKind::Quota, &why));
     }
-    match f.store.share_file_attach(p.tenant, space, link, blob, body.size, p.account, now, retained).await {
-        Ok(ShareFileAttach::Attached) => StatusCode::NO_CONTENT.into_response(),
-        Ok(ShareFileAttach::NoLink) => fail(StatusCode::NOT_FOUND, "no such share link in this space"),
-        Ok(_) => fail(StatusCode::CONFLICT, "that file id is held already"),
-        Err(e) => unavailable(e),
-    }
+    Ok(link)
 }
 
 /// Releases a file from a space.
