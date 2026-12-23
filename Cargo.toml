@@ -2,7 +2,7 @@
 # Pure crates hold the engine; adapters (databases, auth, storage, transports) sit behind traits and features.
 [workspace]
 resolver = "3"
-members = ["crates/*", "server/*"]
+members = ["crates/*", "server/*", "examples/quickstart"]
 
 [workspace.package]
 version = "0.1.0"
