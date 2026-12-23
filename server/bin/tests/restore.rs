@@ -196,6 +196,22 @@ fn ledger(dir: &Path) -> String {
     out
 }
 
+/// Waits until the ledger's feed holds no event still to write: the server stops then with no lease held, whose
+/// end the next start would wait out before it writes that space's later events.
+async fn ledger_drained(addr: &str) {
+    for _ in 0..600 {
+        let (status, body) = http(addr, "GET", "/v1/admin/events/feeds", ADMIN, "").await;
+        assert_eq!(status, 200, "{body}");
+        let feeds: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let ledger = feeds["feeds"].as_array().unwrap().iter().find(|f| f["name"] == "teisync.ledger").cloned();
+        if ledger.is_some_and(|f| f["pending"] == 0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the ledger drained");
+}
+
 /// The deletion ledger (#184 part 2): what the app's backend deleted or removed after the backup, which no device
 /// pushes again, comes back as deleted after a restore: a record, a member, an erased account and its own space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -241,6 +257,7 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
 
     // The backup.
     let backup = dir.join("backup.db");
+    ledger_drained(&server.addr).await;
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
     copy_db(&dir.join("data.db"), &backup);
     server.restart(&common::Options::default()).await;
@@ -259,12 +276,8 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
         let l = ledger(&dir);
         kinds.iter().all(|k| l.contains(k)) && l.contains(&doomed.to_string())
     };
-    let mut tries = 0;
-    while !written() {
-        tries += 1;
-        assert!(tries < 600, "the ledger has them within a minute: {}", ledger(&dir));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    ledger_drained(&server.addr).await;
+    assert!(written(), "the ledger has them: {}", ledger(&dir));
 
     // The restore: the backup put back with a new epoch. Everything above is back in the database until the
     // server applies the ledger again at start.

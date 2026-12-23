@@ -48,8 +48,9 @@ const PREFIX: &str = "ledger";
 /// The most events one object holds.
 const BATCH: u32 = 500;
 
-/// How long a lease holds the events a worker is writing.
-const LEASE_MS: i64 = 60_000;
+/// How long a lease holds the events a worker is writing: a node stopped while it held one leaves that space's later
+/// events waiting this long.
+const LEASE_MS: i64 = 15_000;
 
 /// The kinds the ledger keeps.
 const KINDS: [&str; 5] = ["record.deleted", "member.changed", "space.deleted", "device.revoked", "account.erased"];
