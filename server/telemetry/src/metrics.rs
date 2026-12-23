@@ -51,6 +51,7 @@ pub struct Metrics {
     requests: Family<L2, Counter>,
     request_seconds: Timings<L1>,
     push_changes: Family<L1, Counter>,
+    push_group: Histogram,
     bus_lagged: Family<L1, Counter>,
     bus_publish_errors: Counter,
     storage_seconds: Timings<L1>,
@@ -146,6 +147,7 @@ impl Metrics {
             requests: Family::default(),
             request_seconds: Family::new_with_constructor(latency),
             push_changes: Family::default(),
+            push_group: Histogram::new(exponential_buckets(1.0, 2.0, 11)),
             bus_lagged: Family::default(),
             bus_publish_errors: Counter::default(),
             storage_seconds: Family::new_with_constructor(latency),
@@ -206,6 +208,11 @@ impl Metrics {
         r.register("requests", "Sync requests, by operation and outcome", m.requests.clone());
         r.register_with_unit("request", "Sync request latency, by operation", Unit::Seconds, m.request_seconds.clone());
         r.register("push_changes", "Pushed changes, by outcome", m.push_changes.clone());
+        r.register(
+            "push_group",
+            "Pushes that shared each push's commit (1: alone; design §4.5, group commit)",
+            m.push_group.clone(),
+        );
         r.register("bus_lagged", "Bus deliveries lost to lag, by topic kind", m.bus_lagged.clone());
         r.register("bus_publish_errors", "Bus publishes that failed", m.bus_publish_errors.clone());
         r.register_with_unit("storage", "Storage call latency, by operation", Unit::Seconds, m.storage_seconds.clone());
@@ -451,6 +458,11 @@ impl Metrics {
     /// One pushed change's outcome (`accepted`, `rewritten`, `duplicate`, `rejected`, `later`).
     pub fn push_change(&self, outcome: &'static str) {
         self.push_changes.get_or_create(&[("outcome", outcome)]).inc();
+    }
+
+    /// A push committed together with `pushes - 1` others (group commit).
+    pub fn push_group(&self, pushes: usize) {
+        self.push_group.observe(f64::from(u32::try_from(pushes).unwrap_or(u32::MAX)));
     }
 
     /// A subscriber lost bus events on a topic of this kind (`space`, `account`, `window`).

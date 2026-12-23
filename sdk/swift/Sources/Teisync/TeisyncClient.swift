@@ -694,6 +694,22 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.id
     }
 
+    /// Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most `limit`
+    /// records (1 to 1000), the first page with an empty `cursor`, the next with the
+    /// `nextCursor` of the page before's window. Each page is a subscription of its own, kept on this device and
+    /// read with `window(_:)`, offline too; unsubscribe from the pages the app no longer shows.
+    public func subscribePage(
+        stream: String, params: [String: Value] = [:], limit: UInt32, cursor: Data = Data()
+    ) async throws -> UInt64 {
+        var req = Teisync_Client_V1_SubscribeRequest()
+        req.stream = stream
+        req.params = params
+        req.limit = limit
+        req.cursor = cursor
+        let reply: Teisync_Client_V1_SubscribeReply = try await call(.subscribe, req)
+        return reply.id
+    }
+
     /// Asks the server for a subscription's window again (pull to refresh).
     public func refresh(_ subscription: UInt64) async throws {
         var req = Teisync_Client_V1_RefreshRequest()

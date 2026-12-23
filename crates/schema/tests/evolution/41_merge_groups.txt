@@ -1,0 +1,51 @@
+# Merge groups (design §4.2): fields joining a group need care, leaving one is compatible.
+=== old
+version = 1
+[collections.trip]
+id = 1
+[collections.trip.fields]
+lat = { tag = 1, type = "f64" }
+lon = { tag = 2, type = "f64" }
+km = { tag = 3, type = "i64", merge_group = "odometer" }
+day = { tag = 4, type = "i64", merge_group = "odometer" }
+born = { tag = 5, type = "i64", merge_group = "birth" }
+place = { tag = 6, type = "text", merge_group = "birth" }
+=== new
+version = 2
+[collections.trip]
+id = 1
+[collections.trip.fields]
+lat = { tag = 1, type = "f64", merge_group = "position" }
+lon = { tag = 2, type = "f64", merge_group = "position" }
+km = { tag = 3, type = "i64", merge_group = "odometer" }
+day = { tag = 4, type = "i64", merge_group = "odometer" }
+born = { tag = 5, type = "i64" }
+place = { tag = 6, type = "text" }
+at = { tag = 7, type = "i64", merge_group = "odometer" }
+alt = { tag = 8, type = "f64", merge_group = "fresh" }
+acc = { tag = 9, type = "f64", merge_group = "fresh" }
+=== report
+schema 1 -> 2: 0 breaking, 3 needing care, 4 compatible
+
+needs care [field_merge_group_joined] trip.lat: merge_group none -> position
+  Apps on the old schema write this field apart from the rest of its group, and every field still merges last-writer-wins, so devices converge; the group's fields come from one write once every app writing them is built with the new schema.
+
+needs care [field_merge_group_joined] trip.lon: merge_group none -> position
+  Apps on the old schema write this field apart from the rest of its group, and every field still merges last-writer-wins, so devices converge; the group's fields come from one write once every app writing them is built with the new schema.
+
+needs care [field_added] trip.at: added (tag 7, i64, merge_group odometer)
+  Apps on the old schema write this field apart from the rest of its group, and every field still merges last-writer-wins, so devices converge; the group's fields come from one write once every app writing them is built with the new schema.
+
+compatible [field_merge_group_left] trip.born: merge_group birth -> none
+  Apps on the old schema still write it with its old group, which merges the same field by field.
+
+compatible [field_merge_group_left] trip.place: merge_group birth -> none
+  Apps on the old schema still write it with its old group, which merges the same field by field.
+
+compatible [field_added] trip.alt: added (tag 8, f64, merge_group fresh)
+
+compatible [field_added] trip.acc: added (tag 9, f64, merge_group fresh)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.
