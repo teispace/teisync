@@ -347,7 +347,46 @@ pub(crate) fn prune(conn: &Connection, schema: &Schema, now_ms: u64) -> Result<(
     for c in keep {
         conn.exec("DELETE FROM _ts_history WHERE coll = ?1 AND hlc < ?2", params![c.id.0, cutoff(c, now_ms)])?;
     }
+    conn.exec(
+        "DELETE FROM _ts_undone WHERE NOT EXISTS (SELECT 1 FROM _ts_history h WHERE h.change_id = _ts_undone.change_id) \
+         OR NOT EXISTS (SELECT 1 FROM _ts_history h WHERE h.change_id = _ts_undone.undo)",
+        [],
+    )?;
     Ok(())
+}
+
+/// Whether this device undid `change` with a change still in history (not refused or discarded), and didn't undo
+/// that undo since.
+fn undone(conn: &Connection, change: ChangeId) -> Result<bool, StoreError> {
+    Ok(conn.row(
+        "SELECT EXISTS (SELECT 1 FROM _ts_undone u WHERE u.change_id = ?1 \
+         AND EXISTS (SELECT 1 FROM _ts_history h WHERE h.change_id = u.undo) \
+         AND NOT EXISTS (SELECT 1 FROM _ts_undone r WHERE r.change_id = u.undo \
+         AND EXISTS (SELECT 1 FROM _ts_history h WHERE h.change_id = r.undo)))",
+        [change.as_bytes()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Whether `id` of `c` has series chunks that its delete would take for good (`on_delete = "cascade"`).
+fn has_series(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    c: &Collection,
+    id: RecordId,
+) -> Result<bool, StoreError> {
+    for child in c.cascades(schema) {
+        let any: bool = conn.row(
+            "SELECT EXISTS (SELECT 1 FROM _ts_series WHERE space = ?1 AND coll = ?2 AND parent = ?3)",
+            params![space.as_bytes(), child.id.0, id.as_bytes()],
+            |r| r.get(0),
+        )?;
+        if any {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Store {
@@ -408,7 +447,9 @@ impl Store {
     /// undo never overwrites a later edit: a register (and each field of a merge group, which goes back whole or not
     /// at all) while it still holds this change's write, a map key likewise, a set element while it is as the change
     /// left it, and a record's create or restore while nothing wrote the record since; a counter gets the opposite
-    /// add. Undoing the undo redoes the change. Only records of collections with `history_days` are undone.
+    /// add, once (undoing the change again on this device leaves it alone until the undo is undone). A create or
+    /// restore isn't undone while the record holds series chunks its delete would take for good. Undoing the undo
+    /// redoes the change. Only records of collections with `history_days` are undone.
     /// [`StoreError::Unknown`] when the change isn't in any history (never seen here, refused, or pruned).
     pub fn undo(&mut self, change: ChangeId) -> Result<Undone, StoreError> {
         let rows: Vec<UndoRow> = {
@@ -431,6 +472,7 @@ impl Store {
         let now_ms = self.now_ms();
         let mut out = Undone { space: Some(space), ..Undone::default() };
         let mut plan: Vec<(String, RecordId, Inverse)> = Vec::new();
+        let counted_back = undone(&self.conn, change)?;
         for (_, coll, id, diff, ..) in &rows {
             let (Some(c), Some(id)) = (schema.by_id(CollectionId(*coll)), RecordId::from_slice(id)) else { continue };
             if c.history_days == 0 {
@@ -438,7 +480,8 @@ impl Store {
             }
             let diff: Diff = dec(diff)?;
             let now = load_visible(&self.conn, &schema, space, c.id, id)?;
-            plan_record(c, id, diff, now.as_ref(), change, stamp, now_ms, &mut plan, &mut out.skipped);
+            let seen = Seen { counted_back, series: has_series(&self.conn, &schema, space, c, id)? };
+            plan_record(c, id, diff, now.as_ref(), change, stamp, now_ms, seen, &mut plan, &mut out.skipped);
         }
         if plan.is_empty() {
             return Ok(out);
@@ -477,6 +520,9 @@ impl Store {
                 }
                 done += 1;
             }
+            if done > 0 {
+                w.undoes(change)?;
+            }
             Ok(done)
         })?;
         out.undone = done > 0;
@@ -509,6 +555,15 @@ impl Store {
     }
 }
 
+/// What an undo found beside the record itself.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// This device undid the change already (its counters were taken back).
+    counted_back: bool,
+    /// The record holds series chunks its delete would take for good.
+    series: bool,
+}
+
 /// Plans the undo of `change` (stamped `stamp`) on one record, `diff` being what it did there and `now` the record as
 /// it is: the steps go to `plan`, what stays to `skipped`.
 #[allow(clippy::too_many_arguments)]
@@ -520,6 +575,7 @@ fn plan_record(
     change: ChangeId,
     stamp: Stamp,
     now_ms: u64,
+    seen: Seen,
     plan: &mut Vec<(String, RecordId, Inverse)>,
     skipped: &mut Vec<UndoSkip>,
 ) {
@@ -530,8 +586,9 @@ fn plan_record(
         reason,
     };
     let gone = now.is_none_or(Record::is_deleted);
-    // Something wrote the record after the change.
-    let written_since = now.is_some_and(|r| r.updated > stamp);
+    // Something wrote the record after the change, or series were written to it since (its delete would take them
+    // for good).
+    let written_since = now.is_some_and(|r| r.updated > stamp) || seen.series;
     if diff.created {
         // A create goes to Trash, unless it went or was written since.
         if gone || written_since {
@@ -578,6 +635,10 @@ fn plan_record(
             continue;
         }
         if group_moved(tag) {
+            skipped.push(skip(Some(&f.name), SkipReason::ChangedSince));
+            continue;
+        }
+        if f.merge == MergeKind::Counter && seen.counted_back {
             skipped.push(skip(Some(&f.name), SkipReason::ChangedSince));
             continue;
         }

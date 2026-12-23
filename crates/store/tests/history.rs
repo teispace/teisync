@@ -512,3 +512,66 @@ fn changes_going_again_after_a_restore_keep_one_entry_and_an_undo_stays() {
     assert_eq!(after[0].fields[0].before, Value::from("b"));
     assert_eq!(after[0].fields[0].after, Value::from("a"));
 }
+
+/// A counter is taken back once per change: undoing the change again leaves it alone, until the undo is undone.
+#[test]
+fn a_counter_is_taken_back_once() {
+    let (mut s, _) = device_at(1_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    let ((), liked) = s.write(space, |w| w.add("note", note, "likes", 3)).unwrap();
+    let count = |s: &Store| s.get(space, "note", note).unwrap().unwrap().get("likes");
+    assert_eq!(count(&s), Value::I64(3));
+    let first = s.undo(liked.unwrap()).unwrap();
+    assert!(first.undone);
+    assert_eq!(count(&s), Value::I64(0));
+
+    let again = s.undo(liked.unwrap()).unwrap();
+    assert!(!again.undone && again.change.is_none(), "a second undo does nothing");
+    assert_eq!(again.skipped[0].reason, SkipReason::ChangedSince);
+    assert_eq!(again.skipped[0].field.as_deref(), Some("likes"));
+    assert_eq!(count(&s), Value::I64(0));
+
+    // Undoing the undo redoes the change; then the change can be undone again.
+    assert!(s.undo(first.change.unwrap()).unwrap().undone);
+    assert_eq!(count(&s), Value::I64(3));
+    assert!(s.undo(liked.unwrap()).unwrap().undone);
+    assert_eq!(count(&s), Value::I64(0));
+}
+
+const RIDES: &str = r#"
+version = 1
+[collections.ride]
+id = 1
+history_days = 90
+fields = { name = { tag = 1, type = "text" } }
+[collections.track]
+id = 2
+kind = "append"
+parent = "ride"
+"#;
+
+/// Undoing a create (or a restore) doesn't delete a record that holds series since: its delete would take the
+/// series for good.
+#[test]
+fn undoing_a_create_keeps_a_record_with_series() {
+    let t = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let mut s = Store::open_in_memory(schema_of(RIDES), Arc::new(TestClock(t))).unwrap();
+    let space = SpaceId::new_v7(1);
+    let (ride, created) = s.write(space, |w| w.create("ride", [("name", "Hills".into())])).unwrap();
+    let points = teisync_foundation::Points::new(2, vec![1_000, 5, 2_000, 6]).unwrap();
+    s.write(space, |w| w.append_series("track", ride, &points)).unwrap();
+    let undone = s.undo(created.unwrap()).unwrap();
+    assert!(!undone.undone);
+    assert_eq!(undone.skipped.len(), 1);
+    let skip = &undone.skipped[0];
+    assert_eq!((skip.id, skip.field.as_deref(), skip.reason), (ride, None, SkipReason::ChangedSince));
+    assert!(!s.get(space, "ride", ride).unwrap().unwrap().deleted, "the ride stays");
+    let read = s.read_series(space, "track", ride, teisync_store::SeriesRange::default()).unwrap();
+    assert_eq!(read.parts.len(), 1, "and so does its track");
+
+    // Without series, a create is undone.
+    let (bare, created) = s.write(space, |w| w.create("ride", [("name", "Flat".into())])).unwrap();
+    assert!(s.undo(created.unwrap()).unwrap().undone);
+    assert!(s.get(space, "ride", bare).unwrap().unwrap().deleted, "to Trash");
+}

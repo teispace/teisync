@@ -99,6 +99,8 @@ const ENGINE_DDL: &[&str] = &[
      PRIMARY KEY (space, coll, id, change_id)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_history_change ON _ts_history (change_id)",
     "CREATE INDEX IF NOT EXISTS _ts_history_at ON _ts_history (coll, hlc)",
+    // Changes this device undid, and the change that undid each: a counter isn't taken back twice for one change.
+    "CREATE TABLE IF NOT EXISTS _ts_undone (change_id BLOB PRIMARY KEY NOT NULL, undo BLOB NOT NULL) WITHOUT ROWID",
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",

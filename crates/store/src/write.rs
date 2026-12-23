@@ -60,6 +60,16 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Notes that this write undoes `change` (record history, #172).
+    pub(crate) fn undoes(&self, change: ChangeId) -> Result<(), StoreError> {
+        crate::sql::Cached::exec(
+            self.conn,
+            "INSERT OR REPLACE INTO _ts_undone (change_id, undo) VALUES (?1, ?2)",
+            [change.as_bytes(), self.change.as_bytes()],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn finish(
         mut self,
     ) -> Result<(Vec<Op>, Option<MutationCall>, ChangeTags, crate::history::Before), StoreError> {
