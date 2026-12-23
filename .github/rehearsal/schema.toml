@@ -1,0 +1,12 @@
+# The app's schema for the production rehearsal (.github/workflows/rehearsal.yml): a ride's notes, and its riders'
+# live location on an ephemeral channel, as Teiride uses them.
+version = 1
+
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" } }
+
+[channels.location]
+max_bytes = 256
+per_second = 5
+ttl_ms = 60000
