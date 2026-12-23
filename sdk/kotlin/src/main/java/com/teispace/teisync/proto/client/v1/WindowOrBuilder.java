@@ -180,4 +180,15 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue);
    * <code>repeated .teisync.client.v1.Row rows = 8;</code>
    */
   int getRowsCount();
+
+  /**
+   * <pre>
+   * A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+   * more pages, or a stream that isn't paged.
+   * </pre>
+   *
+   * <code>bytes next_cursor = 9;</code>
+   * @return The nextCursor.
+   */
+  com.google.protobuf.ByteString getNextCursor();
 }

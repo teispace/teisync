@@ -185,3 +185,101 @@ async fn a_filter_says_what_the_device_holds_and_its_mistakes_are_caught() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// A long list goes a page at a time (design §6.4, queries): each page is a subscription with `limit` and the
+/// previous page's `cursor`, kept on the device as a window of its own; the last page has no cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_window_goes_a_page_at_a_time() {
+    let path = std::env::temp_dir().join(format!("teisync-windows-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock));
+    let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "feed".into(),
+        mode: SpaceMode::Server,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_READER, state: MemberState::Active }],
+    };
+    server.store().create_space(tenant, ns).await.unwrap();
+    let posts: Vec<RecordId> = (1..=5).map(RecordId::new_v7).collect();
+    let ops = posts
+        .iter()
+        .map(|&rec| Op::Create { coll: POST, rec, fields: vec![(FieldTag(1), Value::from("a post"))] })
+        .collect();
+    server.write_as_server(tenant, space, ops).await.unwrap();
+    let keys: Vec<RecordKey> = posts.iter().map(|&rec| RecordKey { coll: POST, rec }).collect();
+    server.publish_window(tenant, "feed", "", space, &keys).await.unwrap();
+
+    let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
+    let page = |cursor: Option<Vec<u8>>| {
+        let mut params = BTreeMap::from([(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(2))]);
+        if let Some(c) = cursor {
+            params.insert(teisync_client::CURSOR_PARAM.to_owned(), Value::Bytes(c));
+        }
+        params
+    };
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut subs = HashSet::new();
+    for _ in 0..3 {
+        let params = page(cursor.take());
+        let id = dev.subscribe("feed", &params).unwrap();
+        assert!(subs.insert(id), "each page is a subscription of its own");
+        let (reply, _) = server.subscribe(&session, id, "feed", &params, &Have::new(vec![], &[])).await.unwrap();
+        let Incoming::Window { space, list_version, ids, records, next_cursor, .. } = reply else {
+            panic!("{reply:?}")
+        };
+        dev.apply_window_page(id, space, list_version, &ids, &records, &next_cursor).unwrap();
+        let w = dev.window(id).unwrap().unwrap();
+        seen.extend(w.rows.iter().map(|r| r.id));
+        assert_eq!(w.next_cursor, (!next_cursor.is_empty()).then_some(next_cursor));
+        cursor = w.next_cursor;
+    }
+    assert_eq!(seen, posts, "every post once, in the list's order");
+    assert_eq!(cursor, None, "the last page says there is no more");
+
+    // Without limit or cursor the list comes whole, as before paging; a cursor this server didn't give is refused.
+    let (whole, _) = server.subscribe(&session, 9, "feed", &BTreeMap::new(), &Have::new(vec![], &[])).await.unwrap();
+    assert!(
+        matches!(whole, Incoming::Window { ref ids, ref next_cursor, .. } if ids.len() == 5 && next_cursor.is_empty())
+    );
+    let bad = BTreeMap::from([(teisync_client::CURSOR_PARAM.to_owned(), Value::Bytes(vec![1, 2]))]);
+    let (refused, _) = server.subscribe(&session, 10, "feed", &bad, &Have::new(vec![], &[])).await.unwrap();
+    assert!(
+        matches!(refused, Incoming::StreamError { kind: teisync_foundation::ErrorKind::Invalid, .. }),
+        "{refused:?}"
+    );
+    let big = BTreeMap::from([(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(5000))]);
+    let (refused, _) = server.subscribe(&session, 11, "feed", &big, &Have::new(vec![], &[])).await.unwrap();
+    assert!(matches!(refused, Incoming::StreamError { .. }));
+
+    // The list is published again with a new post on top between two pages: the second page goes on after the
+    // last post the first listed, so nothing shows twice or is skipped.
+    let first = page(None);
+    let (reply, _) = server.subscribe(&session, 12, "feed", &first, &Have::new(vec![], &[])).await.unwrap();
+    let Incoming::Window { ids, next_cursor, .. } = reply else { panic!("{reply:?}") };
+    assert_eq!(ids.iter().map(|(_, r)| *r).collect::<Vec<_>>(), posts[..2]);
+    let fresh = RecordId::new_v7(9);
+    let create = Op::Create { coll: POST, rec: fresh, fields: vec![(FieldTag(1), Value::from("new post"))] };
+    server.write_as_server(tenant, space, vec![create]).await.unwrap();
+    let mut republished = vec![RecordKey { coll: POST, rec: fresh }];
+    republished.extend(keys.iter().copied());
+    server.publish_window(tenant, "feed", "", space, &republished).await.unwrap();
+    let second = page(Some(next_cursor.clone()));
+    let (reply, _) = server.subscribe(&session, 13, "feed", &second, &Have::new(vec![], &[])).await.unwrap();
+    let Incoming::Window { ids, .. } = reply else { panic!("{reply:?}") };
+    assert_eq!(ids.iter().map(|(_, r)| *r).collect::<Vec<_>>(), posts[2..4]);
+    // When the post the first page ended on has left the list, the app starts over.
+    let without: Vec<RecordKey> = republished.iter().copied().filter(|k| k.rec != posts[1]).collect();
+    server.publish_window(tenant, "feed", "", space, &without).await.unwrap();
+    let (reply, _) = server.subscribe(&session, 14, "feed", &second, &Have::new(vec![], &[])).await.unwrap();
+    assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::Conflict, .. }), "{reply:?}");
+}

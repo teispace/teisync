@@ -468,6 +468,7 @@ fn a_window_checksum_mismatch_asks_again_exactly_once() {
         ids: vec![(teisync_foundation::CollectionId(1), rec)],
         records: vec![],
         checksum,
+        next_cursor: Vec::new(),
     };
     let resubscribes = |acts: &[Action]| {
         acts.iter()
@@ -842,6 +843,7 @@ fn window_records_stay_past_the_ttl_in_a_space_synced_in_full() {
         ids: listed.iter().map(|&r| (CollectionId(1), r)).collect(),
         records: listed.iter().map(|&r| record(1, r, 1, "hi")).collect(),
         checksum: 0,
+        next_cursor: Vec::new(),
     };
     engine.handle(&mut store, 1_000, Event::Received(window(home_feed, home, 1, &[a]))).unwrap();
     engine.handle(&mut store, 1_000, Event::Received(window(public_feed, public, 1, &[b]))).unwrap();

@@ -15,6 +15,7 @@
 #
 # C code (SQLite3 Multiple Ciphers, aws-lc, zstd) is compiled without unwind tables: a Rust panic never unwinds
 # through C frames (it aborts at an `extern "C"` boundary), so they only served native crash backtraces through C.
+# zstd is built with only what a device uses (sdk/mobile-cflags.sh, shared with the iOS builds).
 #
 # The NDK is $ANDROID_NDK_HOME, else the newest under $ANDROID_HOME/ndk (or ~/Library/Android/sdk/ndk). Pages are
 # aligned to 16 KB (Android 15+ devices with 16 KB pages; NDK r28 does this by default, r27 needs the flag).
@@ -55,7 +56,9 @@ done
 # sets it). With --target it applies only to the Android artifacts, not to build scripts.
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
 # cargo-ndk passes TARGET_CFLAGS on to the NDK's clang for the Android targets (not to build scripts).
-export TARGET_CFLAGS="${TARGET_CFLAGS:-} -fno-unwind-tables -fno-asynchronous-unwind-tables"
+# The mobile C flags (sdk/mobile-cflags.sh) go with them.
+. "$repo/sdk/mobile-cflags.sh"
+export TARGET_CFLAGS="${TARGET_CFLAGS:-} -fno-unwind-tables -fno-asynchronous-unwind-tables $TEISYNC_MOBILE_CFLAGS"
 command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 
 rm -rf "$out"

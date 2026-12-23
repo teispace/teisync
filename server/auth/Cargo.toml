@@ -9,7 +9,9 @@ repository.workspace = true
 
 [dependencies]
 base64.workspace = true
-ed25519-dalek.workspace = true
+# `fast`: curve25519-dalek's precomputed basepoint tables, for the server's signatures and verifications. The workspace
+# leaves them out of the mobile libraries.
+ed25519-dalek = { workspace = true, features = ["fast"] }
 getrandom.workspace = true
 jsonwebtoken.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
