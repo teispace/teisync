@@ -35,7 +35,7 @@ use teisync_storage::{ContactAsk, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, fail_kind, hex, principal, unhex, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, person, unhex, unhex_vec};
 
 /// The caller's recovery contact set.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -204,9 +204,9 @@ fn ask_json(a: &ContactAsk) -> serde_json::Value {
     })
 }
 
-macro_rules! principal_or_return {
+macro_rules! person_or_return {
     ($gw:expr, $headers:expr) => {
-        match principal(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
+        match person(&*$gw.auth, &**$gw.server.store(), &*$gw.clock, $gw.server.limiter(), &$headers).await {
             Ok(p) => p,
             Err(r) => return r,
         }
@@ -242,7 +242,7 @@ async fn put_set<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<SetIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let Some(set) = unhex_vec(&body.contacts) else { return fail(StatusCode::BAD_REQUEST, "contacts must be hex") };
     match gw.server.set_recovery_contacts(p.tenant, p.account, &set).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -268,7 +268,7 @@ async fn get_set<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     match gw.server.recovery_contacts(p.tenant, p.account).await {
         Ok(Some(set)) => Json(serde_json::json!({ "contacts": hex(&set) })).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "the account keeps no recovery contacts"),
@@ -294,7 +294,7 @@ async fn delete_set<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     match gw.server.delete_recovery_contacts(p.tenant, p.account).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => fail(StatusCode::NOT_FOUND, "the account keeps no recovery contacts"),
@@ -325,7 +325,7 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<AskIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = or_return!(ask_id(&body.id));
     let (Some(contact), Some(public), Some(commit)) =
         (unhex::<32>(&body.contact), unhex::<32>(&body.public), unhex::<32>(&body.commitment))
@@ -356,7 +356,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     match gw.server.asks(p.tenant, p.account).await {
         Ok(asks) => {
             let asks: Vec<_> = asks
@@ -401,7 +401,7 @@ async fn one<S: SyncStore, A: Authenticator, B: Bus>(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = or_return!(ask_id(&id));
     let (ask, side) = match gw.server.ask(p.tenant, p.account, id).await {
         Ok(v) => v,
@@ -443,7 +443,7 @@ async fn challenge<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<NonceIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let (id, n) = (or_return!(ask_id(&id)), or_return!(nonce(&body.nonce)));
     match gw.server.ask_challenge(p.tenant, p.account, id, n).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -476,7 +476,7 @@ async fn reveal<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<NonceIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let (id, n) = (or_return!(ask_id(&id)), or_return!(nonce(&body.nonce)));
     match gw.server.ask_reveal(p.tenant, p.account, id, n).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -509,7 +509,7 @@ async fn answer<S: SyncStore, A: Authenticator, B: Bus>(
     headers: HeaderMap,
     Json(body): Json<AnswerIn>,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = or_return!(ask_id(&id));
     let Some(answer) = unhex_vec(&body.answer) else { return fail(StatusCode::BAD_REQUEST, "answer must be hex") };
     match gw.server.ask_answer(p.tenant, p.account, id, &answer).await {
@@ -538,7 +538,7 @@ async fn cancel<S: SyncStore, A: Authenticator, B: Bus>(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = principal_or_return!(gw, headers);
+    let p = person_or_return!(gw, headers);
     let id = or_return!(ask_id(&id));
     match gw.server.ask_cancel(p.tenant, p.account, id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
