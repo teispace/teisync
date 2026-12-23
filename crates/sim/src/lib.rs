@@ -77,6 +77,7 @@ version = 1
 [collections.note]
 id = 1
 fts = ["title", "tags"]
+history_days = 90
 [collections.note.fields]
 title = { tag = 1, type = "text" }
 odo   = { tag = 2, type = "i64", merge = "max" }
@@ -237,6 +238,8 @@ pub struct Report {
     pub writes: u64,
     /// Of those, in the private space.
     pub private_writes: u64,
+    /// Of those, undos of a change in a note's history (#172).
+    pub undos: u64,
     /// Of those, to the board (a space synced by rules).
     pub board_writes: u64,
     /// Board tasks the devices held at the end (each held only what its stream selects).
@@ -1264,6 +1267,9 @@ impl Sim {
         if space == self.shared && self.rng.chance(0.2) {
             return self.write_order(i, space);
         }
+        if self.rng.chance(0.1) {
+            return self.undo(i, space);
+        }
         let n = 1 + self.rng.below(3);
         let mut ops = Vec::new();
         for _ in 0..n {
@@ -1314,6 +1320,24 @@ impl Sim {
             self.event(i, Event::LocalWrite(space))?;
         }
         Ok(())
+    }
+
+    /// Device `i` undoes a change in the history of a random note of `space` (#172): a new change, which every
+    /// device must converge on like any write.
+    fn undo(&mut self, i: usize, space: SpaceId) -> R<()> {
+        let rec = RecordId::derived(space, CollectionId(1), &[self.rng.below(6) as u8]);
+        let pick = self.rng.next_u64();
+        let d = &mut self.devs[i];
+        let history = d.store.history(space, "note", rec).map_err(err("history"))?;
+        let Some(entry) = history.get((pick % (history.len() as u64).max(1)) as usize) else { return Ok(()) };
+        let undone = d.store.undo(entry.change_id).map_err(err("undo"))?;
+        let Some(c) = undone.change else { return Ok(()) };
+        d.committed.insert(c);
+        self.report.writes += 1;
+        self.report.undos += 1;
+        self.report.private_writes += u64::from(self.private == Some(space));
+        self.committed(i, space, c)?;
+        self.event(i, Event::LocalWrite(space))
     }
 
     /// One random transaction on the board's tasks: tasks are created, opened and closed, handed between the two
