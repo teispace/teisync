@@ -1,0 +1,2 @@
+change: §9, §11: background transfers handed to the OS (#177 part 1): `Client::plan_uploads`, `plan_download` and `report_transfer` (C ABI 370 to 372; `PlanUploadsRequest`, `PlanDownloadRequest`, `TransferPlanReply`, `ReportTransferRequest`/`Reply`), the `background` upload state with a day's lease, `_ts_blob_task`, the batch's optional `ttl_secs` for uploads (capped at half the `upload_expiry`)
+why: Uploads and downloads must continue while iOS suspends the app or either OS kills it; the engine stays the source of truth and the platform moves the bytes

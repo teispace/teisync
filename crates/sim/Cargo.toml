@@ -20,6 +20,7 @@ teisync-storage-sqlite.workspace = true
 teisync-store.workspace = true
 teisync-wire.workspace = true
 postcard.workspace = true
+rusqlite.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [lints]

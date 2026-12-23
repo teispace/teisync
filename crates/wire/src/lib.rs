@@ -109,7 +109,7 @@ fn welcome_to_pb(
 }
 
 /// A `Welcome` the client receives. The account feed's answer carries a cursor, and each space's heads.
-fn welcome_from_pb(w: pb::Welcome) -> Result<Incoming, ProtoError> {
+fn welcome_from_pb(w: pb::Welcome, backend_epoch: [u8; 16]) -> Result<Incoming, ProtoError> {
     let feed = if w.account_cursor.is_empty() {
         None
     } else {
@@ -129,6 +129,7 @@ fn welcome_from_pb(w: pb::Welcome) -> Result<Incoming, ProtoError> {
         account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
         spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
         feed,
+        backend_epoch,
     })
 }
 
@@ -523,10 +524,13 @@ impl ClientCodec {
     pub fn decode(&mut self, f: pb::Frame) -> Result<Option<Incoming>, ProtoError> {
         Ok(Some(match f.body.ok_or(ProtoError::Missing("frame.body"))? {
             Body::Welcome(w) => {
-                if !w.backend_epoch.is_empty() {
-                    self.backend_epoch = id16(&w.backend_epoch, "welcome.backend_epoch")?;
+                // All zeros from a server that sends none.
+                let backend_epoch =
+                    if w.backend_epoch.is_empty() { [0; 16] } else { id16(&w.backend_epoch, "welcome.backend_epoch")? };
+                if backend_epoch != [0; 16] {
+                    self.backend_epoch = backend_epoch;
                 }
-                welcome_from_pb(w)?
+                welcome_from_pb(w, backend_epoch)?
             }
             Body::PushResult(r) => {
                 let Some(About::Push(space)) = self.requests.remove(&r.request_id) else {
@@ -741,7 +745,7 @@ impl ServerCodec {
     /// The frame for a message the server sends. `backend_epoch` and `server_ms` stamp handshakes and pongs.
     pub fn encode(&mut self, msg: Incoming, backend_epoch: [u8; 16]) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
-            Incoming::Welcome { server_ms, account, spaces, feed } => {
+            Incoming::Welcome { server_ms, account, spaces, feed, .. } => {
                 Body::Welcome(welcome_to_pb(server_ms, account, spaces, feed, backend_epoch))
             }
             Incoming::PushResult { space, results } => Body::PushResult(pb::PushResult {

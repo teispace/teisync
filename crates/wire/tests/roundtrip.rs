@@ -97,13 +97,19 @@ fn the_account_feed_survives_the_wire() {
         account: AccountId::new_random(),
         spaces: vec![grant],
         feed: Some(feed.into()),
+        backend_epoch: [9; 16],
     };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
     // A full list with a cursor: no digest, nothing left.
     let full = WelcomeFeed { partial: false, left: vec![], digest: None, ..WelcomeFeed::default() };
     let full = WelcomeFeed { cursor: vec![1], ..full };
-    let welcome =
-        Incoming::Welcome { server_ms: 5, account: AccountId::new_random(), spaces: vec![], feed: Some(full.into()) };
+    let welcome = Incoming::Welcome {
+        server_ms: 5,
+        account: AccountId::new_random(),
+        spaces: vec![],
+        feed: Some(full.into()),
+        backend_epoch: [9; 16],
+    };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
 }
 
@@ -130,6 +136,7 @@ fn every_message_survives_the_wire() {
             grant(SpaceId::new_v7(4), SpaceMode::Readable, SpaceStatus::Deleting, None),
         ],
         feed: None,
+        backend_epoch: [9; 16],
     };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
     assert_eq!(c.backend_epoch(), [9; 16]);

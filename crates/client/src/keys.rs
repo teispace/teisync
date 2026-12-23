@@ -1996,7 +1996,7 @@ impl Keyring for StoreKeyring {
                     s.logs.contains_key(&space) || s.epochs.range((space, 0)..=(space, u32::MAX)).next().is_some()
                 })
                 .unwrap_or(true);
-            if known || !self.is_private(space) || !store.pending(space, 1)?.is_empty() {
+            if known || !self.is_private(space) || !store.pending_within(space, 1, usize::MAX)?.is_empty() {
                 continue;
             }
             store.keyring_unmark_private(space)?;
