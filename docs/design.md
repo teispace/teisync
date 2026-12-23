@@ -204,6 +204,22 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
    - write the change row, the materialised records (readable and server spaces), the dedupe row and outbox events.
 3. Commit, then publish on the bus: the change itself when under 4 KB, otherwise a `Poke`.
 
+**Today** (#164 part 1): group commit is per node. Each push joins its space's queue on the node it reached; whoever
+takes the queue's turn runs every push waiting there (up to `[sync] max_push_changes` changes) as one pass under one
+lock and one commit, judging each push as if it had taken the lock after the one before (its own device, membership,
+rules policy and author binding), and answers each with its own results. A group holds one push per device (the
+leader's own first), so a device's pushes keep their order and a change sent twice is judged against its first
+answer. A change that waits for a field key, or doesn't fit the space's or account's bytes, holds back the rest of
+its own push only. One push of the group carries the commit's changes in seq order, so the commit
+is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
+the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
+take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
+`teisync_push_group` (pushes that shared each push's commit). Many devices liking one post no longer wait for a
+lock take and a commit each: on SQLite the space took 145,000 to 234,000 likes a minute from 500 devices with a
+mean lock wait under 0.2 ms, against 55,000 to 100,000 and 260 to 480 ms without it (`docs/benchmarks.md`). Ordering
+per bucket (G8, §14.2) is not built: one post is one bucket, so it wouldn't help the hottest case, and the log's
+single order is what devices' positions, checkpoints and checksums rely on.
+
 ### 4.6 Moving records between spaces
 
 `Move` writes a tombstone with `moved_to` in the source space, and a create with `moved_from` in the target. In
@@ -2880,3 +2896,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
 | 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |
+| 2026-12-23 | §4.5: group commit (#164 part 1): pushes to one space waiting on one node share a pass and a commit, each judged in turn and answered on its own; one of them carries the commit's changes for the bus; falls back to one by one when the pass can't finish; `[sync] group_commit` (on), `Pushed::group`, metric `teisync_push_group`; load test `load_hot` | 10k likes a minute on one post must not serialise on the space lock |

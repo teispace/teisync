@@ -511,9 +511,10 @@ fn op_name(msg: &Outgoing) -> &'static str {
     }
 }
 
-/// Counts each pushed change's outcome.
-fn count_push(reply: &Incoming) {
-    let Incoming::PushResult { results, .. } = reply else { return };
+/// Counts each pushed change's outcome, and how many pushes shared the push's commit.
+fn count_push(p: &Pushed) {
+    metrics().push_group(p.group);
+    let Incoming::PushResult { results, .. } = &p.reply else { return };
     for (_, o) in results {
         metrics().push_change(match o {
             PushOutcome::Accepted(_) => "accepted",
@@ -1167,7 +1168,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         match result {
             Ok((replies, pushed)) => {
                 if let Some(p) = &pushed {
-                    count_push(&p.reply);
+                    count_push(p);
                     for l in &p.limited {
                         metrics().plan_limited(l.scope, l.limit);
                     }
