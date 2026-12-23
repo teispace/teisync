@@ -1,6 +1,8 @@
 //! The write API inside one local transaction. Each call checks names against the schema, applies the op to the
 //! visible state at once (so later calls in the same transaction see it), and records it for the change set.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::Connection;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, Points, RecordId, SeriesKey, SpaceId, Stamp, Value};
 use teisync_merge::{FieldState, MergeKind, MutationCall, Op, SeriesChunk};
@@ -20,6 +22,8 @@ pub struct Writer<'a> {
     mutation: Option<MutationCall>,
     tags: ChangeTags,
     counted: CountedIn,
+    /// Records this transaction wrote merge group fields of, and whether the device held them before it.
+    held: BTreeMap<(CollectionId, RecordId), bool>,
 }
 
 impl std::fmt::Debug for Writer<'_> {
@@ -46,11 +50,67 @@ impl<'a> Writer<'a> {
             mutation: None,
             tags: ChangeTags::default(),
             counted: CountedIn::new(),
+            held: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn finish(self) -> (Vec<Op>, Option<MutationCall>, ChangeTags) {
-        (self.ops, self.mutation, self.tags)
+    pub(crate) fn finish(mut self) -> Result<(Vec<Op>, Option<MutationCall>, ChangeTags), StoreError> {
+        self.complete_merge_groups()?;
+        Ok((self.ops, self.mutation, self.tags))
+    }
+
+    /// Writes the rest of every merge group (design §4.2) this transaction wrote part of, with the values this device
+    /// shows (null for one never written), so the whole group carries this change's stamp: concurrent writes to a
+    /// group never mix halves of two writes. A record created in this transaction gets them in its create. Fails when
+    /// the device didn't hold the record before this transaction: the app writes the whole group then.
+    fn complete_merge_groups(&mut self) -> Result<(), StoreError> {
+        let mut written: BTreeMap<(CollectionId, RecordId), BTreeSet<FieldTag>> = BTreeMap::new();
+        for op in &self.ops {
+            match op {
+                Op::Set { coll, rec, tag, .. } => {
+                    written.entry((*coll, *rec)).or_default().insert(*tag);
+                }
+                Op::Create { coll, rec, fields } => {
+                    written.entry((*coll, *rec)).or_default().extend(fields.iter().map(|(t, _)| *t));
+                }
+                _ => {}
+            }
+        }
+        for ((coll, rec), tags) in written {
+            let Some(c) = self.schema.by_id(coll) else { continue };
+            let rest = c.merge_group_rest(&tags);
+            if rest.is_empty() {
+                continue;
+            }
+            let create = self
+                .ops
+                .iter()
+                .position(|o| matches!(o, Op::Create { coll: oc, rec: or, .. } if *oc == coll && *or == rec));
+            let shown = load_visible(self.conn, self.schema, self.space, coll, rec)?;
+            let Some(shown) = shown.filter(|_| create.is_some() || self.held.get(&(coll, rec)) == Some(&true)) else {
+                let names: Vec<&str> =
+                    rest.iter().filter_map(|t| c.field_by_tag(*t)).map(|f| f.name.as_str()).collect();
+                return Err(StoreError::Invalid(format!(
+                    "record {rec} of `{}` isn't on this device: write the rest of its merge group too ({})",
+                    c.name,
+                    names.join(", ")
+                )));
+            };
+            let fields: Vec<(FieldTag, Value)> =
+                rest.into_iter().map(|t| (t, shown.get(t).unwrap_or(Value::Null))).collect();
+            if let Some(i) = create {
+                // Part of the create, so the change stays a create for permits and rules.
+                self.apply(&Op::Create { coll, rec, fields: fields.clone() })?;
+                if let Some(Op::Create { fields: created, .. }) = self.ops.get_mut(i) {
+                    created.extend(fields);
+                }
+            } else {
+                for (tag, value) in fields {
+                    self.push(Op::Set { coll, rec, tag, value })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The space written to.
@@ -80,6 +140,22 @@ impl<'a> Writer<'a> {
     }
 
     fn push(&mut self, op: Op) -> Result<(), StoreError> {
+        // Whether the device held a record before this transaction wrote part of a merge group on it, for
+        // `complete_merge_groups`.
+        if let (Op::Set { coll, rec, tag, .. }, Some(c)) = (&op, self.schema.by_id(op.collection()))
+            && !self.held.contains_key(&(*coll, *rec))
+            && !c.merge_group(*tag).is_empty()
+        {
+            let held = load_visible(self.conn, self.schema, self.space, *coll, *rec)?.is_some();
+            self.held.insert((*coll, *rec), held);
+        }
+        self.apply(&op)?;
+        self.ops.push(op);
+        Ok(())
+    }
+
+    /// Applies an op to the visible state, without recording it.
+    fn apply(&mut self, op: &Op) -> Result<(), StoreError> {
         // A counter counts each change once, as the sum of what the change gave the field (a create's value, adds):
         // `counted` carries that across this transaction's ops, as every other device applies them. Adds to one
         // field are summed into one when the change set is made.
@@ -87,14 +163,12 @@ impl<'a> Writer<'a> {
             self.conn,
             self.schema,
             self.space,
-            &op,
+            op,
             self.stamp,
             self.change,
             &mut self.tags,
             &mut self.counted,
-        )?;
-        self.ops.push(op);
-        Ok(())
+        )
     }
 
     /// Applies and records an op made elsewhere in the store (an import).
