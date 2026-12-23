@@ -39,18 +39,63 @@ jobs:
             echo "::endgroup::"
           done
 
+  # Whether a pull request changes anything the macOS jobs build or test on macOS. macOS runners are scarce: a PR
+  # waited hours for one, then was cancelled with "The job was not acquired by Runner of type hosted even after
+  # multiple attempts", while it only changed server code. So on pull requests `test (macos-latest)` runs only when
+  # one of these changed (any other PR shows it as skipped, which branch protection counts as passing):
+  #   crates/**  sdk/swift/**  .github/workflows/**  Cargo.toml  Cargo.lock  rust-toolchain.toml
+  # Not server/**, docs/**, deploy/**, examples/**, clients/**, fuzz/** or sdk/kotlin/**: Linux covers them.
+  # Pushes to main run it always, as do pull requests labelled `full-ci`. If this job fails, macOS runs.
+  # (swift.yml filters its own pull requests by path; it is not a required check, so it can simply not run.)
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.diff.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! files="$(git diff --name-only "$BASE...$HEAD")"; then
+            echo "macos=true" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s\n' "$files"
+          macos=false
+          if printf '%s\n' "$files" |
+            grep -qE '^(crates/|sdk/swift/|\.github/workflows/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'; then
+            macos=true
+          fi
+          echo "macos=$macos" | tee -a "$GITHUB_OUTPUT"
+
+  # Every crate on plain bundled SQLite. teisync-sqlite-sys is left out so --all-features doesn't turn on its
+  # `cipher`, which would move every crate's tests onto SQLite3 Multiple Ciphers (and leave binaries that link
+  # rusqlite without the store, like teisync-server, with no SQLite at all). The `cipher` job covers it.
+  # The names are the required checks' names; test-macos runs only when `changes` says so (above).
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      # Every crate on plain bundled SQLite. teisync-sqlite-sys is left out so --all-features doesn't turn on its
-      # `cipher`, which would move every crate's tests onto SQLite3 Multiple Ciphers (and leave binaries that link
-      # rusqlite without the store, like teisync-server, with no SQLite at all). The `cipher` job covers it.
+      - run: cargo test --workspace --all-features --exclude teisync-sqlite-sys
+
+  test-macos:
+    name: test (macos-latest)
+    needs: changes
+    # !cancelled(): run on pushes, where `changes` is skipped, and if `changes` failed (its output is then empty).
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.macos != 'false'
+      || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --exclude teisync-sqlite-sys
 
   # The device store on SQLite3 Multiple Ciphers (teisync-sqlite-sys's `cipher` feature), as the Swift and Kotlin
@@ -225,6 +270,54 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p teisync-bus --all-features
+
+  # Clients generated from docs/openapi.json (which teisync-server's tests keep equal to the code) with pinned
+  # generators, each smoke-tested against a running server, and uploaded as an artefact (clients/README.md).
+  clients:
+    runs-on: ubuntu-latest
+    env:
+      TEISYNC_URL: http://127.0.0.1:18080
+      TEISYNC_ADMIN_TOKEN: a-smoke-test-admin-token-long-enough-1234
+      TEISYNC_TENANT_ADMIN_TOKEN: a-smoke-test-tenant-own-admin-token-5678
+      TEISYNC_TENANT: 0193a1b2-0000-7000-8000-000000000001
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: cargo build -p teisync-server
+      - run: clients/serve.sh target/debug/teisync-server
+      - name: TypeScript (openapi-typescript and openapi-fetch)
+        working-directory: clients/typescript
+        run: |
+          npm ci --no-audit --no-fund
+          npm run generate
+          npm run check
+          npm run smoke
+      - name: Python (openapi-python-client)
+        run: |
+          python -m venv "$RUNNER_TEMP/generator"
+          "$RUNNER_TEMP/generator/bin/pip" install -r clients/python/requirements.txt
+          "$RUNNER_TEMP/generator/bin/openapi-python-client" generate --path docs/openapi.json \
+            --config clients/python/config.yaml --meta pdm --output-path "$RUNNER_TEMP/clients/python"
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install "$RUNNER_TEMP/clients/python"
+          "$RUNNER_TEMP/smoke/bin/python" -I clients/python/smoke.py
+      - name: Gather the clients
+        run: |
+          mkdir -p "$RUNNER_TEMP/clients/typescript"
+          cp clients/typescript/schema.d.ts clients/typescript/package.json clients/typescript/package-lock.json \
+            "$RUNNER_TEMP/clients/typescript/"
+          cp docs/openapi.json "$RUNNER_TEMP/clients/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clients-${{ github.sha }}
+          path: ${{ runner.temp }}/clients
+          retention-days: 30
 
   # The server image builds natively on amd64 and arm64 (not pushed), runs as nonroot and reports healthy.
   # On main, and on pull requests labelled `full-ci` (or that change the Dockerfile: label them).

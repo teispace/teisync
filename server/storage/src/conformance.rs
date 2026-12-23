@@ -26,9 +26,9 @@ use crate::{
     CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
-    SupportChange, SupportRequest, SupportState, SyncStore,
+    RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation, ShareLink,
+    ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -105,6 +105,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     membership(&*store).await;
     records_and_snapshot_pages(&*store).await;
     buckets_page_index_and_prune(&*store).await;
+    search_rows_match_and_follow_writes(&*store).await;
     outbox_events_commit_with_writes(&*store).await;
     outbox_device_events(&*store).await;
     outbox_lease_ack_and_fail(&*store).await;
@@ -117,6 +118,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     tenants_are_isolated(&*store).await;
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
+    blob_retention(&*store).await;
     devices_register_and_revoke(&*store).await;
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
@@ -903,10 +905,10 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     let blob = [7u8; 16];
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), vec![]);
     let a = AccountId::new_random();
-    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap());
-    assert!(!store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![]).await.unwrap(), "already held");
-    assert!(store.blob_attach(t, s2, blob, 100, a, NOW_MS, vec![]).await.unwrap());
-    assert!(store.blob_attach(t, s, [8u8; 16], 5, a, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![]).await.unwrap(), "already held");
+    assert!(store.blob_attach(t, s2, blob, 100, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, [8u8; 16], 5, a, NOW_MS, None, vec![]).await.unwrap());
     let mut want = vec![s, s2];
     want.sort_unstable();
     assert_eq!(store.blob_spaces(t, blob).await.unwrap(), want);
@@ -929,10 +931,10 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     let f = feed("files");
     let (a, b) = (AccountId::new_random(), AccountId::new_random());
     let (blob, solo) = ([0x31u8; 16], [0x32u8; 16]);
-    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, vec![ev(&f, None, 1)]).await.unwrap());
-    assert!(!store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![ev(&f, None, 2)]).await.unwrap());
-    assert!(store.blob_attach(t, s2, blob, 100, b, NOW_MS, vec![ev(&f, None, 3)]).await.unwrap());
-    assert!(store.blob_attach(t, s, solo, 7, a, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, a, NOW_MS, None, vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(!store.blob_attach(t, s, blob, 100, b, NOW_MS, None, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(store.blob_attach(t, s2, blob, 100, b, NOW_MS, None, vec![ev(&f, None, 3)]).await.unwrap());
+    assert!(store.blob_attach(t, s, solo, 7, a, NOW_MS, None, vec![]).await.unwrap());
     assert_eq!(payloads(&pending(store, &f).await), vec![1, 3], "only attaches that added a hold report");
     let holders = store.blob_holders(t, blob).await.unwrap();
     assert_eq!(holders.len(), 2);
@@ -953,7 +955,7 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     assert_eq!(store.blob_spaces(t, blob).await.unwrap().len(), 2, "readable until purged");
 
     // Taking it back counts it again, for the new committer.
-    assert!(store.blob_attach(t, s, blob, 100, b, NOW_MS, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, blob, 100, b, NOW_MS, None, vec![]).await.unwrap());
     assert_eq!(store.account_blob_bytes(t, b).await.unwrap(), 100, "one file, counted once");
     assert!(store.blob_release(t, s, blob, NOW_MS + 10, due, vec![]).await.unwrap());
     assert!(store.blob_release(t, s2, blob, NOW_MS + 20, due, vec![]).await.unwrap());
@@ -993,6 +995,64 @@ pub async fn blob_lifecycle<S: SyncStore>(store: &S) {
     assert_eq!(store.account_file_quota(TenantId::new_random(), a).await.unwrap(), None);
     store.set_account_file_quota(t, a, None).await.unwrap();
     assert_eq!(store.account_file_quota(t, a).await.unwrap(), None);
+}
+
+/// Holds with a retention (design §9): the expiry is kept, schedules the file's collection at the earliest time,
+/// and ends the hold once passed; a hold taken again gets the new one, a hold already held keeps its own.
+pub async fn blob_retention<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Readable, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let f = feed("retention");
+    let a = AccountId::new_random();
+    let (brief, kept) = ([0x41u8; 16], [0x42u8; 16]);
+    let day = 86_400_000;
+    let mine = |due: &[crate::BlobGcDue]| due.iter().filter(|d| d.tenant == t).map(|d| d.blob).collect::<Vec<_>>();
+    // An upload request scheduled the file for its upload expiry, earlier than the retention: the later wins.
+    assert!(store.blob_attach(t, s, brief, 10, a, NOW_MS, Some(NOW_MS + day), vec![ev(&f, None, 1)]).await.unwrap());
+    assert!(store.blob_attach(t, s2, brief, 10, a, NOW_MS, None, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS, None, vec![]).await.unwrap());
+    let holders = store.blob_holders(t, brief).await.unwrap();
+    assert_eq!(holders.iter().find(|h| h.space == s).unwrap().expires_ms, Some(NOW_MS + day));
+    assert_eq!(holders.iter().find(|h| h.space == s2).unwrap().expires_ms, None);
+    assert_eq!(store.blob_holders(t, kept).await.unwrap()[0].expires_ms, None);
+    // Committing again doesn't move it.
+    assert!(!store.blob_attach(t, s, brief, 10, a, NOW_MS + 5, Some(NOW_MS + 3 * day), vec![]).await.unwrap());
+    let held = store.blob_holders(t, brief).await.unwrap();
+    assert_eq!(held.iter().find(|h| h.space == s).unwrap().expires_ms, Some(NOW_MS + day));
+    store.blob_gc_schedule(t, brief, NOW_MS + 1_000).await.unwrap();
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + day - 1, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
+    let leased = store.blob_gc_lease(NOW_MS + day, 60_000, 1000).await.unwrap();
+    assert_eq!(mine(&leased), vec![brief], "due at the retention, not the earlier upload expiry");
+
+    // Expiring respects the time and the hold: too early, a hold without retention, then the one that ended.
+    assert!(!store.blob_expire(t, s, brief, NOW_MS + day - 1, vec![ev(&f, None, 2)]).await.unwrap());
+    assert!(!store.blob_expire(t, s2, brief, NOW_MS + 10 * day, vec![]).await.unwrap(), "kept until released");
+    assert!(!store.blob_expire(t, s, kept, NOW_MS + 10 * day, vec![]).await.unwrap());
+    assert!(store.blob_expire(t, s, brief, NOW_MS + day, vec![ev(&f, None, 3)]).await.unwrap());
+    assert!(!store.blob_expire(t, s, brief, NOW_MS + day, vec![ev(&f, None, 4)]).await.unwrap(), "once");
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3]);
+    assert_eq!(store.blob_spaces(t, brief).await.unwrap(), vec![s2]);
+    store.blob_gc_done(t, brief, NOW_MS + day + 60_000).await.unwrap();
+
+    // A hold whose retention ended, not yet collected, is taken back by a new commit with the new retention.
+    assert!(store.blob_attach(t, s2, kept, 5, a, NOW_MS, Some(NOW_MS + day), vec![]).await.unwrap());
+    let back = store.blob_attach(t, s2, kept, 5, a, NOW_MS + day, Some(NOW_MS + 3 * day), vec![ev(&f, None, 5)]);
+    assert!(back.await.unwrap(), "expired: held again");
+    let h = store.blob_holders(t, kept).await.unwrap();
+    assert_eq!(h.iter().find(|h| h.space == s2).unwrap().expires_ms, Some(NOW_MS + 3 * day));
+    assert_eq!(payloads(&pending(store, &f).await), vec![1, 3, 5]);
+
+    // Released, then committed again: the new retention.
+    assert!(store.blob_release(t, s, kept, NOW_MS, NOW_MS + 30 * day, vec![]).await.unwrap());
+    assert!(store.blob_attach(t, s, kept, 5, a, NOW_MS + 1, Some(NOW_MS + 7 * day), vec![]).await.unwrap());
+    let h = store.blob_holders(t, kept).await.unwrap();
+    let h = h.iter().find(|h| h.space == s).unwrap();
+    assert_eq!((h.released_ms, h.expires_ms), (None, Some(NOW_MS + 7 * day)));
+    // The release's later collection time stands: the hold's expiry is looked at then.
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 7 * day, 1, 1000).await.unwrap()), Vec::<[u8; 16]>::new());
+    assert_eq!(mine(&store.blob_gc_lease(NOW_MS + 30 * day, 1, 1000).await.unwrap()), vec![kept]);
 }
 
 /// Device keys: the identity is pinned at the first device, keys don't change, revoked devices stay out.
@@ -2036,6 +2096,94 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, 10).await.unwrap().records, vec![]);
 }
 
+/// Search rows (design §14.2 B6): written with a commit and taken out by one, matched when every word has any of
+/// its terms (as prefixes when it says so), in record id order, limited, kept apart by tenant, space and collection; a build
+/// writes only over rows no later than its own; marks per collection; forgetting a collection drops its rows; and a
+/// deleted space takes its rows with it.
+pub async fn search_rows_match_and_follow_writes<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    // Marks and forgetting are per collection across tenants: one of its own.
+    let coll = CollectionId(u32::from_le_bytes(t.as_bytes()[..4].try_into().unwrap()) | 1);
+    let mut recs: Vec<RecordId> = (0..5).map(|i| RecordId::new_v7(NOW_MS as u64 + i)).collect();
+    recs.sort_unstable();
+    let key = |i: usize| RecordKey { coll, rec: recs[i] };
+    let row = |i: usize, terms: Option<&str>| SearchUpsert { key: key(i), terms: terms.map(str::to_owned) };
+    let word = |any: &[&str], prefix: bool| SearchTerm { any: any.iter().map(|a| (*a).to_owned()).collect(), prefix };
+    let found = |ids: Vec<RecordId>| {
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "in record id order: {ids:?}");
+        ids
+    };
+    let d = DeviceId::new_random();
+    let batch = CommitBatch {
+        search: vec![
+            row(0, Some("wrtrip klktrip wrkathmandu klktmdu")),
+            row(1, Some("wru0915u093e kdktmdu wrvalley")),
+            row(2, Some("wrpokhara klpukr")),
+            row(3, Some("wrkathmandu wrkathmandu wrkathmandu klktmdu")),
+        ],
+        ..accepts(&[change(d, 1, vec![1])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+
+    let kathmandu = [word(&["wrkathmandu", "kdktmdu"], false)];
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[0], recs[1], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrkath"], true)], 10).await.unwrap()), [recs[0], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrkath"], false)], 10).await.unwrap()), []);
+    let both = [word(&["wrkathmandu"], false), word(&["wrtr", "kdtr"], true)];
+    assert_eq!(found(store.search(t, s, coll, &both, 10).await.unwrap()), [recs[0]], "every word");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 1).await.unwrap(), [recs[0]], "the limit, the first by id");
+    // Nothing for no word, or a term that isn't ASCII letters and digits (never put in a query).
+    assert_eq!(store.search(t, s, coll, &[], 10).await.unwrap(), Vec::<RecordId>::new());
+    for bad in ["wr kathmandu", "wr\"", "wrkath*", "wrकाठ", ""] {
+        assert_eq!(store.search(t, s, coll, &[word(&[bad], false)], 10).await.unwrap(), [], "{bad:?}");
+    }
+    // Apart by collection, space and tenant.
+    assert_eq!(store.search(t, s, CollectionId(coll.0 ^ 2), &kathmandu, 10).await.unwrap(), []);
+    let (t2, s2) = fresh(store).await;
+    assert_eq!(store.search(t, s2, coll, &kathmandu, 10).await.unwrap(), []);
+    assert_eq!(store.search(t2, s, coll, &kathmandu, 10).await.unwrap(), []);
+
+    // Commit 2 (head 2): record 0 is deleted, record 1 written over.
+    let batch =
+        CommitBatch { search: vec![row(0, None), row(1, Some("wrother"))], ..accepts(&[change(d, 2, vec![2])]) };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrother"], false)], 10).await.unwrap()), [recs[1]]);
+
+    // A build writes at the record's seq: over rows no later (3 at seq 1, a new 4), never over a later one (1).
+    let rows =
+        [(row(1, Some("wrkathmandu")), Seq(1)), (row(3, None), Seq(1)), (row(4, Some("wrkathmandu klktmdu")), Seq(2))];
+    store.search_index(t, s, &rows).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[4]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrother"], false)], 10).await.unwrap()), [recs[1]]);
+    // A space that is gone takes no rows.
+    store.search_index(t2, s, &[(row(2, Some("wrghost")), Seq(1))]).await.unwrap();
+    assert_eq!(store.search(t2, s, coll, &[word(&["wrghost"], false)], 10).await.unwrap(), []);
+
+    // Marks per collection; forgetting one drops its rows and its mark.
+    let (spec, newer) = (*ChangeId::new_random().as_bytes(), *ChangeId::new_random().as_bytes());
+    store.search_mark(coll, spec, NOW_MS).await.unwrap();
+    assert!(store.search_built().await.unwrap().contains(&(coll, spec)));
+    store.search_mark(coll, newer, NOW_MS).await.unwrap();
+    let built = store.search_built().await.unwrap();
+    assert!(built.contains(&(coll, newer)) && !built.contains(&(coll, spec)));
+    let other = CollectionId(coll.0 ^ 2);
+    let batch = CommitBatch {
+        search: vec![SearchUpsert { key: RecordKey { coll: other, rec: recs[0] }, terms: Some("wrkathmandu".into()) }],
+        ..accepts(&[change(d, 3, vec![3])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(store.search_forget(coll).await.unwrap(), 3, "rows 1, 2 and 4");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 10).await.unwrap(), []);
+    assert!(!store.search_built().await.unwrap().iter().any(|(c, _)| *c == coll));
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap().len(), 1, "other collections stay");
+
+    // A deleted space takes its rows.
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap(), []);
+    store.search_forget(other).await.unwrap();
+}
+
 /// Bucket rows are written with a commit, read in `(seq, record)` order from any position, filtered to what's in,
 /// indexed only over older rows, and their removals pruned with the log.
 pub async fn buckets_page_index_and_prune<S: SyncStore>(store: &S) {
@@ -2843,7 +2991,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     }
     let (shared, own) = ([1u8; 16], [2u8; 16]);
     for (space, blob, size) in [(s, shared, 10), (k, shared, 10), (s, own, 20)] {
-        store.blob_attach(t, space, blob, size, owner.account, NOW_MS, vec![]).await.unwrap();
+        store.blob_attach(t, space, blob, size, owner.account, NOW_MS, None, vec![]).await.unwrap();
     }
     store.window_put(t, "feed", "", s, &[rec], NOW_MS).await.unwrap();
     let batch =
@@ -3264,7 +3412,7 @@ pub async fn account_erase_removes_the_account<S: SyncStore>(store: &S) {
     let shared = new_space(SpaceMode::Readable, vec![owner]);
     let s = shared.id;
     store.create_space(t, shared).await.unwrap();
-    store.blob_attach(t, s, [3; 16], 100, a, NOW_MS, vec![]).await.unwrap();
+    store.blob_attach(t, s, [3; 16], 100, a, NOW_MS, None, vec![]).await.unwrap();
     let rec = RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) };
     store.window_put(t, "mine", "acct-a", s, &[rec], NOW_MS).await.unwrap();
     store.window_put(t, "mine", "acct-other", s, &[rec], NOW_MS).await.unwrap();

@@ -945,7 +945,13 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
         }
         Ok(Method::Subscribe) => {
             let r: pb::SubscribeRequest = decode(req)?;
-            let id = client.subscribe(&r.stream, &convert::params(r.params)?).map_err(sdk)?;
+            let params = convert::params(r.params)?;
+            let id = if r.limit > 0 || !r.cursor.is_empty() {
+                client.subscribe_page(&r.stream, &params, r.limit, &r.cursor)
+            } else {
+                client.subscribe(&r.stream, &params)
+            }
+            .map_err(sdk)?;
             pb::SubscribeReply { id }.encode_to_vec()
         }
         Ok(Method::Refresh) => {
@@ -1191,6 +1197,29 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let spaces = r.spaces.iter().map(|s| convert::space(s)).collect::<Result<Vec<_>, _>>()?;
             client.dismiss_left_spaces(&spaces).map_err(sdk)?;
             pb::DismissLeftSpacesReply {}.encode_to_vec()
+        }
+        Ok(Method::Search) => {
+            let r: pb::SearchRequest = decode(req)?;
+            let space = if r.space.is_empty() { None } else { Some(convert::space(&r.space)?) };
+            let hits = match r.snippet {
+                Some(s) => {
+                    let marks =
+                        teisync::Snippet { open: s.open, close: s.close, ellipsis: s.ellipsis, tokens: s.tokens };
+                    client.search_snippets(space, &r.collection, &r.text, r.limit, &marks)
+                }
+                None => client.search(space, &r.collection, &r.text, r.limit),
+            }
+            .map_err(sdk)?;
+            let hits = hits
+                .into_iter()
+                .map(|h| pb::SearchHit {
+                    space: h.space.as_bytes().to_vec(),
+                    id: h.id.as_bytes().to_vec(),
+                    score: h.score,
+                    snippet: h.snippet,
+                })
+                .collect();
+            pb::SearchReply { hits }.encode_to_vec()
         }
         Ok(Method::Quarantined) => {
             decode::<pb::QuarantinedRequest>(req)?;

@@ -13,6 +13,11 @@ const ENGINE_DDL: &[&str] = &[
      objects TEXT NOT NULL, staged TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, \
      next_at_ms INTEGER NOT NULL DEFAULT 0, error TEXT, created_ms INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_blob_due ON _ts_blob (state, next_at_ms)",
+    // When the server stops keeping a file this device downloaded (its field's retention, design §9): its cached
+    // copy goes then.
+    "CREATE TABLE IF NOT EXISTS _ts_blob_expiry (blob BLOB PRIMARY KEY NOT NULL, expires_ms INTEGER NOT NULL) \
+     WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_blob_expiry_at ON _ts_blob_expiry (expires_ms)",
     // Files a space no longer needs, waiting to tell the server (design §9, garbage collection).
     "CREATE TABLE IF NOT EXISTS _ts_blob_release (blob BLOB NOT NULL, space BLOB NOT NULL, \
      attempts INTEGER NOT NULL DEFAULT 0, next_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (blob, space)) WITHOUT ROWID",
@@ -112,6 +117,8 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // The blob field a queued upload is for and its media type (design §9, upload policies).
     ("_ts_blob", "field", "TEXT"),
     ("_ts_blob", "media_type", "TEXT"),
+    // A query stream's next page (design §6.4).
+    ("_ts_sub", "next_cursor", "BLOB"),
 ];
 
 /// The columns `table` has.
@@ -123,7 +130,7 @@ fn columns(conn: &Connection, table: &str) -> Result<Vec<String>, StoreError> {
 }
 
 /// Prepares a connection: pragmas, engine tables (with the columns added since), collection tables, columns a newer
-/// schema renamed (from a field's alias) or added, and indexes.
+/// schema renamed (from a field's alias) or added, indexes, and search indexes.
 pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; \
@@ -168,6 +175,7 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
             tx.execute(&s, [])?;
         }
     }
+    crate::fts::prepare(&tx, schema)?;
     tx.commit()?;
     Ok(())
 }

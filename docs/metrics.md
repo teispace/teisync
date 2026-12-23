@@ -40,6 +40,7 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `requests_total` | counter | `op`, `outcome` (`ok`, `error`) | Sync requests |
 | `request_seconds` | histogram | `op` | Sync request latency (0.5 ms to 16 s) |
 | `push_changes_total` | counter | `outcome` | Pushed changes |
+| `push_group` | histogram | | Pushes that shared each push's commit (1: alone; group commit, design §4.5) |
 | `errors_total` | counter | `kind` | Errors and refusals sent to clients, by error kind |
 | `limited_total` | counter | `op`, `scope` | Requests refused by a rate limit (`op`: `push`, `pull`, `subscribe`, `http`, `invite`, `notify`, `share`, `connect`, `admin`; `scope`: `ip`, `connection`, `device`, `account`, `tenant`) |
 | `rate_limited_total` | counter | `scope`, `route` | The same refusals by route: an HTTP route template (`/v1/devices`) or `sync:push`, `sync:pull`, `sync:subscribe`, `sync:connect`; never an id |

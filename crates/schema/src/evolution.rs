@@ -194,6 +194,9 @@ const FIELD_KEYS_WHY: &str = " Every node needs `[field_keys]` first: a node wit
 const DEPLOY: &str = "Deploy the new schema to every server node before releasing apps built with it: a node \
                       refuses a device whose schema version is newer than its own (`upgrade_required`), and that \
                       device stops syncing until it is let in.";
+const MERGE_GROUP_JOINED: &str = "Apps on the old schema write this field apart from the rest of its group, and every \
+     field still merges last-writer-wins, so devices converge; the group's fields come from one write once every app \
+     writing them is built with the new schema.";
 const RELEASE: &str = "Release the apps built with the new schema.";
 const DEPLOY_ALL: &str = "Deploy the schema to every node at once, stopping the nodes on the old schema before the \
                           first new one starts: each new sync rule's buckets are built once, at the first start-up \
@@ -409,6 +412,7 @@ impl Checker<'_> {
         self.visibility(at, o, n, None);
         self.fields(o, n);
         self.indexes(at, o, n);
+        self.fts(at, o, n);
     }
 
     fn kv_log(&mut self, at: &str, o: &Collection, n: &Collection) {
@@ -563,6 +567,23 @@ impl Checker<'_> {
         }
     }
 
+    /// The fields full-text search reads (`fts`), compared by tag so a rename alone isn't a change.
+    fn fts(&mut self, at: &str, o: &Collection, n: &Collection) {
+        let tags = |c: &Collection| -> Vec<Option<FieldTag>> {
+            c.fts.iter().map(|f| c.fields.get(f).map(|f| f.tag)).collect()
+        };
+        if tags(o) != tags(n) {
+            self.care(
+                Verdict::Compatible,
+                "fts_changed",
+                at,
+                format!("fts [{}] -> [{}]", o.fts.join(", "), n.fts.join(", ")),
+                "Each device rebuilds the collection's search index from the records it holds when it first opens \
+                 with the new schema.",
+            );
+        }
+    }
+
     /// A change of visibility, of the collection (`field` is `None`) or of one of its fields.
     fn visibility(&mut self, at: &str, o: &Collection, n: &Collection, field: Option<(&Field, &Field)>) {
         let (ov, nv) = match field {
@@ -624,6 +645,13 @@ impl Checker<'_> {
             let at = format!("{}.{}", n.name, nf.name);
             for a in &nf.aliases {
                 self.moved(&at, o, nf, a);
+            }
+            // Joining a group that already has fields: apps on the old schema write those without it.
+            if let Some(g) = &nf.merge_group
+                && o.fields.values().any(|f| f.merge_group.as_ref() == Some(g) && !f.retired)
+            {
+                why.push(' ');
+                why.push_str(MERGE_GROUP_JOINED);
             }
             self.care(
                 if why.is_empty() { Verdict::Compatible } else { Verdict::NeedsCare },
@@ -850,6 +878,45 @@ impl Checker<'_> {
                 format!("variants [{}] -> [{}]", of.variants.join(", "), nf.variants.join(", ")),
             );
         }
+        self.file_policy(at, of, nf);
+        self.merge_group(at, of.merge_group.as_deref(), nf.merge_group.as_deref());
+        if of.class != nf.class {
+            self.care(
+                Verdict::Compatible,
+                "field_class_changed",
+                at,
+                format!("class {} -> {}", opt(of.class.map(name_of).as_deref()), opt(nf.class.map(name_of).as_deref())),
+                "Events, exports and the privacy manifest follow the new class once the server runs it; regenerate \
+                 the manifest (`teisync-codegen --privacy`).",
+            );
+        }
+    }
+
+    /// A field joining or leaving a merge group (design §4.2). Merging stays last-writer-wins per field, so devices on
+    /// either schema converge; only the guarantee that a group's fields come from one write waits for the apps.
+    fn merge_group(&mut self, at: &str, old: Option<&str>, new: Option<&str>) {
+        match (old, new) {
+            (a, b) if a == b => {}
+            (_, Some(_)) => self.care(
+                Verdict::NeedsCare,
+                "field_merge_group_joined",
+                at,
+                format!("merge_group {} -> {}", opt(old), opt(new)),
+                MERGE_GROUP_JOINED,
+            ),
+            (Some(_), None) => self.care(
+                Verdict::Compatible,
+                "field_merge_group_left",
+                at,
+                format!("merge_group {} -> none", opt(old)),
+                "Apps on the old schema still write it with its old group, which merges the same field by field.",
+            ),
+            (None, None) => {}
+        }
+    }
+
+    /// A blob field's upload policy and retention.
+    fn file_policy(&mut self, at: &str, of: &Field, nf: &Field) {
         if (of.max_bytes, &of.types) != (nf.max_bytes, &nf.types) {
             let smaller = match (of.max_bytes, nf.max_bytes) {
                 (_, None) => false,
@@ -878,14 +945,15 @@ impl Checker<'_> {
                 self.push(Verdict::Compatible, "field_file_policy_loosened", at, what);
             }
         }
-        if of.class != nf.class {
+        if of.retain_ms != nf.retain_ms {
+            let ms = |v: Option<u64>| v.map(|n| format!("{n}ms"));
             self.care(
                 Verdict::Compatible,
-                "field_class_changed",
+                "field_retain_changed",
                 at,
-                format!("class {} -> {}", opt(of.class.map(name_of).as_deref()), opt(nf.class.map(name_of).as_deref())),
-                "Events, exports and the privacy manifest follow the new class once the server runs it; regenerate \
-                 the manifest (`teisync-codegen --privacy`).",
+                format!("retain {} -> {}", opt(ms(of.retain_ms).as_deref()), opt(ms(nf.retain_ms).as_deref())),
+                "The server sets a file's expiry from its own schema when the file is committed: files committed \
+                 before keep theirs, new commits take the new one.",
             );
         }
     }
@@ -1103,11 +1171,12 @@ fn visibility_why(o: &Collection, n: &Collection) -> String {
     }
 }
 
-/// What an added field declares beyond its type that matters to the rollout: visibility and encryption.
+/// What an added field declares beyond its type that matters to the rollout: visibility, encryption, merge group.
 fn traits(f: &Field) -> String {
     let visibility = f.visibility.is_restricted().then(|| format!(", visibility {}", f.visibility));
     let encrypt = f.server_encrypt.map(|k| format!(", server_encrypt {}", name_of(k)));
-    visibility.unwrap_or_default() + &encrypt.unwrap_or_default()
+    let group = f.merge_group.as_ref().map(|g| format!(", merge_group {g}"));
+    visibility.unwrap_or_default() + &encrypt.unwrap_or_default() + &group.unwrap_or_default()
 }
 
 /// The parameters a stream's keys take from the device.

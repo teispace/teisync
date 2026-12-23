@@ -47,7 +47,10 @@ cc = "1.13.0"
 deadpool-postgres = "0.15.0"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
-ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
+# Without `fast` (curve25519-dalek's precomputed basepoint tables): they are ~35 KB of the compressed mobile libraries
+# (#207), and without them a signature or a key derivation takes ~20 µs longer and a verification ~10% longer, little
+# next to a device's database write. The server turns `fast` back on (server/auth).
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 fastcdc = { version = "5.0.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
@@ -95,6 +98,8 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi", "json"] }
+# The OpenAPI description of the server's HTTP API (server crates only, never the SDK).
+utoipa = { version = "6.0.0", default-features = false, features = ["macros", "preserve_order", "preserve_path_order"] }
 uuid = { version = "1.29.3", default-features = false, features = ["std", "v4", "v7"] }
 zstd = { version = "0.14.5", default-features = false }
 # The export archive (teisync's `export` feature): stored and deflated entries only; flate2's pure-Rust backend.

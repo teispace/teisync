@@ -85,6 +85,7 @@ impl Store {
 
     fn with_connection(conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
         conn.set_prepared_statement_cache_capacity(crate::sql::CACHE_CAPACITY);
+        crate::fts::register(&conn)?;
         engine::prepare(&conn, &schema)?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
             DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?
@@ -281,7 +282,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut w = Writer::new(&tx, &self.schema, space, stamp, change);
         let out = f(&mut w)?;
-        let (mut ops, mut mutation, tags) = w.finish();
+        let (mut ops, mut mutation, tags) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
@@ -560,6 +561,8 @@ impl Store {
         let path = self.conn.path().filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
         self.conn.pragma_update(None, "secure_delete", true)?;
         let tx = self.conn.transaction()?;
+        // Search indexes first: their FTS5 shadow tables can't be emptied row by row.
+        crate::fts::drop_all(&tx)?;
         let tables: Vec<String> = {
             let mut st =
                 tx.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'")?;

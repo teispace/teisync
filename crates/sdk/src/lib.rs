@@ -109,8 +109,8 @@ pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
     Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
-    PendingTarget, PendingTouch, RecordRef, Row, SeriesPart, SeriesRange, SeriesRead, Store, StoreError, UploadState,
-    Window, Writer,
+    PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit,
+    SeriesPart, SeriesRange, SeriesRead, Snippet, Store, StoreError, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -781,6 +781,32 @@ impl Client {
         self.read(Store::left_spaces)
     }
 
+    /// Searches the records of table collection `collection` on this device, in `space` or in every space, for `text`
+    /// (design §14.2 B6): records whose `fts` fields hold every word, the last one as a prefix unless the text ends
+    /// with a space, best first, at most `limit` (0 takes [`SEARCH_DEFAULT_LIMIT`]). It reads the device's own index
+    /// only, so it works offline and a search in a private space never reaches the server. See [`Store::search`].
+    pub fn search(
+        &self,
+        space: Option<SpaceId>,
+        collection: &str,
+        text: &str,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, Error> {
+        self.read(|s| s.search(space, collection, text, limit, None))
+    }
+
+    /// [`Client::search`], with an excerpt of the best-matching field of each hit, marked up as `snippet` says.
+    pub fn search_snippets(
+        &self,
+        space: Option<SpaceId>,
+        collection: &str,
+        text: &str,
+        limit: u32,
+        snippet: &Snippet,
+    ) -> Result<Vec<SearchHit>, Error> {
+        self.read(|s| s.search(space, collection, text, limit, Some(snippet)))
+    }
+
     /// Takes spaces off [`Client::left_spaces`] once the app has told the person.
     pub fn dismiss_left_spaces(&self, spaces: &[SpaceId]) -> Result<(), Error> {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
@@ -808,6 +834,29 @@ impl Client {
         let id = self.store.lock().unwrap_or_else(PoisonError::into_inner).subscribe(stream, params)?;
         let _ = self.cmds.send(Cmd::Subscribed(id));
         Ok(id)
+    }
+
+    /// Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most `limit`
+    /// records (1 to 1000; 0: 50), the first page with an empty `cursor`, the next with the [`Window::next_cursor`] of the
+    /// page before. Each page is a subscription of its own (the same stream, params, limit and cursor give the same
+    /// id), kept on this device as a window and read with [`Client::window`], offline too; unsubscribe from the pages
+    /// the app no longer shows, and their records go after the window TTL.
+    pub fn subscribe_page(
+        &self,
+        stream: &str,
+        params: &std::collections::BTreeMap<String, Value>,
+        limit: u32,
+        cursor: &[u8],
+    ) -> Result<u64, Error> {
+        let mut params = params.clone();
+        let limit = if limit == 0 { teisync_client::DEFAULT_PAGE } else { limit };
+        params.insert(teisync_client::LIMIT_PARAM.into(), Value::I64(i64::from(limit)));
+        if cursor.is_empty() {
+            params.remove(teisync_client::CURSOR_PARAM);
+        } else {
+            params.insert(teisync_client::CURSOR_PARAM.into(), Value::Bytes(cursor.to_vec()));
+        }
+        self.subscribe(stream, &params)
     }
 
     /// Asks the server for the subscription's window again (pull to refresh).

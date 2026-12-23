@@ -167,6 +167,7 @@ fn every_message_survives_the_wire() {
         ids: vec![(CollectionId(1), RecordId::new_v7(1))],
         records: vec![],
         checksum: 0xdead_beef,
+        next_cursor: vec![4, 5],
     };
     assert_eq!(to_client(&mut c, &mut s, window.clone()), window);
 }

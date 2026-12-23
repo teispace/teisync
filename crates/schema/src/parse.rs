@@ -105,6 +105,8 @@ struct RawCollection {
     #[serde(default)]
     indexes: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    fts: Vec<String>,
+    #[serde(default)]
     parent: Option<String>,
     #[serde(default)]
     on_delete: Option<String>,
@@ -189,6 +191,8 @@ struct RawField {
     #[serde(default)]
     types: Vec<String>,
     #[serde(default)]
+    retain: Option<String>,
+    #[serde(default)]
     retired: bool,
     #[serde(default)]
     franking: bool,
@@ -204,6 +208,8 @@ struct RawField {
     aliases: Vec<String>,
     #[serde(default)]
     deprecated: Option<RawDeprecated>,
+    #[serde(default)]
+    merge_group: Option<String>,
 }
 
 /// `deprecated = true`, or the reason.
@@ -257,6 +263,38 @@ fn subject_of(
         Some(f) if !f.retired => Ok(Some(f.tag)),
         _ => Err(bad(format!("collection `{coll}`: subject: no live field `{name}`"))),
     }
+}
+
+/// The fields full-text search reads (`fts`, design §14.2 B6): live text fields (or lists and sets of text) of a
+/// table collection, each named once by its name.
+fn fts_of(
+    coll: &str,
+    rc: &RawCollection,
+    kind: CollectionKind,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Vec<String>, SchemaError> {
+    if rc.fts.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{coll}`: only table collections have fts")));
+    }
+    let mut seen = BTreeSet::new();
+    for name in &rc.fts {
+        if !seen.insert(name.as_str()) {
+            return Err(bad(format!("collection `{coll}`: fts names `{name}` twice")));
+        }
+        match fields.get(name) {
+            Some(f) if !f.retired && f.ty.is_text_like() => {}
+            Some(f) if !f.retired => {
+                return Err(bad(format!(
+                    "collection `{coll}`: fts field `{name}` must be text, list<text> or set<text>"
+                )));
+            }
+            _ => return Err(bad(format!("collection `{coll}`: fts: no live field `{name}`"))),
+        }
+    }
+    Ok(rc.fts.clone())
 }
 
 /// What a kv collection's log keeps (`log`, `ttl_ms`, design §5): only kv collections have one, and only one that
@@ -376,6 +414,7 @@ impl Schema {
             check_franking(name, kind, &fields).and_then(|()| check_aliases(name, &fields))?;
             let mut visibility = resolve_visibility(name, rc, &mut fields)?;
             let permits = permits_of(name, rc, &spaces, &mut visibility, &mut fields)?;
+            check_merge_groups(name, &fields, &permits)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -388,6 +427,7 @@ impl Schema {
                 }
             }
             let subject = subject_of(name, rc, &fields)?;
+            let fts = fts_of(name, rc, kind, &fields)?;
             let collection = Collection {
                 name: name.clone(),
                 id: CollectionId(rc.id),
@@ -401,6 +441,7 @@ impl Schema {
                 delete: if rc.edit_restores { DeletePolicy::EditRestores } else { DeletePolicy::DeleteWins },
                 fields,
                 indexes: rc.indexes.clone(),
+                fts,
                 parent: series_parent(raw, name, rc, kind)?,
                 log: kv_log(name, rc, kind)?,
                 sync: rc.sync,
@@ -872,9 +913,15 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         (_, None) => None,
         (_, Some(_)) => return Err(bad(format!("field `{at}`: only blob fields have `upload`"))),
     };
-    if (rf.max_bytes.is_some() || !rf.types.is_empty()) && ty != FieldType::Blob {
-        return Err(bad(format!("field `{at}`: only blob fields have `max_bytes` and `types`")));
+    if (rf.max_bytes.is_some() || !rf.types.is_empty() || rf.retain.is_some()) && ty != FieldType::Blob {
+        return Err(bad(format!("field `{at}`: only blob fields have `max_bytes`, `types` and `retain`")));
     }
+    let retain_ms = match rf.retain.as_deref() {
+        None => None,
+        Some(r) => Some(crate::files::parse_retain(r).ok_or_else(|| {
+            bad(format!("field `{at}`: `retain` is a whole number of `s`, `m`, `h` or `d` from 1 second to 36500 days, not `{r}`"))
+        })?),
+    };
     if rf.max_bytes == Some(0) {
         return Err(bad(format!("field `{at}`: `max_bytes` must be at least 1")));
     }
@@ -895,6 +942,17 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             "field `{at}`: a local field is never uploaded: no franking, exposed, blob, server_encrypt or visibility"
         )));
     }
+    if let Some(g) = &rf.merge_group {
+        if !is_ident(g) {
+            return Err(bad(format!("field `{at}`: merge_group `{g}` must be lower_snake_case, 1–48 characters")));
+        }
+        if !matches!(merge, MergeKind::Lww | MergeKind::Ref) || rf.local || rf.franking || ty == FieldType::Blob {
+            return Err(bad(format!(
+                "field `{at}`: a merge_group holds synced last-writer-wins fields (merge lww or ref), not files or \
+                 franking commitments"
+            )));
+        }
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -906,6 +964,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         variants: rf.variants.clone(),
         max_bytes: rf.max_bytes,
         types: rf.types.clone(),
+        retain_ms,
         retired: rf.retired,
         franking: rf.franking,
         class: rf.class,
@@ -913,12 +972,35 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         visibility: Visibility::Space,
         local: rf.local,
         aliases: rf.aliases.clone(),
+        merge_group: rf.merge_group.clone(),
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
             Some(RawDeprecated::Why(why)) => Some(why.clone()),
         },
     })
+}
+
+/// Merge groups (design §4.2): each has at least two live fields, and its fields are read by
+/// the same members and written under the same `access` group, since every write of one writes them all.
+fn check_merge_groups(coll: &str, fields: &BTreeMap<String, Field>, permits: &Permits) -> Result<(), SchemaError> {
+    let mut groups: BTreeMap<&str, Vec<&Field>> = BTreeMap::new();
+    for f in fields.values().filter(|f| !f.retired) {
+        if let Some(g) = &f.merge_group {
+            groups.entry(g.as_str()).or_default().push(f);
+        }
+    }
+    for (g, members) in &groups {
+        let at = |m: &str| bad(format!("collection `{coll}`: merge_group `{g}` {m}"));
+        if members.len() < 2 {
+            return Err(at("needs at least two live fields"));
+        }
+        let access = |f: &Field| permits.groups.iter().find(|(_, a)| a.fields.contains(&f.tag)).map(|(n, _)| n);
+        if members.iter().any(|f| f.visibility != members[0].visibility || access(f) != access(members[0])) {
+            return Err(at("has fields with different visibility or access groups"));
+        }
+    }
+    Ok(())
 }
 
 /// A field's aliases are names like any other, and none of them is the name or another alias of a field of the
@@ -1229,6 +1311,42 @@ kind = "append"
     }
 
     #[test]
+    fn merge_groups() {
+        let schema = |fields: &str, rest: &str| {
+            Schema::from_toml(&format!(
+                "version = 1\n[collections.p]\nid = 1\n{rest}\n[collections.p.fields]\n{fields}"
+            ))
+        };
+        let ok = schema(
+            r#"lat = { tag = 1, type = "f64", merge_group = "position" }
+lon = { tag = 2, type = "f64", merge_group = "position" }
+name = { tag = 3, type = "text" }
+old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
+            "",
+        )
+        .unwrap();
+        let p = ok.collection("p").unwrap();
+        assert_eq!(p.merge_group(FieldTag(2)), vec![FieldTag(1), FieldTag(2)]);
+        assert_eq!(p.merge_group(FieldTag(3)), Vec::<FieldTag>::new());
+        assert_eq!(p.merge_group(FieldTag(4)), Vec::<FieldTag>::new(), "a retired field is in no group");
+        let pair = |a: &str, b: &str| format!("x = {{ tag = 1, {a} }}\ny = {{ tag = 2, {b} }}");
+        let g = r#"type = "i64", merge_group = "g""#;
+        for (fields, rest, want) in [
+            (pair(g, r#"type = "i64""#), String::new(), "at least two"),
+            (pair(g, r#"type = "i64", merge_group = "G""#), String::new(), "lower_snake_case"),
+            (pair(g, r#"type = "i64", merge = "max", merge_group = "g""#), String::new(), "lww or ref"),
+            (pair(g, r#"type = "i64", local = true, merge_group = "g""#), String::new(), "lww or ref"),
+            (pair(g, r#"type = "blob", merge_group = "g""#), String::new(), "not files"),
+            (pair(g, r#"type = "bytes", franking = true, merge_group = "g""#), String::new(), "not files"),
+            (pair(g, &format!("{g}, visibility = \"roles:[1]\"")), String::new(), "different visibility"),
+            (pair(g, g), "[collections.p.access.groups.money]\nfields = [\"x\"]\nupdate = [1]".into(), "access groups"),
+        ] {
+            let e = schema(&fields, &rest).unwrap_err().to_string();
+            assert!(e.contains(want), "{fields} {rest}: {e}");
+        }
+    }
+
+    #[test]
     fn refuses_broken_rules() {
         let cases = [
             (
@@ -1366,6 +1484,26 @@ colour="red""#,
         ] {
             assert!(Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err());
         }
+    }
+
+    #[test]
+    fn fts_names_live_text_fields_of_a_table() {
+        let fields = "fields = { title = { tag = 1, type = \"text\" }, tags = { tag = 2, type = \"list<text>\" }, \
+                      n = { tag = 3, type = \"i64\" }, gone = { tag = 4, type = \"text\", retired = true }, \
+                      memo = { tag = 5, type = \"text\", local = true }, \
+                      label = { tag = 6, type = \"text\", aliases = [\"name\"] } }";
+        let s = Schema::from_toml(&format!(
+            "version = 1\n[collections.note]\nid = 1\n{fields}\nfts = [\"title\", \"tags\", \"memo\"]"
+        ))
+        .unwrap();
+        assert_eq!(s.collections["note"].fts, ["title", "tags", "memo"]);
+        let none = Schema::from_toml(&format!("version = 1\n[collections.note]\nid = 1\n{fields}")).unwrap();
+        assert_eq!(none.collections["note"].fts, Vec::<String>::new(), "not searchable unless it says so");
+        for bad in ["[\"n\"]", "[\"gone\"]", "[\"nothing\"]", "[\"title\", \"title\"]", "[\"name\"]"] {
+            let toml = format!("version = 1\n[collections.note]\nid = 1\n{fields}\nfts = {bad}");
+            assert!(Schema::from_toml(&toml).is_err(), "{bad}");
+        }
+        assert!(Schema::from_toml("version = 1\n[collections.p]\nid = 1\nkind = \"kv\"\nfts = [\"x\"]").is_err());
     }
 
     #[test]

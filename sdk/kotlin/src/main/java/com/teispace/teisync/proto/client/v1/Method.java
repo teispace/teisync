@@ -1127,6 +1127,15 @@ public enum Method
    * <code>METHOD_LEAVE_WITH = 330;</code>
    */
   METHOD_LEAVE_WITH(330),
+  /**
+   * <pre>
+   * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+   * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+   * </pre>
+   *
+   * <code>METHOD_SEARCH = 350;</code>
+   */
+  METHOD_SEARCH(350),
   UNRECOGNIZED(-1),
   ;
 
@@ -2241,6 +2250,15 @@ public enum Method
    * <code>METHOD_LEAVE_WITH = 330;</code>
    */
   public static final int METHOD_LEAVE_WITH_VALUE = 330;
+  /**
+   * <pre>
+   * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+   * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+   * </pre>
+   *
+   * <code>METHOD_SEARCH = 350;</code>
+   */
+  public static final int METHOD_SEARCH_VALUE = 350;
 
 
   @java.lang.Override
@@ -2398,6 +2416,7 @@ public enum Method
       case 322: return METHOD_DENY_SUPPORT;
       case 323: return METHOD_REVOKE_SUPPORT;
       case 330: return METHOD_LEAVE_WITH;
+      case 350: return METHOD_SEARCH;
       default: return null;
     }
   }

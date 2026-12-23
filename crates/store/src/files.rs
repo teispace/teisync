@@ -273,6 +273,52 @@ impl Store {
         at.min(self.now_ms().saturating_add(MAX_TRANSFER_WAIT_MS))
     }
 
+    /// Records when the server stops keeping `blob` (`None`: it keeps it), as a download told this device.
+    pub fn set_file_expiry(&mut self, blob: [u8; 16], expires_ms: Option<u64>) -> Result<(), StoreError> {
+        match expires_ms {
+            Some(at) => self.conn.exec(
+                "INSERT INTO _ts_blob_expiry (blob, expires_ms) VALUES (?1, ?2) \
+                 ON CONFLICT (blob) DO UPDATE SET expires_ms = excluded.expires_ms",
+                params![&blob[..], ms(at)],
+            )?,
+            None => self.conn.exec("DELETE FROM _ts_blob_expiry WHERE blob = ?1", params![&blob[..]])?,
+        };
+        Ok(())
+    }
+
+    /// When the server stops keeping `blob`, as last told; `None` when it keeps it or nothing was told.
+    pub fn file_expiry(&self, blob: [u8; 16]) -> Result<Option<u64>, StoreError> {
+        let at: Option<i64> = self
+            .conn
+            .row("SELECT expires_ms FROM _ts_blob_expiry WHERE blob = ?1", params![&blob[..]], |r| r.get(0))
+            .optional()?;
+        Ok(at.map(|a| u64::try_from(a).unwrap_or(0)))
+    }
+
+    /// Up to `limit` files whose expiry has passed, forgotten here: the caller drops their copies.
+    pub fn take_expired_files(&mut self, limit: usize) -> Result<Vec<[u8; 16]>, StoreError> {
+        let now = ms(self.now_ms());
+        let ids: Vec<Vec<u8>> = {
+            let mut st = self.conn.prepare_cached(
+                "SELECT blob FROM _ts_blob_expiry WHERE expires_ms <= ?1 ORDER BY expires_ms LIMIT ?2",
+            )?;
+            st.query_map(params![now, i64::try_from(limit).unwrap_or(i64::MAX)], |r| r.get(0))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            self.conn.exec("DELETE FROM _ts_blob_expiry WHERE blob = ?1", params![&id[..]])?;
+            out.push(blob_id(&id)?);
+        }
+        Ok(out)
+    }
+
+    /// The earliest file expiry still ahead, for the worker to wake then.
+    pub fn next_file_expiry(&self) -> Result<Option<u64>, StoreError> {
+        let at: Option<i64> = self.conn.row("SELECT min(expires_ms) FROM _ts_blob_expiry", [], |r| r.get(0))?;
+        Ok(at.map(|a| u64::try_from(a).unwrap_or(0)))
+    }
+
     /// When the next queued release, or upload when `uploads`, is due (Unix ms), or `None` when nothing waits: the
     /// transfer worker sleeps until then instead of polling. A retry time further than [`MAX_TRANSFER_WAIT_MS`]
     /// ahead (set before the clock went back) counts as now.
@@ -343,6 +389,25 @@ mod tests {
         assert_eq!(s.upload_state([1; 16]).unwrap(), Some(UploadState::Done));
         assert_eq!(s.upload_state([2; 16]).unwrap(), Some(UploadState::Failed("403 Forbidden".into())));
         assert_eq!(s.upload_state([3; 16]).unwrap(), None);
+    }
+
+    #[test]
+    fn file_expiries_are_kept_and_taken_once_passed() {
+        let clock = Arc::new(Fake::default());
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut s = Store::open_in_memory(schema, clock.clone()).unwrap();
+        assert_eq!(s.next_file_expiry().unwrap(), None);
+        s.set_file_expiry([1; 16], Some(100)).unwrap();
+        s.set_file_expiry([2; 16], Some(50)).unwrap();
+        s.set_file_expiry([3; 16], Some(70)).unwrap();
+        s.set_file_expiry([3; 16], None).unwrap();
+        assert_eq!((s.file_expiry([1; 16]).unwrap(), s.file_expiry([3; 16]).unwrap()), (Some(100), None));
+        assert_eq!(s.next_file_expiry().unwrap(), Some(50));
+        assert_eq!(s.take_expired_files(10).unwrap(), Vec::<[u8; 16]>::new());
+        clock.0.store(100, Ordering::Relaxed);
+        assert_eq!(s.take_expired_files(10).unwrap(), vec![[2; 16], [1; 16]]);
+        assert_eq!(s.take_expired_files(10).unwrap(), Vec::<[u8; 16]>::new(), "taken once");
+        assert_eq!(s.next_file_expiry().unwrap(), None);
     }
 
     #[test]

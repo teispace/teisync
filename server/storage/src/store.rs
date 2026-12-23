@@ -17,10 +17,10 @@ use crate::types::{
     ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
     KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -210,6 +210,11 @@ pub trait SyncStore: Send + Sync + 'static {
     /// space that had released it holds it again. Returns `true` when the space didn't hold it, and only then
     /// writes `events` to the outbox (with the space's head), in the same transaction. A file may be in several
     /// spaces.
+    ///
+    /// `expires_ms`: when the hold ends by its field's retention (design §9), for a hold this call makes (a hold
+    /// already held keeps its own; one whose retention ended at `now_ms` counts as released, and is held again with
+    /// the new one); the file is then scheduled for collection at that time, unless a later time is already set (an
+    /// upload's expiry: objects other devices are still uploading stay until then).
     #[allow(clippy::too_many_arguments)]
     fn blob_attach(
         &self,
@@ -219,6 +224,7 @@ pub trait SyncStore: Send + Sync + 'static {
         size: u64,
         account: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
@@ -250,6 +256,17 @@ pub trait SyncStore: Send + Sync + 'static {
         space: SpaceId,
         blob: [u8; 16],
         released_before: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Forgets `space`'s hold on `blob` if its retention ended at or before `now_ms` (design §9); returns whether it
+    /// did, and only then writes `events`.
+    fn blob_expire(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
@@ -1256,6 +1273,45 @@ pub trait SyncStore: Send + Sync + 'static {
         after: Option<(TenantId, SpaceId, RecordId)>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<ScannedRecord>, StoreError>> + Send;
+
+    /// Writes search rows outside a commit (building a collection's search index from stored records, design §14.2
+    /// B6), each with the seq of the record it was made from, unless the row holds a later one (a commit got there
+    /// first). `terms: None` removes the row unless it is later. [`StoreError::SpaceNotFound`] when the space is gone.
+    fn search_index(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        rows: &[(SearchUpsert, Seq)],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The records of collection `coll` in `space` whose search terms match every one of `terms`, in record id order,
+    /// at most `limit` (1 to 1000). Unranked: a backend's ranking reads statistics of every tenant's rows, so the
+    /// caller ranks from each record's own terms. Nothing when `terms` is empty or a term isn't
+    /// [clean](SearchTerm::is_clean).
+    fn search(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RecordId>, StoreError>> + Send;
+
+    /// The collections whose search index is built, with the spec it was built from
+    /// (`teisync_schema::search::server_spec`).
+    fn search_built(&self) -> impl Future<Output = Result<Vec<(CollectionId, [u8; 16])>, StoreError>> + Send;
+
+    /// Marks collection `coll`'s search index as built from `spec`.
+    fn search_mark(
+        &self,
+        coll: CollectionId,
+        spec: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Forgets collection `coll`'s search index: its rows in every tenant and space, and its mark. Returns how many
+    /// rows went.
+    fn search_forget(&self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// The rules (stream definitions) whose buckets are built.
     fn rules_built(&self) -> impl Future<Output = Result<Vec<[u8; 16]>, StoreError>> + Send;

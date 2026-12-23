@@ -318,6 +318,9 @@ enum Method {
   // LeaveWithRequest -> LeaveWithReply. Moves the records this account created in a space to another space, then
   // leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
   METHOD_LEAVE_WITH = 330;
+  // SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
+  // Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
+  METHOD_SEARCH = 350;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -744,6 +747,11 @@ message SubscribeRequest {
   string stream = 1;
   // Its parameters.
   map<string, teisync.sync.v1.ValueMsg> params = 2;
+  // Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+  // cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+  uint32 limit = 3;
+  // The page after the first: the next_cursor of the page before (empty: the first page).
+  bytes cursor = 4;
 }
 
 // The subscription.
@@ -800,6 +808,9 @@ message Window {
   optional string error = 7;
   // The records, in order, as visible on this device (records not on the device are skipped).
   repeated Row rows = 8;
+  // A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+  // more pages, or a stream that isn't paged.
+  bytes next_cursor = 9;
 }
 
 // How a file is stored.
@@ -1737,6 +1748,53 @@ message LeaveWithRequest {
   bytes to = 2;
   // How long to wait for the server, in milliseconds.
   uint64 timeout_ms = 3;
+}
+
+// Searches the records of a table collection this device holds for text in its `fts` fields: records holding
+// every word (the last one as a prefix unless the text ends with a space; case and diacritics don't matter; FTS5
+// query syntax is taken as words), best first. Text with no word finds nothing. Records in Trash aren't found. Fails
+// with NOT_FOUND for an unknown collection and INVALID for one without `fts` fields.
+message SearchRequest {
+  // The space (16 bytes); empty searches every space.
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // What the person typed.
+  string text = 3;
+  // The most hits: 0 takes 20, at most 1000.
+  uint32 limit = 4;
+  // Asks for an excerpt of the best-matching field of each hit, marked up so.
+  SearchSnippet snippet = 5;
+}
+
+// How a search marks up each hit's excerpt.
+message SearchSnippet {
+  // Put before each matched word.
+  string open = 1;
+  // Put after each matched word.
+  string close = 2;
+  // Put where the excerpt cuts the text.
+  string ellipsis = 3;
+  // The most words in the excerpt: 0 takes 16, at most 64.
+  uint32 tokens = 4;
+}
+
+// The hits, best first.
+message SearchReply {
+  // One per record found.
+  repeated SearchHit hits = 1;
+}
+
+// One record a search found.
+message SearchHit {
+  // Its space (16 bytes).
+  bytes space = 1;
+  // Its id (16 bytes).
+  bytes id = 2;
+  // How well it matches (BM25, higher is better).
+  double score = 3;
+  // The excerpt, when the request asked for one.
+  optional string snippet = 4;
 }
 
 // What it did.

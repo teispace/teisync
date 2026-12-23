@@ -76,6 +76,7 @@ pub const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
+fts = ["title", "tags"]
 [collections.note.fields]
 title = { tag = 1, type = "text" }
 odo   = { tag = 2, type = "i64", merge = "max" }
@@ -83,11 +84,14 @@ stars = { tag = 3, type = "i64", merge = "counter" }
 tags  = { tag = 4, type = "set<text>" }
 meta  = { tag = 5, type = "map<i64>" }
 born  = { tag = 6, type = "i64", merge = "immutable" }
+lat   = { tag = 7, type = "f64", merge_group = "position" }
+lon   = { tag = 8, type = "f64", merge_group = "position" }
 [collections.prefs]
 id = 2
 kind = "kv"
 [collections.task]
 id = 3
+fts = ["status", "title"]
 [collections.task.fields]
 owner  = { tag = 1, type = "uuid" }
 status = { tag = 2, type = "text" }
@@ -1270,10 +1274,18 @@ impl Sim {
         let secret = self.private == Some(space);
         let schema_coll = CollectionId(1);
         let d = &mut self.devs[i];
+        // Notes the device holds: it may write half of their merge group and the store writes the rest.
+        let held: Vec<bool> = ops
+            .iter()
+            .map(|r| {
+                let rec = RecordId::derived(space, schema_coll, &[(*r % 6) as u8]);
+                d.store.get(space, "note", rec).is_ok_and(|row| row.is_some())
+            })
+            .collect();
         let ((), change) = d
             .store
             .write(space, |w| {
-                for r in &ops {
+                for (r, held) in ops.iter().zip(&held) {
                     let rec = RecordId::derived(space, schema_coll, &[(*r % 6) as u8]);
                     let v = (r >> 8) % 1000;
                     let word = if secret { format!("{SECRET}{v}") } else { format!("w{v}") };
@@ -1283,7 +1295,15 @@ impl Sim {
                             rec,
                             [("title", word.as_str().into()), ("born", Value::I64(v as i64)), ("stars", Value::I64(1))],
                         )?,
-                        1 | 2 => w.set("note", rec, "title", word.as_str())?,
+                        1 => w.set("note", rec, "title", word.as_str())?,
+                        // Half of a merge group on a note the device holds (the store writes the other half with
+                        // it), or the whole group.
+                        2 => {
+                            w.set("note", rec, if v % 2 == 0 { "lat" } else { "lon" }, v as f64)?;
+                            if !held {
+                                w.set("note", rec, if v % 2 == 0 { "lon" } else { "lat" }, -(v as f64))?;
+                            }
+                        }
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,
@@ -1843,6 +1863,7 @@ impl Sim {
         }
         self.report.board_held = held;
         self.check_orders()?;
+        self.check_search()?;
         // The private space: every device that holds its key agrees.
         if let Some(p) = self.private {
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
@@ -1860,6 +1881,38 @@ impl Sim {
                         return Err(format!("dev{i} and dev{j} differ in the private space"));
                     }
                     Some(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every device's search indexes hold exactly the live records of their collection, with the text the table
+    /// holds and its search keys (#185): the triggers kept them in step through every write, apply, snapshot,
+    /// eviction and drop.
+    fn check_search(&self) -> R<()> {
+        for (i, d) in self.devs.iter().enumerate() {
+            // What each indexed column holds: text as is, a set's items joined.
+            let items =
+                "(CASE WHEN json_valid(r.tags) THEN (SELECT group_concat(value, ' ') FROM json_each(r.tags)) END)";
+            for (coll, id, cols) in [("note", 1, ["r.title", items]), ("task", 3, ["r.status", "r.title"])] {
+                let sql = format!(
+                    "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0), (SELECT count(*) FROM _ts_fts_{id}), \
+                     (SELECT count(*) FROM c_{coll} r JOIN _ts_fts_{id}_ids x ON x.space = r._space AND x.id = r.id \
+                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {a} AND f.c1 IS {b} \
+                      AND f.kd IS teisync_search_keys('d', {a}, {b}) AND f.kl IS teisync_search_keys('l', {a}, {b}))",
+                    a = cols[0],
+                    b = cols[1]
+                );
+                let row = d.store.query(&sql, &[]).map_err(|e| format!("dev{i}: {e}"))?;
+                let n = |k: usize| row.first().and_then(|r| r.get(k)).cloned().unwrap_or_default();
+                if n(0) != n(1) || n(0) != n(2) {
+                    return Err(format!(
+                        "dev{i}: {coll}'s search index is out of step: {:?} live records, {:?} indexed, {:?} matching",
+                        n(0),
+                        n(1),
+                        n(2)
+                    ));
                 }
             }
         }

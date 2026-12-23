@@ -66,59 +66,169 @@ use teisync_storage::{Member, MemberState, StoreError, SyncStore};
 
 use crate::Gateway;
 use crate::devices::refusal;
-use crate::rest::{fail, fail_kind, hex, principal, principal_read, unhex_vec};
+use crate::rest::{fail, fail_kind, hex, person, principal, principal_read, unhex_vec};
 
-#[derive(Deserialize)]
+/// A new private space.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = NewPrivateSpace)]
 struct SpaceIn {
+    /// The space id (a UUID the device chose).
     id: String,
+    /// The space's kind, from the schema.
     kind: String,
 }
 
-#[derive(Deserialize)]
+/// A recovery envelope.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = RecoveryEnvelopeSet)]
 struct EnvelopeIn {
+    /// Hex of the envelope: the account root key sealed under a secret the server never sees, signed by the
+    /// account.
     envelope: String,
 }
 
-#[derive(Deserialize)]
+/// A passkey wrap.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = PasskeyWrapSet)]
 struct WrapIn {
+    /// Hex of a postcard `PasskeyWrap` for the credential in the path.
     wrap: String,
 }
 
-#[derive(Deserialize)]
+/// The account's new card and box, after it revoked a device.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = AccountBoxSet)]
 struct BoxIn {
+    /// Hex of the account's new `AccountCard`.
     card: String,
+    /// Hex of the `AccountBox` that seals the new box key to each device the account keeps.
     #[serde(rename = "box")]
     account_box: String,
 }
 
-#[derive(Deserialize)]
+/// A move to a new identity.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = IdentityChangeSet)]
 struct IdentityIn {
+    /// Hex of a postcard `IdentityChange`, starting at the pinned identity.
     change: String,
+    /// Hex of the new identity's `AccountCard`.
     card: String,
+    /// The caller's device id (UUID), as its token names it: it stays.
     device: String,
 }
 
-#[derive(Deserialize)]
+/// A fresh start.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = AccountReset)]
 struct ResetIn {
+    /// Hex of the new identity's `AccountCard`.
     card: String,
 }
 
-#[derive(Deserialize)]
+/// An admin's signed `Delete` entry.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = PrivateSpaceDelete)]
 struct DeleteIn {
+    /// Hex of a postcard `KeyPayload`: the log's next entry, a `Delete`.
     entry: String,
 }
 
-#[derive(Deserialize)]
+/// Key events to append.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = KeyEvents)]
 struct KeysIn {
+    /// Each the hex of a postcard `KeyPayload`: membership entries, device certificates, wrapped epoch keys.
     events: Vec<String>,
+}
+
+/// Where appended key events went.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `post_keys` writes it with `json!`
+struct KeyEventsPosted {
+    /// Each event's position in the space's key log, in the order given.
+    seqs: Vec<u64>,
+}
+
+/// A private space just deleted.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `delete` writes it with `json!`
+struct PrivateSpaceDeleted {
+    /// How many members it had.
+    members: u64,
+}
+
+/// An account's card.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `card` writes it with `json!`
+struct AccountCardOut {
+    /// Hex of its `AccountCard`.
+    card: String,
+}
+
+/// The caller's account box.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `get_box` writes it with `json!`
+struct AccountBoxOut {
+    /// Hex of its `AccountBox`.
+    #[schema(rename = "box")]
+    account_box: String,
+}
+
+/// The devices a new identity or a fresh start removed.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `put_identity` and `put_reset` write it with `json!`
+struct DevicesRevoked {
+    /// Their ids (UUIDs).
+    revoked: Vec<String>,
+}
+
+/// The caller's newest identity change.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `get_identity` writes it with `json!`
+struct IdentityChangeOut {
+    /// Hex of the postcard `IdentityChange`.
+    change: String,
+}
+
+/// Whether the caller's account has keys.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `has_keys` writes it with `json!`
+struct AccountHasKeys {
+    /// True once a device of the account registered its card.
+    keys: bool,
+}
+
+/// The caller's recovery envelope for a method.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `get_recovery` writes it with `json!`
+struct RecoveryEnvelopeOut {
+    /// Hex of the envelope.
+    envelope: String,
+}
+
+/// A passkey wrap.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `get_passkey` writes it with `json!`
+struct PasskeyWrapOut {
+    /// Hex of the postcard `PasskeyWrap`.
+    wrap: String,
+}
+
+/// The credentials holding a passkey wrap.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `list_passkeys` writes it with `json!`
+struct PasskeyList {
+    /// Each a credential ref: hex of 32 bytes.
+    passkeys: Vec<String>,
 }
 
 /// The routes, on the gateway's state.
@@ -153,6 +263,24 @@ fn keys_refusal(e: &CoreError) -> Response {
     }
 }
 
+/// Creates a private space.
+///
+/// `POST /v1/spaces`: creates a private space with the caller as its only member and admin (201; 200 when the
+/// caller already made it; 409 when the id is taken).
+#[utoipa::path(
+    post,
+    path = "/v1/spaces",
+    operation_id = "createPrivateSpace",
+    tag = "keys",
+    request_body = SpaceIn,
+    responses(
+        (status = 200, description = "The caller made it already"),
+        (status = 201, description = "Created"),
+        (status = 403, description = "Refused, or over the account's `spaces` limit (`quota`)", body = crate::openapi::Error),
+        (status = 409, description = "The id is taken", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -182,6 +310,28 @@ async fn create<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Appends key events to a private space.
+///
+/// `POST /v1/spaces/{space}/keys`: appends key events in one transaction: membership entries, device certificates,
+/// wrapped epoch keys (409 when another admin changed the membership first: pull the space's keys and build the
+/// change again). Leaving (`Leave`, signed by the leaver), handing over a role (`SetRole`, by an admin) and the
+/// rotation that follows a leave (`Rotate` and its wrapped keys, by any remaining member) go here too; the log's
+/// rules decide who may.
+#[utoipa::path(
+    post,
+    path = "/v1/spaces/{space}/keys",
+    operation_id = "postKeyEvents",
+    tag = "keys",
+    params(("space" = String, Path, description = "The space id (UUID)")),
+    request_body = KeysIn,
+    responses(
+        (status = 200, description = "Appended", body = KeyEventsPosted),
+        (status = 403, description = "The log's rules refuse an event", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+        (status = 409, description = "The membership changed first: pull the keys and build the change again", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn post_keys<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
@@ -209,6 +359,27 @@ async fn post_keys<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Deletes a private space.
+///
+/// `POST /v1/spaces/{space}/delete`: deletes a private space on an admin's signed `Delete` entry (the log's next
+/// one). The entry goes to every member's connections, then the space and everything in it are erased and its
+/// files left to garbage collection (403 when the signer isn't an admin; 409 when the log moved on, or the space
+/// was deleted with another entry). Repeating the same entry after a failure finishes the erase.
+#[utoipa::path(
+    post,
+    path = "/v1/spaces/{space}/delete",
+    operation_id = "deletePrivateSpace",
+    tag = "keys",
+    params(("space" = String, Path, description = "The space id (UUID)")),
+    request_body = DeleteIn,
+    responses(
+        (status = 200, description = "Deleted", body = PrivateSpaceDeleted),
+        (status = 403, description = "The signer isn't an admin", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+        (status = 409, description = "The log moved on, or the space was deleted with another entry", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn delete<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(space): Path<String>,
@@ -231,6 +402,22 @@ async fn delete<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads an account's card.
+///
+/// `GET /v1/accounts/{account}/card`: an account's card (404 when it has none). Members use it to add the account
+/// to a space. A read-only credential may call it.
+#[utoipa::path(
+    get,
+    path = "/v1/accounts/{account}/card",
+    operation_id = "getAccountCard",
+    tag = "keys",
+    params(("account" = String, Path, description = "The account id (UUID)")),
+    responses(
+        (status = 200, description = "The card", body = AccountCardOut),
+        (status = 404, description = "The account has no card", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn card<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(account): Path<String>,
@@ -248,12 +435,30 @@ async fn card<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Moves the caller's account to a new box key.
+///
+/// `PUT /v1/account/box`: moves the caller's account to a random box key after it revoked a device (design §7.3):
+/// the new card and the `AccountBox` that seals the key to each device the account keeps (204; 409 when the account
+/// already has a newer one).
+#[utoipa::path(
+    put,
+    path = "/v1/account/box",
+    operation_id = "setAccountBox",
+    tag = "keys",
+    request_body = BoxIn,
+    responses(
+        (status = 204, description = "Stored"),
+        (status = 403, description = "Refused", body = crate::openapi::Error),
+        (status = 409, description = "The account already has a newer one", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn put_box<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
     Json(body): Json<BoxIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -266,6 +471,21 @@ async fn put_box<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads the caller's account box.
+///
+/// `GET /v1/account/box`: the caller's account box (404 while the account has none). A device takes its grant
+/// from it.
+#[utoipa::path(
+    get,
+    path = "/v1/account/box",
+    operation_id = "getAccountBox",
+    tag = "keys",
+    responses(
+        (status = 200, description = "The box", body = AccountBoxOut),
+        (status = 404, description = "The account has no account box", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn get_box<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -281,12 +501,31 @@ async fn get_box<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Moves the caller's account to a new identity.
+///
+/// `PUT /v1/account/identity`: "lock everything" (design §7.3). The change must start at the pinned identity and
+/// the card be the new identity's; `device` (the caller's, as its token names it) and the devices the change hands
+/// the new root key to stay, every other device is removed and its connections closed, and every recovery envelope
+/// goes (403 when the change starts at another identity).
+#[utoipa::path(
+    put,
+    path = "/v1/account/identity",
+    operation_id = "changeIdentity",
+    tag = "keys",
+    request_body = IdentityIn,
+    responses(
+        (status = 200, description = "Changed", body = DevicesRevoked),
+        (status = 403, description = "The change starts at another identity, or the device isn't the token's", body = crate::openapi::Error),
+        (status = 409, description = "Refused: the identity moved on", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn put_identity<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
     Json(body): Json<IdentityIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -309,12 +548,33 @@ async fn put_identity<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Starts the caller's account fresh.
+///
+/// `PUT /v1/account/reset`: "start fresh" (design §7.3), on its sign-in alone, when every device and the recovery
+/// code are lost: the account is re-pinned to the card's identity, every device removed and its connections closed,
+/// every recovery envelope deleted, and each private space the account is in gets a reset notice (404 when the
+/// account has no keys yet; 409 when the card is the current identity). Only the identity provider's step-up guards
+/// it.
+#[utoipa::path(
+    put,
+    path = "/v1/account/reset",
+    operation_id = "resetAccount",
+    tag = "keys",
+    request_body = ResetIn,
+    responses(
+        (status = 200, description = "Reset", body = DevicesRevoked),
+        (status = 403, description = "Refused", body = crate::openapi::Error),
+        (status = 404, description = "The account has no keys yet", body = crate::openapi::Error),
+        (status = 409, description = "The card is the current identity", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn put_reset<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
     Json(body): Json<ResetIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -334,6 +594,21 @@ async fn put_reset<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads the caller's newest identity change.
+///
+/// `GET /v1/account/identity`: the caller's newest identity change (404 when it has none, or when the newest is a
+/// fresh start). A device the account kept opens its new root key from it.
+#[utoipa::path(
+    get,
+    path = "/v1/account/identity",
+    operation_id = "getIdentityChange",
+    tag = "keys",
+    responses(
+        (status = 200, description = "The change", body = IdentityChangeOut),
+        (status = 404, description = "No identity change", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn get_identity<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -349,6 +624,20 @@ async fn get_identity<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Says whether the caller's account has keys.
+///
+/// `GET /v1/account/keys`: true once a device of the account registered its card. A new phone asks it before it
+/// holds any key, to offer "recover or link" or "create a key"; the answer says nothing else about the account.
+#[utoipa::path(
+    get,
+    path = "/v1/account/keys",
+    operation_id = "accountHasKeys",
+    tag = "keys",
+    responses(
+        (status = 200, description = "Whether it has keys", body = AccountHasKeys),
+    ),
+    security(("device" = [])),
+)]
 async fn has_keys<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
@@ -363,13 +652,30 @@ async fn has_keys<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Stores the caller's recovery envelope for a method.
+///
+/// `PUT /v1/recovery/{method}`: stores the caller's recovery envelope for a method (design §7.4): the account root
+/// key sealed under a secret the server never sees, signed by the account. Methods starting `passkey-` are refused.
+#[utoipa::path(
+    put,
+    path = "/v1/recovery/{method}",
+    operation_id = "setRecoveryEnvelope",
+    tag = "recovery",
+    params(("method" = String, Path, description = "The recovery method's name (not starting `passkey-`)")),
+    request_body = EnvelopeIn,
+    responses(
+        (status = 204, description = "Stored"),
+        (status = 403, description = "Another identity signed it", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn put_recovery<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(method): Path<String>,
     headers: HeaderMap,
     Json(body): Json<EnvelopeIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -382,12 +688,28 @@ async fn put_recovery<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads the caller's recovery envelope for a method.
+///
+/// `GET /v1/recovery/{method}`: the caller's envelope (404 when it has none). A new device signs in, fetches it and
+/// opens it with the secret.
+#[utoipa::path(
+    get,
+    path = "/v1/recovery/{method}",
+    operation_id = "getRecoveryEnvelope",
+    tag = "recovery",
+    params(("method" = String, Path, description = "The recovery method's name (not starting `passkey-`)")),
+    responses(
+        (status = 200, description = "The envelope", body = RecoveryEnvelopeOut),
+        (status = 404, description = "No envelope for this method", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn get_recovery<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(method): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -403,13 +725,30 @@ fn credential(path: &str) -> Result<[u8; 32], Response> {
     crate::rest::unhex::<32>(path).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "credential must be 64 hex characters"))
 }
 
+/// Stores a passkey wrap.
+///
+/// `PUT /v1/recovery/passkeys/{credential}`: stores the caller's passkey wrap for a credential. 400 when the wrap
+/// names another credential, 403 when another identity signed it, 403 (`quota`) at 16.
+#[utoipa::path(
+    put,
+    path = "/v1/recovery/passkeys/{credential}",
+    operation_id = "setPasskeyWrap",
+    tag = "recovery",
+    params(("credential" = String, Path, description = "Hex of the credential's 32-byte ref (SHA-256 of the WebAuthn credential id)")),
+    request_body = WrapIn,
+    responses(
+        (status = 204, description = "Stored"),
+        (status = 403, description = "Another identity signed it, or 16 are stored (`quota`)", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn put_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(cred): Path<String>,
     headers: HeaderMap,
     Json(body): Json<WrapIn>,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -426,12 +765,27 @@ async fn put_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Reads a passkey wrap.
+///
+/// `GET /v1/recovery/passkeys/{credential}`: the wrap (404 when there is none).
+#[utoipa::path(
+    get,
+    path = "/v1/recovery/passkeys/{credential}",
+    operation_id = "getPasskeyWrap",
+    tag = "recovery",
+    params(("credential" = String, Path, description = "Hex of the credential's 32-byte ref (SHA-256 of the WebAuthn credential id)")),
+    responses(
+        (status = 200, description = "The wrap", body = PasskeyWrapOut),
+        (status = 404, description = "No passkey wrap for this credential", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn get_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(cred): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -446,12 +800,27 @@ async fn get_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Removes a passkey wrap.
+///
+/// `DELETE /v1/recovery/passkeys/{credential}`: removes it (204; 404 when there was none).
+#[utoipa::path(
+    delete,
+    path = "/v1/recovery/passkeys/{credential}",
+    operation_id = "deletePasskeyWrap",
+    tag = "recovery",
+    params(("credential" = String, Path, description = "Hex of the credential's 32-byte ref (SHA-256 of the WebAuthn credential id)")),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 404, description = "No passkey wrap for this credential", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn delete_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path(cred): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -466,11 +835,24 @@ async fn delete_passkey<S: SyncStore, A: Authenticator, B: Bus>(
     }
 }
 
+/// Lists the credentials holding a passkey wrap.
+///
+/// `GET /v1/recovery/passkeys`: the credentials holding a wrap.
+#[utoipa::path(
+    get,
+    path = "/v1/recovery/passkeys",
+    operation_id = "listPasskeys",
+    tag = "recovery",
+    responses(
+        (status = 200, description = "The credentials", body = PasskeyList),
+    ),
+    security(("device" = [])),
+)]
 async fn list_passkeys<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+    let p = match person(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -481,3 +863,25 @@ async fn list_passkeys<S: SyncStore, A: Authenticator, B: Bus>(
         Err(e) => keys_refusal(&e),
     }
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(
+    create,
+    post_keys,
+    delete,
+    card,
+    put_box,
+    get_box,
+    put_identity,
+    get_identity,
+    put_reset,
+    has_keys,
+    put_recovery,
+    get_recovery,
+    put_passkey,
+    get_passkey,
+    delete_passkey,
+    list_passkeys
+))]
+pub(crate) struct Doc;

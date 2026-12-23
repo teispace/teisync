@@ -25,6 +25,13 @@
 //! file declared with none is stored as `application/octet-stream` under a typed policy. Objects that no field
 //! could take are deleted at the refused commit; others stay for their own commit (another device's upload of the
 //! same file) or the upload expiry.
+//!
+//! **Retention.** A field's `retain` (design §9) gives the hold a commit makes an expiry: past it the file can't be
+//! read through that space (`410`, kind `not_found`; `404` once collected), garbage collection forgets the hold
+//! (`file.removed`) and, once no space holds the file, deletes its objects (not before the upload expiry the
+//! upload request set, so objects another device is still uploading stay). A download answers the file's `expires_at_ms` (the latest
+//! expiry among the holds the caller reads it through; absent when one has none), so devices drop their copies
+//! then.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +94,7 @@ impl Default for FilePolicy {
 pub struct GcReport {
     /// Files looked at.
     pub looked: u64,
-    /// Released holds forgotten after their grace period.
+    /// Holds forgotten: released past their grace period, or past their retention.
     pub purged: u64,
     /// Files whose objects were deleted (no space held them).
     pub deleted: u64,
@@ -123,8 +130,9 @@ impl<S, A, BS> std::fmt::Debug for Files<S, A, BS> {
 }
 
 /// One object of a file.
-#[derive(Deserialize, Serialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone, Debug, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileObject)]
 pub struct ObjectIn {
     /// `c` chunk, `m` manifest, `d` direct bytes, `v` variant.
     pub kind: String,
@@ -136,8 +144,10 @@ pub struct ObjectIn {
     pub size: u64,
 }
 
-#[derive(Deserialize)]
+/// A request for the URLs of a file's objects.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileBatch)]
 struct BatchIn {
     /// `upload` or `download`.
     operation: String,
@@ -146,6 +156,7 @@ struct BatchIn {
     space: String,
     /// The file's id (32 hex).
     blob: String,
+    /// 1 to 1000 objects.
     objects: Vec<ObjectIn>,
     /// The blob field the file is for (`collection.field`, uploads): its upload policy applies.
     #[serde(default)]
@@ -158,13 +169,18 @@ struct BatchIn {
     forms: bool,
 }
 
-#[derive(Deserialize)]
+/// A commit of an uploaded file to a space.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileCommit)]
 struct CommitIn {
+    /// The space that holds the file.
     space: String,
+    /// The file's id (32 hex).
     blob: String,
     /// The file's size, for quotas.
     size: u64,
+    /// Every object of the file (1 to 1000); each must be stored.
     objects: Vec<ObjectIn>,
     /// As in the upload request.
     #[serde(default)]
@@ -174,25 +190,52 @@ struct CommitIn {
     media_type: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// A space letting go of a file.
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = FileRelease)]
 struct ReleaseIn {
+    /// The space that no longer needs the file.
     space: String,
+    /// The file's id (32 hex).
     blob: String,
 }
 
-#[derive(Deserialize)]
+/// The query of a usage read.
+#[derive(Deserialize, utoipa::IntoParams)]
 #[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
 struct UsageIn {
     /// A space to report too (hex or uuid, as elsewhere).
     space: Option<String>,
 }
 
-#[derive(Serialize)]
+/// An object's key, and what to do to move its bytes.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = FileObjectUrl)]
 struct ObjectOut {
+    /// The object's key in the store.
     key: String,
     /// What to do; `null` when the object is already stored (upload).
+    #[schema(value_type = Option<PresignedRequest>)]
     action: Option<Presigned>,
+}
+
+/// A request the device makes itself, to the object store (`teisync_blobstore::Presigned`).
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `Presigned` is what is serialised
+struct PresignedRequest {
+    /// `PUT`, `POST` or `GET`.
+    method: String,
+    /// Where.
+    url: String,
+    /// Headers to send with it, as `[name, value]` pairs.
+    headers: Vec<Vec<String>>,
+    /// `POST` only (`forms`): the form fields to send, in this order, as `[name, value]` pairs of a
+    /// `multipart/form-data` body whose last part is the object's bytes, named `file` (an S3 POST policy upload).
+    fields: Option<Vec<Vec<String>>>,
+    /// When the URL stops working (Unix milliseconds).
+    expires_at_ms: u64,
 }
 
 /// The routes: `POST /v1/files/batch`, `/commit` and `/release`, and `GET /v1/files/usage`.
@@ -386,24 +429,94 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         }
     }
 
-    async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
+    /// Whether `p` may add `blob` to a space, or upload its objects: a file no space holds yet is whoever uploads it,
+    /// and one some space holds already only someone who reads it there ([`Self::can_read`]). A blob id alone (seen
+    /// in a record, or in a space left since) gives neither the file's bytes nor a hold that keeps it from deletion
+    /// (#188). Not closed: a file no space holds yet (its upload hasn't been committed) is taken by whoever commits
+    /// it first, and the check isn't in the commit's transaction; binding a blob id to its first uploader closes both.
+    async fn may_take(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
+        let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(unavailable)?;
+        if holders.is_empty() {
+            return Ok(());
+        }
+        match self.can_read(p, blob).await {
+            Ok(_) => Ok(()),
+            // Busy, or every hold it reads the file through has expired: said as such.
+            Err(r) if matches!(r.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE) => Err(r),
+            Err(_) => Err(fail(StatusCode::FORBIDDEN, "the file belongs to a space this account doesn't read")),
+        }
+    }
+
+    /// Whether `p` may download `blob`: a member of a space that holds it, its retention not passed. Returns the
+    /// file's expiry for `p`: the latest among those holds, `None` when one of them keeps it (`410` when every
+    /// hold `p` reads it through has expired).
+    async fn can_read(&self, p: &Principal, blob: BlobId) -> Result<Option<i64>, Response> {
         let busy = |_| fail(StatusCode::SERVICE_UNAVAILABLE, "try again");
-        let holders = self.store.blob_spaces(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
-        for s in holders {
-            if self
+        let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(busy)?;
+        let now = self.clock.now_ms() as i64;
+        let (mut readable, mut expired, mut latest) = (false, false, Some(i64::MIN));
+        for h in holders {
+            let member = self
                 .store
-                .membership(p.tenant, s, p.account)
+                .membership(p.tenant, h.space, p.account)
                 .await
                 .map_err(busy)?
-                .is_some_and(|m| m.state == MemberState::Active)
-            {
-                return Ok(());
+                .is_some_and(|m| m.state == MemberState::Active);
+            if !member {
+                continue;
+            }
+            match h.expires_ms {
+                Some(at) if at <= now => expired = true,
+                Some(at) => {
+                    readable = true;
+                    latest = latest.map(|l| l.max(at));
+                }
+                None => {
+                    readable = true;
+                    latest = None;
+                }
             }
         }
-        Err(fail(StatusCode::NOT_FOUND, "no such file"))
+        if readable {
+            Ok(latest)
+        } else if expired {
+            Err(fail_kind(StatusCode::GONE, ErrorKind::NotFound, "the file expired"))
+        } else {
+            Err(fail(StatusCode::NOT_FOUND, "no such file"))
+        }
     }
 }
 
+/// Gets URLs to upload or download a file's objects.
+///
+/// `POST /v1/files/batch`: devices ask for presigned URLs and move the bytes themselves (design §9). An upload needs
+/// write access to the space; objects already stored get no URL (chunks are content-addressed, so a retry or a
+/// resumed upload sends only what is missing). It schedules the file for collection, so bytes nobody commits don't
+/// stay. A download needs membership of any space that holds the file. Read-only credentials may download, support
+/// access may do both. 503 (`kind: retry`) when the space takes no writes now.
+#[utoipa::path(
+    post,
+    path = "/v1/files/batch",
+    operation_id = "fileUrls",
+    tag = "files",
+    request_body = BatchIn,
+    responses(
+        (status = 200, description = "A URL per object", body = FileUrls),
+        (status = 403, description = "No write access to the space, or a read-only credential uploading", body = crate::openapi::Error),
+        (status = 404, description = "No such file (download)", body = crate::openapi::Error),
+        (status = 410, description = "The file's retention ended (`kind: not_found`, download)", body = crate::openapi::Error),
+        (
+            status = 413, description = "An object, or the file, is larger than the field allows (JSON), or the body is over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+        (
+            status = 415, description = "The file's media type isn't one the field takes (JSON), or the body isn't `application/json` (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+        (status = 507, description = "A files quota (`kind: quota`) is used up", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn batch<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -445,11 +558,16 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         return fail(StatusCode::FORBIDDEN, "this credential is read-only");
     }
     let mut policy = FieldPolicy::default();
+    // A download's file expiry (retention), for the device to drop its copies then.
+    let mut expires = None;
     if upload {
         let space = match f.can_add(&p, &body.space).await {
             Ok(s) => s,
             Err(r) => return r,
         };
+        if let Err(r) = f.may_take(&p, blob).await {
+            return r;
+        }
         policy = match f.upload_policy(body.field.as_deref(), body.media_type.as_deref()) {
             Ok(p) => p,
             Err(r) => return r,
@@ -474,8 +592,11 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         if let Err(e) = f.store.blob_gc_schedule(p.tenant, *blob.as_bytes(), due).await {
             return unavailable(e);
         }
-    } else if let Err(r) = f.can_read(&p, blob).await {
-        return r;
+    } else {
+        match f.can_read(&p, blob).await {
+            Ok(e) => expires = e,
+            Err(r) => return r,
+        }
     }
     let ttl = f.policy.url_ttl;
     let mut out = Vec::with_capacity(body.objects.len());
@@ -506,7 +627,22 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         }
         out.push(ObjectOut { key, action });
     }
-    Json(serde_json::json!({ "objects": out })).into_response()
+    let mut answer = serde_json::json!({ "objects": out });
+    if let Some(at) = expires {
+        answer["expires_at_ms"] = at.into();
+    }
+    Json(answer).into_response()
+}
+
+/// The URLs of a file's objects.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `batch_inner` writes it with `json!`
+struct FileUrls {
+    /// In the order asked.
+    objects: Vec<ObjectOut>,
+    /// Downloads: when the file stops being readable by its field's retention (Unix milliseconds), the latest
+    /// among the holds the caller reads it through; absent when one of them keeps it. Devices drop copies then.
+    expires_at_ms: Option<u64>,
 }
 
 /// The device's request as an event's actor.
@@ -514,6 +650,32 @@ const fn actor(p: &Principal) -> Actor {
     Actor { source: "device", account: Some(p.account), device: p.device, cause: None }
 }
 
+/// Commits an uploaded file to a space.
+///
+/// `POST /v1/files/commit`: checks the quotas and that every object is stored, then records that the space holds
+/// the file (`file.added`). The account that commits it pays for it. Support access may commit.
+#[utoipa::path(
+    post,
+    path = "/v1/files/commit",
+    operation_id = "commitFile",
+    tag = "files",
+    request_body = CommitIn,
+    responses(
+        (status = 204, description = "Committed"),
+        (status = 403, description = "No write access to the space", body = crate::openapi::Error),
+        (status = 409, description = "An object isn't uploaded yet", body = crate::openapi::Error),
+        (
+            status = 413, description = "The file is larger than the field allows (JSON), or the body is over the server's limit (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+        (
+            status = 415, description = "The file's media type isn't one the field takes (JSON), or the body isn't `application/json` (text)",
+            content((crate::openapi::Error = "application/json"), (String = "text/plain")),
+        ),
+        (status = 507, description = "A files quota (`kind: quota`) is used up", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn commit<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -546,6 +708,9 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     let Some(blob) = unhex::<16>(&body.blob).map(BlobId::from_bytes) else {
         return fail(StatusCode::BAD_REQUEST, "bad blob");
     };
+    if let Err(r) = f.may_take(&p, blob).await {
+        return r;
+    }
     if body.objects.is_empty() || body.objects.len() > MAX_OBJECTS {
         return fail(StatusCode::BAD_REQUEST, "1 to 1000 objects per request");
     }
@@ -592,12 +757,31 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         Err(r) => return r,
     };
     let now = f.clock.now_ms() as i64;
-    match f.store.blob_attach(p.tenant, space, id, body.size, p.account, now, events).await {
+    let expires = policy.retain_ms.map(|r| now.saturating_add(i64::try_from(r).unwrap_or(i64::MAX)));
+    match f.store.blob_attach(p.tenant, space, id, body.size, p.account, now, expires, events).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => unavailable(e),
     }
 }
 
+/// Releases a file from a space.
+///
+/// `POST /v1/files/release`: says a space no longer needs the file (`file.released`): it stops counting for quotas
+/// at once, stays readable through the release grace period, and then goes (`file.removed`; the objects are
+/// deleted when no space holds it). Committing it again before then takes it back. Idempotent: releasing a file the
+/// space doesn't hold answers the same. Support access may release.
+#[utoipa::path(
+    post,
+    path = "/v1/files/release",
+    operation_id = "releaseFile",
+    tag = "files",
+    request_body = ReleaseIn,
+    responses(
+        (status = 204, description = "Released (or not held)"),
+        (status = 403, description = "No write access to the space", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn release<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -643,6 +827,23 @@ async fn release_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     }
 }
 
+/// Reads the file bytes the account (and a space) hold, and their quotas.
+///
+/// `GET /v1/files/usage`: how many file bytes the account holds and its quota (its own, set by the app's backend, or
+/// the server's default), and with `space` the same for that space (the caller must be an active member). Released
+/// files don't count. Read-only credentials and support access may read.
+#[utoipa::path(
+    get,
+    path = "/v1/files/usage",
+    operation_id = "fileUsage",
+    tag = "files",
+    params(UsageIn),
+    responses(
+        (status = 200, description = "The bytes and quotas", body = FileUsage),
+        (status = 404, description = "No such space, or the caller isn't an active member", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
 async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
     State(f): State<Arc<Files<S, A, BS>>>,
     headers: HeaderMap,
@@ -679,6 +880,26 @@ async fn usage<S: SyncStore, A: Authenticator, BS: BlobStore>(
     Json(out).into_response()
 }
 
+/// File bytes held, and their quotas.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `usage` writes it with `json!`
+struct FileUsage {
+    /// The account's.
+    account: FileBytes,
+    /// The space's, when the query names one.
+    space: Option<FileBytes>,
+}
+
+/// File bytes held somewhere, and the quota there.
+#[derive(Debug, utoipa::ToSchema)]
+#[allow(dead_code)] // a description: `usage` writes it with `json!`
+struct FileBytes {
+    /// Bytes held (released files don't count).
+    bytes: u64,
+    /// The quota in bytes; `null` for none.
+    quota: Option<u64>,
+}
+
 impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
     /// One garbage-collection round: leases up to [`FilePolicy::gc_batch`] files that are due, forgets holds
     /// released longer than the grace period ago (`file.removed`), and deletes the objects of files no space
@@ -713,6 +934,22 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         let holders = self.store.blob_holders(d.tenant, d.blob).await.map_err(|e| e.to_string())?;
         let (mut purged, mut left, mut next) = (0u64, 0usize, None::<i64>);
         for h in holders {
+            // A hold whose retention ended goes, released or not.
+            if h.expires_ms.is_some_and(|at| at <= now) {
+                let events = self
+                    .file_events(FileEvent::Removed, d.tenant, h.space, Actor::system(), &d.blob, h.size)
+                    .await
+                    .map_err(|_| "events unavailable".to_owned())?;
+                if self.store.blob_expire(d.tenant, h.space, d.blob, now, events).await.map_err(|e| e.to_string())? {
+                    purged += 1;
+                } else {
+                    left += 1;
+                }
+                continue;
+            }
+            if let Some(at) = h.expires_ms {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
             match h.released_ms {
                 Some(at) if at <= cutoff => {
                     let events = self
@@ -743,7 +980,7 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
             self.blobs.delete_prefix(&prefix).await.map_err(|e| e.to_string())?;
         }
         match next {
-            // Some holds are still within their grace period: look again when the first one ends.
+            // Some holds are still within their grace period or retention: look again when the first one ends.
             Some(due) if left > 0 => self.store.blob_gc_schedule(d.tenant, d.blob, due).await,
             _ => self.store.blob_gc_done(d.tenant, d.blob, d.leased_until_ms).await,
         }
@@ -776,3 +1013,8 @@ fn rand_u32() -> u32 {
     use std::hash::{BuildHasher, RandomState};
     RandomState::new().hash_one(std::time::Instant::now()) as u32
 }
+
+/// The OpenAPI description of these routes (`crate::openapi`).
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(batch, commit, release, usage))]
+pub(crate) struct Doc;

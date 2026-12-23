@@ -33,12 +33,12 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids,
+    plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -76,6 +76,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0031_api_keys.sql"),
     include_str!("migrations/0032_support_requests.sql"),
     include_str!("migrations/0033_space_authors.sql"),
+    include_str!("migrations/0034_blob_retention.sql"),
+    include_str!("migrations/0035_record_search.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -185,10 +187,10 @@ where
     teisync_storage::retry_conflicts(op, lock_conflict, run).await
 }
 
-/// A stored refresh token: family, account, device, expiry, used.
-/// A `blobs` row: space, size, account, released.
-type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
+/// A `blobs` row: space, size, account, released, expires.
+type HolderRow = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>, Option<i64>);
 
+/// A stored refresh token: family, account, device, expiry, used.
 type SessionRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, bool);
 
 fn is_dup(e: &mysql_async::Error) -> bool {
@@ -1172,25 +1174,31 @@ impl SyncStore for MyStore {
         size: u64,
         a: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
         retried("blob_attach", || async {
             let mut tx = self.write_tx().await?;
             let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
-            let prior: Option<Option<i64>> = tx
+            let prior: Option<(Option<i64>, Option<i64>)> = tx
                 .exec_first(
-                    "SELECT released_ms FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ? FOR UPDATE",
+                    "SELECT released_ms, expires_ms FROM blobs
+                     WHERE tenant_id = ? AND blob_id = ? AND space_id = ? FOR UPDATE",
                     (tb.clone(), b(&blob), sb.clone()),
                 )
                 .await
                 .my()?;
+            // A hold whose retention ended is gone for reads: committing again takes it back, as a released one.
+            let still_held = |(released, expires): (Option<i64>, Option<i64>)| {
+                released.is_none() && expires.is_none_or(|at| at > now_ms)
+            };
             let added = match prior {
-                Some(None) => false,
-                Some(Some(_)) => {
+                Some(p) if still_held(p) => false,
+                Some(_) => {
                     tx.exec_drop(
-                        "UPDATE blobs SET released_ms = NULL, account_id = ?
+                        "UPDATE blobs SET released_ms = NULL, account_id = ?, expires_ms = ?
                          WHERE tenant_id = ? AND blob_id = ? AND space_id = ?",
-                        (b(a.as_bytes()), tb, b(&blob), sb),
+                        (b(a.as_bytes()), expires_ms.map_or(Value::NULL, int), tb.clone(), b(&blob), sb.clone()),
                     )
                     .await
                     .my()?;
@@ -1199,15 +1207,26 @@ impl SyncStore for MyStore {
                 None => {
                     // A racing attach inserts the same row; then this one adds nothing.
                     tx.exec_drop(
-                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
-                         VALUES (?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
-                        (tb, b(&blob), sb, u(size), int(now_ms), b(a.as_bytes())),
+                        "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms)
+                         VALUES (?, ?, ?, ?, ?, ?, ?) AS new ON DUPLICATE KEY UPDATE size = blobs.size",
+                        (
+                            tb.clone(),
+                            b(&blob),
+                            sb.clone(),
+                            u(size),
+                            int(now_ms),
+                            b(a.as_bytes()),
+                            expires_ms.map_or(Value::NULL, int),
+                        ),
                     )
                     .await
                     .my()?;
                     tx.affected_rows() == 1
                 }
             };
+            if added && let Some(at) = expires_ms {
+                gc_schedule(&mut tx, t, blob, at).await?;
+            }
             if added {
                 let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&mut tx, t, s, &events, |_| head).await?;
@@ -1252,23 +1271,52 @@ impl SyncStore for MyStore {
         let mut c = self.conn().await?;
         let rows: Vec<HolderRow> = c
             .exec(
-                "SELECT space_id, size, account_id, released_ms FROM blobs
+                "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
                  WHERE tenant_id = ? AND blob_id = ? ORDER BY space_id",
                 (b(t.as_bytes()), b(&blob)),
             )
             .await
             .my()?;
         rows.into_iter()
-            .map(|(s, size, a, released_ms)| {
+            .map(|(s, size, a, released_ms, expires_ms)| {
                 Ok(BlobHolder {
                     space: SpaceId::from_slice(&s).ok_or_else(|| corrupt("space id"))?,
                     #[allow(clippy::cast_sign_loss)]
                     size: size as u64,
                     account: a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()?,
                     released_ms,
+                    expires_ms,
                 })
             })
             .collect()
+    }
+
+    async fn blob_expire(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        retried("blob_expire", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop(
+                "DELETE FROM blobs WHERE tenant_id = ? AND blob_id = ? AND space_id = ?
+                 AND expires_ms IS NOT NULL AND expires_ms <= ?",
+                (b(t.as_bytes()), b(&blob), b(s.as_bytes()), int(now_ms)),
+            )
+            .await
+            .my()?;
+            let expired = tx.affected_rows() > 0;
+            if expired {
+                let head = read_space(&mut tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&mut tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.my()?;
+            Ok(expired)
+        })
+        .await
     }
 
     async fn blob_purge(
@@ -4254,6 +4302,91 @@ impl SyncStore for MyStore {
             .collect()
     }
 
+    async fn search_index(&self, t: TenantId, s: SpaceId, rows: &[(SearchUpsert, Seq)]) -> Result<(), StoreError> {
+        retried("search_index", || async {
+            let mut tx = self.write_tx().await?;
+            // A space deleted since the scan keeps no rows.
+            let there: Option<i64> = tx
+                .exec_first(
+                    "SELECT 1 FROM spaces WHERE tenant_id = ? AND space_id = ? LOCK IN SHARE MODE",
+                    (b(t.as_bytes()), b(s.as_bytes())),
+                )
+                .await
+                .my()?;
+            if there.is_some() {
+                write_search(&mut tx, t, s, rows).await?;
+            }
+            tx.commit().await.my()
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> Result<Vec<RecordId>, StoreError> {
+        let Some(against) = search_against(terms) else { return Ok(Vec::new()) };
+        let mut conn = self.conn().await?;
+        let rows: Vec<Vec<u8>> = conn
+            .exec(
+                "SELECT rec FROM record_search
+                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND MATCH (terms) AGAINST (? IN BOOLEAN MODE)
+                 ORDER BY rec LIMIT ?",
+                (
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    int(coll.0),
+                    Value::from(against.as_str()),
+                    int(limit.clamp(1, 1000)),
+                ),
+            )
+            .await
+            .my()?;
+        rows.iter().map(|rec| RecordId::from_slice(rec).ok_or_else(|| corrupt("record id"))).collect()
+    }
+
+    async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {
+        let mut conn = self.conn().await?;
+        let rows: Vec<(i64, Vec<u8>)> = conn.query("SELECT coll, spec FROM search_builds ORDER BY coll").await.my()?;
+        rows.into_iter()
+            .map(|(coll, spec)| {
+                let coll = u32::try_from(coll).map_err(|_| corrupt("collection id"))?;
+                let spec = <[u8; 16]>::try_from(spec.as_slice()).map_err(|_| corrupt("search spec"))?;
+                Ok((CollectionId(coll), spec))
+            })
+            .collect()
+    }
+
+    async fn search_mark(&self, coll: CollectionId, spec: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        retried("search_mark", || async {
+            let mut conn = self.conn().await?;
+            conn.exec_drop(
+                "INSERT INTO search_builds (coll, spec, built_ms) VALUES (?, ?, ?)
+                 AS new ON DUPLICATE KEY UPDATE spec = new.spec, built_ms = new.built_ms",
+                (int(coll.0), b(&spec), int(now_ms)),
+            )
+            .await
+            .my()
+        })
+        .await
+    }
+
+    async fn search_forget(&self, coll: CollectionId) -> Result<u64, StoreError> {
+        retried("search_forget", || async {
+            let mut tx = self.write_tx().await?;
+            tx.exec_drop("DELETE FROM record_search WHERE coll = ?", (int(coll.0),)).await.my()?;
+            let n = tx.affected_rows();
+            tx.exec_drop("DELETE FROM search_builds WHERE coll = ?", (int(coll.0),)).await.my()?;
+            tx.commit().await.my()?;
+            Ok(n)
+        })
+        .await
+    }
+
     async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
         let mut conn = self.conn().await?;
         let rows: Vec<Vec<u8>> = conn.query("SELECT rule FROM rules_built").await.my()?;
@@ -4758,6 +4891,8 @@ impl MyWrite {
             record_rows,
         )
         .await?;
+        let search: Vec<(SearchUpsert, Seq)> = batch.search.iter().map(|su| (su.clone(), plan.head)).collect();
+        write_search(tx, t, s, &search).await?;
         let buckets: Vec<(BucketUpsert, Seq)> = batch.buckets.iter().map(|bu| (*bu, plan.head)).collect();
         upsert_bucket_rows(tx, t, s, &buckets, false).await?;
         upsert_members(tx, t, s, &batch.members).await?;
@@ -4987,6 +5122,65 @@ async fn upsert_bucket_rows(
         values,
     )
     .await
+}
+
+/// Writes search rows, each at its seq and only over a row no later than it (a commit's head is always later; a
+/// build's seq may not be).
+async fn write_search(
+    tx: &mut Transaction<'static>,
+    t: TenantId,
+    s: SpaceId,
+    rows: &[(SearchUpsert, Seq)],
+) -> Result<(), StoreError> {
+    let mut last: BTreeMap<RecordKey, (&Option<String>, Seq)> = BTreeMap::new();
+    for (su, seq) in rows {
+        last.insert(su.key, (&su.terms, *seq));
+    }
+    let mut put = Vec::new();
+    for (k, (terms, seq)) in &last {
+        match terms {
+            Some(terms) => put.push([
+                b(t.as_bytes()),
+                b(s.as_bytes()),
+                int(k.coll.0),
+                b(k.rec.as_bytes()),
+                u(seq.0),
+                Value::from(terms.as_str()),
+            ]),
+            None => {
+                tx.exec_drop(
+                    "DELETE FROM record_search WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec = ? AND seq <= ?",
+                    (b(t.as_bytes()), b(s.as_bytes()), int(k.coll.0), b(k.rec.as_bytes()), u(seq.0)),
+                )
+                .await
+                .my()?;
+            }
+        }
+    }
+    // `terms` before `seq`: MySQL reads the updated `seq` in the assignments after it.
+    insert_rows(
+        tx,
+        "INSERT INTO record_search (tenant_id, space_id, coll, rec, seq, terms) VALUES",
+        "AS new ON DUPLICATE KEY UPDATE terms = IF(new.seq >= record_search.seq, new.terms, record_search.terms),
+           seq = IF(new.seq >= record_search.seq, new.seq, record_search.seq)",
+        put,
+    )
+    .await
+}
+
+/// The boolean-mode `AGAINST` text for `terms`: each word a required group of its terms (as prefixes when it says
+/// so). `None` when there is nothing to look for, or a term isn't clean (ASCII letters and digits are never
+/// boolean-mode syntax).
+fn search_against(terms: &[SearchTerm]) -> Option<String> {
+    if terms.is_empty() || !terms.iter().all(SearchTerm::is_clean) {
+        return None;
+    }
+    let word = |t: &SearchTerm| {
+        let star = if t.prefix { "*" } else { "" };
+        let any: Vec<String> = t.any.iter().map(|a| format!("{a}{star}")).collect();
+        format!("+({})", any.join(" "))
+    };
+    Some(terms.iter().map(word).collect::<Vec<_>>().join(" "))
 }
 
 /// Inserts `rows` with `head VALUES (…),(…) tail`, in chunks, in order.

@@ -29,12 +29,12 @@ use teisync_storage::{
     IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
     KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
     NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -79,6 +79,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0035_api_keys.sql"),
     include_str!("migrations/0036_support_requests.sql"),
     include_str!("migrations/0037_space_authors.sql"),
+    include_str!("migrations/0038_blob_retention.sql"),
+    include_str!("migrations/0039_record_search.sql"),
 ];
 
 /// Advisory lock key that serialises `migrate` across nodes ("teisync" in ASCII).
@@ -596,6 +598,70 @@ async fn upsert_members<C: GenericClient>(
 
 /// Upserts bucket rows; with `if_newer`, a row only replaces one from an earlier commit. The newest entry per
 /// (bucket, record) wins (one statement can't touch a row twice).
+/// Writes search rows, each at its seq and only over a row no later than it (a commit's head is always later; a
+/// build's seq may not be).
+async fn write_search<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    rows: &[(SearchUpsert, Seq)],
+) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // The last row per record wins (one statement can't touch a row twice).
+    let mut last: BTreeMap<RecordKey, (&Option<String>, Seq)> = BTreeMap::new();
+    for (u, seq) in rows {
+        last.insert(u.key, (&u.terms, *seq));
+    }
+    let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+    let (put, gone): (Vec<_>, Vec<_>) = last.iter().partition(|(_, (terms, _))| terms.is_some());
+    if !put.is_empty() {
+        let colls: Vec<i64> = put.iter().map(|(k, _)| i64::from(k.coll.0)).collect();
+        let recs: Vec<&[u8]> = put.iter().map(|(k, _)| &k.rec.as_bytes()[..]).collect();
+        let seqs: Vec<i64> = put.iter().map(|(_, (_, q))| q.0 as i64).collect();
+        let terms: Vec<&str> = put.iter().map(|(_, (t, _))| t.as_deref().unwrap_or_default()).collect();
+        let stmt = c
+            .prepare_cached(
+                "INSERT INTO record_search (tenant_id, space_id, coll, rec, seq, terms)
+                 SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bytea[], $5::bigint[], $6::text[])
+                 ON CONFLICT (tenant_id, space_id, coll, rec) DO UPDATE SET seq = excluded.seq, terms = excluded.terms
+                 WHERE record_search.seq <= excluded.seq",
+            )
+            .await
+            .pg()?;
+        c.execute(&stmt, &[&tb, &sb, &colls, &recs, &seqs, &terms]).await.pg()?;
+    }
+    if !gone.is_empty() {
+        let colls: Vec<i64> = gone.iter().map(|(k, _)| i64::from(k.coll.0)).collect();
+        let recs: Vec<&[u8]> = gone.iter().map(|(k, _)| &k.rec.as_bytes()[..]).collect();
+        let seqs: Vec<i64> = gone.iter().map(|(_, (_, q))| q.0 as i64).collect();
+        let stmt = c
+            .prepare_cached(
+                "DELETE FROM record_search r USING UNNEST($3::bigint[], $4::bytea[], $5::bigint[]) AS u (coll, rec, seq)
+                 WHERE r.tenant_id = $1 AND r.space_id = $2 AND r.coll = u.coll AND r.rec = u.rec AND r.seq <= u.seq",
+            )
+            .await
+            .pg()?;
+        c.execute(&stmt, &[&tb, &sb, &colls, &recs, &seqs]).await.pg()?;
+    }
+    Ok(())
+}
+
+/// The `tsquery` for `terms`: each word's terms OR-ed (as prefixes when it says so), the words AND-ed. `None` when
+/// there is nothing to look for, or a term isn't clean (ASCII letters and digits are never `tsquery` syntax).
+fn search_tsquery(terms: &[SearchTerm]) -> Option<String> {
+    if terms.is_empty() || !terms.iter().all(SearchTerm::is_clean) {
+        return None;
+    }
+    let word = |t: &SearchTerm| {
+        let star = if t.prefix { ":*" } else { "" };
+        let any: Vec<String> = t.any.iter().map(|a| format!("{a}{star}")).collect();
+        format!("({})", any.join(" | "))
+    };
+    Some(terms.iter().map(word).collect::<Vec<_>>().join(" & "))
+}
+
 async fn upsert_bucket_rows<C: GenericClient>(
     c: &C,
     t: TenantId,
@@ -1099,6 +1165,7 @@ impl SyncStore for PgStore {
         size: u64,
         a: AccountId,
         now_ms: i64,
+        expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> Result<bool, StoreError> {
         retried("blob_attach", || async {
@@ -1107,21 +1174,24 @@ impl SyncStore for PgStore {
             // Inserted, or a released hold taken again: one row back. Already held: none.
             let stmt = tx
                 .prepare_cached(
-                    "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id)
-                     VALUES ($1, $2, $3, $4, $5, $6)
+                    "INSERT INTO blobs (tenant_id, blob_id, space_id, size, created_ms, account_id, expires_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
                      ON CONFLICT (tenant_id, blob_id, space_id) DO UPDATE
-                       SET released_ms = NULL, account_id = excluded.account_id
-                       WHERE blobs.released_ms IS NOT NULL
+                       SET released_ms = NULL, account_id = excluded.account_id, expires_ms = excluded.expires_ms
+                       WHERE blobs.released_ms IS NOT NULL OR blobs.expires_ms <= excluded.created_ms
                      RETURNING 1",
                 )
                 .await
                 .pg()?;
             let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
             let added = !tx
-                .query(&stmt, &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..]])
+                .query(&stmt, &[&tb, &&blob[..], &sb, &(size as i64), &now_ms, &&a.as_bytes()[..], &expires_ms])
                 .await
                 .pg()?
                 .is_empty();
+            if added && let Some(at) = expires_ms {
+                gc_schedule(&tx, t, blob, at).await?;
+            }
             if added {
                 let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&tx, t, s, &events, |_| head).await?;
@@ -1168,7 +1238,7 @@ impl SyncStore for PgStore {
         let client = self.client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT space_id, size, account_id, released_ms FROM blobs
+                "SELECT space_id, size, account_id, released_ms, expires_ms FROM blobs
                  WHERE tenant_id = $1 AND blob_id = $2 ORDER BY space_id",
             )
             .await
@@ -1183,6 +1253,7 @@ impl SyncStore for PgStore {
                         .map(|a| AccountId::from_slice(a).ok_or_else(|| corrupt("account id")))
                         .transpose()?,
                     released_ms: get(r, 3)?,
+                    expires_ms: get(r, 4)?,
                 })
             })
             .collect()
@@ -1214,6 +1285,36 @@ impl SyncStore for PgStore {
             }
             tx.commit().await.pg()?;
             Ok(purged)
+        })
+        .await
+    }
+
+    async fn blob_expire(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        blob: [u8; 16],
+        now_ms: i64,
+        events: Vec<NewOutboxEvent>,
+    ) -> Result<bool, StoreError> {
+        retried("blob_expire", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+            let stmt = tx
+                .prepare_cached(
+                    "DELETE FROM blobs WHERE tenant_id = $1 AND blob_id = $2 AND space_id = $3
+                     AND expires_ms IS NOT NULL AND expires_ms <= $4",
+                )
+                .await
+                .pg()?;
+            let expired = tx.execute(&stmt, &[&tb, &&blob[..], &sb, &now_ms]).await.pg()? > 0;
+            if expired {
+                let head = read_space(&tx, t, s, false).await?.map_or(Seq::ZERO, |i| i.seq);
+                insert_events(&tx, t, s, &events, |_| head).await?;
+            }
+            tx.commit().await.pg()?;
+            Ok(expired)
         })
         .await
     }
@@ -4168,6 +4269,99 @@ impl SyncStore for PgStore {
             .collect()
     }
 
+    async fn search_index(&self, t: TenantId, s: SpaceId, rows: &[(SearchUpsert, Seq)]) -> Result<(), StoreError> {
+        retried("search_index", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            // A space deleted since the scan keeps no rows (its lock row is taken first, as a commit takes it).
+            let there = tx
+                .query_opt(
+                    "SELECT 1 FROM spaces WHERE tenant_id = $1 AND space_id = $2 FOR SHARE",
+                    &[&&t.as_bytes()[..], &&s.as_bytes()[..]],
+                )
+                .await
+                .pg()?
+                .is_some();
+            if there {
+                write_search(&tx, t, s, rows).await?;
+            }
+            tx.commit().await.pg()
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> Result<Vec<RecordId>, StoreError> {
+        let Some(query) = search_tsquery(terms) else { return Ok(Vec::new()) };
+        let client = self.client().await?;
+        let stmt = client
+            .prepare_cached(
+                "SELECT rec FROM record_search
+                 WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND terms_tsv @@ to_tsquery('simple', $4)
+                 ORDER BY rec LIMIT $5",
+            )
+            .await
+            .pg()?;
+        let args: [&(dyn ToSql + Sync); 5] =
+            [&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &query, &i64::from(limit.clamp(1, 1000))];
+        client
+            .query(&stmt, &args)
+            .await
+            .pg()?
+            .iter()
+            .map(|r| RecordId::from_slice(get::<&[u8]>(r, 0)?).ok_or_else(|| corrupt("record id")))
+            .collect()
+    }
+
+    async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {
+        let client = self.client().await?;
+        client
+            .query("SELECT coll, spec FROM search_builds ORDER BY coll", &[])
+            .await
+            .pg()?
+            .iter()
+            .map(|r| {
+                let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
+                let spec = <[u8; 16]>::try_from(get::<&[u8]>(r, 1)?).map_err(|_| corrupt("search spec"))?;
+                Ok((CollectionId(coll), spec))
+            })
+            .collect()
+    }
+
+    async fn search_mark(&self, coll: CollectionId, spec: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        retried("search_mark", || async {
+            let client = self.client().await?;
+            client
+                .execute(
+                    "INSERT INTO search_builds (coll, spec, built_ms) VALUES ($1, $2, $3)
+                     ON CONFLICT (coll) DO UPDATE SET spec = excluded.spec, built_ms = excluded.built_ms",
+                    &[&i64::from(coll.0), &&spec[..], &now_ms],
+                )
+                .await
+                .pg()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn search_forget(&self, coll: CollectionId) -> Result<u64, StoreError> {
+        retried("search_forget", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let n = tx.execute("DELETE FROM record_search WHERE coll = $1", &[&i64::from(coll.0)]).await.pg()?;
+            tx.execute("DELETE FROM search_builds WHERE coll = $1", &[&i64::from(coll.0)]).await.pg()?;
+            tx.commit().await.pg()?;
+            Ok(n)
+        })
+        .await
+    }
+
     async fn rules_built(&self) -> Result<Vec<[u8; 16]>, StoreError> {
         let client = self.client().await?;
         client
@@ -4727,6 +4921,8 @@ impl PgWrite {
                 .pg()?;
             c.execute(&stmt, &[&tb, &sb, &colls, &ids, &deleted, &bodies, &(plan.head.0 as i64)]).await.pg()?;
         }
+        let search: Vec<(SearchUpsert, Seq)> = batch.search.iter().map(|u| (u.clone(), plan.head)).collect();
+        write_search(c, t, s, &search).await?;
         let buckets: Vec<(BucketUpsert, Seq)> = batch.buckets.iter().map(|b| (*b, plan.head)).collect();
         upsert_bucket_rows(c, t, s, &buckets, false).await?;
         upsert_members(c, t, s, &batch.members).await?;

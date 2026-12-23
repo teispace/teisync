@@ -32,6 +32,7 @@ private val schema = """
     [collections.note]
     id = 1
     fields = { body = { tag = 1, type = "text" } }
+    fts = ["body"]
     [collections.prefs]
     id = 2
     kind = "kv"
@@ -65,6 +66,32 @@ private fun test(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) =
     runBlocking(Dispatchers.Default) { withTimeout(20_000) { block() } }
 
 class TeisyncClientTest {
+    @Test
+    fun search() = test {
+        TeisyncClient(schema).use { client ->
+            val home = newSpace()
+            val work = newSpace()
+            suspend fun note(space: ByteString, body: String) =
+                client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text(body))))).getCreated(0)
+            val a = note(home, "Trip to Pokhara")
+            val b = note(work, "Pokhara office")
+            val both = client.search("note", "pokh").map { it.id }.toSet()
+            assertEquals("the last word is a prefix, in every space", setOf(a, b), both)
+            val inHome = client.search("note", "pokhara trip ", space = home)
+            assertEquals(listOf(a), inHome.map { it.id })
+            assertEquals(home, inHome[0].space)
+            assertFalse(inHome[0].hasSnippet())
+            val marks = SearchSnippet.newBuilder().setOpen("<b>").setClose("</b>").build()
+            assertEquals("Pokhara <b>office</b>", client.search("note", "office", space = work, snippet = marks)[0].snippet)
+            assertTrue(client.search("note", "kathmandu").isEmpty())
+            // Nepali and Hindi: either script finds the other.
+            val valley = note(home, "काठमाडौं उपत्यका")
+            assertEquals(listOf(valley), client.search("note", "kathmandu ").map { it.id })
+            assertEquals(setOf(a, b), client.search("note", "पोखरा ").map { it.id }.toSet())
+            assertInvalid { client.search("ride", "x") }
+        }
+    }
+
     @Test
     fun openWriteRead() = test {
         TeisyncClient(schema).use { client ->
@@ -366,6 +393,14 @@ class TeisyncClientTest {
             val window = client.window(id)!!
             assertEquals("comments", window.stream)
             assertEquals(0L, window.listVersion)
+            // A page is a subscription of its own; no next page before the server answers.
+            val cursor = ByteString.copyFrom(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 20))
+            val page = client.subscribePage("comments", params, limit = 20, cursor = cursor)
+            assertNotEquals(id, page)
+            val paged = client.window(page)!!
+            assertEquals(cursor, paged.paramsMap["@cursor"]!!.bytesValue)
+            assertTrue(paged.nextCursor.isEmpty)
+            client.unsubscribe(page)
             client.refresh(id)
             client.unsubscribe(id)
             assertNull(client.window(id))

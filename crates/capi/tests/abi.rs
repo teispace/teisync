@@ -28,6 +28,7 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+fts = ["body"]
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -243,6 +244,27 @@ fn write_then_read_locally() {
     assert_eq!(q.rows.len(), 1);
     assert_eq!(Value::try_from(q.rows[0].values[0].clone()).unwrap(), Value::from("hi"));
 
+    // Full-text search, in the space and everywhere, with and without an excerpt.
+    let search = |space: Vec<u8>, text: &str, snippet| {
+        e.call::<pb::SearchReply>(
+            Method::Search,
+            &pb::SearchRequest { space, collection: "note".into(), text: text.into(), limit: 0, snippet },
+        )
+    };
+    let found = search(space.as_bytes().to_vec(), "h", None).unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!((found.hits[0].id.clone(), found.hits[0].space.clone()), (id.clone(), space.as_bytes().to_vec()));
+    assert_eq!(found.hits[0].snippet, None);
+    let marks = pb::SearchSnippet { open: "<".into(), close: ">".into(), ellipsis: String::new(), tokens: 0 };
+    let found = search(Vec::new(), "hi ", Some(marks)).unwrap();
+    assert_eq!(found.hits[0].snippet.as_deref(), Some("<hi>"));
+    assert_eq!(search(Vec::new(), "nothing", None).unwrap().hits, vec![]);
+    let no_fts = e.call::<pb::SearchReply>(
+        Method::Search,
+        &pb::SearchRequest { collection: "ride".into(), text: "x".into(), ..Default::default() },
+    );
+    assert_eq!(no_fts.unwrap_err().code(), ErrorCode::Invalid);
+
     let del = pb::WriteRequest {
         space: space.as_bytes().to_vec(),
         ops: vec![w(write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: id.clone() }))],
@@ -384,9 +406,18 @@ fn windows_kv_entries_and_intents_locally() {
 
     // A subscription is kept on the device before any server answers; the same stream and params give the same id.
     let params: std::collections::BTreeMap<_, _> = [("post".to_owned(), Value::from("p1").into())].into();
-    let sub = pb::SubscribeRequest { stream: "comments".into(), params: params.clone() };
+    let sub = pb::SubscribeRequest { stream: "comments".into(), params: params.clone(), ..Default::default() };
     let id = e.call::<pb::SubscribeReply>(Method::Subscribe, &sub).unwrap().id;
     assert_eq!(e.call::<pb::SubscribeReply>(Method::Subscribe, &sub).unwrap().id, id);
+    // A page of the same stream is a subscription of its own, its limit and cursor among its parameters.
+    let page = pb::SubscribeRequest { limit: 20, cursor: vec![0, 0, 0, 0, 0, 0, 0, 20], ..sub.clone() };
+    let paged = e.call::<pb::SubscribeReply>(Method::Subscribe, &page).unwrap().id;
+    assert_ne!(paged, id);
+    let w = e.call::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id: paged }).unwrap().window.unwrap();
+    assert_eq!(w.params.get("@limit"), Some(&Value::I64(20).into()));
+    assert_eq!(w.params.get("@cursor"), Some(&Value::Bytes(vec![0, 0, 0, 0, 0, 0, 0, 20]).into()));
+    assert!(w.next_cursor.is_empty(), "no page after it before the server answers");
+    let _: pb::UnsubscribeReply = e.call(Method::Unsubscribe, &pb::UnsubscribeRequest { id: paged }).unwrap();
     let w = e.call::<pb::WindowReply>(Method::Window, &pb::WindowRequest { id }).unwrap().window.unwrap();
     assert_eq!((w.id, w.stream.as_str(), w.params, w.list_version), (id, "comments", params, 0));
     assert!(w.space.is_empty() && w.rows.is_empty() && w.error.is_none());
