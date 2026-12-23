@@ -47,6 +47,8 @@ public data class Todo(
     public val extra: TeisyncValue?,
     /** `grid`: list<list<i64>>, merged lww. */
     public val grid: List<List<Long>>?,
+    /** `read_up_to`: map<i64>, merged map<max>. */
+    public val readUpTo: Map<String, Long>?,
 ) {
     /** `estimate`, the old name of `estimate_hours`. */
     @Deprecated("Renamed to estimateHours", ReplaceWith("estimateHours"))
@@ -76,6 +78,7 @@ public data class Todo(
                 notes = TeisyncRecordValue.field(row, "notes", { v0 -> TeisyncRecordValue.map(v0, TeisyncRecordValue::text) }),
                 extra = TeisyncRecordValue.field(row, "extra", TeisyncRecordValue::any),
                 grid = TeisyncRecordValue.field(row, "grid", { v0 -> TeisyncRecordValue.list(v0, { v1 -> TeisyncRecordValue.list(v1, TeisyncRecordValue::int) }) }),
+                readUpTo = TeisyncRecordValue.field(row, "read_up_to", { v0 -> TeisyncRecordValue.map(v0, TeisyncRecordValue::int) }),
             )
 
         /**
@@ -97,6 +100,7 @@ public data class Todo(
             notes: Map<String, String>? = null,
             extra: TeisyncValue? = null,
             grid: List<List<Long>>? = null,
+            readUpTo: Map<String, Long>? = null,
         ): TeisyncWriteOp {
             val _fields = LinkedHashMap<String, TeisyncValue>()
             if (title != null) _fields["title"] = TeisyncValues.text(title)
@@ -112,6 +116,7 @@ public data class Todo(
             if (notes != null) _fields["notes"] = TeisyncValues.map(notes.mapValues { (_, e0) -> TeisyncValues.text(e0) })
             if (extra != null) _fields["extra"] = extra
             if (grid != null) _fields["grid"] = TeisyncValues.list(grid.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) })
+            if (readUpTo != null) _fields["read_up_to"] = TeisyncValues.map(readUpTo.mapValues { (_, e0) -> TeisyncValues.int(e0) })
             return TeisyncOps.create(COLLECTION, _fields, id)
         }
 
@@ -184,6 +189,10 @@ public data class Todo(
         /** Writes `grid` (null clears it). */
         public fun setGrid(id: ByteString, value: List<List<Long>>?): TeisyncWriteOp =
             TeisyncOps.set(COLLECTION, id, "grid", if (value == null) TeisyncValues.NULL else TeisyncValues.list(value.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) }))
+
+        /** Puts [key] in `read_up_to`. */
+        public fun putReadUpTo(id: ByteString, key: String, value: Long): TeisyncWriteOp =
+            TeisyncOps.put(COLLECTION, id, "read_up_to", key, TeisyncValues.int(value))
 
         /** Moves a record to Trash. */
         public fun delete(id: ByteString): TeisyncWriteOp = TeisyncOps.delete(COLLECTION, id)

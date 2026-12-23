@@ -102,7 +102,7 @@ fn standard_key(secret: &str) -> Vec<u8> {
 
 /// The Standard Webhooks signature header's value: `v1,<base64 HMAC-SHA256 of "<id>.<t>.<body>">` for each
 /// secret, space-separated, in order.
-fn standard_sign(secrets: &[&str], id: &str, t: u64, body: &[u8]) -> String {
+pub(crate) fn standard_sign(secrets: &[&str], id: &str, t: u64, body: &[u8]) -> String {
     use base64::Engine;
     let one = |secret: &str| {
         let key = standard_key(secret);
