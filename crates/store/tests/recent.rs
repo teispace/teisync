@@ -1,0 +1,309 @@
+//! Load by recency (#175): old records leave the device and their changes still merge once they come back; a
+//! five-year account stays within a storage bound.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use teisync_foundation::{
+    AccountId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, Points, RecordId, Seq, SpaceGrant,
+    SpaceId, SpaceMode, SpaceStatus, Stamp, Value,
+};
+use teisync_merge::{ChangeSet, DeletePolicy, MergeKind, Op, Record, SeriesChunk};
+use teisync_schema::Schema;
+use teisync_store::{SeriesRange, Store};
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.ride]
+id = 1
+load = { instant_within = "90d", by = "started" }
+fts = ["title"]
+fields = { title = { tag = 1, type = "text" }, started = { tag = 2, type = "i64" }, likes = { tag = 3, type = "i64", merge = "counter" } }
+[collections.track]
+id = 2
+kind = "append"
+parent = "ride"
+[collections.note]
+id = 3
+fields = { at = { tag = 1, type = "i64" } }
+"#;
+const RIDE: CollectionId = CollectionId(1);
+const TRACK: CollectionId = CollectionId(2);
+const DAY: u64 = 86_400_000;
+
+struct Wall(AtomicU64);
+impl Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The server's side: each record's merged state, and the log.
+#[derive(Default)]
+struct Server {
+    records: BTreeMap<RecordId, Record>,
+    seq: u64,
+    device: DeviceSeq,
+}
+
+impl Server {
+    fn change(&mut self, space: SpaceId, at_ms: u64, ops: Vec<Op>) -> (Seq, ChangeSet) {
+        self.seq += 1;
+        self.device = DeviceSeq(self.device.0 + 1);
+        let cs = ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: space,
+            device_id: DeviceId::from_bytes([9; 16]),
+            device_seq: self.device,
+            base_seq: Seq(0),
+            hlc: Hlc::new(at_ms, 0),
+            schema: 1,
+            mutation: None,
+            ops,
+        };
+        let kinds = |t: FieldTag| (t == FieldTag(3)).then_some(MergeKind::Counter);
+        for op in &cs.ops {
+            if let (Some(id), None, true) = (op.record(), op.series_chunk(), op.collection() == RIDE) {
+                let r = self.records.entry(id).or_insert_with(|| Record::new(RIDE, id));
+                r.apply(op, Stamp::new(cs.hlc, cs.device_id), cs.change_id, &kinds, DeletePolicy::DeleteWins).unwrap();
+            }
+        }
+        (Seq(self.seq), cs)
+    }
+}
+
+fn ride(id: RecordId, title: &str, started: u64) -> Op {
+    let fields = vec![(FieldTag(1), Value::from(title)), (FieldTag(2), Value::I64(started as i64))];
+    Op::Create { coll: RIDE, rec: id, fields }
+}
+
+fn chunk(parent: RecordId, start: u64, n: usize) -> Op {
+    let values: Vec<i64> = (0..n).flat_map(|i| [start as i64 + i as i64 * 1000, 277_000_000 + i as i64]).collect();
+    let points = Points::new(2, values).unwrap().encode();
+    Op::Append {
+        coll: TRACK,
+        rec: RecordId::new_v7(start),
+        items: vec![],
+        series: Some(SeriesChunk { parent, seq: 1, points }),
+    }
+}
+
+fn open(now: u64) -> (Store, Arc<Wall>, SpaceId) {
+    open_with(SCHEMA, now)
+}
+
+fn open_with(schema: &str, now: u64) -> (Store, Arc<Wall>, SpaceId) {
+    let wall = Arc::new(Wall(AtomicU64::new(now)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(schema).unwrap()), wall.clone()).unwrap();
+    let space = SpaceId::new_v7(1);
+    let g = SpaceGrant {
+        space,
+        kind: "team".into(),
+        mode: SpaceMode::Readable,
+        status: SpaceStatus::Active,
+        role: 2,
+        parent: None,
+    };
+    s.set_grants(AccountId::new_random(), &[g]).unwrap();
+    (s, wall, space)
+}
+
+fn title(s: &Store, space: SpaceId, id: RecordId) -> Option<Value> {
+    s.get(space, "ride", id).unwrap().map(|r| r.get("title"))
+}
+
+fn points(s: &Store, space: SpaceId, id: RecordId) -> usize {
+    s.read_series(space, "track", id, SeriesRange::default()).unwrap().len()
+}
+
+/// Bytes the database's pages hold (free pages left out).
+fn used(s: &Store) -> i64 {
+    let page = s.query("SELECT page_size FROM pragma_page_size", &[]).unwrap();
+    let count = s.query("SELECT page_count FROM pragma_page_count", &[]).unwrap();
+    let free = s.query("SELECT freelist_count FROM pragma_freelist_count", &[]).unwrap();
+    let n = |v: &Vec<Vec<Value>>| match &v[0][0] {
+        Value::I64(n) => *n,
+        v => panic!("{v:?}"),
+    };
+    (n(&count) - n(&free)) * n(&page)
+}
+
+/// A ride a day for five years, each with a track of 300 points, the device syncing daily: the bytes its database
+/// uses at the end of each year.
+fn five_years(schema: &str) -> (Store, SpaceId, Vec<i64>) {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_with(schema, start);
+    let mut server = Server::default();
+    let mut sizes = Vec::new();
+    for day in 0..5 * 365 {
+        let now = start + day * DAY;
+        wall.0.store(now, Ordering::Relaxed);
+        let id = RecordId::new_v7(now);
+        let changes = vec![
+            server.change(space, now, vec![ride(id, &format!("ride {day}"), now)]),
+            server.change(space, now, vec![chunk(id, now, 300)]),
+        ];
+        s.apply_remote(space, &changes).unwrap();
+        if day % 365 == 364 {
+            sizes.push(used(&s));
+        }
+    }
+    (s, space, sizes)
+}
+
+#[test]
+fn a_five_year_account_stays_within_a_bound() {
+    let (s, space, sizes) = five_years(SCHEMA);
+    let rides = s.list(space, "ride", false).unwrap().len();
+    assert!((90..=92).contains(&rides), "the last 90 days: {rides}");
+    assert_eq!(s.evicted(space, "ride", 0).unwrap().len(), 5 * 365 - rides);
+    // Without load by recency the same account keeps every ride and track.
+    let (_, _, whole) = five_years(&SCHEMA.replace("load = { instant_within = \"90d\", by = \"started\" }\n", ""));
+    eprintln!("bytes used at the end of each year: by recency {sizes:?}, whole {whole:?}");
+    // Past the first year, what stays of an evicted ride is its marker and the ids of its two applied changes
+    // (`_ts_applied`, which the device keeps for every change): under 250 bytes, against several KB kept whole.
+    let per_ride = (sizes[4] - sizes[0]) / (4 * 365);
+    let whole_per_ride = (whole[4] - whole[0]) / (4 * 365);
+    assert!(per_ride < 250, "{per_ride} bytes a ride: {sizes:?}");
+    assert!(whole_per_ride > 5 * per_ride, "{whole_per_ride} against {per_ride}");
+    assert!(sizes[4] * 4 < whole[4], "{sizes:?} against {whole:?}");
+}
+
+#[test]
+fn opening_an_old_record_takes_it_back_and_a_skipped_change_still_merges() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    let mut server = Server::default();
+    let (old, new) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    let changes = vec![
+        server.change(space, start, vec![ride(old, "old ride", start)]),
+        server.change(space, start, vec![chunk(old, start, 50)]),
+        server.change(space, start, vec![Op::Add { coll: RIDE, rec: old, tag: FieldTag(3), delta: 2 }]),
+    ];
+    s.apply_remote(space, &changes).unwrap();
+    let found = |s: &Store| s.search(Some(space), "ride", "old", 10, None).unwrap().len();
+    assert_eq!(found(&s), 1);
+
+    // 100 days later the ride is past the window: it goes, with its track and its search entry.
+    let later = start + 100 * DAY;
+    wall.0.store(later, Ordering::Relaxed);
+    let c = server.change(space, later, vec![ride(new, "new ride", later)]);
+    s.apply_remote(space, &[c]).unwrap();
+    s.evict_old().unwrap();
+    assert_eq!(title(&s, space, old), None);
+    assert_eq!(points(&s, space, old), 0);
+    assert_eq!(found(&s), 0, "the search index follows");
+    assert!(s.is_evicted(space, "ride", old).unwrap() && !s.is_evicted(space, "ride", new).unwrap());
+    assert_eq!(s.evicted(space, "ride", 0).unwrap(), vec![(old, start as i64)]);
+
+    // Another device likes it (seq 5) and this one writes a title while it is gone: neither shows yet.
+    let before = server.records[&old].clone();
+    let like = server.change(space, later, vec![Op::Add { coll: RIDE, rec: old, tag: FieldTag(3), delta: 1 }]);
+    s.apply_remote(space, &[like.clone()]).unwrap();
+    s.write(space, |w| w.set("ride", old, "title", "renamed")).unwrap();
+    assert_eq!(title(&s, space, old), None, "a partial record never shows");
+    assert!(s.due_fetches(10).unwrap().is_empty(), "nothing made it recent");
+
+    // A fetch the server answered before the like (as of seq 4) is not taken: the like would be lost.
+    s.fetched(space, Seq(4), &[before], &[], &[], true).unwrap();
+    assert_eq!(title(&s, space, old), None);
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, old)], "due again");
+
+    // The server's state as of seq 5 is taken: the like merges with what came before, the local title on top,
+    // and its track comes back. The like arriving again changes nothing.
+    let track = server.change(space, later, vec![chunk(old, start, 50)]).1.ops;
+    let back = s.fetched(space, Seq(5), &[server.records[&old].clone()], &[], &track, true).unwrap();
+    assert!(back.records.values().flatten().any(|i| *i == old));
+    let row = s.get(space, "ride", old).unwrap().unwrap();
+    assert_eq!((row.get("likes"), row.get("title")), (Value::I64(3), Value::from("renamed")));
+    s.apply_remote(space, &[like]).unwrap();
+    assert_eq!(s.get(space, "ride", old).unwrap().unwrap().get("likes"), Value::I64(3));
+    assert_eq!(points(&s, space, old), 50);
+    assert!(!s.is_evicted(space, "ride", old).unwrap() && s.due_fetches(10).unwrap().is_empty());
+
+    // Opened, it stays for the window TTL (7 days) even though it is old; then it goes again (the local title has
+    // uploaded by then).
+    let pending = s.pending(space, 10).unwrap();
+    for (n, cs) in pending.iter().enumerate() {
+        s.ack(cs.change_id, Seq(6 + n as u64)).unwrap();
+    }
+    s.evict_old().unwrap();
+    assert!(title(&s, space, old).is_some());
+    wall.0.store(later + 8 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap());
+}
+
+#[test]
+fn a_change_that_makes_a_record_recent_marks_it_due_and_pins_keep() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    let mut server = Server::default();
+    let [a, b, c] = [1u8, 2, 3].map(|n| RecordId::from_bytes([n; 16]));
+    let made = [a, b, c].map(|id| server.change(space, start, vec![ride(id, "r", start)]));
+    s.apply_remote(space, &made).unwrap();
+    s.pin(space, "ride", b).unwrap();
+    // A record with no `by` value stays.
+    let undated = RecordId::from_bytes([4; 16]);
+    let c4 = server.change(space, start, vec![Op::Create { coll: RIDE, rec: undated, fields: vec![] }]);
+    s.apply_remote(space, &[c4]).unwrap();
+    wall.0.store(start + 91 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", a).unwrap());
+    assert!(!s.is_evicted(space, "ride", b).unwrap() && title(&s, space, b).is_some(), "pinned");
+    assert!(s.is_evicted(space, "ride", c).unwrap());
+    assert!(s.get(space, "ride", undated).unwrap().is_some());
+
+    // Another device moves `a`'s start into the window: due. Pinning `c` makes it due too.
+    let now = start + 91 * DAY;
+    let moved = server.change(
+        space,
+        now,
+        vec![Op::Set { coll: RIDE, rec: a, tag: FieldTag(2), value: Value::I64(now as i64) }],
+    );
+    s.apply_remote(space, &[moved]).unwrap();
+    s.pin(space, "ride", c).unwrap();
+    let due = s.due_fetches(10).unwrap();
+    assert_eq!(due[&space], vec![(RIDE, a), (RIDE, c)]);
+    assert_eq!(s.evicted(space, "ride", 0).unwrap()[0], (a, now as i64), "listed by its new start");
+
+    // Unpinning `b` lets it go at once; one the server no longer has is forgotten.
+    s.unpin(space, "ride", b).unwrap();
+    assert!(s.is_evicted(space, "ride", b).unwrap());
+    s.fetched(space, Seq(9), &[server.records[&a].clone()], &[(RIDE, c)], &[], false).unwrap();
+    assert!(title(&s, space, a).is_some() && !s.is_evicted(space, "ride", c).unwrap());
+    s.evict_old().unwrap();
+    assert!(title(&s, space, a).is_some(), "recent now");
+}
+
+#[test]
+fn a_bootstrap_stores_old_records_as_evicted_and_private_spaces_keep_theirs() {
+    let start = 1_600_000_000_000;
+    let (mut s, _, space) = open(start + 200 * DAY);
+    let mut server = Server::default();
+    let (old, new) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    server.change(space, start, vec![ride(old, "old", start)]);
+    server.change(space, start, vec![ride(new, "new", start + 150 * DAY)]);
+    let records: Vec<Record> = server.records.values().cloned().collect();
+    s.apply_snapshot(space, Seq(2), true, b"", b"", &records, false).unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap() && title(&s, space, old).is_none());
+    assert!(title(&s, space, new).is_some());
+
+    // A private space syncs in full too, but its server can't hand a record back: nothing goes there.
+    let private = SpaceId::new_v7(2);
+    let g = |space, mode| SpaceGrant {
+        space,
+        kind: "team".into(),
+        mode,
+        status: SpaceStatus::Active,
+        role: 2,
+        parent: None,
+    };
+    s.set_grants(AccountId::new_random(), &[g(space, SpaceMode::Readable), g(private, SpaceMode::Private)]).unwrap();
+    let c = server.change(private, start, vec![ride(RecordId::new_v7(3), "sealed", start)]);
+    s.apply_remote(private, &[c]).unwrap();
+    s.evict_old().unwrap();
+    assert_eq!(s.list(private, "ride", false).unwrap().len(), 1);
+}

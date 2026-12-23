@@ -15,7 +15,7 @@ use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::write::Writer;
-use crate::{StoreError, StoreKey, cipher, engine, local, series};
+use crate::{StoreError, StoreKey, cipher, engine, local, recent, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -424,6 +424,8 @@ impl Store {
         save_clock(&tx, &self.clock)?;
         tx.commit()?;
         self.notify(&tags);
+        let mut tags = tags;
+        tags.merge(self.evict_old_if_due()?);
         Ok(tags)
     }
 
@@ -489,7 +491,9 @@ impl Store {
         let stamp = Stamp::new(cs.hlc, cs.device_id);
         let mut counted = CountedIn::new();
         for op in &cs.ops {
-            apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
+            if !recent::skip(&tx, &self.schema, space, op, seq)? {
+                apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
+            }
         }
         mark_applied(&tx, space, change, seq, false)?;
         touched.extend(cs.ops);
@@ -744,6 +748,10 @@ pub(crate) fn apply_one(
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
     for op in cs.ops.iter().chain(&hidden) {
+        // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
+        if recent::skip(conn, schema, space, op, seq)? {
+            continue;
+        }
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
             apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
@@ -981,7 +989,12 @@ pub(crate) fn rebuild_records(
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     for (coll, id) in recs {
-        let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+        let base = load_base(conn, space, coll, id)?;
+        // An evicted record shows again only once the server sends it whole.
+        if base.is_none() && recent::is_evicted(conn, space, coll, id)? {
+            continue;
+        }
+        let mut rec = base.unwrap_or_else(|| Record::new(coll, id));
         let (kind_of, policy) = kinds(schema, coll);
         for cs in pending {
             rec.apply_change(cs, &kind_of, policy);

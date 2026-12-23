@@ -1,6 +1,7 @@
 //! Pinned records (design §6.3): a person keeps a record on this device for offline use. A pin keeps it through
-//! the evictions that come with time (a stream's `since` window, the window TTL); it never keeps what the account
-//! can no longer read, nor a record the server emptied from Trash.
+//! the evictions that come with time (load by recency, a stream's `since` window, the window TTL); it never keeps
+//! what the account can no longer read, nor a record the server emptied from Trash. Pinning a record this device
+//! let go of for its age marks it due, so it comes back without being opened.
 
 use rusqlite::params;
 use teisync_foundation::{RecordId, SpaceId};
@@ -9,13 +10,13 @@ use crate::{ChangeTags, Store, StoreError};
 
 impl Store {
     /// Pins a record of the table collection `coll`, so time no longer evicts it from this device. Pinning a
-    /// record twice is a no-op. The record need not be on the device yet.
+    /// record twice is a no-op. The record need not be on the device yet; one evicted for its age is due to come
+    /// back ([`Store::due_fetches`]).
     pub fn pin(&mut self, space: SpaceId, coll: &str, id: RecordId) -> Result<(), StoreError> {
         let c = self.pinnable(coll)?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO _ts_pin (space, coll, id) VALUES (?1, ?2, ?3)",
-            params![space.as_bytes(), c, id.as_bytes()],
-        )?;
+        let p = params![space.as_bytes(), c, id.as_bytes()];
+        self.conn.execute("INSERT OR IGNORE INTO _ts_pin (space, coll, id) VALUES (?1, ?2, ?3)", p)?;
+        self.conn.execute("UPDATE _ts_evicted SET due = 1 WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
         Ok(())
     }
 
@@ -31,6 +32,7 @@ impl Store {
         }
         let mut tags = self.evict_aged()?;
         tags.merge(self.evict_windows()?);
+        tags.merge(self.evict_old()?);
         Ok(tags)
     }
 
