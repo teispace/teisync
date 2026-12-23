@@ -551,13 +551,17 @@ they reconnect. The job's summary has each run's numbers.
 - **A device that wrote after the target stops syncing its writes to that space.** The server counts each device's
   changes per space, and the restore took that count back to the target, so the device's next change leaves a gap
   (`device sequence gap: expected N`). The server answers "later" and the device waits: what it wrote while the
-  server was down, and everything it writes after, stays in its outbox, and the other devices never see it. The
-  sync inspector shows it as `push_waiting` with that message.
+  server was down, and everything it writes after, stays in its outbox. The sync inspector shows it as
+  `push_waiting` with that message.
+- **A device that had pulled past the target misses what is written after the restore**, live and on reconnect,
+  until the space's log grows past where it had read: the restored log starts again below its position. A device
+  that wrote nothing after the target pushes normally (the server takes its writes), but the devices that had read
+  past the target don't see them, and none of them sees a write from the backend either.
 
-So, until #184 lets devices push again what a restore lost: restore to `latest` whenever the database is still
-there (`restore` sends the WAL in progress to the archive first, so `latest` loses no committed write and strands
-no device), and to an earlier moment only when losing the writes after it is the point, knowing every device that
-wrote after it stops pushing to those spaces.
+So, until #184 lets devices push again what a restore lost and read again from the restored log: restore to
+`latest` whenever the database is still there (`restore` sends the WAL in progress to the archive first, so
+`latest` loses no committed write and leaves no device ahead of the log), and to an earlier moment only when losing
+the writes after it is the point, knowing the devices in those spaces stop syncing them until #184 lands.
 
 ## Accounts, data rights and support
 
