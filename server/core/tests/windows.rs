@@ -283,3 +283,149 @@ async fn a_long_window_goes_a_page_at_a_time() {
     let (reply, _) = server.subscribe(&session, 14, "feed", &second, &Have::new(vec![], &[])).await.unwrap();
     assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::Conflict, .. }), "{reply:?}");
 }
+
+/// What the provider was asked: the stream, the app's parameters, the page size and the cursor.
+type Asked = (String, BTreeMap<String, Value>, Option<u32>, Option<Vec<u8>>);
+
+/// A provider that ranks `home` from a list the test changes, pages it by offset, and records what it was asked.
+#[derive(Default)]
+struct Ranker {
+    space: std::sync::Mutex<Option<SpaceId>>,
+    ranking: std::sync::Mutex<Vec<RecordId>>,
+    asked: std::sync::Mutex<Vec<Asked>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl teisync_server_core::WindowProvider for Ranker {
+    fn ranks(&self, stream: &str) -> bool {
+        stream == "home"
+    }
+
+    fn window<'a>(&'a self, ask: teisync_server_core::WindowAsk<'a>) -> teisync_server_core::Provided<'a> {
+        Box::pin(async move {
+            let cursor = ask.cursor.map(<[u8]>::to_vec);
+            self.asked.lock().unwrap().push((ask.stream.to_owned(), ask.params.clone(), ask.limit, cursor.clone()));
+            if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("503 from the backend".into());
+            }
+            if ask.params.get("who").is_some_and(|v| *v == Value::from("nobody")) {
+                return Ok(None);
+            }
+            let ranking = self.ranking.lock().unwrap().clone();
+            let from = cursor.map_or(0, |c| usize::from(c[0]));
+            let end = ask.limit.map_or(ranking.len(), |l| (from + l as usize).min(ranking.len()));
+            let next_cursor = if end < ranking.len() { vec![u8::try_from(end).unwrap()] } else { Vec::new() };
+            Ok(Some(teisync_server_core::ProvidedWindow {
+                space: self.space.lock().unwrap().unwrap(),
+                ids: ranking[from..end].iter().map(|&rec| RecordKey { coll: POST, rec }).collect(),
+                next_cursor,
+                version: None,
+            }))
+        })
+    }
+}
+
+/// The app's backend ranks the feed when a device subscribes (design §6.4, window providers). When the ranking
+/// changes, a refresh lists the new order and sends only the records the device doesn't hold in their current
+/// version: the window's diff stays right, and the device's checksum matches the server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_ranks_the_feed_and_its_changes_send_only_what_changed() {
+    let path = std::env::temp_dir().join(format!("teisync-windows-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let ranker = Arc::new(Ranker::default());
+    let server =
+        Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)).with_window_provider(ranker.clone());
+    let tenant = TenantId::new_random();
+    let space = |id, mode| NewSpace {
+        account: None,
+        capped: false,
+        id,
+        kind: "feed".into(),
+        mode,
+        parent: None,
+        created_ms: 1,
+        members: vec![],
+    };
+    let (feed, secret) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    server.store().create_space(tenant, space(feed, SpaceMode::Server)).await.unwrap();
+    server.store().create_space(tenant, space(secret, SpaceMode::Private)).await.unwrap();
+    let posts: Vec<RecordId> = (1..=4).map(RecordId::new_v7).collect();
+    let ops = posts
+        .iter()
+        .map(|&rec| Op::Create { coll: POST, rec, fields: vec![(FieldTag(1), Value::from("a post"))] })
+        .collect();
+    server.write_as_server(tenant, feed, ops).await.unwrap();
+    *ranker.space.lock().unwrap() = Some(feed);
+    *ranker.ranking.lock().unwrap() = posts[..3].to_vec();
+
+    // Anyone may subscribe: the provider's answer is the grant, as a published window is.
+    let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let account = AccountId::new_random();
+    let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
+    let params = BTreeMap::from([("who".to_owned(), Value::from("me"))]);
+    let id = dev.subscribe("home", &params).unwrap();
+    assert_eq!(refresh(&server, &session, &mut dev, id).await.0, 3);
+    let order = |dev: &Store| dev.window(id).unwrap().unwrap().rows.iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(order(&dev), posts[..3]);
+    {
+        let asked = ranker.asked.lock().unwrap();
+        assert_eq!(asked.last().unwrap().0, "home");
+        assert_eq!(asked.last().unwrap().1, params, "the app's parameters, as the device sent them");
+    }
+
+    // The backend reranks: the third post goes first, the first drops out, the fourth comes in, and the second is
+    // liked meanwhile. Only the fourth (new) and the second (a new version) travel.
+    server
+        .write_as_server(tenant, feed, vec![Op::Add { coll: POST, rec: posts[1], tag: FieldTag(2), delta: 1 }])
+        .await
+        .unwrap();
+    *ranker.ranking.lock().unwrap() = vec![posts[2], posts[1], posts[3]];
+    assert_eq!(refresh(&server, &session, &mut dev, id).await.0, 2);
+    assert_eq!(order(&dev), vec![posts[2], posts[1], posts[3]]);
+    assert_eq!(dev.window(id).unwrap().unwrap().rows[1].get("likes"), Value::I64(1));
+    // Again with nothing changed: nothing travels; with the device's Bloom filter too.
+    assert_eq!(refresh(&server, &session, &mut dev, id).await.0, 0);
+    assert_eq!(refresh_with(&server, &session, &mut dev, id, false).await.0, 0);
+
+    // Pages: the provider gets the page size and its own cursor back, without the protocol's parameters.
+    let mut cursor = None;
+    let mut paged = Vec::new();
+    loop {
+        let mut p = params.clone();
+        p.insert(teisync_client::LIMIT_PARAM.to_owned(), Value::I64(2));
+        if let Some(c) = cursor.take() {
+            p.insert(teisync_client::CURSOR_PARAM.to_owned(), Value::Bytes(c));
+        }
+        let (reply, _) = server.subscribe(&session, 20, "home", &p, &Have::new(vec![], &[])).await.unwrap();
+        let Incoming::Window { ids, next_cursor, .. } = reply else { panic!("{reply:?}") };
+        paged.extend(ids.into_iter().map(|(_, r)| r));
+        let asked = ranker.asked.lock().unwrap().last().cloned().unwrap();
+        assert_eq!((asked.1, asked.2), (params.clone(), Some(2)));
+        if next_cursor.is_empty() {
+            break;
+        }
+        cursor = Some(next_cursor);
+    }
+    assert_eq!(paged, vec![posts[2], posts[1], posts[3]]);
+
+    // A published window for the stream comes first; a provider that fails, ranks nothing for the subscriber or
+    // names a private space is an error the device shows.
+    let none = Have::new(vec![], &[]);
+    let nobody = BTreeMap::from([("who".to_owned(), Value::from("nobody"))]);
+    let (reply, _) = server.subscribe(&session, 21, "home", &nobody, &none).await.unwrap();
+    assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::NotFound, .. }));
+    *ranker.space.lock().unwrap() = Some(secret);
+    let (reply, _) = server.subscribe(&session, 22, "home", &params, &none).await.unwrap();
+    assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::Retry, .. }), "{reply:?}");
+    ranker.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (reply, _) = server.subscribe(&session, 23, "home", &params, &none).await.unwrap();
+    assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::Retry, .. }));
+    server.publish_window(tenant, "home", "", feed, &[RecordKey { coll: POST, rec: posts[0] }]).await.unwrap();
+    let (reply, _) = server.subscribe(&session, 24, "home", &params, &none).await.unwrap();
+    assert!(matches!(reply, Incoming::Window { ref ids, .. } if ids == &[(POST, posts[0])]), "{reply:?}");
+    let (reply, _) = server.subscribe(&session, 25, "other", &params, &none).await.unwrap();
+    assert!(matches!(reply, Incoming::StreamError { kind: teisync_foundation::ErrorKind::NotFound, .. }));
+}

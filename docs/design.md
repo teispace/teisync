@@ -702,6 +702,21 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   `Window.next_cursor` (9); Swift `subscribePage`, Kotlin `subscribePage`. Search over server spaces for members
   stays on the read API (`/v1/spaces/{space}/search/{collection}`, §8.1): a member's device already holds the
   spaces it reads in full and searches them itself (§14.2 B6).
+- **Window providers** (#164 part 3): the app's backend can rank a stream when a device subscribes, instead of
+  publishing its window ahead (`PUT /v1/admin/windows/{stream}`). `[window_provider]` names the streams, a URL and a
+  secret; for a subscription with no published window for its key, the account or everyone, the server posts
+  `{"type": "window.request", tenant, account, stream, params, limit, cursor}` (the app's parameters, without the
+  protocol's `@` ones), signed as event webhooks are (Standard Webhooks headers, §8.5), within `timeout_ms`. The
+  backend answers `{"space", "ids": [{"collection", "id"}], "next_cursor", "version"}`, or `404` when it ranks no
+  such stream for the subscriber. The answer is delivered as any window (only records the device doesn't hold in
+  their current version, the existence filter, the checksum, restricted collections cut per reader), so a
+  changed ranking sends the new order and only what changed. Like a published window, the answer is the grant:
+  any readable or server space of the tenant, never a private one, at most 10,000 records and a 1 KiB cursor. Its
+  pages are the backend's: `limit` and `cursor` go to it, and its `next_cursor` back to the device as the window's.
+  Without `version`, each answer is newer than the one before. A failure, a timeout or a bad answer is shown to the
+  device as `retry` (logged without values). Pull to refresh and a reconnect ask again; for a live change, the
+  backend publishes a window of the stream, which comes first. In-process providers implement
+  `teisync_server_core::WindowProvider`.
 - **Writes are intents** (`post.like@1`, `comment.add@1`). They go into the same durable outbox. The device shows an
   optimistic overlay: liked, count + 1, comment "sending". The server's result replaces it. Retries never
   double-count, because writes are idempotent by `change_id`.
@@ -2880,3 +2895,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
 | 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |
+| 2026-12-23 | §6.4: window providers (#164 part 3): `[window_provider]` (url, streams, secret, `timeout_ms`) asks the app's backend for a stream's window when none was published for the subscriber, signed with Standard Webhooks headers; answers are delivered as windows (diffs by fingerprint, checksum), pages pass through; `teisync_server_core::WindowProvider`, `Server::with_window_provider` | Backend-ranked feeds without publishing every account's window ahead |

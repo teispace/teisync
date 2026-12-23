@@ -30,6 +30,7 @@ mod scheduled;
 mod share_sweep;
 mod storage_size;
 mod support;
+mod window_provider;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -410,7 +411,9 @@ async fn serve<S: SyncStore, B: Bus>(
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
     let feeds = events::start(&store, &config.events, &clock).await?;
-    let server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
+    let provider = window_provider::WebhookProvider::from_config(&config, schema.as_ref())?;
+    let mut server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
+    server = provider.into_iter().fold(server, Server::with_window_provider);
     let server = with_field_keys(server, &config).await?;
     let server = Arc::new(server);
     if let Some(n) = &config.notify {

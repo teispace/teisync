@@ -70,6 +70,9 @@ pub(crate) struct Config {
     /// Events for the app's backend: webhooks and pull feeds (design §8.5).
     #[serde(default)]
     pub events: EventsConfig,
+    /// The app's backend ranks these streams' windows when a device subscribes (design §6.4); absent: windows come
+    /// only from what the backend publishes.
+    pub window_provider: Option<WindowProviderConfig>,
     /// TLS on the main listener; leave out behind a proxy that terminates TLS.
     #[serde(default)]
     pub tls: Option<Tls>,
@@ -107,6 +110,53 @@ impl FrankingConfig {
                 .map_err(|_| bad("TEISYNC_FRANKING_SECRET is not set".into()))?,
         };
         teisync_server_core::FrankingConfig::new(secret.into_bytes(), self.space_kinds.clone()).map_err(bad)
+    }
+}
+
+/// The window provider (design §6.4): a webhook to the app's backend that ranks the windows of some streams.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WindowProviderConfig {
+    /// Where the server posts (`http` or `https`).
+    pub url: String,
+    /// The streams it ranks (at least one).
+    pub streams: Vec<String>,
+    /// The signing secret (16 to 256 bytes; a `whsec_` secret as Standard Webhooks libraries take it); better in the
+    /// environment variable named by `secret_env`.
+    pub secret: Option<String>,
+    /// The environment variable holding the secret; `TEISYNC_WINDOW_PROVIDER_SECRET` when neither is given.
+    pub secret_env: Option<String>,
+    /// How long the server waits for an answer (100 to 30000 ms; 3000).
+    #[serde(default = "default_provider_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+const fn default_provider_timeout_ms() -> u64 {
+    3000
+}
+
+impl WindowProviderConfig {
+    /// Checks the settings and reads the secret.
+    pub(crate) fn secret(&self) -> Result<String, ConfigError> {
+        let bad = |why: String| ConfigError::Invalid(format!("window_provider: {why}"));
+        if !(self.url.starts_with("https://") || self.url.starts_with("http://")) || self.url.len() > 2048 {
+            return Err(bad("url must be an http(s) url".into()));
+        }
+        if self.streams.is_empty() || self.streams.iter().any(|s| s.is_empty() || s.len() > 128 || s.starts_with('@')) {
+            return Err(bad("streams names 1 or more streams of 1 to 128 bytes, none starting with @".into()));
+        }
+        if !(100..=30_000).contains(&self.timeout_ms) {
+            return Err(bad("timeout_ms: 100 to 30000".into()));
+        }
+        let secret = match inline_or_env("secret", self.secret.as_ref(), self.secret_env.as_ref()).map_err(bad)? {
+            Some(s) => s,
+            None => std::env::var("TEISYNC_WINDOW_PROVIDER_SECRET")
+                .map_err(|_| bad("TEISYNC_WINDOW_PROVIDER_SECRET is not set".into()))?,
+        };
+        if !(16..=256).contains(&secret.len()) {
+            return Err(bad("the secret is 16 to 256 bytes".into()));
+        }
+        Ok(secret)
     }
 }
 
@@ -1678,6 +1728,9 @@ impl Config {
         if let Some(f) = &c.franking {
             f.core()?;
         }
+        if let Some(p) = &c.window_provider {
+            p.secret()?;
+        }
         if let Some(o) = &c.otel {
             o.check()?;
         }
@@ -2219,6 +2272,26 @@ mod tests {
             assert!(f(&bad).is_err(), "{bad}");
         }
         assert!(toml::from_str::<FrankingConfig>("space_kinds = [\"chat\"]\nnope = 1").is_err());
+    }
+
+    #[test]
+    fn the_window_provider_is_checked() {
+        let p = |extra: &str| -> WindowProviderConfig {
+            toml::from_str(&format!("url = \"https://api.example/rank\"\nstreams = [\"home\"]\n{extra}")).unwrap()
+        };
+        let good = p("secret = \"sixteen-bytes-min\"");
+        assert_eq!(good.secret().unwrap(), "sixteen-bytes-min");
+        assert_eq!(good.timeout_ms, 3000);
+        for bad in ["secret = \"short\"", "secret = \"sixteen-bytes-min\"\ntimeout_ms = 10"] {
+            assert!(p(bad).secret().is_err(), "{bad}");
+        }
+        let bad_url: WindowProviderConfig =
+            toml::from_str("url = \"ftp://x\"\nstreams = [\"home\"]\nsecret = \"sixteen-bytes-min\"").unwrap();
+        assert!(bad_url.secret().is_err());
+        let reserved: WindowProviderConfig =
+            toml::from_str("url = \"https://x\"\nstreams = [\"@visible/x\"]\nsecret = \"sixteen-bytes-min\"").unwrap();
+        assert!(reserved.secret().is_err());
+        assert!(toml::from_str::<WindowProviderConfig>("url = \"https://x\"\nstreams = [\"a\"]\nnope = 1").is_err());
     }
 
     #[test]
