@@ -294,6 +294,8 @@ struct Conn {
     op: &'static str,
     /// The error being sent is a routine end of the connection, not a refusal for the inspector.
     quiet: bool,
+    /// When the connection opened (the server's wall clock, Unix milliseconds).
+    since_ms: u64,
 }
 
 /// Close reasons that end a connection in the normal course (the device reconnects), not refusals.
@@ -606,6 +608,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             cell: None,
             op: "hello",
             quiet: false,
+            since_ms: self.clock.now_ms(),
         };
 
         // Held for the connection's life: shutdown reaches it, and the drain counts it.
@@ -1006,7 +1009,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         pokes.is_empty() || conn.send(pokes).await
     }
 
-    /// After lost account events: follows the account's spaces from storage, and pokes every key log.
+    /// After lost account events: does what a lost signal would have (from storage: this device removed, the
+    /// account erased, another of its devices removed), follows the account's spaces from storage, and pokes every
+    /// key log.
     async fn resync(
         &self,
         conn: &mut Conn,
@@ -1014,6 +1019,23 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         live: &mut Live,
         eph: &mut ephemeral::Ephemerals<B>,
     ) -> bool {
+        // Signals lost while the bus was away: storage says what they would have. Fail closed when it can't.
+        let Ok(devices) = self.server.store().account_devices(session.tenant, session.account).await else {
+            return conn.close("error", ErrorKind::Retry, "reconnect").await;
+        };
+        let mine = devices.iter().find(|d| d.device == session.device);
+        if mine.is_some_and(|d| d.revoked_ms.is_some()) {
+            return conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await;
+        }
+        if mine.is_none() && session.sign_key.is_some() {
+            // Registered at the handshake and gone now: erasing the account removes its devices.
+            return conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await;
+        }
+        let since = i64::try_from(conn.since_ms).unwrap_or(i64::MAX);
+        if devices.iter().any(|d| d.device != session.device && d.revoked_ms.is_some_and(|at| at >= since)) {
+            // As for `DeviceRemoved` of another device: reconnecting has this one check where its keys are.
+            return conn.close("devices", ErrorKind::Retry, "a device of this account was removed").await;
+        }
         if !self.refollow(conn, session, live, eph).await {
             return false;
         }
