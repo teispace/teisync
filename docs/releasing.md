@@ -211,3 +211,5 @@ Rules for the next protocol versions:
   version 2 adds the check and its tests.
 - A **C ABI** version changes only if a C signature does (`crates/capi`), never when the API grows; SDKs and the
   engine ship together, so it never has to span releases.
+
+<!-- CI check: a docs-only pull request skips test (macos-latest). Not for merging. -->
