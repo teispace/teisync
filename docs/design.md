@@ -767,7 +767,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   device as the window's. Every provided window has list version 1, so each answer replaces the one before and a
   window the backend publishes later (versions from 1 up) replaces it. A failure, a timeout or a bad answer is shown
   to the device as `retry` (logged without values). The gateway asks off the connection's loop, at most 4 windows
-  a connection at once, so a slow backend holds up only those windows. Pull to refresh and a reconnect ask again;
+  a connection at once, so a slow backend holds up only those windows; the others wait their turn, in order (a
+  device asks for all its subscriptions at once when it connects, and again when it leaves a space, as a partial
+  `Welcome` of the account feed may say). Pull to refresh and a reconnect ask again;
   a publish of the stream and a membership change send published windows again but never call the backend (a
   publish would otherwise make every subscribed connection call it at once). For a live change the backend
   publishes a window of the stream, which reaches subscribed devices at once and comes first from then on.

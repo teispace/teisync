@@ -75,6 +75,9 @@ impl Backend {
         if ask["params"]["who"] == "slow" {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
+        if ask["params"]["who"].as_str().is_some_and(|w| w.starts_with("burst")) {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
         let (status, answer) = if ask["params"]["who"] == "nobody" {
             (404, String::new())
         } else {
@@ -199,6 +202,18 @@ async fn the_backend_ranks_a_feed_when_a_device_subscribes() {
     assert!(started.elapsed() < std::time::Duration::from_millis(1500), "not behind the slow one");
     assert!(c.window(slow).unwrap().unwrap().list_version == 0, "still loading");
     assert!(eventually(|| bodies(&c, slow) == posts(&[4, 3])).await);
+
+    // More feeds at once than the backend is asked for at once (as a device asks for every subscription when it
+    // connects, or when a partial `Welcome` says it left a space): those past the first few wait their turn, and
+    // every one loads, none shows an error.
+    let burst: Vec<u64> = (0..6)
+        .map(|i| c.subscribe("home", &BTreeMap::from([("who".to_owned(), Value::from(format!("burst {i}")))])).unwrap())
+        .collect();
+    assert!(
+        eventually(|| burst.iter().all(|&b| bodies(&c, b) == posts(&[4, 3]))).await,
+        "{:?}",
+        burst.iter().map(|&b| c.window(b).unwrap().and_then(|w| w.error)).collect::<Vec<_>>()
+    );
 
     // The backend publishes the stream for everyone: it reaches the connected device live and comes first.
     let listed = format!(r#"{{"collection":"post","id":"{}"}}"#, ids[0]);
