@@ -12,10 +12,10 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
-    BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
-    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
-    KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
+    AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
+    BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
+    CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
+    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
     PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
     SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
@@ -140,6 +140,20 @@ pub trait SyncStore: Send + Sync + 'static {
         account: AccountId,
     ) -> impl Future<Output = Result<Vec<(SpaceId, Member)>, StoreError>> + Send {
         async move { Ok(self.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i.id, m)).collect()) }
+    }
+
+    /// The account feed (design §6.3): the spaces that moved for the account at or after `since_ms` in the
+    /// database's clock (a commit, a status or parent change, a key append, a membership change, its own or through
+    /// a parent), with that clock's time now, read first. `None` reads the clock only. A backend without the feed
+    /// keeps this default: no time, and the server answers handshakes with the full list as before.
+    fn account_spaces_since(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        since_ms: Option<i64>,
+    ) -> impl Future<Output = Result<AccountFeed, StoreError>> + Send {
+        let _ = (tenant, account, since_ms);
+        async { Ok(AccountFeed::default()) }
     }
 
     /// Active memberships whose expiry is at or before `now_ms`, across tenants, soonest first: the server removes them.

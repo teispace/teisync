@@ -523,6 +523,9 @@ pub(crate) struct SyncSizes {
     /// Changes per push; the rest are answered "refused for now" and the device sends them again. Also the most
     /// changes pushes that commit together take.
     pub max_push_changes: usize,
+    /// How far before a device's account-feed cursor a handshake reads (design §6.3): longer than any write
+    /// transaction lasts. Five minutes by default.
+    pub feed_margin_ms: i64,
     /// Pushes to one space that wait for its write lock at the same time share one commit (design §4.5).
     pub group_commit: bool,
 }
@@ -534,6 +537,7 @@ impl Default for SyncSizes {
             pull_rows: d.pull_rows,
             pull_bytes: d.pull_bytes,
             max_push_changes: d.max_push_changes,
+            feed_margin_ms: d.feed_margin_ms,
             group_commit: d.group_commit,
         }
     }
@@ -552,6 +556,9 @@ impl SyncSizes {
         // A device's push batch is 100 changes; smaller limits only slow it down.
         if !(100..=100_000).contains(&self.max_push_changes) {
             return Err(ConfigError::Invalid("sync.max_push_changes: 100 to 100000".into()));
+        }
+        if !(0..=86_400_000).contains(&self.feed_margin_ms) {
+            return Err(ConfigError::Invalid("sync.feed_margin_ms: 0 to 86400000".into()));
         }
         Ok(())
     }
@@ -1652,6 +1659,7 @@ impl Config {
             pull_rows: self.sync.pull_rows,
             pull_bytes: self.sync.pull_bytes,
             max_push_changes: self.sync.max_push_changes,
+            feed_margin_ms: self.sync.feed_margin_ms,
             group_commit: self.sync.group_commit,
             franking: self.franking.as_ref().map(FrankingConfig::core).transpose()?,
             notify: self.notify.is_some(),

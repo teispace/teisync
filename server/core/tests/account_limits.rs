@@ -74,7 +74,7 @@ async fn an_account_cap_holds_across_its_spaces() {
     server.store().set_account_limits(tenant, account, &limits).await.unwrap();
 
     let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
-    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![] };
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
     let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
     let note = |dev: &mut Store, space, body: &str| {
         dev.write(space, |w| w.create("note", [("body", Value::from(body))])).unwrap().0

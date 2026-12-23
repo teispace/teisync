@@ -120,6 +120,7 @@ listen = "0.0.0.0:9464"
 # pull_rows = 500              # changes per pull page (and key events per key pull)
 # pull_bytes = 1048576         # bytes per pull page; a single larger change still goes, alone
 # max_push_changes = 1000      # changes per push; the rest are answered "retry" and come again
+# feed_margin_ms = 300000      # the account feed reads from this long before a device's cursor (design §6.3)
 # group_commit = true          # pushes to one space waiting for its lock together share one commit (design §4.5)
 
 [connection]

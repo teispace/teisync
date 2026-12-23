@@ -96,6 +96,18 @@ impl MemberState {
     }
 }
 
+/// What moved for an account since a time (the account feed, design §6.3).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct AccountFeed {
+    /// The spaces that moved, in id order: the account's own memberships (in any state) whose row or space changed,
+    /// and the children of those memberships' spaces whose row changed or whose parent membership did. The server
+    /// keeps those it still lists for the account and tells the device it left the rest.
+    pub changed: Vec<SpaceId>,
+    /// The database's clock now (Unix ms), read before the list: the next cursor. `None` from a backend without the
+    /// feed, which lists nothing.
+    pub now_ms: Option<i64>,
+}
+
 /// One account's membership of a space. Roles are numbered per space kind (design §14.1).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Member {

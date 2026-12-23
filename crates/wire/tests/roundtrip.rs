@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use teisync_client::{
-    About, Envelope, Incoming, Keyring, MemoryKeyring, NoKeys, Outgoing, PushOutcome, SealError, SnapshotPos, open,
-    seal,
+    About, Envelope, Incoming, Keyring, MemoryKeyring, NoKeys, Outgoing, PushOutcome, SealError, SnapshotPos,
+    WelcomeFeed, open, seal,
 };
 use teisync_crypto::keys::{DeviceKeys, EpochKey};
 use teisync_foundation::{
@@ -66,12 +66,54 @@ fn snapshot_pages_survive_the_wire() {
 }
 
 #[test]
+fn the_account_feed_survives_the_wire() {
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let (space, device) = (SpaceId::new_v7(1), DeviceId::new_random());
+    // The account feed: a hello that asks for it (an empty cursor still asks), and the server's answer.
+    for account in [Some(vec![]), Some(vec![1, 2, 3])] {
+        let hello = Outgoing::Hello { device, schema: 3, cursors: vec![], account };
+        match to_server(&mut c, &mut s, hello.clone()) {
+            ClientFrame::Hello { msg, .. } => assert_eq!(msg, hello),
+            other @ ClientFrame::Msg(_) => panic!("{other:?}"),
+        }
+    }
+    let grant = SpaceGrant {
+        space,
+        kind: "ride".into(),
+        mode: SpaceMode::Private,
+        status: SpaceStatus::Archived,
+        role: 1,
+        parent: None,
+    };
+    let feed = WelcomeFeed {
+        cursor: vec![4, 5],
+        partial: true,
+        left: vec![SpaceId::new_v7(9)],
+        digest: Some([7; 16]),
+        heads: vec![(Seq(12), Seq(3))],
+    };
+    let welcome = Incoming::Welcome {
+        server_ms: 5,
+        account: AccountId::new_random(),
+        spaces: vec![grant],
+        feed: Some(feed.into()),
+    };
+    assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
+    // A full list with a cursor: no digest, nothing left.
+    let full = WelcomeFeed { partial: false, left: vec![], digest: None, ..WelcomeFeed::default() };
+    let full = WelcomeFeed { cursor: vec![1], ..full };
+    let welcome =
+        Incoming::Welcome { server_ms: 5, account: AccountId::new_random(), spaces: vec![], feed: Some(full.into()) };
+    assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
+}
+
+#[test]
 fn every_message_survives_the_wire() {
     let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
     let space = SpaceId::new_v7(1);
     let device = DeviceId::new_random();
 
-    let hello = Outgoing::Hello { device, schema: 3, cursors: vec![(space, Seq(4))] };
+    let hello = Outgoing::Hello { device, schema: 3, cursors: vec![(space, Seq(4))], account: None };
     match to_server(&mut c, &mut s, hello.clone()) {
         ClientFrame::Hello { msg, auth_token, .. } => assert_eq!((msg, auth_token.as_str()), (hello, "token")),
         other @ ClientFrame::Msg(_) => panic!("{other:?}"),
@@ -87,6 +129,7 @@ fn every_message_survives_the_wire() {
             grant(SpaceId::new_v7(3), SpaceMode::Readable, SpaceStatus::Archived, None),
             grant(SpaceId::new_v7(4), SpaceMode::Readable, SpaceStatus::Deleting, None),
         ],
+        feed: None,
     };
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
     assert_eq!(c.backend_epoch(), [9; 16]);

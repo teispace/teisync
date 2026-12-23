@@ -20,18 +20,18 @@ use teisync_storage::row::{
     session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
-    BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
-    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
-    KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
-    NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry,
+    AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
+    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -77,9 +77,18 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0038_blob_retention.sql"),
     include_str!("0039_record_search.sql"),
     include_str!("0040_blob_uploaders.sql"),
+    include_str!("0041_account_feed.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
+
+/// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
+/// (design §6.3).
+macro_rules! now_ms {
+    () => {
+        "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+    };
+}
 type Guard = OwnedMutexGuard<Connection>;
 
 /// A SQLite server store.
@@ -397,8 +406,21 @@ fn set_parent(conn: &Connection, t: TenantId, s: SpaceId, update: ParentUpdate) 
         }
         ParentUpdate::Detach => None,
     };
+    // The members of the parent it leaves lose it (the account feed lists it for them).
     conn.execute(
-        "UPDATE spaces SET parent = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+        concat!(
+            "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+             SELECT DISTINCT m.tenant_id, m.account_id, c.space_id, ",
+            now_ms!(),
+            " FROM spaces c JOIN members m ON m.tenant_id = c.tenant_id AND m.space_id = c.parent
+             WHERE c.tenant_id = ?1 AND c.space_id = ?2
+             ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+        ),
+        params![t.as_bytes(), s.as_bytes()],
+    )
+    .db()?;
+    conn.execute(
+        concat!("UPDATE spaces SET parent = ?3, changed_ms = ", now_ms!(), " WHERE tenant_id = ?1 AND space_id = ?2"),
         params![t.as_bytes(), s.as_bytes(), parent.as_ref().map(SpaceId::as_bytes)],
     )
     .db()?;
@@ -425,11 +447,15 @@ fn parent_members(
 }
 
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
-    conn.prepare_cached(
-        "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
-           expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END",
-    )
+    conn.prepare_cached(concat!(
+        "INSERT INTO members (tenant_id, space_id, account_id, role, state, changed_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ",
+        now_ms!(),
+        ")
+             ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
+               expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END,
+               changed_ms = excluded.changed_ms"
+    ))
     .db()?
     .execute(params![t.as_bytes(), s.as_bytes(), m.account.as_bytes(), m.role, m.state.code()])
     .db()?;
@@ -517,8 +543,13 @@ impl SyncStore for SqliteStore {
                 add_usage(&tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)])?;
             }
             tx.execute(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?8)",
+                concat!(
+                    "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id,
+                       changed_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?8, ",
+                    now_ms!(),
+                    ")"
+                ),
                 params![
                     t.as_bytes(),
                     space.id.as_bytes(),
@@ -590,7 +621,11 @@ impl SyncStore for SqliteStore {
             }
             if let Some(status) = u.status {
                 tx.execute(
-                    "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+                    concat!(
+                        "UPDATE spaces SET status = ?3, changed_ms = ",
+                        now_ms!(),
+                        " WHERE tenant_id = ?1 AND space_id = ?2"
+                    ),
                     params![t.as_bytes(), s.as_bytes(), status.code()],
                 )
                 .db()?;
@@ -779,6 +814,36 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since_ms: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            let now: i64 = tx.query_row(concat!("SELECT ", now_ms!()), [], |r| r.get(0)).db()?;
+            let Some(since) = since_ms else { return Ok(AccountFeed { changed: Vec::new(), now_ms: Some(now) }) };
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT m.space_id FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND (m.changed_ms >= ?3 OR s.changed_ms >= ?3)
+                     UNION
+                     SELECT c.space_id FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND (m.changed_ms >= ?3 OR c.changed_ms >= ?3)
+                     UNION
+                     SELECT space_id FROM space_departures WHERE tenant_id = ?1 AND account_id = ?2 AND at_ms >= ?3
+                     ORDER BY 1",
+                )
+                .db()?;
+            let changed = all(&mut stmt, params![t.as_bytes(), a.as_bytes(), since], |r| {
+                r.id(0, SpaceId::from_slice, "space id")
+            })?;
+            Ok(AccountFeed { changed, now_ms: Some(now) })
         })
         .await
     }
@@ -3121,6 +3186,12 @@ impl SyncStore for SqliteStore {
                 upsert_member(&tx, t, s, m)?;
             }
             insert_events(&tx, t, s, &batch.outbox, |_| space_head)?;
+            // The account feed lists the space again, so a member offline meanwhile learns of the new key events.
+            tx.execute(
+                concat!("UPDATE spaces SET changed_ms = ", now_ms!(), " WHERE tenant_id = ?1 AND space_id = ?2"),
+                params![t.as_bytes(), s.as_bytes()],
+            )
+            .db()?;
             tx.commit().db()?;
             Ok(KeyAppend::Appended(seqs))
         })
@@ -3317,10 +3388,37 @@ impl SyncStore for SqliteStore {
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
+            // Everyone who could reach the space or its children through it loses them (the account feed lists them).
+            tx.execute(
+                concat!("DELETE FROM space_departures WHERE tenant_id = ?1 AND at_ms < ", now_ms!(), " - 691200000"),
+                [t.as_bytes()],
+            )
+            .db()?;
+            tx.execute(
+                concat!(
+                    "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+                     SELECT DISTINCT m.tenant_id, m.account_id, x.space_id, ",
+                    now_ms!(),
+                    " FROM spaces x JOIN members m
+                       ON m.tenant_id = x.tenant_id AND (m.space_id = x.space_id OR m.space_id = x.parent)
+                     WHERE x.tenant_id = ?1 AND (x.space_id = ?2 OR x.parent = ?2)
+                     ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+                ),
+                key,
+            )
+            .db()?;
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
-            tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = ?1 AND parent = ?2", key).db()?;
+            tx.execute(
+                concat!(
+                    "UPDATE spaces SET parent = NULL, changed_ms = ",
+                    now_ms!(),
+                    " WHERE tenant_id = ?1 AND parent = ?2"
+                ),
+                key,
+            )
+            .db()?;
             if let Some((a, held)) = billed {
                 let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
                 add_usage(&tx, t, a, &gone)?;
@@ -4585,7 +4683,11 @@ fn commit_batch(
     }
     freed += write_kv(&tx, t, s, &kv)?;
     tx.execute(
-        "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0) WHERE tenant_id = ?1 AND space_id = ?2",
+        concat!(
+            "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0), changed_ms = ",
+            now_ms!(),
+            " WHERE tenant_id = ?1 AND space_id = ?2"
+        ),
         params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64, freed],
     )
     .db()?;

@@ -20,9 +20,35 @@ pub fn fingerprint_sum(fps: impl IntoIterator<Item = u64>) -> u64 {
     fps.into_iter().fold(0, u64::wrapping_add)
 }
 
+/// The first 16 bytes of SHA-256 over the space ids, sorted first **[frozen]**: the digest of an account's whole
+/// list of spaces that a partial `Welcome` carries (design §6.3), so a device can check the list it merged.
+#[must_use]
+pub fn spaces_digest(spaces: impl IntoIterator<Item = crate::SpaceId>) -> [u8; 16] {
+    let mut ids: Vec<crate::SpaceId> = spaces.into_iter().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut h = Sha256::new();
+    for id in &ids {
+        h.update(id.as_bytes());
+    }
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spaces_digests_are_frozen_and_ignore_order() {
+        let (a, b) = (crate::SpaceId::from_bytes([1; 16]), crate::SpaceId::from_bytes([2; 16]));
+        assert_eq!(spaces_digest([a, b]), spaces_digest([b, a, b]));
+        assert_ne!(spaces_digest([a]), spaces_digest([a, b]));
+        assert_eq!(spaces_digest([b, a]), *b"\xf0\x3f\x70\x2d\x60\x16\xa1\x9c\x16\xff\x01\x1e\xa6\x0a\x8f\x81");
+        assert_eq!(spaces_digest([]), *b"\xe3\xb0\xc4\x42\x98\xfc\x1c\x14\x9a\xfb\xf4\xc8\x99\x6f\xb9\x24");
+    }
 
     #[test]
     fn fingerprints_are_frozen() {
