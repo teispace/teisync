@@ -144,7 +144,7 @@ impl Store {
             let Some(t) = self.schema.collection(target) else { return Ok(false) };
             let rec = RecordId::from_bytes(*id);
             Ok(!moving.contains(&(t.id, rec))
-                && !load_visible(&self.conn, &self.schema, to, t.id, rec)?.is_some_and(|r| !r.is_deleted()))
+                && load_visible(&self.conn, &self.schema, to, t.id, rec)?.is_none_or(|r| r.is_deleted()))
         };
         let mut keep = Vec::with_capacity(ops.len());
         for mut op in ops.drain(..) {
