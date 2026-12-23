@@ -281,6 +281,7 @@ fn window_to_pb(
     ids: Vec<(CollectionId, RecordId)>,
     records: Vec<Record>,
     checksum: u64,
+    next_cursor: Vec<u8>,
 ) -> pb::Window {
     pb::Window {
         subscription_id: id,
@@ -293,6 +294,7 @@ fn window_to_pb(
             .collect(),
         scope: Some(scope(space)),
         checksum,
+        next_cursor,
     }
 }
 
@@ -318,6 +320,7 @@ fn window_from_pb(w: pb::Window) -> Result<Incoming, ProtoError> {
         ids,
         records,
         checksum: w.checksum,
+        next_cursor: w.next_cursor,
     })
 }
 
@@ -755,8 +758,8 @@ impl ServerCodec {
                 since_field: 0,
                 since_window_ms: 0,
             }),
-            Incoming::Window { id, space, list_version, ids, records, checksum } => {
-                Body::Window(window_to_pb(id, space, list_version, ids, records, checksum))
+            Incoming::Window { id, space, list_version, ids, records, checksum, next_cursor } => {
+                Body::Window(window_to_pb(id, space, list_version, ids, records, checksum, next_cursor))
             }
             Incoming::Rows { id, space, bucket, after, upto, records, removed, reset, more } => {
                 Body::SnapshotPage(pb::SnapshotPage {
