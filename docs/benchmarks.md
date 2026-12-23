@@ -17,8 +17,8 @@ the table below is generated from that file.
 
 | Budget | What CI measures | Design limit | CI baseline | Fails above | Where CI runs it |
 |---|---|---|---|---|---|
-| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.89 MB | 4.00 MB | Linux, every run |
-| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.53 MB | 3.89 MB | macOS, nightly and `full-ci` |
+| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.87 MB | 4.00 MB | Linux, every run |
+| `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.51 MB | 3.86 MB | macOS, nightly and `full-ci` |
 | `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | 0.624 ms | 1.62 ms | Linux, every run |
 | `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | 0.093 ms | 0.193 ms | Linux, every run |
 | `live_p95` | Live: a write on one device until another holds it, WebSocket through a local server on SQLite (databases on tmpfs), p95 of 100 a round | 1000 ms | 1.05 ms | 4.05 ms | Linux, every run |
@@ -37,6 +37,7 @@ of every `budgets` run shows what it measured against the baselines.
     AAR ships it. The result is `libteisync_jni.so` compressed with deflate at level 9, which is how zip
     compresses it in an APK or AAB. Every size build uses `cargo rustc --crate-type`, because cargo skips the
     profile's fat LTO for a library that also builds an rlib (worth about 0.5 MB compressed on Android, #207).
+    Both size builds compile C with the mobile flags in `sdk/mobile-cflags.sh`, as the SDK builds do.
   - **Open and write** (`budgets measure`, a release build): a device database filled to 100 MiB with notes another
     device wrote (1 KB bodies, applied as the server delivers them). *Open* is `Client::open` plus one read by id,
     as an app does at launch, with the file in the OS page cache. Each round takes the median of 15 opens.
@@ -323,6 +324,47 @@ TEISYNC_DATABASE_URL=postgres://… TEISYNC_R1_POOL=64 cargo test -p teisync-ser
   time × 3, and put PgBouncer in front when several nodes share one database.
 - The Mac is shared with other work (load average 13–20 during these runs), and the devices run on it too, so a real
   server node does better. Every connection stayed open in every run and no delivery was missed.
+
+### Hot space: many devices like one post (`server/bin/tests/load_hot.rs`)
+
+The acceptance test of #164: 500 devices (one account each, all writers in one readable space) like one post, each
+like a counter `add` on the same record, so every push needs the same space's write lock (design §4.5). Each device
+pushes one at a time, as the SDK's outbox does; likes tapped while a push is out go with the next. At the end the
+post's counter must equal the likes the server acknowledged. Devices speak the protocol directly, on the same Mac as
+the server. "Lock wait" and "commit" are `begin_write` and `commit` in `teisync_storage_seconds`.
+
+```sh
+ulimit -n 65536
+cargo test -p teisync-server --release --test load_hot -- --ignored --nocapture
+TEISYNC_HOT_PER_MIN=0 …          # each device pushes again as soon as it is answered: the ceiling
+TEISYNC_HOT_GROUP=0 …            # each push commits alone, as before group commit
+TEISYNC_HOT_PULL=1 …             # devices also pull the log after every poke
+```
+
+SQLite, 20 s per run:
+
+| Load | Group commit | Likes a minute acknowledged | Tap to answer p50 / p95 / p99 / max | Lock takes | Mean lock wait | Pushes per commit |
+|---|---|---|---|---|---|---|
+| 10,000 a minute | off | 10,032 | 0.9 / 3.8 / 5.8 / 21.5 ms | one per push | 0.27 ms | 1.0 |
+| 10,000 a minute | on | 9,999 | 0.9 / 3.0 / 3.8 / 6.3 ms | 3,251 for 3,333 pushes | 0.06 ms | 1.1 |
+| 10,000 a minute, pulling | off | 10,011 | 0.8 / 4.2 / 6.2 / 10.6 ms | one per push | 0.23 ms | 1.0 |
+| 10,000 a minute, pulling | on | 9,987 | 0.6 / 3.4 / 4.5 / 6.0 ms | 3,261 for 3,329 pushes | 0.06 ms | 1.0 |
+| as fast as answered | off | 55,281 to 100,683 (3 runs) | 232–254 / 1,131–1,327 / 1,475–25,242 ms (p50 / p95 / p99) | one per push | 258–479 ms | 1.0 |
+| as fast as answered | on | 145,479 to 234,360 (3 runs) | 27–76 / 429–846 / 835–1,534 ms (p50 / p95 / p99) | one per 5 pushes | 0.08–0.19 ms | 10.7–11.9 |
+
+- At 10,000 likes a minute one SQLite space has room to spare either way: a push holds the lock for well under a
+  millisecond, so pushes rarely meet. Group commit trims the tail (p99 5.8 to 3.8 ms) because the few that meet share
+  a commit instead of queueing.
+- Saturated, every push waited its turn for the lock and a commit (mean wait up to 479 ms, a p99 up to 25 s). With
+  group commit the pushes queued meanwhile commit together, about 11 a commit: two to three times the likes, and the
+  lock is free again within a millisecond. The rest of the tail is the server's CPU, shared here with the 500 devices
+  and other work on the Mac (load average 3 to 14 during these runs, hence the spread).
+- Postgres and MySQL pay a network round trip per statement while they hold the space's row lock: a push makes
+  nine storage calls under it (`begin_write`, `known_changes`, `device_seqs`, `authors`, `limits`,
+  `write_account_limits`, `expired`, `read_records`, `commit`), so with the millisecond round trips of Docker Desktop
+  (R1, above) one push holds the lock for about 10 ms and a space takes about 100 pushes a second, 6,000 likes a
+  minute, below the target. Group commit makes those calls once per group, so the ceiling grows with the group. Run
+  the test with `TEISYNC_DATABASE_URL` to measure a deployment.
 
 ### Rate limits under a flood (`server/bin/tests/load_limits.rs`)
 

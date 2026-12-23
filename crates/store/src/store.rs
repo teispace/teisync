@@ -282,7 +282,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut w = Writer::new(&tx, &self.schema, space, stamp, change);
         let out = f(&mut w)?;
-        let (mut ops, mut mutation, tags) = w.finish();
+        let (mut ops, mut mutation, tags) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
