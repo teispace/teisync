@@ -209,6 +209,15 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn caught_up(&self, _store: &mut Store, _space: SpaceId) -> Result<CaughtUp, StoreError> {
         Ok(CaughtUp::Nothing)
     }
+    /// The server refused a pull of `space`'s key log for good (the account isn't a member there).
+    fn key_refused(&self, _store: &mut Store, _space: SpaceId) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// The spaces read again after a restore whose membership the server may yet give back: a whole handshake
+    /// list that leaves them out doesn't drop them.
+    fn settling_spaces(&self) -> Vec<SpaceId> {
+        self.resyncing()
+    }
 }
 
 pub use crate::resync::CaughtUp;

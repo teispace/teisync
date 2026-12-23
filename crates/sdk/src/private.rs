@@ -785,7 +785,8 @@ impl Keys {
             let Some(events) = self.ring.resync_events(space).map_err(Error::Keys)? else { continue };
             match self.post(space, events).await {
                 Ok(()) | Err(Error::Server { status: 409, .. }) => {}
-                Err(Error::Server { status: 400..=499, .. }) => {
+                // Refused for good (not a member there any more, say); a rate limit or a stale token comes again.
+                Err(Error::Server { status: 400 | 403 | 404 | 410 | 413 | 422, .. }) => {
                     let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                     self.ring.resync_refused(&mut store, space)?;
                 }
@@ -795,7 +796,7 @@ impl Keys {
         for space in self.ring.recert_spaces() {
             let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
             match self.post(space, vec![event]).await {
-                Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409 | 410 | 413 | 422, .. }) => {
                     let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                     self.ring.recert_done(&mut store, space)?;
                 }

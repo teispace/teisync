@@ -46,12 +46,14 @@ pub(crate) struct Resync {
     pub(crate) queue: Vec<Vec<u8>>,
     /// Accounts this account had removed after the restore point that the server's log still names.
     pub(crate) redo: Vec<SignPublic>,
+    /// The server refused to send the log (the account isn't a member there, maybe not yet).
+    pub(crate) refused: bool,
 }
 
 impl Resync {
     /// A space starting to read again.
     pub(crate) fn reading() -> Self {
-        Self { phase: Phase::Reading, matched: 0, fork: None, queue: Vec::new(), redo: Vec::new() }
+        Self { phase: Phase::Reading, matched: 0, fork: None, queue: Vec::new(), redo: Vec::new(), refused: false }
     }
 }
 
@@ -65,6 +67,7 @@ pub(crate) fn to_bytes(all: &std::collections::BTreeMap<SpaceId, Resync>) -> Vec
             Phase::Posting => 1,
             Phase::Redo => 2,
         });
+        out.push(u8::from(r.refused));
         out.extend_from_slice(&r.matched.to_be_bytes());
         out.extend_from_slice(&r.fork.unwrap_or(u64::MAX).to_be_bytes());
         out.extend_from_slice(&u32::try_from(r.queue.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -104,6 +107,7 @@ pub(crate) fn from_bytes(mut b: &[u8]) -> Option<std::collections::BTreeMap<Spac
             2 => Phase::Redo,
             _ => return None,
         };
+        let refused = take::<1>(&mut b)?[0] != 0;
         let matched = u64::from_be_bytes(take(&mut b)?);
         let fork = Some(u64::from_be_bytes(take(&mut b)?)).filter(|f| *f != u64::MAX);
         let n = u32::from_be_bytes(take(&mut b)?);
@@ -117,7 +121,7 @@ pub(crate) fn from_bytes(mut b: &[u8]) -> Option<std::collections::BTreeMap<Spac
         for _ in 0..n {
             redo.push(SignPublic(take::<32>(&mut b)?));
         }
-        out.insert(space, Resync { phase, matched, fork, queue, redo });
+        out.insert(space, Resync { phase, matched, fork, queue, redo, refused });
     }
     Some(out)
 }
@@ -152,6 +156,7 @@ mod tests {
                 fork: Some(3),
                 queue: vec![vec![1, 2, 3], vec![]],
                 redo: vec![SignPublic([7; 32])],
+                refused: true,
             },
         );
         assert_eq!(from_bytes(&to_bytes(&all)).unwrap(), all);

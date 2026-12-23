@@ -496,6 +496,9 @@ impl SyncEngine {
             }
             About::PullKeys(space) => {
                 self.key_pulls.remove(&space);
+                // Not a member there (now): a space read again after a restore waits for the account to be let back
+                // in, and isn't kept off a handshake's list meanwhile.
+                self.keyring.key_refused(store, space)?;
                 if self.key_gate.remove(&space) {
                     self.push_next(store, space, out)?;
                 }
@@ -1042,7 +1045,7 @@ impl SyncEngine {
     ) -> Result<Vec<SpaceGrant>, StoreError> {
         let mut out = spaces.to_vec();
         if feed.is_none_or(|f| !f.partial) {
-            let settling = self.keyring.resyncing();
+            let settling = self.keyring.settling_spaces();
             let held = store.grants()?.into_iter();
             out.extend(held.filter(|g| settling.contains(&g.space) && !spaces.iter().any(|l| l.space == g.space)));
         }
@@ -1057,10 +1060,14 @@ impl SyncEngine {
             self.pulling.clear();
             self.resnapshot.clear();
             self.exact_windows.clear();
-            // Private spaces' key logs too: read again from the start, nothing sealed until they settle.
             self.key_pulls.clear();
             self.key_wanted.clear();
+        }
+        // Private spaces' key logs too: read again from the start, nothing sealed until they settle. Due until done,
+        // so a crash between the new epoch and this doesn't skip it.
+        if store.key_restore_due()? {
             self.keyring.restore(store)?;
+            store.key_restore_done()?;
         }
         Ok(restored)
     }

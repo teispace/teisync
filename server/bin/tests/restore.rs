@@ -145,8 +145,9 @@ async fn devices_push_again_what_a_restore_lost_and_sync_on() {
     assert!(eventually(|| [&a, &b, &r].iter().all(|c| stars(c) == Some(Value::I64(5)))).await, "{:?}", stars(&r));
     for c in [&a, &b] {
         assert!(eventually(|| c.read(Store::pending_spaces).unwrap().is_empty()).await, "nothing stuck");
+        // The pending list is what never synced: the kept changes going again may still be on their way.
+        assert!(eventually(|| c.read(Store::repush_count).unwrap() == 0).await, "the kept changes all went");
         assert_eq!(c.read(Store::couldnt_sync).unwrap().len(), 0);
-        assert_eq!(c.read(Store::repush_count).unwrap(), 0, "the kept changes all went");
     }
 
     // A device new to the space reads it from the server alone: the server has it all back, "second" stays deleted.

@@ -1844,7 +1844,10 @@ impl Sim {
                 .iter()
                 .map(|s| d.store.pending_within(*s, 1000, usize::MAX).map_or(0, |p| p.len()))
                 .sum();
-            let q = d.store.quarantined().map_or(0, |q| q.len());
+            let q = d.store.quarantined().map_or(String::from("?"), |q| {
+                let why = q.first().map(|q| q.reason.clone()).unwrap_or_default();
+                if q.is_empty() { "0".into() } else { format!("{} ({why})", q.len()) }
+            });
             let applied: Vec<u64> =
                 self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();
             let orders = match [self.board, self.shared]
@@ -1882,10 +1885,14 @@ impl Sim {
                 Err(e) => e,
             };
             out.push(format!(
-                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, {board}, {orders}",
+                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, settling {} \
+                 (reading {}, posting {}), {board}, {orders}",
                 d.engine.status(),
                 d.conn,
-                d.ring.unannounced().len()
+                d.ring.unannounced().len(),
+                d.ring.settling(),
+                d.ring.resyncing().len(),
+                d.ring.resync_spaces().len()
             ));
         }
         out.join("; ")

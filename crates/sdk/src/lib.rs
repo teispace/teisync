@@ -475,6 +475,12 @@ impl teisync_client::Keyring for Ring {
     fn resyncing(&self) -> Vec<SpaceId> {
         self.inner.resyncing()
     }
+    fn key_refused(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.inner.key_refused(store, space)
+    }
+    fn settling_spaces(&self) -> Vec<SpaceId> {
+        self.inner.settling_spaces()
+    }
     /// Wakes the keys task when a space read again after a restore settles: it has entries to post again.
     fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<teisync_client::CaughtUp, StoreError> {
         let step = self.inner.caught_up(store, space)?;
