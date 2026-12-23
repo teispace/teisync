@@ -28,7 +28,7 @@ pub use store::{SpaceWrite, SyncStore};
 
 /// The tables keyed by `(tenant_id, account_id)` that hold an account's own data; [`SyncStore::account_erase`]
 /// deletes its rows from each.
-pub const ACCOUNT_TABLES: [&str; 17] = [
+pub const ACCOUNT_TABLES: [&str; 18] = [
     "account_identities",
     "devices",
     "account_cards",
@@ -46,6 +46,7 @@ pub const ACCOUNT_TABLES: [&str; 17] = [
     "account_usage",
     "api_keys",
     "support_requests",
+    "blob_uploaders",
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).

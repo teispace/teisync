@@ -119,6 +119,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
     blob_retention(&*store).await;
+    blob_uploads_bind_to_their_first_uploader(&*store).await;
     devices_register_and_revoke(&*store).await;
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
@@ -919,6 +920,61 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     assert_eq!(store.tenant_blob_bytes(TenantId::new_random()).await.unwrap(), 0);
     assert_eq!(store.blob_spaces(TenantId::new_random(), blob).await.unwrap(), vec![]);
     assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 105);
+}
+
+/// A file no space holds is bound to the first account that asks to upload it (#188): only that account attaches it
+/// then, another is refused in the attach's own transaction with nothing written. The binding goes once a space holds
+/// the file (who may add it is the gateway's read check from then), when garbage collection is done with it unless a
+/// new upload moved its schedule, and with its account. Tenants don't share bindings, and a file with none attaches as
+/// before.
+pub async fn blob_uploads_bind_to_their_first_uploader<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Private, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let f = feed("uploads");
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let (blob, unbound, gone, moved) = ([0x41u8; 16], [0x42u8; 16], [0x43u8; 16], [0x44u8; 16]);
+    let due = NOW_MS + 86_400_000;
+
+    // The first uploader wins; asking again keeps it.
+    assert_eq!(store.blob_claim(t, blob, a, due).await.unwrap(), Some(a));
+    assert_eq!(store.blob_claim(t, blob, b, due).await.unwrap(), Some(a), "the first uploader wins");
+    assert_eq!(store.blob_claim(t, blob, a, due).await.unwrap(), Some(a));
+    let t2 = TenantId::new_random();
+    assert_eq!(store.blob_claim(t2, blob, b, due).await.unwrap(), Some(b), "another tenant's file of the same id");
+
+    // Another account doesn't attach it, and nothing is written; the uploader does.
+    let e = store.blob_attach(t, s2, blob, 10, b, NOW_MS, None, vec![ev(&f, None, 1)]).await.unwrap_err();
+    assert!(matches!(e, StoreError::BlobTaken), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::Forbidden);
+    assert_eq!(store.blob_holders(t, blob).await.unwrap(), vec![]);
+    assert_eq!(payloads(&pending(store, &f).await), Vec::<u8>::new());
+    assert!(store.blob_attach(t, s, blob, 10, a, NOW_MS, None, vec![ev(&f, None, 2)]).await.unwrap());
+    // Held now: the binding is gone, a claim names no account, and another account attaches it (the gateway checks
+    // that it reads the file first).
+    assert_eq!(store.blob_claim(t, blob, b, due).await.unwrap(), None);
+    assert!(store.blob_attach(t, s2, blob, 10, b, NOW_MS, None, vec![ev(&f, None, 3)]).await.unwrap());
+    assert_eq!(payloads(&pending(store, &f).await), vec![2, 3]);
+    // In the other tenant the binding stands.
+    assert_eq!(store.blob_claim(t2, blob, a, due).await.unwrap(), Some(b));
+
+    // A file never bound (uploaded before bindings) attaches as before, for whoever commits it.
+    assert!(store.blob_attach(t, s2, unbound, 5, b, NOW_MS, None, vec![]).await.unwrap());
+    assert_eq!(store.blob_claim(t, unbound, a, due).await.unwrap(), None);
+
+    // Garbage collection done with a file forgets its binding, unless a new upload moved the schedule past the lease.
+    assert_eq!(store.blob_claim(t, gone, a, due).await.unwrap(), Some(a));
+    assert_eq!(store.blob_claim(t, moved, a, due).await.unwrap(), Some(a));
+    assert_eq!(store.blob_claim(t, moved, a, due + 1_000).await.unwrap(), Some(a));
+    store.blob_gc_done(t, gone, due).await.unwrap();
+    store.blob_gc_done(t, moved, due).await.unwrap();
+    assert_eq!(store.blob_claim(t, gone, b, due).await.unwrap(), Some(b), "collected: the next upload binds it");
+    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(a), "still uploading: the binding stays");
+
+    // Erasing an account forgets its bindings.
+    store.account_erase(t, a, format!("uploads-{a}"), true, vec![]).await.unwrap();
+    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(b));
 }
 
 /// Files are released, collected after their grace period, counted per account, and report events only when
