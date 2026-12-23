@@ -39,18 +39,63 @@ jobs:
             echo "::endgroup::"
           done
 
+  # Whether a pull request changes anything the macOS jobs build or test on macOS. macOS runners are scarce: a PR
+  # waited hours for one, then was cancelled with "The job was not acquired by Runner of type hosted even after
+  # multiple attempts", while it only changed server code. So on pull requests `test (macos-latest)` runs only when
+  # one of these changed (any other PR shows it as skipped, which branch protection counts as passing):
+  #   crates/**  sdk/swift/**  .github/workflows/**  Cargo.toml  Cargo.lock  rust-toolchain.toml
+  # Not server/**, docs/**, deploy/**, examples/**, clients/**, fuzz/** or sdk/kotlin/**: Linux covers them.
+  # Pushes to main run it always, as do pull requests labelled `full-ci`. If this job fails, macOS runs.
+  # (swift.yml filters its own pull requests by path; it is not a required check, so it can simply not run.)
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.diff.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! files="$(git diff --name-only "$BASE...$HEAD")"; then
+            echo "macos=true" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s\n' "$files"
+          macos=false
+          if printf '%s\n' "$files" |
+            grep -qE '^(crates/|sdk/swift/|\.github/workflows/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'; then
+            macos=true
+          fi
+          echo "macos=$macos" | tee -a "$GITHUB_OUTPUT"
+
+  # Every crate on plain bundled SQLite. teisync-sqlite-sys is left out so --all-features doesn't turn on its
+  # `cipher`, which would move every crate's tests onto SQLite3 Multiple Ciphers (and leave binaries that link
+  # rusqlite without the store, like teisync-server, with no SQLite at all). The `cipher` job covers it.
+  # The names are the required checks' names; test-macos runs only when `changes` says so (above).
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      # Every crate on plain bundled SQLite. teisync-sqlite-sys is left out so --all-features doesn't turn on its
-      # `cipher`, which would move every crate's tests onto SQLite3 Multiple Ciphers (and leave binaries that link
-      # rusqlite without the store, like teisync-server, with no SQLite at all). The `cipher` job covers it.
+      - run: cargo test --workspace --all-features --exclude teisync-sqlite-sys
+
+  test-macos:
+    name: test (macos-latest)
+    needs: changes
+    # !cancelled(): run on pushes, where `changes` is skipped, and if `changes` failed (its output is then empty).
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.macos != 'false'
+      || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --exclude teisync-sqlite-sys
 
   # The device store on SQLite3 Multiple Ciphers (teisync-sqlite-sys's `cipher` feature), as the Swift and Kotlin
