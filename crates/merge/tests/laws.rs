@@ -11,6 +11,9 @@
 //!   idempotent, and agrees with delivering both replicas' changes. A `review` field has no such form: the floor of
 //!   its newest resolve is no single write, so it gets the op laws only.
 //!
+//! Merge groups (fields that change together, written whole by the device store) are never torn: both fields hold one
+//! change's values in any delivery order.
+//!
 //! The authorship laws: `created` is the earliest create's stamp and `updated` the newest stamp of any op on the
 //! record, whatever the delivery order and duplicates, and when the newest change wrote a last-writer-wins field, the
 //! last writer is that field's winner.
@@ -529,21 +532,21 @@ fn authored(max: usize) -> impl Strategy<Value = Vec<ChangeSet>> {
 
 /// A history and a delivery order for it: a permutation, with duplicates mixed in.
 fn delivered(max: usize) -> impl Strategy<Value = (Vec<ChangeSet>, Vec<usize>)> {
-    authored(max)
-        .prop_flat_map(|h| {
-            let n = h.len();
-            (
-                Just(h),
-                Just((0..n).collect::<Vec<_>>()).prop_shuffle(),
-                prop::collection::vec((0..n, any::<Index>()), 0..=n),
-            )
-        })
-        .prop_map(|(h, mut order, dups)| {
-            for (d, place) in dups {
-                order.insert(place.index(order.len() + 1), d);
-            }
-            (h, order)
-        })
+    delivered_from(authored(max))
+}
+
+/// A delivery order for histories from `h`: a permutation, with duplicates mixed in.
+fn delivered_from(h: impl Strategy<Value = Vec<ChangeSet>>) -> impl Strategy<Value = (Vec<ChangeSet>, Vec<usize>)> {
+    h.prop_flat_map(|h| {
+        let n = h.len();
+        (Just(h), Just((0..n).collect::<Vec<_>>()).prop_shuffle(), prop::collection::vec((0..n, any::<Index>()), 0..=n))
+    })
+    .prop_map(|(h, mut order, dups)| {
+        for (d, place) in dups {
+            order.insert(place.index(order.len() + 1), d);
+        }
+        (h, order)
+    })
 }
 
 fn on_record(o: &Op) -> bool {
@@ -558,8 +561,53 @@ fn writes_lww(cs: &ChangeSet) -> bool {
     })
 }
 
+/// A merge group (design §4.2) of the lww and ref fields, written as the device store writes one: every change that
+/// writes the group writes all of it with its one stamp (the part the app left out carries the value the device
+/// shows), in either op order, among deletes and writes to another record.
+fn grouped(max: usize) -> impl Strategy<Value = (Vec<ChangeSet>, Vec<usize>)> {
+    let op = prop_oneof![
+        1 => (value(), value()).prop_map(|(a, b)| vec![Gen::Create(vec![(LWW, a), (REF, b)])]),
+        2 => (value(), value()).prop_map(|(a, b)| vec![Gen::Set(LWW, a), Gen::Set(REF, b)]),
+        2 => (value(), value()).prop_map(|(a, b)| vec![Gen::Set(REF, b), Gen::Elsewhere(a.clone()), Gen::Set(LWW, a)]),
+        1 => Just(vec![Gen::Delete]),
+    ];
+    delivered_from(prop::collection::vec((0u8..3, 0u64..4, op), 1..max).prop_map(build))
+}
+
+/// What change `cs` wrote to `tag` on the record (its first write, as a register keeps).
+fn written(cs: &ChangeSet, tag: FieldTag) -> Option<&Value> {
+    cs.ops.iter().filter(|o| on_record(o)).find_map(|o| match o {
+        Op::Set { tag: t, value, .. } if *t == tag => Some(value),
+        Op::Create { fields, .. } => fields.iter().find(|(t, _)| *t == tag).map(|(_, v)| v),
+        _ => None,
+    })
+}
+
 proptest! {
     #![proptest_config(config())]
+
+    /// A merge group is never torn: whatever the delivery order and duplicates, both fields hold the values of one
+    /// change, the newest that wrote the group, so concurrent edits never mix halves of two writes.
+    #[test]
+    fn a_merge_group_is_one_write_in_any_order((h, order) in grouped(10), policy in policies()) {
+        let r = run(at(&h, &order), policy);
+        prop_assert_eq!(canon(&r.fields), canon(&run(&h, policy).fields));
+        let reg = |t: FieldTag| match r.fields.get(&t) {
+            Some(FieldState::Register { value, stamp }) => Some((value.clone(), *stamp)),
+            _ => None,
+        };
+        let newest = h.iter().filter(|cs| written(cs, LWW).is_some()).max_by_key(|cs| stamp(cs));
+        match (reg(LWW), reg(REF), newest) {
+            (Some((a, sa)), Some((b, sb)), Some(cs)) => {
+                prop_assert_eq!(sa, sb);
+                prop_assert_eq!(sa, stamp(cs));
+                prop_assert_eq!(canon(&Some(&a)), canon(&written(cs, LWW)));
+                prop_assert_eq!(canon(&Some(&b)), canon(&written(cs, REF)));
+            }
+            (None, None, None) => {}
+            other => prop_assert!(false, "a torn group: {:?}", other),
+        }
+    }
 
     /// `created` (whose device names `created_by`) is the stamp of the earliest create or append of the record,
     /// whichever arrives first, with duplicates: the first writer, never the first to arrive.
