@@ -67,6 +67,12 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(excerpt.first?.snippet, "Pokhara <b>office</b>")
         let none = try await client.search(collection: "note", text: "kathmandu")
         XCTAssertTrue(none.isEmpty)
+        // Nepali and Hindi: either script finds the other.
+        let valley = try await client.write(space: home, [.create("note", ["body": .text("काठमाडौं उपत्यका")])]).created[0]
+        let romanised = try await client.search(collection: "note", text: "kathmandu ")
+        XCTAssertEqual(romanised.map(\.id), [valley])
+        let devanagari = try await client.search(collection: "note", text: "पोखरा ")
+        XCTAssertEqual(Set(devanagari.map(\.id)), [a, b])
         do {
             _ = try await client.search(collection: "ride", text: "x")
             XCTFail("ride has no fts fields")

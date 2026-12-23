@@ -84,6 +84,10 @@ class TeisyncClientTest {
             val marks = SearchSnippet.newBuilder().setOpen("<b>").setClose("</b>").build()
             assertEquals("Pokhara <b>office</b>", client.search("note", "office", space = work, snippet = marks)[0].snippet)
             assertTrue(client.search("note", "kathmandu").isEmpty())
+            // Nepali and Hindi: either script finds the other.
+            val valley = note(home, "काठमाडौं उपत्यका")
+            assertEquals(listOf(valley), client.search("note", "kathmandu ").map { it.id })
+            assertEquals(setOf(a, b), client.search("note", "पोखरा ").map { it.id }.toSet())
             assertInvalid { client.search("ride", "x") }
         }
     }

@@ -25,6 +25,7 @@ mod parse;
 pub mod permits;
 pub mod protect;
 pub mod rules;
+pub mod search;
 pub mod sqlite;
 pub mod visibility;
 
