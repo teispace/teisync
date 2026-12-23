@@ -16,9 +16,10 @@
 //!   rotator), and its own certificate; sealing resumes.
 //! - **The server's log forks from the device's** ([`Phase::Forked`]): at some index it has another entry. The
 //!   device keeps its own log and seals nothing in the space until the server's branch has every account the device
-//!   saw removed (or leave) after the fork out of the space (or added again on the branch), and an epoch newer than
-//!   any key the device holds. An admin's device makes those removals again on the branch, whoever made them first.
-//!   Then the device takes the branch as its log (its keys stay) and reads it again for the new epoch's key.
+//!   saw removed (or leave) after the fork out of the space (or added again on the branch), and an epoch started on
+//!   it after the last of those removals. An admin's device makes those removals again on the branch, whoever made
+//!   them first. Then the device takes the branch as its log and reads it again for the new epoch's key; the keys of
+//!   the epochs its own branch started after the fork are set aside (kept, never sealed with).
 //!
 //! A server that fakes a restore and serves an older log gains nothing: the device keeps sealing nothing until that
 //! log has the removals it saw, with a new epoch.

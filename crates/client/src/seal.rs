@@ -218,6 +218,10 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn settling_spaces(&self) -> Vec<SpaceId> {
         self.resyncing()
     }
+    /// A handshake's list dropped `space` (the account is out of it): it isn't brought back in step any more.
+    fn resync_dropped(&self, _store: &mut Store, _space: SpaceId) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 pub use crate::resync::CaughtUp;

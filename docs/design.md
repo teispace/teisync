@@ -818,16 +818,24 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       its own certificate. Sealing resumes once the server has every entry.
     - **A fork fails closed:** when the server has another entry at an index the device has, the device keeps its log
       and seals nothing in the space until the server's branch has every account it saw removed (or leave) after the
-      fork out of the space (or added again on the branch) and an epoch newer than any key it holds. Any admin's
-      device removes them again on the branch; then devices take the branch as their log (their keys stay) and read
-      it again for the new epoch's key. Data sealed on the branch under an epoch number the device holds another key
-      for doesn't open there.
+      fork out of the space (or added again on the branch), with an epoch started after the last of those removals.
+      Any admin's device removes them again on the branch; then devices take the branch as their log and read it
+      again for its keys. The keys of the epochs the device's own branch started after the fork are set aside (kept
+      sealed at rest, never sealed with), so the branch's keys of those numbers count.
     - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
       the removals they saw, with a new epoch. A whole handshake list that leaves out a space still reading its key
       log doesn't drop it (the account's membership may be on its way back); a refused key pull ends that.
-    - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, a member's
-      key for a lost epoch when none of its devices comes back (an admin or the rotator can wrap it again), and the
-      account box (outside the key log).
+    - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
+      log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
+      current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of
+      the accounts they added). The server takes another account's certificate from an active member for an account
+      the log names. Relays go in batches of 100 entries; a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked
+      against its signer's card and identity changes as on the server now.
+    - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, the
+      history keys of an account added after the restore point when the device that posts its addition back may not
+      wrap them, and the account box (outside the key log). An entry whose check needs a card or identity change the
+      restored server lost (a `SetBox` after a box rotation, a `Repin`) is refused until the account posts its card
+      again, and the space stays sealed meanwhile (fail closed).
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.

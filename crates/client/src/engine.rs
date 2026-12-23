@@ -770,6 +770,8 @@ impl SyncEngine {
             .map(|g| g.space)
             .collect();
         for &space in &dropped {
+            // Out of the space for good: its key log isn't waited for any more.
+            self.keyring.resync_dropped(store, space)?;
             self.pulling.remove(&space);
             self.resnapshot.remove(&space);
             self.key_pulls.remove(&space);
@@ -810,7 +812,8 @@ impl SyncEngine {
             self.gate_on_keys(store, &spaces, out)?;
         }
         // Key logs being read again after a restore (this handshake's, or one cut short before): their writes wait.
-        for s in self.keyring.resyncing() {
+        // One whose pull the server refused waits to be let back in (a key poke then), without pulling again.
+        for s in self.keyring.settling_spaces() {
             self.spaces.insert(s);
             self.key_gate.insert(s);
             let have = self.keyring.key_cursor(s).unwrap_or(Seq::ZERO);

@@ -152,6 +152,29 @@ impl Store {
         Ok(())
     }
 
+    /// Takes `epochs`' keys of `space` out of the keyring and returns them as stored (sealed), for the caller to keep
+    /// apart (design §6.5: a forked space's lineage it left). One transaction.
+    pub fn keyring_set_aside(&mut self, space: SpaceId, epochs: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, StoreError> {
+        let tx = self.conn.transaction()?;
+        let s = space.as_bytes();
+        let mut out = Vec::new();
+        for e in epochs {
+            let sealed: Option<Vec<u8>> = tx
+                .row(
+                    "SELECT sealed FROM _ts_key_epoch WHERE space = ?1 AND epoch = ?2",
+                    params![s, i64::from(*e)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(b) = sealed {
+                out.push((*e, b));
+                tx.exec("DELETE FROM _ts_key_epoch WHERE space = ?1 AND epoch = ?2", params![s, i64::from(*e)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Holds `space`'s sealing until its key cursor reaches `upto` (a removal this device posted but hasn't
     /// applied yet). Survives a restart.
     pub fn set_key_hold(&mut self, space: SpaceId, upto: Seq) -> Result<(), StoreError> {

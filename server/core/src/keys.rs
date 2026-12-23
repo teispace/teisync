@@ -784,14 +784,19 @@ impl<S: SyncStore> Server<S> {
             match p {
                 KeyPayload::Member(e) => {
                     // An entry another account signed is relayed by a member that verified it (design §6.5): after a
-                    // restore lost it, the space's devices post back the entries they hold. It is checked as it was
-                    // the first time, against its signer's account and card; the log checks signature, chain and
-                    // rights, and takes it only at its next index.
+                    // restore lost it, the space's devices post back the entries they hold. The log checks its
+                    // signature, chain and rights, and takes it only at its next index; the checks against an
+                    // account's card and identity changes run as for its signer's own post (a relay can't move a
+                    // member to a box key, an ML-KEM key or an identity the server didn't take for that account).
                     let relayed = e.author() != identity;
                     if relayed && !me.is_some_and(|m| m.state == MemberState::Active) {
                         return Err(refused(ErrorKind::Forbidden, "a membership entry signed by another account"));
                     }
-                    let (signer, signer_card) = if relayed {
+                    let needs_card = matches!(
+                        e.action(),
+                        Action::SetBox { .. } | Action::Repin { .. } | Action::BindPq { .. } | Action::Attach { .. }
+                    );
+                    let (signer, signer_card) = if relayed && needs_card {
                         let a = self.account_of(tenant, &mut accounts, e.author().0).await?;
                         let c = self.store.account_card(tenant, a).await?.ok_or_else(|| {
                             refused(ErrorKind::Forbidden, "the entry's signer has no card on this server")
@@ -1193,10 +1198,13 @@ impl<S: SyncStore> Server<S> {
         let page =
             self.store.key_events_after(session.tenant, space, session.account, after, self.config.pull_rows).await?;
         let events = page.events.into_iter().map(|e| (e.seq, e.payload)).collect();
-        let mut out = key_run(space, after, events, page.upto, true);
+        // More after this page: the head comes first, so the device knows the page's end isn't the log's (a device
+        // reading again after a restore judges the server's log only at its head).
+        let mut out = Vec::new();
         if page.has_more {
             out.push(Incoming::KeyPoke { space, seq: self.store.key_head(session.tenant, space).await? });
         }
+        out.extend(key_run(space, after, events, page.upto, true));
         Ok(out)
     }
 
