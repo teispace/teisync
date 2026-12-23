@@ -827,9 +827,28 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
-    own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
-    #184 part 2) re-applies. Membership and key-log events after the restore point (private spaces) are part 2 too.
+    own writes (admin API, mutations' rewrites aside). Deletes and removals among them come back from the deletion
+    ledger (below). Key-log events after the restore point (private spaces) are #184 part 2b.
     The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
+  - **Deletion ledger** (#184 part 2): with a file store (`[files]`), the server's own event feed `teisync.ledger`
+    (a pull feed defined like a configuration's; `on_full = block`, so a ledger a million events behind holds the
+    writes that would add to it back rather than miss one) takes every `record.deleted`, `member.changed`,
+    `space.deleted`, `device.revoked` and `account.erased` event in the transaction of its write. A worker on each
+    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`), without an
+    erased account's `subject`, then acknowledges them. A database restore doesn't roll the file store back, so the
+    ledger outlives it. At start, after a restore the ledger wasn't applied for (`SyncStore::restore_state`,
+    `set_ledger_replayed`; `new_epoch` keeps the epoch it replaced as `restored_from`), the server notes which ledger
+    events the restored database holds (its own `teisync.ledger` outbox rows) before any task writes, reads the
+    ledger (`BlobStore::list`) and, before it serves, applies again the lines it lacks: of the epoch it had, those
+    its outbox doesn't hold (above the oldest it does); of other earlier epochs, those after its newest ledger event.
+    Oldest first: accounts erased (erased again, their spaces with them), spaces deleted, memberships that ended
+    (removed, banned, left) where the database has them going on (readable and server spaces: a private space's
+    members are in its signed log), devices revoked, and the records the app's backend deleted (`source` other than
+    `device`) after the restored log's head, where the record is there and alive: a server write stamped when the
+    delete was first made, so a later write a device pushes again still wins. What can't be applied is logged and
+    counted, and the server starts either way. Devices push their own deletes again. Trash expiry needs nothing: the
+    next retention pass expires again, by the deletes' stamps. Limits: what happened in the seconds before a crash
+    and wasn't in the ledger yet; memberships that began after the restore point, like other lost writes.
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2847,7 +2866,7 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - **Operations:**
     - a separate admin listener;
     - a sync inspector that never shows private values (done, #194);
-    - a deletion ledger outside the main database, re-applied after a restore;
+    - a deletion ledger outside the main database, re-applied after a restore (done, §6.5, #184);
     - device export of private data (§8b: a zip of JSON lines and files, imported into a local space);
     - `governor` rate limits plus a Valkey script for cluster-wide limits (done, §8.3, #192).
   - **Testing:** our own deterministic simulator plus turmoil, proptest, cargo-fuzz, a history checker and goose for socket load.

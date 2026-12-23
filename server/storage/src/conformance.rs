@@ -3135,6 +3135,13 @@ pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
     let epoch = store.new_epoch(NOW_MS).await.unwrap();
     assert_ne!(epoch, old);
     assert_ne!(epoch.0, [0; 16]);
+    // The restore is noted, with the epoch it replaced, and so is the deletion ledger's replay for it.
+    let state = store.restore_state().await.unwrap();
+    assert_eq!((state.restored_ms, state.restored_from), (Some(NOW_MS), Some(old.0)));
+    store.set_ledger_replayed(NOW_MS).await.unwrap();
+    store.set_ledger_replayed(NOW_MS).await.unwrap();
+    let state = store.restore_state().await.unwrap();
+    assert_eq!((state.restored_ms, state.replayed_ms), (Some(NOW_MS), Some(NOW_MS)));
     let mut w = store.begin_write(t, s).await.unwrap();
     assert!(w.restored(a, NOW_MS).await.unwrap());
     assert!(w.restored(b, NOW_MS).await.unwrap(), "no sequence in a database restored since");

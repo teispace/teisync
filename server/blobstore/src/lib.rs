@@ -111,6 +111,11 @@ pub trait BlobStore: Send + Sync + 'static {
     /// Deletes every object under `prefix` (whole `/` segments: `t/b/1` holds `t/b/1/c/…`, not `t/b/10`); returns
     /// how many went.
     fn delete_prefix(&self, prefix: &str) -> impl Future<Output = Result<u64, BlobStoreError>> + Send;
+    /// Stores `bytes` at `key`, replacing what was there. For the server's own small objects (the deletion ledger);
+    /// file bytes go up through [`BlobStore::presign_put`].
+    fn put(&self, key: &str, bytes: Vec<u8>) -> impl Future<Output = Result<(), BlobStoreError>> + Send;
+    /// The keys of every object under `prefix` (whole `/` segments, as for [`BlobStore::delete_prefix`]), sorted.
+    fn list(&self, prefix: &str) -> impl Future<Output = Result<Vec<String>, BlobStoreError>> + Send;
 }
 
 /// Accepts only keys teisync makes: `/`-separated segments of `a-z 0-9 . _ -`, none empty or starting with `.`.

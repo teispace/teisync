@@ -145,8 +145,19 @@ fn backoff(n: u32, max: Duration) -> Duration {
 
 /// Writes the configuration's feeds to storage (as `origin = "config"`), replacing what was stored under their
 /// names, and removes config feeds no longer listed (with their events).
-pub(crate) async fn register<S: SyncStore>(store: &S, feeds: &[FeedConfig], now_ms: i64) -> Result<(), BoxError> {
+pub(crate) async fn register<S: SyncStore>(
+    store: &S,
+    feeds: &[FeedConfig],
+    ledger: bool,
+    now_ms: i64,
+) -> Result<(), BoxError> {
     let stored = store.feeds().await?;
+    // The deletion ledger's own feed, while there is a file store to keep the ledger in.
+    if ledger {
+        store
+            .feed_put(&FeedId(crate::ledger::FEED.to_owned()), &serde_json::to_string(&crate::ledger::spec())?, now_ms)
+            .await?;
+    }
     for f in feeds {
         let spec = f.spec()?;
         let id = FeedId(f.name.clone());
@@ -163,7 +174,8 @@ pub(crate) async fn register<S: SyncStore>(store: &S, feeds: &[FeedConfig], now_
     }
     for s in &stored {
         let from_config = serde_json::from_str::<FeedSpec>(&s.spec).is_ok_and(|spec| spec.origin == Origin::Config);
-        if from_config && !feeds.iter().any(|f| f.name == s.feed.0) {
+        let kept = feeds.iter().any(|f| f.name == s.feed.0) || (ledger && s.feed.0 == crate::ledger::FEED);
+        if from_config && !kept {
             store.feed_delete(&s.feed).await?;
             warn!(feed = s.feed.0, "removed an event feed no longer in the configuration, with its events");
         }
@@ -179,17 +191,21 @@ pub(crate) async fn load<S: SyncStore>(store: &S, events: &Events) -> Result<Vec
 }
 
 /// Registers the configured feeds, loads every feed into the core and starts the worker.
+/// With the deletion ledger on, also the ledger replay a restore calls for, read before the worker can purge
+/// anything (`ledger::due`).
 pub(crate) async fn start<S: SyncStore>(
     store: &Arc<S>,
     config: &EventsConfig,
+    ledger: bool,
     clock: &Arc<dyn Clock>,
-) -> Result<Arc<Events>, BoxError> {
-    let events = open(store, config, clock).await?;
+) -> Result<(Arc<Events>, Option<crate::ledger::Due>), BoxError> {
+    let due = crate::ledger::due_with(&**store, ledger).await?;
+    let events = open(store, config, ledger, clock).await?;
     if !events.is_empty() {
         info!(feeds = events.feeds().len(), "event feeds on");
     }
     Worker::spawn(store.clone(), events.clone(), clock.clone(), config.into())?;
-    Ok(events)
+    Ok((events, due))
 }
 
 /// The feeds, registered and loaded, with no worker delivering them (a maintenance command writes events to the
@@ -197,10 +213,11 @@ pub(crate) async fn start<S: SyncStore>(
 pub(crate) async fn open<S: SyncStore>(
     store: &Arc<S>,
     config: &EventsConfig,
+    ledger: bool,
     clock: &Arc<dyn Clock>,
 ) -> Result<Arc<Events>, BoxError> {
     let events = Arc::new(Events::new(config.limits()));
-    register(&**store, &config.feeds, clock.now_ms() as i64).await?;
+    register(&**store, &config.feeds, ledger, clock.now_ms() as i64).await?;
     for (feed, why) in load(&**store, &events).await? {
         warn!(feed = feed.0, "an event feed's stored definition doesn't parse, so it is skipped: {why}");
     }

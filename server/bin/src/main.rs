@@ -22,6 +22,7 @@ mod config;
 mod events;
 mod export;
 mod export_zip;
+mod ledger;
 mod member_expiry;
 mod notify;
 mod openapi;
@@ -357,7 +358,7 @@ async fn repair_members<S: SyncStore, B: Bus>(
     let issuers = issuers(&tenants);
     let auth = Arc::new(TenantAuthenticator::new(tenants)?);
     let store = Arc::new(store);
-    let events = events::open(&store, &config.events, &clock).await?;
+    let events = events::open(&store, &config.events, config.files.is_some(), &clock).await?;
     let server = Server::new(store.clone(), schema, clock.clone()).with_config(config.core()?).with_events(events);
     let gw = Arc::new(Gateway::new(Arc::new(server), auth, Arc::new(bus), clock));
     let admin = admin::Admin {
@@ -433,7 +434,7 @@ async fn serve<S: SyncStore, B: Bus>(
     let core = config.core()?;
     let bounds = config.connection.core(core.limits.max_frame_bytes)?;
     let body_bytes = config.limits.body_bytes()?;
-    let feeds = events::start(&store, &config.events, &clock).await?;
+    let (feeds, due) = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
     let provider = window_provider::WebhookProvider::from_config(&config, schema.as_ref())?;
     let mut server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
     server = provider.into_iter().fold(server, Server::with_window_provider);
@@ -498,6 +499,7 @@ async fn serve<S: SyncStore, B: Bus>(
         }
         None => info!("files API off (no [files])"),
     }
+    ledger::at_start(&store, &gw, issuers.clone(), (blob_store.as_ref(), due), &clock).await?;
     if let Some(a) = admin_state(&config, store, gw.clone(), issuers, blob_store)? {
         app = app.merge(admin::routes(Arc::new(a)));
     } else {
