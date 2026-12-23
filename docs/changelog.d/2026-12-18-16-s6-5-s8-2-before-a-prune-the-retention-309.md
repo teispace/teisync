@@ -1,0 +1,2 @@
+change: §6.5, §8.2: before a prune, the retention pass indexes the changes it would drop that write one key of a `log = "latest"` kv collection and are its newest (`SyncStore::kv_reindex`, `reindex_plan`); private spaces can't index sealed changes without `ext[3]` and keep them in the log
+why: A kv collection switched from `history` to `latest` keeps keys last written before the switch past the floor (#309)

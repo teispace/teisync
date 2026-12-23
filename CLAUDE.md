@@ -26,6 +26,8 @@ generic and app logic stays in the apps.
 - Branch per issue: `feat/<issue>-<slug>` or `fix/<issue>-<slug>`, from up-to-date `main`.
 - Conventional Commits (`feat(keys): …`, `fix(gateway): …`), signed off: `git commit -s`. No AI attribution
   anywhere (commits, PR titles and bodies, branch names).
+- A change to the design gets a changelog entry as a new file in `docs/changelog.d/` (format in its `README.md`);
+  never edit a shared changelog table.
 - PR body: why, what changed, tests, and exactly which checks ran locally; end with `Closes #<issue>`.
 - One issue per PR. Keep it in its lane (the area the issue's labels name); if it must touch another lane's files,
   say so in the PR.

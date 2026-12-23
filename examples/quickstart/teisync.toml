@@ -1,0 +1,24 @@
+# The getting-started server under Docker Compose (docs/getting-started/server.md):
+#   docker compose -f deploy/compose.yml -f examples/quickstart/compose.yml up --build
+# One tenant that signs in with a development secret, and a personal space for every account. Not for production:
+# the secret is in this file and TEISYNC_ALLOW_DEV_SECRETS=1 is set (docs/operations.md, "Configuration checklist").
+listen = "0.0.0.0:8080"
+schema = "/etc/teisync/schema.toml"
+
+[storage]
+url = "postgres://teisync:teisync@postgres/teisync"
+
+[bus]
+url = "redis://valkey:6379"
+
+[metrics]
+listen = "0.0.0.0:9464"
+
+[personal_space]
+mode = "readable"
+
+[[tenants]]
+id = "0193a1b2-0000-7000-8000-000000000001"
+issuer = "https://auth.quickstart.test"
+audiences = ["teisync"]
+hs256_dev_secret = "a development secret of at least thirty-two bytes"

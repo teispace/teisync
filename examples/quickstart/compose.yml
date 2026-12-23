@@ -1,0 +1,10 @@
+# The getting-started server: deploy/compose.yml with this app's configuration and schema, and development secrets
+# allowed. Paths are relative to deploy/, the first file's directory. From the repository root:
+#   docker compose -f deploy/compose.yml -f examples/quickstart/compose.yml up --build
+services:
+  teisync:
+    environment:
+      TEISYNC_ALLOW_DEV_SECRETS: "1"
+    volumes:
+      - ../examples/quickstart/teisync.toml:/etc/teisync/teisync.toml:ro
+      - ../examples/quickstart/schema.toml:/etc/teisync/schema.toml:ro
