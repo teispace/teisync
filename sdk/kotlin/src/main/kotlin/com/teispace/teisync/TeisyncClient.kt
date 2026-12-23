@@ -1847,7 +1847,8 @@ public class TeisyncClient(
      * for them. With [files] (a photo, papers; 100 copies at most, variants included), each file is copied for the
      * link, sealed under a key only the URL gives, and uploaded with it; the reader shows images and offers every
      * file for download. The file's own key never leaves the device, and the copies count for the file quotas until
-     * the link lapses or is revoked. Files need `filesDir`. Admins only. Needs the network.
+     * the link lapses or is revoked. Copying files needs the client opened with a [FilesConfig]. Admins only. Needs
+     * the network.
      */
     public suspend fun createShare(
         space: ByteString,
