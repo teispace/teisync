@@ -150,6 +150,16 @@ listen = "0.0.0.0:9464"
 # space_kinds = ["chat"]
 # secret_env = "TEISYNC_FRANKING_SECRET"   # the default; or secret = "..." (32 to 256 bytes)
 
+# [window_provider]
+# The app's backend ranks these streams' windows when a device subscribes (design §6.4), off unless set. The server
+# posts {"type": "window.request", tenant, account, stream, params, limit, cursor}, signed with Standard Webhooks
+# headers, and takes {"space", "ids": [{"collection", "id"}], "next_cursor"} (at most 1000 ids), or 404 for no
+# such stream. A window the backend published for the subscriber comes first.
+# url = "https://api.example.com/teisync/windows"
+# streams = ["home", "following"]
+# secret_env = "TEISYNC_WINDOW_PROVIDER_SECRET"   # the default; or secret = "..." (16 to 256 bytes, or whsec_…)
+# timeout_ms = 3000
+
 [events]
 # Events for the app's backend (design §8.5): every accepted change, membership change, device registered or
 # removed, and space created or deleted, written to a durable outbox with the write. Each feed below gets its own

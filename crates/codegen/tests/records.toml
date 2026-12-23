@@ -18,6 +18,7 @@ durations = { tag = 10, type = "list<f64>" }
 notes = { tag = 11, type = "map<text>" }
 extra = { tag = 12, type = "any" }
 grid = { tag = 13, type = "list<list<i64>>" }
+read_up_to = { tag = 14, type = "map<i64>", merge = "map<max>" }
 
 [collections.user_profile]
 id = 2

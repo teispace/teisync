@@ -10,14 +10,14 @@ use std::time::Duration;
 use common::{ADMIN, TENANT, http, token};
 use teisync::{
     Client, Config, FileMode, FilesConfig, Schema, SpaceId, SyncStatus, TransferConditions, TransferPolicy,
-    UploadState, Value, WsTransport,
+    TransferReport, TransferTask, UploadState, Value, WsTransport,
 };
 
 const SCHEMA: &str = r#"
 version = 1
 [collections.paper]
 id = 1
-fields = { title = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" } }
+fields = { title = { tag = 1, type = "text" }, photo = { tag = 2, type = "blob" }, clip = { tag = 3, type = "blob" } }
 "#;
 
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -381,6 +381,189 @@ async fn retention_ends_reads_and_devices_drop_their_copies() {
     assert_eq!(e.kind(), teisync::ErrorKind::NotFound, "{e}");
     // The record keeps its reference: the app shows the story as expired.
     assert!(b.read(|s| s.get(space, "story", rec)).unwrap().is_some());
+
+    drop((a, b));
+    drop(server);
+}
+
+/// Runs a background transfer task the way an iOS background session or an Android worker does: the request it
+/// names, with the staged file as the body or the body written to its path.
+async fn run_task(http: &reqwest::Client, t: &TransferTask) -> Result<(), String> {
+    let method = reqwest::Method::from_bytes(t.method.as_bytes()).unwrap();
+    let mut req = http.request(method, &t.url);
+    for (k, v) in &t.headers {
+        req = req.header(k, v);
+    }
+    if t.upload {
+        req = req.body(std::fs::read(&t.path).unwrap());
+    }
+    let r = req.send().await.map_err(|e| e.to_string())?;
+    let status = r.status();
+    let body = r.bytes().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("{status}: {}", String::from_utf8_lossy(&body)));
+    }
+    if !t.upload {
+        std::fs::write(&t.path, &body).unwrap();
+    }
+    Ok(())
+}
+
+/// When a presigned URL of the `fs` store stops working (Unix ms).
+fn url_expiry(url: &str) -> u64 {
+    url.split(['?', '&']).find_map(|p| p.strip_prefix("e=")).unwrap().parse().unwrap()
+}
+
+/// Background transfers: the engine plans, a stand-in for the platform moves the bytes, the engine commits. The
+/// files are the host's while it has them, a failure goes back to the queue and the next plan sends only what is
+/// missing, and downloads land at their path after the engine checked them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story, in the order a phone lives it
+async fn background_transfers_are_planned_run_by_the_host_and_committed() {
+    let server = common::start(SCHEMA).await;
+    let (addr, dir) = (server.addr.clone(), server.dir.clone());
+    let user = format!("user-{}", uuid::Uuid::new_v4());
+    let body = format!(
+        r#"{{"tenant":"{TENANT}","kind":"papers","mode":"readable","members":[{{"subject":"{user}","role":1}}]}}"#
+    );
+    let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{body}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let url = format!("ws://{addr}/v1/sync");
+    let files = |name: &str| FilesConfig { url: format!("http://{addr}"), dir: dir.join(name) };
+    let open = |name: &str| {
+        Client::open(Config::new(schema.clone()).token(token(&user)).files(files(name)), WsTransport::new(&url))
+            .unwrap()
+    };
+    let (a, b) = (open("a-files"), open("b-files"));
+    for c in [&a, &b] {
+        c.start();
+        tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let http = reqwest::Client::new();
+
+    // On cellular with Data Saver on: this process won't upload; the app hands the files to the OS, which waits for
+    // Wi-Fi as the plan's policy says.
+    a.set_transfer_policy(TransferPolicy { on_metered: false, on_low_power: false });
+    a.set_transfer_conditions(TransferConditions { online: true, metered: true, low_power: false });
+    // Three sealed chunks and a manifest, and a direct file.
+    let photo: Vec<u8> = (0..9_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8).collect();
+    let photo_ref = a.attach(space, &photo, FileMode::Sealed, "image/jpeg", Some("ride.jpg".into())).unwrap();
+    let clip = b"a short direct clip ".repeat(1000);
+    let clip_ref = a.attach(space, &clip, FileMode::Direct, "video/mp4", None).unwrap();
+    let (rec, _) = a
+        .write(space, |w| {
+            w.create("paper", [("title", "ride".into()), ("photo", photo_ref.clone()), ("clip", clip_ref.clone())])
+        })
+        .unwrap();
+    let plan = a.plan_uploads(8).await.unwrap();
+    assert_eq!(plan.policy, TransferPolicy { on_metered: false, on_low_power: false });
+    assert_eq!(plan.tasks.len(), 5, "{plan:?}");
+    assert!(plan.tasks.iter().all(|t| t.upload && t.method == "PUT" && t.path.exists()));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let expiry = url_expiry(&plan.tasks[0].url);
+    assert!(expiry > now + 11 * 3_600_000, "URLs that outlive a late start");
+    assert!(expiry <= now + 13 * 3_600_000, "half the upload expiry, to leave time to commit");
+    let next = plan.next_at_ms.unwrap();
+    assert!(next > now + 23 * 3_600_000, "nothing due until the lease ends: {next}");
+    // The files are the host's now: Wi-Fi doesn't make this process upload them.
+    a.set_transfer_conditions(TransferConditions { online: true, metered: false, low_power: false });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(a.upload_state(&photo_ref).unwrap(), Some(UploadState::Queued { attempts: 0, .. })));
+    assert_eq!(a.plan_uploads(8).await.unwrap().tasks, vec![], "handed out once");
+    a.set_transfer_conditions(TransferConditions { online: true, metered: true, low_power: false });
+
+    // The first chunk goes; the second fails (the OS gave up): the photo goes back to the queue with backoff, and
+    // the rest of its tasks are void.
+    let photo_tasks: Vec<&TransferTask> = plan.tasks.iter().filter(|t| !t.path.ends_with("d")).collect();
+    assert_eq!(photo_tasks.len(), 4);
+    run_task(&http, photo_tasks[0]).await.unwrap();
+    assert_eq!(a.report_transfer(photo_tasks[0].id, None).await.unwrap(), TransferReport::Pending);
+    let failed = a.report_transfer(photo_tasks[1].id, Some("NSURLErrorNetworkConnectionLost")).await.unwrap();
+    let TransferReport::Retry { at_ms } = failed else { panic!("{failed:?}") };
+    assert!(at_ms > now);
+    assert_eq!(a.report_transfer(photo_tasks[1].id, None).await.unwrap(), TransferReport::Unknown);
+    assert!(matches!(a.upload_state(&photo_ref).unwrap(), Some(UploadState::Queued { attempts: 1, .. })));
+
+    // The direct file: one task, then committed.
+    let clip_task = plan.tasks.iter().find(|t| t.path.ends_with("d")).unwrap();
+    assert_eq!(clip_task.size, clip.len() as u64);
+    run_task(&http, clip_task).await.unwrap();
+    assert_eq!(a.report_transfer(clip_task.id, None).await.unwrap(), TransferReport::Done);
+    assert_eq!(a.upload_state(&clip_ref).unwrap(), Some(UploadState::Done));
+
+    // When it is due again (the retry, or this process on Wi-Fi), the next plan sends only the chunks the server
+    // doesn't have.
+    let mut plan = a.plan_uploads(8).await.unwrap();
+    for _ in 0..100 {
+        if !plan.tasks.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        plan = a.plan_uploads(8).await.unwrap();
+    }
+    assert_eq!(plan.tasks.len(), 3, "the stored chunk isn't sent again: {plan:?}");
+    for (i, t) in plan.tasks.iter().enumerate() {
+        run_task(&http, t).await.unwrap();
+        let want = if i + 1 == plan.tasks.len() { TransferReport::Done } else { TransferReport::Pending };
+        assert_eq!(a.report_transfer(t.id, None).await.unwrap(), want);
+    }
+    assert_eq!(a.upload_state(&photo_ref).unwrap(), Some(UploadState::Done));
+    assert_eq!(std::fs::read_dir(dir.join("a-files").join("up")).unwrap().count(), 0, "staging is empty");
+    let usage = a.file_usage(Some(space)).await.unwrap();
+    assert_eq!(usage.account_bytes, (photo.len() + clip.len()) as u64);
+
+    // b downloads both in the background: the photo chunk by chunk, the clip whole; each lands at its path only
+    // after the engine checked it.
+    let mut row = None;
+    until("the record on b", || {
+        row = b.read(|s| s.get(space, "paper", rec)).unwrap();
+        row.is_some()
+    })
+    .await;
+    let row = row.unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let dest = out.join("ride.jpg");
+    let plan = b.plan_download(&row.get("photo"), &dest).await.unwrap();
+    assert_eq!(plan.tasks.len(), 3, "the manifest came with the plan: {plan:?}");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    assert!(url_expiry(&plan.tasks[0].url) < now + 3_600_000, "downloads keep short-lived URLs");
+    // A second download of the same file elsewhere doesn't cancel the first.
+    let copy = out.join("copy.jpg");
+    let second = b.plan_download(&row.get("photo"), &copy).await.unwrap();
+    assert_eq!(second.tasks.len(), 3);
+    for (i, t) in plan.tasks.iter().enumerate() {
+        assert!(!t.upload && t.method == "GET");
+        run_task(&http, t).await.unwrap();
+        assert!(!dest.exists());
+        let want = if i + 1 == plan.tasks.len() { TransferReport::Done } else { TransferReport::Pending };
+        assert_eq!(b.report_transfer(t.id, None).await.unwrap(), want);
+    }
+    assert_eq!(std::fs::read(&dest).unwrap(), photo);
+    for t in &second.tasks {
+        assert!(t.path.exists(), "the chunks stay for the other download");
+        b.report_transfer(t.id, None).await.unwrap();
+    }
+    assert_eq!(std::fs::read(&copy).unwrap(), photo);
+    assert_eq!(std::fs::read_dir(dir.join("b-files").join("down")).unwrap().count(), 0, "nothing left behind");
+    let clip_dest = out.join("clip.mp4");
+    let plan = b.plan_download(&row.get("clip"), &clip_dest).await.unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    // A body that isn't the file is caught by its hash, and nothing is kept.
+    std::fs::write(&plan.tasks[0].path, vec![0u8; clip.len()]).unwrap();
+    let bad = b.report_transfer(plan.tasks[0].id, None).await.unwrap();
+    assert!(matches!(bad, TransferReport::Failed(_)), "{bad:?}");
+    assert!(!clip_dest.exists() && !plan.tasks[0].path.exists());
+    let plan = b.plan_download(&row.get("clip"), &clip_dest).await.unwrap();
+    run_task(&http, &plan.tasks[0]).await.unwrap();
+    assert_eq!(b.report_transfer(plan.tasks[0].id, None).await.unwrap(), TransferReport::Done);
+    assert_eq!(std::fs::read(&clip_dest).unwrap(), clip);
 
     drop((a, b));
     drop(server);

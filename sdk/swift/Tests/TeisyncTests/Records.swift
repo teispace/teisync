@@ -40,6 +40,8 @@ public struct Todo: Sendable, Equatable {
     public var extra: Teisync.Value?
     /// `grid`: list<list<i64>>, merged lww.
     public var grid: [[Int64]]?
+    /// `read_up_to`: map<i64>, merged map<max>.
+    public var readUpTo: [String: Int64]?
     /// `estimate`, the old name of `estimate_hours`.
     @available(*, deprecated, renamed: "estimateHours")
     public var estimate: Double? {
@@ -65,6 +67,7 @@ public struct Todo: Sendable, Equatable {
         notes = try Teisync.RecordValue.field(row, "notes", { try Teisync.RecordValue.map($0, Teisync.RecordValue.text) })
         extra = try Teisync.RecordValue.field(row, "extra", Teisync.RecordValue.any)
         grid = try Teisync.RecordValue.field(row, "grid", { try Teisync.RecordValue.list($0, { try Teisync.RecordValue.list($0, Teisync.RecordValue.int) }) })
+        readUpTo = try Teisync.RecordValue.field(row, "read_up_to", { try Teisync.RecordValue.map($0, Teisync.RecordValue.int) })
     }
 
     /// Creates a `todo` record (a new id unless `id` is given; it comes back in `WriteReply.created`).
@@ -83,7 +86,8 @@ public struct Todo: Sendable, Equatable {
         durations: [Double]? = nil,
         notes: [String: String]? = nil,
         extra: Teisync.Value? = nil,
-        grid: [[Int64]]? = nil
+        grid: [[Int64]]? = nil,
+        readUpTo: [String: Int64]? = nil
     ) -> Teisync.WriteOp {
         var _fields: [String: Teisync.Value] = [:]
         if let title { _fields["title"] = Teisync.Value.text(title) }
@@ -99,6 +103,7 @@ public struct Todo: Sendable, Equatable {
         if let notes { _fields["notes"] = Teisync.Value.map(notes.mapValues { e0 in Teisync.Value.text(e0) }) }
         if let extra { _fields["extra"] = extra }
         if let grid { _fields["grid"] = Teisync.Value.list(grid.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.int(e1) }) }) }
+        if let readUpTo { _fields["read_up_to"] = Teisync.Value.map(readUpTo.mapValues { e0 in Teisync.Value.int(e0) }) }
         return Teisync.WriteOp.create(Self.collection, id: id, _fields)
     }
 
@@ -187,6 +192,11 @@ public struct Todo: Sendable, Equatable {
     /// Writes `grid` (nil clears it).
     public static func setGrid(_ id: Foundation.Data, _ value: [[Int64]]?) -> Teisync.WriteOp {
         Teisync.WriteOp.set(Self.collection, id: id, "grid", value.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.list(e1.map { e2 in Teisync.Value.int(e2) }) }) } ?? Teisync.Value.null)
+    }
+
+    /// Puts `key` in `read_up_to`.
+    public static func putReadUpTo(_ id: Foundation.Data, key: String, _ value: Int64) -> Teisync.WriteOp {
+        Teisync.WriteOp.put(Self.collection, id: id, "read_up_to", key: key, Teisync.Value.int(value))
     }
 
     /// Moves a record to Trash.

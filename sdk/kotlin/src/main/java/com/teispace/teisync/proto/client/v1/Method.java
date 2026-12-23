@@ -1165,6 +1165,34 @@ public enum Method
   METHOD_SEARCH(350),
   /**
    * <pre>
+   * PlanUploadsRequest -&gt; TransferPlanReply. Hands due uploads to the host's background transfer service (an iOS
+   * background URLSession, Android WorkManager), which keeps going while the app is suspended or killed (design §9,
+   * background transfers). Needs the network and OpenRequest.files. 370 to 379 are background transfers'.
+   * </pre>
+   *
+   * <code>METHOD_PLAN_UPLOADS = 370;</code>
+   */
+  METHOD_PLAN_UPLOADS(370),
+  /**
+   * <pre>
+   * PlanDownloadRequest -&gt; TransferPlanReply. Plans a download to a path for the host's background transfer
+   * service; a file this device holds is written at once. Needs OpenRequest.files, and the network otherwise.
+   * </pre>
+   *
+   * <code>METHOD_PLAN_DOWNLOAD = 371;</code>
+   */
+  METHOD_PLAN_DOWNLOAD(371),
+  /**
+   * <pre>
+   * ReportTransferRequest -&gt; ReportTransferReply. A planned task finished; the file's last one commits the upload or
+   * puts the download in place. Needs OpenRequest.files, and the network for an upload's commit.
+   * </pre>
+   *
+   * <code>METHOD_REPORT_TRANSFER = 372;</code>
+   */
+  METHOD_REPORT_TRANSFER(372),
+  /**
+   * <pre>
    * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
    * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
    * </pre>
@@ -2324,6 +2352,34 @@ public enum Method
   public static final int METHOD_SEARCH_VALUE = 350;
   /**
    * <pre>
+   * PlanUploadsRequest -&gt; TransferPlanReply. Hands due uploads to the host's background transfer service (an iOS
+   * background URLSession, Android WorkManager), which keeps going while the app is suspended or killed (design §9,
+   * background transfers). Needs the network and OpenRequest.files. 370 to 379 are background transfers'.
+   * </pre>
+   *
+   * <code>METHOD_PLAN_UPLOADS = 370;</code>
+   */
+  public static final int METHOD_PLAN_UPLOADS_VALUE = 370;
+  /**
+   * <pre>
+   * PlanDownloadRequest -&gt; TransferPlanReply. Plans a download to a path for the host's background transfer
+   * service; a file this device holds is written at once. Needs OpenRequest.files, and the network otherwise.
+   * </pre>
+   *
+   * <code>METHOD_PLAN_DOWNLOAD = 371;</code>
+   */
+  public static final int METHOD_PLAN_DOWNLOAD_VALUE = 371;
+  /**
+   * <pre>
+   * ReportTransferRequest -&gt; ReportTransferReply. A planned task finished; the file's last one commits the upload or
+   * puts the download in place. Needs OpenRequest.files, and the network for an upload's commit.
+   * </pre>
+   *
+   * <code>METHOD_REPORT_TRANSFER = 372;</code>
+   */
+  public static final int METHOD_REPORT_TRANSFER_VALUE = 372;
+  /**
+   * <pre>
    * WakeSpaceRequest -&gt; WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
    * connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
    * </pre>
@@ -2492,6 +2548,9 @@ public enum Method
       case 341: return METHOD_FETCH_VARIANT;
       case 342: return METHOD_FETCH_VARIANT_TO_PATH;
       case 350: return METHOD_SEARCH;
+      case 370: return METHOD_PLAN_UPLOADS;
+      case 371: return METHOD_PLAN_DOWNLOAD;
+      case 372: return METHOD_REPORT_TRANSFER;
       case 400: return METHOD_WAKE_SPACE;
       default: return null;
     }

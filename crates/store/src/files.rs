@@ -5,6 +5,12 @@
 //! the objects to store (chunks and a manifest, or the direct bytes) and the local directory holding them. A
 //! worker (the SDK, or the host's background transfer service) takes due uploads, moves the bytes, commits, and
 //! marks them done. Failures back off; a refusal stops for good.
+//!
+//! **Background transfers.** A host that moves bytes itself (an iOS background `URLSession`, Android WorkManager)
+//! takes a file's objects as tasks (`_ts_blob_task`, one per object): the upload is leased to it for
+//! [`BACKGROUND_LEASE_MS`] (state `background`), so the SDK's own worker leaves it alone until the host reports a
+//! failure or the lease runs out. Downloads the host runs keep their tasks there too, with the file and its
+//! destination.
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -78,7 +84,23 @@ pub fn staged_name(o: &FileObject) -> String {
 /// from now was set before the device's clock went back (the user set the time, NTP): it is due now.
 pub const MAX_TRANSFER_WAIT_MS: u64 = 60 * 60 * 1000;
 
+/// How long an upload handed to the host (a background session) stays with it (a day): after that, or once it is
+/// set further ahead than this (the clock went back), the file is due again here.
+pub const BACKGROUND_LEASE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// A finished task of a transfer the host runs ([`Store::finish_task`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedTask {
+    /// The file.
+    pub blob: [u8; 16],
+    /// Its tasks not finished yet (none after a failure: they are dropped).
+    pub remaining: usize,
+    /// For a download, the file (a `blob` field's value) and the path it goes to; `None` for an upload.
+    pub download: Option<(Vec<u8>, String)>,
+}
+
 const QUEUED: &str = "queued";
+const BACKGROUND: &str = "background";
 const DONE: &str = "done";
 const FAILED: &str = "failed";
 
@@ -110,72 +132,158 @@ impl Store {
                 u.media_type
             ],
         )?;
-        Ok(())
+        drop_tasks(&self.conn, &u.blob, None)
     }
 
     /// Uploads due now, oldest first.
     pub fn due_uploads(&self, limit: usize) -> Result<Vec<Upload>, StoreError> {
         let now = self.now_ms();
+        // Queued ones whose retry time has come, and those handed to the host whose lease ran out.
         let mut st = self.conn.prepare_cached(
             "SELECT blob, space, size, objects, staged, attempts, field, media_type FROM _ts_blob \
-             WHERE state = ?1 AND (next_at_ms <= ?2 OR next_at_ms > ?3) ORDER BY created_ms LIMIT ?4",
+             WHERE (state = ?1 AND (next_at_ms <= ?2 OR next_at_ms > ?3)) \
+             OR (state = ?5 AND (next_at_ms <= ?2 OR next_at_ms > ?6)) ORDER BY created_ms LIMIT ?4",
         )?;
         let late = ms(now.saturating_add(MAX_TRANSFER_WAIT_MS));
-        let rows = st.query_map(params![QUEUED, ms(now), late, i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
-            Ok((
-                r.get::<_, Vec<u8>>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, u32>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (blob, space, size, objects, staged, attempts, field, media_type) = row?;
-            Ok(Upload {
-                new: NewUpload {
-                    blob: blob_id(&blob)?,
-                    space: SpaceId::from_slice(&space).ok_or_else(|| StoreError::Corrupt("space id".into()))?,
-                    size: u64::try_from(size).unwrap_or(0),
-                    objects: serde_json::from_str(&objects).map_err(|e| StoreError::Corrupt(e.to_string()))?,
-                    staged,
-                    field,
-                    media_type,
-                },
-                attempts,
+        let lease = ms(now.saturating_add(BACKGROUND_LEASE_MS));
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        st.query_map(params![QUEUED, ms(now), late, limit, BACKGROUND, lease], upload_row)?.map(|row| row?).collect()
+    }
+
+    /// The upload of `blob` as queued, unless it finished or failed for good.
+    pub fn upload(&self, blob: [u8; 16]) -> Result<Option<Upload>, StoreError> {
+        self.conn
+            .row(
+                "SELECT blob, space, size, objects, staged, attempts, field, media_type FROM _ts_blob \
+                 WHERE blob = ?1 AND state IN (?2, ?3)",
+                params![&blob[..], QUEUED, BACKGROUND],
+                upload_row,
+            )
+            .optional()?
+            .transpose()
+    }
+
+    /// Hands the upload of `blob` to the host for [`BACKGROUND_LEASE_MS`], as one task per object file in `paths`
+    /// (earlier tasks of it are dropped); returns the tasks' ids.
+    pub fn lease_upload(&mut self, blob: [u8; 16], paths: &[String]) -> Result<Vec<u64>, StoreError> {
+        let until = ms(self.now_ms().saturating_add(BACKGROUND_LEASE_MS));
+        let tx = self.conn.unchecked_transaction()?;
+        tx.exec(
+            "UPDATE _ts_blob SET state = ?2, next_at_ms = ?3 WHERE blob = ?1 AND state IN (?2, ?4)",
+            params![&blob[..], BACKGROUND, until, QUEUED],
+        )?;
+        let ids = add_tasks(&tx, blob, None, paths)?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Whether the upload of `blob` is with the host now (its lease hasn't run out): this device's own worker
+    /// leaves it.
+    pub fn upload_leased(&self, blob: [u8; 16]) -> Result<bool, StoreError> {
+        let now = self.now_ms();
+        let leased = self
+            .conn
+            .row(
+                "SELECT 1 FROM _ts_blob WHERE blob = ?1 AND state = ?2 AND next_at_ms > ?3 AND next_at_ms <= ?4",
+                params![&blob[..], BACKGROUND, ms(now), ms(now.saturating_add(BACKGROUND_LEASE_MS))],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(leased.is_some())
+    }
+
+    /// Records a download of `value` (a `blob` field's value) to `dest` that the host runs, as one task per object
+    /// file in `paths` (earlier tasks of the file's download to `dest` are dropped); returns the tasks' ids.
+    pub fn plan_download(
+        &mut self,
+        blob: [u8; 16],
+        value: &[u8],
+        dest: &str,
+        paths: &[String],
+    ) -> Result<Vec<u64>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let ids = add_tasks(&tx, blob, Some((value, dest)), paths)?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// A task of a transfer the host runs finished: `ok`, or failed (the other tasks of its upload, or of its
+    /// download to the same path, are dropped then). `None` when the task isn't known (the file finished, was
+    /// planned again or released since) or was finished before.
+    pub fn finish_task(&mut self, id: u64, ok: bool) -> Result<Option<FinishedTask>, StoreError> {
+        let id = i64::try_from(id).unwrap_or(-1);
+        let tx = self.conn.unchecked_transaction()?;
+        let row = tx
+            .row("SELECT blob, value, dest FROM _ts_blob_task WHERE id = ?1 AND done = 0", [id], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, Option<String>>(2)?))
             })
-        })
-        .collect()
+            .optional()?;
+        let Some((blob, value, dest)) = row else { return Ok(None) };
+        let remaining: i64 = if ok {
+            tx.exec("UPDATE _ts_blob_task SET done = 1 WHERE id = ?1", [id])?;
+            tx.row(
+                "SELECT count(*) FROM _ts_blob_task WHERE blob = ?1 AND done = 0 AND dest IS ?2",
+                params![&blob[..], dest],
+                |r| r.get(0),
+            )?
+        } else {
+            drop_tasks(&tx, &blob, dest.as_deref())?;
+            0
+        };
+        tx.commit()?;
+        Ok(Some(FinishedTask {
+            blob: blob_id(&blob)?,
+            remaining: usize::try_from(remaining).unwrap_or(0),
+            download: value.zip(dest),
+        }))
+    }
+
+    /// Drops the tasks of the download of `blob` to `dest` the host ran (it finished, or failed).
+    pub fn drop_download_tasks(&mut self, blob: [u8; 16], dest: &str) -> Result<(), StoreError> {
+        drop_tasks(&self.conn, &blob, Some(dest))
+    }
+
+    /// Whether a download of `blob` the host runs, to any path, still has tasks.
+    pub fn downloading(&self, blob: [u8; 16]) -> Result<bool, StoreError> {
+        let any = self
+            .conn
+            .row(
+                "SELECT 1 FROM _ts_blob_task WHERE blob = ?1 AND dest IS NOT NULL AND done = 0 LIMIT 1",
+                params![&blob[..]],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(any.is_some())
     }
 
     /// The upload is stored and committed.
     pub fn upload_done(&mut self, blob: [u8; 16]) -> Result<(), StoreError> {
         self.conn.exec("UPDATE _ts_blob SET state = ?2, error = NULL WHERE blob = ?1", params![&blob[..], DONE])?;
-        Ok(())
+        drop_tasks(&self.conn, &blob, None)
     }
 
     /// The upload failed; it is tried again at `retry_at_ms` (at most [`MAX_TRANSFER_WAIT_MS`] from now), or never
-    /// when `retry_at_ms` is `None`.
+    /// when `retry_at_ms` is `None`. One the host had goes back to the queue; its tasks are dropped.
     pub fn upload_failed(&mut self, blob: [u8; 16], error: &str, retry_at_ms: Option<u64>) -> Result<(), StoreError> {
         match retry_at_ms {
             Some(at) => self.conn.exec(
-                "UPDATE _ts_blob SET attempts = attempts + 1, next_at_ms = ?2, error = ?3 WHERE blob = ?1",
-                params![&blob[..], ms(self.retry_at(at)), error],
+                "UPDATE _ts_blob SET state = ?4, attempts = attempts + 1, next_at_ms = ?2, error = ?3 \
+                 WHERE blob = ?1 AND state IN (?4, ?5)",
+                params![&blob[..], ms(self.retry_at(at)), error, QUEUED, BACKGROUND],
             )?,
             None => self.conn.exec(
                 "UPDATE _ts_blob SET state = ?2, error = ?3 WHERE blob = ?1",
                 params![&blob[..], FAILED, error],
             )?,
         };
-        Ok(())
+        drop_tasks(&self.conn, &blob, None)
     }
 
     /// How many file uploads wait to go (sign-out: their bytes are only on this device).
     pub fn pending_uploads(&self) -> Result<usize, StoreError> {
-        let n: i64 = self.conn.row("SELECT count(*) FROM _ts_blob WHERE state = ?1", [QUEUED], |r| r.get(0))?;
+        let n: i64 =
+            self.conn
+                .row("SELECT count(*) FROM _ts_blob WHERE state IN (?1, ?2)", [QUEUED, BACKGROUND], |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
@@ -220,6 +328,7 @@ impl Store {
             .optional()?;
         if staged.is_some() {
             self.conn.exec("DELETE FROM _ts_blob WHERE blob = ?1", params![&blob[..]])?;
+            drop_tasks(&self.conn, &blob, None)?;
         }
         self.conn.exec(
             "INSERT INTO _ts_blob_release (blob, space) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
@@ -323,16 +432,82 @@ impl Store {
     /// transfer worker sleeps until then instead of polling. A retry time further than [`MAX_TRANSFER_WAIT_MS`]
     /// ahead (set before the clock went back) counts as now.
     pub fn next_transfer_at(&self, uploads: bool) -> Result<Option<u64>, StoreError> {
+        self.next_at(uploads, true)
+    }
+
+    /// When the next upload is due (Unix ms): a queued one's retry, or the end of a host's lease; `None` when no
+    /// upload waits. Times set too far ahead (the clock went back) count as now.
+    pub fn next_upload_at(&self) -> Result<Option<u64>, StoreError> {
+        self.next_at(true, false)
+    }
+
+    fn next_at(&self, uploads: bool, releases: bool) -> Result<Option<u64>, StoreError> {
         let now = self.now_ms();
         let at: Option<i64> = self.conn.row(
-            "SELECT min(CASE WHEN at > ?4 THEN ?3 ELSE at END) FROM \
-             (SELECT next_at_ms AS at FROM _ts_blob WHERE state = ?1 AND ?2 \
-             UNION ALL SELECT next_at_ms FROM _ts_blob_release)",
-            params![QUEUED, uploads, ms(now), ms(now.saturating_add(MAX_TRANSFER_WAIT_MS))],
+            "SELECT min(CASE WHEN at > late THEN ?3 ELSE at END) FROM \
+             (SELECT next_at_ms AS at, CASE state WHEN ?1 THEN ?4 ELSE ?7 END AS late FROM _ts_blob \
+             WHERE state IN (?1, ?6) AND ?2 \
+             UNION ALL SELECT next_at_ms, ?4 FROM _ts_blob_release WHERE ?5)",
+            params![
+                QUEUED,
+                uploads,
+                ms(now),
+                ms(now.saturating_add(MAX_TRANSFER_WAIT_MS)),
+                releases,
+                BACKGROUND,
+                ms(now.saturating_add(BACKGROUND_LEASE_MS))
+            ],
             |r| r.get(0),
         )?;
         Ok(at.map(|a| u64::try_from(a).unwrap_or(0)))
     }
+}
+
+type UploadRow = Result<Upload, StoreError>;
+
+fn upload_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UploadRow> {
+    let (blob, space, size): (Vec<u8>, Vec<u8>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+    let (objects, staged, attempts): (String, String, u32) = (r.get(3)?, r.get(4)?, r.get(5)?);
+    let (field, media_type) = (r.get(6)?, r.get(7)?);
+    Ok((|| {
+        Ok(Upload {
+            new: NewUpload {
+                blob: blob_id(&blob)?,
+                space: SpaceId::from_slice(&space).ok_or_else(|| StoreError::Corrupt("space id".into()))?,
+                size: u64::try_from(size).unwrap_or(0),
+                objects: serde_json::from_str(&objects).map_err(|e| StoreError::Corrupt(e.to_string()))?,
+                staged,
+                field,
+                media_type,
+            },
+            attempts,
+        })
+    })())
+}
+
+fn add_tasks(
+    conn: &rusqlite::Connection,
+    blob: [u8; 16],
+    download: Option<(&[u8], &str)>,
+    paths: &[String],
+) -> Result<Vec<u64>, StoreError> {
+    drop_tasks(conn, &blob, download.map(|(_, d)| d))?;
+    let (value, dest) = download.unzip();
+    let mut ids = Vec::with_capacity(paths.len());
+    for p in paths {
+        conn.exec(
+            "INSERT INTO _ts_blob_task (blob, path, value, dest) VALUES (?1, ?2, ?3, ?4)",
+            params![&blob[..], p, value, dest],
+        )?;
+        ids.push(u64::try_from(conn.last_insert_rowid()).unwrap_or(0));
+    }
+    Ok(ids)
+}
+
+/// Drops the tasks of the upload of `blob` (`dest` `None`), or of its download to `dest`.
+fn drop_tasks(conn: &rusqlite::Connection, blob: &[u8], dest: Option<&str>) -> Result<(), StoreError> {
+    conn.exec("DELETE FROM _ts_blob_task WHERE blob = ?1 AND dest IS ?2", params![blob, dest])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -344,7 +519,7 @@ mod tests {
     use teisync_foundation::{Clock, SpaceId};
     use teisync_schema::Schema;
 
-    use super::{FileObject, MAX_TRANSFER_WAIT_MS, NewUpload, Release, UploadState};
+    use super::{BACKGROUND_LEASE_MS, FileObject, FinishedTask, MAX_TRANSFER_WAIT_MS, NewUpload, Release, UploadState};
     use crate::Store;
 
     #[derive(Debug, Default)]
@@ -486,5 +661,76 @@ mod tests {
         s.upload_failed([1; 16], "offline", Some(u64::MAX)).unwrap();
         s.release_done([2; 16], space).unwrap();
         assert_eq!(s.next_transfer_at(true).unwrap(), Some(10 * HOUR + MAX_TRANSFER_WAIT_MS));
+    }
+    /// An upload handed to the host (a background session) leaves this device's worker for the lease; its tasks
+    /// finish one by one, a failure sends it back to the queue, and a lease that runs out makes it due again.
+    #[test]
+    fn uploads_handed_to_the_host_are_leased_and_finish_by_task() {
+        let clock = Arc::new(Fake(AtomicU64::new(1_000)));
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut s = Store::open_in_memory(schema, clock.clone()).unwrap();
+        let up = NewUpload {
+            blob: [1; 16],
+            space: SpaceId::new_v7(1),
+            size: 3,
+            objects: vec![FileObject { kind: "d".into(), name: String::new(), size: 3 }],
+            staged: "/tmp/1".into(),
+            field: None,
+            media_type: None,
+        };
+        s.queue_upload(&up).unwrap();
+        let ids = s.lease_upload([1; 16], &["/tmp/1/c-a".into(), "/tmp/1/c-b".into()]).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(s.upload_leased([1; 16]).unwrap());
+        assert_eq!(s.due_uploads(10).unwrap(), vec![], "the worker leaves it");
+        assert_eq!(s.pending_uploads().unwrap(), 1, "still waiting to go");
+        assert!(matches!(s.upload_state([1; 16]).unwrap(), Some(UploadState::Queued { attempts: 0, .. })));
+        assert_eq!(s.next_upload_at().unwrap(), Some(1_000 + BACKGROUND_LEASE_MS), "due again when the lease ends");
+        assert_eq!(s.upload([1; 16]).unwrap().unwrap().new, up);
+
+        let first = s.finish_task(ids[0], true).unwrap();
+        assert_eq!(first, Some(FinishedTask { blob: [1; 16], remaining: 1, download: None }));
+        assert_eq!(s.finish_task(ids[0], true).unwrap(), None, "reported once");
+        assert_eq!(s.finish_task(ids[1], true).unwrap().unwrap().remaining, 0, "the last one");
+
+        // A failure drops the tasks and puts the upload back in the queue.
+        let ids = s.lease_upload([1; 16], &["/tmp/1/c-a".into(), "/tmp/1/c-b".into()]).unwrap();
+        assert_eq!(s.finish_task(ids[0], false).unwrap().unwrap().remaining, 0);
+        s.upload_failed([1; 16], "403", Some(2_000)).unwrap();
+        assert_eq!(s.finish_task(ids[1], true).unwrap(), None, "dropped with the failure");
+        assert!(!s.upload_leased([1; 16]).unwrap());
+        assert_eq!(s.next_upload_at().unwrap(), Some(2_000));
+        clock.0.store(2_000, Ordering::Relaxed);
+        assert_eq!(s.due_uploads(10).unwrap()[0].attempts, 1);
+
+        // A lease that ran out, or one set before the clock went back, is due again.
+        s.lease_upload([1; 16], &["/tmp/1/c-a".into()]).unwrap();
+        clock.0.store(2_000 + BACKGROUND_LEASE_MS, Ordering::Relaxed);
+        assert!(!s.upload_leased([1; 16]).unwrap());
+        assert_eq!(s.due_uploads(10).unwrap().len(), 1);
+        s.lease_upload([1; 16], &["/tmp/1/c-a".into()]).unwrap();
+        clock.0.store(1_000, Ordering::Relaxed);
+        assert_eq!(s.due_uploads(10).unwrap().len(), 1, "the clock went back");
+        assert_eq!(s.next_upload_at().unwrap(), Some(1_000));
+
+        // Done: its tasks go.
+        let ids = s.lease_upload([1; 16], &["/tmp/1/c-a".into()]).unwrap();
+        s.upload_done([1; 16]).unwrap();
+        assert_eq!(s.finish_task(ids[0], true).unwrap(), None);
+        assert_eq!((s.upload([1; 16]).unwrap(), s.next_upload_at().unwrap()), (None, None));
+
+        // A download's tasks carry the file and where it goes, apart from the upload's.
+        let ids = s.plan_download([1; 16], b"ref", "/tmp/out", &["/tmp/d/c-a".into(), "/tmp/d/c-b".into()]).unwrap();
+        let done = s.finish_task(ids[0], true).unwrap().unwrap();
+        assert_eq!((done.remaining, done.download), (1, Some((b"ref".to_vec(), "/tmp/out".into()))));
+        s.queue_upload(&up).unwrap();
+        assert_eq!(s.finish_task(ids[1], true).unwrap().unwrap().remaining, 0, "an upload doesn't drop them");
+        let other = s.plan_download([1; 16], b"ref", "/tmp/other", &["/tmp/d/c-a".into()]).unwrap();
+        assert!(s.downloading([1; 16]).unwrap());
+        s.drop_download_tasks([1; 16], "/tmp/out").unwrap();
+        assert_eq!(s.finish_task(ids[1], false).unwrap(), None);
+        assert!(s.downloading([1; 16]).unwrap(), "another path's download keeps its tasks");
+        assert_eq!(s.finish_task(other[0], true).unwrap().unwrap().remaining, 0);
+        assert!(!s.downloading([1; 16]).unwrap());
     }
 }

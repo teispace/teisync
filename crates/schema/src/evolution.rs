@@ -886,6 +886,18 @@ impl Checker<'_> {
         }
         self.file_policy(at, of, nf);
         self.merge_group(at, of.merge_group.as_deref(), nf.merge_group.as_deref());
+        match (of.strict, nf.strict) {
+            (false, true) => self.care(
+                Verdict::NeedsCare,
+                "field_strict_added",
+                at,
+                "strict no -> yes",
+                "In readable and server spaces the server refuses a write that points it at no live record \
+                 (`missing_ref`), apps on the old schema too; references already stored stay as they are.",
+            ),
+            (true, false) => self.push(Verdict::Compatible, "field_strict_removed", at, "strict yes -> no"),
+            _ => {}
+        }
         if of.class != nf.class {
             self.care(
                 Verdict::Compatible,
@@ -1231,7 +1243,7 @@ fn type_name(ty: &FieldType) -> String {
 
 /// A merge kind as the schema writes it.
 fn merge_name(m: MergeKind) -> String {
-    name_of(m)
+    crate::merge_name(m).to_owned()
 }
 
 /// A unit variant as the schema writes it (`OnDemand` is `on_demand`).

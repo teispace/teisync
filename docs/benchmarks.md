@@ -6,18 +6,18 @@ show where time goes, not to compare with other engines.
 
 ## Budgets (the CI gate)
 
-The design promises four numbers (`docs/design.md` §1): a client library under 4 MB compressed per platform, a
-100 MB database open in under 150 ms, a local write applied in under 5 ms p95, and a change visible on another online
-device in under 1 s p95. The `budgets` workflow (`.github/workflows/budgets.yml`) measures each one on a GitHub
-runner. It fails when a measurement is over its design limit, or more than 10% over its baseline *and* over it by more
-than the metric's noise floor. The budgets, baselines, tolerances and floors are in `crates/bench/budgets.toml`, and
-the table below is generated from that file.
+The design promises four numbers (`docs/design.md` §1): a client library under 4 MB compressed per platform (4.25 MB
+for Android, the owner's decision of 2026-12-23 in #207), a 100 MB database open in under 150 ms, a local write
+applied in under 5 ms p95, and a change visible on another online device in under 1 s p95. The `budgets` workflow
+(`.github/workflows/budgets.yml`) measures each one on a GitHub runner. It fails when a measurement is over its design
+limit, or more than 10% over its baseline *and* over it by more than the metric's noise floor. The budgets, baselines,
+tolerances and floors are in `crates/bench/budgets.toml`, and the table below is generated from that file.
 
 <!-- budgets:begin (generated from crates/bench/budgets.toml by `budgets doc`) -->
 
 | Budget | What CI measures | Design limit | CI baseline | Fails above | Where CI runs it |
 |---|---|---|---|---|---|
-| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.87 MB | 4.00 MB | Linux, every run |
+| `size_android_arm64` | Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.25 MB | 3.87 MB | 4.25 MB | Linux, every run |
 | `size_ios_arm64` | iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9 | 4.00 MB | 3.51 MB | 3.86 MB | macOS, nightly and `full-ci` |
 | `open_100mb` | Open a 100 MiB device database (`Client::open` and one read), median of 15 opens a round | 150 ms | 0.624 ms | 1.62 ms | Linux, every run |
 | `write_p95` | A local write (`Client::write`, a note in its own transaction, 100 MiB database on a file), p95 of 1,000 a round | 5.00 ms | 0.093 ms | 0.193 ms | Linux, every run |
@@ -82,7 +82,7 @@ GitHub's runners are shared VMs on varying hardware, so a single timing can be o
 A metric with no baseline yet is checked against its design limit only. A metric that is over its design limit
 when measured can carry `over_budget_accepted` in `budgets.toml`, set by hand in review with the reason and where
 the fix is tracked. The table shows it, and the gate then fails it only on a regression from its baseline. No
-metric carries one today (the Android library did until #207 brought it under 4 MB).
+metric carries one today (the Android library did until #207 brought it under its budget).
 
 ### Updating the baselines
 
