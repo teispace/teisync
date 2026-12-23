@@ -115,8 +115,12 @@ struct State {
     /// The server has this device's certificate with its ML-KEM key: a classic grant of the account box to it
     /// is a downgrade from now on.
     pq_registered: bool,
-    /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet.
+    /// Checked claims of invite codes (this account is an admin of the space) that no one acted on yet: the log's
+    /// length when each came (8 bytes, big-endian), then the claim (claims kept before #188: the claim alone).
     claims: Vec<(SpaceId, Vec<u8>)>,
+    /// The invite ids of every claim this device saw in each space, oldest first: a claim acts once, so the same
+    /// invite's claim put in the log again is dropped (#188).
+    claim_ids: Vec<(SpaceId, Vec<u8>)>,
     /// Checked notices of members that started fresh ([`ResetNotice`]), in the order they arrived.
     resets: Vec<(SpaceId, Vec<u8>)>,
     /// The backend's requests to remove an account a space's log names ([`RemovalRequest`]): the log's length when
@@ -207,6 +211,7 @@ const PARKED: &str = "parked";
 const BOX_PENDING: &str = "box-pending";
 const PQ_REGISTERED: &str = "pq-registered";
 const CLAIMS: &str = "claims";
+const CLAIM_IDS: &str = "claim-ids";
 const PREVIOUS_ROOTS: &str = "previous-roots";
 const PREVIOUS_BOXES: &str = "previous-boxes";
 const IDENTITY_CHAIN: &str = "identity-chain";
@@ -220,6 +225,8 @@ const POLICIES: &str = "rules-policies";
 const MAX_PARKED: usize = 4096;
 /// The most wraps of spaces with a parent kept waiting for the parent's key; the oldest go first.
 const MAX_CHILDREN: usize = 1024;
+/// The most invite ids of claims remembered (the oldest go first).
+const MAX_CLAIM_IDS: usize = 4096;
 /// The most invite claims kept waiting for this device to act on them.
 const MAX_CLAIMS: usize = 256;
 /// The most fresh-start notices kept.
@@ -334,6 +341,9 @@ impl StoreKeyring {
         }
         if let Some(b) = store.keyring_secret(CLAIMS)? {
             st.claims = parked_from(&b)?;
+        }
+        if let Some(b) = store.keyring_secret(CLAIM_IDS)? {
+            st.claim_ids = parked_from(&b)?;
         }
         if let Some(b) = store.keyring_secret(RESETS)? {
             st.resets = parked_from(&b)?;
@@ -1400,16 +1410,18 @@ impl StoreKeyring {
 
     /// Checks a claim from the key log of `space`: this account is an admin there, this device holds the epoch
     /// key of its escrow, it verifies, and the card isn't in the space already.
-    fn checked_claim(&self, space: SpaceId, claim: &InviteClaim) -> Option<(Offer, AccountCard)> {
+    fn checked_claim(&self, space: SpaceId, claim: &InviteClaim, since: Option<usize>) -> Option<(Offer, AccountCard)> {
         let log = self.admin_log(space).ok()?;
         let key = self.epoch(space, claim.epoch)?;
         let (offer, card) = claim.check(space, &key).ok()?;
         card.verify().ok()?;
         let who = card.identity();
-        // Only for an account the log never named: a claim acts once. One whose claimant was invited, added,
-        // removed, or left since (a used claim the server put in the log again, or one a new device reads on its
-        // way through the log) invites nobody back (#188). A former member comes back by an admin's invitation.
-        (log.member(&who).is_none() && log.invitation(&who).is_none() && !named(&log, &who)).then_some((offer, card))
+        // A claim acts once (#188): not when an entry since it came names the claimant (it was invited, added, or
+        // removed or left since: a new device reads a used claim on its way through the log). A former member who
+        // claims a new code comes back.
+        let since = since.and_then(|at| log.entries().get(at..)).unwrap_or_default();
+        (log.member(&who).is_none() && log.invitation(&who).is_none() && !since.iter().any(|e| names(e, &who)))
+            .then_some((offer, card))
     }
 
     /// The accounts the app's backend removed that the log of a space this account administers still names, with
@@ -1431,23 +1443,33 @@ impl StoreKeyring {
 
     /// The claims of invite codes this device holds and hasn't acted on, oldest first.
     pub fn claims(&self) -> Vec<(SpaceId, InviteClaim)> {
-        self.read(|s| {
-            s.claims.iter().filter_map(|(space, b)| Some((*space, InviteClaim::from_bytes(b)?))).collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
+        self.read(|s| s.claims.iter().filter_map(|(space, b)| Some((*space, kept_claim(b)?.1))).collect::<Vec<_>>())
+            .unwrap_or_default()
     }
 
     /// The events that invite the claimant of `claim` as its offer says, or `None` when there is nothing to do
     /// (it is in the space already, or the claim no longer checks out here).
     pub fn claim_events(&self, space: SpaceId, claim: &InviteClaim) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
-        let Some((offer, card)) = self.checked_claim(space, claim) else { return Ok(None) };
+        // Only a claim this device keeps, from where it came in the log.
+        let kept = self
+            .read(|s| {
+                s.claims
+                    .iter()
+                    .filter(|(sp, _)| *sp == space)
+                    .filter_map(|(_, b)| kept_claim(b))
+                    .find(|(_, c)| c.id == claim.id)
+                    .map(|(at, _)| at)
+            })
+            .flatten();
+        let Some(since) = kept else { return Ok(None) };
+        let Some((offer, card)) = self.checked_claim(space, claim, since) else { return Ok(None) };
         self.invite_events(space, &card, offer.role, offer.history).map(Some)
     }
 
     /// Forgets a claim this device acted on (or that needs nothing more).
     pub fn drop_claim(&self, store: &mut Store, space: SpaceId, id: InviteId) -> Result<(), KeysError> {
         let mut claims = self.read(|s| s.claims.clone()).unwrap_or_default();
-        claims.retain(|(s, b)| !(*s == space && InviteClaim::from_bytes(b).is_some_and(|c| c.id == id)));
+        claims.retain(|(s, b)| !(*s == space && kept_claim(b).is_some_and(|(_, c)| c.id == id)));
         store.set_keyring_secret(CLAIMS, &parked_bytes(&claims))?;
         self.write(|s| s.claims = claims);
         Ok(())
@@ -1838,11 +1860,6 @@ fn moved_from(log: &Log, who: SignPublic) -> Vec<SignPublic> {
     line
 }
 
-/// Whether any entry of `log` names `who`: as its author, or as the account an action is about.
-fn named(log: &Log, who: &SignPublic) -> bool {
-    log.entries().iter().any(|e| names(e, who))
-}
-
 /// Whether `e` names `who`: as its author, or as the account its action is about.
 fn names(e: &Entry, who: &SignPublic) -> bool {
     e.author() == *who
@@ -1880,6 +1897,16 @@ fn live_removals(s: &State) -> Vec<(SpaceId, Vec<u8>)> {
         .filter(|(sp, kept)| s.logs.get(sp).is_some_and(|log| pending_removal(log, kept).is_some()))
         .cloned()
         .collect()
+}
+
+/// A kept claim (`claims`): the log's length when it came, and the claim. A claim kept before positions were (it
+/// starts with the claim's tag) counts from the log as it is now.
+fn kept_claim(b: &[u8]) -> Option<(Option<usize>, InviteClaim)> {
+    if let Some(c) = InviteClaim::from_bytes(b) {
+        return Some((None, c));
+    }
+    let (at, claim) = b.split_first_chunk::<8>()?;
+    Some((usize::try_from(u64::from_be_bytes(*at)).ok(), InviteClaim::from_bytes(claim)?))
 }
 
 fn current_epoch(s: &State, space: SpaceId) -> Option<u32> {
@@ -2052,9 +2079,24 @@ impl Keyring for StoreKeyring {
             })
             .flatten()
         } else if let Some(claim) = InviteClaim::from_bytes(payload) {
-            // An invite code's claim, put in the log by the server: an admin device checks it and acts on it.
+            // An invite code's claim, put in the log by the server: an admin device checks it and acts on it, once.
+            // Every device remembers the ids it saw, so the same invite's claim put in the log again is dropped (#188).
+            let seen = self
+                .read(|s| s.claim_ids.iter().any(|(sp, id)| *sp == space && id.as_slice() == claim.id.as_slice()))
+                .unwrap_or(true);
+            // Only a claim whose MAC checks counts: a forged one under the same id can't use the invite up.
+            let genuine = self.epoch(space, claim.epoch).is_some_and(|k| claim.check(space, &k).is_ok());
+            if !seen && genuine {
+                let mut ids = self.read(|s| s.claim_ids.clone()).unwrap_or_default();
+                ids.push((space, claim.id.to_vec()));
+                ids.drain(..ids.len().saturating_sub(MAX_CLAIM_IDS));
+                store.set_keyring_secret(CLAIM_IDS, &parked_bytes(&ids))?;
+                self.write(|s| s.claim_ids = ids);
+            }
             let room = self.read(|s| s.claims.len() < MAX_CLAIMS).unwrap_or(false);
-            (room && self.checked_claim(space, &claim).is_some()).then(|| Applied::Claim(payload.to_vec()))
+            let at = self.read(|s| s.logs.get(&space).map(Log::len)).flatten().unwrap_or(0);
+            (!seen && room && self.checked_claim(space, &claim, Some(at)).is_some())
+                .then(|| Applied::Claim([&(at as u64).to_be_bytes()[..], payload].concat()))
         } else {
             match KeyPayload::from_bytes(payload) {
                 Ok(p) => self.read(|s| self.check(s, space, p)).flatten(),
@@ -2576,14 +2618,33 @@ mod tests {
         let used = log.iter().find(|e| InviteClaim::from_bytes(e).is_some_and(|c| c.card == bob_card)).unwrap();
         log.push(used.clone());
         catch_up(&alice, &mut sa, space, &log);
-        assert!(alice.claims().is_empty(), "a claim replayed after its claimant was named isn't kept");
+        assert!(alice.claims().is_empty(), "a claim put in the log again isn't kept");
         assert!(alice.claim_events(space, c).unwrap().is_none(), "nor acted on");
         let mut sa3 = store();
-        let alice3 = StoreKeyring::open(&mut sa3, alice_keys_again).unwrap();
+        let alice3 = StoreKeyring::open(&mut sa3, alice_keys_again.clone()).unwrap();
         feed(&alice3, &mut sa3, space, &log, 0);
+        assert_eq!(alice3.claims().len(), 1, "the first one, kept on the way through the log");
         for (_, claim) in alice3.claims() {
             assert!(alice3.claim_events(space, &claim).unwrap().is_none(), "a new device doesn't re-invite Bob");
         }
+
+        // A new code Bob claims after his removal brings him back: a former member may come back by code.
+        let again = alice.new_invite(space, 2, false).unwrap();
+        let typed = InviteCode::parse(&again.code.display()).unwrap();
+        let mac = typed.key().mac(&again.id, &bob_card);
+        let fresh = InviteClaim {
+            id: again.id,
+            offer: again.offer.clone(),
+            escrow: again.escrow.clone(),
+            epoch: again.epoch,
+            card: bob_card.clone(),
+            mac,
+        };
+        log.push(fresh.to_bytes().unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        let claims = alice.claims();
+        assert_eq!(claims.len(), 1);
+        assert!(alice.claim_events(space, &claims[0].1).unwrap().is_some(), "bob is invited again");
     }
 
     #[test]
