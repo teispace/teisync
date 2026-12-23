@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - "sdk/swift/**"
+      - "sdk/mobile-cflags.sh"
       - "crates/**"
       - "server/**"
       - "Cargo.toml"
@@ -20,6 +21,7 @@ on:
   pull_request:
     paths:
       - "sdk/swift/**"
+      - "sdk/mobile-cflags.sh"
       - "crates/capi/**"
       - "crates/client-proto/**"
       - "crates/sdk/**"
