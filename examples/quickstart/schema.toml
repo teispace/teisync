@@ -1,0 +1,10 @@
+# The getting-started app's schema: one table collection of notes. The server and every device load the same file.
+version = 1
+
+[collections.note]
+id = 1
+kind = "table"
+fts = ["body"]
+[collections.note.fields]
+body = { tag = 1, type = "text", merge = "lww", max = 2000 }
+done = { tag = 2, type = "bool", merge = "lww" }

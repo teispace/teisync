@@ -1,0 +1,2 @@
+change: §5, §6.5, §7.2: private spaces keep one change per key of a `log = "latest"` kv collection too: the sealed header's `ext[3]` (`KvIndexMsg`) carries the collection and the key blinded with the epoch's `blind` subkey (`EpochKey::blind_kv`); members refuse a body that writes another key (additive, as `ext[2]`)
+why: The server keeps last-known values of private spaces without reading keys or values (#263, part 3)

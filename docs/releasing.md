@@ -18,8 +18,8 @@ Every package shares one version, the `[workspace.package] version` in `Cargo.to
 | The Helm chart | the repository (`deploy/helm/teisync`; not published) | `teisync`, `version` and `appVersion` |
 
 The Swift and Kotlin builds read the same version (`sdk/scripts/version.sh`), so a tag can't ship two numbers.
-Three crates stay off crates.io (`publish = false`): `teisync-bench` and `teisync-sim` are test tooling, and
-`teisync-jni` ships inside the Android AAR. `scripts/release.sh check` lists the rest and fails if a published crate
+Four crates stay off crates.io (`publish = false`): `teisync-bench` and `teisync-sim` are test tooling,
+`teisync-example-quickstart` is the docs' getting-started sample, and `teisync-jni` ships inside the Android AAR. `scripts/release.sh check` lists the rest and fails if a published crate
 depends on an unpublished one, lacks a description, licence or repository, or isn't at the workspace version, and
 if the Helm chart's `version` or `appVersion` isn't either. CI runs it on every pull request (the `release-check` job), with `cargo package` for every published crate.
 
