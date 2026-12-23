@@ -271,6 +271,20 @@ fn write_then_read_locally() {
         ops: vec![w(write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: id.clone() }))],
         mutation: None,
     };
+    let _: pb::WriteReply = e.call(Method::Write, &del).unwrap();
+    assert!(e.get(space, &id).unwrap().deleted);
+}
+
+#[test]
+fn history_undo_and_trash_locally() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "hi");
+    let w = |op| pb::WriteOp { op: Some(op) };
+    let write = |op| pb::WriteRequest { space: space.as_bytes().to_vec(), ops: vec![w(op)], mutation: None };
+    let add = write_op::Add { collection: "note".into(), id: id.clone(), field: "likes".into(), delta: 3 };
+    let _: pb::WriteReply = e.call(Method::Write, &write(write_op::Op::Add(add))).unwrap();
+    let del = write(write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: id.clone() }));
     let deleted: pb::WriteReply = e.call(Method::Write, &del).unwrap();
     assert!(e.get(space, &id).unwrap().deleted);
 

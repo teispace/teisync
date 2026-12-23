@@ -210,6 +210,8 @@ struct RawField {
     aliases: Vec<String>,
     #[serde(default)]
     deprecated: Option<RawDeprecated>,
+    #[serde(default)]
+    merge_group: Option<String>,
 }
 
 /// `deprecated = true`, or the reason.
@@ -431,6 +433,7 @@ impl Schema {
             check_franking(name, kind, &fields).and_then(|()| check_aliases(name, &fields))?;
             let mut visibility = resolve_visibility(name, rc, &mut fields)?;
             let permits = permits_of(name, rc, &spaces, &mut visibility, &mut fields)?;
+            check_merge_groups(name, &fields, &permits)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -960,6 +963,17 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             "field `{at}`: a local field is never uploaded: no franking, exposed, blob, server_encrypt or visibility"
         )));
     }
+    if let Some(g) = &rf.merge_group {
+        if !is_ident(g) {
+            return Err(bad(format!("field `{at}`: merge_group `{g}` must be lower_snake_case, 1–48 characters")));
+        }
+        if !matches!(merge, MergeKind::Lww | MergeKind::Ref) || rf.local || rf.franking || ty == FieldType::Blob {
+            return Err(bad(format!(
+                "field `{at}`: a merge_group holds synced last-writer-wins fields (merge lww or ref), not files or \
+                 franking commitments"
+            )));
+        }
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -979,12 +993,35 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         visibility: Visibility::Space,
         local: rf.local,
         aliases: rf.aliases.clone(),
+        merge_group: rf.merge_group.clone(),
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
             Some(RawDeprecated::Why(why)) => Some(why.clone()),
         },
     })
+}
+
+/// Merge groups (design §4.2): each has at least two live fields, and its fields are read by
+/// the same members and written under the same `access` group, since every write of one writes them all.
+fn check_merge_groups(coll: &str, fields: &BTreeMap<String, Field>, permits: &Permits) -> Result<(), SchemaError> {
+    let mut groups: BTreeMap<&str, Vec<&Field>> = BTreeMap::new();
+    for f in fields.values().filter(|f| !f.retired) {
+        if let Some(g) = &f.merge_group {
+            groups.entry(g.as_str()).or_default().push(f);
+        }
+    }
+    for (g, members) in &groups {
+        let at = |m: &str| bad(format!("collection `{coll}`: merge_group `{g}` {m}"));
+        if members.len() < 2 {
+            return Err(at("needs at least two live fields"));
+        }
+        let access = |f: &Field| permits.groups.iter().find(|(_, a)| a.fields.contains(&f.tag)).map(|(n, _)| n);
+        if members.iter().any(|f| f.visibility != members[0].visibility || access(f) != access(members[0])) {
+            return Err(at("has fields with different visibility or access groups"));
+        }
+    }
+    Ok(())
 }
 
 /// A field's aliases are names like any other, and none of them is the name or another alias of a field of the
@@ -1292,6 +1329,42 @@ kind = "append"
     fn json_matches_toml() {
         let json = r#"{"version":1,"collections":{"note":{"id":1,"fields":{"body":{"tag":1,"type":"text"}}}}}"#;
         assert_eq!(Schema::from_json(json).unwrap().collection("note").unwrap().fields.len(), 1);
+    }
+
+    #[test]
+    fn merge_groups() {
+        let schema = |fields: &str, rest: &str| {
+            Schema::from_toml(&format!(
+                "version = 1\n[collections.p]\nid = 1\n{rest}\n[collections.p.fields]\n{fields}"
+            ))
+        };
+        let ok = schema(
+            r#"lat = { tag = 1, type = "f64", merge_group = "position" }
+lon = { tag = 2, type = "f64", merge_group = "position" }
+name = { tag = 3, type = "text" }
+old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
+            "",
+        )
+        .unwrap();
+        let p = ok.collection("p").unwrap();
+        assert_eq!(p.merge_group(FieldTag(2)), vec![FieldTag(1), FieldTag(2)]);
+        assert_eq!(p.merge_group(FieldTag(3)), Vec::<FieldTag>::new());
+        assert_eq!(p.merge_group(FieldTag(4)), Vec::<FieldTag>::new(), "a retired field is in no group");
+        let pair = |a: &str, b: &str| format!("x = {{ tag = 1, {a} }}\ny = {{ tag = 2, {b} }}");
+        let g = r#"type = "i64", merge_group = "g""#;
+        for (fields, rest, want) in [
+            (pair(g, r#"type = "i64""#), String::new(), "at least two"),
+            (pair(g, r#"type = "i64", merge_group = "G""#), String::new(), "lower_snake_case"),
+            (pair(g, r#"type = "i64", merge = "max", merge_group = "g""#), String::new(), "lww or ref"),
+            (pair(g, r#"type = "i64", local = true, merge_group = "g""#), String::new(), "lww or ref"),
+            (pair(g, r#"type = "blob", merge_group = "g""#), String::new(), "not files"),
+            (pair(g, r#"type = "bytes", franking = true, merge_group = "g""#), String::new(), "not files"),
+            (pair(g, &format!("{g}, visibility = \"roles:[1]\"")), String::new(), "different visibility"),
+            (pair(g, g), "[collections.p.access.groups.money]\nfields = [\"x\"]\nupdate = [1]".into(), "access groups"),
+        ] {
+            let e = schema(&fields, &rest).unwrap_err().to_string();
+            assert!(e.contains(want), "{fields} {rest}: {e}");
+        }
     }
 
     #[test]

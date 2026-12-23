@@ -1,6 +1,6 @@
 //! The validated schema model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use teisync_foundation::{CollectionId, FieldTag};
 use teisync_merge::{DeletePolicy, MergeKind};
@@ -246,6 +246,10 @@ pub struct Field {
     /// Deprecated (`deprecated = true`, or the reason as text): it still syncs, and generated code marks its writes
     /// deprecated. `Some("")` when no reason is given.
     pub deprecated: Option<String>,
+    /// The merge group it belongs to (`merge_group = "position"`, design §4.2): fields that change together. Every
+    /// write of one of them writes them all with one stamp, so concurrent edits never mix halves of two writes. Not
+    /// the `access` table's groups, which share permissions.
+    pub merge_group: Option<String>,
 }
 
 /// One collection.
@@ -345,6 +349,20 @@ impl Collection {
     /// The merge kind of a tag; `None` for tags this schema doesn't know.
     pub fn merge_kind(&self, tag: FieldTag) -> Option<MergeKind> {
         self.field_by_tag(tag).map(|f| f.merge)
+    }
+
+    /// The live fields of the merge group `tag` is in, in tag order, itself included; empty when it is in none.
+    pub fn merge_group(&self, tag: FieldTag) -> Vec<FieldTag> {
+        let Some(group) = self.field_by_tag(tag).filter(|f| !f.retired).and_then(|f| f.merge_group.as_ref()) else {
+            return Vec::new();
+        };
+        self.live_fields().into_iter().filter(|f| f.merge_group.as_ref() == Some(group)).map(|f| f.tag).collect()
+    }
+
+    /// The fields missing from the merge groups that `written` (the fields one change writes on one record) holds
+    /// only part of; empty when every group it touches is whole.
+    pub fn merge_group_rest(&self, written: &BTreeSet<FieldTag>) -> BTreeSet<FieldTag> {
+        written.iter().flat_map(|t| self.merge_group(*t)).filter(|t| !written.contains(t)).collect()
     }
 
     /// Whether the collection's data lives only in the change log: key-value entries and series chunks, which a

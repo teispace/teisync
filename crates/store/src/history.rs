@@ -288,7 +288,7 @@ impl Store {
         if c.history_days == 0 {
             return Ok(Vec::new());
         }
-        let rows: Vec<(Vec<u8>, i64, Vec<u8>, Vec<u8>)> = {
+        let rows: Vec<EntryRow> = {
             let mut st = self.conn.prepare_cached(
                 "SELECT change_id, hlc, device, diff FROM _ts_history WHERE space = ?1 AND coll = ?2 AND id = ?3 \
                  AND hlc >= ?4 ORDER BY hlc DESC, change_id DESC",
@@ -331,7 +331,7 @@ impl Store {
     /// `history_days` are undone. [`StoreError::Unknown`] when the change isn't in any history (never seen here,
     /// refused, or pruned).
     pub fn undo(&mut self, change: ChangeId) -> Result<Undone, StoreError> {
-        let rows: Vec<(Vec<u8>, u32, Vec<u8>, Vec<u8>)> = {
+        let rows: Vec<UndoRow> = {
             let mut st =
                 self.conn.prepare_cached("SELECT space, coll, id, diff FROM _ts_history WHERE change_id = ?1")?;
             st.query_map([change.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -369,7 +369,7 @@ impl Store {
             if diff.deleted == Some(true) {
                 match &now {
                     Some(r) if r.is_deleted() && expired(c, r, now_ms) => {
-                        out.skipped.push(skip(None, SkipReason::Expired))
+                        out.skipped.push(skip(None, SkipReason::Expired));
                     }
                     Some(r) if r.is_deleted() => {
                         plan.push((c.name.clone(), id, Inverse::Restore));
@@ -448,6 +448,12 @@ impl Store {
         Ok(out)
     }
 }
+
+/// A history row as `history` reads it: change, stamp, device, diff.
+type EntryRow = (Vec<u8>, i64, Vec<u8>, Vec<u8>);
+
+/// A history row as `undo` reads it: space, collection, record, diff.
+type UndoRow = (Vec<u8>, u32, Vec<u8>, Vec<u8>);
 
 /// One step of an undo.
 enum Inverse {

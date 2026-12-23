@@ -296,7 +296,31 @@ fn a_local_space_keeps_history_and_undo_stays_on_the_device() {
     let undone = s.undo(h[0].change_id).unwrap();
     assert!(undone.undone && undone.change.is_none());
     assert!(s.get(space, "note", note).unwrap().unwrap().deleted);
-    assert!(s.pending(space, 10).unwrap().is_empty());
+    assert_eq!(s.pending(space, 10).unwrap(), vec![]);
     s.delete_local_space(space).unwrap();
     assert_eq!(s.query("SELECT count(*) FROM _ts_history", &[]).unwrap()[0][0], Value::I64(0));
+}
+
+#[test]
+fn undo_puts_a_merge_group_back_whole() {
+    let toml = r#"
+version = 1
+[collections.place]
+id = 1
+history_days = 30
+fields = { lat = { tag = 1, type = "f64", merge_group = "pos" }, lon = { tag = 2, type = "f64", merge_group = "pos" } }
+"#;
+    let mut s = Store::open_in_memory(schema_of(toml), Arc::new(TestClock(Arc::new(AtomicU64::new(1_000))))).unwrap();
+    let space = SpaceId::new_v7(1);
+    let (p, _) = s.write(space, |w| w.create("place", [("lat", 27.7.into()), ("lon", 85.3.into())])).unwrap();
+    let ((), moved) = s.write(space, |w| w.set("place", p, "lat", 28.2)).unwrap();
+    let h = s.history(space, "place", p).unwrap();
+    assert_eq!(h[0].fields.len(), 1, "lon was written again with the value it had: no change");
+    let undone = s.undo(moved.unwrap()).unwrap();
+    assert!(undone.undone && undone.skipped.is_empty());
+    let row = s.get(space, "place", p).unwrap().unwrap();
+    assert_eq!((row.get("lat"), row.get("lon")), (Value::F64(27.7), Value::F64(85.3)));
+    let cs = s.pending(space, 10).unwrap();
+    let last = cs.last().unwrap();
+    assert_eq!(last.ops.len(), 2, "the undo writes the whole group");
 }
