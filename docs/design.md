@@ -838,7 +838,7 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
     own writes (admin API, mutations' rewrites aside). Deletes and removals among them come back from the deletion
-    ledger (below). Key-log events after the restore point (private spaces) are #184 part 2b.
+    ledger (below). Private spaces' key logs are below the ledger.
     The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
   - **Deletion ledger** (#184 part 2): with a file store (`[files]`), the server's own event feed `teisync.ledger`
     (a pull feed defined like a configuration's; `on_full = block`, so a ledger a million events behind holds the
@@ -859,6 +859,60 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     counted, and the server starts either way. Devices push their own deletes again. Trash expiry needs nothing: the
     next retention pass expires again, by the deletes' stamps. Limits: what happened in the seconds before a crash
     and wasn't in the ledger yet; memberships that began after the restore point, like other lost writes.
+  - **Private spaces' key logs** (#184 part 2b, `crate::resync` in `teisync-client`). Only the server says it was
+    restored, so a restore changes nothing a device verified:
+    - **Pinned:** a device never drops a membership entry or an epoch key it verified, and never seals below the
+      newest epoch it holds a key of. On a new backend epoch it reads each private space's key log again from 0,
+      comparing every membership entry with its own, and seals nothing there until the server's log extends its
+      own again.
+    - **Healed by relay:** when the server has the start of the device's log and not the rest, every member's
+      device posts back the entries it holds past the server's, in order, whoever signed them (the server takes a
+      `Member` entry another account signed from an active member, checked against its signer's account and card,
+      with the signature, chain and rights checked by the log, at its next index only), then the epoch keys wrapped
+      to it for the epochs the server lacked (the server takes another account's wrap only from its recipient), and
+      its own certificate. Sealing resumes once the server has every entry.
+    - **A fork fails closed:** when the server has another entry at an index the device has, the device keeps its log
+      and seals nothing in the space until the server's branch passes three checks against the device's own
+      verified log. Standing on the branch is followed entry by entry from what that log grants at its head: an
+      account a trusted entry adds, invites, promotes or moves to a new identity (`Repin`) gets that standing, and
+      none other; an identity the device saw move after the fork stands as the one it moved to.
+      - Every branch entry after the fork is signed with that standing. An entry that changes who is in the space or
+        with which role needs an admin by it. One that only touches its author's own keys or membership (`SetBox`,
+        its own `BindPq`, `Rotate`, `Leave`, `Decline`) needs none, so a member that never saw its own removal
+        doesn't lock the space for good by posting one. A `Follow` may come from whom the device's log of the parent
+        space says held the parent epoch it names. So an admin the device saw removed, leave or lose the role can't
+        sign a branch that brings it, or an account it controls, back.
+      - The branch gives no account another standing than that: anyone the device saw removed (or leave) is out of
+        it, and every member has the role the device's log gives it.
+      - If the device saw anyone go, lose a right with a new epoch, or move its box key or identity (a device
+        revoked) after the fork: each such move is on the branch again (a `SetBox` or `Repin` by that account), and
+        an epoch started on the branch after the last entry that put one of them out, gave a role back, or moved
+        again. Its key is one none of them, and no revoked device, holds.
+
+      Any admin's device removes again, or gives the role back, on the branch (with a new epoch when the role loses
+      a right); then devices take the branch as their log and read it again for its keys. The keys of the epochs the
+      device's own branch started after the fork are set aside (kept sealed at rest, never sealed with), so the
+      branch's keys of those numbers count.
+    - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
+      the removals they saw, with a new epoch. **The cost is availability:** a space stays locked (seals nothing, so
+      its writes wait on the device) until it heals: until the server has the device's log again, or a branch it may
+      take. It stays locked for good on a branch no admin can put right: one with an entry signed without that
+      standing (nothing drops an entry the server keeps; an honest one is an admin's entry posted by an admin that
+      never saw its own removal), or one that lacks a box move only its account can make again. That is the same
+      cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
+      leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
+      a refused key pull ends that.
+    - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
+      log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
+      current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of
+      the accounts they added). The server takes another account's certificate from an active member for an account
+      the log names. Relays go in batches of 100 entries; a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked
+      against its signer's card and identity changes as on the server now.
+    - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, the
+      history keys of an account added after the restore point when the device that posts its addition back may not
+      wrap them, and the account box (outside the key log). An entry whose check needs a card or identity change the
+      restored server lost (a `SetBox` after a box rotation, a `Repin`) is refused until the account posts its card
+      again, and the space stays sealed meanwhile (fail closed).
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2703,7 +2757,7 @@ lines each.
 | Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
 | Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
 | New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
-| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap (§6.5) |
+| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap; private spaces' key logs are pinned on devices and healed by relay, and a fork fails closed: a space seals nothing until it heals (§6.5) |
 | Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |

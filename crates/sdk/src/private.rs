@@ -699,6 +699,7 @@ impl Keys {
             self.ring.want_top_up();
             return Err(e);
         }
+        self.resync_posts().await?;
         // Someone left (or was removed without a rotation), here or in the space's parent: start the next epoch, so
         // they get nothing new. Another member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
         for space in self.ring.pending_rotations() {
@@ -734,17 +735,7 @@ impl Keys {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             self.ring.drop_claim(&mut store, space, claim.id).map_err(Error::Keys)?;
         }
-        // The app's backend removed or banned an account the log of a space this account administers names: remove it
-        // there, which starts a new epoch without it (#188). Another admin device may do the same; the server keeps
-        // one, and the other has nothing left to do once it synced.
-        for (space, who) in self.ring.removal_requests() {
-            let Ok(events) = self.ring.remove_events(space, who) else { continue };
-            match self.post(space, events).await {
-                // Posted, the log moved on (try again once synced), or refused for good (no longer an admin, say).
-                Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        self.removals().await?;
         // An admin signs the rules policy each epoch owes (design §7.3): a new epoch someone else started, an older one
         // without one, or rules this app made newer. Another admin's device may post first: its conflict needs nothing.
         for space in self.ring.admin_spaces() {
@@ -773,6 +764,74 @@ impl Keys {
             }
         }
         self.resume_starts().await
+    }
+
+    /// Removals and demotions an admin's device makes: accounts the app's backend removed or banned, and, on a
+    /// restored server's branch of the log, those this device saw removed or demoted that the branch lost (#184).
+    async fn removals(&self) -> Result<(), Error> {
+        // The app's backend removed or banned an account the log of a space this account administers names: remove it
+        // there, which starts a new epoch without it (#188). Another admin device may do the same; the server keeps
+        // one, and the other has nothing left to do once it synced.
+        for (space, who) in self.ring.removal_requests() {
+            let Ok(events) = self.ring.remove_events(space, who) else { continue };
+            match self.post(space, events).await {
+                // Posted, the log moved on (try again once synced), or refused for good (no longer an admin, say).
+                Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // A demotion this device saw that a restored server's branch of the log lost: an admin's device demotes the
+        // account there again, so the space can take the branch (#184).
+        for (space, who, role) in self.ring.fork_demotions() {
+            let (schema, kind) = {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                (store.shared_schema(), store.space_kind(space)?)
+            };
+            let writers = schema.kind_rules(kind.as_deref());
+            let Ok(events) = self.ring.set_role_events(space, who, role, &writers) else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 400..=499, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// After a server restore (design §6.5): the membership entries this device verified that the server lacks go
+    /// back to it, in order, whoever signed them. Another member's device may post them first (409: they arrive here
+    /// on the sync connection); a refusal changes nothing (the space stays sealed until the server has them). Once a
+    /// space is back in step, the epoch keys this account was given for the epochs the server lacked go back, and so
+    /// does this device's certificate.
+    async fn resync_posts(&self) -> Result<(), Error> {
+        for space in self.ring.relay_spaces() {
+            let Some(events) = self.ring.relay_events(space).map_err(Error::Keys)? else { continue };
+            match self.post(space, events).await {
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409 | 410 | 413 | 422, .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for space in self.ring.wrap_spaces() {
+            // One at a time: one the server refuses (its account left meanwhile, say) doesn't hold back the rest.
+            for event in self.ring.wrap_events(space) {
+                match self.post(space, vec![event]).await {
+                    Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409 | 410 | 413 | 422, .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.wraps_done(&mut store, space)?;
+        }
+        for space in self.ring.recert_spaces() {
+            let event = self.ring.device_event(self.clock.now_ms()).map_err(Error::Keys)?;
+            match self.post(space, vec![event]).await {
+                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409 | 410 | 413 | 422, .. }) => {
+                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    self.ring.recert_done(&mut store, space)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Runs a membership change built from this device's copy of a space's log (`attempt` builds and posts it). When

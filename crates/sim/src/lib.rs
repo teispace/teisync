@@ -51,8 +51,8 @@
 //! Some seeds restore the server (#184): its database is backed up during the run and, later, put back in place of
 //! the newer one with a new epoch (`SyncStore::new_epoch`, or the epoch row deleted for `migrate` to find, by
 //! turns), so the writes it acknowledged since the backup are gone from it. Devices see the new epoch, push again the
-//! change sets they kept and read every space again: the checks above hold all the same. A restore that would lose
-//! key events or a revocation is skipped (key logs after a restore are not handled yet).
+//! change sets they kept and read every space again, and post again the private space's key events they signed:
+//! the checks above hold all the same. A restore that would lose a revocation (the account box) is skipped.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -463,8 +463,6 @@ pub struct Sim {
     history: History,
     /// The backup a restore would put back, if one was taken.
     backup: Option<Backup>,
-    /// Key events the server took (a restore that would lose some is skipped).
-    key_posts: u64,
     /// Devices that haven't pushed again since the last restore what the server lost of theirs.
     resyncing: BTreeSet<usize>,
 }
@@ -472,7 +470,6 @@ pub struct Sim {
 /// A copy of the server's database, and what the control plane had done when it was taken.
 struct Backup {
     path: PathBuf,
-    key_posts: u64,
     revoked: Option<usize>,
     box_pending: bool,
 }
@@ -550,7 +547,6 @@ impl Sim {
             partition: None,
             history: History::new(schema_for_history, cfg.devices),
             backup: None,
-            key_posts: 0,
             resyncing: BTreeSet::new(),
             cfg,
         };
@@ -750,18 +746,27 @@ impl Sim {
     /// Posts key events from device `i` (the control plane: POST /v1/spaces/{id}/keys), applies them here when
     /// nothing came between, and relays them to the account's connections, as the gateway does.
     fn post_keys(&mut self, i: usize, space: SpaceId, events: &[Vec<u8>]) -> R<()> {
-        let Some(server) = &self.server else { return Ok(()) };
+        self.post_keys_answered(i, space, events).map(drop)
+    }
+
+    /// [`Self::post_keys`], saying whether the server refused the events for good (anything but a conflict).
+    fn post_keys_answered(&mut self, i: usize, space: SpaceId, events: &[Vec<u8>]) -> R<bool> {
+        let Some(server) = &self.server else { return Ok(false) };
         let account = self.accounts[self.devs[i].account].0;
         let posted: KeyPosted = match self.rt.block_on(server.post_keys(self.tenant, account, space, events.to_vec())) {
             Ok(p) => p,
             // A stale log (another post got there first) or a busy server: the caller tries again later.
             Err(e) => {
                 self.log(format!("dev{i} post keys refused: {e}"));
-                return Ok(());
+                return Ok(!matches!(
+                    e.kind(),
+                    teisync_foundation::ErrorKind::Conflict
+                        | teisync_foundation::ErrorKind::Retry
+                        | teisync_foundation::ErrorKind::Io
+                ));
             }
         };
         self.log(format!("dev{i} posted {} key events to {space}", posted.seqs.len()));
-        self.key_posts += 1;
         let first = posted.seqs.first().copied().unwrap_or(Seq::ZERO);
         let d = &mut self.devs[i];
         if first.0 > 0 && d.ring.key_cursor(space) == Some(Seq(first.0 - 1)) {
@@ -773,7 +778,8 @@ impl Sim {
                 self.event(i, Event::KeysChanged)?;
             }
         }
-        self.relay_keys(&posted)
+        self.relay_keys(&posted)?;
+        Ok(false)
     }
 
     fn relay_keys(&mut self, posted: &KeyPosted) -> R<()> {
@@ -1185,6 +1191,24 @@ impl Sim {
             for s in self.devs[i].ring.unannounced() {
                 let e = self.devs[i].ring.device_event(self.now()).map_err(err("device event"))?;
                 self.post_keys(i, s, &[e])?;
+            }
+            // After a restore, as the SDK's key task does: this account's lost entries again, then the certificate.
+            for s in self.devs[i].ring.relay_spaces() {
+                let Some(events) = self.devs[i].ring.relay_events(s).map_err(err("relay events"))? else { continue };
+                self.post_keys(i, s, &events)?;
+            }
+            for s in self.devs[i].ring.wrap_spaces() {
+                for event in self.devs[i].ring.wrap_events(s) {
+                    self.post_keys(i, s, &[event])?;
+                }
+                let d = &mut self.devs[i];
+                d.ring.wraps_done(&mut d.store, s).map_err(err("wraps done"))?;
+            }
+            for s in self.devs[i].ring.recert_spaces() {
+                let e = self.devs[i].ring.device_event(self.now()).map_err(err("device event"))?;
+                self.post_keys(i, s, &[e])?;
+                let d = &mut self.devs[i];
+                d.ring.recert_done(&mut d.store, s).map_err(err("recert"))?;
             }
         }
         self.revocation()?;
@@ -1604,20 +1628,13 @@ impl Sim {
             conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(err("busy timeout"))?;
             let to = path.to_str().ok_or("backup path")?;
             conn.execute("VACUUM INTO ?1", [to]).map_err(err("backup"))?;
-            self.backup = Some(Backup {
-                path,
-                key_posts: self.key_posts,
-                revoked: self.revocation.device,
-                box_pending: self.revocation.box_pending,
-            });
+            self.backup =
+                Some(Backup { path, revoked: self.revocation.device, box_pending: self.revocation.box_pending });
             self.log("server backed up");
             return Ok(());
         };
-        if b.key_posts != self.key_posts
-            || b.revoked != self.revocation.device
-            || b.box_pending != self.revocation.box_pending
-        {
-            self.log("restore skipped: it would lose key events or a revocation");
+        if b.revoked != self.revocation.device || b.box_pending != self.revocation.box_pending {
+            self.log("restore skipped: it would lose a revocation");
             return Ok(());
         }
         self.crash_server()?;
@@ -1783,7 +1800,7 @@ impl Sim {
             if d.conn.is_none() || d.engine.status() != teisync_client::SyncStatus::Live {
                 return Ok(false);
             }
-            if !d.ring.unannounced().is_empty() {
+            if !d.ring.unannounced().is_empty() || d.ring.settling() {
                 return Ok(false);
             }
             for s in self.spaces_of(i) {
@@ -1833,7 +1850,10 @@ impl Sim {
                 .iter()
                 .map(|s| d.store.pending_within(*s, 1000, usize::MAX).map_or(0, |p| p.len()))
                 .sum();
-            let q = d.store.quarantined().map_or(0, |q| q.len());
+            let q = d.store.quarantined().map_or(String::from("?"), |q| {
+                let why = q.first().map(|q| q.reason.clone()).unwrap_or_default();
+                if q.is_empty() { "0".into() } else { format!("{} ({why})", q.len()) }
+            });
             let applied: Vec<u64> =
                 self.spaces_of(i).iter().map(|s| d.store.applied_seq(*s).map_or(0, |q| q.0)).collect();
             let orders = match [self.board, self.shared]
@@ -1871,11 +1891,30 @@ impl Sim {
                 Err(e) => e,
             };
             out.push(format!(
-                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, {board}, {orders}",
+                "dev{i}: {:?}, conn {:?}, pending {pending}, quarantined {q}, applied {applied:?}, unannounced {}, settling {} \
+                 (reading {}, relaying {}), {board}, {orders}",
                 d.engine.status(),
                 d.conn,
-                d.ring.unannounced().len()
+                d.ring.unannounced().len(),
+                d.ring.settling(),
+                d.ring.resyncing().len(),
+                d.ring.relay_spaces().len()
             ));
+            if let Some(p) = self.private {
+                out.push(format!(
+                    "  dev{i} private space: private {}, cursor {:?}, log {:?}, current {:?}",
+                    d.ring.is_private(p),
+                    d.ring.key_cursor(p),
+                    d.ring.log(p).map(|l| (l.len(), l.epoch())),
+                    d.ring.current(p).map(|k| k.epoch)
+                ));
+                if let Some(q) = d.store.quarantined().ok().and_then(|q| q.into_iter().next())
+                    && let Ok(env) = teisync_client::Envelope::from_bytes(&q.body)
+                {
+                    let why = teisync_client::open(q.space, &env, d.ring.as_ref(), &[1u16, 2, 3, 4][..]).err();
+                    out.push(format!("  dev{i} first quarantined now: {why:?}, device {:?}", env.device()));
+                }
+            }
         }
         out.join("; ")
     }
