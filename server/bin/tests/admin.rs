@@ -211,11 +211,14 @@ fn status_now(c: &Client) -> SyncStatus {
     *c.status().borrow()
 }
 
-/// Every file under `dir`.
+/// Every file under `dir`, apart from the deletion ledger's (`ledger/`, the server's own).
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
+        if d == dir.join("ledger") {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&d) else { continue };
         for e in entries.flatten() {
             if e.file_type().unwrap().is_dir() { todo.push(e.path()) } else { out.push(e.path()) }

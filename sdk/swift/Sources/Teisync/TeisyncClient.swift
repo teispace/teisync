@@ -19,6 +19,14 @@ public typealias KvEntry = Teisync_Client_V1_KvEntry
 public typealias FileMode = Teisync_Client_V1_FileMode
 public typealias UploadState = Teisync_Client_V1_UploadState
 public typealias UploadPhase = Teisync_Client_V1_UploadPhase
+/// Transfers for the host's background session to run (`planUploads`, `planDownload(_:to:)`).
+public typealias TransferPlan = Teisync_Client_V1_TransferPlanReply
+/// One request of a `TransferPlan`.
+public typealias TransferTask = Teisync_Client_V1_TransferTask
+/// What a reported task meant for its file (`reportTransfer`).
+public typealias TransferReport = Teisync_Client_V1_ReportTransferReply
+/// The state in a `TransferReport`.
+public typealias TransferState = Teisync_Client_V1_TransferState
 public typealias Role = Teisync_Client_V1_Role
 public typealias Member = Teisync_Client_V1_Member
 /// A member's move to a new identity (`oldIdentity` to `newIdentity`): the same account, with new keys.
@@ -872,6 +880,39 @@ public final class TeisyncClient: @unchecked Sendable {
         req.onMetered = onMetered
         req.onLowPower = onLowPower
         let _: Teisync_Client_V1_SetTransferPolicyReply = try await call(.setTransferPolicy, req)
+    }
+
+    /// Hands up to `maxFiles` due uploads to a background `URLSession` (design §9, background transfers): one task
+    /// per object the server doesn't hold yet, each a request that sends a staged file. Run them and report each
+    /// with `reportTransfer(task:error:)`; the engine commits a file after its last task. The files are the host's
+    /// for a day (the engine's own worker leaves them) unless a failure is reported first. `BackgroundTransfers`
+    /// does all of this. Needs the network and `files` at open.
+    public func planUploads(maxFiles: Int = 8) async throws -> TransferPlan {
+        var req = Teisync_Client_V1_PlanUploadsRequest()
+        req.maxFiles = UInt32(clamping: maxFiles)
+        return try await call(.planUploads, req)
+    }
+
+    /// Plans downloading a file (a `blob` field's value) to `path` in a background `URLSession`: tasks that write
+    /// the file's objects to the paths they name. After the last one is reported the engine checks the file and
+    /// puts it at `path`, as `fetch(_:to:)` does. A file this device holds is written at once (no tasks).
+    public func planDownload(_ value: Value, to path: String) async throws -> TransferPlan {
+        var req = Teisync_Client_V1_PlanDownloadRequest()
+        req.value = value
+        req.path = path
+        return try await call(.planDownload, req)
+    }
+
+    /// Reports a planned task: `error` nil when it succeeded (a 2xx answer, and a download's body is at the task's
+    /// path), else what went wrong. The file's last task commits an upload (needs the network) or puts a download in
+    /// place; a failure sends the upload back to the queue with backoff (`.retry`) or fails the download.
+    @discardableResult
+    public func reportTransfer(task: UInt64, error: String? = nil) async throws -> TransferReport {
+        var req = Teisync_Client_V1_ReportTransferRequest()
+        req.task = task
+        req.ok = error == nil
+        req.error = error ?? ""
+        return try await call(.reportTransfer, req)
     }
 
     /// Attaches the file at `path` like `attach(space:_:mode:mediaType:name:)`, without reading it into memory: it

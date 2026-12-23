@@ -92,6 +92,7 @@ meta  = { tag = 5, type = "map<i64>" }
 born  = { tag = 6, type = "i64", merge = "immutable" }
 lat   = { tag = 7, type = "f64", merge_group = "position" }
 lon   = { tag = 8, type = "f64", merge_group = "position" }
+seen  = { tag = 9, type = "map<i64>", merge = "map<max>" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -1373,7 +1374,8 @@ impl Sim {
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,
                         6 => w.set_remove("note", rec, "tags", format!("t{}", v % 4))?,
-                        7 => w.put("note", rec, "meta", &format!("k{}", v % 3), (v % 50) as i64)?,
+                        7 if v % 2 == 0 => w.put("note", rec, "meta", &format!("k{}", v % 3), (v % 50) as i64)?,
+                        7 => w.put("note", rec, "seen", &format!("k{}", v % 3), (v % 50) as i64)?,
                         8 => w.delete("note", rec)?,
                         9 => w.restore("note", rec)?,
                         _ => {

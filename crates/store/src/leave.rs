@@ -17,9 +17,11 @@
 //! file, which only members of a space that holds it can download (design §9), and nothing commits it to the target
 //! yet.
 
-use teisync_foundation::{RecordId, SpaceId, Value};
+use std::collections::BTreeSet;
+
+use teisync_foundation::{CollectionId, FieldTag, RecordId, SpaceId, Value};
 use teisync_merge::{FieldState, Op, Record};
-use teisync_schema::{Collection, CollectionKind, sqlite};
+use teisync_schema::{Collection, CollectionKind, FieldType, sqlite};
 
 use crate::authors::{Author, Authors};
 use crate::import::merge_ops;
@@ -87,12 +89,15 @@ impl Store {
     pub fn copy_records(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
         let mut ops = Vec::new();
         let mut n = 0;
-        for (c, mine) in self.live_in(from, to, records)? {
+        let live = self.live_in(from, to, records)?;
+        let moving: BTreeSet<(CollectionId, RecordId)> = live.iter().map(|(c, r)| (c.id, r.id)).collect();
+        for (c, mine) in live {
             let theirs = load_visible(&self.conn, &self.schema, to, c.id, mine.id)?;
             let more = move_ops(c, &mine, theirs.as_ref());
             n += usize::from(!more.is_empty());
             ops.extend(more);
         }
+        self.unhook_strict_refs(to, &mut ops, &moving)?;
         if !ops.is_empty() {
             let args = Value::from(to.to_string());
             self.write(to, |w| {
@@ -120,6 +125,45 @@ impl Store {
             })?;
         }
         Ok(ops.len())
+    }
+
+    /// Leaves out of the copies strict refs (design §4.2) to records that neither come along nor live in `to`: null
+    /// in a create, no write in an update. The server of a readable or server space refuses a reference to no live
+    /// record, which would stop the move for good.
+    fn unhook_strict_refs(
+        &self,
+        to: SpaceId,
+        ops: &mut Vec<Op>,
+        moving: &BTreeSet<(CollectionId, RecordId)>,
+    ) -> Result<(), StoreError> {
+        let dangles = |coll: CollectionId, tag: FieldTag, value: &Value| -> Result<bool, StoreError> {
+            let Some(f) = self.schema.by_id(coll).and_then(|c| c.field_by_tag(tag)).filter(|f| f.strict) else {
+                return Ok(false);
+            };
+            let (FieldType::Ref(target), Value::Uuid(id)) = (&f.ty, value) else { return Ok(false) };
+            let Some(t) = self.schema.collection(target) else { return Ok(false) };
+            let rec = RecordId::from_bytes(*id);
+            Ok(!moving.contains(&(t.id, rec))
+                && load_visible(&self.conn, &self.schema, to, t.id, rec)?.is_none_or(|r| r.is_deleted()))
+        };
+        let mut keep = Vec::with_capacity(ops.len());
+        for mut op in ops.drain(..) {
+            let coll = op.collection();
+            match &mut op {
+                Op::Set { tag, value, .. } if dangles(coll, *tag, value)? => continue,
+                Op::Create { fields, .. } => {
+                    for (tag, value) in fields.iter_mut() {
+                        if dangles(coll, *tag, value)? {
+                            *value = Value::Null;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            keep.push(op);
+        }
+        *ops = keep;
+        Ok(())
     }
 
     /// Those of `records` live in `from`, with their collections.
