@@ -511,11 +511,14 @@ pub(crate) struct SyncSizes {
     pub pull_rows: u32,
     /// Bytes per pull page; a single larger change still goes, alone.
     pub pull_bytes: u32,
-    /// Changes per push; the rest are answered "refused for now" and the device sends them again.
+    /// Changes per push; the rest are answered "refused for now" and the device sends them again. Also the most
+    /// changes pushes that commit together take.
     pub max_push_changes: usize,
     /// How far before a device's account-feed cursor a handshake reads (design §6.3): longer than any write
     /// transaction lasts. Five minutes by default.
     pub feed_margin_ms: i64,
+    /// Pushes to one space that wait for its write lock at the same time share one commit (design §4.5).
+    pub group_commit: bool,
 }
 
 impl Default for SyncSizes {
@@ -526,6 +529,7 @@ impl Default for SyncSizes {
             pull_bytes: d.pull_bytes,
             max_push_changes: d.max_push_changes,
             feed_margin_ms: d.feed_margin_ms,
+            group_commit: d.group_commit,
         }
     }
 }
@@ -1647,6 +1651,7 @@ impl Config {
             pull_bytes: self.sync.pull_bytes,
             max_push_changes: self.sync.max_push_changes,
             feed_margin_ms: self.sync.feed_margin_ms,
+            group_commit: self.sync.group_commit,
             franking: self.franking.as_ref().map(FrankingConfig::core).transpose()?,
             notify: self.notify.is_some(),
             ..teisync_server_core::Config::default()
@@ -2241,6 +2246,9 @@ mod tests {
         }
         let s: SyncSizes = toml::from_str("pull_rows = 100\npull_bytes = 262144\nmax_push_changes = 200").unwrap();
         assert!(s.check().is_ok());
+        assert!(s.group_commit, "group commit is on by default");
+        let s: SyncSizes = toml::from_str("group_commit = false").unwrap();
+        assert!(!s.group_commit);
         for (n, ok) in [(1, false), (65_536, true), (1 << 30, false)] {
             let l = Limits { max_body_bytes: Some(n), ..Limits::default() };
             assert_eq!(l.body_bytes().is_ok(), ok, "{n}");
