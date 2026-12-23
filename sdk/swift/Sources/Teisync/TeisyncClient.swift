@@ -2052,6 +2052,15 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
+    /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
+    /// synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected)
+    /// and kept up while the client runs.
+    public func wakeSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_WakeSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_WakeSpaceReply = try await call(.wakeSpace, req)
+    }
+
     /// Changes from the server this device couldn't open (a missing key, a bad signature).
     public func quarantined() async throws -> [Quarantined] {
         let reply: Teisync_Client_V1_QuarantinedReply =

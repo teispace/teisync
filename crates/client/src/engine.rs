@@ -182,6 +182,8 @@ pub struct SyncEngine {
     watching: BTreeSet<(SpaceId, String)>,
     /// Sleeping spaces the app opened ([`Event::Wake`]): pulled like any other while the engine runs.
     woken: BTreeSet<SpaceId>,
+    /// The connection's hello sent an account-feed cursor (and no positions).
+    sent_cursor: bool,
     /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted). It refuses their
     /// changes for now, so they are tried again with growing pauses, and at once when it lists the space as active.
     closed: BTreeSet<SpaceId>,
@@ -211,6 +213,7 @@ impl SyncEngine {
             resubscribe: BTreeSet::new(),
             watching: BTreeSet::new(),
             woken: BTreeSet::new(),
+            sent_cursor: false,
             closed: BTreeSet::new(),
         }
     }
@@ -279,26 +282,8 @@ impl SyncEngine {
                     self.last_heard_ms = now_ms;
                     self.last_ping_ms = now_ms;
                     self.spaces.extend(store.pending_spaces()?);
-                    // The account feed (design §6.3): with a cursor the server lists only the spaces that moved, so
-                    // the hello carries no positions and stays the same size however many spaces the account has.
-                    // Without one (the first time, or a server without the feed) it says where the device is in
-                    // each space. Spaces that sync by rules have no log position: their buckets come through
-                    // subscriptions.
-                    let account = store.account_cursor()?;
-                    let mut cursors = Vec::new();
-                    if account.is_none() {
-                        for s in &self.spaces {
-                            if !store.syncs_by_rules(*s)? {
-                                cursors.push((*s, store.applied_seq(*s)?));
-                            }
-                        }
-                    }
-                    out.push(Action::Send(Outgoing::Hello {
-                        device: store.device_id(),
-                        schema: store.schema().version,
-                        cursors,
-                        account: Some(account.unwrap_or_default()),
-                    }));
+                    let hello = self.hello(store)?;
+                    out.push(Action::Send(hello));
                 } else {
                     // A link nobody asked for (a stale timer, a stop meanwhile): it never says hello, so close it.
                     out.push(Action::Close);
@@ -355,15 +340,7 @@ impl SyncEngine {
                     out.push(Action::Send(Outgoing::Unwatch { space, channel }));
                 }
             }
-            Event::Wake(space) => {
-                if self.woken.insert(space) && self.conn == Conn::Live {
-                    let heads = store.noted_heads()?.into_iter().find(|(s, ..)| *s == space);
-                    let (head, keys) = heads.map_or((Seq::ZERO, Seq::ZERO), |(_, h, k)| (h, k));
-                    // Past what was noted too: an archived space isn't followed live.
-                    let have = store.applied_seq(space)?;
-                    self.catch_up_one(store, space, (head.max(Seq(have.0 + 1)), keys), &mut out)?;
-                }
-            }
+            Event::Wake(space) => self.wake(store, space, &mut out)?,
         }
         self.update_status(&mut out);
         Ok(out)
@@ -718,26 +695,23 @@ impl SyncEngine {
         // it, so nothing of it is followed here any more, except the empty changes that keep its pending changes'
         // turns: the server takes them (refusing each for good), so a later change there has no gap before it.
         // With the account feed the list may be only the spaces that moved: the store merges it into the whole list.
-        let (dropped, whole, matches) = match feed {
-            Some(f) => {
-                let list = FeedList {
-                    grants: spaces,
-                    heads: &f.heads,
-                    partial: f.partial,
-                    left: &f.left,
-                    digest: f.digest,
-                    cursor: &f.cursor,
-                };
-                let done = store.apply_feed(account, &list)?;
-                (done.dropped, Some(done.grants), done.matches)
+        let (dropped, whole, matches) = if let Some(f) = feed {
+            let list = FeedList {
+                grants: spaces,
+                heads: &f.heads,
+                partial: f.partial,
+                left: &f.left,
+                digest: f.digest,
+                cursor: &f.cursor,
+            };
+            let done = store.apply_feed(account, &list)?;
+            (done.dropped, Some(done.grants), done.matches)
+        } else {
+            // A handshake answered without the feed: the next one says where the device is in each space.
+            if handshake {
+                store.forget_account_cursor()?;
             }
-            None => {
-                // A handshake answered without the feed: the next one says where the device is in each space.
-                if handshake {
-                    store.forget_account_cursor()?;
-                }
-                (store.set_grants(account, spaces)?, None, true)
-            }
+            (store.set_grants(account, spaces)?, None, true)
         };
         let listed: BTreeSet<SpaceId> = spaces.iter().map(|g| g.space).collect();
         let spaces = whole.as_deref().unwrap_or(spaces);
@@ -760,6 +734,15 @@ impl SyncEngine {
             }
         }
         self.keyring.granted(store, spaces)?;
+        // The server didn't take the cursor (another database, too old), or the merged list isn't the server's (the
+        // store forgot the cursor): connect again, saying where the device is in each space, for the whole list and
+        // the changes the device lacks.
+        if feed.is_some_and(|f| handshake && !f.partial && self.sent_cursor) || !matches {
+            store.forget_account_cursor()?;
+            out.push(Action::Close);
+            self.lost(out);
+            return Ok(());
+        }
         // The grants say each space's kind, and so who writes it; the app may have a new schema too. Changes
         // refused under the old answer are tried again.
         self.reopen_quarantined(store)?;
@@ -778,15 +761,10 @@ impl SyncEngine {
         for s in spaces {
             self.push_next(store, s, out)?;
         }
-        if feed.is_some() {
-            self.catch_up(store, &asleep, out)?;
-            if !matches {
-                // The merged list isn't the server's: the store forgot the cursor, and connecting again brings the
-                // full list.
-                out.push(Action::Close);
-                self.lost(out);
-                return Ok(());
-            }
+        if let Some(f) = feed {
+            // Without a cursor the hello said where the device is, and the changes follow the list.
+            let inline = handshake && !f.partial;
+            self.catch_up(store, &asleep, !inline, out)?;
         }
         if !opened {
             // A space was dropped with what windows and subscriptions held there, which the server still counts as
@@ -999,16 +977,54 @@ impl SyncEngine {
 
     /// Pulls what the account feed says this device is behind on (design §6.3): each space whose log or key log
     /// head, as the feed's handshakes listed it, is past what the device holds, except the spaces in `asleep`.
+    /// The handshake's first message. With an account-feed cursor (design §6.3) the server lists only the spaces
+    /// that moved, so it carries no positions and stays the same size however many spaces the account has. Without
+    /// one (the first time, or a server without the feed) it says where the device is in each space. Spaces that
+    /// sync by rules have no log position: their buckets come through subscriptions.
+    fn hello(&mut self, store: &Store) -> Result<Outgoing, StoreError> {
+        let account = store.account_cursor()?;
+        self.sent_cursor = account.is_some();
+        let mut cursors = Vec::new();
+        if account.is_none() {
+            for s in &self.spaces {
+                if !store.syncs_by_rules(*s)? {
+                    cursors.push((*s, store.applied_seq(*s)?));
+                }
+            }
+        }
+        Ok(Outgoing::Hello {
+            device: store.device_id(),
+            schema: store.schema().version,
+            cursors,
+            account: Some(account.unwrap_or_default()),
+        })
+    }
+
+    /// The app opened `space`: pulled now if live (on connecting otherwise), and kept up from then on.
+    fn wake(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        if self.woken.insert(space) && self.conn == Conn::Live {
+            let heads = store.noted_heads()?.into_iter().find(|(s, ..)| *s == space);
+            let (head, keys) = heads.map_or((Seq::ZERO, Seq::ZERO), |(_, h, k)| (h, k));
+            // Past what was noted too: an archived space isn't followed live.
+            let have = store.applied_seq(space)?;
+            self.catch_up_one(store, space, (head.max(Seq(have.0 + 1)), keys), out)?;
+        }
+        Ok(())
+    }
+
+    /// With `data` false, only key logs: the changes come with the handshake.
     fn catch_up(
         &mut self,
         store: &mut Store,
         asleep: &BTreeSet<SpaceId>,
+        data: bool,
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         for (space, head, keys) in store.noted_heads()? {
             if asleep.contains(&space) {
                 continue;
             }
+            let head = if data { head } else { Seq::ZERO };
             self.catch_up_one(store, space, (head, keys), out)?;
         }
         Ok(())

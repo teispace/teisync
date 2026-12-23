@@ -1163,6 +1163,15 @@ public class TeisyncClient(
         call(Method.METHOD_DISMISS_LEFT_SPACES, dismissLeftSpacesRequest { this.spaces.addAll(spaces) })
     }
 
+    /**
+     * Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
+     * synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected) and
+     * kept up while the client runs.
+     */
+    public suspend fun wakeSpace(space: ByteString) {
+        call(Method.METHOD_WAKE_SPACE, wakeSpaceRequest { this.space = space })
+    }
+
     /** Changes from the server this device couldn't open (a missing key, a bad signature). */
     public suspend fun quarantined(): List<Quarantined> =
         QuarantinedReply.parseFrom(call(Method.METHOD_QUARANTINED, quarantinedRequest {})).changesList

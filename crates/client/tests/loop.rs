@@ -41,13 +41,30 @@ struct Server {
     refuse_body: Option<String>,
     /// Pushes before this time are refused for now (`clock_ahead`).
     later_until: u64,
+    /// Answers handshakes that ask for it with the account feed: the spaces written since the cursor, with heads.
+    feed: bool,
+    /// Accepted pushes so far (the feed's clock), and when each space last took one.
+    tick: u64,
+    touched: BTreeMap<SpaceId, u64>,
+    /// Archived spaces (listed so, and sleeping on the device).
+    archived: Vec<SpaceId>,
+    /// Per handshake: how many positions it carried and its account cursor.
+    hellos: Vec<(usize, Option<Vec<u8>>)>,
+    /// Takes no cursor (as for one of another database): the whole list, with heads and no changes.
+    reject_cursor: bool,
+    /// A partial list's digest is of another list.
+    wrong_digest: bool,
 }
 
 impl Server {
     /// Handles one message from device `i`; returns (to sender, pokes to everyone else).
     fn handle(&mut self, msg: Outgoing, now: u64) -> (Vec<Incoming>, Vec<Incoming>) {
         match msg {
-            Outgoing::Hello { cursors, .. } => {
+            Outgoing::Hello { cursors, account, .. } => {
+                self.hellos.push((cursors.len(), account.clone()));
+                if let (true, Some(cursor)) = (self.feed, account) {
+                    return (self.feed_hello(&cursors, &cursor, now), vec![]);
+                }
                 let mut out = vec![Incoming::Welcome {
                     server_ms: now,
                     account: teisync_foundation::AccountId::from_bytes([1; 16]),
@@ -93,6 +110,8 @@ impl Server {
                     }
                     let seq = Seq(log.len() as u64 + 1);
                     log.push((seq, Envelope::Plain(cs.clone())));
+                    self.tick += 1;
+                    self.touched.insert(space, self.tick);
                     results.push((cs.change_id, PushOutcome::Accepted(seq)));
                 }
                 let head = Seq(log.len() as u64);
@@ -102,6 +121,53 @@ impl Server {
             Outgoing::Ping => (vec![Incoming::Pong { server_ms: now }], vec![]),
             _ => (vec![], vec![]),
         }
+    }
+
+    /// A handshake that asked for the account feed: the spaces written since the cursor, with heads.
+    fn feed_hello(&self, cursors: &[(SpaceId, Seq)], cursor: &[u8], now: u64) -> Vec<Incoming> {
+        let rejected = self.reject_cursor && !cursor.is_empty();
+        let since = <[u8; 8]>::try_from(cursor).map(u64::from_be_bytes).ok().filter(|_| !rejected);
+        let listed: Vec<SpaceId> = self
+            .logs
+            .keys()
+            .filter(|s| since.is_none_or(|t| self.touched.get(s).is_some_and(|w| *w > t)))
+            .copied()
+            .collect();
+        let status = |s: &SpaceId| {
+            if self.archived.contains(s) {
+                teisync_foundation::SpaceStatus::Archived
+            } else {
+                teisync_foundation::SpaceStatus::Active
+            }
+        };
+        let feed = teisync_client::WelcomeFeed {
+            cursor: self.tick.to_be_bytes().to_vec(),
+            partial: since.is_some(),
+            left: vec![],
+            digest: since.map(|_| {
+                let mut ids: Vec<SpaceId> = self.logs.keys().copied().collect();
+                if self.wrong_digest {
+                    ids.push(SpaceId::from_bytes([9; 16]));
+                }
+                teisync_foundation::spaces_digest(ids)
+            }),
+            heads: listed.iter().map(|s| (Seq(self.logs[s].len() as u64), Seq::ZERO)).collect(),
+        };
+        let welcome = Incoming::Welcome {
+            server_ms: now,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            spaces: listed.iter().map(|s| teisync_foundation::SpaceGrant { status: status(s), ..grant(*s) }).collect(),
+            feed: Some(Box::new(feed)),
+        };
+        // Without a cursor the device said where it is: its changes follow, archived spaces asleep.
+        let mut out = vec![welcome];
+        if since.is_none() && !rejected {
+            for space in listed.iter().filter(|s| !self.archived.contains(s)) {
+                let after = cursors.iter().find(|(s, _)| s == space).map_or(Seq(0), |(_, q)| *q);
+                out.push(self.changes(*space, after));
+            }
+        }
+        out
     }
 
     fn changes(&self, space: SpaceId, after: Seq) -> Incoming {
@@ -1036,4 +1102,79 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     assert!(matches!(sent(&acts)[..], [Outgoing::Pull { space, after }] if *space == home && *after == Seq(0)));
     engine.handle(&mut store, 9_004, changes(home, 0)).unwrap();
     assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (2, Seq(2)));
+}
+
+#[test]
+fn with_the_account_feed_a_handshake_carries_no_positions_and_pulls_only_what_moved() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { feed: true, ..Server::default() };
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let (a, b, old) = (SpaceId::from_bytes([1; 16]), SpaceId::from_bytes([2; 16]), SpaceId::from_bytes([3; 16]));
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    for space in [a, b, old] {
+        devs[0].store.write(space, |w| w.create("note", [("body", "first".into())])).unwrap();
+        act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_001);
+    }
+    server.archived.push(old);
+
+    // The first handshake has no cursor: it says where the device is, gets the whole list with heads, and pulls
+    // every space but the archived one, which sleeps.
+    act(&mut devs, &mut server, 1, Event::Start, 1_002);
+    assert_eq!(server.hellos.last(), Some(&(0, Some(vec![]))));
+    assert_eq!(devs[1].store.grants().unwrap().len(), 3);
+    for space in [a, b] {
+        assert_eq!(devs[1].store.applied_seq(space).unwrap(), Seq(1));
+    }
+    assert_eq!(devs[1].store.applied_seq(old).unwrap(), Seq(0), "archived spaces sleep");
+    assert!(devs[1].store.account_cursor().unwrap().is_some());
+
+    // Offline, then back after a write in one space: the handshake carries the cursor and no positions, the
+    // server lists that space only, the device pulls it and keeps the other grants.
+    devs[1].online = false;
+    let d = &mut devs[1];
+    d.engine.handle(&mut d.store, 2_000, Event::Disconnected).unwrap();
+    let (note, _) = devs[0].store.write(a, |w| w.create("note", [("body", "second".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(a), 2_001);
+    devs[1].online = true;
+    act(&mut devs, &mut server, 1, Event::Tick, 10_000);
+    let (positions, cursor) = server.hellos.last().unwrap().clone();
+    assert_eq!((positions, cursor.map(|c| c.len())), (0, Some(8)));
+    assert_eq!(devs[1].store.get(a, "note", note).unwrap().unwrap().get("body"), Value::from("second"));
+    assert_eq!(devs[1].store.grants().unwrap().len(), 3, "the spaces that didn't move stay");
+
+    // The app opens the archived space: it is pulled.
+    act(&mut devs, &mut server, 1, Event::Wake(old), 10_001);
+    assert_eq!(devs[1].store.applied_seq(old).unwrap(), Seq(1));
+}
+
+#[test]
+fn a_cursor_the_server_rejects_or_a_list_that_doesnt_add_up_brings_the_whole_list_again() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { feed: true, ..Server::default() };
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let space = SpaceId::from_bytes([1; 16]);
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    devs[0].store.write(space, |w| w.create("note", [("body", "first".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_001);
+    act(&mut devs, &mut server, 1, Event::Start, 1_002);
+    assert!(devs[1].store.account_cursor().unwrap().is_some());
+
+    for (reject, wrong) in [(true, false), (false, true)] {
+        (server.reject_cursor, server.wrong_digest) = (reject, wrong);
+        devs[1].online = false;
+        let d = &mut devs[1];
+        d.engine.handle(&mut d.store, 2_000, Event::Disconnected).unwrap();
+        devs[1].online = true;
+        let hellos = server.hellos.len();
+        act(&mut devs, &mut server, 1, Event::Tick, 10_000);
+        // With the cursor, refused or not adding up: the device forgets it and connects again with positions.
+        assert_eq!(server.hellos.len(), hellos + 1);
+        assert!(server.hellos.last().unwrap().1.as_ref().is_some_and(|c| !c.is_empty()));
+        assert_eq!(devs[1].store.account_cursor().unwrap(), None);
+        (server.reject_cursor, server.wrong_digest) = (false, false);
+        act(&mut devs, &mut server, 1, Event::Tick, 20_000);
+        assert_eq!(server.hellos.last(), Some(&(1, Some(vec![]))), "positions, no cursor");
+        assert!(devs[1].store.account_cursor().unwrap().is_some());
+        assert_eq!(devs[1].store.applied_seq(space).unwrap(), Seq(1));
+    }
 }

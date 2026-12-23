@@ -116,6 +116,9 @@ pub struct Config {
     pub max_push_changes: usize,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
+    /// How far before a device's account-feed cursor the feed reads (design §6.3, [`FEED_MARGIN_MS`]): it must
+    /// outlast the longest write transaction, or a commit in flight at a handshake can be missed until it moves again.
+    pub feed_margin_ms: i64,
     /// Sealed changes must verify under the device's registered key (`false` only checks their shape: tests and
     /// local development).
     pub require_device_keys: bool,
@@ -153,6 +156,7 @@ impl Default for Config {
             limits: Limits::default(),
             franking: None,
             notify: false,
+            feed_margin_ms: FEED_MARGIN_MS,
         }
     }
 }
@@ -396,11 +400,22 @@ impl<S: SyncStore> Server<S> {
             schema: *schema,
             asleep: None,
         };
-        // The account feed (design §6.3): only what moved since the device's cursor, and no changes.
+        // The account feed (design §6.3): with a cursor, only what moved since, and no changes.
         if let Some(cursor) = feed_cursor
-            && let Some(out) = self.feed_welcome(tenant, account, cursor, &listed).await?
+            && let Some(mut out) = self.feed_welcome(tenant, account, cursor, &listed).await?
         {
-            session.asleep = Some(feed::asleep(&listed));
+            let asleep = feed::asleep(&listed);
+            // A device without a cursor said where it is in each space: its changes come now, as without the feed,
+            // except in archived spaces, which sleep.
+            if cursor.is_empty() {
+                for (info, _) in &listed {
+                    if !asleep.contains(&info.id) && !self.syncs_by_rules(info) {
+                        let after = cursors.iter().find(|(s, _)| *s == info.id).map_or(Seq::ZERO, |(_, q)| *q);
+                        out.extend(self.pull(&session, info.id, after).await?);
+                    }
+                }
+            }
+            session.asleep = Some(asleep);
             return Ok((session, out));
         }
         let by_rules: HashSet<SpaceId> =

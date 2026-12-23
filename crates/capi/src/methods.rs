@@ -1198,6 +1198,11 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.dismiss_left_spaces(&spaces).map_err(sdk)?;
             pb::DismissLeftSpacesReply {}.encode_to_vec()
         }
+        Ok(Method::WakeSpace) => {
+            let r: pb::WakeSpaceRequest = decode(req)?;
+            client.wake_space(convert::space(&r.space)?);
+            pb::WakeSpaceReply {}.encode_to_vec()
+        }
         Ok(Method::Search) => {
             let r: pb::SearchRequest = decode(req)?;
             let space = if r.space.is_empty() { None } else { Some(convert::space(&r.space)?) };

@@ -23,6 +23,7 @@ struct Answer {
 }
 
 async fn hello(server: &Server<SqliteStore>, t: TenantId, a: AccountId, cursor: Vec<u8>) -> Answer {
+    let empty = cursor.is_empty();
     let msg = Outgoing::Hello { device: DeviceId::new_random(), schema: 0, cursors: vec![], account: Some(cursor) };
     let (session, out) = server.hello(t, a, &msg).await.unwrap();
     let mut answer = None;
@@ -32,6 +33,8 @@ async fn hello(server: &Server<SqliteStore>, t: TenantId, a: AccountId, cursor: 
                 let listed = spaces.iter().map(|g| g.space).collect();
                 answer = Some((listed, feed.heads.clone(), *feed));
             }
+            // Only a device without a cursor gets its changes with the list (it said where it is in each space).
+            Incoming::Changes { .. } | Incoming::Poke { .. } if empty => {}
             Incoming::Changes { .. } | Incoming::Poke { .. } => panic!("the feed sends heads, never changes: {m:?}"),
             Incoming::KeyPoke { .. } => {}
             other => panic!("{other:?}"),

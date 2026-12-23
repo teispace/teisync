@@ -265,6 +265,12 @@ fn write_then_read_locally() {
     );
     assert_eq!(no_fts.unwrap_err().code(), ErrorCode::Invalid);
 
+    // Waking a space that sleeps (an archived one) asks for it to be pulled; a malformed id is refused.
+    let _: pb::WakeSpaceReply =
+        e.call(Method::WakeSpace, &pb::WakeSpaceRequest { space: space.as_bytes().to_vec() }).unwrap();
+    let bad = e.call::<pb::WakeSpaceReply>(Method::WakeSpace, &pb::WakeSpaceRequest { space: vec![1, 2, 3] });
+    assert_eq!(bad.unwrap_err().code(), ErrorCode::Invalid);
+
     let del = pb::WriteRequest {
         space: space.as_bytes().to_vec(),
         ops: vec![w(write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: id.clone() }))],

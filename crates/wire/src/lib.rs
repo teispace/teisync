@@ -83,6 +83,55 @@ fn grant_from_pb(g: pb::SpaceGrant) -> Result<SpaceGrant, ProtoError> {
     })
 }
 
+/// A `Welcome` the server sends; with the account feed (design §6.3), each space's heads and the feed's fields.
+fn welcome_to_pb(
+    server_ms: u64,
+    account: AccountId,
+    spaces: Vec<SpaceGrant>,
+    feed: Option<Box<WelcomeFeed>>,
+    backend_epoch: [u8; 16],
+) -> pb::Welcome {
+    let feed = feed.map(|f| *f).unwrap_or_default();
+    let heads = feed.heads.iter().copied().chain(std::iter::repeat((Seq::ZERO, Seq::ZERO)));
+    pb::Welcome {
+        proto_version: PROTO_VERSION,
+        server_time_ms: server_ms,
+        backend_epoch: backend_epoch.to_vec(),
+        limits: None,
+        spaces: spaces.into_iter().zip(heads).map(|(g, h)| grant_to_pb(g, h)).collect(),
+        account_id: account.as_bytes().to_vec(),
+        token_expires_in_secs: 0,
+        account_cursor: feed.cursor,
+        partial: feed.partial,
+        left: feed.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        spaces_digest: feed.digest.map(|d| d.to_vec()).unwrap_or_default(),
+    }
+}
+
+/// A `Welcome` the client receives. The account feed's answer carries a cursor, and each space's heads.
+fn welcome_from_pb(w: pb::Welcome) -> Result<Incoming, ProtoError> {
+    let feed = if w.account_cursor.is_empty() {
+        None
+    } else {
+        let left = w.left.iter().map(|s| Ok(SpaceId::from_bytes(id16(s, "welcome.left")?)));
+        let digest =
+            if w.spaces_digest.is_empty() { None } else { Some(id16(&w.spaces_digest, "welcome.spaces_digest")?) };
+        Some(Box::new(WelcomeFeed {
+            partial: w.partial,
+            left: left.collect::<Result<_, ProtoError>>()?,
+            digest,
+            heads: w.spaces.iter().map(|g| (Seq(g.head_seq), Seq(g.key_seq))).collect(),
+            cursor: w.account_cursor,
+        }))
+    };
+    Ok(Incoming::Welcome {
+        server_ms: w.server_time_ms,
+        account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
+        spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
+        feed,
+    })
+}
+
 fn id16(b: &[u8], field: &'static str) -> Result<[u8; 16], ProtoError> {
     <[u8; 16]>::try_from(b).map_err(|_| ProtoError::IdLength { field, len: b.len() })
 }
@@ -477,29 +526,7 @@ impl ClientCodec {
                 if !w.backend_epoch.is_empty() {
                     self.backend_epoch = id16(&w.backend_epoch, "welcome.backend_epoch")?;
                 }
-                // The account feed's answer carries a cursor, and each space's heads.
-                let feed = if w.account_cursor.is_empty() {
-                    None
-                } else {
-                    let left = w.left.iter().map(|s| Ok(SpaceId::from_bytes(id16(s, "welcome.left")?)));
-                    Some(Box::new(WelcomeFeed {
-                        partial: w.partial,
-                        left: left.collect::<Result<_, ProtoError>>()?,
-                        digest: if w.spaces_digest.is_empty() {
-                            None
-                        } else {
-                            Some(id16(&w.spaces_digest, "welcome.spaces_digest")?)
-                        },
-                        heads: w.spaces.iter().map(|g| (Seq(g.head_seq), Seq(g.key_seq))).collect(),
-                        cursor: w.account_cursor,
-                    }))
-                };
-                Incoming::Welcome {
-                    server_ms: w.server_time_ms,
-                    account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
-                    spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
-                    feed,
-                }
+                welcome_from_pb(w)?
             }
             Body::PushResult(r) => {
                 let Some(About::Push(space)) = self.requests.remove(&r.request_id) else {
@@ -715,21 +742,7 @@ impl ServerCodec {
     pub fn encode(&mut self, msg: Incoming, backend_epoch: [u8; 16]) -> Result<pb::Frame, ProtoError> {
         Ok(frame(match msg {
             Incoming::Welcome { server_ms, account, spaces, feed } => {
-                let feed = feed.map(|f| *f).unwrap_or_default();
-                let heads = feed.heads.iter().copied().chain(std::iter::repeat((Seq::ZERO, Seq::ZERO)));
-                Body::Welcome(pb::Welcome {
-                    proto_version: PROTO_VERSION,
-                    server_time_ms: server_ms,
-                    backend_epoch: backend_epoch.to_vec(),
-                    limits: None,
-                    spaces: spaces.into_iter().zip(heads).map(|(g, h)| grant_to_pb(g, h)).collect(),
-                    account_id: account.as_bytes().to_vec(),
-                    token_expires_in_secs: 0,
-                    account_cursor: feed.cursor,
-                    partial: feed.partial,
-                    left: feed.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
-                    spaces_digest: feed.digest.map(|d| d.to_vec()).unwrap_or_default(),
-                })
+                Body::Welcome(welcome_to_pb(server_ms, account, spaces, feed, backend_epoch))
             }
             Incoming::PushResult { space, results } => Body::PushResult(pb::PushResult {
                 request_id: self.requests.remove(&About::Push(space)).unwrap_or(0),

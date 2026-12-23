@@ -6,8 +6,9 @@
 //! and parent changes, key appends, membership changes, its own or through a parent), and the `Welcome` names only
 //! those, each with the heads of its log and key log, the spaces the account left, a digest of its whole list and
 //! the next cursor. The device merges the list, notes the heads and pulls what it is behind on; the server sends no
-//! changes. A cursor of another database or account, one older than [`FEED_MAX_AGE_MS`], or none, gets the whole
-//! list (with heads, still no changes).
+//! changes. A cursor of another database or account, or one older than [`FEED_MAX_AGE_MS`], gets the whole list
+//! with heads, and the device connects again without it. A device without a cursor says where it is in each space,
+//! and gets the whole list with heads and its changes, as without the feed (archived spaces excepted).
 //!
 //! The cursor is the database's time when the handshake read it; the next handshake reads from [`FEED_MARGIN_MS`]
 //! before it, so a commit still in flight then (its row stamped before, visible after) is listed next time.
@@ -43,7 +44,7 @@ impl<S: SyncStore> Server<S> {
         listed: &[(SpaceInfo, u16)],
     ) -> Result<Option<Vec<Incoming>>, CoreError> {
         let epoch = self.store.backend_epoch().await?.0;
-        let since = cursor_ms(cursor, epoch, account).map(|ms| ms.saturating_sub(FEED_MARGIN_MS));
+        let since = cursor_ms(cursor, epoch, account).map(|ms| ms.saturating_sub(self.config.feed_margin_ms));
         let feed = self.store.account_spaces_since(tenant, account, since).await?;
         let Some(now) = feed.now_ms else { return Ok(None) };
         let partial = since.is_some_and(|s| now.saturating_sub(s) <= FEED_MAX_AGE_MS);

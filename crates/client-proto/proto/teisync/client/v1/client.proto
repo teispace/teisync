@@ -321,6 +321,9 @@ enum Method {
   // SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
   // Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
   METHOD_SEARCH = 350;
+  // WakeSpaceRequest -> WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+  // connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+  METHOD_WAKE_SPACE = 400;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2035,6 +2038,15 @@ message DismissLeftSpacesRequest {
 
 // The spaces are off the list.
 message DismissLeftSpacesReply {}
+
+// Opens a space that sleeps: archived spaces aren't pulled until they move, so call this when the person opens one.
+message WakeSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space is pulled now, or once connected.
+message WakeSpaceReply {}
 
 // Changes from the server this device couldn't open (a missing key, a bad signature).
 message QuarantinedRequest {}

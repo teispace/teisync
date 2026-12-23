@@ -856,7 +856,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     if let Some(cursor) = &mut feed_cursor {
                         match self.server.feed_since(&session, cursor).await {
                             Ok(Some(list)) => {
-                                *cursor = feed_of(list.first()).map(|f| f.cursor.clone()).unwrap_or_default();
+                                if let Some(f) = feed_of(list.first()) {
+                                    cursor.clone_from(&f.cursor);
+                                }
                                 let moved = listed_awake(list.first());
                                 if !conn.send(list).await {
                                     return;
@@ -1008,6 +1010,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             live.leave(session, gone);
             eph.leave(gone).await;
         }
+        if let Some(asleep) = &mut session.asleep {
+            asleep.retain(|s| now.contains(s));
+        }
         for space in now {
             if live.follows(space) {
                 continue;
@@ -1061,7 +1066,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         };
         let mut quiet = false;
         if let Some(Incoming::Welcome { spaces, feed: Some(f), .. }) = list.first_mut() {
-            *cursor = f.cursor.clone();
+            cursor.clone_from(&f.cursor);
             if let Some(Incoming::Welcome { spaces: had, feed: Some(had_feed), .. }) = granted {
                 let sent: HashMap<SpaceId, (&SpaceGrant, (Seq, Seq))> =
                     had.iter().zip(had_feed.heads.iter().copied()).map(|(g, h)| (g.space, (g, h))).collect();

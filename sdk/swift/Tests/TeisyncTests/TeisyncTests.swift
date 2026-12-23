@@ -792,6 +792,14 @@ final class TeisyncTests: XCTestCase {
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }
+        // Waking a space is a request to pull it, offline too.
+        try await client.wakeSpace(space)
+        do {
+            try await client.wakeSpace(Data([1, 2, 3]))
+            XCTFail("a space id has 16 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
 
         let file = dir.appendingPathComponent("clip.bin")
         let clip = Data((0..<120_000).map { UInt8($0 % 249) })
