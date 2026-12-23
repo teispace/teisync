@@ -343,14 +343,18 @@ async fn background_transfers_are_planned_run_by_the_host_and_committed() {
     let clip = b"a short direct clip ".repeat(1000);
     let clip_ref = a.attach(space, &clip, FileMode::Direct, "video/mp4", None).unwrap();
     let (rec, _) = a
-        .write(space, |w| w.create("paper", [("title", "ride".into()), ("photo", photo_ref.clone()), ("clip", clip_ref.clone())]))
+        .write(space, |w| {
+            w.create("paper", [("title", "ride".into()), ("photo", photo_ref.clone()), ("clip", clip_ref.clone())])
+        })
         .unwrap();
     let plan = a.plan_uploads(8).await.unwrap();
     assert_eq!(plan.policy, TransferPolicy { on_metered: false, on_low_power: false });
     assert_eq!(plan.tasks.len(), 5, "{plan:?}");
     assert!(plan.tasks.iter().all(|t| t.upload && t.method == "PUT" && t.path.exists()));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-    assert!(url_expiry(&plan.tasks[0].url) > now + 23 * 3_600_000, "URLs that outlive a late start");
+    let expiry = url_expiry(&plan.tasks[0].url);
+    assert!(expiry > now + 11 * 3_600_000, "URLs that outlive a late start");
+    assert!(expiry <= now + 13 * 3_600_000, "half the upload expiry, to leave time to commit");
     let next = plan.next_at_ms.unwrap();
     assert!(next > now + 23 * 3_600_000, "nothing due until the lease ends: {next}");
     // The files are the host's now: Wi-Fi doesn't make this process upload them.
@@ -416,6 +420,10 @@ async fn background_transfers_are_planned_run_by_the_host_and_committed() {
     assert_eq!(plan.tasks.len(), 3, "the manifest came with the plan: {plan:?}");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     assert!(url_expiry(&plan.tasks[0].url) < now + 3_600_000, "downloads keep short-lived URLs");
+    // A second download of the same file elsewhere doesn't cancel the first.
+    let copy = out.join("copy.jpg");
+    let second = b.plan_download(&row.get("photo"), &copy).await.unwrap();
+    assert_eq!(second.tasks.len(), 3);
     for (i, t) in plan.tasks.iter().enumerate() {
         assert!(!t.upload && t.method == "GET");
         run_task(&http, t).await.unwrap();
@@ -424,6 +432,11 @@ async fn background_transfers_are_planned_run_by_the_host_and_committed() {
         assert_eq!(b.report_transfer(t.id, None).await.unwrap(), want);
     }
     assert_eq!(std::fs::read(&dest).unwrap(), photo);
+    for t in &second.tasks {
+        assert!(t.path.exists(), "the chunks stay for the other download");
+        b.report_transfer(t.id, None).await.unwrap();
+    }
+    assert_eq!(std::fs::read(&copy).unwrap(), photo);
     assert_eq!(std::fs::read_dir(dir.join("b-files").join("down")).unwrap().count(), 0, "nothing left behind");
     let clip_dest = out.join("clip.mp4");
     let plan = b.plan_download(&row.get("clip"), &clip_dest).await.unwrap();

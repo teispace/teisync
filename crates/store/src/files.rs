@@ -132,7 +132,7 @@ impl Store {
                 u.media_type
             ],
         )?;
-        drop_tasks(&self.conn, &u.blob, false)
+        drop_tasks(&self.conn, &u.blob, None)
     }
 
     /// Uploads due now, oldest first.
@@ -193,7 +193,7 @@ impl Store {
     }
 
     /// Records a download of `value` (a `blob` field's value) to `dest` that the host runs, as one task per object
-    /// file in `paths` (earlier download tasks of the file are dropped); returns the tasks' ids.
+    /// file in `paths` (earlier tasks of the file's download to `dest` are dropped); returns the tasks' ids.
     pub fn plan_download(
         &mut self,
         blob: [u8; 16],
@@ -207,8 +207,9 @@ impl Store {
         Ok(ids)
     }
 
-    /// A task of a transfer the host runs finished: `ok`, or failed (all the file's tasks are dropped then). `None`
-    /// when the task isn't known (the file finished, was planned again or released since) or was finished before.
+    /// A task of a transfer the host runs finished: `ok`, or failed (the other tasks of its upload, or of its
+    /// download to the same path, are dropped then). `None` when the task isn't known (the file finished, was
+    /// planned again or released since) or was finished before.
     pub fn finish_task(&mut self, id: u64, ok: bool) -> Result<Option<FinishedTask>, StoreError> {
         let id = i64::try_from(id).unwrap_or(-1);
         let tx = self.conn.unchecked_transaction()?;
@@ -221,12 +222,12 @@ impl Store {
         let remaining: i64 = if ok {
             tx.exec("UPDATE _ts_blob_task SET done = 1 WHERE id = ?1", [id])?;
             tx.row(
-                "SELECT count(*) FROM _ts_blob_task WHERE blob = ?1 AND done = 0 AND (dest IS NULL) = ?2",
-                params![&blob[..], dest.is_none()],
+                "SELECT count(*) FROM _ts_blob_task WHERE blob = ?1 AND done = 0 AND dest IS ?2",
+                params![&blob[..], dest],
                 |r| r.get(0),
             )?
         } else {
-            drop_tasks(&tx, &blob, dest.is_some())?;
+            drop_tasks(&tx, &blob, dest.as_deref())?;
             0
         };
         tx.commit()?;
@@ -237,15 +238,28 @@ impl Store {
         }))
     }
 
-    /// Drops the tasks of the download of `blob` the host ran (it finished, or failed).
-    pub fn drop_download_tasks(&mut self, blob: [u8; 16]) -> Result<(), StoreError> {
-        drop_tasks(&self.conn, &blob, true)
+    /// Drops the tasks of the download of `blob` to `dest` the host ran (it finished, or failed).
+    pub fn drop_download_tasks(&mut self, blob: [u8; 16], dest: &str) -> Result<(), StoreError> {
+        drop_tasks(&self.conn, &blob, Some(dest))
+    }
+
+    /// Whether a download of `blob` the host runs, to any path, still has tasks.
+    pub fn downloading(&self, blob: [u8; 16]) -> Result<bool, StoreError> {
+        let any = self
+            .conn
+            .row(
+                "SELECT 1 FROM _ts_blob_task WHERE blob = ?1 AND dest IS NOT NULL AND done = 0 LIMIT 1",
+                params![&blob[..]],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(any.is_some())
     }
 
     /// The upload is stored and committed.
     pub fn upload_done(&mut self, blob: [u8; 16]) -> Result<(), StoreError> {
         self.conn.exec("UPDATE _ts_blob SET state = ?2, error = NULL WHERE blob = ?1", params![&blob[..], DONE])?;
-        drop_tasks(&self.conn, &blob, false)
+        drop_tasks(&self.conn, &blob, None)
     }
 
     /// The upload failed; it is tried again at `retry_at_ms` (at most [`MAX_TRANSFER_WAIT_MS`] from now), or never
@@ -262,7 +276,7 @@ impl Store {
                 params![&blob[..], FAILED, error],
             )?,
         };
-        drop_tasks(&self.conn, &blob, false)
+        drop_tasks(&self.conn, &blob, None)
     }
 
     /// How many file uploads wait to go (sign-out: their bytes are only on this device).
@@ -314,7 +328,7 @@ impl Store {
             .optional()?;
         if staged.is_some() {
             self.conn.exec("DELETE FROM _ts_blob WHERE blob = ?1", params![&blob[..]])?;
-            drop_tasks(&self.conn, &blob, false)?;
+            drop_tasks(&self.conn, &blob, None)?;
         }
         self.conn.exec(
             "INSERT INTO _ts_blob_release (blob, space) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
@@ -477,7 +491,7 @@ fn add_tasks(
     download: Option<(&[u8], &str)>,
     paths: &[String],
 ) -> Result<Vec<u64>, StoreError> {
-    drop_tasks(conn, &blob, download.is_some())?;
+    drop_tasks(conn, &blob, download.map(|(_, d)| d))?;
     let (value, dest) = download.unzip();
     let mut ids = Vec::with_capacity(paths.len());
     for p in paths {
@@ -490,8 +504,9 @@ fn add_tasks(
     Ok(ids)
 }
 
-fn drop_tasks(conn: &rusqlite::Connection, blob: &[u8], download: bool) -> Result<(), StoreError> {
-    conn.exec("DELETE FROM _ts_blob_task WHERE blob = ?1 AND (dest IS NULL) = ?2", params![blob, !download])?;
+/// Drops the tasks of the upload of `blob` (`dest` `None`), or of its download to `dest`.
+fn drop_tasks(conn: &rusqlite::Connection, blob: &[u8], dest: Option<&str>) -> Result<(), StoreError> {
+    conn.exec("DELETE FROM _ts_blob_task WHERE blob = ?1 AND dest IS ?2", params![blob, dest])?;
     Ok(())
 }
 
@@ -710,7 +725,12 @@ mod tests {
         assert_eq!((done.remaining, done.download), (1, Some((b"ref".to_vec(), "/tmp/out".into()))));
         s.queue_upload(&up).unwrap();
         assert_eq!(s.finish_task(ids[1], true).unwrap().unwrap().remaining, 0, "an upload doesn't drop them");
-        s.drop_download_tasks([1; 16]).unwrap();
+        let other = s.plan_download([1; 16], b"ref", "/tmp/other", &["/tmp/d/c-a".into()]).unwrap();
+        assert!(s.downloading([1; 16]).unwrap());
+        s.drop_download_tasks([1; 16], "/tmp/out").unwrap();
         assert_eq!(s.finish_task(ids[1], false).unwrap(), None);
+        assert!(s.downloading([1; 16]).unwrap(), "another path's download keeps its tasks");
+        assert_eq!(s.finish_task(other[0], true).unwrap().unwrap().remaining, 0);
+        assert!(!s.downloading([1; 16]).unwrap());
     }
 }

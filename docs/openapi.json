@@ -11332,7 +11332,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Uploads: how long the URLs should work (seconds), for a background transfer that the OS may start late.\nCapped at the upload expiry (objects not committed by then are collected anyway); never shorter than the\nusual lifetime. Downloads ignore it.",
+            "description": "Uploads: how long the URLs should work (seconds), for a background transfer that the OS may start late.\nCapped at half the upload expiry (the rest leaves time to commit before uncommitted objects are collected);\nnever shorter than the usual lifetime. Downloads ignore it.",
             "minimum": 0
           }
         },

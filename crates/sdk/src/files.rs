@@ -254,6 +254,7 @@ impl Files {
             let _ = std::fs::remove_dir_all(dir);
         }
         let _ = std::fs::remove_file(self.cached(&id));
+        let _ = std::fs::remove_dir_all(self.download_dir(&id));
         self.wake.notify_one();
         Ok(())
     }
@@ -284,6 +285,7 @@ impl Files {
             }
             let _ = std::fs::remove_dir_all(self.staging(&id));
             let _ = std::fs::remove_file(self.cached(&id));
+            let _ = std::fs::remove_dir_all(self.download_dir(&id));
         }
         Ok(())
     }
@@ -562,7 +564,8 @@ impl Files {
             for u in due {
                 let result = self.upload(&u).await;
                 // Handed to the host meanwhile (a background session): its report decides.
-                if result.is_err() && self.leased(u.new.blob) {
+                let handed = matches!(&result, Err(Fail::Retry(why)) if why == HANDED);
+                if handed || (result.is_err() && self.leased(u.new.blob)) {
                     continue;
                 }
                 self.finish_upload(&u, result);
@@ -580,6 +583,7 @@ impl Files {
             let gone = store.take_expired_files(WORK_BATCH * 8).unwrap_or_default();
             for id in &gone {
                 let _ = std::fs::remove_file(self.cached(id));
+                let _ = std::fs::remove_dir_all(self.download_dir(id));
             }
             if gone.len() < WORK_BATCH * 8 {
                 break;
@@ -677,7 +681,7 @@ impl Files {
             for (o, out) in group.iter().zip(out.objects) {
                 let Some(a) = out.action else { continue };
                 if self.leased(u.new.blob) {
-                    return Err(Fail::Retry("handed to the host".into()));
+                    return Err(Fail::Retry(HANDED.into()));
                 }
                 // Streamed from the staged file with its length (object stores refuse chunked uploads), so a
                 // large direct file never sits in memory.
@@ -1032,6 +1036,9 @@ async fn check(r: reqwest::Response) -> Result<reqwest::Response, Fail> {
 
 /// Objects whose URLs are asked for at once: 256 MiB of sealed chunks, sent well within the URLs' lifetime.
 const TRANSFER_BATCH: usize = 64;
+
+/// Why this device's worker stopped an upload: the file was handed to the host, whose reports decide.
+const HANDED: &str = "handed to the host";
 
 /// Queued uploads or releases the worker takes from the store at a time.
 const WORK_BATCH: usize = 8;

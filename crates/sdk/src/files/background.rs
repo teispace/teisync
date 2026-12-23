@@ -87,22 +87,30 @@ impl Files {
         let due = self.lock().due_uploads(max_files.clamp(1, TRANSFER_BATCH))?;
         let mut tasks = Vec::new();
         for u in due {
-            match self.plan_upload(&u).await {
-                Ok(planned) if planned.is_empty() => {
-                    let r = self.commit(&u).await;
-                    self.finish_upload(&u, r);
-                }
-                Ok(planned) => {
-                    let paths: Vec<String> = planned.iter().map(|t| t.path.to_string_lossy().into_owned()).collect();
-                    let ids = self.lock().lease_upload(u.new.blob, &paths)?;
-                    tasks.extend(planned.into_iter().zip(ids).map(|(t, id)| TransferTask { id, ..t }));
-                }
-                Err(f) => {
-                    self.finish_upload(&u, Err(f));
+            // From here on nothing fails the plan: a file leased to the host must reach it.
+            let planned = match self.plan_upload(&u).await {
+                Ok(planned) if planned.is_empty() => self.commit(&u).await.map(|()| planned),
+                r => r,
+            };
+            let paths: Vec<String> = match &planned {
+                Ok(p) if !p.is_empty() => p.iter().map(|t| t.path.to_string_lossy().into_owned()).collect(),
+                _ => Vec::new(),
+            };
+            match planned {
+                Ok(planned) if !planned.is_empty() => match self.lock().lease_upload(u.new.blob, &paths) {
+                    Ok(ids) => tasks.extend(planned.into_iter().zip(ids).map(|(t, id)| TransferTask { id, ..t })),
+                    Err(e) => {
+                        self.finish_upload(&u, Err(Fail::Retry(e.to_string())));
+                    }
+                },
+                r => {
+                    self.finish_upload(&u, r.map(|_| ()));
                 }
             }
         }
-        let next_at_ms = self.lock().next_upload_at()?;
+        // Files that went back to the queue may be due before the worker's next wake-up.
+        self.wake.notify_one();
+        let next_at_ms = self.lock().next_upload_at().ok().flatten();
         Ok(TransferPlan { tasks, policy, next_at_ms })
     }
 
@@ -146,6 +154,13 @@ impl Files {
         let policy = self.conditions.lock().unwrap_or_else(PoisonError::into_inner).1;
         let done = TransferPlan { tasks: Vec::new(), policy, next_at_ms: None };
         self.drop_expired();
+        if self.cached(&id).exists() {
+            // Checked when it was cached.
+            let part = part_path(dest, &blob);
+            tokio::fs::copy(self.cached(&id), &part).await.map_err(invalid)?;
+            tokio::fs::rename(&part, dest).await.map_err(invalid)?;
+            return Ok(done);
+        }
         let net = |f: Fail| match f {
             Fail::Retry(why) | Fail::Never(why) => download_failed(why),
         };
@@ -153,7 +168,7 @@ impl Files {
             Body::Inline { .. } => (Vec::new(), Vec::new()),
             Body::Direct { .. } => {
                 let o = FileObject { kind: "d".into(), name: String::new(), size: blob.size };
-                if self.cached(&id).exists() || self.local_object(&id, &o).await.is_some() {
+                if self.local_object(&id, &o).await.is_some() {
                     (Vec::new(), Vec::new())
                 } else {
                     (vec![o], vec![part_path(dest, &blob)])
@@ -163,15 +178,17 @@ impl Files {
                 let dir = self.download_dir(&id);
                 tokio::fs::create_dir_all(&dir).await.map_err(invalid)?;
                 let m = FileObject { kind: "m".into(), name: s.manifest_addr.to_hex(), size: 0 };
-                let manifest = if let Some(b) = self.local_object(&id, &m).await {
-                    b
+                let (manifest, fetched) = if let Some(b) = self.local_object(&id, &m).await {
+                    (b, false)
                 } else {
                     let b = self.download(&blob, std::slice::from_ref(&m)).await.map_err(net)?.pop();
-                    let b = b.unwrap_or_default();
-                    tokio::fs::write(dir.join(staged_name(&m)), &b).await.map_err(invalid)?;
-                    b
+                    (b.unwrap_or_default(), true)
                 };
                 let opened = teisync_blobs::open_manifest(&blob, &manifest).map_err(invalid)?;
+                if fetched {
+                    // Kept only once it opened: a bad one is never read again.
+                    tokio::fs::write(dir.join(staged_name(&m)), &manifest).await.map_err(invalid)?;
+                }
                 let mut wanted = Vec::new();
                 for c in opened.chunks() {
                     let o = FileObject { kind: "c".into(), name: c.addr.to_hex(), size: 0 };
@@ -222,21 +239,47 @@ impl Files {
             if task.remaining > 0 {
                 return Ok(TransferReport::Pending);
             }
-            let r = self.fetch_to_path(&BlobRefBytes(value), Path::new(&dest)).await;
-            let _ = self.lock().drop_download_tasks(task.blob);
-            let _ = tokio::fs::remove_dir_all(self.download_dir(&task.blob)).await;
-            return Ok(r.map_or_else(|e| TransferReport::Failed(e.to_string()), |()| TransferReport::Done));
+            let r = self.assemble(&value, Path::new(&dest)).await;
+            let _ = self.lock().drop_download_tasks(task.blob, &dest);
+            // The downloaded objects go once the file is in place, or when one was bad; a failure on the way (the
+            // network, for a chunk the host didn't bring) keeps them for the next plan.
+            let other = self.lock().downloading(task.blob).unwrap_or(true);
+            if matches!(r, Err((_, false))) || (r.is_ok() && !other) {
+                let _ = tokio::fs::remove_dir_all(self.download_dir(&task.blob)).await;
+            }
+            return Ok(r.map_or_else(|(e, _)| TransferReport::Failed(e.to_string()), |()| TransferReport::Done));
         }
         let Some(u) = self.lock().upload(task.blob)? else { return Ok(TransferReport::Unknown) };
         if let Some(why) = error {
-            // Any failure is worth another try (an expired URL is a 403): the commit decides what is refused.
-            return Ok(self.finish_upload(&u, Err(Fail::Retry(why.to_owned()))));
+            // Any failure is worth another try (an expired URL is a 403): the commit decides what is refused. The
+            // worker may take it before the host plans again.
+            let r = self.finish_upload(&u, Err(Fail::Retry(why.to_owned())));
+            self.wake.notify_one();
+            return Ok(r);
         }
         if task.remaining > 0 {
             return Ok(TransferReport::Pending);
         }
         let r = self.commit(&u).await;
-        Ok(self.finish_upload(&u, r))
+        let r = self.finish_upload(&u, r);
+        self.wake.notify_one();
+        Ok(r)
+    }
+
+    /// Puts a download the host ran at `dest`, as `fetch_to_path` does: every chunk and the whole file checked. The
+    /// flag on an error says whether what is on disk is worth keeping.
+    async fn assemble(&self, value: &[u8], dest: &Path) -> Result<(), (Error, bool)> {
+        let blob = BlobRef::from_bytes(&BlobRefBytes(value.to_vec())).map_err(|e| (invalid(e), false))?;
+        let part = part_path(dest, &blob);
+        match self.download_to(&blob, &part).await {
+            Ok(()) => tokio::fs::rename(&part, dest).await.map_err(|e| (invalid(e), true)),
+            Err((e, keep)) => {
+                if !keep {
+                    let _ = tokio::fs::remove_file(&part).await;
+                }
+                Err((e, keep))
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, teisync_store::Store> {

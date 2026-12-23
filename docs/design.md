@@ -2215,17 +2215,19 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   the staged file to send and its size, plus the app's `TransferPolicy` for the platform to apply per request. The
   URLs are plain `PUT`s (the commit checks the stored bytes), so each staged chunk or direct file is sent as it is;
   a store that answers with a POST form gets the whole multipart body written beside the object. The batch asks
-  for `ttl_secs` (a day), capped by the server at its `upload_expiry`, since the OS may start a task long after
-  the plan. The file moves to state `background` with a day's lease (`_ts_blob.next_at_ms`), so this device's own
+  for `ttl_secs` (a day), since the OS may start a task long after the plan; the server caps it at half its
+  `upload_expiry` (12 h by default), leaving the other half for the app to be relaunched and commit before
+  uncommitted objects are collected. The file moves to state `background` with a day's lease (`_ts_blob.next_at_ms`), so this device's own
   worker leaves it and stops at the next object if it was mid-upload; a lease that runs out (the platform lost
   the task) makes the file due again. The platform reports each task (`report_transfer`, 372; the tasks are kept
   in `_ts_blob_task`); after the file's last task the engine commits as its worker does, and a failure (an expired
   URL is a 403) puts the file back in the queue with the usual backoff and says when it is due, so the next plan
   sends only the missing objects. Late reports of tasks that no longer exist are ignored. `plan_download` (371)
   does the same for a download to a path: a direct file is one GET into the `.part` file `fetch_to_path` resumes
-  from; for a sealed file the engine fetches the manifest itself and plans one GET per chunk into
-  `files/down/<blob>/`, and after the last report it opens and checks every chunk and the whole-file hash and
-  renames the file into place. Download URLs keep the usual 15 minutes: the user is waiting for them, and a
+  from; for a sealed file the engine fetches the manifest itself (kept only once it opens) and plans one GET per
+  chunk into `files/down/<blob>/`, and after the last report it opens and checks every chunk and the whole-file
+  hash and renames the file into place. The downloaded chunks stay for the next plan when the network failed on
+  the way and go when one was bad, when the file is in place, when its retention ends or when it is released. Download URLs keep the usual 15 minutes: the user is waiting for them, and a
   long-lived GET of a direct file would be a readable link. A file the device already holds is written at once.
   iOS keeps the task-to-transfer mapping in `URLSessionTask.taskDescription` (persisted by the system with the
   session) as well as in the engine. Only a device can prove that a transfer survives the app being killed and
@@ -2851,4 +2853,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §5, §9: retention per blob field (#176 part 2): `retain` (`s`/`m`/`h`/`d`); the commit stores the hold's expiry (`blobs.expires_ms`: SQLite 0038, Postgres 0038, MySQL 0034; `SyncStore::blob_attach` takes it, `blob_expire`, `BlobHolder::expires_ms`) and schedules collection then (a later upload expiry wins); a commit takes back an expired hold; expired holds read `410` and are collected (`file.removed`); downloads answer `expires_at_ms` and devices drop cached copies then (`_ts_blob_expiry`); records keep their reference | Chat media keeps for a year, stories for 24 h |
 | 2026-12-22 | §5, §14.2 B6: device full-text search (#185 part 1): schema `fts` on table collections (text fields; `fts_changed` is compatible), an FTS5 index per collection in the store kept in step by triggers on its table and rebuilt when `fts` changes, `Store::search`/`Client::search` and `search_snippets` (BM25, words AND-ed, last word a prefix), C ABI `METHOD_SEARCH` (350) with `SearchRequest`/`SearchReply` | Search must work offline and in private spaces, so it runs on the device |
 | 2026-12-22 | §14.2 B6: search keys for Nepali and Hindi (#185 part 2): `teisync_schema::search` (a phonetic ASCII key per word, the same from Devanagari and Latin; versioned), key columns per script (`kd`, `kl`) in each device index filled by the SQL function `teisync_search_keys` (rusqlite `functions`), each search word matched as written or by the keys of Devanagari words (and of Latin words when typed in Devanagari) | A search in either script finds the other, without a custom tokenizer in C or `unsafe` outside the FFI crates |
-| 2026-12-23 | §9, §11: background transfers handed to the OS (#177 part 1): `Client::plan_uploads`, `plan_download` and `report_transfer` (C ABI 370 to 372; `PlanUploadsRequest`, `PlanDownloadRequest`, `TransferPlanReply`, `ReportTransferRequest`/`Reply`), the `background` upload state with a day's lease, `_ts_blob_task`, the batch's optional `ttl_secs` for uploads (capped at `upload_expiry`) | Uploads and downloads must continue while iOS suspends the app or either OS kills it; the engine stays the source of truth and the platform moves the bytes |
+| 2026-12-23 | §9, §11: background transfers handed to the OS (#177 part 1): `Client::plan_uploads`, `plan_download` and `report_transfer` (C ABI 370 to 372; `PlanUploadsRequest`, `PlanDownloadRequest`, `TransferPlanReply`, `ReportTransferRequest`/`Reply`), the `background` upload state with a day's lease, `_ts_blob_task`, the batch's optional `ttl_secs` for uploads (capped at half the `upload_expiry`) | Uploads and downloads must continue while iOS suspends the app or either OS kills it; the engine stays the source of truth and the platform moves the bytes |
