@@ -841,6 +841,15 @@ pub trait SyncStore: Send + Sync + 'static {
         device: DeviceId,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// Ends every session of `account`, or with `unbound_only` those issued to no device (a device of the account was
+    /// removed, and a session that names none may be its). Returns how many refresh tokens were deleted.
+    fn session_end_account(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        unbound_only: bool,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Ends the family of the refresh token hashed `token` (sign-out). Returns whether there was one.
     fn session_revoke(
         &self,

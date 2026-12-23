@@ -77,9 +77,13 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     c.start();
     live(&c).await;
 
-    // A second sign-in of the same account on another device is not touched.
-    let (status, other) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    // A second sign-in of the same account bound to another device is not touched; one bound to no device ends with
+    // any device's removal (it may be that device's, #188).
+    let elsewhere = json!({ "id_token": token(&user), "device": uuid::Uuid::new_v4().to_string() });
+    let (status, other) = post(&addr, "/v1/auth/exchange", &elsewhere).await;
     assert_eq!(status, 200, "{other}");
+    let (status, unbound) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    assert_eq!(status, 200, "{unbound}");
 
     // The device is removed (a lost phone): its connection closes, its refresh token stops working, and it can't
     // sign in again bound to its id.
@@ -96,7 +100,9 @@ async fn removing_a_device_ends_its_sessions_and_its_connection() {
     assert_ne!(*c.status().borrow(), SyncStatus::Live, "nor connect");
 
     let (status, kept) = post(&addr, "/v1/auth/refresh", &json!({ "refresh_token": other["refresh_token"] })).await;
-    assert_eq!(status, 200, "the other sign-in lives on: {kept}");
+    assert_eq!(status, 200, "the other device's sign-in lives on: {kept}");
+    let ended = json!({ "refresh_token": unbound["refresh_token"] });
+    assert_eq!(post(&addr, "/v1/auth/refresh", &ended).await.0, 401, "the unbound sign-in ended");
 
     drop(c);
     drop(server);
@@ -129,7 +135,8 @@ async fn the_backend_removes_one_device() {
     c.start();
     live(&c).await;
     assert_eq!(http(&addr, "GET", "/v1/devices", &access, "").await.0, 200);
-    let (status, other) = post(&addr, "/v1/auth/exchange", &json!({ "id_token": token(&user) })).await;
+    let elsewhere = json!({ "id_token": token(&user), "device": uuid::Uuid::new_v4().to_string() });
+    let (status, other) = post(&addr, "/v1/auth/exchange", &elsewhere).await;
     assert_eq!(status, 200, "{other}");
 
     let path = format!("/v1/admin/accounts/{user}/devices/{device}?issuer=https://auth.test&tenant={TENANT}");

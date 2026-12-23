@@ -23,8 +23,8 @@ use teisync_foundation::{
 };
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
-    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest, session_owner,
-    sql_u64,
+    OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest,
+    session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
     ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
@@ -1741,6 +1741,7 @@ impl SyncStore for MyStore {
                     tx.commit().await.my()?;
                     let (account, device) = session_owner(&account, device.as_deref())?;
                     return Ok(SessionRotation::Repeated {
+                        family: session_family(&family)?,
                         account,
                         device,
                         expires_at_ms: u64::try_from(expires).unwrap_or(0),
@@ -1755,6 +1756,7 @@ impl SyncStore for MyStore {
             tx.exec_drop("UPDATE sessions SET used = TRUE WHERE tenant_id = ? AND hash = ?", (tb.clone(), b(&old)))
                 .await
                 .my()?;
+            let stored_family = session_family(&family)?;
             tx.exec_drop(
                 "INSERT INTO sessions (tenant_id, hash, family, account_id, device_id, expires_ms) VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -1770,7 +1772,21 @@ impl SyncStore for MyStore {
             .my()?;
             tx.commit().await.my()?;
             let (account, device) = session_owner(&account, device.as_deref())?;
-            Ok(SessionRotation::Rotated { account, device })
+            Ok(SessionRotation::Rotated { account, device, family: stored_family })
+        })
+        .await
+    }
+
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        retried("session_end_account", || async {
+            let mut c = self.conn().await?;
+            c.exec_drop(
+                "DELETE FROM sessions WHERE tenant_id = ? AND account_id = ? AND (NOT ? OR device_id IS NULL)",
+                (b(t.as_bytes()), b(a.as_bytes()), unbound_only),
+            )
+            .await
+            .my()?;
+            Ok(c.affected_rows())
         })
         .await
     }

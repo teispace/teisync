@@ -411,6 +411,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("session_end_device", self.0.session_end_device(t, a, d)).await
     }
 
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        timed("session_end_account", self.0.session_end_account(t, a, unbound_only)).await
+    }
+
     async fn api_key_create(&self, k: ApiKeyRow) -> Result<(), StoreError> {
         timed("api_key_create", self.0.api_key_create(k)).await
     }
