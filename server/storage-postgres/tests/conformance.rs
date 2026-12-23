@@ -34,6 +34,7 @@ async fn postgres_backend_epoch_survives_reopen() {
     first.migrate().await.unwrap();
     let reopened = PgStore::connect(&url, 2).unwrap();
     conformance::backend_epoch_is_stable(&first, &reopened).await;
+    conformance::restore_marks_device_seqs(&first).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

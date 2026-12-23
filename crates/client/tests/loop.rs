@@ -41,17 +41,38 @@ struct Server {
     refuse_body: Option<String>,
     /// Pushes before this time are refused for now (`clock_ahead`).
     later_until: u64,
+    /// Answers handshakes that ask for it with the account feed: the spaces written since the cursor, with heads.
+    feed: bool,
+    /// Accepted pushes so far (the feed's clock), and when each space last took one.
+    tick: u64,
+    touched: BTreeMap<SpaceId, u64>,
+    /// Archived spaces (listed so, and sleeping on the device).
+    archived: Vec<SpaceId>,
+    /// Per handshake: how many positions it carried and its account cursor.
+    hellos: Vec<(usize, Option<Vec<u8>>)>,
+    /// Takes no cursor (as for one of another database): the whole list, with heads and no changes.
+    reject_cursor: bool,
+    /// A partial list's digest is of another list.
+    wrong_digest: bool,
+    /// The database's id; a restore from a backup changes it.
+    epoch: [u8; 16],
 }
 
 impl Server {
     /// Handles one message from device `i`; returns (to sender, pokes to everyone else).
     fn handle(&mut self, msg: Outgoing, now: u64) -> (Vec<Incoming>, Vec<Incoming>) {
         match msg {
-            Outgoing::Hello { cursors, .. } => {
+            Outgoing::Hello { cursors, account, .. } => {
+                self.hellos.push((cursors.len(), account.clone()));
+                if let (true, Some(cursor)) = (self.feed, account) {
+                    return (self.feed_hello(&cursors, &cursor, now), vec![]);
+                }
                 let mut out = vec![Incoming::Welcome {
                     server_ms: now,
                     account: teisync_foundation::AccountId::from_bytes([1; 16]),
                     spaces: self.logs.keys().map(|&space| grant(space)).collect(),
+                    feed: None,
+                    backend_epoch: self.epoch,
                 }];
                 for (space, after) in cursors {
                     out.push(self.changes(space, after));
@@ -92,6 +113,8 @@ impl Server {
                     }
                     let seq = Seq(log.len() as u64 + 1);
                     log.push((seq, Envelope::Plain(cs.clone())));
+                    self.tick += 1;
+                    self.touched.insert(space, self.tick);
                     results.push((cs.change_id, PushOutcome::Accepted(seq)));
                 }
                 let head = Seq(log.len() as u64);
@@ -101,6 +124,54 @@ impl Server {
             Outgoing::Ping => (vec![Incoming::Pong { server_ms: now }], vec![]),
             _ => (vec![], vec![]),
         }
+    }
+
+    /// A handshake that asked for the account feed: the spaces written since the cursor, with heads.
+    fn feed_hello(&self, cursors: &[(SpaceId, Seq)], cursor: &[u8], now: u64) -> Vec<Incoming> {
+        let rejected = self.reject_cursor && !cursor.is_empty();
+        let since = <[u8; 8]>::try_from(cursor).map(u64::from_be_bytes).ok().filter(|_| !rejected);
+        let listed: Vec<SpaceId> = self
+            .logs
+            .keys()
+            .filter(|s| since.is_none_or(|t| self.touched.get(s).is_some_and(|w| *w > t)))
+            .copied()
+            .collect();
+        let status = |s: &SpaceId| {
+            if self.archived.contains(s) {
+                teisync_foundation::SpaceStatus::Archived
+            } else {
+                teisync_foundation::SpaceStatus::Active
+            }
+        };
+        let feed = teisync_client::WelcomeFeed {
+            cursor: self.tick.to_be_bytes().to_vec(),
+            partial: since.is_some(),
+            left: vec![],
+            digest: since.map(|_| {
+                let mut ids: Vec<SpaceId> = self.logs.keys().copied().collect();
+                if self.wrong_digest {
+                    ids.push(SpaceId::from_bytes([9; 16]));
+                }
+                teisync_foundation::spaces_digest(ids)
+            }),
+            heads: listed.iter().map(|s| (Seq(self.logs[s].len() as u64), Seq::ZERO)).collect(),
+        };
+        let welcome = Incoming::Welcome {
+            server_ms: now,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            spaces: listed.iter().map(|s| teisync_foundation::SpaceGrant { status: status(s), ..grant(*s) }).collect(),
+            feed: Some(Box::new(feed)),
+            backend_epoch: self.epoch,
+        };
+        // Without a cursor the device said where it is: its changes follow, archived spaces asleep.
+        let mut out = vec![welcome];
+        if since.is_none() && !rejected {
+            for space in listed.iter().filter(|s| !self.archived.contains(s)) {
+                let after = cursors.iter().find(|(s, _)| s == space).map_or(Seq(0), |(_, q)| *q);
+                out.push(self.changes(*space, after));
+            }
+        }
+        out
     }
 
     fn changes(&self, space: SpaceId, after: Seq) -> Incoming {
@@ -236,6 +307,53 @@ fn refused_changes_and_dead_connections() {
     assert!(matches!(acts[1], Action::ConnectAfter(_)));
 }
 
+/// A server restored from a backup loses what it accepted after it. Devices see the new database id, read the
+/// space again from the start and push their recent changes again: nothing is lost, nothing counted twice.
+#[test]
+fn a_restored_server_gets_back_what_devices_pushed() {
+    restored_server(false);
+    // With the account feed too: the handshakes carry a cursor instead of positions.
+    restored_server(true);
+}
+
+fn restored_server(feed: bool) {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let mut server = Server { epoch: [1; 16], feed, ..Server::default() };
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let space = SpaceId::new_v7(1);
+    act(&mut devs, &mut server, 0, Event::Start, 10_000);
+    act(&mut devs, &mut server, 1, Event::Start, 10_000);
+    let (note, _) = devs[0].store.write(space, |w| w.create("note", [("body", "kept".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 10_001);
+    devs[0].store.write(space, |w| w.add("note", note, "stars", 2)).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 10_002);
+    devs[1].store.write(space, |w| w.set("note", note, "body", "edited")).unwrap();
+    act(&mut devs, &mut server, 1, Event::LocalWrite(space), 10_003);
+    assert_eq!(server.logs[&space].len(), 3);
+
+    // The server is restored to just after the first change, with a new database id.
+    server.logs.get_mut(&space).unwrap().truncate(1);
+    server.epoch = [2; 16];
+    for d in &mut devs {
+        d.online = false;
+        d.engine.handle(&mut d.store, 20_000, Event::Disconnected).unwrap();
+    }
+    for i in 0..2 {
+        devs[i].online = true;
+        act(&mut devs, &mut server, i, Event::Tick, 30_000);
+    }
+    act(&mut devs, &mut server, 0, Event::Tick, 31_000);
+
+    let log = &server.logs[&space];
+    assert_eq!(log.len(), 3, "both devices pushed what the server lost, the first change only once");
+    for d in &devs {
+        let row = d.store.get(space, "note", note).unwrap().unwrap();
+        assert_eq!((row.get("stars"), row.get("body")), (Value::I64(2), Value::from("edited")));
+        assert_eq!(d.store.pending(space, 10).unwrap(), vec![]);
+        assert_eq!(d.store.repush_count().unwrap(), 0);
+    }
+}
+
 fn grant(space: SpaceId) -> teisync_foundation::SpaceGrant {
     teisync_foundation::SpaceGrant {
         space,
@@ -257,7 +375,13 @@ fn changes_wait_while_their_space_is_not_active() {
     let (frozen, open) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
     let welcome = |status| {
         let spaces = vec![SpaceGrant { status, ..grant(frozen) }, grant(open)];
-        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+        Event::Received(Incoming::Welcome {
+            server_ms: 1_000,
+            account: AccountId::from_bytes([1; 16]),
+            spaces,
+            feed: None,
+            backend_epoch: [0; 16],
+        })
     };
     let pushes = |acts: &[Action]| -> Vec<SpaceId> {
         acts.iter()
@@ -468,6 +592,7 @@ fn a_window_checksum_mismatch_asks_again_exactly_once() {
         ids: vec![(teisync_foundation::CollectionId(1), rec)],
         records: vec![],
         checksum,
+        next_cursor: Vec::new(),
     };
     let resubscribes = |acts: &[Action]| {
         acts.iter()
@@ -516,6 +641,8 @@ fn a_push_stops_at_its_byte_budget() {
         server_ms: now,
         account: teisync_foundation::AccountId::from_bytes([1; 16]),
         spaces: vec![grant(space)],
+        feed: None,
+        backend_epoch: [0; 16],
     };
     let acts = engine.handle(&mut store, now, Event::Received(welcome)).unwrap();
     assert_eq!(pushes(&acts), vec![2], "the first push carries what fits in its byte budget");
@@ -552,7 +679,13 @@ fn a_rule_space_syncs_through_bucket_pages_only() {
     let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
     engine.handle(&mut store, 1_000, Event::Start).unwrap();
     engine.handle(&mut store, 1_000, Event::Connected).unwrap();
-    let welcome = Incoming::Welcome { server_ms: 1_000, account, spaces: vec![team_grant.clone()] };
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account,
+        spaces: vec![team_grant.clone()],
+        feed: None,
+        backend_epoch: [0; 16],
+    };
     let acts = engine.handle(&mut store, 1_001, Event::Received(welcome.clone())).unwrap();
     assert!(store.syncs_by_rules(team).unwrap());
     let first = sends(&acts);
@@ -675,6 +808,8 @@ fn watches_are_told_on_every_connection_and_counts_only_from_the_server_about_us
             server_ms: 1_000,
             account: teisync_foundation::AccountId::from_bytes([1; 16]),
             spaces: vec![grant(space)],
+            feed: None,
+            backend_epoch: [0; 16],
         })
     };
     for _ in 0..2 {
@@ -733,6 +868,8 @@ fn connect(engine: &mut SyncEngine, store: &mut Store, space: SpaceId) -> Vec<Ac
         server_ms: 1_000,
         account: teisync_foundation::AccountId::from_bytes([1; 16]),
         spaces: vec![grant(space)],
+        feed: None,
+        backend_epoch: [0; 16],
     };
     engine.handle(store, 1_000, Event::Received(welcome)).unwrap()
 }
@@ -831,8 +968,13 @@ fn window_records_stay_past_the_ttl_in_a_space_synced_in_full() {
     engine.handle(&mut store, 1_000, Event::Start).unwrap();
     engine.handle(&mut store, 1_000, Event::Connected).unwrap();
     // The account is a member of `home` only; `public` is a server space it reads through a feed.
-    let welcome =
-        Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces: vec![grant(home)] };
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account: AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(home)],
+        feed: None,
+        backend_epoch: [0; 16],
+    };
     engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
     assert!(store.syncs_in_full(home).unwrap() && !store.syncs_in_full(public).unwrap());
     let window = |id, space, list_version, listed: &[RecordId]| Incoming::Window {
@@ -842,6 +984,7 @@ fn window_records_stay_past_the_ttl_in_a_space_synced_in_full() {
         ids: listed.iter().map(|&r| (CollectionId(1), r)).collect(),
         records: listed.iter().map(|&r| record(1, r, 1, "hi")).collect(),
         checksum: 0,
+        next_cursor: Vec::new(),
     };
     engine.handle(&mut store, 1_000, Event::Received(window(home_feed, home, 1, &[a]))).unwrap();
     engine.handle(&mut store, 1_000, Event::Received(window(public_feed, public, 1, &[b]))).unwrap();
@@ -870,7 +1013,13 @@ fn records_a_subscription_lets_go_of_stay_in_a_space_synced_in_full() {
     let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
     engine.handle(&mut store, 1_000, Event::Start).unwrap();
     engine.handle(&mut store, 1_000, Event::Connected).unwrap();
-    let welcome = Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces: grants };
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account: AccountId::from_bytes([1; 16]),
+        spaces: grants,
+        feed: None,
+        backend_epoch: [0; 16],
+    };
     engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
     assert!(store.syncs_in_full(notes).unwrap() && !store.syncs_in_full(team).unwrap());
 
@@ -923,7 +1072,13 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     let Device { store: mut other, .. } = device(&clock, 10);
     let (home, club) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
     let welcome = |spaces: Vec<SpaceGrant>| {
-        Event::Received(Incoming::Welcome { server_ms: 1_000, account: AccountId::from_bytes([1; 16]), spaces })
+        Event::Received(Incoming::Welcome {
+            server_ms: 1_000,
+            account: AccountId::from_bytes([1; 16]),
+            spaces,
+            feed: None,
+            backend_epoch: [0; 16],
+        })
     };
     let notes = |s: &Store, space| s.list(space, "note", false).unwrap().len();
     // What another member wrote in each space, as their logs carry it.
@@ -1015,4 +1170,87 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     assert!(matches!(sent(&acts)[..], [Outgoing::Pull { space, after }] if *space == home && *after == Seq(0)));
     engine.handle(&mut store, 9_004, changes(home, 0)).unwrap();
     assert_eq!((notes(&store, home), store.applied_seq(home).unwrap()), (2, Seq(2)));
+}
+
+#[test]
+fn with_the_account_feed_a_handshake_carries_no_positions_and_pulls_only_what_moved() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { feed: true, ..Server::default() };
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let (a, b, old) = (SpaceId::from_bytes([1; 16]), SpaceId::from_bytes([2; 16]), SpaceId::from_bytes([3; 16]));
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    for space in [a, b, old] {
+        devs[0].store.write(space, |w| w.create("note", [("body", "first".into())])).unwrap();
+        act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_001);
+    }
+    server.archived.push(old);
+
+    // The first handshake has no cursor: it says where the device is, gets the whole list with heads, and pulls
+    // every space but the archived one, which sleeps.
+    act(&mut devs, &mut server, 1, Event::Start, 1_002);
+    assert_eq!(server.hellos.last(), Some(&(0, Some(vec![]))));
+    assert_eq!(devs[1].store.grants().unwrap().len(), 3);
+    for space in [a, b] {
+        assert_eq!(devs[1].store.applied_seq(space).unwrap(), Seq(1));
+    }
+    assert_eq!(devs[1].store.applied_seq(old).unwrap(), Seq(0), "archived spaces sleep");
+    assert!(devs[1].store.account_cursor().unwrap().is_some());
+
+    // Offline, then back after a write in one space: the handshake carries the cursor and no positions, the
+    // server lists that space only, the device pulls it and keeps the other grants.
+    devs[1].online = false;
+    let d = &mut devs[1];
+    d.engine.handle(&mut d.store, 2_000, Event::Disconnected).unwrap();
+    let (note, _) = devs[0].store.write(a, |w| w.create("note", [("body", "second".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(a), 2_001);
+    devs[1].online = true;
+    act(&mut devs, &mut server, 1, Event::Tick, 10_000);
+    let (positions, cursor) = server.hellos.last().unwrap().clone();
+    assert_eq!((positions, cursor.map(|c| c.len())), (0, Some(8)));
+    assert_eq!(devs[1].store.get(a, "note", note).unwrap().unwrap().get("body"), Value::from("second"));
+    assert_eq!(devs[1].store.grants().unwrap().len(), 3, "the spaces that didn't move stay");
+
+    // The app opens the archived space: it is pulled.
+    act(&mut devs, &mut server, 1, Event::Wake(old), 10_001);
+    assert_eq!(devs[1].store.applied_seq(old).unwrap(), Seq(1));
+
+    // A new device whose app opened the archived space before its first handshake pulls it too.
+    devs.push(device(&clock, 3));
+    let d = &mut devs[2];
+    d.engine.handle(&mut d.store, 10_002, Event::Wake(old)).unwrap();
+    act(&mut devs, &mut server, 2, Event::Start, 10_002);
+    assert_eq!(devs[2].store.applied_seq(old).unwrap(), Seq(1));
+}
+
+#[test]
+fn a_cursor_the_server_rejects_or_a_list_that_doesnt_add_up_brings_the_whole_list_again() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server { feed: true, ..Server::default() };
+    let mut devs = vec![device(&clock, 1), device(&clock, 2)];
+    let space = SpaceId::from_bytes([1; 16]);
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    devs[0].store.write(space, |w| w.create("note", [("body", "first".into())])).unwrap();
+    act(&mut devs, &mut server, 0, Event::LocalWrite(space), 1_001);
+    act(&mut devs, &mut server, 1, Event::Start, 1_002);
+    assert!(devs[1].store.account_cursor().unwrap().is_some());
+
+    // The cursor refused, a list that doesn't add up, a server without the feed.
+    for (reject, wrong, feed) in [(true, false, true), (false, true, true), (false, false, false)] {
+        (server.reject_cursor, server.wrong_digest, server.feed) = (reject, wrong, feed);
+        devs[1].online = false;
+        let d = &mut devs[1];
+        d.engine.handle(&mut d.store, 2_000, Event::Disconnected).unwrap();
+        devs[1].online = true;
+        let hellos = server.hellos.len();
+        act(&mut devs, &mut server, 1, Event::Tick, 10_000);
+        // With the cursor, refused or not adding up: the device forgets it and connects again with positions.
+        assert_eq!(server.hellos.len(), hellos + 1);
+        assert!(server.hellos.last().unwrap().1.as_ref().is_some_and(|c| !c.is_empty()));
+        assert_eq!(devs[1].store.account_cursor().unwrap(), None);
+        (server.reject_cursor, server.wrong_digest, server.feed) = (false, false, true);
+        act(&mut devs, &mut server, 1, Event::Tick, 20_000);
+        assert_eq!(server.hellos.last(), Some(&(1, Some(vec![]))), "positions, no cursor");
+        assert!(devs[1].store.account_cursor().unwrap().is_some());
+        assert_eq!(devs[1].store.applied_seq(space).unwrap(), Seq(1));
+    }
 }

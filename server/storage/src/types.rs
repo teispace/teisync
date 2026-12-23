@@ -96,6 +96,18 @@ impl MemberState {
     }
 }
 
+/// What moved for an account since a time (the account feed, design §6.3).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct AccountFeed {
+    /// The spaces that moved, in id order: the account's own memberships (in any state) whose row or space changed,
+    /// and the children of those memberships' spaces whose row changed or whose parent membership did. The server
+    /// keeps those it still lists for the account and tells the device it left the rest.
+    pub changed: Vec<SpaceId>,
+    /// The database's clock now (Unix ms), read before the list: the next cursor. `None` from a backend without the
+    /// feed, which lists nothing.
+    pub now_ms: Option<i64>,
+}
+
 /// One account's membership of a space. Roles are numbered per space kind (design §14.1).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Member {
@@ -538,6 +550,36 @@ pub struct RecordRow {
     pub body: Vec<u8>,
 }
 
+/// A record's search terms in a readable or server space (design §14.2 B6), written with a commit
+/// ([`CommitBatch::search`]) or by a build ([`SyncStore::search_index`](crate::SyncStore::search_index)): the ASCII
+/// words `teisync_schema::search::server_terms` makes of its searchable fields. `None` takes the record out of the
+/// index (it was deleted, or holds nothing to search).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SearchUpsert {
+    /// The record.
+    pub key: RecordKey,
+    /// Its terms, separated by spaces.
+    pub terms: Option<String>,
+}
+
+/// One word of a search ([`SyncStore::search`](crate::SyncStore::search)): a record matches it when its terms hold
+/// any of `any`, each as a prefix when `prefix`. Terms are ASCII letters and digits; a search with any other
+/// character in a term finds nothing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SearchTerm {
+    /// The terms that match the word.
+    pub any: Vec<String>,
+    /// Whether each is a prefix.
+    pub prefix: bool,
+}
+
+impl SearchTerm {
+    /// Whether every term is non-empty ASCII letters and digits, so a backend may put it in its query syntax.
+    pub fn is_clean(&self) -> bool {
+        !self.any.is_empty() && self.any.iter().all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }
+}
+
 /// A record's membership of one bucket of a sync rule (design §6.3), written with a commit. The store stamps it
 /// with the commit's head, so a device reading the bucket from an older position gets it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -848,6 +890,13 @@ pub struct CommitBatch {
     /// Devices that wrote in the space for the first time, bound to the account they wrote for (design §14.1, G1).
     /// A device already bound keeps its account.
     pub authors: Vec<SpaceAuthor>,
+    /// Search terms of the records the commit wrote, in collections the server indexes (design §14.2 B6), stamped
+    /// with the commit's head.
+    pub search: Vec<SearchUpsert>,
+    /// Devices whose sequence goes on past a gap after a restore (design §6.5): the database lost changes they
+    /// had pushed and they no longer hold them, so each one's first entry here may skip ahead of its stored last
+    /// seq ([`SpaceWrite::restored`](crate::SpaceWrite::restored) says which devices may). Never one at or below it.
+    pub restored: Vec<DeviceId>,
 }
 
 impl CommitBatch {
@@ -1166,6 +1215,9 @@ pub enum KeyEventKind {
     Reset,
     /// The space's rules policy for one epoch, signed by an admin (design §7.3). The server enforces it.
     Policy,
+    /// A request to the space's admins to remove an account the app's backend removed or banned, written by the
+    /// server (#188).
+    Removal,
 }
 
 impl KeyEventKind {
@@ -1178,6 +1230,7 @@ impl KeyEventKind {
             Self::Claim => 4,
             Self::Reset => 5,
             Self::Policy => 6,
+            Self::Removal => 7,
         }
     }
 
@@ -1190,6 +1243,7 @@ impl KeyEventKind {
             4 => Some(Self::Claim),
             5 => Some(Self::Reset),
             6 => Some(Self::Policy),
+            7 => Some(Self::Removal),
             _ => None,
         }
     }
@@ -1849,6 +1903,8 @@ pub enum SessionRotation {
         account: AccountId,
         /// The device it was issued to.
         device: Option<DeviceId>,
+        /// The sign-in it descends from.
+        family: [u8; 16],
     },
     /// The token was rotated to this same `next` within the grace window, and `next` is still unused: the device
     /// lost the answer and asks again. Nothing changes; the device gets the pair it missed.
@@ -1857,6 +1913,8 @@ pub enum SessionRotation {
         account: AccountId,
         /// The device it was issued to.
         device: Option<DeviceId>,
+        /// The sign-in it descends from.
+        family: [u8; 16],
         /// When `next` expires (Unix milliseconds), as stored at the rotation.
         expires_at_ms: u64,
     },

@@ -687,6 +687,22 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.id
     }
 
+    /// Subscribes to one page of a stream (design §6.4, queries), such as a long ranked list: at most `limit`
+    /// records (1 to 1000), the first page with an empty `cursor`, the next with the
+    /// `nextCursor` of the page before's window. Each page is a subscription of its own, kept on this device and
+    /// read with `window(_:)`, offline too; unsubscribe from the pages the app no longer shows.
+    public func subscribePage(
+        stream: String, params: [String: Value] = [:], limit: UInt32, cursor: Data = Data()
+    ) async throws -> UInt64 {
+        var req = Teisync_Client_V1_SubscribeRequest()
+        req.stream = stream
+        req.params = params
+        req.limit = limit
+        req.cursor = cursor
+        let reply: Teisync_Client_V1_SubscribeReply = try await call(.subscribe, req)
+        return reply.id
+    }
+
     /// Asks the server for a subscription's window again (pull to refresh).
     public func refresh(_ subscription: UInt64) async throws {
         var req = Teisync_Client_V1_RefreshRequest()
@@ -2066,6 +2082,15 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
+    /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
+    /// synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected)
+    /// and kept up while the client runs.
+    public func wakeSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_WakeSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_WakeSpaceReply = try await call(.wakeSpace, req)
+    }
+
     /// Changes from the server this device couldn't open (a missing key, a bad signature).
     public func quarantined() async throws -> [Quarantined] {
         let reply: Teisync_Client_V1_QuarantinedReply =
@@ -2090,6 +2115,17 @@ public final class TeisyncClient: @unchecked Sendable {
         p.tenant = tenant
         p.account = account
         return try await derive(.personalSpace(p))
+    }
+
+    /// The one space of `kind` two accounts share (a direct-message thread, a shared ride): both sides derive the
+    /// same id without asking the server, whichever account comes first.
+    public func directSpace(tenant: Data, kind: String, _ a: Data, _ b: Data) async throws -> Data {
+        var d = Teisync_Client_V1_DeriveIdRequest.DirectSpaceOf()
+        d.tenant = tenant
+        d.kind = kind
+        d.a = a
+        d.b = b
+        return try await derive(.directSpace(d))
     }
 
     /// The id of the one record for `key` in a collection of a space (settings rows, one-to-one chats): every

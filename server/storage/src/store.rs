@@ -12,15 +12,15 @@ use teisync_foundation::{
 
 use crate::error::StoreError;
 use crate::types::{
-    AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord, BackendEpoch,
-    BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch, CommitOutcome,
-    ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind,
-    KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
+    AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
+    BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
+    CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
+    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
     NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey,
-    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed,
+    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -40,8 +40,15 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Checks the database answers (readiness probes). Cheap: one round trip, no locks.
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// The database's epoch (made by the first `migrate`, then stable).
+    /// The database's epoch (made by the first `migrate`, then stable until [`SyncStore::new_epoch`]).
     fn backend_epoch(&self) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
+
+    /// Gives a database restored from a backup (or to a point in time) a new epoch (design §6.5), so devices see it
+    /// was restored, and marks every stored device sequence as restored at `now_ms`: the database lost the changes
+    /// pushed after its restore point, so a device may go on past a gap once ([`SpaceWrite::restored`]). `migrate`
+    /// does the same when it finds a database with device sequences and no epoch (one whose `backend_epoch` row was
+    /// deleted after a restore). Run it with every node stopped: running nodes keep the epoch they read.
+    fn new_epoch(&self, now_ms: i64) -> impl Future<Output = Result<BackendEpoch, StoreError>> + Send;
 
     /// Creates a space with its first members. Fails with [`StoreError::SpaceExists`] if the id is taken.
     fn create_space(&self, tenant: TenantId, space: NewSpace) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -142,6 +149,20 @@ pub trait SyncStore: Send + Sync + 'static {
         async move { Ok(self.account_space_infos(tenant, account).await?.into_iter().map(|(i, m)| (i.id, m)).collect()) }
     }
 
+    /// The account feed (design §6.3): the spaces that moved for the account at or after `since_ms` in the
+    /// database's clock (a commit, a status or parent change, a key append, a membership change, its own or through
+    /// a parent), with that clock's time now, read first. `None` reads the clock only. A backend without the feed
+    /// keeps this default: no time, and the server answers handshakes with the full list as before.
+    fn account_spaces_since(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        since_ms: Option<i64>,
+    ) -> impl Future<Output = Result<AccountFeed, StoreError>> + Send {
+        let _ = (tenant, account, since_ms);
+        async { Ok(AccountFeed::default()) }
+    }
+
     /// Active memberships whose expiry is at or before `now_ms`, across tenants, soonest first: the server removes them.
     fn expired_members(
         &self,
@@ -215,6 +236,10 @@ pub trait SyncStore: Send + Sync + 'static {
     /// already held keeps its own; one whose retention ended at `now_ms` counts as released, and is held again with
     /// the new one); the file is then scheduled for collection at that time, unless a later time is already set (an
     /// upload's expiry: objects other devices are still uploading stay until then).
+    ///
+    /// A file no space holds goes only to the account it is bound to ([`Self::blob_claim`]), and binds to `account`
+    /// when it is bound to none, in the same transaction: [`StoreError::BlobTaken`] when another account's upload
+    /// holds it, and then nothing is written. Once a space holds the file the binding goes.
     #[allow(clippy::too_many_arguments)]
     fn blob_attach(
         &self,
@@ -227,6 +252,20 @@ pub trait SyncStore: Send + Sync + 'static {
         expires_ms: Option<i64>,
         events: Vec<NewOutboxEvent>,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Binds `blob` to `account` while no space holds it, unless another account is bound to it already (the first
+    /// wins): the account that first asks to upload a file is the only one that may commit it before a space holds
+    /// it ([`Self::blob_attach`]), so a blob id seen in a record takes neither the upload nor the file (#188). Returns
+    /// the account the file is bound to, or `None` when some space holds it (a hold, released or not), and then binds
+    /// nothing. Either way it schedules a garbage-collection look at `gc_due_ms` in the same transaction (a later
+    /// time already set wins); the look forgets a binding nobody committed ([`Self::blob_gc_done`]).
+    fn blob_claim(
+        &self,
+        tenant: TenantId,
+        blob: [u8; 16],
+        account: AccountId,
+        gc_due_ms: i64,
+    ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
     /// Marks that `space` no longer needs `blob`: it stops counting for quotas, stays readable until garbage
     /// collection purges it, and the file is scheduled for collection at `gc_due_ms` (a later time already set
@@ -287,8 +326,9 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<BlobGcDue>, StoreError>> + Send;
 
-    /// Ends a lease from [`Self::blob_gc_lease`]: forgets the file's schedule unless it was moved past
-    /// `leased_until_ms` meanwhile (a new release or upload).
+    /// Ends a lease from [`Self::blob_gc_lease`]: forgets the file's schedule, and its upload's binding
+    /// ([`Self::blob_claim`]), unless the schedule was moved past `leased_until_ms` meanwhile (a new release or
+    /// upload).
     fn blob_gc_done(
         &self,
         tenant: TenantId,
@@ -377,9 +417,10 @@ pub trait SyncStore: Send + Sync + 'static {
     /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
     /// Its devices' bindings to spaces name the nil account from then on (records it wrote name no author), and stay,
     /// so no other account can take its device ids.
-    /// Files it committed that spaces still hold no longer name it. Its spaces and memberships are the caller's to
-    /// delete or end first; `existed` says the caller found some. Returns whether the account existed (`existed`, or
-    /// any row here), and only then writes `events` (about no space, seq 0).
+    /// Files it committed that spaces still hold no longer name it, and files it uploaded that no space holds yet stay
+    /// bound, to the nil account ([`Self::blob_claim`]), so nobody takes their bytes before they are collected. Its spaces and memberships are the caller's to delete or end first; `existed` says the
+    /// caller found some. Returns whether the account existed (`existed`, or any row here), and only then writes
+    /// `events` (about no space, seq 0).
     fn account_erase(
         &self,
         tenant: TenantId,
@@ -841,6 +882,15 @@ pub trait SyncStore: Send + Sync + 'static {
         device: DeviceId,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// Ends every session of `account`, or with `unbound_only` those issued to no device (a device of the account was
+    /// removed, and a session that names none may be its). Returns how many refresh tokens were deleted.
+    fn session_end_account(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        unbound_only: bool,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// Ends the family of the refresh token hashed `token` (sign-out). Returns whether there was one.
     fn session_revoke(
         &self,
@@ -1274,6 +1324,45 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<ScannedRecord>, StoreError>> + Send;
 
+    /// Writes search rows outside a commit (building a collection's search index from stored records, design §14.2
+    /// B6), each with the seq of the record it was made from, unless the row holds a later one (a commit got there
+    /// first). `terms: None` removes the row unless it is later. [`StoreError::SpaceNotFound`] when the space is gone.
+    fn search_index(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        rows: &[(SearchUpsert, Seq)],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The records of collection `coll` in `space` whose search terms match every one of `terms`, in record id order,
+    /// at most `limit` (1 to 1000). Unranked: a backend's ranking reads statistics of every tenant's rows, so the
+    /// caller ranks from each record's own terms. Nothing when `terms` is empty or a term isn't
+    /// [clean](SearchTerm::is_clean).
+    fn search(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<RecordId>, StoreError>> + Send;
+
+    /// The collections whose search index is built, with the spec it was built from
+    /// (`teisync_schema::search::server_spec`).
+    fn search_built(&self) -> impl Future<Output = Result<Vec<(CollectionId, [u8; 16])>, StoreError>> + Send;
+
+    /// Marks collection `coll`'s search index as built from `spec`.
+    fn search_mark(
+        &self,
+        coll: CollectionId,
+        spec: [u8; 16],
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Forgets collection `coll`'s search index: its rows in every tenant and space, and its mark. Returns how many
+    /// rows went.
+    fn search_forget(&self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// The rules (stream definitions) whose buckets are built.
     fn rules_built(&self) -> impl Future<Output = Result<Vec<[u8; 16]>, StoreError>> + Send;
 
@@ -1432,6 +1521,12 @@ pub trait SpaceWrite {
         &mut self,
         devices: &[DeviceId],
     ) -> impl Future<Output = Result<Vec<(DeviceId, DeviceSeq)>, StoreError>> + Send;
+
+    /// Whether `device`'s sequence in the space may go on past a gap ([`CommitBatch::restored`]): its last stored
+    /// seq was marked by a restore ([`SyncStore::new_epoch`]) and nothing of it was committed since, or it has
+    /// none in the space and the database was last restored at or after `since_ms`. Read only when a push leaves a
+    /// gap.
+    fn restored(&mut self, device: DeviceId, since_ms: i64) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// The accounts `devices` write for in the space, read under the lock (any order; devices that never wrote
     /// there are left out). A device of an erased account names the nil account.

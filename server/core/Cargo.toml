@@ -23,6 +23,7 @@ teisync-proto.workspace = true
 teisync-schema.workspace = true
 teisync-storage.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "macros"] }
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

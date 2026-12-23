@@ -39,6 +39,10 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_own (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
+    // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
+    // behind them is pulled, after a restart too.
+    "CREATE TABLE IF NOT EXISTS _ts_head (space BLOB PRIMARY KEY NOT NULL, head INTEGER NOT NULL, keys INTEGER NOT NULL) \
+     WITHOUT ROWID",
     // The account's spaces at the last handshake.
     "CREATE TABLE IF NOT EXISTS _ts_grant (space BLOB PRIMARY KEY NOT NULL, kind TEXT NOT NULL, mode INTEGER NOT NULL, \
      status INTEGER NOT NULL, role INTEGER NOT NULL, parent BLOB) WITHOUT ROWID",
@@ -63,6 +67,15 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_outbox (n INTEGER PRIMARY KEY AUTOINCREMENT, change_id BLOB UNIQUE NOT NULL, \
      space BLOB NOT NULL, body BLOB NOT NULL)",
     "CREATE INDEX IF NOT EXISTS _ts_outbox_space ON _ts_outbox(space, n)",
+    // Own change sets the server accepted, kept 14 days to push again after a server restore (design §6.5), and
+    // those queued to go again, ahead of the outbox.
+    "CREATE TABLE IF NOT EXISTS _ts_acked (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
+     device_seq INTEGER NOT NULL, body BLOB NOT NULL, acked_ms INTEGER NOT NULL) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_acked_at ON _ts_acked (acked_ms)",
+    "CREATE TABLE IF NOT EXISTS _ts_repush (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
+     device_seq INTEGER NOT NULL, body BLOB NOT NULL) WITHOUT ROWID",
+    // Spaces read again after a server restore: a snapshot that reads one forgets which changes it had applied.
+    "CREATE TABLE IF NOT EXISTS _ts_restored (space BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID",
     // Confirmed merge state of each record (only for records the server has confirmed changes to).
     "CREATE TABLE IF NOT EXISTS _ts_base (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      state BLOB NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
@@ -117,6 +130,8 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // The blob field a queued upload is for and its media type (design §9, upload policies).
     ("_ts_blob", "field", "TEXT"),
     ("_ts_blob", "media_type", "TEXT"),
+    // A query stream's next page (design §6.4).
+    ("_ts_sub", "next_cursor", "BLOB"),
 ];
 
 /// The columns `table` has.

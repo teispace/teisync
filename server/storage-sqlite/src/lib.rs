@@ -17,21 +17,21 @@ use teisync_foundation::{
 use teisync_storage::row::{
     self, API_KEY_COLUMNS, ASK_COLUMNS, Columns, INVITE_COLUMNS, KV_LATEST_COLUMNS, LINK_COLUMNS, NOTIFY_COLUMNS,
     OUTBOX_COLUMNS, PUSH_COLUMNS, SCHEDULED_COLUMNS, SHARE_COLUMNS, SPACE_COLUMNS, SUPPORT_COLUMNS, corrupt, kv_latest,
-    session_owner, sql_u64,
+    session_family, session_owner, sql_u64,
 };
 use teisync_storage::{
-    ACCOUNT_TABLES, AccountDevice, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
-    BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow, BucketUpsert,
-    ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats,
-    IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey, KvLatestRow, KvPage,
-    KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob,
-    NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SeriesChunkRow, SeriesKey,
-    SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    ACCOUNT_TABLES, AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry,
+    AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
+    FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
+    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify,
+    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey,
+    StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan,
+    outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -75,9 +75,21 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0036_support_requests.sql"),
     include_str!("0037_space_authors.sql"),
     include_str!("0038_blob_retention.sql"),
+    include_str!("0039_record_search.sql"),
+    include_str!("0040_blob_uploaders.sql"),
+    include_str!("0041_account_feed.sql"),
+    include_str!("0043_restore_marks.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
+
+/// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
+/// (design §6.3).
+macro_rules! now_ms {
+    () => {
+        "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+    };
+}
 type Guard = OwnedMutexGuard<Connection>;
 
 /// A SQLite server store.
@@ -305,6 +317,31 @@ fn gc_schedule(conn: &Connection, t: TenantId, blob: [u8; 16], due_ms: i64) -> R
     Ok(())
 }
 
+/// Whether some space holds `blob` (a hold, released or not).
+fn blob_held(conn: &Connection, t: TenantId, blob: [u8; 16]) -> Result<bool, StoreError> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2)")
+        .db()?
+        .query_row(params![t.as_bytes(), blob], |r| r.get(0))
+        .db()
+}
+
+/// Binds `blob` to `a` unless an account is bound to it already; returns the account bound to it.
+fn blob_bind(conn: &Connection, t: TenantId, blob: [u8; 16], a: AccountId) -> Result<AccountId, StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO blob_uploaders (tenant_id, blob_id, account_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT (tenant_id, blob_id) DO NOTHING",
+    )
+    .db()?
+    .execute(params![t.as_bytes(), blob, a.as_bytes()])
+    .db()?;
+    let owner: Vec<u8> = conn
+        .prepare_cached("SELECT account_id FROM blob_uploaders WHERE tenant_id = ?1 AND blob_id = ?2")
+        .db()?
+        .query_row(params![t.as_bytes(), blob], |r| r.get(0))
+        .db()?;
+    id(&owner, AccountId::from_slice, "account id")
+}
+
 /// The pending events of a feed (`?1`) due at `?2` with no earlier pending event of their space that isn't due,
 /// at most `?3`.
 const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = ?1 AND o.state = 0 AND o.next_ms <= ?2
@@ -370,8 +407,21 @@ fn set_parent(conn: &Connection, t: TenantId, s: SpaceId, update: ParentUpdate) 
         }
         ParentUpdate::Detach => None,
     };
+    // The members of the parent it leaves lose it (the account feed lists it for them).
     conn.execute(
-        "UPDATE spaces SET parent = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+        concat!(
+            "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+             SELECT DISTINCT m.tenant_id, m.account_id, c.space_id, ",
+            now_ms!(),
+            " FROM spaces c JOIN members m ON m.tenant_id = c.tenant_id AND m.space_id = c.parent
+             WHERE c.tenant_id = ?1 AND c.space_id = ?2
+             ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+        ),
+        params![t.as_bytes(), s.as_bytes()],
+    )
+    .db()?;
+    conn.execute(
+        concat!("UPDATE spaces SET parent = ?3, changed_ms = ", now_ms!(), " WHERE tenant_id = ?1 AND space_id = ?2"),
         params![t.as_bytes(), s.as_bytes(), parent.as_ref().map(SpaceId::as_bytes)],
     )
     .db()?;
@@ -398,11 +448,15 @@ fn parent_members(
 }
 
 fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Result<(), StoreError> {
-    conn.prepare_cached(
-        "INSERT INTO members (tenant_id, space_id, account_id, role, state) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
-           expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END",
-    )
+    conn.prepare_cached(concat!(
+        "INSERT INTO members (tenant_id, space_id, account_id, role, state, changed_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ",
+        now_ms!(),
+        ")
+             ON CONFLICT (tenant_id, space_id, account_id) DO UPDATE SET role = excluded.role, state = excluded.state,
+               expires_ms = CASE WHEN members.state = excluded.state THEN members.expires_ms END,
+               changed_ms = excluded.changed_ms"
+    ))
     .db()?
     .execute(params![t.as_bytes(), s.as_bytes(), m.account.as_bytes(), m.role, m.state.code()])
     .db()?;
@@ -427,6 +481,19 @@ impl SyncStore for SqliteStore {
             for (i, sql) in MIGRATIONS.iter().enumerate().skip(usize::try_from(version).unwrap_or(usize::MAX)) {
                 tx.execute_batch(sql).db()?;
                 tx.pragma_update(None, "user_version", i as i64 + 1).db()?;
+            }
+            // No epoch in a database that holds device sequences: its `backend_epoch` row was deleted after a
+            // restore (design §6.5).
+            let restored: bool = tx
+                .query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM meta WHERE key = 'backend_epoch') \
+                     AND EXISTS (SELECT 1 FROM device_seqs)",
+                    [],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if restored {
+                mark_restored(&tx, wall_ms())?;
             }
             tx.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('backend_epoch', ?1)",
@@ -464,6 +531,23 @@ impl SyncStore for SqliteStore {
         Ok(epoch)
     }
 
+    async fn new_epoch(&self, now_ms: i64) -> Result<BackendEpoch, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let fresh = *uuid::Uuid::new_v4().as_bytes();
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('backend_epoch', ?1) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![fresh],
+            )
+            .db()?;
+            mark_restored(&tx, now_ms)?;
+            tx.commit().db()?;
+            Ok(BackendEpoch(fresh))
+        })
+        .await
+    }
+
     async fn create_space_with(
         &self,
         t: TenantId,
@@ -490,8 +574,13 @@ impl SyncStore for SqliteStore {
                 add_usage(&tx, t, a, &[(AccountLimits::SPACES_ITEM, 1)])?;
             }
             tx.execute(
-                "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?8)",
+                concat!(
+                    "INSERT INTO spaces (tenant_id, space_id, kind, mode, status, parent, seq, floor, created, account_id,
+                       changed_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 1, ?7, ?8, ",
+                    now_ms!(),
+                    ")"
+                ),
                 params![
                     t.as_bytes(),
                     space.id.as_bytes(),
@@ -563,7 +652,11 @@ impl SyncStore for SqliteStore {
             }
             if let Some(status) = u.status {
                 tx.execute(
-                    "UPDATE spaces SET status = ?3 WHERE tenant_id = ?1 AND space_id = ?2",
+                    concat!(
+                        "UPDATE spaces SET status = ?3, changed_ms = ",
+                        now_ms!(),
+                        " WHERE tenant_id = ?1 AND space_id = ?2"
+                    ),
                     params![t.as_bytes(), s.as_bytes(), status.code()],
                 )
                 .db()?;
@@ -756,6 +849,36 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn account_spaces_since(
+        &self,
+        t: TenantId,
+        a: AccountId,
+        since_ms: Option<i64>,
+    ) -> Result<AccountFeed, StoreError> {
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            let now: i64 = tx.query_row(concat!("SELECT ", now_ms!()), [], |r| r.get(0)).db()?;
+            let Some(since) = since_ms else { return Ok(AccountFeed { changed: Vec::new(), now_ms: Some(now) }) };
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT m.space_id FROM members m JOIN spaces s ON s.tenant_id = m.tenant_id AND s.space_id = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND (m.changed_ms >= ?3 OR s.changed_ms >= ?3)
+                     UNION
+                     SELECT c.space_id FROM members m JOIN spaces c ON c.tenant_id = m.tenant_id AND c.parent = m.space_id
+                     WHERE m.tenant_id = ?1 AND m.account_id = ?2 AND (m.changed_ms >= ?3 OR c.changed_ms >= ?3)
+                     UNION
+                     SELECT space_id FROM space_departures WHERE tenant_id = ?1 AND account_id = ?2 AND at_ms >= ?3
+                     ORDER BY 1",
+                )
+                .db()?;
+            let changed = all(&mut stmt, params![t.as_bytes(), a.as_bytes(), since], |r| {
+                r.id(0, SpaceId::from_slice, "space id")
+            })?;
+            Ok(AccountFeed { changed, now_ms: Some(now) })
+        })
+        .await
+    }
+
     async fn account_space_infos(&self, t: TenantId, a: AccountId) -> Result<Vec<(SpaceInfo, Member)>, StoreError> {
         call(&self.reader, move |conn| {
             let read = |sql: &str| {
@@ -826,6 +949,10 @@ impl SyncStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         call(&self.writer, move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            // A file no space holds goes only to the account its upload is bound to (`blob_claim`).
+            if !blob_held(&tx, t, blob)? && blob_bind(&tx, t, blob, a)? != a {
+                return Err(StoreError::BlobTaken);
+            }
             let prior: Option<(Option<i64>, Option<i64>)> = tx
                 .prepare_cached(
                     "SELECT released_ms, expires_ms FROM blobs WHERE tenant_id = ?1 AND blob_id = ?2 AND space_id = ?3",
@@ -866,8 +993,28 @@ impl SyncStore for SqliteStore {
                 let head = read_space(&tx, t, s)?.map_or(Seq::ZERO, |i| i.seq);
                 insert_events(&tx, t, s, &events, |_| head)?;
             }
+            // A space holds it now: the upload's binding has done its work.
+            tx.execute("DELETE FROM blob_uploaders WHERE tenant_id = ?1 AND blob_id = ?2", params![t.as_bytes(), blob])
+                .db()?;
             tx.commit().db()?;
             Ok(added)
+        })
+        .await
+    }
+
+    async fn blob_claim(
+        &self,
+        t: TenantId,
+        blob: [u8; 16],
+        a: AccountId,
+        gc_due_ms: i64,
+    ) -> Result<Option<AccountId>, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            gc_schedule(&tx, t, blob, gc_due_ms)?;
+            let owner = if blob_held(&tx, t, blob)? { None } else { Some(blob_bind(&tx, t, blob, a)?) };
+            tx.commit().db()?;
+            Ok(owner)
         })
         .await
     }
@@ -1019,11 +1166,20 @@ impl SyncStore for SqliteStore {
 
     async fn blob_gc_done(&self, t: TenantId, blob: [u8; 16], leased_until_ms: i64) -> Result<(), StoreError> {
         call(&self.writer, move |conn| {
-            conn.execute(
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            tx.execute(
                 "DELETE FROM blob_gc WHERE tenant_id = ?1 AND blob_id = ?2 AND due_ms <= ?3",
                 params![t.as_bytes(), blob, leased_until_ms],
             )
             .db()?;
+            // Unless a new upload moved the schedule, the upload's binding goes with it.
+            tx.execute(
+                "DELETE FROM blob_uploaders WHERE tenant_id = ?1 AND blob_id = ?2
+                 AND NOT EXISTS (SELECT 1 FROM blob_gc WHERE tenant_id = ?1 AND blob_id = ?2)",
+                params![t.as_bytes(), blob],
+            )
+            .db()?;
+            tx.commit().db()?;
             Ok(())
         })
         .await
@@ -1292,6 +1448,13 @@ impl SyncStore for SqliteStore {
             n += tx
                 .execute(
                     "UPDATE space_authors SET account_id = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
+                    params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
+                )
+                .db()?;
+            // Its uploads no space holds yet stay bound, to no account, so nobody takes their bytes before collection.
+            n += tx
+                .execute(
+                    "UPDATE blob_uploaders SET account_id = ?3 WHERE tenant_id = ?1 AND account_id = ?2",
                     params![t.as_bytes(), a.as_bytes(), AccountId::nil().as_bytes()],
                 )
                 .db()?;
@@ -1928,6 +2091,7 @@ impl SyncStore for SqliteStore {
                 if let Some(expires) = successor {
                     let (account, device) = session_owner(&account, device.as_deref())?;
                     return Ok(SessionRotation::Repeated {
+                        family: session_family(&family)?,
                         account,
                         device,
                         expires_at_ms: u64::try_from(expires).unwrap_or(0),
@@ -1955,7 +2119,20 @@ impl SyncStore for SqliteStore {
             .db()?;
             tx.commit().db()?;
             let (account, device) = session_owner(&account, device.as_deref())?;
-            Ok(SessionRotation::Rotated { account, device })
+            Ok(SessionRotation::Rotated { account, device, family: session_family(&family)? })
+        })
+        .await
+    }
+
+    async fn session_end_account(&self, t: TenantId, a: AccountId, unbound_only: bool) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM sessions WHERE tenant_id = ?1 AND account_id = ?2 AND (NOT ?3 OR device_id IS NULL)",
+                    params![t.as_bytes(), a.as_bytes(), unbound_only],
+                )
+                .db()?;
+            Ok(n as u64)
         })
         .await
     }
@@ -3040,6 +3217,12 @@ impl SyncStore for SqliteStore {
                 upsert_member(&tx, t, s, m)?;
             }
             insert_events(&tx, t, s, &batch.outbox, |_| space_head)?;
+            // The account feed lists the space again, so a member offline meanwhile learns of the new key events.
+            tx.execute(
+                concat!("UPDATE spaces SET changed_ms = ", now_ms!(), " WHERE tenant_id = ?1 AND space_id = ?2"),
+                params![t.as_bytes(), s.as_bytes()],
+            )
+            .db()?;
             tx.commit().db()?;
             Ok(KeyAppend::Appended(seqs))
         })
@@ -3236,10 +3419,37 @@ impl SyncStore for SqliteStore {
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
+            // Everyone who could reach the space or its children through it loses them (the account feed lists them).
+            tx.execute(
+                concat!("DELETE FROM space_departures WHERE tenant_id = ?1 AND at_ms < ", now_ms!(), " - 691200000"),
+                [t.as_bytes()],
+            )
+            .db()?;
+            tx.execute(
+                concat!(
+                    "INSERT INTO space_departures (tenant_id, account_id, space_id, at_ms)
+                     SELECT DISTINCT m.tenant_id, m.account_id, x.space_id, ",
+                    now_ms!(),
+                    " FROM spaces x JOIN members m
+                       ON m.tenant_id = x.tenant_id AND (m.space_id = x.space_id OR m.space_id = x.parent)
+                     WHERE x.tenant_id = ?1 AND (x.space_id = ?2 OR x.parent = ?2)
+                     ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
+                ),
+                key,
+            )
+            .db()?;
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
-            tx.execute("UPDATE spaces SET parent = NULL WHERE tenant_id = ?1 AND parent = ?2", key).db()?;
+            tx.execute(
+                concat!(
+                    "UPDATE spaces SET parent = NULL, changed_ms = ",
+                    now_ms!(),
+                    " WHERE tenant_id = ?1 AND parent = ?2"
+                ),
+                key,
+            )
+            .db()?;
             if let Some((a, held)) = billed {
                 let gone: Vec<(i64, i64)> = held.into_iter().map(|(item, n)| (item, -n)).collect();
                 add_usage(&tx, t, a, &gone)?;
@@ -3541,6 +3751,99 @@ impl SyncStore for SqliteStore {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn search_index(&self, t: TenantId, s: SpaceId, rows: &[(SearchUpsert, Seq)]) -> Result<(), StoreError> {
+        let rows = rows.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            // A space deleted since the scan keeps no rows.
+            let there: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM spaces WHERE tenant_id = ?1 AND space_id = ?2)",
+                    params![t.as_bytes(), s.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if there {
+                for (u, seq) in &rows {
+                    write_search(&tx, t, s, u, *seq, true)?;
+                }
+            }
+            tx.commit().db()
+        })
+        .await
+    }
+
+    async fn search(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        coll: CollectionId,
+        terms: &[SearchTerm],
+        limit: u32,
+    ) -> Result<Vec<RecordId>, StoreError> {
+        let Some(query) = search_match(terms) else { return Ok(Vec::new()) };
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT r.rec FROM record_search_fts JOIN record_search r ON r.id = record_search_fts.rowid
+                     WHERE record_search_fts MATCH ?4 AND r.tenant_id = ?1 AND r.space_id = ?2 AND r.coll = ?3
+                     ORDER BY r.rec LIMIT ?5",
+                )
+                .db()?;
+            let rows = stmt
+                .query_map(params![t.as_bytes(), s.as_bytes(), coll.0, query, limit.clamp(1, 1000)], |r| {
+                    r.get::<_, Vec<u8>>(0)
+                })
+                .db()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .db()?;
+            rows.iter().map(|rec| RecordId::from_slice(rec).ok_or_else(|| corrupt("record id"))).collect()
+        })
+        .await
+    }
+
+    async fn search_built(&self) -> Result<Vec<(CollectionId, [u8; 16])>, StoreError> {
+        call(&self.reader, move |conn| {
+            let raw: Vec<(u32, Vec<u8>)> = conn
+                .prepare_cached("SELECT coll, spec FROM search_builds ORDER BY coll")
+                .db()?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?;
+            raw.into_iter()
+                .map(|(c, spec)| {
+                    let spec = <[u8; 16]>::try_from(spec.as_slice()).map_err(|_| corrupt("search spec"))?;
+                    Ok((CollectionId(c), spec))
+                })
+                .collect()
+        })
+        .await
+    }
+
+    async fn search_mark(&self, coll: CollectionId, spec: [u8; 16], now_ms: i64) -> Result<(), StoreError> {
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO search_builds (coll, spec, built_ms) VALUES (?1, ?2, ?3)",
+                params![coll.0, spec, now_ms],
+            )
+            .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn search_forget(&self, coll: CollectionId) -> Result<u64, StoreError> {
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let n = tx.execute("DELETE FROM record_search WHERE coll = ?1", [coll.0]).db()?;
+            tx.execute("DELETE FROM search_builds WHERE coll = ?1", [coll.0]).db()?;
+            tx.commit().db()?;
+            Ok(n as u64)
         })
         .await
     }
@@ -4198,6 +4501,29 @@ fn device_account(conn: &Connection, t: TenantId, d: DeviceId) -> Result<Option<
     a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()
 }
 
+/// Marks every stored device sequence as restored and notes when (design §6.5).
+fn mark_restored(tx: &Connection, now_ms: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE device_seqs SET restored = 1", []).db()?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('restored_ms', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![now_ms.to_be_bytes()],
+    )
+    .db()?;
+    Ok(())
+}
+
+/// Whether the stored `restored_ms` (8 bytes, big-endian) is at or after `since_ms`.
+fn restored_since(at: Option<&[u8]>, since_ms: i64) -> bool {
+    at.and_then(|v| <[u8; 8]>::try_from(v).ok()).is_some_and(|v| i64::from_be_bytes(v) >= since_ms)
+}
+
+/// The wall clock, for a restore `migrate` finds.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> Result<Option<DeviceSeq>, StoreError> {
     let v: Option<i64> = conn
         .prepare_cached("SELECT last_seq FROM device_seqs WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3")
@@ -4209,6 +4535,51 @@ fn last_device_seq(conn: &Connection, t: TenantId, s: SpaceId, d: DeviceId) -> R
 }
 
 /// Writes one bucket row at `seq`; with `if_newer`, only over a row from an earlier commit.
+/// Writes one record's search row at `seq`; `guarded`: only over a row no later than it (a build).
+fn write_search(
+    tx: &Connection,
+    t: TenantId,
+    s: SpaceId,
+    u: &SearchUpsert,
+    seq: Seq,
+    guarded: bool,
+) -> Result<(), StoreError> {
+    let (tb, sb, rec) = (t.as_bytes(), s.as_bytes(), u.key.rec.as_bytes());
+    if let Some(terms) = &u.terms {
+        let only = if guarded { " WHERE record_search.seq <= excluded.seq" } else { "" };
+        tx.prepare_cached(&format!(
+            "INSERT INTO record_search (tenant_id, space_id, coll, rec, seq, terms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (tenant_id, space_id, coll, rec) DO UPDATE SET seq = excluded.seq, terms = excluded.terms{only}"
+        ))
+        .db()?
+        .execute(params![tb, sb, u.key.coll.0, rec, seq.0 as i64, terms])
+        .db()?;
+    } else {
+        let guard = if guarded { " AND seq <= ?5" } else { " AND ?5 = ?5" };
+        tx.prepare_cached(&format!(
+            "DELETE FROM record_search WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4{guard}"
+        ))
+        .db()?
+        .execute(params![tb, sb, u.key.coll.0, rec, seq.0 as i64])
+        .db()?;
+    }
+    Ok(())
+}
+
+/// The FTS5 query for `terms`: each word's terms OR-ed (as prefixes when it says so), the words AND-ed. `None`
+/// when there is nothing to look for, or a term isn't clean.
+fn search_match(terms: &[SearchTerm]) -> Option<String> {
+    if terms.is_empty() || !terms.iter().all(SearchTerm::is_clean) {
+        return None;
+    }
+    let word = |t: &SearchTerm| {
+        let star = if t.prefix { "*" } else { "" };
+        let any: Vec<String> = t.any.iter().map(|a| format!("\"{a}\"{star}")).collect();
+        format!("({})", any.join(" OR "))
+    };
+    Some(terms.iter().map(word).collect::<Vec<_>>().join(" AND "))
+}
+
 fn upsert_bucket_row(
     conn: &Connection,
     t: TenantId,
@@ -4320,7 +4691,7 @@ fn commit_batch(
     for (d, n) in &plan.device_seqs {
         tx.prepare_cached(
             "INSERT INTO device_seqs (tenant_id, space_id, device_id, last_seq) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+             ON CONFLICT (tenant_id, space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq, restored = 0",
         )
         .db()?
         .execute(params![tb, sb, d.as_bytes(), n.0 as i64])
@@ -4350,6 +4721,9 @@ fn commit_batch(
         .execute(params![tb, sb, r.key.coll.0, r.key.rec.as_bytes(), plan.head.0 as i64, r.deleted, r.body])
         .db()?;
     }
+    for u in &batch.search {
+        write_search(&tx, t, s, u, plan.head, false)?;
+    }
     for b in &batch.buckets {
         upsert_bucket_row(&tx, t, s, b, plan.head, false)?;
     }
@@ -4363,7 +4737,11 @@ fn commit_batch(
     }
     freed += write_kv(&tx, t, s, &kv)?;
     tx.execute(
-        "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0) WHERE tenant_id = ?1 AND space_id = ?2",
+        concat!(
+            "UPDATE spaces SET seq = ?3, bytes = MAX(bytes + ?4 - ?5, 0), changed_ms = ",
+            now_ms!(),
+            " WHERE tenant_id = ?1 AND space_id = ?2"
+        ),
         params![tb, sb, plan.head.0 as i64, batch.change_bytes() as i64, freed],
     )
     .db()?;
@@ -4667,6 +5045,27 @@ impl SpaceWrite for SqliteWrite {
                 out.extend(last_device_seq(conn, t, s, d)?.map(|n| (d, n)));
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn restored(&mut self, device: DeviceId, since_ms: i64) -> Result<bool, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        self.run(move |conn| {
+            let mark: Option<bool> = conn
+                .prepare_cached(
+                    "SELECT restored <> 0 FROM device_seqs WHERE tenant_id = ?1 AND space_id = ?2 AND device_id = ?3",
+                )
+                .db()?
+                .query_row(params![t.as_bytes(), s.as_bytes(), device.as_bytes()], |r| r.get(0))
+                .optional()
+                .db()?;
+            if let Some(mark) = mark {
+                return Ok(mark);
+            }
+            let at: Option<Vec<u8>> =
+                conn.query_row("SELECT value FROM meta WHERE key = 'restored_ms'", [], |r| r.get(0)).optional().db()?;
+            Ok(restored_since(at.as_deref(), since_ms))
         })
         .await
     }

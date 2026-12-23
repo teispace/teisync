@@ -1,11 +1,11 @@
 # TLS in front of teisync (deploy/compose.prod.yml). Caddy gets and renews a certificate for TEISYNC_DOMAIN on its
 # own: the domain's DNS must point at this machine and ports 80 and 443 must be open. Both variables come from
-# deploy/.env.
-{
-	email {$ACME_EMAIL}
-}
-
+# deploy/.env. ACME_EMAIL=internal instead issues from Caddy's own CA, for a machine with no public name yet (the
+# CI rehearsal, a staging VM): only clients that trust that CA's root connect (docs/operations.md).
 {$TEISYNC_DOMAIN} {
+	# `tls <email>`: Let's Encrypt with that contact; `tls internal`: Caddy's own CA.
+	tls {$ACME_EMAIL}
+
 	# The admin API stays off the internet. The app's backend calls it directly: http://127.0.0.1:8080 from the
 	# host, or http://teisync:8080 from a container on this compose network.
 	@admin path /v1/admin /v1/admin/*
@@ -22,8 +22,8 @@
 	}
 }
 
-# The app's backend on the same machine (Teiride's API, say), with its own certificate. Uncomment, set the domain,
-# and add `extra_hosts: ["host.docker.internal:host-gateway"]` to the caddy service when the backend runs on the
+# The app's backend on the same machine (Teiride's API, say), with its own certificate. Uncomment, set the domain
+# (and `tls {$ACME_EMAIL}` inside, as above), and add `extra_hosts: ["host.docker.internal:host-gateway"]` to the caddy service when the backend runs on the
 # host rather than in this compose project.
 # api.example.com {
 # 	reverse_proxy host.docker.internal:3000

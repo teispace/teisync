@@ -4143,6 +4143,7 @@ dependencies = [
  "postcard",
  "prost",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4214,6 +4215,7 @@ name = "teisync-sim"
 version = "0.1.0"
 dependencies = [
  "postcard",
+ "rusqlite",
  "teisync-client",
  "teisync-crypto",
  "teisync-foundation",

@@ -3,6 +3,9 @@
 //! admin API named `subject_is_account` accounts the way tokens do (see `repair.rs`), then exits.
 //! `teisync-server destroy-field-keys [config.toml]`: destroys again every field key the database marks destroyed, for
 //! when the key service (`[field_keys]`) was restored from a copy, then exits.
+//! `teisync-server new-epoch [config.toml]`: gives a database restored from a backup or to a point in time a new
+//! `backend_epoch` and marks its device sequences, so devices read their spaces again and push again what it lost
+//! (design §6.5), then exits. Run it after every restore, with every node stopped.
 //! `teisync-server openapi`: writes the OpenAPI description of the HTTP API (`docs/openapi.json`) to standard output.
 
 mod admin;
@@ -77,6 +80,9 @@ async fn main() -> ExitCode {
     } else if args.first().is_some_and(|a| a == "destroy-field-keys") {
         args.remove(0);
         Mode::DestroyFieldKeys
+    } else if args.first().is_some_and(|a| a == "new-epoch") {
+        args.remove(0);
+        Mode::NewEpoch
     } else {
         Mode::Serve
     };
@@ -173,6 +179,7 @@ enum Mode {
     Serve,
     RepairMembers { dry_run: bool },
     DestroyFieldKeys,
+    NewEpoch,
 }
 
 async fn start(config: Config, mode: Mode) -> Result<(), BoxError> {
@@ -210,6 +217,9 @@ async fn with_bus<S: SyncStore>(
     mode: Mode,
 ) -> Result<(), BoxError> {
     store.migrate().await?;
+    if let Mode::NewEpoch = mode {
+        return new_epoch(&store).await;
+    }
     if let Some(url) = config.bus.url.clone() {
         let options = ValkeyOptions { capacity: config.bus.capacity, ..ValkeyOptions::default() };
         let bus = ValkeyBus::connect_with(&url, options).await?;
@@ -240,7 +250,20 @@ async fn run<S: SyncStore, B: Bus>(
         }
         Mode::RepairMembers { dry_run } => repair_members(config, schema, store, bus, dry_run).await,
         Mode::DestroyFieldKeys => destroy_field_keys(&config, schema, store).await,
+        Mode::NewEpoch => new_epoch(&store).await,
     }
+}
+
+/// `new-epoch`: prints `{"backend_epoch": "<hex>"}`. Each run makes another one; devices only need it to differ from
+/// the one before the restore.
+async fn new_epoch<S: SyncStore>(store: &S) -> Result<(), BoxError> {
+    use std::io::Write;
+    let now = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
+    let epoch = store.new_epoch(now).await?;
+    let hex = api_keys::hex(&epoch.0);
+    info!(backend_epoch = %hex, "the database has a new epoch: devices read their spaces again and push what it lost");
+    writeln!(std::io::stdout(), "{}", serde_json::json!({ "backend_epoch": hex }))?;
+    Ok(())
 }
 
 /// Counts the configured tenants by residency label for the metrics, and logs the server's region.
@@ -368,6 +391,26 @@ async fn build_rules<S: SyncStore>(server: &Server<S>) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Builds the search index of collections whose searchable fields changed since the last start (design §14.2 B6),
+/// in the background, and logs what it did: a big collection takes a while, commits index their own writes
+/// meanwhile, and a node must not wait to serve. A build cut short runs again at the next start.
+fn build_search<S: SyncStore>(server: Arc<Server<S>>) {
+    tokio::spawn(async move {
+        match server.build_search().await {
+            Ok(built) => {
+                if built.collections > 0 || built.dropped > 0 {
+                    let (collections, rows, dropped) = (built.collections, built.rows, built.dropped);
+                    info!(collections, rows, dropped, "search index built");
+                }
+                if built.skipped > 0 {
+                    warn!(records = built.skipped, "search: stored records that don't decode were left out");
+                }
+            }
+            Err(e) => warn!(error = %e, "search index build failed; it runs again at the next start"),
+        }
+    });
+}
+
 async fn serve<S: SyncStore, B: Bus>(
     config: Config,
     schema: Option<Arc<Schema>>,
@@ -402,6 +445,8 @@ async fn serve<S: SyncStore, B: Bus>(
     }
     // Sync rules added since the last start get their buckets from the records already stored (design §6.3).
     build_rules(&server).await?;
+    // So do collections whose `fts` fields changed: their search index (design §14.2 B6), in the background.
+    build_search(server.clone());
     retention::start(server.clone(), config.tenant_ids()?, clock.clone(), &config.retention);
     if config.metrics.listen.is_some() {
         storage_size::start(store.clone(), std::time::Duration::from_secs(config.metrics.storage_size_secs));

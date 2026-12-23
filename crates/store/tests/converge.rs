@@ -18,6 +18,8 @@ name     = { tag = 1, type = "text" }
 score    = { tag = 2, type = "i64", merge = "max" }
 views    = { tag = 3, type = "i64", merge = "counter" }
 tags     = { tag = 4, type = "set<text>" }
+lat      = { tag = 5, type = "f64", merge_group = "position" }
+lon      = { tag = 6, type = "f64", merge_group = "position" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -77,6 +79,53 @@ fn snapshot(s: &Store, space: SpaceId) -> Snapshot {
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows
+}
+
+/// A merge group (design §4.2): each device writes one half of the position offline, and the halves never mix.
+#[test]
+fn a_merge_group_never_mixes_two_writes() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(1_000);
+    let (task, _) = a.write(space, |w| w.create("task", [("lat", 1.0.into())])).unwrap();
+    let created = &a.pending(space, 10).unwrap()[0].ops;
+    assert!(
+        matches!(&created[..], [Op::Create { fields, .. }] if fields.len() == 2),
+        "the rest of the group joins the create, so the change stays a create: {created:?}"
+    );
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    let pos = |s: &Store| {
+        let row = s.get(space, "task", task).unwrap().unwrap();
+        (row.get("lat"), row.get("lon"))
+    };
+    // The create wrote the whole group: the half it left out is null.
+    assert_eq!(pos(&b), (Value::F64(1.0), Value::Null));
+
+    a.write(space, |w| w.set("task", task, "lat", 2.0)).unwrap();
+    b.write(space, |w| w.set("task", task, "lon", 3.0)).unwrap();
+    let sent = b.pending(space, 10).unwrap();
+    let tags: Vec<u32> = sent[0].ops.iter().filter_map(Op::tag).map(|t| t.0).collect();
+    assert_eq!(tags, vec![6, 5], "the write carries the rest of the group, as the device shows it");
+    for _ in 0..2 {
+        server.sync(&mut b, space);
+        server.sync(&mut a, space);
+    }
+    assert_eq!(pos(&a), pos(&b));
+    let mixed = (Value::F64(2.0), Value::F64(3.0));
+    assert_ne!(pos(&a), mixed, "one write's position wins whole");
+    assert!([(Value::F64(2.0), Value::Null), (Value::F64(1.0), Value::F64(3.0))].contains(&pos(&a)), "{:?}", pos(&a));
+
+    // A device that doesn't hold the record can't fill in the rest: it writes the whole group.
+    let unknown = teisync_foundation::RecordId::new_v7(5);
+    let e = a.write(space, |w| w.set("task", unknown, "lat", 1.0)).unwrap_err();
+    assert!(e.to_string().contains("lon"), "{e}");
+    a.write(space, |w| {
+        w.set("task", unknown, "lat", 1.0)?;
+        w.set("task", unknown, "lon", 2.0)
+    })
+    .unwrap();
 }
 
 #[test]

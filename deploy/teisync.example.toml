@@ -120,6 +120,8 @@ listen = "0.0.0.0:9464"
 # pull_rows = 500              # changes per pull page (and key events per key pull)
 # pull_bytes = 1048576         # bytes per pull page; a single larger change still goes, alone
 # max_push_changes = 1000      # changes per push; the rest are answered "retry" and come again
+# feed_margin_ms = 300000      # the account feed reads from this long before a device's cursor (design §6.3)
+# group_commit = true          # pushes to one space waiting for its lock together share one commit (design §4.5)
 
 [connection]
 # What one sync connection may hold in memory (design §8.4). A device that leaves its outbound queue full, or a
@@ -382,10 +384,12 @@ subject_is_account = true         # `sub` is the account id (a UUID); only when 
 
 # Sessions the server issues itself, so an app needs no auth backend: a device exchanges an ID token from any
 # issuer above once (POST /v1/auth/exchange) for a short access token and a refresh token that rotates on every use
-# (POST /v1/auth/refresh; POST /v1/auth/logout ends it). Needed when an issuer's ID tokens are short-lived and the
-# device can't renew them (Sign in with Apple's last about ten minutes).
+# (POST /v1/auth/refresh; POST /v1/auth/logout ends it; POST /v1/auth/logout-all ends every sign-in of the account).
+# Needed when an issuer's ID tokens are short-lived and the device can't renew them (Sign in with Apple's last about
+# ten minutes).
 # [sessions]
 # issuer = "https://sync.example.com"   # must differ from every tenant's issuer
 # key = "base64 of a 32-byte random seed"  # better: TEISYNC_SESSION_KEY; `openssl rand -base64 32`
 # access_ttl_secs = 900
 # refresh_ttl_secs = 5184000
+# max_family_secs = 15552000            # a sign-in's whole life however often refreshed (180 days); 0: no end

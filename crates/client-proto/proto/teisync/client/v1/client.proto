@@ -330,6 +330,9 @@ enum Method {
   // SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
   // Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
   METHOD_SEARCH = 350;
+  // WakeSpaceRequest -> WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
+  // connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
+  METHOD_WAKE_SPACE = 400;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -756,6 +759,11 @@ message SubscribeRequest {
   string stream = 1;
   // Its parameters.
   map<string, teisync.sync.v1.ValueMsg> params = 2;
+  // Pages the stream (design §6.4, queries): at most this many records a page (1 to 1000). With limit 0 and no
+  // cursor the stream isn't paged; with a cursor and limit 0, the server's default page (50).
+  uint32 limit = 3;
+  // The page after the first: the next_cursor of the page before (empty: the first page).
+  bytes cursor = 4;
 }
 
 // The subscription.
@@ -812,6 +820,9 @@ message Window {
   optional string error = 7;
   // The records, in order, as visible on this device (records not on the device are skipped).
   repeated Row rows = 8;
+  // A paged stream's next page: pass it as SubscribeRequest.cursor with the same stream, params and limit. Empty: no
+  // more pages, or a stream that isn't paged.
+  bytes next_cursor = 9;
 }
 
 // How a file is stored.
@@ -1028,6 +1039,8 @@ message DeriveIdRequest {
     PersonalSpaceOf personal_space = 2;
     // The one record for a key in a collection of a space.
     RecordOf record = 3;
+    // The one space of a kind two accounts share (a direct-message thread, a shared ride).
+    DirectSpaceOf direct_space = 4;
   }
 
   // The account for `subject` at `issuer` in `tenant`.
@@ -1046,6 +1059,18 @@ message DeriveIdRequest {
     bytes tenant = 1;
     // The account (16 bytes).
     bytes account = 2;
+  }
+
+  // The space of `kind` that accounts `a` and `b` share in `tenant` (the order of `a` and `b` doesn't matter).
+  message DirectSpaceOf {
+    // The tenant (16 bytes).
+    bytes tenant = 1;
+    // The app's space kind.
+    string kind = 2;
+    // One account (16 bytes).
+    bytes a = 3;
+    // The other account (16 bytes).
+    bytes b = 4;
   }
 
   // The record for `key` in `collection` of `space`.
@@ -2038,6 +2063,15 @@ message DismissLeftSpacesRequest {
 
 // The spaces are off the list.
 message DismissLeftSpacesReply {}
+
+// Opens a space that sleeps: archived spaces aren't pulled until they move, so call this when the person opens one.
+message WakeSpaceRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// The space is pulled now, or once connected.
+message WakeSpaceReply {}
 
 // Changes from the server this device couldn't open (a missing key, a bad signature).
 message QuarantinedRequest {}

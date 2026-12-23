@@ -2,7 +2,9 @@
 //!
 //! Each check makes its own tenant and spaces with random ids, so the checks can share one database and run
 //! again on a database that already holds data. Call [`run_all`] from a backend's tests,
-//! [`backend_epoch_is_stable`] with two stores opened on the same database, and, on a backend whose transactions
+//! [`backend_epoch_is_stable`] with two stores opened on the same database, then [`restore_marks_device_seqs`] in
+//! the same test (it changes the database's epoch, so nothing else may read it meanwhile), and, on a backend whose
+//! transactions
 //! can deadlock, [`deadlock_loser_runs_again`] with a [`LockHolder`] on its own connection.
 //!
 //! These are test functions: they panic on a failed check.
@@ -26,9 +28,9 @@ use crate::{
     CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind, KnownOutcome,
     KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent, NewOutboxEvent,
     NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert,
-    RecoveryPut, Rejection, ScheduledNotify, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor,
-    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey,
-    SupportChange, SupportRequest, SupportState, SyncStore,
+    RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation, ShareLink,
+    ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -103,8 +105,10 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     kv_reindex_indexes_older_changes(&*store).await;
     prune_raises_the_floor(&*store).await;
     membership(&*store).await;
+    account_feed_lists_what_changed(&*store).await;
     records_and_snapshot_pages(&*store).await;
     buckets_page_index_and_prune(&*store).await;
+    search_rows_match_and_follow_writes(&*store).await;
     outbox_events_commit_with_writes(&*store).await;
     outbox_device_events(&*store).await;
     outbox_lease_ack_and_fail(&*store).await;
@@ -118,6 +122,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     blobs_attach_to_spaces(&*store).await;
     blob_lifecycle(&*store).await;
     blob_retention(&*store).await;
+    blob_uploads_bind_to_their_first_uploader(&*store).await;
     devices_register_and_revoke(&*store).await;
     push_targets_per_device(&*store).await;
     notify_jobs_lease_once(store.clone()).await;
@@ -141,6 +146,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     share_links_open_once_under_races(store.clone()).await;
     sessions_rotate_and_end(&*store).await;
     sessions_grace_and_devices(&*store).await;
+    sessions_end_account(&*store).await;
     api_keys_store_list_and_end(&*store).await;
     support_requests_decide_issue_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
@@ -207,6 +213,83 @@ pub async fn space_authors_bind_once<S: SyncStore>(store: &S) {
     // Deleting the space forgets them all.
     store.space_delete(t, s, vec![]).await.unwrap();
     assert_eq!(store.space_authors(t, s, None, 10).await.unwrap(), Vec::<SpaceAuthor>::new());
+}
+
+/// The account feed lists the spaces that moved for an account since a time in the database's clock: commits,
+/// status and parent changes, key appends and membership changes (its own, in any state, or a parent's), and children
+/// that moved under a parent it belongs to; never untouched spaces or another account's.
+pub async fn account_feed_lists_what_changed<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let a = AccountId::new_random();
+    let active = Member { account: a, role: 1, state: MemberState::Active };
+    let make = async |members: Vec<Member>, parent: Option<SpaceId>| {
+        let ns = NewSpace { parent, ..new_space(SpaceMode::Readable, members) };
+        let id = ns.id;
+        store.create_space(t, ns).await.unwrap();
+        id
+    };
+    let written = make(vec![active], None).await;
+    let archived = make(vec![active], None).await;
+    let left = make(vec![active], None).await;
+    let keyed = make(vec![active], None).await;
+    let untouched = make(vec![active], None).await;
+    let attached = make(vec![active], None).await;
+    let parent = make(vec![active], None).await;
+    let quiet_child = make(vec![], Some(parent)).await;
+    let busy_child = make(vec![], Some(parent)).await;
+    let detached = make(vec![], Some(parent)).await;
+    let deleted = make(vec![active], None).await;
+    let deleted_child = make(vec![], Some(deleted)).await;
+    let regroled = make(vec![active], None).await;
+    let regroled_child = make(vec![], Some(regroled)).await;
+    let someone_else = make(vec![Member { account: AccountId::new_random(), ..active }], None).await;
+
+    let clock = store.account_spaces_since(t, a, None).await.unwrap();
+    assert_eq!(clock.changed, vec![], "no time, no list");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let cursor = store.account_spaces_since(t, a, None).await.unwrap().now_ms.unwrap();
+    assert!(cursor > clock.now_ms.unwrap());
+    assert_eq!(store.account_spaces_since(t, a, Some(cursor)).await.unwrap().changed, vec![]);
+
+    fill(store, t, written, 1, 8).await;
+    store.set_space_status(t, archived, SpaceStatus::Archived).await.unwrap();
+    let gone = Member { state: MemberState::Left, ..active };
+    commit(store, t, left, CommitBatch { members: vec![gone], ..CommitBatch::default() }).await.unwrap();
+    store.key_append(t, keyed, KeyBatch::default()).await.unwrap();
+    let attach = SpaceUpdate { parent: ParentUpdate::Attach(parent), ..SpaceUpdate::default() };
+    store.update_space(t, attached, attach).await.unwrap();
+    fill(store, t, busy_child, 1, 8).await;
+    let promoted = SpaceUpdate { members: vec![Member { role: 2, ..active }], ..SpaceUpdate::default() };
+    store.update_space(t, regroled, promoted).await.unwrap();
+    fill(store, t, someone_else, 1, 8).await;
+    let invited = make(vec![Member { state: MemberState::Invited, ..active }], None).await;
+    // Spaces it can't reach any more leave no row behind but a departure: a child that left its parent, a space
+    // deleted (and the child it had, detached from it).
+    let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };
+    store.update_space(t, detached, detach).await.unwrap();
+    store.space_delete(t, deleted, vec![]).await.unwrap();
+
+    let feed = store.account_spaces_since(t, a, Some(cursor)).await.unwrap();
+    let mut want = vec![
+        written,
+        archived,
+        left,
+        keyed,
+        attached,
+        busy_child,
+        regroled,
+        regroled_child,
+        invited,
+        detached,
+        deleted,
+        deleted_child,
+    ];
+    want.sort();
+    assert_eq!(feed.changed, want, "{untouched}, {quiet_child} and {someone_else} stay out");
+    assert!(feed.now_ms.unwrap() >= cursor);
+    assert_eq!(store.account_spaces_since(TenantId::new_random(), a, Some(cursor)).await.unwrap().changed, vec![]);
+    let later = feed.now_ms.unwrap() + 60_000;
+    assert_eq!(store.account_spaces_since(t, a, Some(later)).await.unwrap().changed, vec![]);
 }
 
 /// A space is created once, starts empty, and is invisible from other tenants.
@@ -918,6 +1001,65 @@ pub async fn blobs_attach_to_spaces<S: SyncStore>(store: &S) {
     assert_eq!(store.tenant_blob_bytes(TenantId::new_random()).await.unwrap(), 0);
     assert_eq!(store.blob_spaces(TenantId::new_random(), blob).await.unwrap(), vec![]);
     assert_eq!(store.account_blob_bytes(t, a).await.unwrap(), 105);
+}
+
+/// A file no space holds is bound to the first account that asks to upload it (#188): only that account attaches it
+/// then, another is refused in the attach's own transaction with nothing written. The binding goes once a space holds
+/// the file (who may add it is the gateway's read check from then), and when garbage collection is done with it
+/// unless a new upload moved its schedule; an erased account's bindings name the nil account until then. Tenants
+/// don't share bindings, and a file with none attaches as before.
+pub async fn blob_uploads_bind_to_their_first_uploader<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let other = new_space(SpaceMode::Private, vec![]);
+    let s2 = other.id;
+    store.create_space(t, other).await.unwrap();
+    let f = feed("uploads");
+    let (a, b) = (AccountId::new_random(), AccountId::new_random());
+    let (blob, unbound, gone, moved) = ([0x41u8; 16], [0x42u8; 16], [0x43u8; 16], [0x44u8; 16]);
+    let due = NOW_MS + 86_400_000;
+
+    // The first uploader wins; asking again keeps it.
+    assert_eq!(store.blob_claim(t, blob, a, due).await.unwrap(), Some(a));
+    assert_eq!(store.blob_claim(t, blob, b, due).await.unwrap(), Some(a), "the first uploader wins");
+    assert_eq!(store.blob_claim(t, blob, a, due).await.unwrap(), Some(a));
+    let t2 = TenantId::new_random();
+    assert_eq!(store.blob_claim(t2, blob, b, due).await.unwrap(), Some(b), "another tenant's file of the same id");
+
+    // Another account doesn't attach it, and nothing is written; the uploader does.
+    let e = store.blob_attach(t, s2, blob, 10, b, NOW_MS, None, vec![ev(&f, None, 1)]).await.unwrap_err();
+    assert!(matches!(e, StoreError::BlobTaken), "{e:?}");
+    assert_eq!(e.kind(), ErrorKind::Forbidden);
+    assert_eq!(store.blob_holders(t, blob).await.unwrap(), vec![]);
+    assert_eq!(payloads(&pending(store, &f).await), Vec::<u8>::new());
+    assert!(store.blob_attach(t, s, blob, 10, a, NOW_MS, None, vec![ev(&f, None, 2)]).await.unwrap());
+    // Held now: the binding is gone, a claim names no account, and another account attaches it (the gateway checks
+    // that it reads the file first).
+    assert_eq!(store.blob_claim(t, blob, b, due).await.unwrap(), None);
+    assert!(store.blob_attach(t, s2, blob, 10, b, NOW_MS, None, vec![ev(&f, None, 3)]).await.unwrap());
+    assert_eq!(payloads(&pending(store, &f).await), vec![2, 3]);
+    // In the other tenant the binding stands.
+    assert_eq!(store.blob_claim(t2, blob, a, due).await.unwrap(), Some(b));
+
+    // A file never bound (uploaded before bindings) attaches as before, for whoever commits it.
+    assert!(store.blob_attach(t, s2, unbound, 5, b, NOW_MS, None, vec![]).await.unwrap());
+    assert_eq!(store.blob_claim(t, unbound, a, due).await.unwrap(), None);
+
+    // Garbage collection done with a file forgets its binding, unless a new upload moved the schedule past the lease.
+    assert_eq!(store.blob_claim(t, gone, a, due).await.unwrap(), Some(a));
+    assert_eq!(store.blob_claim(t, moved, a, due).await.unwrap(), Some(a));
+    assert_eq!(store.blob_claim(t, moved, a, due + 1_000).await.unwrap(), Some(a));
+    store.blob_gc_done(t, gone, due).await.unwrap();
+    store.blob_gc_done(t, moved, due).await.unwrap();
+    assert_eq!(store.blob_claim(t, gone, b, due).await.unwrap(), Some(b), "collected: the next upload binds it");
+    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(a), "still uploading: the binding stays");
+
+    // Erasing an account leaves its uploads bound to no account: nobody takes their bytes before collection.
+    store.account_erase(t, a, format!("uploads-{a}"), true, vec![]).await.unwrap();
+    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(AccountId::nil()));
+    let e = store.blob_attach(t, s2, moved, 10, b, NOW_MS, None, vec![]).await.unwrap_err();
+    assert!(matches!(e, StoreError::BlobTaken), "{e:?}");
+    store.blob_gc_done(t, moved, due + 1_000).await.unwrap();
+    assert_eq!(store.blob_claim(t, moved, b, due).await.unwrap(), Some(b), "collected: the next upload binds it");
 }
 
 /// Files are released, collected after their grace period, counted per account, and report events only when
@@ -1839,7 +1981,7 @@ pub async fn sessions_rotate_and_end<S: SyncStore>(store: &S) {
         expires_at_ms: later,
     };
     store.session_create(t, s(1, 1, Some(d)), now).await.unwrap();
-    let rotated = SessionRotation::Rotated { account: a, device: Some(d) };
+    let rotated = SessionRotation::Rotated { account: a, device: Some(d), family: [1; 16] };
     assert_eq!(store.session_rotate(t, [1; 32], [2; 32], later, now, 0).await.unwrap(), rotated);
     assert_eq!(store.session_rotate(t, [2; 32], [3; 32], later, now, 0).await.unwrap(), rotated, "the new one works");
     assert_eq!(
@@ -1858,7 +2000,7 @@ pub async fn sessions_rotate_and_end<S: SyncStore>(store: &S) {
     assert!(store.session_revoke(t, [10; 32]).await.unwrap());
     assert!(!store.session_revoke(t, [10; 32]).await.unwrap());
     assert_eq!(store.session_rotate(t, [10; 32], [11; 32], later, now, 0).await.unwrap(), SessionRotation::Unknown);
-    let plain = SessionRotation::Rotated { account: a, device: None };
+    let plain = SessionRotation::Rotated { account: a, device: None, family: [3; 16] };
     assert_eq!(store.session_rotate(t, [20; 32], [21; 32], later, now, 0).await.unwrap(), plain);
 
     // Expired: unknown, and gone after the next sign-in sweeps them.
@@ -1881,26 +2023,29 @@ pub async fn sessions_grace_and_devices<S: SyncStore>(store: &S) {
         expires_at_ms: now + ttl,
     };
     let rotate = |old: u8, next: u8, at: u64| store.session_rotate(t, [old; 32], [next; 32], at + ttl, at, grace);
-    let rotated = SessionRotation::Rotated { account: a, device: Some(d) };
-    let repeated = SessionRotation::Repeated { account: a, device: Some(d), expires_at_ms: now + ttl };
+    let rotated = |family: u8| SessionRotation::Rotated { account: a, device: Some(d), family: [family; 16] };
+    let repeated = SessionRotation::Repeated { account: a, device: Some(d), family: [1; 16], expires_at_ms: now + ttl };
 
     store.session_create(t, s(1, 1, Some(d)), now).await.unwrap();
-    assert_eq!(rotate(1, 2, now).await.unwrap(), rotated);
+    assert_eq!(rotate(1, 2, now).await.unwrap(), rotated(1));
     assert_eq!(rotate(1, 2, now + 10_000).await.unwrap(), repeated, "a retry gets the same successor");
     assert_eq!(rotate(1, 2, now + 20_000).await.unwrap(), repeated, "and again");
-    assert_eq!(rotate(2, 3, now + 25_000).await.unwrap(), rotated, "the successor still works");
+    assert_eq!(rotate(2, 3, now + 25_000).await.unwrap(), rotated(1), "the successor still works");
     assert_eq!(rotate(1, 2, now + 26_000).await.unwrap(), SessionRotation::Reused, "its successor was used");
     assert_eq!(rotate(3, 4, now + 27_000).await.unwrap(), SessionRotation::Unknown, "the family ended");
 
     // Past the grace window, reuse ends the family.
     store.session_create(t, s(10, 2, Some(d)), now).await.unwrap();
-    assert_eq!(rotate(10, 11, now).await.unwrap(), rotated);
+    assert_eq!(rotate(10, 11, now).await.unwrap(), rotated(2));
     assert_eq!(rotate(10, 11, now + grace + 1).await.unwrap(), SessionRotation::Reused);
     assert_eq!(rotate(11, 12, now + grace + 2).await.unwrap(), SessionRotation::Unknown);
 
     // Another successor than the one stored is no retry.
     store.session_create(t, s(20, 3, None), now).await.unwrap();
-    assert_eq!(rotate(20, 21, now).await.unwrap(), SessionRotation::Rotated { account: a, device: None });
+    assert_eq!(
+        rotate(20, 21, now).await.unwrap(),
+        SessionRotation::Rotated { account: a, device: None, family: [3; 16] }
+    );
     assert_eq!(rotate(20, 22, now + 1).await.unwrap(), SessionRotation::Reused);
     assert_eq!(rotate(21, 23, now + 2).await.unwrap(), SessionRotation::Unknown);
 
@@ -1909,7 +2054,7 @@ pub async fn sessions_grace_and_devices<S: SyncStore>(store: &S) {
     for (hash, family, device) in [(30, 4, Some(d)), (31, 5, Some(d)), (40, 6, Some(other)), (50, 7, None)] {
         store.session_create(t, s(hash, family, device), now).await.unwrap();
     }
-    assert_eq!(rotate(30, 32, now).await.unwrap(), rotated);
+    assert_eq!(rotate(30, 32, now).await.unwrap(), rotated(4));
     assert_eq!(store.session_end_device(TenantId::new_random(), a, d).await.unwrap(), 0, "per tenant");
     assert_eq!(store.session_end_device(t, AccountId::new_random(), d).await.unwrap(), 0, "per account");
     assert_eq!(store.session_end_device(t, a, d).await.unwrap(), 3);
@@ -1918,6 +2063,37 @@ pub async fn sessions_grace_and_devices<S: SyncStore>(store: &S) {
     assert_eq!(rotate(31, 34, now + 1).await.unwrap(), SessionRotation::Unknown);
     assert!(matches!(rotate(40, 41, now + 1).await.unwrap(), SessionRotation::Rotated { .. }));
     assert!(matches!(rotate(50, 51, now + 1).await.unwrap(), SessionRotation::Rotated { .. }));
+}
+
+/// Ending an account's sessions (#188): all of them (sign out everywhere), or only those issued to no device (one of
+/// its devices was removed); never another account's or tenant's.
+pub async fn sessions_end_account<S: SyncStore>(store: &S) {
+    let (t, a, b, d) =
+        (TenantId::new_random(), AccountId::new_random(), AccountId::new_random(), DeviceId::new_random());
+    let now = NOW_MS.unsigned_abs();
+    let later = now + 3_600_000;
+    let s = |hash: u8, account: AccountId, device: Option<DeviceId>| NewSession {
+        hash: [hash; 32],
+        family: [hash; 16],
+        account,
+        device,
+        expires_at_ms: later,
+    };
+    for (hash, account, device) in [(1, a, Some(d)), (2, a, None), (3, a, None), (4, b, None)] {
+        store.session_create(t, s(hash, account, device), now).await.unwrap();
+    }
+    let rotate = |old: u8| store.session_rotate(t, [old; 32], [old + 100; 32], later, now, 0);
+    assert!(matches!(rotate(2).await.unwrap(), SessionRotation::Rotated { .. }), "a used token goes too");
+    assert_eq!(store.session_end_account(TenantId::new_random(), a, false).await.unwrap(), 0, "per tenant");
+    assert_eq!(store.session_end_account(t, a, true).await.unwrap(), 3, "the two unbound families: 2, 102 and 3");
+    assert_eq!(rotate(102).await.unwrap(), SessionRotation::Unknown);
+    assert_eq!(rotate(3).await.unwrap(), SessionRotation::Unknown);
+    assert!(matches!(rotate(1).await.unwrap(), SessionRotation::Rotated { .. }), "the bound one stays");
+    assert!(matches!(rotate(4).await.unwrap(), SessionRotation::Rotated { .. }), "another account's stays");
+    assert_eq!(store.session_end_account(t, a, false).await.unwrap(), 2, "everything: 1 and its successor 101");
+    assert_eq!(rotate(101).await.unwrap(), SessionRotation::Unknown);
+    assert_eq!(store.session_end_account(t, a, false).await.unwrap(), 0);
+    assert!(matches!(rotate(104).await.unwrap(), SessionRotation::Rotated { .. }), "b signs in still");
 }
 
 /// Account cards sit next to the pinned identity and find their account by identity.
@@ -2093,6 +2269,94 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     assert_eq!(p3.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[4..]);
     assert_eq!(p3.next, None);
     assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, 10).await.unwrap().records, vec![]);
+}
+
+/// Search rows (design §14.2 B6): written with a commit and taken out by one, matched when every word has any of
+/// its terms (as prefixes when it says so), in record id order, limited, kept apart by tenant, space and collection; a build
+/// writes only over rows no later than its own; marks per collection; forgetting a collection drops its rows; and a
+/// deleted space takes its rows with it.
+pub async fn search_rows_match_and_follow_writes<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    // Marks and forgetting are per collection across tenants: one of its own.
+    let coll = CollectionId(u32::from_le_bytes(t.as_bytes()[..4].try_into().unwrap()) | 1);
+    let mut recs: Vec<RecordId> = (0..5).map(|i| RecordId::new_v7(NOW_MS as u64 + i)).collect();
+    recs.sort_unstable();
+    let key = |i: usize| RecordKey { coll, rec: recs[i] };
+    let row = |i: usize, terms: Option<&str>| SearchUpsert { key: key(i), terms: terms.map(str::to_owned) };
+    let word = |any: &[&str], prefix: bool| SearchTerm { any: any.iter().map(|a| (*a).to_owned()).collect(), prefix };
+    let found = |ids: Vec<RecordId>| {
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "in record id order: {ids:?}");
+        ids
+    };
+    let d = DeviceId::new_random();
+    let batch = CommitBatch {
+        search: vec![
+            row(0, Some("wrtrip klktrip wrkathmandu klktmdu")),
+            row(1, Some("wru0915u093e kdktmdu wrvalley")),
+            row(2, Some("wrpokhara klpukr")),
+            row(3, Some("wrkathmandu wrkathmandu wrkathmandu klktmdu")),
+        ],
+        ..accepts(&[change(d, 1, vec![1])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+
+    let kathmandu = [word(&["wrkathmandu", "kdktmdu"], false)];
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[0], recs[1], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrkath"], true)], 10).await.unwrap()), [recs[0], recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrkath"], false)], 10).await.unwrap()), []);
+    let both = [word(&["wrkathmandu"], false), word(&["wrtr", "kdtr"], true)];
+    assert_eq!(found(store.search(t, s, coll, &both, 10).await.unwrap()), [recs[0]], "every word");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 1).await.unwrap(), [recs[0]], "the limit, the first by id");
+    // Nothing for no word, or a term that isn't ASCII letters and digits (never put in a query).
+    assert_eq!(store.search(t, s, coll, &[], 10).await.unwrap(), Vec::<RecordId>::new());
+    for bad in ["wr kathmandu", "wr\"", "wrkath*", "wrकाठ", ""] {
+        assert_eq!(store.search(t, s, coll, &[word(&[bad], false)], 10).await.unwrap(), [], "{bad:?}");
+    }
+    // Apart by collection, space and tenant.
+    assert_eq!(store.search(t, s, CollectionId(coll.0 ^ 2), &kathmandu, 10).await.unwrap(), []);
+    let (t2, s2) = fresh(store).await;
+    assert_eq!(store.search(t, s2, coll, &kathmandu, 10).await.unwrap(), []);
+    assert_eq!(store.search(t2, s, coll, &kathmandu, 10).await.unwrap(), []);
+
+    // Commit 2 (head 2): record 0 is deleted, record 1 written over.
+    let batch =
+        CommitBatch { search: vec![row(0, None), row(1, Some("wrother"))], ..accepts(&[change(d, 2, vec![2])]) };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[3]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrother"], false)], 10).await.unwrap()), [recs[1]]);
+
+    // A build writes at the record's seq: over rows no later (3 at seq 1, a new 4), never over a later one (1).
+    let rows =
+        [(row(1, Some("wrkathmandu")), Seq(1)), (row(3, None), Seq(1)), (row(4, Some("wrkathmandu klktmdu")), Seq(2))];
+    store.search_index(t, s, &rows).await.unwrap();
+    assert_eq!(found(store.search(t, s, coll, &kathmandu, 10).await.unwrap()), [recs[4]]);
+    assert_eq!(found(store.search(t, s, coll, &[word(&["wrother"], false)], 10).await.unwrap()), [recs[1]]);
+    // A space that is gone takes no rows.
+    store.search_index(t2, s, &[(row(2, Some("wrghost")), Seq(1))]).await.unwrap();
+    assert_eq!(store.search(t2, s, coll, &[word(&["wrghost"], false)], 10).await.unwrap(), []);
+
+    // Marks per collection; forgetting one drops its rows and its mark.
+    let (spec, newer) = (*ChangeId::new_random().as_bytes(), *ChangeId::new_random().as_bytes());
+    store.search_mark(coll, spec, NOW_MS).await.unwrap();
+    assert!(store.search_built().await.unwrap().contains(&(coll, spec)));
+    store.search_mark(coll, newer, NOW_MS).await.unwrap();
+    let built = store.search_built().await.unwrap();
+    assert!(built.contains(&(coll, newer)) && !built.contains(&(coll, spec)));
+    let other = CollectionId(coll.0 ^ 2);
+    let batch = CommitBatch {
+        search: vec![SearchUpsert { key: RecordKey { coll: other, rec: recs[0] }, terms: Some("wrkathmandu".into()) }],
+        ..accepts(&[change(d, 3, vec![3])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(store.search_forget(coll).await.unwrap(), 3, "rows 1, 2 and 4");
+    assert_eq!(store.search(t, s, coll, &kathmandu, 10).await.unwrap(), []);
+    assert!(!store.search_built().await.unwrap().iter().any(|(c, _)| *c == coll));
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap().len(), 1, "other collections stay");
+
+    // A deleted space takes its rows.
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.search(t, s, other, &kathmandu, 10).await.unwrap(), []);
+    store.search_forget(other).await.unwrap();
 }
 
 /// Bucket rows are written with a commit, read in `(seq, record)` order from any position, filtered to what's in,
@@ -2852,6 +3116,58 @@ pub async fn backend_epoch_is_stable<S: SyncStore>(first: &S, reopened: &S) {
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
     reopened.migrate().await.unwrap();
     assert_eq!(reopened.backend_epoch().await.unwrap(), e);
+}
+
+/// A restore (design §6.5): [`SyncStore::new_epoch`] gives the database a new epoch and marks every stored device
+/// sequence; a marked device's first entry skips ahead of the gap when the batch names it (never back, and never
+/// without it), and its commit clears the mark. A device with no sequence in a restored database may skip too.
+/// Changes the epoch of the whole database: run it where nothing else reads the epoch meanwhile.
+pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let (a, b, kept) = (DeviceId::new_random(), DeviceId::new_random(), DeviceId::new_random());
+    let before: Vec<_> = [change(a, 1, vec![1]), change(a, 2, vec![2]), change(kept, 1, vec![3])].into();
+    commit(store, t, s, accepts(&before)).await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(!w.restored(a, NOW_MS).await.unwrap(), "no restore since its last commit");
+    drop(w);
+
+    let old = store.backend_epoch().await.unwrap();
+    let epoch = store.new_epoch(NOW_MS).await.unwrap();
+    assert_ne!(epoch, old);
+    assert_ne!(epoch.0, [0; 16]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(w.restored(a, NOW_MS).await.unwrap());
+    assert!(w.restored(b, NOW_MS).await.unwrap(), "no sequence in a database restored since");
+    assert!(!w.restored(b, NOW_MS + 1).await.unwrap(), "not after its grace");
+    assert_eq!(w.device_seqs(&[a]).await.unwrap(), vec![(a, DeviceSeq(2))], "the sequence itself stays");
+    drop(w);
+
+    // Not named: a gap is refused as ever. A seq at or below the stored one never goes, named or not.
+    let gap = change(a, 6, vec![6]);
+    let e = commit(store, t, s, accepts(std::slice::from_ref(&gap))).await.unwrap_err();
+    assert!(matches!(e, StoreError::DeviceSeqGap { expected: DeviceSeq(3), .. }), "{e:?}");
+    let back = CommitBatch { restored: vec![a], ..accepts(&[change(a, 2, vec![])]) };
+    assert!(matches!(commit(store, t, s, back).await.unwrap_err(), StoreError::DeviceSeqGap { .. }));
+    // Named: the first entry skips ahead, the next follows on, and the mark is gone.
+    let next = change(a, 7, vec![7]);
+    let out = commit(store, t, s, CommitBatch { restored: vec![a], ..accepts(&[gap, next]) }).await.unwrap();
+    assert_eq!(out.seqs, vec![Some(Seq(4)), Some(Seq(5))]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(w.device_seqs(&[a]).await.unwrap(), vec![(a, DeviceSeq(7))]);
+    assert!(!w.restored(a, NOW_MS).await.unwrap(), "its commit cleared the mark");
+    assert!(w.restored(kept, NOW_MS).await.unwrap(), "the others keep theirs");
+    drop(w);
+    let e = commit(store, t, s, accepts(&[change(a, 9, vec![])])).await.unwrap_err();
+    assert!(matches!(e, StoreError::DeviceSeqGap { expected: DeviceSeq(8), .. }), "{e:?}");
+    // A device the restore found nothing of starts where it goes on.
+    let out = commit(store, t, s, CommitBatch { restored: vec![b], ..accepts(&[change(b, 4, vec![])]) }).await;
+    assert_eq!(out.unwrap().seqs, vec![Some(Seq(6))]);
+
+    // `migrate` on a database whose epoch row was deleted after a restore marks it too; here it finds the epoch
+    // and changes nothing.
+    store.migrate().await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert!(!w.restored(a, NOW_MS).await.unwrap());
 }
 
 /// Spaces and members list in id order, a page at a time, per tenant.

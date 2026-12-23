@@ -849,6 +849,72 @@
         ]
       }
     },
+    "/v1/auth/logout-all": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Signs an account out everywhere.",
+        "description": "`POST /v1/auth/logout-all`, with the person's own sign-in (an ID token or a session's access token) as\n`Authorization`: ends every server sign-in of the account on every device, the caller's included, and closes the\naccount's open connections (204; #188). Its devices sign in with their issuer again; access tokens already issued\nlapse within the access TTL. An API key or support access can't (403).",
+        "operationId": "logoutAllSessions",
+        "responses": {
+          "204": {
+            "description": "Every sign-in of the account ended"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "description": "Sign-in required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not the person's own sign-in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Over the HTTP rate limit",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
     "/v1/ephemeral": {
       "post": {
         "tags": [
@@ -965,7 +1031,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "No write access to the space, or a read-only credential uploading",
+            "description": "No write access to the space, a read-only credential uploading, a file this account doesn't read, or (upload) another account's upload of a file no space holds yet",
             "content": {
               "application/json": {
                 "schema": {
@@ -1080,7 +1146,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "No write access to the space",
+            "description": "No write access to the space, a file this account doesn't read, or another account's upload of a file no space holds yet",
             "content": {
               "application/json": {
                 "schema": {
@@ -3683,6 +3749,132 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not allowed to read the space, or it syncs by rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space or collection, or the server has no schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space or a private collection: its records are sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "description": "A stored record is damaged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
+    "/v1/spaces/{space}/search/{collection}": {
+      "get": {
+        "tags": [
+          "spaces"
+        ],
+        "summary": "Searches a space's records.",
+        "description": "`GET /v1/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its\n`fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), the last word\nas a prefix unless `q` ends with a space; best first. The caller must be allowed to read the space, and finds\nonly the records it may read. Never a private space: its records are sealed, and its members' devices search them\non their own. 400 for a collection the server searches nothing of. Read-only credentials and support access may\nsearch.",
+        "operationId": "searchRecords",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "collection",
+            "in": "path",
+            "description": "The collection's name in the server's schema, or its id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "What to search for: records holding every word (the last one as a prefix unless `q` ends with a space).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most hits: 20 by default, at most 1000.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The hits, best first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A collection the server searches nothing of, or a bad query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -6532,6 +6724,77 @@
         ]
       }
     },
+    "/v1/admin/accounts/{account}/sessions": {
+      "delete": {
+        "tags": [
+          "admin-accounts"
+        ],
+        "summary": "Signs an account out everywhere.",
+        "description": "`DELETE /v1/admin/accounts/{subject}/sessions?issuer=…&tenant=…`: ends every server session of the account, on\nevery device (the user asked to sign out everywhere, or the backend suspects a stolen sign-in), and closes the\naccount's open connections. Its devices sign in with their issuer again; access tokens already issued lapse within the access TTL. Answers `{\"ended\": n}`, the\nrefresh tokens deleted (0 when there were none).",
+        "operationId": "endAccountSessions",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "The subject (`sub`) the account signs in with",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant; without it, every tenant that trusts `issuer` (a tenant's admin token: its own).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer the subject is from; needed without `tenant`, or when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The account's sessions ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionsEnded"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
     "/v1/admin/accounts/{account}/quota": {
       "get": {
         "tags": [
@@ -8398,6 +8661,159 @@
         ]
       }
     },
+    "/v1/admin/spaces/{space}/search/{collection}": {
+      "get": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Searches a space's records.",
+        "description": "`GET /v1/admin/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its\n`fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), best first, as\nthe backend or (with `subject`) on behalf of an account, which then finds only what its access rules let through.\nNever a private space. Every search answered goes to the audit log (`records.search`), without its text.",
+        "operationId": "adminSearchRecords",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "collection",
+            "in": "path",
+            "description": "The collection's name in the server's schema, or its id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant the space is in (UUID).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "What to search for: records holding every word (the last one as a prefix unless `q` ends with a space).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most hits (20 by default, at most 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "subject",
+            "in": "query",
+            "description": "Search on behalf of the account that signs in with this subject.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issuer",
+            "in": "query",
+            "description": "The issuer that subject is from; needed only when the tenant trusts several.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The hits, best first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSearchPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A collection the server searches nothing of, or a bad query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The account may not read the space, or the space syncs by rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space or collection, or the server has no schema",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A private space (sealed), or a `privacy = \"private\"` collection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "500": {
+            "description": "A stored record is damaged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
     "/v1/admin/spaces/{space}/shares": {
       "get": {
         "tags": [
@@ -9686,6 +10102,53 @@
               "$ref": "#/components/schemas/AdminRecord"
             },
             "description": "The records, in record id order."
+          }
+        }
+      },
+      "AdminSearchHit": {
+        "type": "object",
+        "description": "One record a search found.",
+        "required": [
+          "score",
+          "record"
+        ],
+        "properties": {
+          "score": {
+            "type": "number",
+            "format": "double",
+            "description": "How well it matches, from the record's own terms (higher is better; comparable within one search)."
+          },
+          "record": {
+            "$ref": "#/components/schemas/AdminRecord",
+            "description": "The record."
+          }
+        }
+      },
+      "AdminSearchPage": {
+        "type": "object",
+        "description": "What a search found (`teisync_server_core::SearchPage::json`).",
+        "required": [
+          "collection",
+          "as_of",
+          "hits"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "description": "The collection's name in the server's schema (its id, as text, when the schema doesn't name it)."
+          },
+          "as_of": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The space's head when it was searched: a record may be newer (its `seq` says so).",
+            "minimum": 0
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdminSearchHit"
+            },
+            "description": "The hits, best first."
           }
         }
       },
@@ -13687,6 +14150,53 @@
         "format": "binary",
         "description": "A share link's sealed body: bytes only its holders open."
       },
+      "SearchHit": {
+        "type": "object",
+        "description": "One record a search found.",
+        "required": [
+          "score",
+          "record"
+        ],
+        "properties": {
+          "score": {
+            "type": "number",
+            "format": "double",
+            "description": "How well it matches, from the record's own terms (higher is better; comparable within one search)."
+          },
+          "record": {
+            "$ref": "#/components/schemas/Record",
+            "description": "The record."
+          }
+        }
+      },
+      "SearchPage": {
+        "type": "object",
+        "description": "What a search found, as `teisync_server_core::SearchPage::json` writes it.",
+        "required": [
+          "collection",
+          "as_of",
+          "hits"
+        ],
+        "properties": {
+          "collection": {
+            "type": "string",
+            "description": "The collection's name (its id when the schema doesn't name it)."
+          },
+          "as_of": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The space's log position it was searched at.",
+            "minimum": 0
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchHit"
+            },
+            "description": "The hits, best first."
+          }
+        }
+      },
       "SeriesAppend": {
         "type": "object",
         "required": [
@@ -13951,6 +14461,21 @@
             "type": "integer",
             "format": "int64",
             "description": "Seconds until the refresh token expires.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionsEnded": {
+        "type": "object",
+        "description": "What `DELETE /v1/admin/accounts/{account}/sessions` answers.",
+        "required": [
+          "ended"
+        ],
+        "properties": {
+          "ended": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The refresh tokens deleted.",
             "minimum": 0
           }
         }

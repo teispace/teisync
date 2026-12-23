@@ -298,6 +298,15 @@ final class TeisyncTests: XCTestCase {
         let window = try await client.window(id)
         XCTAssertEqual(window?.stream, "comments")
         XCTAssertEqual(window?.listVersion, 0)
+        // A page is a subscription of its own; no next page before the server answers.
+        let cursor = Data([0, 0, 0, 0, 0, 0, 0, 20])
+        let page = try await client.subscribePage(
+            stream: "comments", params: ["post": .text("p1")], limit: 20, cursor: cursor)
+        XCTAssertNotEqual(page, id)
+        let paged = try await client.window(page)
+        XCTAssertEqual(paged?.params["@cursor"]?.bytesValue, cursor)
+        XCTAssertEqual(paged?.nextCursor, Data())
+        try await client.unsubscribe(page)
         try await client.refresh(id)
         try await client.unsubscribe(id)
         let gone = try await client.window(id)
@@ -514,6 +523,11 @@ final class TeisyncTests: XCTestCase {
         let personal = try await client.personalSpace(tenant: tenant, account: account)
         XCTAssertEqual(personal.count, 16)
         XCTAssertNotEqual(personal, account)
+        let other = try await client.accountID(tenant: tenant, issuer: "https://auth.test", subject: "user-2")
+        let dm = try await client.directSpace(tenant: tenant, kind: "dm", account, other)
+        XCTAssertEqual(dm.count, 16)
+        let reversed = try await client.directSpace(tenant: tenant, kind: "dm", other, account)
+        XCTAssertEqual(dm, reversed)
         let settings = try await client.recordID(space: space, collection: "note", key: Data("settings".utf8))
         XCTAssertEqual(settings.count, 16)
         client.close()
@@ -790,6 +804,14 @@ final class TeisyncTests: XCTestCase {
         try await client.dismissLeftSpaces([space])
         do {
             try await client.dismissLeftSpaces([Data([1, 2, 3])])
+            XCTFail("a space id has 16 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        // Waking a space is a request to pull it, offline too.
+        try await client.wakeSpace(space)
+        do {
+            try await client.wakeSpace(Data([1, 2, 3]))
             XCTFail("a space id has 16 bytes")
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
