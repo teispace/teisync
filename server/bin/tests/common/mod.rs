@@ -122,11 +122,14 @@ pub(crate) struct Options<'a> {
     pub(crate) env: &'a [(&'a str, &'a str)],
     /// `[storage] max_connections` (the server's default when `None`).
     pub(crate) pool: Option<usize>,
+    /// Stay on the test's own SQLite file even when `TEISYNC_DATABASE_URL` names a shared database: for a test that
+    /// restores the database by copying its file, or that needs a feed no other test's server drains.
+    pub(crate) sqlite: bool,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { extra: "", rust_log: "warn", logs: false, env: &[], pool: None }
+        Self { extra: "", rust_log: "warn", logs: false, env: &[], pool: None, sqlite: false }
     }
 }
 
@@ -208,6 +211,9 @@ listen = "{metrics}"
         .env("RUST_LOG", opts.rust_log)
         .envs(opts.env.iter().copied())
         .kill_on_drop(true);
+    if opts.sqlite {
+        cmd.env_remove("TEISYNC_DATABASE_URL");
+    }
     if opts.logs {
         cmd.stderr(std::process::Stdio::piped());
     }

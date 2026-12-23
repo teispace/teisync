@@ -216,7 +216,11 @@ async fn ledger_drained(addr: &str) {
 /// pushes again, comes back as deleted after a restore: a record, a member, an erased account and its own space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_ledger_applies_again_what_a_restore_brought_back() {
-    let mut server = common::start(SCHEMA).await;
+    // On SQLite even in the MySQL and Postgres jobs: the restore copies the database file, and on a shared database
+    // every test's server takes `teisync.ledger` events, this test's among them, into a ledger under its own
+    // directory, and the feed's pending count is everyone's.
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &sqlite).await;
     let dir = server.dir.clone();
     let (one, two, gone) = (common::subject("ledger"), common::subject("ledger"), common::subject("ledger"));
     let body = format!(
@@ -260,7 +264,7 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
     ledger_drained(&server.addr).await;
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
     copy_db(&dir.join("data.db"), &backup);
-    server.restart(&common::Options::default()).await;
+    server.restart(&sqlite).await;
 
     // After it, the backend deletes the note, removes `two` and erases `gone`; the ledger takes each.
     let ops = format!(r#"{{"tenant":"{TENANT}","ops":[{{"op":"delete","collection":"note","id":"{doomed}"}}]}}"#);
@@ -286,12 +290,13 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
         .arg("new-epoch")
         .arg(dir.join("teisync.toml"))
+        .env_remove("TEISYNC_DATABASE_URL")
         .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
         .env("RUST_LOG", "warn")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    server.restart(&common::Options::default()).await;
+    server.restart(&sqlite).await;
 
     // The note stays deleted, `two` stays removed, `gone` stays erased and its own space deleted.
     let (status, page) = http(
@@ -323,7 +328,7 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
     let fresh = open(&one, &server.addr);
     assert!(eventually(|| bodies(&fresh, space) == ["kept"]).await, "{:?}", bodies(&fresh, space));
     // Applied once: a restart doesn't apply it again.
-    server.restart(&common::Options::default()).await;
+    server.restart(&sqlite).await;
     drop(fresh);
     drop(server);
 }
