@@ -432,7 +432,8 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
     /// Whether `p` may add `blob` to a space, or upload its objects: a file no space holds yet is whoever uploads it,
     /// and one some space holds already only someone who reads it there ([`Self::can_read`]). A blob id alone (seen
     /// in a record, or in a space left since) gives neither the file's bytes nor a hold that keeps it from deletion
-    /// (#188).
+    /// (#188). Not closed: a file no space holds yet (its upload hasn't been committed) is taken by whoever commits
+    /// it first, and the check isn't in the commit's transaction; binding a blob id to its first uploader closes both.
     async fn may_take(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
         let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(unavailable)?;
         if holders.is_empty() {
@@ -440,7 +441,8 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         }
         match self.can_read(p, blob).await {
             Ok(_) => Ok(()),
-            Err(r) if r.status() == StatusCode::SERVICE_UNAVAILABLE => Err(r),
+            // Busy, or every hold it reads the file through has expired: said as such.
+            Err(r) if matches!(r.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE) => Err(r),
             Err(_) => Err(fail(StatusCode::FORBIDDEN, "the file belongs to a space this account doesn't read")),
         }
     }
