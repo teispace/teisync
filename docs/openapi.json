@@ -965,7 +965,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "No write access to the space, or a read-only credential uploading",
+            "description": "No write access to the space, a read-only credential uploading, a file this account doesn't read, or (upload) another account's upload of a file no space holds yet",
             "content": {
               "application/json": {
                 "schema": {
@@ -1080,7 +1080,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "No write access to the space",
+            "description": "No write access to the space, a file this account doesn't read, or another account's upload of a file no space holds yet",
             "content": {
               "application/json": {
                 "schema": {

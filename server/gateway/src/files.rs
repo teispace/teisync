@@ -3,7 +3,9 @@
 //! `POST /v1/files/batch`, `/commit` and `/release`, and `GET /v1/files/usage`, with the same bearer token as sync.
 //! - **Upload** needs write access to the space; objects already stored get no URL (chunks are content-addressed,
 //!   so a retry or a resumed upload sends only what is missing). It schedules the file for collection after
-//!   [`FilePolicy::upload_expiry`], so bytes nobody commits don't stay.
+//!   [`FilePolicy::upload_expiry`], so bytes nobody commits don't stay. A file no space holds yet is bound to the
+//!   account that first asks to upload it, and only that account gets its URLs or commits it then (#188); one a
+//!   space holds goes only to someone who reads it there.
 //! - **Commit** checks the quotas and that every object is stored, then records that the space holds the file
 //!   (`file.added`).
 //! - **Release** says a space no longer needs the file (`file.released`): it stops counting for quotas at once,
@@ -252,6 +254,11 @@ fn unavailable(_: StoreError) -> Response {
     fail(StatusCode::SERVICE_UNAVAILABLE, "try again")
 }
 
+/// A file no space holds yet, bound to another account's upload (#188).
+fn taken() -> Response {
+    fail(StatusCode::FORBIDDEN, "the file is another account's upload")
+}
+
 fn over_quota(what: &str) -> Response {
     metrics().error(ErrorKind::Quota);
     fail_kind(StatusCode::INSUFFICIENT_STORAGE, ErrorKind::Quota, &format!("the {what} files quota is used up"))
@@ -429,11 +436,10 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
         }
     }
 
-    /// Whether `p` may add `blob` to a space, or upload its objects: a file no space holds yet is whoever uploads it,
-    /// and one some space holds already only someone who reads it there ([`Self::can_read`]). A blob id alone (seen
-    /// in a record, or in a space left since) gives neither the file's bytes nor a hold that keeps it from deletion
-    /// (#188). Not closed: a file no space holds yet (its upload hasn't been committed) is taken by whoever commits
-    /// it first, and the check isn't in the commit's transaction; binding a blob id to its first uploader closes both.
+    /// Whether `p` may add `blob` to a space, or upload its objects, as far as the holds tell (#188): a file some
+    /// space holds goes only to someone who reads it there ([`Self::can_read`]), so a blob id alone (seen in a record,
+    /// or in a space left since) gives neither the file's bytes nor a hold that keeps it from deletion. A file no
+    /// space holds yet passes here; [`Self::bind`] decides it once the request is otherwise fine. Writes nothing.
     async fn may_take(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
         let holders = self.store.blob_holders(p.tenant, *blob.as_bytes()).await.map_err(unavailable)?;
         if holders.is_empty() {
@@ -444,6 +450,21 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
             // Busy, or every hold it reads the file through has expired: said as such.
             Err(r) if matches!(r.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE) => Err(r),
             Err(_) => Err(fail(StatusCode::FORBIDDEN, "the file belongs to a space this account doesn't read")),
+        }
+    }
+
+    /// The last check before an upload's URLs or a commit (#188): a file no space holds yet is bound to the account
+    /// whose request gets this far first ([`SyncStore::blob_claim`]), and only that account uploads or commits it
+    /// until a space holds it (the commit checks the binding again in its own transaction, so two accounts racing to
+    /// commit a new file can't both hold it); one a space holds by now goes through [`Self::may_take`] again.
+    /// Schedules the file for collection after the upload expiry, so objects and a binding nobody commits don't stay.
+    /// Called after every other check, so a request refused for any other reason binds nothing.
+    async fn bind(&self, p: &Principal, blob: BlobId) -> Result<(), Response> {
+        let due = (self.clock.now_ms() as i64).saturating_add(ms(self.policy.upload_expiry));
+        match self.store.blob_claim(p.tenant, *blob.as_bytes(), p.account, due).await.map_err(unavailable)? {
+            Some(a) if a == p.account => Ok(()),
+            Some(_) => Err(taken()),
+            None => self.may_take(p, blob).await,
         }
     }
 
@@ -502,7 +523,11 @@ impl<S: SyncStore, A: Authenticator, BS: BlobStore> Files<S, A, BS> {
     request_body = BatchIn,
     responses(
         (status = 200, description = "A URL per object", body = FileUrls),
-        (status = 403, description = "No write access to the space, or a read-only credential uploading", body = crate::openapi::Error),
+        (
+            status = 403,
+            description = "No write access to the space, a read-only credential uploading, a file this account doesn't read, or (upload) another account's upload of a file no space holds yet",
+            body = crate::openapi::Error,
+        ),
         (status = 404, description = "No such file (download)", body = crate::openapi::Error),
         (status = 410, description = "The file's retention ended (`kind: not_found`, download)", body = crate::openapi::Error),
         (
@@ -587,10 +612,9 @@ async fn batch_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         if let Err(r) = f.within_quota(&p, space, blob, bytes).await {
             return r;
         }
-        // Objects stored now and never committed go after the expiry; a commit in time keeps them.
-        let due = (f.clock.now_ms() as i64).saturating_add(ms(f.policy.upload_expiry));
-        if let Err(e) = f.store.blob_gc_schedule(p.tenant, *blob.as_bytes(), due).await {
-            return unavailable(e);
+        // Objects stored now and never committed go after the expiry this sets; a commit in time keeps them.
+        if let Err(r) = f.bind(&p, blob).await {
+            return r;
         }
     } else {
         match f.can_read(&p, blob).await {
@@ -662,7 +686,11 @@ const fn actor(p: &Principal) -> Actor {
     request_body = CommitIn,
     responses(
         (status = 204, description = "Committed"),
-        (status = 403, description = "No write access to the space", body = crate::openapi::Error),
+        (
+            status = 403,
+            description = "No write access to the space, a file this account doesn't read, or another account's upload of a file no space holds yet",
+            body = crate::openapi::Error,
+        ),
         (status = 409, description = "An object isn't uploaded yet", body = crate::openapi::Error),
         (
             status = 413, description = "The file is larger than the field allows (JSON), or the body is over the server's limit (text)",
@@ -751,6 +779,9 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
         }
         return too_large("the stored file is larger than the field allows");
     }
+    if let Err(r) = f.bind(&p, blob).await {
+        return r;
+    }
     let id = *blob.as_bytes();
     let events = match f.file_events(FileEvent::Added, p.tenant, space, actor(&p), &id, body.size).await {
         Ok(e) => e,
@@ -760,6 +791,8 @@ async fn commit_inner<S: SyncStore, A: Authenticator, BS: BlobStore>(
     let expires = policy.retain_ms.map(|r| now.saturating_add(i64::try_from(r).unwrap_or(i64::MAX)));
     match f.store.blob_attach(p.tenant, space, id, body.size, p.account, now, expires, events).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        // Another account's commit bound the file first (`bind` raced it).
+        Err(StoreError::BlobTaken) => taken(),
         Err(e) => unavailable(e),
     }
 }
