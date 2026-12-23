@@ -84,6 +84,8 @@ stars = { tag = 3, type = "i64", merge = "counter" }
 tags  = { tag = 4, type = "set<text>" }
 meta  = { tag = 5, type = "map<i64>" }
 born  = { tag = 6, type = "i64", merge = "immutable" }
+lat   = { tag = 7, type = "f64", merge_group = "position" }
+lon   = { tag = 8, type = "f64", merge_group = "position" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -1285,7 +1287,9 @@ impl Sim {
                             rec,
                             [("title", word.as_str().into()), ("born", Value::I64(v as i64)), ("stars", Value::I64(1))],
                         )?,
-                        1 | 2 => w.set("note", rec, "title", word.as_str())?,
+                        1 => w.set("note", rec, "title", word.as_str())?,
+                        // Half of a merge group: the store writes the other half with it.
+                        2 => w.set("note", rec, if v % 2 == 0 { "lat" } else { "lon" }, v as f64)?,
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,

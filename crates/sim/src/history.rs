@@ -11,6 +11,8 @@
 //!
 //! - **no accepted write lost, no phantom value:** the converged state equals that model, field by field, so a write
 //!   the server acknowledged that went missing, one counted twice, or a value nobody wrote all show up;
+//! - **no torn merge group:** the fields of a merge group end with the values of one change, the newest that wrote
+//!   the group (every device writes a group whole);
 //! - **no phantom write:** every change in the server's log is one a device committed;
 //! - **monotonic reads:** as the run goes, no device ever reads a state older than one it read before (an `lww`
 //!   stamp, a `max` value, a delete stamp, a map key's or kv entry's stamp going back; a set forgetting an add it
@@ -432,6 +434,7 @@ impl History {
     }
 
     fn check_record(&self, w: &Want, r: &Record) -> R<()> {
+        self.group_whole(w, r.coll)?;
         if r.created != w.created {
             return Err(format!("created at {:?}, but its first create was at {:?}", r.created, w.created));
         }
@@ -496,6 +499,23 @@ impl History {
                     "field {} is {have:?}, but the history says {}",
                     tag.0,
                     self.describe(w, r.coll, tag)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every merge group of the record's collection is one write: its fields' winning writes share one stamp (the
+    /// model keeps the first write within a change, so a change that wrote a field twice can't hide a torn group).
+    fn group_whole(&self, w: &Want, coll: CollectionId) -> R<()> {
+        let Some(c) = self.schema.by_id(coll) else { return Ok(()) };
+        for f in c.live_fields() {
+            let group = c.merge_group(f.tag);
+            let stamps: BTreeSet<Option<Stamp>> = group.iter().map(|t| w.registers.get(t).map(|(s, _)| *s)).collect();
+            if stamps.len() > 1 {
+                return Err(format!(
+                    "merge group of field {} is torn: its fields were last written at {stamps:?}",
+                    f.tag.0
                 ));
             }
         }
@@ -676,6 +696,25 @@ mod tests {
         }
         let e = h.check_space(space(), &logged(&all), &[NOTE], &state, None).unwrap_err();
         assert!(e.contains("field 1"), "{e}");
+    }
+
+    #[test]
+    fn a_torn_merge_group_is_found() {
+        let (coll, rec) = (NOTE, rec());
+        let (lat, lon) = (FieldTag(7), FieldTag(8));
+        let both = |n, dev, ms| {
+            let set = |tag, v: f64| Op::Set { coll, rec, tag, value: v.into() };
+            change(n, dev, ms, vec![set(lat, 1.0), set(lon, 2.0)])
+        };
+        let whole = vec![both(1, 1, 10), both(2, 2, 20)];
+        let h = committed(&whole);
+        h.check_space(space(), &logged(&whole), &[NOTE], &merged(&h, &whole), None).unwrap();
+        // A device that wrote half the group, after the whole writes: each field merges, but the group is torn.
+        let mut torn = whole.clone();
+        torn.push(change(3, 1, 30, vec![Op::Set { coll, rec, tag: lat, value: 5.0.into() }]));
+        let h = committed(&torn);
+        let e = h.check_space(space(), &logged(&torn), &[NOTE], &merged(&h, &torn), None).unwrap_err();
+        assert!(e.contains("torn"), "{e}");
     }
 
     #[test]

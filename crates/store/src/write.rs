@@ -1,6 +1,8 @@
 //! The write API inside one local transaction. Each call checks names against the schema, applies the op to the
 //! visible state at once (so later calls in the same transaction see it), and records it for the change set.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::Connection;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, Points, RecordId, SeriesKey, SpaceId, Stamp, Value};
 use teisync_merge::{FieldState, MutationCall, Op, SeriesChunk};
@@ -49,8 +51,41 @@ impl<'a> Writer<'a> {
         }
     }
 
-    pub(crate) fn finish(self) -> (Vec<Op>, Option<MutationCall>, ChangeTags) {
-        (self.ops, self.mutation, self.tags)
+    pub(crate) fn finish(mut self) -> Result<(Vec<Op>, Option<MutationCall>, ChangeTags), StoreError> {
+        self.complete_merge_groups()?;
+        Ok((self.ops, self.mutation, self.tags))
+    }
+
+    /// Writes the rest of every merge group (design §4.2) this transaction wrote part of, with the values this device
+    /// shows (null for one never written), so the whole group carries this change's stamp: concurrent writes to a
+    /// group never mix halves of two writes.
+    fn complete_merge_groups(&mut self) -> Result<(), StoreError> {
+        let mut written: BTreeMap<(CollectionId, RecordId), BTreeSet<FieldTag>> = BTreeMap::new();
+        for op in &self.ops {
+            match op {
+                Op::Set { coll, rec, tag, .. } => {
+                    written.entry((*coll, *rec)).or_default().insert(*tag);
+                }
+                Op::Create { coll, rec, fields } => {
+                    written.entry((*coll, *rec)).or_default().extend(fields.iter().map(|(t, _)| *t));
+                }
+                _ => {}
+            }
+        }
+        for ((coll, rec), tags) in written {
+            let Some(c) = self.schema.by_id(coll) else { continue };
+            let missing: BTreeSet<FieldTag> =
+                tags.iter().flat_map(|t| c.merge_group(*t)).filter(|t| !tags.contains(t)).collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let shown = load_visible(self.conn, self.schema, self.space, coll, rec)?;
+            for tag in missing {
+                let value = shown.as_ref().and_then(|r| r.get(tag)).unwrap_or(Value::Null);
+                self.push(Op::Set { coll, rec, tag, value })?;
+            }
+        }
+        Ok(())
     }
 
     /// The space written to.
