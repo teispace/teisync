@@ -5,7 +5,7 @@
 //! when the key service (`[field_keys]`) was restored from a copy, then exits.
 //! `teisync-server new-epoch [config.toml]`: gives a database restored from a backup or to a point in time a new
 //! `backend_epoch` and marks its device sequences, so devices read their spaces again and push again what it lost
-//! (design §6.5), then exits. Run it after every restore, with every node stopped (`deploy/pitr.sh` does).
+//! (design §6.5), then exits. Run it after every restore, with every node stopped.
 //! `teisync-server openapi`: writes the OpenAPI description of the HTTP API (`docs/openapi.json`) to standard output.
 
 mod admin;
@@ -260,7 +260,7 @@ async fn new_epoch<S: SyncStore>(store: &S) -> Result<(), BoxError> {
     use std::io::Write;
     let now = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
     let epoch = store.new_epoch(now).await?;
-    let hex: String = epoch.0.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = api_keys::hex(&epoch.0);
     info!(backend_epoch = %hex, "the database has a new epoch: devices read their spaces again and push what it lost");
     writeln!(std::io::stdout(), "{}", serde_json::json!({ "backend_epoch": hex }))?;
     Ok(())

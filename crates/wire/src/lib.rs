@@ -471,18 +471,17 @@ impl ClientCodec {
     pub fn decode(&mut self, f: pb::Frame) -> Result<Option<Incoming>, ProtoError> {
         Ok(Some(match f.body.ok_or(ProtoError::Missing("frame.body"))? {
             Body::Welcome(w) => {
-                if !w.backend_epoch.is_empty() {
-                    self.backend_epoch = id16(&w.backend_epoch, "welcome.backend_epoch")?;
+                // All zeros from a server that sends none.
+                let backend_epoch =
+                    if w.backend_epoch.is_empty() { [0; 16] } else { id16(&w.backend_epoch, "welcome.backend_epoch")? };
+                if backend_epoch != [0; 16] {
+                    self.backend_epoch = backend_epoch;
                 }
                 Incoming::Welcome {
                     server_ms: w.server_time_ms,
                     account: AccountId::from_bytes(id16(&w.account_id, "welcome.account_id")?),
                     spaces: w.spaces.into_iter().map(grant_from_pb).collect::<Result<_, _>>()?,
-                    backend_epoch: if w.backend_epoch.is_empty() {
-                        [0; 16]
-                    } else {
-                        id16(&w.backend_epoch, "welcome.backend_epoch")?
-                    },
+                    backend_epoch,
                 }
             }
             Body::PushResult(r) => {

@@ -419,15 +419,24 @@ destroying one reaches every database backup. Keep it that way:
   back keeps working as long as `[field_keys]` stays; a server without it refuses to start on a database that has
   field keys.
 
-**Restoring.** Restore the database, then the file store from the same point or later, then start the nodes.
-Devices that synced after the backup was taken hold changes the restored server lacks. Detecting a restore and
-re-pushing those changes automatically (design §12, "Server restored from backup") is tracked in
-[#184](https://github.com/teispace/teisync/issues/184) and not complete yet, so for now:
+**Restoring.** Restore the database, then the file store from the same point or later. Then, with every node
+stopped, give the restored database a new epoch, and start the nodes:
 
-- prefer point-in-time recovery to the latest moment you can, to keep that gap small;
-- after a restore, delete the stored epoch before starting the server, so the restored database is told apart from
-  the old one once devices check it: `DELETE FROM meta WHERE key = 'backend_epoch';` (the same on every backend; the
-  server makes a new one at start).
+```sh
+teisync-server new-epoch teisync.toml   # prints {"backend_epoch": "…"}; with compose: run --rm teisync new-epoch …
+```
+
+(Deleting the stored epoch, `DELETE FROM meta WHERE key = 'backend_epoch';`, does the same at the next start.) A
+restored database without a new epoch can't be told apart from the old one, and devices would be stuck: run it after
+every restore, also one to the latest moment.
+
+What devices then do (design §6.5): each one that synced with the old database sees the new epoch when it connects,
+pushes again the changes it had pushed in the last 14 days (up to 32 MiB), ahead of anything new, and reads its
+spaces from the start. The server takes back what it lost and answers `duplicate` for what it has; a device whose
+device sequence the database lost goes on past the gap. Writes accepted after the restore point come back as far as
+devices kept them: one offline for more than 14 days across the restore, a wiped device, and writes from your
+backend through the admin API after the restore point are not pushed again. So prefer point-in-time recovery to the
+latest moment you can. In the sync inspector, a device that stays `push_waiting` after a restore is worth a look.
 
 ## Accounts, data rights and support
 

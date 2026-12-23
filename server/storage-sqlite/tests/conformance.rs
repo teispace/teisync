@@ -48,7 +48,7 @@ async fn sqlite_backend_epoch_survives_reopen() {
     let again = SqliteStore::open(&db.0).await.unwrap();
     conformance::backend_epoch_is_stable(&reopened, &again).await;
     conformance::restore_marks_device_seqs(&again).await;
-    // The epoch row deleted after a restore (as `deploy/pitr.sh` does): `migrate` makes one and marks the
+    // The epoch row deleted after a restore: `migrate` makes one and marks the
     // sequences.
     drop((reopened, again));
     let conn = rusqlite::Connection::open(&db.0).unwrap();

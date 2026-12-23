@@ -717,17 +717,32 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 - **Checksums** are additive 64-bit sums per space and bucket. In private spaces they cover ciphertext hashes, so a
   blind server still detects divergence.
 - **`backend_epoch`:** a random id created with the server database. If it changes (a restore from backup), devices
-  re-push everything the server lost. **Today** (device side): a device keeps each own change set the server
-  accepted for 14 days (`_ts_acked`) and notes the epoch from every `Welcome`. When it changes, the device:
-  - reads every space again from the start: its applied seqs go to 0, and bucket positions and snapshots in
-    progress are forgotten. What it holds stays and merges with what comes, and changes it has already applied are
-    skipped by change id;
-  - queues the kept change sets (`_ts_repush`) to go again, oldest first, ahead of its outbox. The server answers
-    `duplicate` for those it still has and takes the rest back. A refusal lists the change in "Couldn't sync"
-    without undoing it.
-
-  A device offline for longer than 14 days across a restore can't fill the gap alone. The server must mint a new
-  epoch after any restore; until it does, devices can't tell.
+  re-push everything the server lost. **Today** (#184):
+  - **Server:** after a restore, `teisync-server new-epoch` (with every node stopped) gives the database a new epoch
+    and marks every stored device sequence as restored (`device_seqs.restored`, and `restored_ms` in `meta`);
+    `migrate` does the same when it finds a database that holds device sequences and no epoch (one whose
+    `backend_epoch` row was deleted). The database lost the changes pushed after its
+    restore point, so it may expect a device seq the device no longer holds: a marked device's first change past
+    its stored seq may skip the gap, once (`SpaceWrite::restored`, `CommitBatch::restored`); a device with no
+    sequence in a restored database may too. Its commit clears the mark. Changes at or below the stored seq are
+    answered `duplicate`, by change id while the dedupe row is there and by device seq after.
+  - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
+    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
+    epoch from every `Welcome`. When it changes, the device:
+    - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
+      it reads. The server answers `duplicate` for those it still has and takes the rest back; private ones are
+      sealed again with the current key (the server checks the writer's signature, not the epoch). A refusal lists
+      the change in "Couldn't sync" without undoing it;
+    - reads every space again from the start: its applied seqs go to 0, and bucket positions and snapshots in
+      progress are forgotten. What it holds stays and merges with what comes, and changes it has already applied
+      are skipped by change id, so a counter counts each add once and a delete it saw stays. Below the server's
+      floor the space comes as a snapshot, which replaces its confirmed base until the re-pushed changes come
+      back through the log.
+  - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
+    device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
+    own writes (admin API, mutations' rewrites aside). Deletes among them are what the deletion ledger (§14.2,
+    #184 part 2) re-applies. Membership and key-log events after the restore point (private spaces) are part 2 too.
+    The epoch is the only sign of a restore: without `new-epoch` (or the deleted row) devices can't tell.
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2546,7 +2561,7 @@ lines each.
 | Unique values, money, stock | Readable or server spaces with named mutations the server re-runs |
 | Removed from a space while offline | Pending writes into it go to "Couldn't sync", with an offer to copy them into the user's own space |
 | New app version adds fields | Unknown tags kept and passed through; mutations versioned with upcasters |
-| Server restored from backup | `backend_epoch` changes; devices re-push what the server lost |
+| Server restored from backup | `teisync-server new-epoch` gives it a new `backend_epoch`; devices re-push what they kept of what it lost and read their spaces again; a device whose sequence it lost goes on past the gap (§6.5) |
 | Compromised server | Private spaces: it can't read or forge (AEAD, signatures, hash chains, fingerprints) |
 | Malicious member device | Signed changes; every device re-validates write rules on apply; removal plus key rotation |
 | Storage full | Writes fail cleanly; caches and downloaded files are evicted first |
@@ -2890,3 +2905,4 @@ Frozen items are settled now. Additive ones land in the phase shown.
 | 2026-12-22 | §8.1, §14.2 B6: server search (#185 part 3): `record_search` (terms per record, written with each commit) and `search_builds` on all three backends (Postgres `tsvector` + GIN, MySQL InnoDB FULLTEXT, SQLite FTS5), `SyncStore::search`, `search_index`, `search_built`, `search_mark`, `search_forget`, `CommitBatch::search`; `Server::search_records` and `Server::build_search` (startup); `GET /v1/spaces/{space}/search/{collection}` and `GET /v1/admin/spaces/{space}/search/{collection}` (audited as `records.search`); never private spaces or fields the server may not keep in clear or that a reader may not see; tantivy and Meilisearch deferred | Backends, support and AI tools search readable and server spaces, in Nepali and Hindi too, without a search service to run |
 | 2026-12-23 | §4.2, §5: merge groups (#157 part 1): `merge_group = "name"` on lww or ref fields (two or more live ones, same visibility and `access` group); the device store writes a group whole, the parts a write leaves out with the values the device shows (in the create when it makes the record), so the group merges as one last-writer-wins write; a device that didn't hold the record and backend ops (`ops_from_json`) must write it whole; evolution: joining a group needs care (`field_merge_group_joined`, and `field_added` into an existing group), leaving one is compatible. No new kind, op or encoding: existing kinds unchanged. A group decided by `max` on one of its fields (an odometer and its date) is not in this part | lat/lon, last km/last date and birth date/time/place must never mix halves of two edits (Teiride G2) |
 | 2026-12-23 | §6.4: queries (#164 part 2): a stream is paged by the subscription parameters `@limit` and `@cursor` (names starting with `@` are the protocol's), each page a window of its own; a cursor survives a republish by naming the last record listed (`conflict` when it left); sync-rule streams refuse paging; `Window.next_cursor` (sync proto field 8; client proto `Window.next_cursor` 9, `SubscribeRequest.limit` 3 and `cursor` 4); published windows are paged by offset; `Client::subscribe_page`, Swift and Kotlin `subscribePage`; device column `_ts_sub.next_cursor` | Long feeds and listings load a page at a time and stay cached offline, without a second protocol beside windows |
+| 2026-12-23 | §6.5, §12: restore safety (#184 part 1): `teisync-server new-epoch` (and `migrate` on a database whose `backend_epoch` row was deleted) gives a restored database a new epoch and marks every device sequence (`device_seqs.restored`, migrations 0041/0041/0037 on SQLite/Postgres/MySQL); a marked device's first change past its stored seq may skip the gap once (`SpaceWrite::restored`, `CommitBatch::restored`); devices keep accepted change sets 14 days / 32 MiB (`_ts_acked`), and on a new epoch in `Welcome` push them again ahead of the outbox and read every space from the start. No wire change | After a point-in-time restore to an earlier time, devices that wrote after the target were stuck on a device sequence gap and devices past the restored head pulled nothing (the rehearsal of #376) |

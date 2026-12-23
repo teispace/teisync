@@ -776,27 +776,13 @@ impl<S: SyncStore> Server<S> {
         };
         let info = w.space().clone();
 
-        let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
-        let known: HashMap<ChangeId, KnownOutcome> =
-            w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
-        let mut last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[session.device]).await?.into_iter().collect();
+        let (known, mut last, skips) = sequences(&mut w, session.device, &changes).await?;
         let wrote_here = last.contains_key(&session.device);
-        // After a restore the database may expect a device seq the device no longer holds (it pushed it after the
-        // restore point and has let go of it since): then its sequence goes on past the gap, once (design §6.5).
-        let skips = gap_first(session.device, &changes, &known, &last) && w.restored(session.device).await?;
 
         let mut existing = self.existing_created(&mut w, &info, &changes).await?;
-        let mut verdicts = self.judge(
-            session,
-            &info,
-            member.as_ref(),
-            space,
-            &changes,
-            &known,
-            (&mut last, skips),
-            &mut existing,
-            policies,
-        );
+        let seqs = (&mut last, skips);
+        let mut verdicts =
+            self.judge(session, &info, member.as_ref(), space, &changes, &known, seqs, &mut existing, policies);
         let unbound = self.authored(&mut w, session, wrote_here, &mut verdicts).await?;
         let changes = self.as_logged(session, &info, changes, &mut verdicts);
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
@@ -839,9 +825,7 @@ impl<S: SyncStore> Server<S> {
             let folded = materialise::fold(&mut w, schema, &accepted, &streams).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
-        if skips {
-            batch.restored.push(session.device);
-        }
+        batch.restored.extend(skips.then_some(session.device));
         // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
         // binding wrote there before the server kept authors.
         if unbound && !batch.entries.is_empty() {
@@ -1892,18 +1876,26 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
     out
 }
 
-/// Whether the first of `device`'s changes the space hasn't seen leaves a gap after its last stored device seq.
-fn gap_first(
+/// What a push's space knows of its changes, and of the pushing device's sequence: the changes it has seen; the
+/// device's last stored device seq; and whether its sequence may go on past a gap. After a restore the database can
+/// expect a device seq the device no longer holds (pushed after the restore point, let go of since): then the first
+/// of its changes the space hasn't seen may skip ahead, once (design §6.5). Asked only when that change leaves a gap.
+async fn sequences<W: SpaceWrite + Send>(
+    w: &mut W,
     device: DeviceId,
     changes: &[Envelope],
-    known: &HashMap<ChangeId, KnownOutcome>,
-    last: &HashMap<DeviceId, DeviceSeq>,
-) -> bool {
+) -> Result<(HashMap<ChangeId, KnownOutcome>, HashMap<DeviceId, DeviceSeq>, bool), CoreError> {
+    let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
+    let known: HashMap<ChangeId, KnownOutcome> =
+        w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
+    let last: HashMap<DeviceId, DeviceSeq> = w.device_seqs(&[device]).await?.into_iter().collect();
     let prev = last.get(&device).copied().unwrap_or_default();
-    changes
+    let gap = changes
         .iter()
         .find(|e| !known.contains_key(&e.change_id()) && e.device() == device && e.device_seq() > prev)
-        .is_some_and(|e| e.device_seq() != prev.next())
+        .is_some_and(|e| e.device_seq() != prev.next());
+    let skips = gap && w.restored(device).await?;
+    Ok((known, last, skips))
 }
 
 /// The window key for one account's own list (a personal feed).
