@@ -24,6 +24,11 @@ target_for() {
   esac
 }
 
+# The mobile C flags (sdk/mobile-cflags.sh, shared with the Android build): zstd with only what a device uses. cc
+# reads TARGET_CFLAGS for the targets the host isn't (all three on an Intel Mac, the two iOS ones on Apple silicon).
+. "$repo/sdk/mobile-cflags.sh"
+export TARGET_CFLAGS="${TARGET_CFLAGS:-} $TEISYNC_MOBILE_CFLAGS"
+
 installed="$(rustup target list --installed)"
 args=()
 for p in $platforms; do
