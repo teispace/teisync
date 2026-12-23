@@ -1,0 +1,2 @@
+change: §8.1, §8b: the server exports a readable or server space in the same zip (`GET /v1/admin/spaces/{space}/export?format=zip`; 409 for a private space): lines from the materialised records and the log, files from the blob store (`BlobStore::get`), `privacy = "private"` collections withheld
+why: The person's copy of a server-readable space without a device; a device imports it like its own (#174, part 2)
