@@ -333,24 +333,11 @@ impl StoreKeyring {
             let seeds = open_at_rest(&vault, "account-boxes", &[], &sealed).map_err(|_| KeysError::OtherAccount)?;
             st.boxes = seeds.chunks(32).map(|c| secret32(c).map(BoxKeys::from_seed)).collect::<Result<_, _>>()?;
         }
-        if let Some(b) = store.keyring_secret(PARKED)? {
-            st.parked = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(CHILDREN)? {
-            st.children = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(CLAIMS)? {
-            st.claims = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(CLAIM_IDS)? {
-            st.claim_ids = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(RESETS)? {
-            st.resets = parked_from(&b)?;
-        }
-        if let Some(b) = store.keyring_secret(REMOVALS)? {
-            st.removals = parked_from(&b)?;
-        }
+        let kept = |name: &str| -> Result<Vec<(SpaceId, Vec<u8>)>, KeysError> {
+            store.keyring_secret(name)?.map_or(Ok(Vec::new()), |b| parked_from(&b))
+        };
+        (st.parked, st.children, st.claims) = (kept(PARKED)?, kept(CHILDREN)?, kept(CLAIMS)?);
+        (st.claim_ids, st.resets, st.removals) = (kept(CLAIM_IDS)?, kept(RESETS)?, kept(REMOVALS)?);
         if let Some(b) = store.keyring_secret(STARTS)? {
             st.starts = spaces_from(&b)?;
         }
@@ -2912,7 +2899,8 @@ mod tests {
         log.push(odd);
         catch_up(&bob, &mut sb, space, &log);
         catch_up(&alice, &mut sa, space, &log);
-        assert!(bob.current(space).is_some() && alice.removal_requests().is_empty());
+        assert!(bob.current(space).is_some());
+        assert_eq!(alice.removal_requests(), Vec::new());
 
         // The backend removed Carol: the server puts its request in the log. Nobody seals with epoch 0 any more.
         let request = RemovalRequest { account: carol_keys.identity_public(), created_ms: 2 }.to_bytes().unwrap();
@@ -2921,7 +2909,7 @@ mod tests {
         catch_up(&alice, &mut sa, space, &log);
         assert!(bob.current(space).is_none(), "bob's writes wait");
         assert!(alice.current(space).is_none(), "alice's too");
-        assert!(bob.removal_requests().is_empty(), "bob isn't an admin: nothing to act on");
+        assert_eq!(bob.removal_requests(), Vec::new(), "bob is no admin: nothing to act on");
         assert_eq!(alice.removal_requests(), vec![(space, carol_keys.identity_public())]);
         let reopened =
             StoreKeyring::open(&mut sb, Arc::new(AccountKeys::from_root(bob.account().root().clone()))).unwrap();
@@ -2933,14 +2921,14 @@ mod tests {
         catch_up(&bob, &mut sb, space, &log);
         assert_eq!(bob.current(space).unwrap().epoch, 1);
         assert_eq!(alice.current(space).unwrap().epoch, 1);
-        assert!(alice.removal_requests().is_empty(), "done");
+        assert_eq!(alice.removal_requests(), Vec::new(), "done");
 
         // The same request put in the log again asks for nothing: Carol is out.
         log.push(request);
         catch_up(&bob, &mut sb, space, &log);
         catch_up(&alice, &mut sa, space, &log);
         assert_eq!(bob.current(space).unwrap().epoch, 1);
-        assert!(alice.removal_requests().is_empty());
+        assert_eq!(alice.removal_requests(), Vec::new());
     }
 
     /// An empty change set written by the device of `store` in `space`.
