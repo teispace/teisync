@@ -1,0 +1,2 @@
+change: §14.2 B6: the SDK arms a silence timer that the account's messages on a channel extend: `FireWhen::SilenceOn { silence, channel }` (no longer `Copy`), and `Scheduled::extend_on` lists it; C ABI `ScheduleNotifyRequest.extend_on` (field 12, with `silence_ms` only) and `ScheduledNotify.extend_on` (field 6), both additive, no new method; Swift `.silenceOn(ms, channel:)`, Kotlin `FireWhen.SilenceOn`
+why: Apps reach channel-extended timers from the device (#292, part 2)

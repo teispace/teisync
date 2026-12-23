@@ -4007,6 +4007,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "teisync-example-quickstart"
+version = "0.1.0"
+dependencies = [
+ "teisync",
+ "tokio",
+]
+
+[[package]]
 name = "teisync-fieldkeys"
 version = "0.1.0"
 dependencies = [

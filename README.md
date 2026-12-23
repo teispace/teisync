@@ -41,6 +41,13 @@ Measured on an Apple M2 Pro; details, more numbers and how to reproduce them are
 | Server: a 500-change page from the log (SQLite) | 402 µs |
 | One write reaching all 32 devices of a space through the server | 2.9 ms (p50) |
 
+## Documentation
+
+The docs in [docs/](docs/) build into a site with mdBook (`mdbook build`; [book.toml](book.toml) and
+[docs/SUMMARY.md](docs/SUMMARY.md)). Start with [a server in five minutes](docs/getting-started/server.md) and
+[your first app in Rust](docs/getting-started/rust.md); [docs/comparisons.md](docs/comparisons.md) compares teisync
+with PowerSync, Electric, Zero, Automerge, Firestore and Couchbase Lite.
+
 ## Running it
 
 [docs/operations.md](docs/operations.md) covers deployment, configuration, several nodes, shutdown, upgrades,
