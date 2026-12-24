@@ -66,6 +66,7 @@ mod scheduled;
 mod share;
 #[cfg(feature = "share")]
 mod share_live;
+mod signed;
 mod signout;
 #[cfg(feature = "http")]
 mod support;
@@ -104,6 +105,7 @@ pub use scheduled::{FireWhen, MAX_SCHEDULED_NAME, Notice, NotifyClass, NotifyTo,
 pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_share};
 #[cfg(feature = "share")]
 pub use share_live::{LiveEvent, LiveFollow, LiveMessage, LiveShare, follow_share};
+pub use signed::{RecordSignature, SignatureStatus};
 pub use signout::Unsynced;
 #[cfg(feature = "http")]
 pub use support::{SupportRequest, SupportStatus};
@@ -578,10 +580,7 @@ impl Client {
         let seed = u64::from_le_bytes(store.device_id().as_bytes()[..8].try_into().unwrap_or_default());
         let keys_changed = Arc::new(tokio::sync::Notify::new());
         let received = Arc::new(watch::channel(0u64).0);
-        let ring = match &config.account {
-            Some(a) => Some(Arc::new(teisync_client::StoreKeyring::open(&mut store, a.clone())?)),
-            None => None,
-        };
+        let ring = signed::open_ring(&mut store, &config)?;
         let store = Arc::new(Mutex::new(store));
         let (cmds, rx) = mpsc::unbounded_channel();
         let (status_tx, status) = watch::channel(SyncStatus::Stopped);
@@ -1426,6 +1425,21 @@ impl Client {
     /// kind. A report hands both to the operator with the plaintext and the opening key.
     pub fn franking(&self, space: SpaceId, record: RecordId) -> Result<Option<Franked>, Error> {
         self.read(|s| s.franking(space, record))
+    }
+
+    /// Checks the signature of a record of a `signed` collection (design §7.8) against the record as this device
+    /// holds it: who signed (device and account identity), when, the signed values, and whether it still verifies.
+    /// `None` when this device doesn't hold the record. Local: no keys, no network; it works after compaction and
+    /// after the record moved to another space.
+    pub fn verify_record(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<Option<RecordSignature>, Error> {
+        self.read(|s| {
+            let Some(rec) = s.record_state(space, coll, id)? else { return Ok(None) };
+            let c = s
+                .schema()
+                .collection(coll)
+                .ok_or_else(|| StoreError::Unknown { what: "collection", name: coll.into() })?;
+            Ok(Some(RecordSignature::of(c, teisync_client::signed::check(c, &rec))))
+        })
     }
 
     /// Whether this device holds a key for `space` (it can read and write it).

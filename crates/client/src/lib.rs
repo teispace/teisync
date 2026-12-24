@@ -14,6 +14,8 @@
 //!   device can't open goes to the store's quarantine and the stream goes on.
 //! - **Keys:** a [`StoreKeyring`] keeps keys in the device store and takes the space key logs the server relays
 //!   (membership, device certificates, wrapped epoch keys), in order per space.
+//! - **Signed records:** [`signed`] signs this device's creates in `signed` collections for the store and checks a
+//!   record's signature.
 
 mod engine;
 mod keys;
@@ -21,6 +23,7 @@ mod msg;
 mod policy;
 mod resync;
 mod seal;
+pub mod signed;
 
 pub use engine::{Action, Event, PUSH_BATCH, PUSH_BATCH_BYTES, SyncEngine, SyncStatus};
 pub use keys::{IdentityMove, Invitation, KeysError, NewInvite, StoreKeyring, Unsealed};

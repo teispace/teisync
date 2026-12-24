@@ -321,6 +321,7 @@ created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" 
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
 file     = { tag = 7, type = "blob", upload = "sealed", variants = { thumb = { max = 256, format = "webp" } }, max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # variants, upload policy and retention (§9)
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
+# with `signed = true` on the collection: sig = { tag = 14, type = "bytes", signature = true }  # its creator's signature (§7.8)
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 lat      = { tag = 12, type = "f64", merge_group = "place" }  # fields that change together merge as one write (§4.2)
@@ -1753,6 +1754,68 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
   directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
   mount point of a volume that went away.
 
+### 7.8 Signed records
+
+A record can carry its author's signature for as long as it lives: through snapshots and compaction, a move to
+another space, an export and a local copy. A workshop's service entry still shows who wrote it after the bike is sold
+(#168, Teiride G12). Formats: `teisync_crypto::signed`. On devices: `teisync_client::signed`, `Client::verify_record`.
+
+- **Schema.** A table collection sets `signed = true` and declares one live `bytes` field with `signature = true`
+  (merge `immutable`, the default for it; not `local`, `franking`, `exposed`, `server_encrypt`, in a `merge_group`, or
+  with its own visibility). A signature field is only in a signed collection. Evolution: turning `signed` on or off
+  needs care (`collection_signed_changed`); a field never becomes or stops being the signature in place
+  (`field_signature_changed`, breaking).
+- **Signing.** When a device creates a record of a signed collection, the store signs in the same write and puts the
+  bundle in the signature field, part of the create. No new op, field state or wire variant: it is a `bytes` value.
+  Apps never write that field, in a create or after (`invalid`), and a device without keys (no `Config::account`)
+  can't create there (`invalid`). Copies the store makes (a move's create, an import, a copy to a local space) carry
+  the bundle as it is and sign nothing.
+- **What is signed** (the canonical record): the collection id, the record id, the create's time (its HLC's
+  milliseconds) and, for each field the create wrote that a signature covers, the value the record shows right after
+  the create (a set's elements once, in their canonical order; a counter's total). Each value is its canonical
+  encoding, protobuf `ValueMsg` (maps sorted by key). A signature covers every synced field of the record other than
+  itself, except `local` fields, fields with their own visibility or a restricted `read` group, `server_encrypt` fields
+  and sensitive or secret ones (`c3`, `c4`, §5.1): `Field::signable`. The bundle carries the signed values in clear to
+  every reader of the record and to events for the app's backend, so those would show a reader a value hidden from it,
+  or put a sealed or sensitive value where it may not go. The space is not signed, so a moved record keeps its
+  signature.
+
+  ```
+  body   = postcard { collection u32, record (16), signed_ms u64, fields [(tag u32, ValueMsg bytes)] sorted by tag }
+  sig    = Ed25519(device signing key, "teisync/v1/sig/signed-record" ‖ 0 ‖ body)
+  bundle = "tsr" 0x01 ‖ postcard { body bytes, device certificate bytes (§7.3), sig }
+  ```
+
+  Test vector (`crates/crypto/src/signed.rs`): account root `01 × 32`, device seeds `02 × 32` (signing) and
+  `03 × 32` (box), device `04 × 16` certified at `1700000000000`, record `05 × 16` of collection 7 signed at
+  `1700000000123` with tag 1 = `10 07` and tag 2 = `2a 02 68 69` give
+  `body = 0705050505050505050505050505050505fbd095ffbc31020102100702042a026869` and
+  `sig = 60ca1cba5e657eb41238d3be4c9671010f3b9b25010a3d1b26cea1c1763ce1d36c5c976b830db105e803dc1bea484d2387878c3541f7cff0e4911c13439d480e`.
+- **Later edits** don't sign again. A signature vouches for what its author created. Re-signing would replace the
+  workshop's signature with the owner's, and the server can't refuse edits in private spaces. The check compares the
+  signed values with the record as it is.
+- **Checking** (any device, no key, no network). The certificate in the bundle must verify under the account identity
+  it names, the signature under the certified device key, and the bundle must name this record and collection. Then:
+  `intact` when every signed field still holds its signed value, `edited` (with the changed fields) when one changed,
+  `invalid` when any step fails, and `unsigned` when the collection isn't signed or the record has no bundle (created
+  before the collection was signed, by an app on an older schema, or by the app's backend). Turning signing off
+  retires the signature field (a live one needs `signed = true`). Only `intact` verifies.
+  The result names the device and the account identity that certified it, the time and the signed values. Whether that
+  identity is the workshop is the app's check, against an account card it trusts. A tenant attestation key for verified
+  businesses is #168 part 2.
+- **Only the create writes it.** The signature field must hold the stamp of the record's create; otherwise the check
+  says `invalid`. A writer of the space can't forge another's signature, but a modified client can write the field
+  with an earlier stamp (it merges `immutable`) to take a signature away or put one back: readers then see `invalid`,
+  never `unsigned` or `intact`. One that creates the record again, with an earlier stamp and a bundle of its own over the
+  same values, does read `intact`, but under its own identity: apps trust a signature by whose it is.
+- **Limits.** The server checks nothing: it can't read private spaces, and in readable ones a bundle is a `bytes`
+  value. A bundle is about 1.5 KB plus the signed values, since a certificate carries its ML-KEM key. Revoking the device
+  or moving the account to a new root key later doesn't touch past signatures: a signature says what the device signed
+  at its time. A record two devices create with one derived id keeps the earliest create's bundle (`immutable`), and
+  the other create's values show as `edited` where they won.
+
+---
+
 ## 8. Server
 
 ### 8.1 Shape
@@ -2913,6 +2976,12 @@ lines each.
   | Live data | `AsyncSequence` | `Flow` | `AsyncIterable` | `Stream` | async iterator | `IAsyncEnumerable` |
 
   Errors map to one stable kind enum plus append-only codes (`ErrorKind`, §10).
+- **Live reads:** `observeList`, `observeRecord`, `observeQuery` and `observe` (any read, named by the collections
+  it reads) turn a read into live data, in the runtime on top of the changes stream, with no method of their own.
+  Each opens the changes stream before its first read, so no write between the two is missed; reads again after a
+  change that touches what it reads (or after the stream lagged), with the changes that arrive during a read
+  coalesced into one more read; and emits only results that differ from the last. A slow reader gets the newest
+  result, not every one in between. Swift returns an `AsyncThrowingStream`, Kotlin a `Flow`.
 - **Versioning:** one version for every package, released together with trusted publishing and attestations.
 
 ### 11.4 Server and backend SDKs

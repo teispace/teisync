@@ -339,11 +339,25 @@ pub struct Field {
     /// that points it at no live record of the target collection (`missing_ref`); a record it points at may still be
     /// deleted, which leaves the reference dangling as any `ref`.
     pub strict: bool,
+    /// Bytes fields of a `signed` collection: holds the record's signature (`signature = true`, design §7.8), which
+    /// the device that creates the record writes; apps never write it. Merge `immutable`.
+    pub signature: bool,
     /// `max` and `min` fields: resettable (`resettable = true`, design §4.2). Writes carry a generation: a set
     /// writes at the generation the device shows and a reset at one more, so a reset beats every value before it
     /// (a high score that starts over each season). Writes travel as `Reset` ops, which servers and devices
     /// released before them skip or refuse.
     pub resettable: bool,
+}
+
+impl Field {
+    /// Whether a record's signature covers this field's value (design §7.8): one that may go wherever the
+    /// signature field goes. A signature carries the values it signed, in clear to everyone who reads the record and
+    /// to events for the app's backend, so it leaves out the signature itself, `local` fields, fields with their own
+    /// visibility (or `read` group), `server_encrypt` fields and sensitive or secret ones (`c3`, `c4`): it never
+    /// shows a reader a value hidden from it, nor puts a sealed or sensitive value where it may not go.
+    pub fn signable(&self) -> bool {
+        !self.signature && self.may_index_on_server()
+    }
 }
 
 /// One collection.
@@ -393,6 +407,10 @@ pub struct Collection {
     /// (design §8b). Entries go after that many days, and past [`HISTORY_PER_RECORD`](crate::HISTORY_PER_RECORD)
     /// for one record.
     pub history_days: u32,
+    /// Table collections only: `signed = true` (design §7.8). The device that creates a record signs the values its
+    /// create wrote into the collection's signature field ([`Collection::signature_field`]), with its device
+    /// certificate, so anyone who reads the record can check who wrote what, after compaction and moves too.
+    pub signed: bool,
 }
 
 /// What a kv collection's log keeps of its writes (design §5).
@@ -489,6 +507,11 @@ impl Collection {
         schema.collections.values().filter(move |c| {
             c.parent.as_ref().is_some_and(|p| p.collection == self.name && p.on_delete == OnDelete::Cascade)
         })
+    }
+
+    /// The live signature field of a `signed` collection (design §7.8).
+    pub fn signature_field(&self) -> Option<&Field> {
+        self.fields.values().find(|f| f.signature && !f.retired).filter(|_| self.signed)
     }
 
     /// The live franking field, if the collection has one.
