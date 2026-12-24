@@ -14,7 +14,7 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, tags = { tag = 3, type = "set<text>", merge = "set" } }
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, tags = { tag = 3, type = "set<text>", merge = "set" }, votes = { tag = 4, type = "map<i64>", merge = "map<counter>" }, reacts = { tag = 5, type = "map<set<text>>", merge = "map<set>" } }
 [collections.log]
 id = 2
 kind = "append"
@@ -143,6 +143,61 @@ fn a_move_cut_short_finishes_without_writing_twice() {
     let row = a.get(mine, "note", note).unwrap().unwrap();
     assert!(!row.deleted);
     assert_eq!(row.get("likes"), Value::I64(6));
+}
+
+/// A `map<counter>` and a `map<set>` (design §4.2) moved again after a move cut short: each key the source counted
+/// since comes along as its difference, a key the target lacks with its whole count, and elements added since come
+/// along; nothing counts twice.
+#[test]
+fn a_move_cut_short_keeps_later_keyed_edits() {
+    let alice = AccountId::new_random();
+    let mut a = device_at(1_000);
+    a.set_grants(alice, &[]).unwrap();
+    let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let votes = || Value::Map([("yes".to_owned(), Value::I64(2))].into());
+    let reacts = || Value::Map([("up".to_owned(), Value::List(vec!["ana".into()]))].into());
+    let (note, _) = a.write(team, |w| w.create("note", [("votes", votes()), ("reacts", reacts())])).unwrap();
+    let rec = RecordRef { collection: "note".into(), id: note };
+
+    // The copy reached her space, but the move was cut short; the team space counted more and reacted since.
+    a.write(mine, |w| w.create_with_id("note", note, [("votes", votes()), ("reacts", reacts())])).unwrap();
+    a.write(team, |w| {
+        w.map_add("note", note, "votes", "yes", 3)?;
+        w.map_add("note", note, "votes", "no", 1)?;
+        w.map_set_add("note", note, "reacts", "up", "bo")?;
+        w.map_set_add("note", note, "reacts", "heart", "cy")
+    })
+    .unwrap();
+    assert_eq!(a.move_records(team, mine, std::slice::from_ref(&rec)).unwrap(), 1);
+    let row = a.get(mine, "note", note).unwrap().unwrap();
+    assert_eq!(
+        row.get("votes"),
+        Value::Map([("no".to_owned(), Value::I64(1)), ("yes".to_owned(), Value::I64(5))].into())
+    );
+    let want = Value::Map(
+        [
+            ("heart".to_owned(), Value::List(vec!["cy".into()])),
+            ("up".to_owned(), Value::List(vec!["bo".into(), "ana".into()])),
+        ]
+        .into(),
+    );
+    let got = row.get("reacts");
+    let sorted = |v: Value| match v {
+        Value::Map(m) => Value::Map(
+            m.into_iter()
+                .map(|(k, v)| match v {
+                    Value::List(mut l) => {
+                        l.sort_by_key(teisync_foundation::Value::canonical);
+                        (k, Value::List(l))
+                    }
+                    v => (k, v),
+                })
+                .collect(),
+        ),
+        v => v,
+    };
+    assert_eq!(sorted(got), sorted(want));
+    assert!(a.get(team, "note", note).unwrap().unwrap().deleted);
 }
 
 /// A moved record's strict ref (design §4.2) to a record that stays behind is cleared in the copy, since a readable
