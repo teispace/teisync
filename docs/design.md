@@ -598,7 +598,8 @@ since the server opens old values by it.
     a server restore (§6.5) the seqs skipped are of the old log and are forgotten: those of the new log count, a
     skipped change met again at a new seq among them, and an answer the old server sent is not taken. A change of its
     own the device pushes again leaves an evicted record evicted, and a whole snapshot drops the markers of records it
-    doesn't name.
+    doesn't name. The marker keeps the stamps that set its `by` value and its Trash state: a skipped write of `by`, a
+    delete or a restore changes them only when newer, so a change read again after a restore (#385) undoes nothing.
     A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
     arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
@@ -867,7 +868,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
       each sync-rule subscription reads its buckets again with a reset (what it held shows again as its pages come). From the log, what it holds stays and
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
-      each add once and a delete it saw stays. Below the restored server's floor the space comes as a snapshot,
+      each add once and a delete it saw stays. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
+      and changes nothing: it has no counter in it. Below the restored server's floor the space comes as a snapshot,
       which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
       other devices push again applies once more on top, and its own queued changes show on top of the snapshot
       until the server takes them (an accepted one goes into the confirmed state, a `duplicate` is in it already);
@@ -2319,7 +2321,7 @@ export class TeisyncEvents {
   |---|---|
   | `_ts_outbox` | change sets waiting for upload |
   | `_ts_cursor` | sync position per space |
-  | `_ts_applied` | ids of changes already applied |
+  | `_ts_applied` | ids of changes already applied, with their seq. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
   | `_ts_left` | spaces the account lost access to, whose data the device dropped |
   | `_ts_blob` | file transfer state |

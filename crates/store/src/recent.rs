@@ -19,12 +19,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{CollectionId, FieldTag, RecordId, Seq, SpaceId, SpaceMode, Value};
-use teisync_merge::{Op, Record};
+use teisync_foundation::{CollectionId, FieldTag, RecordId, Seq, SpaceId, SpaceMode, Stamp, Value};
+use teisync_merge::{FieldState, Op, Record};
 use teisync_schema::{Collection, CollectionKind, Privacy, Schema, SyncMode, sqlite};
 
+use crate::codec::{dec, enc};
 use crate::sql::Cached;
-use crate::store::{meta, pending_of, rebuild_records, save_base, set_meta};
+use crate::store::{load_base, meta, pending_of, rebuild_records, save_base, set_meta};
 use crate::{ChangeTags, Store, StoreError};
 
 /// How often, at most, eviction runs as changes arrive.
@@ -231,36 +232,49 @@ pub(crate) fn unmark(conn: &Connection, space: SpaceId, coll: CollectionId, id: 
 /// The record an op of a remote or local change is about, when this device evicted it (a chunk: its series'
 /// parent): the op is not applied. Keeps the highest `seq` skipped (0 for a local write), and a write of `by` marks
 /// the record due with its new value and names it in `tags`, so whoever fetches due records hears of it.
+/// A write of `by`, a delete or a restore counts only when its `stamp` is newer than the one that set what is kept:
+/// a change applied again after a server restore (its dedupe row pruned, #385) changes nothing.
 pub(crate) fn skip(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     op: &Op,
-    seq: Seq,
+    (seq, stamp): (Seq, Stamp),
     tags: &mut ChangeTags,
 ) -> Result<bool, StoreError> {
     let Some((coll, id, by)) = evicted_target(conn, schema, space, op)? else { return Ok(false) };
     let (s, i) = (space.as_bytes().as_slice(), id.as_bytes().as_slice());
     raise(conn, space, coll.id, id, seq)?;
+    let (by_stamp, deleted_stamp): (Option<Vec<u8>>, Option<Vec<u8>>) = conn.row(
+        "SELECT by_stamp, deleted_stamp FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
+        params![s, coll.id.0, i],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let newer = |kept: &Option<Vec<u8>>| -> Result<bool, StoreError> {
+        Ok(kept.as_deref().map(dec::<Stamp>).transpose()?.is_none_or(|k| stamp > k))
+    };
+    let st = enc(&stamp)?;
     let written = match op {
         Op::Create { fields, .. } => fields.iter().find(|(t, _)| *t == by).map(|(_, v)| v),
         Op::Set { tag, value, .. } if *tag == by => Some(value),
         _ => None,
     };
     match op {
-        Op::Delete { .. } | Op::Restore { .. } => {
+        Op::Delete { .. } | Op::Restore { .. } if newer(&deleted_stamp)? => {
             let deleted = matches!(op, Op::Delete { .. });
             conn.exec(
-                "UPDATE _ts_evicted SET deleted = ?4 WHERE space = ?1 AND coll = ?2 AND id = ?3",
-                params![s, coll.id.0, i, deleted],
+                "UPDATE _ts_evicted SET deleted = ?4, deleted_stamp = ?5 WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![s, coll.id.0, i, deleted, st],
             )?;
         }
         _ => {}
     }
-    if let Some(Value::I64(v)) = written {
+    if let Some(Value::I64(v)) = written
+        && newer(&by_stamp)?
+    {
         conn.exec(
-            "UPDATE _ts_evicted SET due = 1, by_ms = ?4 WHERE space = ?1 AND coll = ?2 AND id = ?3",
-            params![s, coll.id.0, i, v],
+            "UPDATE _ts_evicted SET due = 1, by_ms = ?4, by_stamp = ?5 WHERE space = ?1 AND coll = ?2 AND id = ?3",
+            params![s, coll.id.0, i, v, st],
         )?;
         tags.record(space, coll.id, id);
     }
@@ -357,7 +371,17 @@ pub(crate) fn too_old(
     Ok(held.is_none().then_some((by.0, v)))
 }
 
-/// Remembers a record as evicted, with its `by` field's tag and value and whether it was in Trash.
+/// The stamps of `record`'s `by` field and of its deletion: what [`skip`] compares a change's stamp with.
+pub(crate) fn stamps_of(record: &Record, by: FieldTag) -> (Option<Stamp>, Option<Stamp>) {
+    let by = match record.fields.get(&by) {
+        Some(FieldState::Register { stamp, .. } | FieldState::Review { stamp, .. }) => Some(*stamp),
+        _ => None,
+    };
+    (by, Some(record.deleted.1))
+}
+
+/// Remembers a record as evicted, with its `by` field's tag and value and whether it was in Trash, and the stamps
+/// that set them ([`stamps_of`]).
 pub(crate) fn mark(
     conn: &Connection,
     space: SpaceId,
@@ -365,12 +389,23 @@ pub(crate) fn mark(
     id: RecordId,
     (tag, by): (u32, i64),
     deleted: bool,
+    (by_stamp, deleted_stamp): (Option<Stamp>, Option<Stamp>),
 ) -> Result<(), StoreError> {
     conn.exec(
-        "INSERT INTO _ts_evicted (space, coll, id, by_tag, by_ms, deleted, seq, due) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0) ON CONFLICT (space, coll, id) DO UPDATE SET by_tag = excluded.by_tag, \
-         by_ms = excluded.by_ms, deleted = excluded.deleted",
-        params![space.as_bytes(), coll.0, id.as_bytes(), tag, by, deleted],
+        "INSERT INTO _ts_evicted (space, coll, id, by_tag, by_ms, deleted, seq, due, by_stamp, deleted_stamp) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, ?8) ON CONFLICT (space, coll, id) DO UPDATE SET \
+         by_tag = excluded.by_tag, by_ms = excluded.by_ms, deleted = excluded.deleted, by_stamp = excluded.by_stamp, \
+         deleted_stamp = excluded.deleted_stamp",
+        params![
+            space.as_bytes(),
+            coll.0,
+            id.as_bytes(),
+            tag,
+            by,
+            deleted,
+            by_stamp.map(|s| enc(&s)).transpose()?,
+            deleted_stamp.map(|s| enc(&s)).transpose()?
+        ],
     )?;
     Ok(())
 }
@@ -467,6 +502,7 @@ fn evict_old(
             if waits.contains(&id) {
                 continue;
             }
+            let stamps = load_base(conn, space, c.id, id)?.map_or((None, None), |r| stamps_of(&r, f.tag));
             conn.exec(&format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"), params![s, i])?;
             conn.exec("DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3", params![s, c.id.0, i])?;
             for child in &children {
@@ -475,7 +511,7 @@ fn evict_old(
                     params![s, child, i],
                 )?;
             }
-            mark(conn, space, c.id, id, (f.tag.0, by), deleted)?;
+            mark(conn, space, c.id, id, (f.tag.0, by), deleted, stamps)?;
             tags.record(space, c.id, id);
         }
     }
