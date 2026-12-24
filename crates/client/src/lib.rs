@@ -28,6 +28,5 @@ pub use msg::{
     About, CURSOR_PARAM, DEFAULT_PAGE, Incoming, LIMIT_PARAM, MAX_PAGE, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed,
 };
 pub use seal::{
-    CaughtUp, Envelope, HeldRules, Keyring, MemoryKeyring, NoKeys, SealError, Writers, franked, franking_of,
-    months_indexed, open, seal,
+    CaughtUp, Envelope, HeldRules, Keyring, MemoryKeyring, NoKeys, SealError, Writers, franked, franking_of, open, seal,
 };

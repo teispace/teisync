@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use prost::Message;
-use teisync_client::{Envelope, HeldRules, Keyring, SealError, StoreKeyring};
+use teisync_client::{Envelope, HeldRules, Keyring, StoreKeyring};
 use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId};
 use teisync_merge::{ChangeSet, Op, Record};
 use teisync_proto::pb;
@@ -159,9 +159,8 @@ async fn ask_server(http: &Http, space: SpaceId, ask: &pb::Fetch) -> Result<pb::
 
 /// [`fetch`] in a private space: asks for the sealed changes of the months `keys` were made in (their UUIDv7 ids;
 /// a record without one is never evicted there), page by page, opens them as the log's changes open, and has the
-/// store make the records again from them ([`Store::fetched_changes`]). A change that doesn't open yet (no key, a
-/// writer the membership log doesn't know, a newer rules policy) leaves the records evicted for now; one refused for
-/// good (a bad signature, a body that disagrees with its header) is left out, as the log leaves it out.
+/// store make the records again from them ([`Store::fetched_changes`]). A change that doesn't open is left out, as
+/// the log leaves it out until it opens.
 async fn fetch_sealed(
     http: &Http,
     ring: &StoreKeyring,
@@ -202,15 +201,13 @@ async fn fetch_sealed(
     {
         let synced = |c, r| s.holds_synced(space, c, r).unwrap_or(true);
         let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
-        for (seq, env) in &sealed {
-            match teisync_client::open(space, env, ring, &writers) {
-                Ok(cs) => changes.push((*seq, cs)),
-                Err(SealError::NoKey(_) | SealError::NotWriter | SealError::Outdated(_)) => {
-                    return Err(Error::Network("a change of the record can't be opened yet".into()));
-                }
-                Err(_) => {}
-            }
-        }
+        // One that doesn't open is left out, as the log leaves it out: the log holds it in quarantine (or will, when
+        // it gets there) and applies it once it opens, to the record then back here.
+        changes.extend(
+            sealed
+                .iter()
+                .filter_map(|(seq, env)| teisync_client::open(space, env, ring, &writers).ok().map(|cs| (*seq, cs))),
+        );
     }
     restored_meanwhile(&s, epoch.as_deref())?;
     Ok(s.fetched_changes(space, Seq(as_of.unwrap_or_default()), &changes, keys, opened)?)

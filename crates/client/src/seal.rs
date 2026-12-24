@@ -374,21 +374,13 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
             )
             // The server hands an old record's changes back by the month it was made in (load by recency, §6.3).
             .chain(
-                teisync_store::touches_recent(schema, &cs.ops)
-                    .then(|| teisync_proto::months_ext(&cs.created_months()))
-                    .flatten()
+                teisync_proto::months_ext(&teisync_store::recent_months(schema, &cs.ops))
                     .map(|b| (teisync_proto::EXT_MONTHS, b)),
             )
             .collect(),
         body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
     };
     Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
-}
-
-/// Whether a sealed change carries a months index (load by recency, design §6.3): the server can hand it back with
-/// the months of the records it touches. Always `false` for a plain change.
-pub fn months_indexed(env: &Envelope) -> bool {
-    matches!(env, Envelope::Sealed(s) if s.header.ext.contains_key(&teisync_proto::EXT_MONTHS))
 }
 
 /// Who may write what in a space, as devices check a sealed change's author (design §7.3, §14.1 Rules): a list of
@@ -567,9 +559,11 @@ pub fn open(
     {
         return Err(SealError::Mismatch("the sealed body disagrees with its kv index"));
     }
-    // The server hands changes back by their months index: it must name the months of the records the body touches.
+    // The server hands changes back by their months index: it may name only months of records the body touches (an
+    // op this build doesn't know may touch others). A month it leaves out keeps that record whole on each device.
     if let Some(months) = teisync_proto::months_from_ext(&h.ext)?
-        && months != cs.created_months()
+        && !cs.ops.iter().any(Op::is_unknown)
+        && !months.is_subset(&cs.created_months())
     {
         return Err(SealError::Mismatch("the sealed body disagrees with its months index"));
     }

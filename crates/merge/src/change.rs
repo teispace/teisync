@@ -249,8 +249,8 @@ pub fn kv_key(ops: &[Op]) -> Option<(CollectionId, &[u8])> {
 pub const MAX_MONTHS: usize = 1024;
 
 /// The months the records `ops` touch were made in ([`RecordId::created_month`]): each op's record, or for a series
-/// chunk or a series delete its parent; ids that aren't UUIDv7 have none. A sealed change of a collection that loads
-/// by recency carries them in the clear, so the server can hand an old record's changes back (design §6.3, §7.2).
+/// chunk or a series delete its parent; ids that aren't UUIDv7 have none. A sealed change's months index (design §6.3,
+/// §7.2) may name only these.
 pub fn created_months(ops: &[Op]) -> std::collections::BTreeSet<u32> {
     ops.iter()
         .filter_map(|op| match (op, op.series_chunk()) {

@@ -8,7 +8,7 @@ use teisync_merge::{ChangeSet, Record};
 use teisync_store::{FeedList, Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
-use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, months_indexed, open, seal};
+use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -978,8 +978,8 @@ impl SyncEngine {
         let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
         let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
         // Load by recency in a private space: which records the server can hand back by month (§6.3).
-        let indexed: BTreeSet<ChangeId> =
-            changes.iter().filter(|(_, e)| months_indexed(e)).map(|(_, e)| e.change_id()).collect();
+        let indexed: BTreeMap<ChangeId, BTreeSet<u32>> =
+            changes.iter().filter_map(|(_, e)| Some((e.change_id(), e.months_index().ok().flatten()?))).collect();
         let (opened, held, franked) = self.open_run(space, &writers, changes.into_iter());
         if self.keyring.is_private(space) {
             store.note_months(space, &opened, &indexed)?;
@@ -1025,7 +1025,7 @@ impl SyncEngine {
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
         type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
         let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
-        let mut indexed: BTreeSet<ChangeId> = BTreeSet::new();
+        let mut indexed: BTreeMap<ChangeId, BTreeSet<u32>> = BTreeMap::new();
         let schema = store.shared_schema();
         let mut kinds: BTreeMap<SpaceId, Option<String>> = BTreeMap::new();
         for q in store.quarantined()? {
@@ -1038,8 +1038,8 @@ impl SyncEngine {
             if let Ok(env) = Envelope::from_bytes(&q.body)
                 && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &writers)
             {
-                if months_indexed(&env) {
-                    indexed.insert(cs.change_id);
+                if let Ok(Some(months)) = env.months_index() {
+                    indexed.insert(cs.change_id, months);
                 }
                 let (changes, franks) = by_space.entry(q.space).or_default();
                 changes.push((q.seq, cs));

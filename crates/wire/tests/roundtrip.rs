@@ -454,7 +454,6 @@ fn sealed_changes_of_recent_records_show_their_months_and_must_not_lie() {
     // The server sees the months the records were made in, nothing else of them.
     let months = BTreeSet::from([54 * 12 + 2, 54 * 12 + 4]);
     assert_eq!(sealed.months_index().unwrap(), Some(months.clone()));
-    assert!(teisync_client::months_indexed(&sealed));
     assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
     // A chunk of a ride's track says the ride's month.
     let mut chunk = change(space);
@@ -470,12 +469,14 @@ fn sealed_changes_of_recent_records_show_their_months_and_must_not_lie() {
         tag: teisync_foundation::FieldTag(1),
         value: Value::from("x"),
     }];
-    let note = seal(note, &keys, &schema).unwrap();
-    assert_eq!(note.months_index().unwrap(), None);
-    assert!(!teisync_client::months_indexed(&note));
+    assert_eq!(seal(note.clone(), &keys, &schema).unwrap().months_index().unwrap(), None);
+    // In a change that touches both, only the ride's month shows.
+    note.ops.push(at(may));
+    assert_eq!(seal(note, &keys, &schema).unwrap().months_index().unwrap(), Some(BTreeSet::from([54 * 12 + 4])));
     assert_eq!(Envelope::Plain(cs.clone()).months_index().unwrap(), None);
 
-    // A writer whose header names other months than its body's records is caught by every member that opens it.
+    // A writer whose header names a month no record of its body was made in is caught by every member that opens
+    // it; one that leaves a month out only keeps that record whole on devices.
     let forge = |ext: Vec<u8>| {
         let input = SealInput {
             change_id: cs.change_id,
@@ -491,9 +492,10 @@ fn sealed_changes_of_recent_records_show_their_months_and_must_not_lie() {
         let key = keys.current(space).unwrap();
         Envelope::Sealed(SealedChange::seal(&key, &keys.device_keys().unwrap(), &input).unwrap())
     };
+    let more = forge(teisync_proto::months_ext(&BTreeSet::from([54 * 12 + 2, 54 * 12 + 4, 54 * 12 + 9])).unwrap());
+    assert!(matches!(open(space, &more, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
     let fewer = forge(teisync_proto::months_ext(&BTreeSet::from([54 * 12 + 2])).unwrap());
-    assert!(matches!(open(space, &fewer, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
-    assert!(open(space, &forge(teisync_proto::months_ext(&months).unwrap()), &keys, &[1, 2]).is_ok());
+    assert!(open(space, &fewer, &keys, &[1, 2]).is_ok());
     // An index that doesn't read, or lists months out of order or twice, is an error for the server as well.
     for bad in [vec![0xff], teisync_proto::pb::MonthsIndexMsg { months: vec![5, 3] }.encode_to_vec()] {
         assert!(forge(bad).months_index().is_err());

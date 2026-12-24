@@ -259,8 +259,9 @@ message KvIndexMsg {
 // a collection loading by recency carries it in its header's ext slot (key 4), so the server can hand back the
 // changes of an old record's month without reading them. Members check it against the body when they open the change.
 message MonthsIndexMsg {
-  // Months since January 1970 (UTC) of the UUIDv7 ids of the records touched (a chunk's or a series delete's:
-  // its parent), ascending, each once. Ids that aren't UUIDv7 add none.
+  // Months since January 1970 (UTC) of the UUIDv7 ids of the records of collections loading by recency it touches (a
+  // chunk's or a series delete's: its parent), ascending, each once. Ids that aren't UUIDv7 add none. Members refuse
+  // a month no record of the body was made in.
   repeated uint32 months = 1;
 }
 

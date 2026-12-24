@@ -19,7 +19,7 @@
 //! - **Private spaces.** [`Store::note_months`] hears which changes of a run carried the months index before they
 //!   apply; one that didn't keeps the records it touches whole from then on, and for a record already evicted it is
 //!   kept (`_ts_stash`) to merge in when the record is back. [`Store::fetched_changes`] takes records back from the
-//!   opened changes of their months: each record's merge state is made again from them.
+//!   opened changes of their months: each record's merge state and series are made again from them.
 //! - **A bootstrap snapshot** stores an old record of such a collection as evicted straight away.
 //! - **A schema** that drops `load` by recency, or widens its window, makes the records it would keep due.
 
@@ -163,23 +163,23 @@ impl Store {
         Ok(tags)
     }
 
-    /// Hears which changes of a run about to apply in private `space` carried a months index (`indexed`, by change
-    /// id; the device's own changes count as their sealing gave them one): a record may be evicted there only while
-    /// every change applied to it since its create did, as the server hands back only those. A change without one
-    /// keeps the records it touches whole from then on; for a record already evicted it is kept to merge in when
-    /// the record comes back ([`Store::fetched_changes`]).
+    /// Hears the months index each change of a run about to apply in private `space` carried (`indexed`, by change
+    /// id; none for a change not named): a record may be evicted there only while every change applied to it since
+    /// its create named its month, as the server hands back only those. A change that didn't keeps the records it
+    /// touches whole from then on; for a record already evicted it is kept to merge in when the record comes back
+    /// ([`Store::fetched_changes`]).
     pub fn note_months(
         &mut self,
         space: SpaceId,
         changes: &[(Seq, ChangeSet)],
-        indexed: &BTreeSet<ChangeId>,
+        indexed: &BTreeMap<ChangeId, BTreeSet<u32>>,
     ) -> Result<(), StoreError> {
         if !self.schema.collections.values().any(|c| c.load.recent().is_some()) {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
         for (seq, cs) in changes {
-            note(&tx, &self.schema, space, *seq, cs, indexed.contains(&cs.change_id))?;
+            note(&tx, &self.schema, space, *seq, cs, indexed.get(&cs.change_id))?;
         }
         tx.commit()?;
         Ok(())
@@ -206,13 +206,17 @@ impl Store {
                 continue;
             }
             let kept = stash_of(&tx, space, coll, id)?;
+            let mut all: Vec<&(Seq, ChangeSet)> = changes.iter().chain(&kept).collect();
+            all.sort_by_key(|(seq, _)| *seq);
             let (kind_of, policy) = kinds(&self.schema, coll);
             let mut rec = Record::new(coll, id);
-            for (_, cs) in changes.iter().chain(&kept) {
+            for (_, cs) in all {
                 rec.apply_change(cs, &kind_of, policy);
-                chunks.extend(chunks_of(cs, id));
+                chunks.extend(series_ops(cs, id));
             }
-            if rec.created.is_none() && rec.fields.is_empty() {
+            // Without its create, the answer misses changes (indexed by a server node that didn't index them yet):
+            // the record stays evicted rather than come back short.
+            if rec.created.is_none() {
                 continue;
             }
             if !kept.is_empty() {
@@ -287,7 +291,11 @@ fn take_back(
     let parents: BTreeSet<RecordId> = back.iter().map(|(_, i)| *i).collect();
     let mut tags = ChangeTags::default();
     for op in chunks {
-        if op.series_chunk().is_some_and(|(k, _)| parents.contains(&k.parent)) {
+        let parent = match op {
+            Op::DeleteSeries { parent, .. } => Some(*parent),
+            _ => op.series_chunk().map(|(k, _)| k.parent),
+        };
+        if parent.is_some_and(|p| parents.contains(&p)) {
             crate::series::apply(tx, schema, space, op, &mut tags)?;
         }
     }
@@ -422,10 +430,18 @@ pub fn touches_recent(schema: &Schema, ops: &[Op]) -> bool {
     ops.iter().any(|op| recent_target(schema, op).is_some())
 }
 
-/// Whether this device's own change `cs` went out with a months index: [`touches_recent`], and its records were made
-/// in at least one and at most [`MAX_MONTHS`] months.
-fn own_indexed(schema: &Schema, cs: &ChangeSet) -> bool {
-    touches_recent(schema, &cs.ops) && (1..=MAX_MONTHS).contains(&cs.created_months().len())
+/// The months the records of collections loading by recency that `ops` touch were made in (a chunk or a series
+/// delete: its parent's), as a sealed change's months index names them (design §7.2); ids that aren't UUIDv7 add
+/// none.
+pub fn recent_months(schema: &Schema, ops: &[Op]) -> BTreeSet<u32> {
+    ops.iter().filter_map(|op| recent_target(schema, op)).filter_map(|(_, id, _)| id.created_month()).collect()
+}
+
+/// The months index this device's own change `cs` went out with: [`recent_months`], when they are at most
+/// [`MAX_MONTHS`].
+fn own_months(schema: &Schema, cs: &ChangeSet) -> BTreeSet<u32> {
+    let months = recent_months(schema, &cs.ops);
+    if months.len() <= MAX_MONTHS { months } else { BTreeSet::new() }
 }
 
 /// Whether the last handshake granted `space` as a private space.
@@ -435,19 +451,22 @@ pub(crate) fn is_private(conn: &Connection, space: SpaceId) -> Result<bool, Stor
     Ok(mode.and_then(SpaceMode::from_code) == Some(SpaceMode::Private))
 }
 
-/// [`Store::note_months`] for one change applied at `seq` (0 for this device's own, before the server took it).
+/// [`Store::note_months`] for one change applied at `seq` (0 for this device's own, before the server took it), with
+/// the months its index named.
 fn note(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     seq: Seq,
     cs: &ChangeSet,
-    indexed: bool,
+    months: Option<&BTreeSet<u32>>,
 ) -> Result<(), StoreError> {
     let s = space.as_bytes().as_slice();
     for op in &cs.ops {
         let Some((coll, id, _)) = recent_target(schema, op) else { continue };
         let i = id.as_bytes().as_slice();
+        // The server hands this change back with the record only when its index names the record's month.
+        let indexed = id.created_month().is_some_and(|m| months.is_some_and(|ms| ms.contains(&m)));
         if is_evicted(conn, space, coll.id, id)? {
             if !indexed {
                 conn.exec(
@@ -456,7 +475,7 @@ fn note(
                     params![s, coll.id.0, i, cs.change_id.as_bytes(), seq.0 as i64, enc(cs)?],
                 )?;
             }
-        } else if !indexed || id.created_month().is_none() {
+        } else if !indexed {
             conn.exec(
                 "INSERT INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, 0) \
                  ON CONFLICT (space, coll, id) DO UPDATE SET ok = 0",
@@ -481,7 +500,7 @@ pub(crate) fn note_own(
     cs: &ChangeSet,
 ) -> Result<(), StoreError> {
     if is_private(conn, space)? && schema.collections.values().any(|c| c.load.recent().is_some()) {
-        note(conn, schema, space, seq, cs, own_indexed(schema, cs))?;
+        note(conn, schema, space, seq, cs, Some(&own_months(schema, cs)))?;
     }
     Ok(())
 }
@@ -506,9 +525,15 @@ fn stash_of(
     .collect()
 }
 
-/// The chunk ops of `cs` for the series of `parent`.
-fn chunks_of(cs: &ChangeSet, parent: RecordId) -> impl Iterator<Item = Op> + '_ {
-    cs.ops.iter().filter(move |op| op.series_chunk().is_some_and(|(k, _)| k.parent == parent)).cloned()
+/// The ops of `cs` on the series of `parent`: its chunks and series deletes, in order.
+fn series_ops(cs: &ChangeSet, parent: RecordId) -> impl Iterator<Item = Op> + '_ {
+    cs.ops
+        .iter()
+        .filter(move |op| match op {
+            Op::DeleteSeries { parent: p, .. } => *p == parent,
+            _ => op.series_chunk().is_some_and(|(k, _)| k.parent == parent),
+        })
+        .cloned()
 }
 
 /// Whether every change this device applied to record `id` of private `space` carried a months index: the server

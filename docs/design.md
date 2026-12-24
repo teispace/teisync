@@ -604,22 +604,26 @@ since the server opens old values by it.
     the month a record was made in and the device makes the record again from them. A sealed change that touches a
     record of a collection loading by recency (a chunk or a series delete: its parent) carries a **months index**
     in its header's `ext[4]` (`MonthsIndexMsg`, §7.2): the calendar months (UTC, counted from January 1970) of the
-    UUIDv7 ids of every record it touches, ascending; ids that aren't UUIDv7 (derived, imported) add none, and a
-    change over more than 1024 months carries none. Members refuse a change whose index disagrees with its body.
+    UUIDv7 ids of the records of such collections it touches, ascending; ids that aren't UUIDv7 (derived, imported)
+    add none, and a change over more than 1024 months carries none. Members refuse an index that names a month no
+    record of the body was made in (unless the body holds an op they don't know); a month it leaves out keeps that
+    record whole on every device.
     The server indexes each change under its months (`change_months`, §8.2) and serves them to members from
     `POST /v1/spaces/{space}/fetch` with `Fetch.months` (§8.1), in log order and by pages, `snapshot_seq` the head
     read first. The device asks for the months of the records it fetches (at most 100 a request), opens the changes
-    as it opens the log's (one that can't open yet, for a key or a writer the membership log doesn't know, leaves the
-    records evicted for now; one refused for good is left out, as the log leaves it out), and merges each record's
-    ops and its series' chunks from scratch; the `snapshot_seq` rule below holds as for readable spaces. A record
-    goes only once every change this device applied to it since its create carried the index (`_ts_bucketed`):
+    as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it opens and
+    then applies it to the record back here), and merges each record's ops, its series' chunks and deletes from
+    scratch; an answer without the record's create (a server node that didn't index it) leaves it evicted, and the
+    `snapshot_seq` rule below holds as for readable spaces. A record goes only once every change this device applied
+    to it since its create named its month (`_ts_bucketed`):
     one written by a device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id,
     stays whole. A change without the index for a record already evicted is kept on the device (`_ts_stash`) and
     merged in when the record is back, which then stays whole. A private space's snapshot never stores a record as
     evicted nor drops a marker. What the server learns, listed in the privacy manifest as the collection's
-    `exposed: created_month`: for each such change the creation months of the records it touches (an edit to
-    something made in March 2024) and so how many changes each month gets; never which record, its collection
-    beyond the blinded one already in the header, or any value. A new device still reads the whole log once.
+    `exposed: created_month`: for each such change the creation months of the records of those collections it
+    touches (an edit to something made in March 2024) and so how many changes each month gets; never which record,
+    its collection beyond the blinded one already in the header, or any value. A new device still reads the whole
+    log once. Servers index only changes they accept with this build: upgrade them before the apps.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
     and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
@@ -1203,8 +1207,8 @@ server drop that key's change. Members then refuse the change and know which dev
 can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
 which in private spaces devices check. The **months index** (`MonthsIndexMsg` in `ext[4]`, only when the change
 touches a record of a collection that loads by recency, §6.3) lists the creation months of the UUIDv7 ids of the
-records the change touches, so the server hands back an old record's month without reading it; members refuse a
-change whose index doesn't match its body. Readable spaces use the same envelope
+records of those collections the change touches, so the server hands back an old record's month without reading it;
+members refuse an index naming a month none of the body's records was made in. Readable spaces use the same envelope
 without encryption, still signed.
 
 ### 7.3 Membership and rotation
