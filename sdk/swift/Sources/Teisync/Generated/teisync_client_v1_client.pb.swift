@@ -2308,8 +2308,9 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
   }
 
   /// The one record for `key` in a table collection (a settings row, one metric per day): created with `fields`
-  /// under its derived id (design §14.1) unless this device holds it already (live, in Trash, or let go of for its
-  /// age), in which case it stays as it is. Its id comes back in WriteReply.created either way.
+  /// under its derived id (design §14.1) unless this device holds its create already (live, in Trash, or let go of
+  /// for its age), in which case it stays as it is. Its id comes back in WriteReply.created either way. A device that
+  /// hasn't caught up with the space doesn't hold a record made elsewhere: ensure such records once it has synced.
   public nonisolated struct Ensure: Sendable {
     // SwiftProtobuf.Message conformance is added in an extension below. See the
     // `Message` and `Message+*Additions` files in the SwiftProtobuf library for

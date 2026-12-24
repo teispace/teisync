@@ -340,4 +340,14 @@ fn offline_ensures_of_one_key_converge_to_one_record() {
     assert_eq!((again, change), (ida, None), "nothing written");
     assert_eq!(a.get(space, "task", ida).unwrap().unwrap().get("name"), Value::from("edited"));
     assert!(a.write(space, |w| w.ensure("prefs", b"k", [])).is_err(), "only table collections");
+
+    // A set on the derived id that arrives before any create leaves a row that is not the record yet: ensure makes it.
+    let other = b.write(space, |w| w.derived_id("task", b"other")).unwrap().0;
+    b.write(space, |w| w.set("task", other, "name", "early")).unwrap();
+    server.sync(&mut b, space);
+    server.sync(&mut a, space);
+    let (made, change) = a.write(space, |w| w.ensure("task", b"other", [("score", 7i64.into())])).unwrap();
+    assert_eq!(made, other);
+    assert!(change.is_some(), "created");
+    assert_eq!(a.get(space, "task", other).unwrap().unwrap().get("score"), Value::I64(7));
 }
