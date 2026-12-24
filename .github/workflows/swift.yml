@@ -16,6 +16,10 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/swift.yml"
+  # Once a night on main, and by hand: a commit whose push run found no macOS runner still gets a result (#403).
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
   # On pull requests only when the package or what it wraps changes (macOS runners are scarce); on main for every
   # Rust change, so a break elsewhere still shows up there.
   pull_request:
