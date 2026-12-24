@@ -16,8 +16,8 @@
 //!   meanwhile is not taken (the record stays evicted and is fetched again). A change that writes `by` marks the
 //!   record due, so one that became recent comes back without being opened ([`Store::due_fetches`]). A write on this
 //!   device goes to the outbox as usual and shows once the record is back.
-//! - **Private spaces.** [`Store::note_months`] hears which changes of a run carried the months index before they
-//!   apply; one that didn't keeps the records it touches whole from then on, and for a record already evicted it is
+//! - **Private spaces.** [`Store::apply_remote_months`] hears which months each change of a run named as it
+//!   applies them; one that didn't keeps the records it touches whole from then on, and for a record already evicted it is
 //!   kept (`_ts_stash`) to merge in when the record is back. [`Store::fetched_changes`] takes records back from the
 //!   opened changes of their months: each record's merge state and series are made again from them.
 //! - **A bootstrap snapshot** stores an old record of such a collection as evicted straight away.
@@ -163,31 +163,24 @@ impl Store {
         Ok(tags)
     }
 
-    /// Hears the months index each change of a run about to apply in private `space` carried (`indexed`, by change
-    /// id; none for a change not named): a record may be evicted there only while every change applied to it since
-    /// its create named its month, as the server hands back only those. A change that didn't keeps the records it
-    /// touches whole from then on; for a record already evicted it is kept to merge in when the record comes back
-    /// ([`Store::fetched_changes`]).
-    pub fn note_months(
+    /// [`Store::apply_remote_quarantining`] for private `space`, hearing the months each change's index named
+    /// (`indexed`, by change id; none for a change not named), in the same transaction as the apply: a record may be
+    /// evicted there only while every change applied to it since its create named its month, as the server hands back
+    /// only those. A change that didn't keeps the records it touches whole from then on; for a record already evicted
+    /// it is kept to merge in when the record comes back ([`Store::fetched_changes`]).
+    pub fn apply_remote_months(
         &mut self,
         space: SpaceId,
         changes: &[(Seq, ChangeSet)],
+        quarantine: &[crate::Quarantined],
         indexed: &BTreeMap<ChangeId, BTreeSet<u32>>,
-    ) -> Result<(), StoreError> {
-        if !self.schema.collections.values().any(|c| c.load.recent().is_some()) {
-            return Ok(());
-        }
-        let tx = self.conn.transaction()?;
-        for (seq, cs) in changes {
-            note(&tx, &self.schema, space, *seq, cs, indexed.get(&cs.change_id))?;
-        }
-        tx.commit()?;
-        Ok(())
+    ) -> Result<ChangeTags, StoreError> {
+        self.apply_noting(space, changes, quarantine, Some(indexed))
     }
 
     /// Takes back evicted records of private `space` from the opened changes of their months the server sent, as
     /// far as seq `as_of` at least (in log order): each of `wanted` is made again from its ops in them and in the
-    /// changes kept for it while it was evicted ([`Store::note_months`]), with the chunks of its series. As
+    /// changes kept for it while it was evicted ([`Store::apply_remote_months`]), with the chunks of its series. As
     /// [`Store::fetched`] for the rest: a record whose skipped changes go past `as_of` stays evicted and due, and
     /// one the changes say nothing of stays evicted. Returns what came back.
     pub fn fetched_changes(
@@ -200,7 +193,7 @@ impl Store {
     ) -> Result<ChangeTags, StoreError> {
         let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
         let tx = self.conn.transaction()?;
-        let (mut records, mut chunks, mut stashed) = (Vec::new(), Vec::new(), BTreeSet::new());
+        let (mut records, mut chunks, mut counts) = (Vec::new(), Vec::new(), BTreeMap::new());
         for &(coll, id) in wanted {
             if !is_evicted(&tx, space, coll, id)? {
                 continue;
@@ -212,6 +205,8 @@ impl Store {
                 .filter(|(_, c)| !stashed_ids.contains(&c.change_id))
                 .filter(|(_, c)| c.ops.iter().any(|op| recent_target(&self.schema, op).is_some_and(|t| t.1 == id)))
                 .collect();
+            // Its own changes, as counted when applied: the server keeps all of them, unlike a series' chunks.
+            let own = answer.iter().filter(|(_, c)| writes_record(&self.schema, c, id)).count() as i64;
             let mut all: Vec<&(Seq, ChangeSet)> = answer.iter().copied().chain(&kept).collect();
             all.sort_by_key(|(seq, _)| *seq);
             let (kind_of, policy) = kinds(&self.schema, coll);
@@ -228,26 +223,26 @@ impl Store {
                 params![space.as_bytes(), coll.0, id.as_bytes()],
                 |r| r.get(0),
             )?;
-            if rec.created.is_none() || applied.is_some_and(|n| (answer.len() as i64) < n) {
+            if rec.created.is_none() || applied.is_some_and(|n| own < n) {
                 tx.exec(
                     "UPDATE _ts_evicted SET due = 0 WHERE space = ?1 AND coll = ?2 AND id = ?3",
                     params![space.as_bytes(), coll.0, id.as_bytes()],
                 )?;
                 continue;
             }
-            if !kept.is_empty() {
-                stashed.insert((coll, id));
-            }
+            counts.insert((coll, id), (own, !kept.is_empty()));
             records.push(rec);
         }
         let (tags, back) = take_back(&tx, &self.schema, space, (as_of, now), &records, &[], &chunks, opened)?;
         for (coll, id) in back {
             let p = params![space.as_bytes(), coll.0, id.as_bytes()];
             tx.exec("DELETE FROM _ts_stash WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
+            // Back with what the answer held of it: a later answer must hold as much.
+            let (n, stashed) = counts.get(&(coll, id)).copied().unwrap_or((0, true));
             tx.exec(
-                "INSERT INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT (space, coll, id) DO UPDATE SET ok = excluded.ok",
-                params![space.as_bytes(), coll.0, id.as_bytes(), !stashed.contains(&(coll, id))],
+                "INSERT INTO _ts_bucketed (space, coll, id, ok, n) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (space, coll, id) DO UPDATE SET ok = excluded.ok, n = excluded.n",
+                params![space.as_bytes(), coll.0, id.as_bytes(), !stashed, n],
             )?;
         }
         tx.commit()?;
@@ -467,9 +462,10 @@ pub(crate) fn is_private(conn: &Connection, space: SpaceId) -> Result<bool, Stor
     Ok(mode.and_then(SpaceMode::from_code) == Some(SpaceMode::Private))
 }
 
-/// [`Store::note_months`] for one change applied at `seq` (0 for this device's own, before the server took it), with
-/// the months its index named. A change this device applied already (met again) changes nothing.
-fn note(
+/// Hears, for one change about to apply at `seq` (0 for this device's own, before the server took it), the months its
+/// index named ([`Store::apply_remote_months`]). A change this device applied already (met again) changes nothing.
+/// Each record's count (`n`) holds only changes with an op of its own: the server drops a deleted series' chunks.
+pub(crate) fn note(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
@@ -477,29 +473,37 @@ fn note(
     cs: &ChangeSet,
     months: Option<&BTreeSet<u32>>,
 ) -> Result<(), StoreError> {
+    // Met again: by its id, or by a seq the space's log is past (its id's row may be gone, #385). Counted once.
     let applied = conn
         .row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(()))
         .optional()?
         .is_some();
-    if applied {
+    let past: i64 = conn
+        .row("SELECT applied_seq FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+    if applied || (seq.0 > 0 && seq.0 as i64 <= past) {
         return Ok(());
     }
     let s = space.as_bytes().as_slice();
-    // Each record once per change, and whether the change creates it.
-    let mut touched: BTreeMap<(CollectionId, RecordId), bool> = BTreeMap::new();
+    // Each record once per change: whether the change creates it, and whether it writes it (not only its chunks).
+    let mut touched: BTreeMap<(CollectionId, RecordId), (bool, bool)> = BTreeMap::new();
     for op in &cs.ops {
         if let Some((coll, id, _)) = recent_target(schema, op) {
-            *touched.entry((coll.id, id)).or_default() |= matches!(op, Op::Create { .. });
+            let t = touched.entry((coll.id, id)).or_default();
+            t.0 |= matches!(op, Op::Create { .. });
+            t.1 |= op.series_chunk().is_none();
         }
     }
-    for ((coll, id), creates) in touched {
+    for ((coll, id), (creates, writes)) in touched {
+        let counts = i64::from(writes);
         let i = id.as_bytes().as_slice();
         // The server hands this change back with the record only when its index names the record's month.
         let indexed = id.created_month().is_some_and(|m| months.is_some_and(|ms| ms.contains(&m)));
         match (is_evicted(conn, space, coll, id)?, indexed) {
             (true, true) => conn.exec(
-                "UPDATE _ts_evicted SET n = n + 1 WHERE space = ?1 AND coll = ?2 AND id = ?3 AND n IS NOT NULL",
-                params![s, coll.0, i],
+                "UPDATE _ts_evicted SET n = n + ?4 WHERE space = ?1 AND coll = ?2 AND id = ?3 AND n IS NOT NULL",
+                params![s, coll.0, i, counts],
             )?,
             (true, false) => conn.exec(
                 "INSERT OR IGNORE INTO _ts_stash (space, coll, id, change_id, seq, change) \
@@ -513,16 +517,16 @@ fn note(
             )?,
             // A record held from before (no row) never was: only its create starts it.
             (false, true) => conn.exec(
-                "INSERT INTO _ts_bucketed (space, coll, id, ok, n) VALUES (?1, ?2, ?3, ?4, 1) \
-                 ON CONFLICT (space, coll, id) DO UPDATE SET n = n + 1",
-                params![s, coll.0, i, creates],
+                "INSERT INTO _ts_bucketed (space, coll, id, ok, n) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (space, coll, id) DO UPDATE SET n = n + excluded.n",
+                params![s, coll.0, i, creates, counts],
             )?,
         };
     }
     Ok(())
 }
 
-/// [`Store::note_months`] for this device's own change `cs`, which the server took at `seq`, when `space` is private.
+/// [`note`] for this device's own change `cs`, which the server took at `seq`, when `space` is private.
 pub(crate) fn note_own(
     conn: &Connection,
     schema: &Schema,
@@ -557,6 +561,11 @@ fn stash_of(
         Ok((Seq(u64::try_from(seq).unwrap_or(0)), dec(&b)?))
     })
     .collect()
+}
+
+/// Whether `cs` has an op of record `id` itself (not only its series' chunks): the changes a record's count holds.
+fn writes_record(schema: &Schema, cs: &ChangeSet, id: RecordId) -> bool {
+    cs.ops.iter().any(|op| op.series_chunk().is_none() && recent_target(schema, op).is_some_and(|t| t.1 == id))
 }
 
 /// The ops of `cs` on the series of `parent`: its chunks and series deletes, in order.

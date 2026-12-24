@@ -1000,9 +1000,10 @@ impl SyncEngine {
                 .iter()
                 .filter_map(|(_, cs)| Some((cs.change_id, named_months(keys, space, named.get(&cs.change_id)?, cs))))
                 .collect();
-            store.note_months(space, &opened, &indexed)?;
+            store.apply_remote_months(space, &opened, &held, &indexed)?;
+        } else {
+            store.apply_remote_quarantining(space, &opened, &held)?;
         }
-        store.apply_remote_quarantining(space, &opened, &held)?;
         store.put_franking(space, &franked)
     }
 
@@ -1066,9 +1067,10 @@ impl SyncEngine {
         }
         for (space, (changes, franks)) in by_space {
             if self.keyring.is_private(space) {
-                store.note_months(space, &changes, &indexed)?;
+                store.apply_remote_months(space, &changes, &[], &indexed)?;
+            } else {
+                store.apply_remote(space, &changes)?;
             }
-            store.apply_remote(space, &changes)?;
             store.put_franking(space, &franks)?;
         }
         Ok(())

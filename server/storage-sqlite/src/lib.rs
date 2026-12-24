@@ -770,6 +770,29 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
+        let rows = rows.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction().db()?;
+            let mut added = 0u64;
+            {
+                let mut st = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO change_months (tenant_id, space_id, month, change_seq)
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .db()?;
+                for (seq, month) in &rows {
+                    added +=
+                        st.execute(params![t.as_bytes(), s.as_bytes(), month.as_slice(), seq.0 as i64]).db()? as u64;
+                }
+            }
+            tx.commit().db()?;
+            Ok(added)
+        })
+        .await
+    }
+
     async fn month_changes(
         &self,
         t: TenantId,

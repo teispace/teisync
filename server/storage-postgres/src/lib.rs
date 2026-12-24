@@ -1118,6 +1118,24 @@ impl SyncStore for PgStore {
         Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
     }
 
+    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let client = self.client().await?;
+        let months: Vec<&[u8]> = rows.iter().map(|r| r.1.as_slice()).collect();
+        let changes: Vec<i64> = rows.iter().map(|r| r.0.0 as i64).collect();
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO change_months (tenant_id, space_id, month, change_seq)
+                 SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[]) ON CONFLICT DO NOTHING",
+            )
+            .await
+            .pg()?;
+        let n = client.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &months, &changes]).await.pg()?;
+        Ok(n)
+    }
+
     async fn month_changes(
         &self,
         t: TenantId,

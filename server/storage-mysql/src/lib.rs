@@ -1160,6 +1160,24 @@ impl SyncStore for MyStore {
         Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
     }
 
+    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
+        let mut added = 0;
+        let mut conn = self.conn().await?;
+        for chunk in rows.chunks(CHUNK) {
+            let mut p = Vec::with_capacity(chunk.len() * 4);
+            for (seq, month) in chunk {
+                p.extend([b(t.as_bytes()), b(s.as_bytes()), b(month), u(seq.0)]);
+            }
+            let sql = format!(
+                "INSERT IGNORE INTO change_months (tenant_id, space_id, month, change_seq) VALUES {}",
+                marks(chunk.len(), 4)
+            );
+            conn.exec_drop(sql, p).await.my()?;
+            added += conn.affected_rows();
+        }
+        Ok(added)
+    }
+
     async fn month_changes(
         &self,
         t: TenantId,

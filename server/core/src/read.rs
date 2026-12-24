@@ -338,6 +338,32 @@ impl<S: SyncStore> Server<S> {
         Ok(FetchedMonths { as_of: page.head, changes, more: page.has_more })
     }
 
+    /// Indexes by blinded month the sealed changes of private `space` that carry a months index but have no index rows
+    /// (accepted by a node without this build, design §6.3): reads its whole log, a page at a time, and adds what is
+    /// missing. Other spaces have nothing to index. Returns how many rows were added.
+    pub async fn backfill_months(&self, tenant: TenantId, space: &SpaceInfo) -> Result<u64, CoreError> {
+        if space.mode != SpaceMode::Private {
+            return Ok(0);
+        }
+        let (mut after, mut added) = (Seq(space.floor.0.saturating_sub(1)), 0);
+        loop {
+            let page = self.store.changes_after(tenant, space.id, after, teisync_storage::Limit::rows(500)).await?;
+            let rows: Vec<(Seq, [u8; 16])> = page
+                .changes
+                .iter()
+                .filter_map(|c| Some((c.seq, crate::decode_body(space.mode, &c.body)?.months_index().ok()??)))
+                .flat_map(|(seq, months)| months.into_iter().map(move |m| (seq, m)))
+                .collect();
+            if !rows.is_empty() {
+                added += self.store.index_months(tenant, space.id, &rows).await?;
+            }
+            match page.changes.last() {
+                Some(last) if page.has_more => after = last.seq,
+                _ => return Ok(added),
+            }
+        }
+    }
+
     /// The checks every read of `space`'s records passes (see [`Server::read_records`]): its info, and for an account
     /// its membership (`Some`), which may read the space.
     pub(crate) async fn read_gate(

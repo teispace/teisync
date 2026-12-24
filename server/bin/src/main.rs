@@ -26,6 +26,7 @@ mod export_zip;
 mod intents;
 mod ledger;
 mod member_expiry;
+mod months_backfill;
 mod notify;
 mod openapi;
 #[cfg(feature = "otel")]
@@ -456,6 +457,8 @@ async fn serve<S: SyncStore, B: Bus>(
     // So do collections whose `fts` fields changed: their search index (design §14.2 B6), in the background.
     build_search(server.clone());
     retention::start(server.clone(), config.tenant_ids()?, clock.clone(), &config.retention);
+    // Private spaces' changes a node took without indexing their months (load by recency), in the background.
+    months_backfill::start(server.clone(), config.tenant_ids()?);
     if config.metrics.listen.is_some() {
         storage_size::start(store.clone(), std::time::Duration::from_secs(config.metrics.storage_size_secs));
     }

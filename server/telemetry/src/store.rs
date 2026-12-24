@@ -1125,6 +1125,10 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("series_chunks", self.0.series_chunks(t, s, series, after, limit)).await
     }
 
+    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
+        timed("index_months", self.0.index_months(t, s, rows)).await
+    }
+
     async fn month_changes(
         &self,
         t: TenantId,

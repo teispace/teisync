@@ -408,12 +408,42 @@ impl Store {
         quarantine: &[Quarantined],
         advance: bool,
     ) -> Result<ChangeTags, StoreError> {
+        self.apply_with(space, changes, quarantine, (advance, None))
+    }
+
+    /// [`Store::apply_remote_quarantining`], hearing the months each change named ([`Store::apply_remote_months`]).
+    pub(crate) fn apply_noting(
+        &mut self,
+        space: SpaceId,
+        changes: &[(Seq, ChangeSet)],
+        quarantine: &[Quarantined],
+        indexed: Option<&BTreeMap<ChangeId, BTreeSet<u32>>>,
+    ) -> Result<ChangeTags, StoreError> {
+        self.apply_with(space, changes, quarantine, (true, indexed))
+    }
+
+    /// The apply itself: `advance` as in [`Store::apply_remote`]; `indexed` the months each remote change named in a
+    /// private space (load by recency), heard in the same transaction; this device's own change (an ack, not
+    /// `advance`) is heard as it was sealed.
+    fn apply_with(
+        &mut self,
+        space: SpaceId,
+        changes: &[(Seq, ChangeSet)],
+        quarantine: &[Quarantined],
+        (advance, indexed): (bool, Option<&BTreeMap<ChangeId, BTreeSet<u32>>>),
+    ) -> Result<ChangeTags, StoreError> {
         let wall = self.wall.now_ms();
         let tx = self.conn.transaction()?;
         let mut tags = ChangeTags::default();
+        let recency = self.schema.collections.values().any(|c| c.load.recent().is_some());
         for (seq, cs) in changes {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
+            match indexed {
+                Some(months) if recency => recent::note(&tx, &self.schema, space, *seq, cs, months.get(&cs.change_id))?,
+                None if !advance => recent::note_own(&tx, &self.schema, space, *seq, cs)?,
+                _ => {}
+            }
             tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
@@ -489,8 +519,8 @@ impl Store {
             }
         }
         drop(st);
-        // In a private space, whether its records may be evicted (load by recency) follows what it was sealed with.
-        recent::note_own(&self.conn, &self.schema, space, seq, &cs)?;
+        // In a private space, whether its records may be evicted (load by recency) follows what it was sealed with:
+        // heard as it applies.
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 

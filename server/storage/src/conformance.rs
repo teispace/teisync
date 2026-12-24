@@ -616,6 +616,10 @@ pub async fn month_changes_by_month<S: SyncStore>(store: &S) {
         store.month_changes(TenantId::new_random(), s, &[[3; 16]], Seq::ZERO, Limit::rows(10)).await,
         Err(StoreError::SpaceNotFound)
     ));
+    // A change a node took without indexing it is indexed later (the back-fill); rows already there stay once.
+    assert_eq!(store.index_months(t, s, &[(Seq(3), [9; 16]), (Seq(1), [3; 16])]).await.unwrap(), 1);
+    assert_eq!(seqs(&read(&[[9; 16]], 0, 10).await.unwrap()), vec![3]);
+    assert_eq!(seqs(&read(&[[3; 16]], 0, 10).await.unwrap()), vec![1, 2], "seq 1 is under March once");
     // Pruning drops what it prunes from the index too (a read past the floor finds nothing of it).
     store.prune(t, s, Seq(2)).await.unwrap();
     assert_eq!(seqs(&read(&[[3; 16]], 0, 10).await.unwrap()), vec![2]);

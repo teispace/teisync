@@ -644,11 +644,15 @@ since the server opens old values by it.
     epoch it holds a key of (at most 100 buckets a request, the lowest `snapshot_seq` of the requests counting), opens
     the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
-    from scratch; an answer without the record's create, or with fewer of its changes than this device applied
-    naming its month (counted per record, `n`; a server node that didn't index them), leaves it evicted and not due,
-    and the `snapshot_seq` rule below holds as for readable spaces. An evicted record counts as held when a member
-    judges a change's write rules. A server restore drops what was kept for evicted records and their counts, and the
-    log read again keeps and counts them anew. A record goes only once every change this device
+    from scratch; an answer without the record's create, or with fewer of its own changes (not its series' chunks,
+    which a series delete drops) than this device applied naming its month (counted per record as each change
+    applies, in the same transaction, once per change), leaves it evicted and not due, to be opened again later, and
+    the `snapshot_seq` rule below holds as for readable spaces. A record back keeps the count of what its answer held.
+    An evicted record counts as held when a member judges a change's write rules. A server restore resets the counts
+    (the restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied
+    to the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
+    each start it indexes the changes a node took without indexing them (a node without this build in a rolling
+    deploy, or devices updated before the servers): a record whose answer was short comes back once opened after. A record goes only once every change this device
     applied to it since its create named its month (`_ts_bucketed`): one written by a device whose schema didn't load
     the collection by recency yet, or one without a UUIDv7 id, stays whole. A change without its month for a record
     already evicted is kept on the device (`_ts_stash`) and merged in when the record is back, which then stays
@@ -657,7 +661,7 @@ since the server opens old values by it.
     changes touch records made in the same month, and how many changes each such month gets; never which month, which
     record, its collection beyond the blinded one already in the header, or any value. After a rotation the buckets
     change, so a member removed with it can't compute later ones. A new device still reads the whole log once.
-    Servers index only changes they accept with this build: upgrade them before the apps.
+    Upgrading servers before the apps avoids short answers until the back-fill runs.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
     and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
@@ -2034,6 +2038,7 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
     async fn series_chunks(&self, t: TenantId, s: SpaceId, series: SeriesKey, after: Option<(u64, Seq)>, limit: u32)
         -> Result<Vec<SeriesChunkRow>, StoreError>;
+    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError>;
     async fn month_changes(&self, t: TenantId, s: SpaceId, months: &[[u8; 16]], after: Seq, limit: Limit)
         -> Result<ChangePage, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;

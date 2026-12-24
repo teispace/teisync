@@ -150,9 +150,11 @@ fn five_years_in(schema: &str, mode: SpaceMode) -> (Store, SpaceId, Vec<i64>, Ve
             server.change(space, now, vec![chunk(id, now, 300)]),
         ];
         if mode == SpaceMode::Private {
-            s.note_months(space, &changes, &indexed(&s, &changes)).unwrap();
+            let named = indexed(&s, &changes);
+            s.apply_remote_months(space, &changes, &[], &named).unwrap();
+        } else {
+            s.apply_remote(space, &changes).unwrap();
         }
-        s.apply_remote(space, &changes).unwrap();
         log.extend(changes);
         if day % 365 == 364 {
             sizes.push(used(&s));
@@ -311,7 +313,7 @@ fn a_bootstrap_stores_old_records_as_evicted_and_private_spaces_keep_theirs() {
     assert!(title(&s, space, new).is_some());
 
     // A private space syncs in full too, but its server hands a record back only by the changes of its month, and
-    // only when every change of it said its month (`note_months`): nothing these changes touched goes there.
+    // only when every change of it said its month (`apply_remote_months`): nothing these changes touched goes there.
     let private = SpaceId::new_v7(2);
     let g = |space, mode| SpaceGrant {
         space,
@@ -565,12 +567,11 @@ fn a_private_space_evicts_only_what_its_server_can_hand_back_and_keeps_changes_w
             if with_months {
                 sent.extend(indexed(s, &changes));
             }
-            s.note_months(space, &changes, &sent).unwrap();
-            s.apply_remote(space, &changes).unwrap();
+            s.apply_remote_months(space, &changes, &[], &sent).unwrap();
             log.extend(changes);
         };
     let (old, unmarked, derived) =
-        (RecordId::new_v7(start), RecordId::new_v7(start + 1), RecordId::derived(space, RIDE, b"settings"));
+        (RecordId::new_v7(start), RecordId::new_v7(start + 1), not_v7(RecordId::derived(space, RIDE, b"settings")));
     let made = vec![
         server.change(space, start, vec![ride(old, "old ride", start)]),
         server.change(space, start, vec![chunk(old, start, 50)]),
@@ -645,15 +646,14 @@ fn a_series_delete_kept_while_a_private_record_was_away_still_deletes_its_track(
         server.change(space, start, vec![ride(old, "old ride", start)]),
         server.change(space, start, vec![chunk(old, start, 50)]),
     ];
-    s.note_months(space, &made, &indexed(&s, &made)).unwrap();
-    s.apply_remote(space, &made).unwrap();
+    let named = indexed(&s, &made);
+    s.apply_remote_months(space, &made, &[], &named).unwrap();
     wall.0.store(start + 100 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", old).unwrap());
     // An older device (no months index) deletes the track while the ride is away: kept here, and applied in order.
     let gone = vec![server.change(space, start, vec![Op::DeleteSeries { coll: TRACK, parent: old }])];
-    s.note_months(space, &gone, &BTreeMap::new()).unwrap();
-    s.apply_remote(space, &gone).unwrap();
+    s.apply_remote_months(space, &gone, &[], &BTreeMap::new()).unwrap();
     let head = Seq(server.seq);
     s.fetched_changes(space, head, &made, &[(RIDE, old)], true).unwrap();
     assert!(title(&s, space, old).is_some());
@@ -661,10 +661,85 @@ fn a_series_delete_kept_while_a_private_record_was_away_still_deletes_its_track(
     // An answer without the ride's create (a server that didn't index it) leaves it evicted.
     let other = RecordId::new_v7(start + 1);
     let made = vec![server.change(space, start, vec![ride(other, "other", start)])];
-    s.note_months(space, &made, &indexed(&s, &made)).unwrap();
-    s.apply_remote(space, &made).unwrap();
+    let named = indexed(&s, &made);
+    s.apply_remote_months(space, &made, &[], &named).unwrap();
     s.evict_old().unwrap();
     let like = vec![server.change(space, start, vec![Op::Add { coll: RIDE, rec: other, tag: FieldTag(3), delta: 1 }])];
     s.fetched_changes(space, Seq(server.seq), &like, &[(RIDE, other)], true).unwrap();
     assert!(s.is_evicted(space, "ride", other).unwrap());
+}
+
+/// Applies `changes` to private `space` as the engine does, each naming the months of the records it touches.
+fn take_private(s: &mut Store, space: SpaceId, changes: &[(Seq, ChangeSet)]) {
+    let named = indexed(s, changes);
+    s.apply_remote_months(space, changes, &[], &named).unwrap();
+}
+
+#[test]
+fn a_private_records_count_survives_its_track_deleted_retries_restores_and_coming_back() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let ride_id = RecordId::new_v7(start);
+    let made = vec![
+        server.change(space, start, vec![ride(ride_id, "ride", start)]),
+        server.change(space, start, vec![chunk(ride_id, start, 50)]),
+        server.change(space, start, vec![Op::Add { coll: RIDE, rec: ride_id, tag: FieldTag(3), delta: 1 }]),
+    ];
+    take_private(&mut s, space, &made);
+    // A run met again (a retry after a failed apply, a log read again) counts once.
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+    let head = Seq(server.seq);
+
+    // The track is deleted while the ride is away: the server drops the chunk's change. The answer, without it,
+    // still holds every change of the ride itself.
+    let deleted = vec![server.change(space, start, vec![Op::DeleteSeries { coll: TRACK, parent: ride_id }])];
+    take_private(&mut s, space, &deleted);
+    let answer: Vec<(Seq, ChangeSet)> = [&made[0], &made[2], &deleted[0]].into_iter().cloned().collect();
+    s.fetched_changes(space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "the chunk's change isn't counted");
+    assert_eq!(points(&s, space, ride_id), 0);
+
+    // Back, it keeps what the answer held: evicted again, a shorter answer is refused.
+    wall.0.store(start + 200 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+    let short: Vec<(Seq, ChangeSet)> = vec![made[0].clone()];
+    s.fetched_changes(space, Seq(server.seq), &short, &[(RIDE, ride_id)], true).unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap(), "two of its changes are missing");
+    let _ = head;
+}
+
+#[test]
+fn a_change_kept_for_an_evicted_private_record_outlives_a_server_restore() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let ride_id = RecordId::new_v7(start);
+    let made = vec![server.change(space, start, vec![ride(ride_id, "ride", start)])];
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    // An older device renames it (no months index): kept here.
+    let rename = vec![server.change(
+        space,
+        start + 1,
+        vec![Op::Set { coll: RIDE, rec: ride_id, tag: FieldTag(1), value: Value::from("renamed") }],
+    )];
+    s.apply_remote_months(space, &rename, &[], &BTreeMap::new()).unwrap();
+    // The server is restored from a backup: what this device applied stays, as for the records it holds.
+    s.note_backend_epoch([1; 16]).unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.fetched_changes(space, Seq(server.seq), &made, &[(RIDE, ride_id)], true).unwrap();
+    assert_eq!(title(&s, space, ride_id), Some(Value::from("renamed")));
+}
+
+/// `id` with its version bits cleared: one in 64 derived ids happens to read as a UUIDv7.
+fn not_v7(id: RecordId) -> RecordId {
+    let mut b = *id.as_bytes();
+    b[6] &= 0x0f;
+    RecordId::from_bytes(b)
 }

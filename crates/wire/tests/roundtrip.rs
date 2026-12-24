@@ -446,7 +446,11 @@ fn sealed_changes_of_recent_records_show_their_months_and_must_not_lie() {
     let space = SpaceId::new_v7(1);
     // 2024-03-01 and 2024-05-01; a derived id has no month.
     let (march, may) = (RecordId::new_v7(1_709_251_200_000), RecordId::new_v7(1_714_521_600_000));
-    let derived = RecordId::derived(space, CollectionId(1), b"k");
+    // One in 64 derived ids happens to read as a UUIDv7: take one that doesn't.
+    let derived = (0u8..=255)
+        .map(|k| RecordId::derived(space, CollectionId(1), &[k]))
+        .find(|id| id.created_month().is_none())
+        .unwrap();
     let at = |rec| Op::Set { coll: CollectionId(1), rec, tag: teisync_foundation::FieldTag(1), value: Value::I64(1) };
     let mut cs = change(space);
     cs.ops = vec![at(march), at(may), at(derived)];
