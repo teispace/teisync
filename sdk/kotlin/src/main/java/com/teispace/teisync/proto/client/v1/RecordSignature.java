@@ -8,7 +8,7 @@ package com.teispace.teisync.proto.client.v1;
 /**
  * <pre>
  * A record's signature. It covers what the record's create wrote (not `local` fields, nor those with their own
- * visibility or `server_encrypt`), so an edit leaves it EDITED with the signed values still readable.
+ * visibility, `server_encrypt` or class c3 or c4), so an edit leaves it EDITED with the signed values still readable.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.RecordSignature}
@@ -606,7 +606,7 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
   /**
    * <pre>
    * A record's signature. It covers what the record's create wrote (not `local` fields, nor those with their own
-   * visibility or `server_encrypt`), so an edit leaves it EDITED with the signed values still readable.
+   * visibility, `server_encrypt` or class c3 or c4), so an edit leaves it EDITED with the signed values still readable.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.RecordSignature}

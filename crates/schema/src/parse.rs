@@ -1714,7 +1714,8 @@ colour="red""#,
             format!(
                 "version = 1\n[collections.service]\nid = 1\n{extra}\nfields = {{ work = {{ tag = 1, type = \"text\" }}, \
                  price = {{ tag = 2, type = \"i64\", visibility = \"roles:[1]\" }}, \
-                 memo = {{ tag = 3, type = \"text\", local = true }}{sig} }}"
+                 memo = {{ tag = 3, type = \"text\", local = true }}, \
+                 owner = {{ tag = 4, type = \"text\", class = \"c3\" }}{sig} }}"
             )
         };
         let sig = ", sig = { tag = 9, type = \"bytes\", signature = true }";
@@ -1724,7 +1725,7 @@ colour="red""#,
         let f = c.signature_field().unwrap();
         assert_eq!((f.tag, f.merge), (FieldTag(9), MergeKind::Immutable));
         let signable: Vec<&str> = c.fields.values().filter(|f| f.signable()).map(|f| f.name.as_str()).collect();
-        assert_eq!(signable, ["work"], "not the signature, a field with its own visibility, nor a local one");
+        assert_eq!(signable, ["work"], "not the signature, a hidden, local or sensitive field");
         let plain = Schema::from_toml(&entry("", "")).unwrap();
         assert!(!plain.collections["service"].signed && plain.collections["service"].signature_field().is_none());
         for (extra, sig, why) in [

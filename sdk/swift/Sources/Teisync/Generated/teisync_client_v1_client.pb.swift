@@ -8674,7 +8674,7 @@ public nonisolated struct Teisync_Client_V1_VerifyRecordReply: Sendable {
 }
 
 /// A record's signature. It covers what the record's create wrote (not `local` fields, nor those with their own
-/// visibility or `server_encrypt`), so an edit leaves it EDITED with the signed values still readable.
+/// visibility, `server_encrypt` or class c3 or c4), so an edit leaves it EDITED with the signed values still readable.
 public nonisolated struct Teisync_Client_V1_RecordSignature: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for

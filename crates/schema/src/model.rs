@@ -298,16 +298,13 @@ pub struct Field {
 }
 
 impl Field {
-    /// Whether a record's signature covers this field's value (design §7.8): a synced field everyone who reads the
-    /// record reads in clear, other than the signature itself. Fields with their own visibility (or `read` group)
-    /// and `server_encrypt` fields are left out, so a signature never shows a reader a value hidden from it, nor
-    /// puts a sealed value on the server in clear.
+    /// Whether a record's signature covers this field's value (design §7.8): one that may go wherever the
+    /// signature field goes. A signature carries the values it signed, in clear to everyone who reads the record and
+    /// to events for the app's backend, so it leaves out the signature itself, `local` fields, fields with their own
+    /// visibility (or `read` group), `server_encrypt` fields and sensitive or secret ones (`c3`, `c4`): it never
+    /// shows a reader a value hidden from it, nor puts a sealed or sensitive value where it may not go.
     pub fn signable(&self) -> bool {
-        !self.signature
-            && !self.local
-            && !self.retired
-            && !self.visibility.is_restricted()
-            && self.server_encrypt.is_none()
+        !self.signature && self.may_index_on_server()
     }
 }
 

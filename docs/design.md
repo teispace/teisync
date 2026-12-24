@@ -1694,9 +1694,11 @@ another space, an export and a local copy. A workshop's service entry still show
   milliseconds) and, for each field the create wrote that a signature covers, the value the record shows right after
   the create (a set's elements once, in their canonical order; a counter's total). Each value is its canonical
   encoding, protobuf `ValueMsg` (maps sorted by key). A signature covers every synced field of the record other than
-  itself, except `local` fields, fields with their own visibility or a restricted `read` group, and `server_encrypt`
-  fields. The bundle carries the signed values, and those would show a reader a value hidden from it, or put a sealed
-  value on the server in the clear. The space is not signed, so a moved record keeps its signature.
+  itself, except `local` fields, fields with their own visibility or a restricted `read` group, `server_encrypt` fields
+  and sensitive or secret ones (`c3`, `c4`, §5.1): `Field::signable`. The bundle carries the signed values in clear to
+  every reader of the record and to events for the app's backend, so those would show a reader a value hidden from it,
+  or put a sealed or sensitive value where it may not go. The space is not signed, so a moved record keeps its
+  signature.
 
   ```
   body   = postcard { collection u32, record (16), signed_ms u64, fields [(tag u32, ValueMsg bytes)] sorted by tag }

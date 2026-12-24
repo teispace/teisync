@@ -13,7 +13,7 @@ public inline fun recordSignature(block: com.teispace.teisync.proto.client.v1.Re
 /**
  * ```
  * A record's signature. It covers what the record's create wrote (not `local` fields, nor those with their own
- * visibility or `server_encrypt`), so an edit leaves it EDITED with the signed values still readable.
+ * visibility, `server_encrypt` or class c3 or c4), so an edit leaves it EDITED with the signed values still readable.
  * ```
  *
  * Protobuf type `teisync.client.v1.RecordSignature`

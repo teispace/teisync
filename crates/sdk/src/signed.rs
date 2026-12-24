@@ -31,7 +31,8 @@ pub(crate) fn open_ring(
 /// A record's signature, checked against the record as this device holds it.
 ///
 /// The signature covers what the record's create wrote (the fields a signature covers: not `local` ones, nor those
-/// with their own visibility or `server_encrypt`), so a later edit leaves it [`SignatureStatus::Edited`]: the
+/// with their own visibility, `server_encrypt` or class `c3`/`c4`), so a later edit leaves it
+/// [`SignatureStatus::Edited`]: the
 /// signed values stay readable in [`RecordSignature::signed`], and [`RecordSignature::edited`] names what changed.
 #[derive(Clone, PartialEq, Debug)]
 #[non_exhaustive]
