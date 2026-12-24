@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use teisync::{
-    AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema,
+    AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, Schema,
     SeriesRange, SpaceId, Store, TenantId, TransferConditions, TransferPlan, TransferPolicy, TransferReport, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
@@ -1549,6 +1549,9 @@ fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail>
                     Op::KvPut { coll, key, value, expires_at } => w.kv_put(&coll, &key, value, expires_at)?,
                     Op::KvDel { coll, key } => w.kv_del(&coll, &key)?,
                     Op::Append { coll, items } => created.push(w.append(&coll, items)?),
+                    Op::Ensure { coll, key, fields } => {
+                        created.push(w.ensure(&coll, &key, fields.iter().map(|(n, v)| (n.as_str(), v.clone())))?);
+                    }
                 }
             }
             if let Some((name, version, args)) = mutation {
@@ -1575,14 +1578,7 @@ fn derive_id(client: &Client, req: pb::DeriveIdRequest) -> Result<Vec<u8>, Fail>
             let (a, b) = (convert::account(&d.a)?, convert::account(&d.b)?);
             *SpaceId::direct(tenant(&d.tenant)?, &d.kind, a, b).as_bytes()
         }
-        Kind::Record(r) => {
-            let space = convert::space(&r.space)?;
-            let coll = client
-                .read(|s| Ok(s.schema().collection(&r.collection).map(|c| c.id)))
-                .map_err(sdk)?
-                .ok_or_else(|| pb::Error::new(ErrorKind::NotFound, format!("no collection {}", r.collection)))?;
-            *RecordId::derived(space, coll, &r.key).as_bytes()
-        }
+        Kind::Record(r) => *client.record_id(convert::space(&r.space)?, &r.collection, &r.key).map_err(sdk)?.as_bytes(),
     };
     Ok(id.to_vec())
 }

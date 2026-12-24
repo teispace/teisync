@@ -699,7 +699,16 @@ class TeisyncClientTest {
             val dm = client.directSpace(tenant, "dm", account, other)
             assertEquals(16, dm.size())
             assertEquals(dm, client.directSpace(tenant, "dm", other, account))
-            assertEquals(16, client.recordId(space, "card", ByteString.copyFromUtf8("settings")).size())
+            val settings = client.recordId(space, "note", ByteString.copyFromUtf8("settings"))
+            assertEquals(16, settings.size())
+            // Ensure creates the one record under that id; once the device holds it, it leaves the record's edits.
+            val key = ByteString.copyFromUtf8("settings")
+            val made = client.write(space, listOf(Ops.ensure("note", key, mapOf("body" to Values.text("first")))))
+            assertEquals(listOf(settings), made.createdList)
+            client.write(space, listOf(Ops.set("note", settings, "body", Values.text("edited"))))
+            val again = client.write(space, listOf(Ops.ensure("note", key, mapOf("body" to Values.text("second")))))
+            assertEquals(listOf(settings), again.createdList)
+            assertEquals("edited", client.get(space, "note", settings)?.fieldsMap?.get("body")?.textValue)
             // Leaving with one's records (#156) needs another space, and an account the server has named.
             assertInvalid { client.leaveWith(space, space, 0) }
             assertInvalid { client.leaveWith(space, newSpace(), 0) }

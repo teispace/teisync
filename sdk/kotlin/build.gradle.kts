@@ -65,6 +65,11 @@ android {
         unitTests.all {
             it.systemProperty("teisync.library.path", hostLibrary.absolutePath)
             it.inputs.file(hostLibrary).withPropertyName("hostLibrary").optional()
+            // Where Robolectric fetches its Android jar from; CI sets a mirror (#403).
+            System.getenv("ROBOLECTRIC_REPO_URL")?.let { url ->
+                it.systemProperty("robolectric.dependency.repo.url", url)
+                it.systemProperty("robolectric.dependency.repo.id", "mirror")
+            }
         }
     }
 }

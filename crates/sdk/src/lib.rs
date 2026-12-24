@@ -716,6 +716,19 @@ impl Client {
         Ok(out)
     }
 
+    /// The id of the one record for `key` in collection `coll` of `space` (settings rows, one metric per day):
+    /// [`RecordId::derived`], which every device and the server derive the same way (design §14.1). Inside a write,
+    /// [`Writer::ensure`] creates the record under it unless the device already holds it.
+    pub fn record_id(&self, space: SpaceId, coll: &str, key: &[u8]) -> Result<RecordId, Error> {
+        self.read(|s| {
+            let c = s
+                .schema()
+                .collection(coll)
+                .ok_or_else(|| StoreError::Unknown { what: "collection", name: coll.into() })?;
+            Ok(RecordId::derived(space, c.id, key))
+        })
+    }
+
     /// Reads from the local database.
     pub fn read<R>(&self, f: impl FnOnce(&Store) -> Result<R, StoreError>) -> Result<R, Error> {
         Ok(f(&self.store.lock().unwrap_or_else(PoisonError::into_inner))?)

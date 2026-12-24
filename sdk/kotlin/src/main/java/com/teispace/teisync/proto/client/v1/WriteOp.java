@@ -765,6 +765,757 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
     }
   }
 
+  public interface EnsureOrBuilder extends
+      // @@protoc_insertion_point(interface_extends:teisync.client.v1.WriteOp.Ensure)
+      com.google.protobuf.MessageLiteOrBuilder {
+
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    java.lang.String getCollection();
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    com.google.protobuf.ByteString
+        getCollectionBytes();
+
+    /**
+     * <pre>
+     * The key the id is derived from.
+     * </pre>
+     *
+     * <code>bytes key = 2;</code>
+     * @return The key.
+     */
+    com.google.protobuf.ByteString getKey();
+
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    int getFieldsCount();
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    boolean containsFields(
+        java.lang.String key);
+    /**
+     * Use {@link #getFieldsMap()} instead.
+     */
+    @java.lang.Deprecated
+    java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg>
+    getFields();
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg>
+    getFieldsMap();
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+
+    /* nullable */
+com.teispace.teisync.proto.sync.v1.ValueMsg getFieldsOrDefault(
+        java.lang.String key,
+        /* nullable */
+com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue);
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+
+    com.teispace.teisync.proto.sync.v1.ValueMsg getFieldsOrThrow(
+        java.lang.String key);
+  }
+  /**
+   * <pre>
+   * The one record for `key` in a table collection (a settings row, one metric per day): created with `fields`
+   * under its derived id (design §14.1) unless this device holds its create already (live, in Trash, or let go of
+   * for its age), in which case it stays as it is. Its id comes back in WriteReply.created either way. A device that
+   * hasn't caught up with the space doesn't hold a record made elsewhere: ensure such records once it has synced.
+   * </pre>
+   *
+   * Protobuf type {@code teisync.client.v1.WriteOp.Ensure}
+   */
+  public  static final class Ensure extends
+      com.google.protobuf.GeneratedMessageLite<
+          Ensure, Ensure.Builder> implements
+      // @@protoc_insertion_point(message_implements:teisync.client.v1.WriteOp.Ensure)
+      EnsureOrBuilder {
+    private Ensure() {
+      collection_ = "";
+      key_ = com.google.protobuf.ByteString.EMPTY;
+    }
+    public static final int COLLECTION_FIELD_NUMBER = 1;
+    private java.lang.String collection_;
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    @java.lang.Override
+    public java.lang.String getCollection() {
+      return collection_;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getCollectionBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(collection_);
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The collection to set.
+     */
+    private void setCollection(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      collection_ = value;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     */
+    private void clearCollection() {
+
+      collection_ = getDefaultInstance().getCollection();
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The bytes for collection to set.
+     */
+    private void setCollectionBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      collection_ = value.toStringUtf8();
+
+    }
+
+    public static final int KEY_FIELD_NUMBER = 2;
+    private com.google.protobuf.ByteString key_;
+    /**
+     * <pre>
+     * The key the id is derived from.
+     * </pre>
+     *
+     * <code>bytes key = 2;</code>
+     * @return The key.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getKey() {
+      return key_;
+    }
+    /**
+     * <pre>
+     * The key the id is derived from.
+     * </pre>
+     *
+     * <code>bytes key = 2;</code>
+     * @param value The key to set.
+     */
+    private void setKey(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      key_ = value;
+    }
+    /**
+     * <pre>
+     * The key the id is derived from.
+     * </pre>
+     *
+     * <code>bytes key = 2;</code>
+     */
+    private void clearKey() {
+
+      key_ = getDefaultInstance().getKey();
+    }
+
+    public static final int FIELDS_FIELD_NUMBER = 3;
+    private static final class FieldsDefaultEntryHolder {
+      static final com.google.protobuf.MapEntryLite<
+          java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> defaultEntry =
+              com.google.protobuf.MapEntryLite
+              .<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg>newDefaultInstance(
+                  com.google.protobuf.WireFormat.FieldType.STRING,
+                  "",
+                  com.google.protobuf.WireFormat.FieldType.MESSAGE,
+                  com.teispace.teisync.proto.sync.v1.ValueMsg.getDefaultInstance());
+    }
+    private com.google.protobuf.MapFieldLite<
+        java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> fields_ =
+            com.google.protobuf.MapFieldLite.emptyMapField();
+    private com.google.protobuf.MapFieldLite<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg>
+    internalGetFields() {
+      return fields_;
+    }
+    private com.google.protobuf.MapFieldLite<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg>
+    internalGetMutableFields() {
+      if (!fields_.isMutable()) {
+        fields_ = fields_.mutableCopy();
+      }
+      return fields_;
+    }
+    @java.lang.Override
+
+    public int getFieldsCount() {
+      return internalGetFields().size();
+    }
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    @java.lang.Override
+
+    public boolean containsFields(
+        java.lang.String key) {
+      java.util.Objects.requireNonNull(key);
+      return internalGetFields().containsKey(key);
+    }
+    /**
+     * Use {@link #getFieldsMap()} instead.
+     */
+    @java.lang.Override
+    @java.lang.Deprecated
+    public java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> getFields() {
+      return getFieldsMap();
+    }
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    @java.lang.Override
+
+    public java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> getFieldsMap() {
+      return java.util.Collections.unmodifiableMap(
+          internalGetFields());
+    }
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    @java.lang.Override
+
+    public /* nullable */
+com.teispace.teisync.proto.sync.v1.ValueMsg getFieldsOrDefault(
+        java.lang.String key,
+        /* nullable */
+com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
+      java.util.Objects.requireNonNull(key);
+      java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> map =
+          internalGetFields();
+      com.teispace.teisync.proto.sync.v1.ValueMsg v = map.get(key);
+      return v != null ? v : defaultValue;
+    }
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    @java.lang.Override
+
+    public com.teispace.teisync.proto.sync.v1.ValueMsg getFieldsOrThrow(
+        java.lang.String key) {
+      java.util.Objects.requireNonNull(key);
+      java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> map =
+          internalGetFields();
+      com.teispace.teisync.proto.sync.v1.ValueMsg v = map.get(key);
+      if (v == null) {
+        throw new java.lang.IllegalArgumentException();
+      }
+      return v;
+    }
+    /**
+     * <pre>
+     * Field values by name, written only when the record is created.
+     * </pre>
+     *
+     * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+     */
+    private java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg>
+    getMutableFieldsMap() {
+      return internalGetMutableFields();
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        java.nio.ByteBuffer data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        java.nio.ByteBuffer data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        com.google.protobuf.ByteString data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        com.google.protobuf.ByteString data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(byte[] data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        byte[] data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseDelimitedFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseDelimitedFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        com.google.protobuf.CodedInputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure parseFrom(
+        com.google.protobuf.CodedInputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static Builder newBuilder() {
+      return (Builder) DEFAULT_INSTANCE.createBuilder();
+    }
+    public static Builder newBuilder(com.teispace.teisync.proto.client.v1.WriteOp.Ensure prototype) {
+      return DEFAULT_INSTANCE.createBuilder(prototype);
+    }
+
+    /**
+     * <pre>
+     * The one record for `key` in a table collection (a settings row, one metric per day): created with `fields`
+     * under its derived id (design §14.1) unless this device holds its create already (live, in Trash, or let go of
+     * for its age), in which case it stays as it is. Its id comes back in WriteReply.created either way. A device that
+     * hasn't caught up with the space doesn't hold a record made elsewhere: ensure such records once it has synced.
+     * </pre>
+     *
+     * Protobuf type {@code teisync.client.v1.WriteOp.Ensure}
+     */
+    public static final class Builder extends
+        com.google.protobuf.GeneratedMessageLite.Builder<
+          com.teispace.teisync.proto.client.v1.WriteOp.Ensure, Builder> implements
+        // @@protoc_insertion_point(builder_implements:teisync.client.v1.WriteOp.Ensure)
+        com.teispace.teisync.proto.client.v1.WriteOp.EnsureOrBuilder {
+      // Construct using com.teispace.teisync.proto.client.v1.WriteOp.Ensure.newBuilder()
+      private Builder() {
+        super(DEFAULT_INSTANCE);
+      }
+
+
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The collection.
+       */
+      @java.lang.Override
+      public java.lang.String getCollection() {
+        return instance.getCollection();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The bytes for collection.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getCollectionBytes() {
+        return instance.getCollectionBytes();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollection(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setCollection(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearCollection() {
+        copyOnWrite();
+        instance.clearCollection();
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The bytes for collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollectionBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setCollectionBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The key the id is derived from.
+       * </pre>
+       *
+       * <code>bytes key = 2;</code>
+       * @return The key.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getKey() {
+        return instance.getKey();
+      }
+      /**
+       * <pre>
+       * The key the id is derived from.
+       * </pre>
+       *
+       * <code>bytes key = 2;</code>
+       * @param value The key to set.
+       * @return This builder for chaining.
+       */
+      public Builder setKey(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setKey(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The key the id is derived from.
+       * </pre>
+       *
+       * <code>bytes key = 2;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearKey() {
+        copyOnWrite();
+        instance.clearKey();
+        return this;
+      }
+
+      @java.lang.Override
+
+      public int getFieldsCount() {
+        return instance.getFieldsMap().size();
+      }
+      /**
+       * <pre>
+       * Field values by name, written only when the record is created.
+       * </pre>
+       *
+       * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+       */
+      @java.lang.Override
+
+      public boolean containsFields(
+          java.lang.String key) {
+        java.util.Objects.requireNonNull(key);
+        return instance.getFieldsMap().containsKey(key);
+      }
+
+      public Builder clearFields() {
+        copyOnWrite();
+        instance.getMutableFieldsMap().clear();
+        return this;
+      }
+      /**
+       * <pre>
+       * Field values by name, written only when the record is created.
+       * </pre>
+       *
+       * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+       */
+
+      public Builder removeFields(
+          java.lang.String key) {
+        java.util.Objects.requireNonNull(key);
+        copyOnWrite();
+        instance.getMutableFieldsMap().remove(key);
+        return this;
+      }
+      /**
+       * Use {@link #getFieldsMap()} instead.
+       */
+      @java.lang.Override
+      @java.lang.Deprecated
+      public java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> getFields() {
+        return getFieldsMap();
+      }
+      /**
+       * <pre>
+       * Field values by name, written only when the record is created.
+       * </pre>
+       *
+       * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+       */
+      @java.lang.Override
+      public java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> getFieldsMap() {
+        return java.util.Collections.unmodifiableMap(
+            instance.getFieldsMap());
+      }
+      /**
+       * <pre>
+       * Field values by name, written only when the record is created.
+       * </pre>
+       *
+       * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+       */
+      @java.lang.Override
+
+      public /* nullable */
+com.teispace.teisync.proto.sync.v1.ValueMsg getFieldsOrDefault(
+          java.lang.String key,
+          /* nullable */
+com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
+        java.util.Objects.requireNonNull(key);
+        java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> map =
+            instance.getFieldsMap();
+        return map.containsKey(key) ? map.get(key) : defaultValue;
+      }
+      /**
+       * <pre>
+       * Field values by name, written only when the record is created.
+       * </pre>
+       *
+       * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+       */
+      @java.lang.Override
+
+      public com.teispace.teisync.proto.sync.v1.ValueMsg getFieldsOrThrow(
+          java.lang.String key) {
+        java.util.Objects.requireNonNull(key);
+        java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> map =
+            instance.getFieldsMap();
+        if (!map.containsKey(key)) {
+          throw new java.lang.IllegalArgumentException();
+        }
+        return map.get(key);
+      }
+      /**
+       * <pre>
+       * Field values by name, written only when the record is created.
+       * </pre>
+       *
+       * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+       */
+      public Builder putFields(
+          java.lang.String key,
+          com.teispace.teisync.proto.sync.v1.ValueMsg value) {
+        java.util.Objects.requireNonNull(key);
+        java.util.Objects.requireNonNull(value);
+        copyOnWrite();
+        instance.getMutableFieldsMap().put(key, value);
+        return this;
+      }
+      /**
+       * <pre>
+       * Field values by name, written only when the record is created.
+       * </pre>
+       *
+       * <code>map&lt;string, .teisync.sync.v1.ValueMsg&gt; fields = 3;</code>
+       */
+      public Builder putAllFields(
+          java.util.Map<java.lang.String, com.teispace.teisync.proto.sync.v1.ValueMsg> values) {
+        copyOnWrite();
+        instance.getMutableFieldsMap().putAll(values);
+        return this;
+      }
+
+      // @@protoc_insertion_point(builder_scope:teisync.client.v1.WriteOp.Ensure)
+    }
+    @java.lang.Override
+    @java.lang.SuppressWarnings({"ThrowNull"})
+    protected final java.lang.Object dynamicMethod(
+        com.google.protobuf.GeneratedMessageLite.MethodToInvoke method,
+        java.lang.Object arg0, java.lang.Object arg1) {
+      switch (method) {
+        case NEW_MUTABLE_INSTANCE: {
+          return new com.teispace.teisync.proto.client.v1.WriteOp.Ensure();
+        }
+        case NEW_BUILDER: {
+          return new Builder();
+        }
+        case BUILD_MESSAGE_INFO: {
+            java.lang.Object[] objects = new java.lang.Object[] {
+              "collection_",
+              "key_",
+              "fields_",
+              FieldsDefaultEntryHolder.defaultEntry,
+            };
+            java.lang.String info =
+                "\u0000\u0003\u0000\u0000\u0001\u0003\u0003\u0001\u0000\u0000\u0001\u0208\u0002\n" +
+                "\u00032";
+            return newMessageInfo(DEFAULT_INSTANCE, info, objects);
+        }
+        case GET_DEFAULT_INSTANCE: {
+          return DEFAULT_INSTANCE;
+        }
+        case GET_PARSER: {
+          com.google.protobuf.Parser<com.teispace.teisync.proto.client.v1.WriteOp.Ensure> parser = PARSER;
+          if (parser == null) {
+            synchronized (com.teispace.teisync.proto.client.v1.WriteOp.Ensure.class) {
+              parser = PARSER;
+              if (parser == null) {
+                parser =
+                    new DefaultInstanceBasedParser<com.teispace.teisync.proto.client.v1.WriteOp.Ensure>(
+                        DEFAULT_INSTANCE);
+                PARSER = parser;
+              }
+            }
+          }
+          return parser;
+        }
+        case GET_MEMOIZED_IS_INITIALIZED: {
+          return (byte) 1;
+        }
+        // SET_MEMOIZED_IS_INITIALIZED is never called for this message.
+        // So it can do anything. Combine with default case for smaller codegen.
+        case SET_MEMOIZED_IS_INITIALIZED:
+      }
+      // Should never happen. Generates tight code to throw an exception.
+      throw null;
+    }
+
+
+    // @@protoc_insertion_point(class_scope:teisync.client.v1.WriteOp.Ensure)
+    private static final com.teispace.teisync.proto.client.v1.WriteOp.Ensure DEFAULT_INSTANCE;
+    static {
+      Ensure defaultInstance = new Ensure();
+      // New instances are implicitly immutable so no need to make
+      // immutable.
+      DEFAULT_INSTANCE = defaultInstance;
+      com.google.protobuf.GeneratedMessageLite.registerDefaultInstance(
+        Ensure.class, defaultInstance);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Ensure getDefaultInstance() {
+      return DEFAULT_INSTANCE;
+    }
+
+    private static volatile com.google.protobuf.Parser<Ensure> PARSER;
+
+    public static com.google.protobuf.Parser<Ensure> parser() {
+      return DEFAULT_INSTANCE.getParserForType();
+    }
+  }
+
   public interface SetOrBuilder extends
       // @@protoc_insertion_point(interface_extends:teisync.client.v1.WriteOp.Set)
       com.google.protobuf.MessageLiteOrBuilder {
@@ -6943,6 +7694,7 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
     KV_DEL(11),
     RESOLVE(12),
     APPEND(13),
+    ENSURE(14),
     OP_NOT_SET(0);
     private final int value;
     private OpCase(int value) {
@@ -6971,6 +7723,7 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
         case 11: return KV_DEL;
         case 12: return RESOLVE;
         case 13: return APPEND;
+        case 14: return ENSURE;
         case 0: return OP_NOT_SET;
         default: return null;
       }
@@ -7897,6 +8650,76 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
    */
   private void clearAppend() {
     if (opCase_ == 13) {
+      opCase_ = 0;
+      op_ = null;
+    }
+  }
+
+  public static final int ENSURE_FIELD_NUMBER = 14;
+  /**
+   * <pre>
+   * The one record for a key: created under its derived id unless this device holds it already.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+   */
+  @java.lang.Override
+  public boolean hasEnsure() {
+    return opCase_ == 14;
+  }
+  /**
+   * <pre>
+   * The one record for a key: created under its derived id unless this device holds it already.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.WriteOp.Ensure getEnsure() {
+    if (opCase_ == 14) {
+       return (com.teispace.teisync.proto.client.v1.WriteOp.Ensure) op_;
+    }
+    return com.teispace.teisync.proto.client.v1.WriteOp.Ensure.getDefaultInstance();
+  }
+  /**
+   * <pre>
+   * The one record for a key: created under its derived id unless this device holds it already.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+   */
+  private void setEnsure(com.teispace.teisync.proto.client.v1.WriteOp.Ensure value) {
+    java.util.Objects.requireNonNull(value);
+    op_ = value;
+    opCase_ = 14;
+  }
+  /**
+   * <pre>
+   * The one record for a key: created under its derived id unless this device holds it already.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+   */
+  private void mergeEnsure(com.teispace.teisync.proto.client.v1.WriteOp.Ensure value) {
+    java.util.Objects.requireNonNull(value);
+    if (opCase_ == 14 &&
+        op_ != com.teispace.teisync.proto.client.v1.WriteOp.Ensure.getDefaultInstance()) {
+      op_ = com.teispace.teisync.proto.client.v1.WriteOp.Ensure.newBuilder((com.teispace.teisync.proto.client.v1.WriteOp.Ensure) op_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      op_ = value;
+    }
+    opCase_ = 14;
+  }
+  /**
+   * <pre>
+   * The one record for a key: created under its derived id unless this device holds it already.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+   */
+  private void clearEnsure() {
+    if (opCase_ == 14) {
       opCase_ = 0;
       op_ = null;
     }
@@ -8951,6 +9774,78 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+     */
+    @java.lang.Override
+    public boolean hasEnsure() {
+      return instance.hasEnsure();
+    }
+    /**
+     * <pre>
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.WriteOp.Ensure getEnsure() {
+      return instance.getEnsure();
+    }
+    /**
+     * <pre>
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+     */
+    public Builder setEnsure(com.teispace.teisync.proto.client.v1.WriteOp.Ensure value) {
+      copyOnWrite();
+      instance.setEnsure(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+     */
+    public Builder setEnsure(
+        com.teispace.teisync.proto.client.v1.WriteOp.Ensure.Builder builderForValue) {
+      copyOnWrite();
+      instance.setEnsure(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+     */
+    public Builder mergeEnsure(com.teispace.teisync.proto.client.v1.WriteOp.Ensure value) {
+      copyOnWrite();
+      instance.mergeEnsure(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+     */
+    public Builder clearEnsure() {
+      copyOnWrite();
+      instance.clearEnsure();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.WriteOp)
   }
   @java.lang.Override
@@ -8982,11 +9877,12 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             com.teispace.teisync.proto.client.v1.WriteOp.KvDel.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Set.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Append.class,
+            com.teispace.teisync.proto.client.v1.WriteOp.Ensure.class,
           };
           java.lang.String info =
-              "\u0000\r\u0001\u0000\u0001\r\r\u0000\u0000\u0000\u0001<\u0000\u0002<\u0000\u0003" +
-              "<\u0000\u0004<\u0000\u0005<\u0000\u0006<\u0000\u0007<\u0000\b<\u0000\t<\u0000\n<" +
-              "\u0000\u000b<\u0000\f<\u0000\r<\u0000";
+              "\u0000\u000e\u0001\u0000\u0001\u000e\u000e\u0000\u0000\u0000\u0001<\u0000\u0002<" +
+              "\u0000\u0003<\u0000\u0004<\u0000\u0005<\u0000\u0006<\u0000\u0007<\u0000\b<\u0000" +
+              "\t<\u0000\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000\u000e<\u0000";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

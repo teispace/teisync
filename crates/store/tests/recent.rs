@@ -322,10 +322,10 @@ fn trash_whole_records_and_a_new_by_field_keep_the_markers_true() {
     assert_eq!(listed(&s), vec![a, b]);
 
     // Another device trashes `a`, then restores it: the list follows, though the record isn't here.
-    let del = server.change(space, start, vec![Op::Delete { coll: RIDE, rec: a }]);
+    let del = server.change(space, start + 1, vec![Op::Delete { coll: RIDE, rec: a }]);
     s.apply_remote(space, &[del]).unwrap();
     assert_eq!(listed(&s), vec![b]);
-    let back = server.change(space, start, vec![Op::Restore { coll: RIDE, rec: a }]);
+    let back = server.change(space, start + 2, vec![Op::Restore { coll: RIDE, rec: a }]);
     s.apply_remote(space, &[back]).unwrap();
     assert_eq!(listed(&s), vec![a, b]);
 
@@ -466,4 +466,41 @@ fn a_snapshot_forgets_evicted_records_the_server_no_longer_has() {
     let records = vec![server.records[&kept].clone()];
     s.apply_snapshot(space, Seq(1), true, b"", b"", &records, false).unwrap();
     assert_eq!(s.evicted(space, "ride", 0).unwrap(), vec![(kept, start as i64)]);
+}
+
+/// A server restore reads the log again from the start, and changes whose dedupe rows were pruned (#385) apply once
+/// more to records evicted meanwhile: an older write of `by`, or an older trash, doesn't undo what came after.
+#[test]
+fn changes_read_again_after_a_restore_dont_undo_newer_ones_on_evicted_records() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let old = RecordId::new_v7(1);
+    let note = |n: u8| Op::Create { coll: CollectionId(3), rec: RecordId::from_bytes([n; 16]), fields: vec![] };
+    let mut log = vec![server.change(space, start, vec![ride(old, "old ride", start)])];
+    s.apply_remote(space, &log).unwrap();
+    let later = start + 100 * DAY;
+    wall.0.store(later, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap());
+
+    // Another device trashes it, then restores it with a like (a counter: its row stays); an hour on, the trash's
+    // and the create's rows are pruned.
+    log.push(server.change(space, later + 1, vec![Op::Delete { coll: RIDE, rec: old }]));
+    let like = Op::Add { coll: RIDE, rec: old, tag: FieldTag(3), delta: 1 };
+    log.push(server.change(space, later + 2, vec![Op::Restore { coll: RIDE, rec: old }, like]));
+    s.apply_remote(space, &log[1..]).unwrap();
+    wall.0.store(later + 2 * 3_600_000, Ordering::Relaxed);
+    log.push(server.change(space, later + 3, vec![note(9)]));
+    s.apply_remote(space, &log[3..]).unwrap();
+    let listed = |s: &Store| s.evicted(space, "ride", 0).unwrap().into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+    assert_eq!(listed(&s), vec![old]);
+    assert!(s.due_fetches(10).unwrap().is_empty());
+
+    // Restored with its whole log: read again, nothing changes for the evicted record.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    s.apply_remote(space, &log).unwrap();
+    assert_eq!(listed(&s), vec![old], "not in Trash: the restore came after the trash");
+    assert!(s.due_fetches(10).unwrap().is_empty(), "its start didn't change: nothing to fetch");
 }

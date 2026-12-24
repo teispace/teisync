@@ -109,6 +109,7 @@ pub(crate) enum Op {
     KvPut { coll: String, key: Vec<u8>, value: Value, expires_at: Option<u64> },
     KvDel { coll: String, key: Vec<u8> },
     Append { coll: String, items: Vec<Value> },
+    Ensure { coll: String, key: Vec<u8>, fields: Vec<(String, Value)> },
 }
 
 impl TryFrom<pb::WriteOp> for Op {
@@ -146,6 +147,11 @@ impl TryFrom<pb::WriteOp> for Op {
             W::Append(a) => Self::Append {
                 items: a.items.into_iter().map(|v| value(Some(v))).collect::<Result<_, _>>()?,
                 coll: a.collection,
+            },
+            W::Ensure(e) => Self::Ensure {
+                fields: e.fields.into_iter().map(|(k, v)| Ok((k, value(Some(v))?))).collect::<Result<_, Fail>>()?,
+                coll: e.collection,
+                key: e.key,
             },
         })
     }

@@ -523,6 +523,8 @@ message WriteOp {
     Set resolve = 12;
     // Writes one chunk of an append collection.
     Append append = 13;
+    // The one record for a key: created under its derived id unless this device holds it already.
+    Ensure ensure = 14;
   }
 
   // Creates a record.
@@ -532,6 +534,19 @@ message WriteOp {
     // The record id (16 bytes); empty for a new time-ordered id, returned in WriteReply.created.
     bytes id = 2;
     // Initial field values by name.
+    map<string, teisync.sync.v1.ValueMsg> fields = 3;
+  }
+
+  // The one record for `key` in a table collection (a settings row, one metric per day): created with `fields`
+  // under its derived id (design §14.1) unless this device holds its create already (live, in Trash, or let go of
+  // for its age), in which case it stays as it is. Its id comes back in WriteReply.created either way. A device that
+  // hasn't caught up with the space doesn't hold a record made elsewhere: ensure such records once it has synced.
+  message Ensure {
+    // The collection.
+    string collection = 1;
+    // The key the id is derived from.
+    bytes key = 2;
+    // Field values by name, written only when the record is created.
     map<string, teisync.sync.v1.ValueMsg> fields = 3;
   }
 
@@ -636,7 +651,8 @@ message WriteOp {
 
 // The write committed locally.
 message WriteReply {
-  // The ids of the records made by Create and Append ops, in op order.
+  // The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+  // there already).
   repeated bytes created = 1;
   // The change id (16 bytes); empty when the write changed nothing.
   bytes change_id = 2;

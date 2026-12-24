@@ -3,11 +3,13 @@
 //! frame codec that compresses frames with zstd and bounds what a peer can make us decode.
 //!
 //! The `.proto` files under `proto/` are the source of truth; field numbers are frozen. `pb` holds the generated
-//! types.
+//! types, except `OpMsg` and `FieldStateMsg`: those are hand-written so an op or field state newer than this build
+//! is kept, as its bytes, and passed on unchanged (design §14.1 G2/G3).
 
 mod codec;
 mod convert;
 mod error;
+mod passthrough;
 mod sealed;
 
 pub use codec::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ZSTD_LEVEL, decode_frame, encode_frame};
@@ -27,7 +29,16 @@ pub use error::ProtoError;
     rustdoc::all
 )]
 pub mod pb {
-    include!(concat!(env!("OUT_DIR"), "/teisync.sync.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/main/teisync.sync.v1.rs"));
+
+    pub use self::known::{field_state_msg, op_msg};
+    pub use crate::passthrough::{FieldStateMsg, OpMsg};
+
+    /// `OpMsg` and `FieldStateMsg` as prost generates them: only their nested types (the oneofs) are used.
+    #[allow(dead_code)]
+    mod known {
+        include!(concat!(env!("OUT_DIR"), "/known/teisync.sync.v1.rs"));
+    }
 }
 
 /// The protocol version this crate speaks (`Hello.proto_version`).
