@@ -893,12 +893,18 @@ impl Checker<'_> {
                  until they update.",
             );
         }
-        if of.variants != nf.variants {
-            self.push(
+        if of.variants != nf.variants || of.variant_specs != nf.variant_specs {
+            self.care(
                 Verdict::Compatible,
                 "field_variants_changed",
                 at,
-                format!("variants [{}] -> [{}]", of.variants.join(", "), nf.variants.join(", ")),
+                format!("variants [{}] -> [{}]", variants_text(of), variants_text(nf)),
+                if of.variant_specs == nf.variant_specs {
+                    ""
+                } else {
+                    "Files already attached keep the variants they were made with; devices make the new ones for files \
+                     attached once they run this schema."
+                },
             );
         }
         self.file_policy(at, of, nf);
@@ -1282,6 +1288,15 @@ fn load_name(c: &Collection) -> String {
 }
 
 /// An optional value, or `none`.
+/// A field's variants: names, each with its spec when the device makes it (`thumb 256px webp`).
+fn variants_text(f: &Field) -> String {
+    let one = |n: &String| match f.variant_specs.get(n) {
+        Some(s) => format!("{n} {}px {}", s.max, s.format.name()),
+        None => n.clone(),
+    };
+    f.variants.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
 fn opt(v: Option<&str>) -> &str {
     v.unwrap_or("none")
 }
