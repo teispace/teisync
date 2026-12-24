@@ -65,6 +65,8 @@ struct Device {
     session: Option<Session>,
     online: bool,
     inbox: Vec<Vec<u8>>,
+    /// Every message the device decoded, in order.
+    received: Vec<Incoming>,
 }
 
 struct World {
@@ -100,6 +102,7 @@ impl World {
                 session: None,
                 online: true,
                 inbox: vec![],
+                received: vec![],
             })
             .collect();
         Self { _db: db, tenant: TenantId::new_random(), server, devs, clock, accounts: HashMap::new() }
@@ -237,6 +240,7 @@ impl World {
                     let now = self.now();
                     let d = &mut self.devs[i];
                     let Some(msg) = d.client.decode(decode_frame(&bytes).unwrap()).unwrap() else { continue };
+                    d.received.push(msg.clone());
                     let acts = d.engine.handle(&mut d.store, now, Event::Received(msg)).unwrap();
                     self.run(i, acts).await;
                 }
@@ -1596,4 +1600,217 @@ async fn a_device_id_stays_with_its_account() {
     again[0].device_seq = DeviceSeq(2);
     assert!(forbidden(&push_as(&w, bob, phone, one, again).await));
     assert_eq!(w.server.read_authors(w.tenant, one, bob, None, 10).await.unwrap(), vec![]);
+}
+
+/// An op from a newer build (design §14.1 G2/G3): `OpMsg` field 17, which this build doesn't declare, holding a
+/// message of its own (a collection, a record and a value), as raw protobuf.
+fn future_op(rec: teisync_foundation::RecordId) -> Vec<u8> {
+    let mut inner = vec![0x08, 0x01, 0x12, 0x10];
+    inner.extend_from_slice(rec.as_bytes());
+    inner.extend_from_slice(&[0x18, 0xac, 0x02]);
+    let mut op = vec![0x8a, 0x01, u8::try_from(inner.len()).unwrap()];
+    op.extend(inner);
+    op
+}
+
+/// A newer device's change, as it comes off the wire: a note's create and a counter add around an op this build
+/// doesn't know. Returns the change and its bytes.
+fn change_with_a_future_op(
+    space: SpaceId,
+    device: teisync_foundation::DeviceId,
+    now: u64,
+) -> (teisync_merge::ChangeSet, Vec<u8>) {
+    use prost::Message;
+    use teisync_foundation::{ChangeId, DeviceSeq, FieldTag, Hlc, RecordId};
+    use teisync_merge::{ChangeSet, Op};
+    use teisync_proto::pb::{ChangeSetMsg, OpMsg};
+    let (coll, rec) = (CollectionId(1), RecordId::new_v7(now));
+    let known = ChangeSet {
+        change_id: ChangeId::new_random(),
+        space_id: space,
+        device_id: device,
+        device_seq: DeviceSeq(1),
+        base_seq: Seq::ZERO,
+        hlc: Hlc::new(now, 0),
+        schema: 1,
+        mutation: None,
+        ops: vec![
+            Op::Create { coll, rec, fields: vec![(FieldTag(1), "from a newer device".into())] },
+            Op::Add { coll, rec, tag: FieldTag(2), delta: 2 },
+        ],
+    };
+    let mut msg = ChangeSetMsg::try_from(known).unwrap();
+    msg.ops.insert(1, OpMsg::decode(future_op(rec).as_slice()).unwrap());
+    let wire = msg.encode_to_vec();
+    let cs = teisync_merge::ChangeSet::try_from(ChangeSetMsg::decode(wire.as_slice()).unwrap()).unwrap();
+    assert_eq!(cs.ops[1], Op::Unknown { bytes: future_op(rec) });
+    (cs, wire)
+}
+
+fn encoded(cs: &teisync_merge::ChangeSet) -> Vec<u8> {
+    use prost::Message;
+    teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec()
+}
+
+/// A change carrying an op this build doesn't know is taken: the server and devices apply its known ops, skip the
+/// other, and store and pass it on byte for byte (design §14.1 G2/G3). In a server space the change is one a newer
+/// server wrote; devices get it from the log the same way.
+async fn an_unknown_op_passes_through(mode: SpaceMode) {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let space = w.space(mode, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    let newer = teisync_foundation::DeviceId::new_random();
+    let (cs, wire) = change_with_a_future_op(space, newer, w.now());
+    let teisync_merge::Op::Create { rec, .. } = cs.ops[0].clone() else { panic!("a create") };
+    if mode == SpaceMode::Server {
+        // Only the server writes here: the change is one a newer server's handler made, in the log already.
+        use teisync_storage::{BatchEntry, CommitBatch, NewChange, SpaceWrite};
+        let logged = NewChange {
+            change_id: cs.change_id,
+            device_id: newer,
+            device_seq: cs.device_seq,
+            hlc: cs.hlc,
+            body: postcard::to_stdvec(&cs).unwrap(),
+            series: None,
+            kv: None,
+        };
+        let wr = w.server.store().begin_write(w.tenant, space).await.unwrap();
+        wr.commit(CommitBatch { entries: vec![BatchEntry::Accept(logged)], ..CommitBatch::default() }).await.unwrap();
+    } else {
+        let outcome = push_as(&w, account, newer, space, vec![cs.clone()]).await;
+        assert!(matches!(outcome, PushOutcome::Accepted(_)), "{outcome:?}");
+
+        // The server keeps the op as it came and folds the known ones into its record.
+        let stored: Vec<teisync_merge::ChangeSet> =
+            w.stored_bodies(space).await.iter().map(|b| postcard::from_bytes(b).unwrap()).collect();
+        assert_eq!(stored.iter().map(encoded).collect::<Vec<_>>(), vec![wire.clone()]);
+        let page = w.server.store().snapshot_page(w.tenant, space, CollectionId(1), None, 10).await.unwrap();
+        let record: teisync_merge::Record = postcard::from_bytes(&page.records[0].body).unwrap();
+        assert_eq!(record.get(teisync_foundation::FieldTag(1)), Some(Value::from("from a newer device")));
+        assert_eq!(record.get(teisync_foundation::FieldTag(2)), Some(Value::I64(2)));
+    }
+
+    // Another device gets it byte for byte, applies what it knows, and skips the rest.
+    w.act(0, Event::Start).await;
+    let row = w.devs[0].store.get(space, "note", rec).unwrap().unwrap();
+    assert_eq!((row.get("body"), row.get("stars")), (Value::from("from a newer device"), Value::I64(2)));
+    let got: Vec<Vec<u8>> = w.devs[0]
+        .received
+        .iter()
+        .filter_map(|m| match m {
+            Incoming::Changes { changes, .. } => Some(changes),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(_, e)| match e {
+            Envelope::Plain(c) if c.change_id == cs.change_id => Some(encoded(c)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got, vec![wire]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_op_passes_through_a_readable_space() {
+    an_unknown_op_passes_through(SpaceMode::Readable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_op_passes_through_a_server_space() {
+    an_unknown_op_passes_through(SpaceMode::Server).await;
+}
+
+/// The server can't check, seal or cut an op it doesn't know: where a collection has an access table, encrypted
+/// fields or restricted readers, a change carrying one is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_op_is_refused_where_the_server_must_check_it() {
+    let guarded = [
+        ("[collections.ledger]\nid = 4\naccess = { delete = [\"admin\"] }\n", ErrorKind::Forbidden),
+        ("[collections.ledger]\nid = 4\nvisibility = \"roles:[1]\"\n", ErrorKind::Invalid),
+    ];
+    for (extra, kind) in guarded {
+        let account = AccountId::new_random();
+        let w = World::with_schema(&[account], &format!("{SCHEMA}{extra}")).await;
+        let space =
+            w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+        let newer = teisync_foundation::DeviceId::new_random();
+        let (cs, _) = change_with_a_future_op(space, newer, w.now());
+        let outcome = push_as(&w, account, newer, space, vec![cs.clone()]).await;
+        assert!(
+            matches!(&outcome, PushOutcome::Rejected { kind: k, retryable: false, .. } if *k == kind),
+            "{extra}: {outcome:?}"
+        );
+        // Without the op, the same writes go through (as the device's next change: a refusal takes its place).
+        let mut known = cs;
+        known.change_id = teisync_foundation::ChangeId::new_random();
+        known.device_seq = teisync_foundation::DeviceSeq(2);
+        known.ops.retain(|op| !op.is_unknown());
+        let outcome = push_as(&w, account, newer, space, vec![known]).await;
+        assert!(matches!(outcome, PushOutcome::Accepted(_)), "{extra}: {outcome:?}");
+    }
+}
+
+/// A field state this build doesn't know (a newer server's, after a rolling upgrade) reaches a device in a
+/// snapshot page byte for byte, and the server keeps it while it folds later writes into the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_field_state_passes_through_a_snapshot_page() {
+    use prost::Message;
+    use teisync_foundation::FieldTag;
+    use teisync_merge::{FieldState, Record};
+    use teisync_proto::pb::RecordMsg;
+    use teisync_storage::{CommitBatch, RecordUpsert, SpaceWrite};
+
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account, account]).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
+    w.act(0, Event::LocalWrite(space)).await;
+
+    // FieldStateMsg field 6, which this build doesn't declare, on a field this schema doesn't have either.
+    let state = vec![0x32, 0x04, 0x08, 0x07, 0x10, 0x01];
+    let stored = |w: &World| {
+        let (store, tenant) = (w.server.store().clone(), w.tenant);
+        async move {
+            let page = store.snapshot_page(tenant, space, CollectionId(1), None, 10).await.unwrap();
+            (page.records[0].key, postcard::from_bytes::<Record>(&page.records[0].body).unwrap())
+        }
+    };
+    let (key, mut rec) = stored(&w).await;
+    rec.fields.insert(FieldTag(9), FieldState::Unknown(state.clone()));
+    let body = postcard::to_stdvec(&rec).unwrap();
+    let wr = w.server.store().begin_write(w.tenant, space).await.unwrap();
+    wr.commit(CommitBatch { records: vec![RecordUpsert { key, deleted: false, body }], ..CommitBatch::default() })
+        .await
+        .unwrap();
+    let wire = RecordMsg::from(rec.clone()).encode_to_vec();
+    let decoded = Record::try_from(RecordMsg::decode(wire.as_slice()).unwrap()).unwrap();
+    assert_eq!(decoded.fields.get(&FieldTag(9)), Some(&FieldState::Unknown(state.clone())));
+
+    // The log passes its window, so a new device starts from the snapshot.
+    w.clock.store(100_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, space).await.unwrap().unwrap();
+    assert_eq!(w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap(), 1);
+    w.act(1, Event::Start).await;
+    assert_eq!(w.devs[1].store.get(space, "note", note).unwrap().unwrap().get("body"), Value::from("hi"));
+    let got: Vec<Vec<u8>> = w.devs[1]
+        .received
+        .iter()
+        .filter_map(|m| match m {
+            Incoming::Snapshot { records, .. } => Some(records),
+            _ => None,
+        })
+        .flatten()
+        .filter(|r| r.id == note)
+        .map(|r| RecordMsg::from(r.clone()).encode_to_vec())
+        .collect();
+    assert_eq!(got, vec![wire]);
+
+    // A later write: the server folds it in and keeps the state it doesn't know.
+    w.devs[1].store.write(space, |x| x.set("note", note, "body", "edited")).unwrap();
+    w.act(1, Event::LocalWrite(space)).await;
+    let (_, after) = stored(&w).await;
+    assert_eq!(after.get(FieldTag(1)), Some(Value::from("edited")));
+    assert_eq!(after.fields.get(&FieldTag(9)), Some(&FieldState::Unknown(state)));
 }

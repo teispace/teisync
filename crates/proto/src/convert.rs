@@ -172,9 +172,18 @@ impl TryFrom<Op> for OpMsg {
             Op::DeleteSeries { coll, parent } => {
                 P::DeleteSeries(op_msg::DeleteSeries { coll: coll.0, parent: r(parent) })
             }
+            // Passed on as it came; bytes that don't read back as an unknown op would change what it is.
+            Op::Unknown { bytes } => {
+                let back =
+                    <Self as prost::Message>::decode(bytes.as_slice()).map_err(|_| ProtoError::Bad("OpMsg.unknown"))?;
+                if back.op.is_some() || back.unknown.is_empty() || back.unknown != bytes {
+                    return Err(ProtoError::Bad("OpMsg.unknown"));
+                }
+                return Ok(back);
+            }
             _ => return Err(ProtoError::UnsupportedOp),
         };
-        Ok(Self { op: Some(op) })
+        Ok(Self { op: Some(op), unknown: Vec::new() })
     }
 }
 
@@ -185,7 +194,13 @@ impl TryFrom<OpMsg> for Op {
         use op_msg::Op as P;
         let c = CollectionId;
         let t = FieldTag;
-        Ok(match m.op.ok_or(ProtoError::Missing("OpMsg.op"))? {
+        let op = match m.op {
+            Some(op) => op,
+            // An op newer than this build: kept as it came, and skipped by every apply (design §14.1 G2/G3).
+            None if !m.unknown.is_empty() => return Ok(Self::Unknown { bytes: m.unknown }),
+            None => return Err(ProtoError::Missing("OpMsg.op")),
+        };
+        Ok(match op {
             P::Create(o) => Self::Create {
                 coll: c(o.coll),
                 rec: record_id("Create.rec", &o.rec)?,
@@ -411,6 +426,7 @@ impl From<FieldState> for FieldStateMsg {
                     })
                     .collect(),
             }),
+            FieldState::Unknown(bytes) => return Self { state: None, unknown: bytes },
             FieldState::Map(entries) => State::Map(fs::Map {
                 entries: entries
                     .into_iter()
@@ -418,7 +434,7 @@ impl From<FieldState> for FieldStateMsg {
                     .collect(),
             }),
         };
-        Self { state: Some(state) }
+        Self { state: Some(state), unknown: Vec::new() }
     }
 }
 
@@ -427,7 +443,13 @@ impl TryFrom<FieldStateMsg> for FieldState {
 
     fn try_from(m: FieldStateMsg) -> Result<Self, ProtoError> {
         use fs::State;
-        Ok(match m.state.ok_or(ProtoError::Missing("FieldStateMsg.state"))? {
+        let state = match m.state {
+            Some(state) => state,
+            // A state newer than this build: kept as it came (design §14.1 G2/G3).
+            None if !m.unknown.is_empty() => return Ok(Self::Unknown(m.unknown)),
+            None => return Err(ProtoError::Missing("FieldStateMsg.state")),
+        };
+        Ok(match state {
             State::Register(r) => {
                 Self::Register { value: value("Register.value", r.value)?, stamp: stamp("Register.stamp", r.stamp)? }
             }

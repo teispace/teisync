@@ -196,7 +196,7 @@ fn bad_ids_and_missing_fields_are_rejected() {
     }
     assert!(matches!(Op::try_from(op), Err(ProtoError::IdLength { len: 17, .. })));
 
-    assert_eq!(Op::try_from(OpMsg { op: None }), Err(ProtoError::Missing("OpMsg.op")));
+    assert_eq!(Op::try_from(OpMsg { op: None, unknown: Vec::new() }), Err(ProtoError::Missing("OpMsg.op")));
     let uuid = pb::ValueMsg { kind: Some(pb::value_msg::Kind::UuidValue(vec![1; 15])) };
     assert!(matches!(Value::try_from(uuid), Err(ProtoError::IdLength { len: 15, .. })));
 }
@@ -272,4 +272,69 @@ fn bad_and_oversized_frames_are_rejected() {
     let mut framed = vec![1u8];
     framed.extend_from_slice(&bomb);
     assert_eq!(decode_frame(&framed), Err(ProtoError::TooLarge { limit: MAX_FRAME_BYTES }));
+}
+
+/// An op from a newer build: `OpMsg` field 17, which this build doesn't declare.
+#[derive(Clone, PartialEq, prost::Message)]
+struct FutureOpMsg {
+    #[prost(message, optional, tag = "17")]
+    reset: Option<FutureReset>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct FutureReset {
+    #[prost(uint32, tag = "1")]
+    coll: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    rec: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    generation: u64,
+    #[prost(sint64, tag = "4")]
+    value: i64,
+}
+
+fn future_op() -> Vec<u8> {
+    FutureOpMsg { reset: Some(FutureReset { coll: 12, rec: vec![1; 16], generation: 300, value: -5 }) }.encode_to_vec()
+}
+
+#[test]
+fn an_unknown_op_is_kept_and_written_back_unchanged() {
+    // A newer device's change: known ops around one this build doesn't know.
+    let mut msg = ChangeSetMsg::try_from(change_set()).unwrap();
+    msg.ops.insert(1, OpMsg::decode(future_op().as_slice()).unwrap());
+    let wire = msg.encode_to_vec();
+
+    let cs = ChangeSet::try_from(ChangeSetMsg::decode(wire.as_slice()).unwrap()).unwrap();
+    assert_eq!(cs.ops.len(), every_op().len() + 1);
+    assert_eq!(cs.ops[1], Op::Unknown { bytes: future_op() });
+    assert_eq!(cs.ops[0], every_op()[0], "the known ops are read as before");
+    assert_eq!(ChangeSetMsg::try_from(cs).unwrap().encode_to_vec(), wire, "passed on byte for byte");
+
+    // Bytes that don't read back as an unknown op aren't sent.
+    let known = OpMsg::try_from(every_op().remove(1)).unwrap().encode_to_vec();
+    for bytes in [Vec::new(), known, vec![0xff]] {
+        assert!(OpMsg::try_from(Op::Unknown { bytes }).is_err());
+    }
+}
+
+#[test]
+fn an_unknown_field_state_is_kept_and_written_back_unchanged() {
+    // FieldStateMsg field 6: a ranked register from a newer build (value, stamp, generation).
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FutureState {
+        #[prost(message, optional, tag = "6")]
+        ranked: Option<FutureReset>,
+    }
+    let state = FutureState { ranked: Some(FutureReset { coll: 0, rec: vec![2; 16], generation: 4, value: 9 }) };
+    let mut rec = Record::new(CollectionId(7), RecordId::from_bytes([8; 16]));
+    rec.fields.insert(FieldTag(1), FieldState::Register { value: "t".into(), stamp: Stamp::default() });
+    let mut msg = RecordMsg::from(rec);
+    msg.fields.insert(2, pb::FieldStateMsg::decode(state.encode_to_vec().as_slice()).unwrap());
+    let wire = msg.encode_to_vec();
+
+    let back = Record::try_from(RecordMsg::decode(wire.as_slice()).unwrap()).unwrap();
+    assert_eq!(back.fields.get(&FieldTag(2)), Some(&FieldState::Unknown(state.encode_to_vec())));
+    assert_eq!(back.get(FieldTag(2)), Some(Value::Null));
+    assert_eq!(back.get(FieldTag(1)), Some("t".into()));
+    assert_eq!(RecordMsg::from(back).encode_to_vec(), wire, "passed on byte for byte");
 }

@@ -12,11 +12,16 @@ use crate::CoreError;
 /// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
 /// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
 /// series and nothing more, and their points must read back. A change that writes a kv collection keeping only its
-/// latest entries writes one key of it and nothing else.
+/// latest entries writes one key of it and nothing else. An op this build doesn't know passes as it is, unless a
+/// collection has encrypted fields or is restricted: the server could neither seal it nor keep it from readers.
 pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind, String)> {
     let invalid = |why: String| Err((ErrorKind::Invalid, why));
     let mut chunks = false;
-    for op in &cs.ops {
+    if cs.ops.iter().any(Op::is_unknown) && schema.collections.values().any(|c| c.server_encrypts() || c.restricted()) {
+        return invalid("an op this server doesn't know can't be sealed or kept from readers here".into());
+    }
+    // An op newer than this build (design §14.1 G2/G3) is kept and passed on as it came; nothing here can read it.
+    for op in cs.ops.iter().filter(|op| !op.is_unknown()) {
         let coll = schema
             .by_id(op.collection())
             .ok_or_else(|| (ErrorKind::Invalid, format!("unknown collection {}", op.collection().0)))?;

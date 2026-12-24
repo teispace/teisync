@@ -859,12 +859,16 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// A change as devices are sent it: without its ops on restricted collections (design §6.3.2), whose records
-    /// reach devices only through their visibility buckets. Every reader gets the same change, so it is cut once.
-    /// The seq stays, so a device's position in the log moves on even when nothing is left.
+    /// reach devices only through their visibility buckets, nor, in a schema with any, ops this build doesn't know.
+    /// Every reader gets the same change, so it is cut once. The seq stays, so a device's position in the log moves
+    /// on even when nothing is left.
     pub(crate) fn for_devices(&self, e: Envelope) -> Envelope {
         match (e, self.schema.as_deref()) {
             (Envelope::Plain(mut cs), Some(schema)) => {
-                cs.ops.retain(|op| !schema.restricted(op.collection()));
+                // An op newer than this build names no collection it can read, so it is kept only where no
+                // collection is restricted.
+                let any_restricted = schema.collections.values().any(teisync_schema::Collection::restricted);
+                cs.ops.retain(|op| if op.is_unknown() { !any_restricted } else { !schema.restricted(op.collection()) });
                 Envelope::Plain(cs)
             }
             (e, _) => e,
@@ -1913,8 +1917,13 @@ impl<S: SyncStore> Server<S> {
         if let (Envelope::Plain(cs), Some(schema), Some(m)) = (e, self.schema.as_deref(), member)
             && info.mode == SpaceMode::Readable
         {
-            schema
-                .kind_rules(Some(&info.kind))
+            let rules = schema.kind_rules(Some(&info.kind));
+            // Devices apply what the server let through: an op newer than this server can't be checked against a
+            // table, so it isn't let through where one decides who writes what.
+            if rules.per_op() && cs.ops.iter().any(Op::is_unknown) {
+                return Err((ErrorKind::Forbidden, "an op this server doesn't know can't be checked here".into()));
+            }
+            rules
                 .permits_all(m.role, &cs.ops, &|coll, rec| existing.contains(&RecordKey { coll, rec }))
                 .map_err(|why| (ErrorKind::Forbidden, why))?;
         }

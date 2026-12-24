@@ -29,6 +29,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+prost.workspace = true
 teisync-schema = { workspace = true, features = ["conformance"] }
 teisync-crypto.workspace = true
 teisync-storage-sqlite.workspace = true

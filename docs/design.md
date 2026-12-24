@@ -197,6 +197,15 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
   - `private` spaces: it travels inside the ciphertext for audit and member-side validation, and the ops stand.
 - **Mutations are deterministic:** no wall clock (they get the HLC), no randomness (ids come in the arguments), no
   I/O. Names are versioned (`task.finish@2`), and the server keeps upcasters for old versions.
+- **Unknown ops and field states pass through** (§14.1 G2/G3; built by #158 part 4). An `OpMsg` whose `op` is a
+  member this build doesn't declare (a newer op) is kept as an unknown op holding its encoded bytes, and a
+  `FieldStateMsg` the same way as an unknown field state. Every apply skips an unknown op, and no op this build
+  knows changes an unknown state (it reads as null), the same way on every device and on the server. Both are
+  stored and passed on byte for byte, in changes and in snapshot pages. An `OpMsg` with a known op and fields it
+  doesn't know besides is still that op, as before. Readable and server spaces take a change carrying an unknown op
+  unless the server would have to check it: where a collection has an access table (`forbidden`), encrypted fields
+  or readers it is kept from (`invalid`). Devices let one through their own rules checks, since they don't apply
+  it. Devices released before this still refuse such a change.
 
 ### 4.4 Device-side writes and the outbox **[frozen: durability]**
 
