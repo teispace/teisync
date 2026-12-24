@@ -893,4 +893,28 @@ class TeisyncClientTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun pinUnpinAndOffload() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            val note = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("keep"))))).getCreated(0)
+            client.pin(space, "note", note)
+            val pinned = client.pinned(space)
+            assertEquals(1, pinned.size)
+            assertEquals("note", pinned[0].collection)
+            assertEquals(note, pinned[0].id)
+            client.unpin(space, "note", note)
+            assertTrue(client.pinned(space).isEmpty())
+            // A record this device holds opens without a server; nothing was let go of for its age.
+            assertEquals(note, client.openRecord(space, "note", note)?.id)
+            assertTrue(client.evicted(space, "note").isEmpty())
+            try {
+                client.offload(Values.text("not a file"))
+                fail("expected an error")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+        }
+    }
 }

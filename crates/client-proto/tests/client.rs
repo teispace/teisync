@@ -16,6 +16,7 @@ fn error_codes_match_the_sync_protocol() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one row per method id
 fn method_ids_are_frozen() {
     let ids = [
         (Method::Open, 1),
@@ -109,6 +110,12 @@ fn method_ids_are_frozen() {
         (Method::Watch, 221),
         (Method::Unwatch, 222),
         (Method::Watchers, 223),
+        (Method::Pin, 410),
+        (Method::Unpin, 411),
+        (Method::Pinned, 412),
+        (Method::Offload, 413),
+        (Method::OpenRecord, 414),
+        (Method::Evicted, 415),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

@@ -15,7 +15,7 @@ use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::write::Writer;
-use crate::{StoreError, StoreKey, cipher, engine, local, series};
+use crate::{StoreError, StoreKey, cipher, engine, local, recent, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -431,6 +431,9 @@ impl Store {
         save_clock(&tx, &self.clock)?;
         tx.commit()?;
         self.notify(&tags);
+        let gone = self.evict_touched(&tags)?;
+        tags.merge(gone);
+        tags.merge(self.evict_old_if_due()?);
         Ok(tags)
     }
 
@@ -530,6 +533,9 @@ impl Store {
         // Its history entry is redone from what the server made of it.
         let mut before = crate::history::Before::confirmed(true);
         for op in &cs.ops {
+            if recent::skip(&tx, &self.schema, space, op, seq, &mut tags)? {
+                continue;
+            }
             before.note(&tx, &self.schema, space, op)?;
             apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
         }
@@ -775,6 +781,9 @@ pub(crate) fn apply_one(
         .optional()?
         .unwrap_or(false);
     if seen {
+        for op in &cs.ops {
+            recent::seen_again(conn, schema, space, op, seq)?;
+        }
         if advance {
             advance_seq(conn, space, seq)?;
         }
@@ -819,6 +828,10 @@ pub(crate) fn apply_one(
     // one shows never gets in. Our own change's entry, written with it, is redone from it.
     let mut before = crate::history::Before::confirmed(ours);
     for op in cs.ops.iter().chain(&hidden) {
+        // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
+        if recent::skip(conn, schema, space, op, seq, &mut tags)? {
+            continue;
+        }
         before.note(conn, schema, space, op)?;
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
@@ -1064,7 +1077,16 @@ pub(crate) fn rebuild_records(
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     for (coll, id) in recs {
-        let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+        let base = load_base(conn, space, coll, id)?;
+        // An evicted record shows again only once the server sends it whole (a fetch, a snapshot, a window, a
+        // bucket): then it is an ordinary record again.
+        if schema.by_id(coll).is_some_and(|c| c.load.recent().is_some()) && recent::is_evicted(conn, space, coll, id)? {
+            if base.is_none() {
+                continue;
+            }
+            recent::unmark(conn, space, coll, id)?;
+        }
+        let mut rec = base.unwrap_or_else(|| Record::new(coll, id));
         let (kind_of, policy) = kinds(schema, coll);
         for cs in pending {
             rec.apply_change(cs, &kind_of, policy);

@@ -1,0 +1,42 @@
+# Load by recency (#175): turning it on, changing its window, and turning it off are compatible; only devices change.
+=== old
+version = 1
+[collections.chat]
+id = 1
+fields = { title = { tag = 1, type = "text" }, last_at = { tag = 2, type = "i64" } }
+[collections.ride]
+id = 2
+load = { instant_within = "90d", by = "started" }
+fields = { started = { tag = 1, type = "i64" } }
+[collections.note]
+id = 3
+load = { instant_within = "30d", by = "at" }
+fields = { at = { tag = 1, type = "i64" } }
+=== new
+version = 2
+[collections.chat]
+id = 1
+load = { instant_within = "30d", by = "last_at", else = "lazy" }
+fields = { title = { tag = 1, type = "text" }, last_at = { tag = 2, type = "i64" } }
+[collections.ride]
+id = 2
+load = { instant_within = "180d", by = "started" }
+fields = { started = { tag = 1, type = "i64" } }
+[collections.note]
+id = 3
+fields = { at = { tag = 1, type = "i64" } }
+=== report
+schema 1 -> 2: 0 breaking, 0 needing care, 3 compatible
+
+compatible [collection_load_changed] collection chat: load instant -> { instant_within = "30d", by = "last_at" }
+  Devices on the new schema keep only the records dated within its window and fetch older ones from the server when they are opened; devices on the old schema keep what they kept. Nothing changes on the server or the wire.
+
+compatible [collection_load_changed] collection ride: load { instant_within = "90d", by = "started" } -> { instant_within = "180d", by = "started" }
+  Devices on the new schema keep only the records dated within its window and fetch older ones from the server when they are opened; devices on the old schema keep what they kept. Nothing changes on the server or the wire.
+
+compatible [collection_load_changed] collection note: load { instant_within = "30d", by = "at" } -> instant
+  Devices on the new schema fetch the records they let go of for their age back from the server; devices on the old schema go on letting old ones go. Nothing changes on the server or the wire.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

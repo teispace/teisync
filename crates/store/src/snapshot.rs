@@ -19,7 +19,7 @@ use teisync_merge::{ChangeSet, Op, Record};
 use crate::rules::{Key, drop_unless_pending};
 use crate::sql::Cached;
 use crate::store::{advance_seq, apply_one, pending_of, rebuild, rebuild_records, save_base, save_clock};
-use crate::{ChangeTags, Quarantined, Store, StoreError};
+use crate::{ChangeTags, Quarantined, Store, StoreError, recent};
 
 /// What taking a snapshot page did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,16 +93,26 @@ impl Store {
             }
         }
         let mut keys: Vec<Key> = Vec::with_capacity(records.len());
+        let pending = pending_of(&tx, space)?;
+        let waiting = recent::waiting(&tx, space)?;
         {
+            let now = self.wall.now_ms();
             let mut seen =
                 tx.prepare_cached("INSERT OR IGNORE INTO _ts_boot_seen (space, coll, id) VALUES (?1, ?2, ?3)")?;
             for r in records {
-                save_base(&tx, space, r)?;
                 seen.execute(params![s, r.coll.0, r.id.as_bytes()])?;
+                // An old record of a collection that loads by recency is stored as evicted, unless a change to it
+                // waits here (design §6.3).
+                if let Some(by) = recent::too_old(&tx, &self.schema, space, now, r)?
+                    && !waiting.contains(&r.id)
+                {
+                    recent::mark(&tx, space, r.coll, r.id, by, r.is_deleted())?;
+                    continue;
+                }
+                save_base(&tx, space, r)?;
                 keys.push((space, r.coll, r.id));
             }
         }
-        let pending = pending_of(&tx, space)?;
         let mut tags = rebuild_records(&tx, &self.schema, space, &pending, keys.iter().map(|(_, c, i)| (*c, *i)))?;
         if !kv.is_empty() || !held.is_empty() {
             let wall = self.wall.now_ms();
@@ -174,6 +184,23 @@ fn drop_unseen(
         })
         .collect::<Result<Vec<Key>, StoreError>>()?
     };
+    // A record evicted for its age (load by recency) that the snapshot didn't name is gone from the server too
+    // (after a restore to an earlier time, say): its marker goes, unless a change to it waits here.
+    let waiting = crate::recent::waiting(conn, space)?;
+    let evicted: Vec<(u32, Vec<u8>)> = {
+        let mut st = conn.prepare_cached(
+            "SELECT e.coll, e.id FROM _ts_evicted e WHERE e.space = ?1 AND NOT EXISTS \
+             (SELECT 1 FROM _ts_boot_seen s WHERE s.space = e.space AND s.coll = e.coll AND s.id = e.id)",
+        )?;
+        let rows = st.query_map([space.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    for (coll, id) in evicted {
+        let id = RecordId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("evicted record id".into()))?;
+        if !waiting.contains(&id) {
+            crate::recent::unmark(conn, space, teisync_foundation::CollectionId(coll), id)?;
+        }
+    }
     // Snapshots never carry a restricted collection (design §6.3.2): its records stay while a subscription holds
     // them.
     let gone = gone.into_iter().filter(|(_, c, _)| !schema.restricted(*c));
