@@ -24,12 +24,12 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, NewIdentity, NewOutboxEvent, NewSession,
-    NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate, PushTarget,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord,
-    ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink,
-    ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, MutationSwitch, NewIdentity, NewOutboxEvent,
+    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate,
+    PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES,
+    ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
+    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
     StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
     expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
@@ -79,6 +79,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0040_blob_uploaders.sql"),
     include_str!("0041_account_feed.sql"),
     include_str!("0043_restore_marks.sql"),
+    include_str!("0044_mutation_switches.sql"),
     include_str!("0045_change_months.sql"),
 ];
 
@@ -3693,6 +3694,52 @@ impl SyncStore for SqliteStore {
             let mut stmt = conn.prepare_cached(&sql).db()?;
             let from = params![after.tenant.as_bytes(), kind, scope, after.generation, limit];
             all(&mut stmt, from, |r| row::field_key_name(r))
+        })
+        .await
+    }
+
+    async fn switch_put(&self, sw: MutationSwitch) -> Result<(), StoreError> {
+        let (tenant, version) = row::switch_key(sw.tenant, sw.version);
+        call(&self.writer, move |conn| {
+            conn.execute(
+                "INSERT INTO mutation_switches (tenant_id, name, version, retryable, message, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (tenant_id, name, version) DO UPDATE SET
+                    retryable = excluded.retryable, message = excluded.message, updated_ms = excluded.updated_ms",
+                params![tenant, sw.name, version, sw.retryable, sw.message, sw.updated_ms],
+            )
+            .db()?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn switch_delete(
+        &self,
+        tenant: Option<TenantId>,
+        name: &str,
+        version: Option<u32>,
+    ) -> Result<bool, StoreError> {
+        let (tenant, version) = row::switch_key(tenant, version);
+        let name = name.to_owned();
+        call(&self.writer, move |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM mutation_switches WHERE tenant_id = ?1 AND name = ?2 AND version = ?3",
+                    params![tenant, name, version],
+                )
+                .db()?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
+    async fn switches(&self) -> Result<Vec<MutationSwitch>, StoreError> {
+        call(&self.reader, move |conn| {
+            let sql =
+                format!("SELECT {} FROM mutation_switches ORDER BY tenant_id, name, version", row::SWITCH_COLUMNS);
+            let mut stmt = conn.prepare_cached(&sql).db()?;
+            all(&mut stmt, [], |r| row::mutation_switch(r))
         })
         .await
     }

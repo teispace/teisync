@@ -16,12 +16,13 @@ use crate::types::{
     AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
     CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
-    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
-    SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState,
+    MutationSwitch, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm,
+    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
+    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
+    SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -1522,6 +1523,22 @@ pub trait SyncStore: Send + Sync + 'static {
         after: Option<FieldKeyName>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<FieldKeyName>, StoreError>> + Send;
+
+    /// Turns a mutation off, or changes how (design §6.4): one switch per tenant (or none: every tenant), name and
+    /// version (or none: every version); putting it again replaces it.
+    fn switch_put(&self, switch: MutationSwitch) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Turns a mutation back on: removes the switch with exactly this tenant, name and version. Whether there was one.
+    fn switch_delete(
+        &self,
+        tenant: Option<TenantId>,
+        name: &str,
+        version: Option<u32>,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Every switch, of every tenant, ordered by tenant (every tenant's first), name and version (every version's
+    /// first).
+    fn switches(&self) -> impl Future<Output = Result<Vec<MutationSwitch>, StoreError>> + Send;
 }
 
 /// An open write to one space (design §4.5). Reads see the state under the lock. Dropping it without

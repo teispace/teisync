@@ -26,11 +26,12 @@ use teisync_foundation::{
 use crate::{
     AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
     ChangePage, CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind,
-    KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewChange, NewKeyEvent,
-    NewOutboxEvent, NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate, RecordKey, RecordRow,
-    RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation,
-    ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
-    SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
+    KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MutationSwitch,
+    NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate,
+    RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey,
+    SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
+    SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState,
+    SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -150,6 +151,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     sessions_grace_and_devices(&*store).await;
     sessions_end_account(&*store).await;
     api_keys_store_list_and_end(&*store).await;
+    mutation_switches_put_list_and_delete(&*store).await;
     support_requests_decide_issue_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
@@ -3529,6 +3531,44 @@ fn api_key(t: TenantId, a: AccountId, created_ms: i64) -> ApiKeyRow {
         expires_ms: None,
         ended_ms: None,
     }
+}
+
+/// Mutation switches (design §6.4, the kill switch): one per tenant (or every tenant), name and version (or every
+/// version), replaced when put again, listed in order, removed exactly.
+pub async fn mutation_switches_put_list_and_delete<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    // The suites share a database, so names are this run's own and only they are looked at.
+    let name = format!("order-{}.place", TenantId::new_random());
+    let switch = |tenant, version, retryable| MutationSwitch {
+        tenant,
+        name: name.clone(),
+        version,
+        retryable,
+        message: "Ordering is paused".into(),
+        updated_ms: NOW_MS,
+    };
+    let mine = || async {
+        let all = store.switches().await.unwrap();
+        all.into_iter().filter(|s| s.name == name).collect::<Vec<_>>()
+    };
+    let (every, v2, v1_here) =
+        (switch(None, None, true), switch(None, Some(2), false), switch(Some(t), Some(1), false));
+    for s in [&v1_here, &v2, &every] {
+        store.switch_put(s.clone()).await.unwrap();
+    }
+    assert_eq!(mine().await, vec![every.clone(), v2.clone(), v1_here.clone()], "every tenant's first, then by version");
+    let changed =
+        MutationSwitch { retryable: false, message: "Ordering is off".into(), updated_ms: NOW_MS + 1, ..every };
+    store.switch_put(changed.clone()).await.unwrap();
+    assert_eq!(mine().await, vec![changed.clone(), v2.clone(), v1_here.clone()], "put again replaces");
+    assert!(!store.switch_delete(Some(t), &name, None).await.unwrap(), "only the exact key");
+    assert!(!store.switch_delete(Some(TenantId::new_random()), &name, Some(1)).await.unwrap());
+    assert!(store.switch_delete(Some(t), &name, Some(1)).await.unwrap());
+    assert!(!store.switch_delete(Some(t), &name, Some(1)).await.unwrap(), "once");
+    assert!(store.switch_delete(None, &name, None).await.unwrap());
+    assert_eq!(mine().await, vec![v2.clone()]);
+    assert!(store.switch_delete(None, &name, Some(2)).await.unwrap());
+    assert_eq!(mine().await, vec![]);
 }
 
 /// API keys (#191): stored whole and found by id from any tenant; listed per tenant or account, newest first;

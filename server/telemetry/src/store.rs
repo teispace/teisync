@@ -12,13 +12,13 @@ use teisync_storage::{
     AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
     CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
-    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    PushTarget, RecordKey, RecordRow, RecoveryPut, RestoreState, ScannedRecord, ScheduledNotify, SearchTerm,
-    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
-    StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    SupportChange, SupportRequest, SyncStore,
+    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState,
+    MutationSwitch, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, RestoreState, ScannedRecord,
+    ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite,
+    StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore,
 };
 
 use crate::metrics;
@@ -1002,6 +1002,23 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         limit: u32,
     ) -> Result<Vec<FieldKeyName>, StoreError> {
         timed("field_keys_shredded", self.0.field_keys_shredded(after, limit)).await
+    }
+
+    async fn switch_put(&self, switch: MutationSwitch) -> Result<(), StoreError> {
+        timed("switch_put", self.0.switch_put(switch)).await
+    }
+
+    async fn switch_delete(
+        &self,
+        tenant: Option<TenantId>,
+        name: &str,
+        version: Option<u32>,
+    ) -> Result<bool, StoreError> {
+        timed("switch_delete", self.0.switch_delete(tenant, name, version)).await
+    }
+
+    async fn switches(&self) -> Result<Vec<MutationSwitch>, StoreError> {
+        timed("switches", self.0.switches()).await
     }
 
     async fn audit_append(&self, entry: AuditEntry) -> Result<u64, StoreError> {

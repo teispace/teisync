@@ -12,6 +12,7 @@ mod admin;
 mod admin_events;
 mod admin_feed;
 mod admin_inspect;
+mod admin_intents;
 mod admin_limits;
 mod admin_records;
 mod admin_shares;
@@ -22,6 +23,7 @@ mod config;
 mod events;
 mod export;
 mod export_zip;
+mod intents;
 mod ledger;
 mod member_expiry;
 mod notify;
@@ -413,6 +415,7 @@ fn build_search<S: SyncStore>(server: Arc<Server<S>>) {
     });
 }
 
+#[allow(clippy::too_many_lines)] // the server's start, step by step in order
 async fn serve<S: SyncStore, B: Bus>(
     config: Config,
     schema: Option<Arc<Schema>>,
@@ -436,10 +439,11 @@ async fn serve<S: SyncStore, B: Bus>(
     let body_bytes = config.limits.body_bytes()?;
     let (feeds, due) = events::start(&store, &config.events, config.files.is_some(), &clock).await?;
     let provider = window_provider::WebhookProvider::from_config(&config, schema.as_ref())?;
-    let mut server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
-    server = provider.into_iter().fold(server, Server::with_window_provider);
-    let server = with_field_keys(server, &config).await?;
-    let server = Arc::new(server);
+    let queued = Arc::new(config.intents.intent_map(schema.as_deref())?);
+    let server = Server::new(store.clone(), schema, clock.clone()).with_config(core).with_events(feeds);
+    let server = provider.into_iter().fold(server.with_intents(queued), Server::with_window_provider);
+    let server = Arc::new(with_field_keys(server, &config).await?);
+    intents::start(server.clone(), &config.intents).await?;
     if let Some(n) = &config.notify {
         scheduled::start(server.clone(), clock.clone(), std::time::Duration::from_millis(n.poll_ms));
         if config.metrics.listen.is_some() {

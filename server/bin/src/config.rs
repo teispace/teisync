@@ -79,6 +79,9 @@ pub(crate) struct Config {
     /// How long logs are kept (design §6.5).
     #[serde(default)]
     pub retention: crate::retention::Retention,
+    /// Async intents and kill switches per mutation (design §6.4).
+    #[serde(default)]
+    pub intents: crate::intents::IntentsConfig,
     /// The trusted issuers. A tenant may be listed once per issuer (Sign in with Apple and Google, say).
     #[serde(default, rename = "tenants")]
     pub tenants: Vec<Tenant>,
@@ -2019,6 +2022,9 @@ mod tests {
             ("events.feeds", keys::<FeedConfig>("")),
             ("tls", keys::<Tls>("")),
             ("retention", keys::<crate::retention::Retention>("")),
+            ("intents", keys::<crate::intents::IntentsConfig>("")),
+            ("intents.queued", keys::<crate::intents::QueuedConfig>("")),
+            ("intents.off", keys::<crate::intents::SwitchConfig>("")),
             ("tenants", keys::<Tenant>("")),
         ];
         // A rate's own keys, inside the inline tables of [limits.push].
