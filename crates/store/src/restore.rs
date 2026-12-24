@@ -193,7 +193,8 @@ pub(crate) fn repush_taken(
     if let Some(b) = before {
         b.record(conn, schema, space, change, stamp, now_ms)?;
     }
-    mark_applied(conn, space, change, seq, false)?;
+    let again = crate::applied::again(schema, touched.iter().chain(&apply));
+    mark_applied(conn, space, change, seq, false, again)?;
     touched.extend(apply);
     rebuild(conn, schema, space, &touched)
 }

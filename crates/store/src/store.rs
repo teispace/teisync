@@ -428,6 +428,9 @@ impl Store {
             )?;
             advance_seq(&tx, space, q.seq)?;
         }
+        if advance {
+            crate::applied::prune_due(&tx, wall)?;
+        }
         save_clock(&tx, &self.clock)?;
         tx.commit()?;
         self.notify(&tags);
@@ -534,7 +537,8 @@ impl Store {
             apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
         }
         before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
-        mark_applied(&tx, space, change, seq, false)?;
+        let again = crate::applied::again(&self.schema, cs.ops.iter().chain(&touched));
+        mark_applied(&tx, space, change, seq, false, again)?;
         touched.extend(cs.ops);
         tags.merge(rebuild(&tx, &self.schema, space, &touched)?);
         tx.commit()?;
@@ -734,16 +738,18 @@ pub(crate) fn is_discarded(cs: &ChangeSet) -> bool {
     cs.ops.is_empty() && cs.mutation.is_none()
 }
 
+/// Marks `change` applied at `seq`. `again`: it may apply again harmlessly (see [`crate::applied`]).
 pub(crate) fn mark_applied(
     conn: &Connection,
     space: SpaceId,
     change: ChangeId,
     seq: Seq,
     advance: bool,
+    again: bool,
 ) -> Result<(), StoreError> {
     conn.exec(
-        "INSERT OR IGNORE INTO _ts_applied (change_id, space, seq) VALUES (?1, ?2, ?3)",
-        params![change.as_bytes(), space.as_bytes(), seq.0 as i64],
+        "INSERT OR IGNORE INTO _ts_applied (change_id, space, seq, again) VALUES (?1, ?2, ?3, ?4)",
+        params![change.as_bytes(), space.as_bytes(), seq.0 as i64, i64::from(again)],
     )?;
     if advance {
         advance_seq(conn, space, seq)?;
@@ -826,7 +832,8 @@ pub(crate) fn apply_one(
         }
     }
     before.record(conn, schema, space, cs.change_id, stamp, now_ms)?;
-    mark_applied(conn, space, cs.change_id, seq, advance)?;
+    let again = crate::applied::again(schema, cs.ops.iter().chain(&hidden));
+    mark_applied(conn, space, cs.change_id, seq, advance, again)?;
     Ok(tags)
 }
 

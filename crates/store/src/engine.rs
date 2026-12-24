@@ -145,6 +145,9 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_blob", "media_type", "TEXT"),
     // A query stream's next page (design §6.4).
     ("_ts_sub", "next_cursor", "BLOB"),
+    // 1: the applied change has no counter in it, so applying it again changes nothing and its row can go once the
+    // log is past it (#385). NULL (rows from before) stays.
+    ("_ts_applied", "again", "INTEGER"),
 ];
 
 /// The columns `table` has.

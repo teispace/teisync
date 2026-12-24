@@ -10,6 +10,7 @@
 //!
 //! The store is synchronous and owns one connection; the client runs it on its own thread.
 
+mod applied;
 mod authors;
 mod cipher;
 mod codec;
