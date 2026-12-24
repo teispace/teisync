@@ -34,7 +34,7 @@ pub use model::{
     Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
     UploadMode, VariantFormat, VariantSpec, merge_name,
 };
-pub use parse::SchemaError;
+pub use parse::{HISTORY_PER_RECORD, MAX_HISTORY_DAYS, SchemaError};
 pub use permits::{Act, FieldGroup, KindRules, Permits, Rule};
 pub use protect::{FieldClass, PrivacyManifest, ServerEncrypt};
 pub use rules::{BucketId, DEFAULT_WRITE_ROLES, MembershipSource, RuleId, SpaceKind, Stream, SyncMode, Who};

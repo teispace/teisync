@@ -99,6 +99,8 @@ struct RawCollection {
     #[serde(default)]
     retention_days: u32,
     #[serde(default)]
+    history_days: u32,
+    #[serde(default)]
     edit_restores: bool,
     #[serde(default)]
     fields: BTreeMap<String, RawField>,
@@ -302,6 +304,23 @@ fn is_ident(s: &str) -> bool {
 }
 
 /// At most one live franking field, and only in a table collection.
+/// The longest a device keeps a record's history: 10 years.
+pub const MAX_HISTORY_DAYS: u32 = 3650;
+
+/// The most history entries a device keeps for one record; older ones go first.
+pub const HISTORY_PER_RECORD: u32 = 100;
+
+/// History is for table collections, and at most [`MAX_HISTORY_DAYS`].
+fn check_history(name: &str, kind: CollectionKind, days: u32) -> Result<(), SchemaError> {
+    if days > 0 && kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{name}`: history_days is for table collections")));
+    }
+    if days > MAX_HISTORY_DAYS {
+        return Err(bad(format!("collection `{name}`: history_days is at most {MAX_HISTORY_DAYS}")));
+    }
+    Ok(())
+}
+
 fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Field>) -> Result<(), SchemaError> {
     if fields.values().filter(|f| f.franking && !f.retired).count() > 1 {
         return Err(bad(format!("collection `{name}`: at most one live franking field")));
@@ -488,6 +507,7 @@ impl Schema {
             }
             let subject = subject_of(name, rc, &fields)?;
             let fts = fts_of(name, rc, kind, &fields)?;
+            check_history(name, kind, rc.history_days)?;
             let collection = Collection {
                 name: name.clone(),
                 id: CollectionId(rc.id),
@@ -506,6 +526,7 @@ impl Schema {
                 log: kv_log(name, rc, kind)?,
                 sync: rc.sync,
                 subject,
+                history_days: rc.history_days,
             };
             protect::check(&collection)?;
             collections.insert(name.clone(), collection);
@@ -1628,6 +1649,22 @@ colour="red""#,
             "c = { tag = 1, type = \"blob\", local = true }",
         ] {
             assert!(Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err());
+        }
+    }
+
+    #[test]
+    fn history_days_is_for_tables_and_bounded() {
+        let table = |days: u32| format!("version = 1\n[collections.note]\nid = 1\nhistory_days = {days}");
+        assert_eq!(Schema::from_toml(&table(90)).unwrap().collections["note"].history_days, 90);
+        assert_eq!(Schema::from_toml(&table(MAX_HISTORY_DAYS)).unwrap().collections["note"].history_days, 3650);
+        assert_eq!(
+            Schema::from_toml("version = 1\n[collections.note]\nid = 1").unwrap().collections["note"].history_days,
+            0
+        );
+        assert!(Schema::from_toml(&table(MAX_HISTORY_DAYS + 1)).is_err());
+        for kind in ["kv", "append"] {
+            let toml = format!("version = 1\n[collections.p]\nid = 1\nkind = \"{kind}\"\nhistory_days = 30");
+            assert!(Schema::from_toml(&toml).is_err(), "{kind}");
         }
     }
 

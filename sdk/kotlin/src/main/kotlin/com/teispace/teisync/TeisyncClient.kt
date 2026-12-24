@@ -58,6 +58,9 @@ import com.teispace.teisync.proto.client.v1.ImportSpaceReply
 import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.SearchReply
+import com.teispace.teisync.proto.client.v1.HistoryReply
+import com.teispace.teisync.proto.client.v1.TrashReply
+import com.teispace.teisync.proto.client.v1.UndoReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
 import com.teispace.teisync.proto.client.v1.RecoverReply
 import com.teispace.teisync.proto.client.v1.RecoveryCodeReply
@@ -186,6 +189,9 @@ import com.teispace.teisync.proto.client.v1.recoverWithPasskeyRequest
 import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.searchRequest
+import com.teispace.teisync.proto.client.v1.historyRequest
+import com.teispace.teisync.proto.client.v1.trashRequest
+import com.teispace.teisync.proto.client.v1.undoRequest
 import com.teispace.teisync.proto.client.v1.sendEphemeralHttpRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
 import com.teispace.teisync.proto.client.v1.unwatchRequest
@@ -379,6 +385,33 @@ public typealias SearchHit = com.teispace.teisync.proto.client.v1.SearchHit
  * `tokens` the most words (0 takes 16, at most 64).
  */
 public typealias SearchSnippet = com.teispace.teisync.proto.client.v1.SearchSnippet
+
+/**
+ * One change that altered a record ([TeisyncClient.history]): `changeId`, `device`, `author` (empty when unknown), `hlc`,
+ * `created`, `deleted` when it deleted (true) or restored (false) the record (`hasDeleted()`), and `fieldsList`.
+ */
+public typealias HistoryEntry = com.teispace.teisync.proto.client.v1.HistoryEntry
+
+/** One field a change altered: `field`, `before` and `after` (`hasBefore()`/`hasAfter()` false when it had no value). */
+public typealias FieldChange = com.teispace.teisync.proto.client.v1.FieldChange
+
+/**
+ * What an undo did ([TeisyncClient.undo]): `undone`, the new change (`changeId`, empty when nothing was put back or in a
+ * local space), `space` and what it left alone (`skippedList`).
+ */
+public typealias Undone = com.teispace.teisync.proto.client.v1.UndoReply
+
+/**
+ * A record or field an undo left alone: `collection`, `id`, `field` (`hasField()` false for the record itself) and
+ * `reason` (`changed_since`, `cant_go_back`, `in_trash` or `expired`).
+ */
+public typealias UndoSkip = com.teispace.teisync.proto.client.v1.UndoSkip
+
+/**
+ * A deleted record that can still be restored ([TeisyncClient.trash]): `collection`, `row`, `deletedMs` and `expiresMs`
+ * (`hasExpiresMs()` false when its collection keeps Trash until emptied).
+ */
+public typealias TrashItem = com.teispace.teisync.proto.client.v1.TrashItem
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** An ask to this account as another account's recovery contact. */
@@ -1219,6 +1252,37 @@ public class TeisyncClient(
         }
         return SearchReply.parseFrom(call(Method.METHOD_SEARCH, request)).hitsList
     }
+
+    /**
+     * A record's history, newest first (#172): each change that altered it within its collection's `history_days`, this
+     * device's and others', with who wrote it and each field from what to what, as this device saw it. Empty when the
+     * collection keeps none. Local: it works offline and in private spaces.
+     */
+    public suspend fun history(space: ByteString, collection: String, id: ByteString): List<HistoryEntry> {
+        val request = historyRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        return HistoryReply.parseFrom(call(Method.METHOD_HISTORY, request)).entriesList
+    }
+
+    /**
+     * Undoes a change from [history] with a new change that syncs like any write: fields back to their earlier values, a
+     * create to Trash, a delete restored. A field that changed again since stays as it is and is listed in `skippedList`,
+     * so an undo never overwrites a later edit; undoing the undo redoes the change. Throws [TeisyncException] with
+     * `ERROR_CODE_NOT_FOUND` when the change isn't in any history on this device.
+     */
+    public suspend fun undo(changeId: ByteString): Undone =
+        UndoReply.parseFrom(call(Method.METHOD_UNDO, undoRequest { this.changeId = changeId }))
+
+    /**
+     * The deleted records of [space] that can still be restored, most recently deleted first. Restore one with [write] and
+     * `Ops.restore`; a record past its collection's `retention_days` left Trash for good, and restoring it fails with
+     * `ERROR_CODE_NOT_FOUND`.
+     */
+    public suspend fun trash(space: ByteString): List<TrashItem> =
+        TrashReply.parseFrom(call(Method.METHOD_TRASH, trashRequest { this.space = space })).itemsList
 
     /** Every live entry of a kv collection in a space, in key order. */
     public suspend fun kvEntries(space: ByteString, collection: String): List<KvEntry> {

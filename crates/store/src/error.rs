@@ -26,6 +26,15 @@ pub enum StoreError {
     /// A merge refused an op.
     #[error("op refused: {0}")]
     Apply(#[from] teisync_merge::ApplyError),
+    /// The record left Trash for good: its collection's `retention_days` passed since its delete (design §6.5), so
+    /// it can't be restored.
+    #[error("{collection} {id} left Trash for good (retention_days) and can't be restored")]
+    Expired {
+        /// The collection.
+        collection: String,
+        /// The record.
+        id: teisync_foundation::RecordId,
+    },
     /// A file of the database couldn't be removed (a wipe).
     #[error("file: {0}")]
     File(#[from] std::io::Error),
@@ -49,7 +58,7 @@ impl StoreError {
             }
             Self::Db(_) | Self::File(_) => ErrorKind::Io,
             Self::Corrupt(_) => ErrorKind::Corrupt,
-            Self::Unknown { .. } => ErrorKind::NotFound,
+            Self::Unknown { .. } | Self::Expired { .. } => ErrorKind::NotFound,
             Self::Invalid(_) | Self::Apply(_) | Self::WrongKey => ErrorKind::Invalid,
             Self::NoCipher => ErrorKind::Unsupported,
         }

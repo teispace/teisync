@@ -98,6 +98,14 @@ const ENGINE_DDL: &[&str] = &[
     // Fields marked `local = true`: their merge state, kept on this device across merges and rebuilds.
     "CREATE TABLE IF NOT EXISTS _ts_local_field (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      tag INTEGER NOT NULL, state BLOB NOT NULL, PRIMARY KEY (space, coll, id, tag)) WITHOUT ROWID",
+    // Record history (`history_days`, #172): each change's diff of a record as this device saw it, by stamp.
+    "CREATE TABLE IF NOT EXISTS _ts_history (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     change_id BLOB NOT NULL, hlc INTEGER NOT NULL, device BLOB NOT NULL, diff BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, id, change_id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_history_change ON _ts_history (change_id)",
+    "CREATE INDEX IF NOT EXISTS _ts_history_at ON _ts_history (coll, hlc)",
+    // Changes this device undid, and the change that undid each: a counter isn't taken back twice for one change.
+    "CREATE TABLE IF NOT EXISTS _ts_undone (change_id BLOB PRIMARY KEY NOT NULL, undo BLOB NOT NULL) WITHOUT ROWID",
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",
