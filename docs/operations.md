@@ -214,7 +214,14 @@ follow the unit's comments for the key and for ports below 1024.
    asks for them again with `POST /v1/admin/events/{feed}/replay {"since_ms": …}` while retention
    (`retain_delivered_secs`) still keeps them; dead letters are listed (`GET /v1/admin/events/{feed}?state=dead`),
    redelivered and discarded through the same API.
-8. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
+8. **Server mutations** (design §6.4): list each async intent the app's backend finishes as `[[intents.queued]]`
+   (in server spaces, `creates` names the collections a call may create records of), give the backend a pull feed
+   or webhook of `intent.*` events, and have it finish each intent with
+   `POST /v1/admin/spaces/{space}/intents/{intent}` (safe to retry). To stop one mutation without a release, turn it
+   off with `PUT /v1/admin/mutations/{name}` (`retryable: true` holds calls on devices until it is back on; `false`
+   refuses them with your message) and back on with `DELETE`; the configuration's `[[intents.off]]` switches stay
+   until the next deploy.
+9. **Retention**: `[retention] history_days` must be at least the longest time a device may stay offline and still
    push its edits through the log (90 by default). Devices offline longer catch up from records and, for kv
    collections with `log = "latest"`, the change each key keeps. A schema with a series collection or a kv
    collection with `log = "history"` keeps logs whole (the server logs a warning); declare a kv collection
@@ -226,9 +233,9 @@ follow the unit's comments for the key and for ports below 1024.
    `interval_secs`, drops entries of kv collections with `log = "latest"` once their `ttl_ms` has passed, and late
    writes to them it had to keep for a while (`teisync_retention_expired_kv_entries_total`), also with
    `history_days = 0`.
-9. **Logs**: `[log] format = "json"` for collectors. Logs and traces never carry private values (what they may
-   carry, by field class: [security model §6.9](security-model.md#69-logs-metrics-and-traces-193)); keep
-   `level = "info"`.
+10. **Logs**: `[log] format = "json"` for collectors. Logs and traces never carry private values (what they may
+    carry, by field class: [security model §6.9](security-model.md#69-logs-metrics-and-traces-193)); keep
+    `level = "info"`.
 
 ## Identity providers
 
@@ -331,6 +338,7 @@ storage.
 | Rate limits | Shared buckets in Valkey, one script call per request (`[limits] cluster`). Each node also keeps its own buckets | Shared; per node when Valkey doesn't answer ([Rate limits](#rate-limits)) |
 | Push notifications and scheduled timers | Every node runs a sender and a timer loop. Each takes jobs under database leases (`FOR UPDATE SKIP LOCKED`): pushes 32 at a time for 120 s, timers 64 at a time for 30 s | Shared. A job whose node died is taken again when its lease ends. Background wakes are throttled per node, so a device may get one per node in 15 minutes |
 | Event delivery (webhooks, pull feeds) | Every node runs a deliverer. Leases are per feed in the database, never handing out an event while an earlier one of its space is still out | Shared, in order per space, at least once |
+| Kill switches per mutation (`/v1/admin/mutations`) | The database; each node reads them every `[intents] reload_ms` (2 s) | Shared. The node that took the change applies it at once, the others within `reload_ms` |
 | Retention, Trash expiry, file collection, expired share links and memberships | Every node, on a timer | Passes are idempotent; file collection takes files under leases |
 | Migrations | Whichever node starts first, under a database lock | Once |
 | The sync inspector's recent events | Each node's memory | `GET /v1/admin/inspect` asks every node over the bus and waits up to 750 ms |

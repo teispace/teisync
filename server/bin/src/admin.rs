@@ -360,6 +360,7 @@ pub(crate) fn routes<S: SyncStore, A: Authenticator, B: Bus>(admin: Arc<Admin<S,
         .with_state(admin.clone())
         .merge(crate::admin_events::routes(admin.clone()))
         .merge(crate::admin_inspect::routes(admin.clone()))
+        .merge(crate::admin_intents::routes(admin.clone()))
         .merge(crate::admin_limits::routes(admin.clone()))
         .merge(crate::admin_feed::routes(admin.clone()))
         .merge(crate::admin_shares::routes(admin.clone()))
