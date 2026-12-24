@@ -515,11 +515,19 @@ impl Keys {
         }
         let mut first = None;
         for space in self.ring.stale_spaces() {
-            let Some(rekey) = self.ring.rekey_events(space)? else { continue };
-            let mut events = self.ring.missing_certs(space, &certs)?;
-            events.extend(rekey);
-            // A conflict (another member changed the log first) is tried again once its keys synced.
-            if let Err(e) = self.post(space, events).await {
+            // Built again on the new head when the log moved on first: another member's change, or another device
+            // of this account rekeying for the same removal. One that didn't catch up in time is tried again by the
+            // background task.
+            let posted = self
+                .caught_up(|| async {
+                    self.settled(space).await;
+                    let Some(rekey) = self.ring.rekey_events(space)? else { return Ok(()) };
+                    let mut events = self.ring.missing_certs(space, &certs)?;
+                    events.extend(rekey);
+                    self.post(space, events).await
+                })
+                .await;
+            if let Err(e) = posted {
                 first.get_or_insert(e);
             }
         }
