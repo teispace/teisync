@@ -26,7 +26,8 @@ public  final class WriteReply extends
   private com.google.protobuf.Internal.ProtobufList<com.google.protobuf.ByteString> created_;
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -39,7 +40,8 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -51,7 +53,8 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -71,7 +74,8 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -86,7 +90,8 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -99,7 +104,8 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -113,7 +119,8 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -264,7 +271,8 @@ public  final class WriteReply extends
 
     /**
      * <pre>
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * </pre>
      *
      * <code>repeated bytes created = 1;</code>
@@ -278,7 +286,8 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * </pre>
      *
      * <code>repeated bytes created = 1;</code>
@@ -290,7 +299,8 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * </pre>
      *
      * <code>repeated bytes created = 1;</code>
@@ -303,7 +313,8 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * </pre>
      *
      * <code>repeated bytes created = 1;</code>
@@ -318,7 +329,8 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * </pre>
      *
      * <code>repeated bytes created = 1;</code>
@@ -332,7 +344,8 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * </pre>
      *
      * <code>repeated bytes created = 1;</code>
@@ -347,7 +360,8 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * </pre>
      *
      * <code>repeated bytes created = 1;</code>

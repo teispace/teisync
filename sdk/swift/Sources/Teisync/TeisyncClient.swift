@@ -2347,6 +2347,17 @@ extension Teisync_Client_V1_WriteOp {
         return make { $0.create = c }
     }
 
+    /// The one record for `key` (a settings row, one metric per day): created with `fields` under its derived id
+    /// (`recordID(space:collection:key:)`) unless this device holds it already, in which case it stays as it is.
+    /// Its id comes back in `WriteReply.created` either way.
+    public static func ensure(_ collection: String, key: Data, _ fields: [String: Value] = [:]) -> Self {
+        var e = Ensure()
+        e.collection = collection
+        e.key = key
+        e.fields = fields
+        return make { $0.ensure = e }
+    }
+
     /// Writes a field.
     public static func set(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
         make { $0.set = setMessage(collection, id, field, value) }

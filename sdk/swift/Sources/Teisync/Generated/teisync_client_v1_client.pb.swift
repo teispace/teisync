@@ -2243,6 +2243,15 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     set {op = .append(newValue)}
   }
 
+  /// The one record for a key: created under its derived id unless this device holds it already.
+  public var ensure: Teisync_Client_V1_WriteOp.Ensure {
+    get {
+      if case .ensure(let v)? = op {return v}
+      return Teisync_Client_V1_WriteOp.Ensure()
+    }
+    set {op = .ensure(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   /// The op.
@@ -2273,6 +2282,8 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     case resolve(Teisync_Client_V1_WriteOp.Set)
     /// Writes one chunk of an append collection.
     case append(Teisync_Client_V1_WriteOp.Append)
+    /// The one record for a key: created under its derived id unless this device holds it already.
+    case ensure(Teisync_Client_V1_WriteOp.Ensure)
 
   }
 
@@ -2289,6 +2300,29 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     public var id: Data = Data()
 
     /// Initial field values by name.
+    public var fields: Dictionary<String,Teisync_Sync_V1_ValueMsg> = [:]
+
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+    public init() {}
+  }
+
+  /// The one record for `key` in a table collection (a settings row, one metric per day): created with `fields`
+  /// under its derived id (design §14.1) unless this device holds its create already (live, in Trash, or let go of
+  /// for its age), in which case it stays as it is. Its id comes back in WriteReply.created either way. A device that
+  /// hasn't caught up with the space doesn't hold a record made elsewhere: ensure such records once it has synced.
+  public nonisolated struct Ensure: Sendable {
+    // SwiftProtobuf.Message conformance is added in an extension below. See the
+    // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+    // methods supported on all messages.
+
+    /// The collection.
+    public var collection: String = String()
+
+    /// The key the id is derived from.
+    public var key: Data = Data()
+
+    /// Field values by name, written only when the record is created.
     public var fields: Dictionary<String,Teisync_Sync_V1_ValueMsg> = [:]
 
     public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -2541,7 +2575,8 @@ public nonisolated struct Teisync_Client_V1_WriteReply: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The ids of the records made by Create and Append ops, in op order.
+  /// The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+  /// there already).
   public var created: [Data] = []
 
   /// The change id (16 bytes); empty when the write changed nothing.
@@ -9033,7 +9068,7 @@ nonisolated extension Teisync_Client_V1_MutationCall: SwiftProtobuf.Message, Swi
 
 nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WriteOp"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}create\0\u{1}set\0\u{1}add\0\u{3}set_add\0\u{3}set_remove\0\u{1}put\0\u{1}del\0\u{1}delete\0\u{1}restore\0\u{3}kv_put\0\u{3}kv_del\0\u{1}resolve\0\u{1}append\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}create\0\u{1}set\0\u{1}add\0\u{3}set_add\0\u{3}set_remove\0\u{1}put\0\u{1}del\0\u{1}delete\0\u{1}restore\0\u{3}kv_put\0\u{3}kv_del\0\u{1}resolve\0\u{1}append\0\u{1}ensure\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9210,6 +9245,19 @@ nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftPro
           self.op = .append(v)
         }
       }()
+      case 14: try {
+        var v: Teisync_Client_V1_WriteOp.Ensure?
+        var hadOneofValue = false
+        if let current = self.op {
+          hadOneofValue = true
+          if case .ensure(let m) = current {v = m; self.op = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.op = .ensure(v)
+        }
+      }()
       default: break
       }
     }
@@ -9273,6 +9321,10 @@ nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftPro
       guard case .append(let v)? = self.op else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 13)
     }()
+    case .ensure?: try {
+      guard case .ensure(let v)? = self.op else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
+    }()
     case nil: break
     }
     try unknownFields.traverse(visitor: &visitor)
@@ -9319,6 +9371,46 @@ nonisolated extension Teisync_Client_V1_WriteOp.Create: SwiftProtobuf.Message, S
   public static func ==(lhs: Teisync_Client_V1_WriteOp.Create, rhs: Teisync_Client_V1_WriteOp.Create) -> Bool {
     if lhs.collection != rhs.collection {return false}
     if lhs.id != rhs.id {return false}
+    if lhs.fields != rhs.fields {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_WriteOp.Ensure: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = Teisync_Client_V1_WriteOp.protoMessageName + ".Ensure"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}collection\0\u{1}key\0\u{1}fields\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.collection) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.key) }()
+      case 3: try { try decoder.decodeMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Teisync_Sync_V1_ValueMsg>.self, value: &self.fields) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.collection.isEmpty {
+      try visitor.visitSingularStringField(value: self.collection, fieldNumber: 1)
+    }
+    if !self.key.isEmpty {
+      try visitor.visitSingularBytesField(value: self.key, fieldNumber: 2)
+    }
+    if !self.fields.isEmpty {
+      try visitor.visitMapField(fieldType: SwiftProtobuf._ProtobufMessageMap<SwiftProtobuf.ProtobufString,Teisync_Sync_V1_ValueMsg>.self, value: self.fields, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_WriteOp.Ensure, rhs: Teisync_Client_V1_WriteOp.Ensure) -> Bool {
+    if lhs.collection != rhs.collection {return false}
+    if lhs.key != rhs.key {return false}
     if lhs.fields != rhs.fields {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true

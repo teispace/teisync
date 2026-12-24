@@ -41,7 +41,8 @@ public object WriteReplyKt {
     public class CreatedProxy private constructor() : com.google.protobuf.kotlin.DslProxy()
     /**
      * ```
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * ```
      *
      * `repeated bytes created = 1;`
@@ -53,7 +54,8 @@ public object WriteReplyKt {
       )
     /**
      * ```
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * ```
      *
      * `repeated bytes created = 1;`
@@ -65,7 +67,8 @@ public object WriteReplyKt {
       _builder.addCreated(value)
     }/**
      * ```
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * ```
      *
      * `repeated bytes created = 1;`
@@ -78,7 +81,8 @@ public object WriteReplyKt {
       add(value)
     }/**
      * ```
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * ```
      *
      * `repeated bytes created = 1;`
@@ -90,7 +94,8 @@ public object WriteReplyKt {
       _builder.addAllCreated(values)
     }/**
      * ```
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * ```
      *
      * `repeated bytes created = 1;`
@@ -103,7 +108,8 @@ public object WriteReplyKt {
       addAll(values)
     }/**
      * ```
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * ```
      *
      * `repeated bytes created = 1;`
@@ -116,7 +122,8 @@ public object WriteReplyKt {
       _builder.setCreated(index, value)
     }/**
      * ```
-     * The ids of the records made by Create and Append ops, in op order.
+     * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+     * there already).
      * ```
      *
      * `repeated bytes created = 1;`
