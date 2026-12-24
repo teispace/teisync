@@ -4895,6 +4895,9 @@ impl SyncStore for MyStore {
             tx.exec_drop("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
                 .await
                 .my()?;
+            tx.exec_drop("DELETE FROM change_months WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+                .await
+                .my()?;
             tx.exec_drop("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
                 .await
                 .my()?;
@@ -5441,6 +5444,16 @@ async fn delete_series(
             format!(
                 "DELETE c FROM changes c JOIN series x
                    ON x.tenant_id = c.tenant_id AND x.space_id = c.space_id AND x.change_seq = c.seq
+                 WHERE x.tenant_id = ? AND x.space_id = ? AND (x.coll, x.parent) IN ({keys})"
+            ),
+            p.clone(),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            format!(
+                "DELETE m FROM change_months m JOIN series x
+                   ON x.tenant_id = m.tenant_id AND x.space_id = m.space_id AND x.change_seq = m.change_seq
                  WHERE x.tenant_id = ? AND x.space_id = ? AND (x.coll, x.parent) IN ({keys})"
             ),
             p.clone(),

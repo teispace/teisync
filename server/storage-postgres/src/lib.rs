@@ -4863,6 +4863,9 @@ impl SyncStore for PgStore {
             tx.execute("DELETE FROM series WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
                 .await
                 .pg()?;
+            tx.execute("DELETE FROM change_months WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
+                .await
+                .pg()?;
             tx.execute("DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
                 .await
                 .pg()?;
@@ -5477,6 +5480,9 @@ async fn delete_series(c: &Object, t: TenantId, s: SpaceId, series: &[SeriesKey]
                 RETURNING change_seq, bytes
              ), dropped AS (
                 DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq IN (SELECT change_seq FROM gone)
+             ), unindexed AS (
+                DELETE FROM change_months WHERE tenant_id = $1 AND space_id = $2
+                  AND change_seq IN (SELECT change_seq FROM gone)
              ), remembered AS (
                 INSERT INTO series_deleted (tenant_id, space_id, coll, parent, seq)
                 SELECT $1, $2, u.*, $5 FROM UNNEST($3::bigint[], $4::bytea[]) AS u

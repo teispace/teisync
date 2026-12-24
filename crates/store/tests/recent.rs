@@ -610,6 +610,15 @@ fn a_private_space_evicts_only_what_its_server_can_hand_back_and_keeps_changes_w
         .cloned()
         .collect();
     assert_eq!(answer.len(), 4, "its create, its chunk and two likes; the derived ride has no month");
+    assert_eq!(answer.iter().map(|(seq, _)| seq.0).collect::<Vec<_>>(), vec![1, 2, 3, 6]);
+    // An answer short of a change this device applied (a server node that didn't index it) is not taken.
+    let short: Vec<(Seq, ChangeSet)> = answer.iter().filter(|(seq, _)| seq.0 != 3).cloned().collect();
+    s.fetched_changes(space, log.last().unwrap().0, &short, &[(RIDE, old)], true).unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap(), "the first like is missing");
+    // A change kept here that the answer holds too merges once: the likes stay 2 + 3.
+    let mut doubled = answer.clone();
+    doubled.extend(log.iter().filter(|(seq, _)| *seq == rename_seq).cloned());
+    let answer = doubled;
     s.fetched_changes(space, Seq(rename_seq.0 - 1), &answer, &[(RIDE, old)], true).unwrap();
     assert!(s.is_evicted(space, "ride", old).unwrap(), "a skipped change is newer than the answer");
     let head = log.last().unwrap().0;

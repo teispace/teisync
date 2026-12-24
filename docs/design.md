@@ -629,8 +629,11 @@ since the server opens old values by it.
     epoch it holds a key of (at most 100 buckets a request, the lowest `snapshot_seq` of the requests counting), opens
     the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
-    from scratch; an answer without the record's create (a server node that didn't index it) leaves it evicted, and
-    the `snapshot_seq` rule below holds as for readable spaces. A record goes only once every change this device
+    from scratch; an answer without the record's create, or with fewer of its changes than this device applied
+    naming its month (counted per record, `n`; a server node that didn't index them), leaves it evicted and not due,
+    and the `snapshot_seq` rule below holds as for readable spaces. An evicted record counts as held when a member
+    judges a change's write rules. A server restore drops what was kept for evicted records and their counts, and the
+    log read again keeps and counts them anew. A record goes only once every change this device
     applied to it since its create named its month (`_ts_bucketed`): one written by a device whose schema didn't load
     the collection by recency yet, or one without a UUIDv7 id, stays whole. A change without its month for a record
     already evicted is kept on the device (`_ts_stash`) and merged in when the record is back, which then stays

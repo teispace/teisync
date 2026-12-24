@@ -4339,6 +4339,8 @@ impl SyncStore for SqliteStore {
             let n = tx.execute(&format!("DELETE FROM changes WHERE {PRUNED_CHANGES}"), key).db()?;
             tx.execute("DELETE FROM dedupe WHERE tenant_id = ?1 AND space_id = ?2 AND seq < ?3", key).db()?;
             tx.execute("DELETE FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
+            tx.execute("DELETE FROM change_months WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key)
+                .db()?;
             tx.execute("DELETE FROM kv_stale WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq < ?3", key).db()?;
             tx.execute(
                 "DELETE FROM bucket_rows WHERE tenant_id = ?1 AND space_id = ?2 AND present = 0 AND seq < ?3",
@@ -5036,6 +5038,13 @@ fn delete_series(tx: &Connection, t: TenantId, s: SpaceId, key: SeriesKey, head:
         .db()?;
     tx.prepare_cached(
         "DELETE FROM changes WHERE tenant_id = ?1 AND space_id = ?2 AND seq IN
+           (SELECT change_seq FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND parent = ?4)",
+    )
+    .db()?
+    .execute(k)
+    .db()?;
+    tx.prepare_cached(
+        "DELETE FROM change_months WHERE tenant_id = ?1 AND space_id = ?2 AND change_seq IN
            (SELECT change_seq FROM series WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND parent = ?4)",
     )
     .db()?

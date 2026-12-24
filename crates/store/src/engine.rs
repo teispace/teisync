@@ -53,10 +53,11 @@ const ENGINE_DDL: &[&str] = &[
      PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_evicted_due ON _ts_evicted (due) WHERE due = 1",
     // Private spaces (load by recency, design §6.3): whether every change this device applied to a record since its
-    // create carried a months index (`ok` 1), so the server can hand them all back and the record may be evicted; 0
-    // once one didn't. And the changes without one that came for a record already evicted, merged in when it is back.
+    // create named its month (`ok` 1), so the server can hand them all back and the record may be evicted; 0 once
+    // one didn't; and how many such changes it applied (`n`): a month's answer must hold as many. And the changes
+    // that didn't name it that came for a record already evicted, merged in when it is back.
     "CREATE TABLE IF NOT EXISTS _ts_bucketed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
-     ok INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+     ok INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_stash (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      change_id BLOB NOT NULL, seq INTEGER NOT NULL, change BLOB NOT NULL, PRIMARY KEY (space, coll, id, change_id)) \
      WITHOUT ROWID",
@@ -169,6 +170,9 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // restore doesn't undo a newer one (#385). NULL: any write counts.
     ("_ts_evicted", "by_stamp", "BLOB"),
     ("_ts_evicted", "deleted_stamp", "BLOB"),
+    // In a private space, how many changes naming its month the evicted record applied: a month's answer with fewer
+    // is short (design §6.3). NULL: none to check.
+    ("_ts_evicted", "n", "INTEGER"),
 ];
 
 /// The columns `table` has.

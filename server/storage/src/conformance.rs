@@ -616,6 +616,9 @@ pub async fn month_changes_by_month<S: SyncStore>(store: &S) {
         store.month_changes(TenantId::new_random(), s, &[[3; 16]], Seq::ZERO, Limit::rows(10)).await,
         Err(StoreError::SpaceNotFound)
     ));
+    // Pruning drops what it prunes from the index too (a read past the floor finds nothing of it).
+    store.prune(t, s, Seq(2)).await.unwrap();
+    assert_eq!(seqs(&read(&[[3; 16]], 0, 10).await.unwrap()), vec![2]);
     // A deleted series' chunk leaves the log, and its month with it.
     assert_eq!(seqs(&read(&[[7; 16]], 0, 10).await.unwrap()), vec![5]);
     commit(store, t, s, CommitBatch { series_deleted: vec![ride], ..accepts(&[at(6, &[])]) }).await.unwrap();
