@@ -9,7 +9,7 @@ use teisync_foundation::{
 };
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
-use teisync_server_core::{IntentMap, ROLE_READER, Server, server_device};
+use teisync_server_core::{IntentMap, Queued, ROLE_READER, Server, server_device};
 use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
@@ -162,7 +162,8 @@ async fn a_queued_order_is_finished_by_the_backend_and_can_be_switched_off() {
     let store = SqliteStore::open(&path).await.unwrap();
     store.migrate().await.unwrap();
     let schema = Arc::new(Schema::from_toml(SHOP).unwrap());
-    let intents = IntentMap::new().queue("order.place", 1, vec!["order".into()]);
+    let queued = Queued { creates: vec!["order".into()], fields: vec!["order.item".into()] };
+    let intents = IntentMap::new().queue("order.place", 1, queued);
     let server =
         Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)).with_intents(Arc::new(intents));
     let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
@@ -184,10 +185,10 @@ async fn a_queued_order_is_finished_by_the_backend_and_can_be_switched_off() {
         dev.pending(space, 10).unwrap().into_iter().map(Envelope::Plain).collect()
     };
 
-    // Offline: the order, in state "queued", and the call.
+    // Offline: the order (its status is the backend's to set) and the call.
     let (order, _) = dev
         .write(space, |w| {
-            let order = w.create("order", [("item", Value::from("tea")), ("status", Value::from("queued"))])?;
+            let order = w.create("order", [("item", Value::from("tea"))])?;
             w.mutation("order.place", 1, Value::Text(order.to_string()));
             Ok(order)
         })
@@ -197,9 +198,19 @@ async fn a_queued_order_is_finished_by_the_backend_and_can_be_switched_off() {
     let r = server.push(&session, space, call.clone()).await.unwrap();
     let PushOutcome::Accepted(seq) = outcome(r.reply) else { panic!("accepted expected") };
     dev.ack(intent, seq).unwrap();
-    assert_eq!(dev.get(space, "order", order).unwrap().unwrap().get("status"), Value::from("queued"));
+    assert_eq!(dev.get(space, "order", order).unwrap().unwrap().get("item"), Value::from("tea"));
 
-    // A queued call creates only new records of its collections.
+    // A queued call creates only new records of its collections, setting only the fields its intent lists.
+    dev.write(space, |w| {
+        let order = w.create("order", [("item", Value::from("tv")), ("status", Value::from("paid"))])?;
+        w.mutation("order.place", 1, Value::Text(order.to_string()));
+        Ok(())
+    })
+    .unwrap();
+    let bad = push(&mut dev);
+    let r = server.push(&session, space, bad.clone()).await.unwrap();
+    assert!(matches!(outcome(r.reply), PushOutcome::Rejected { kind: ErrorKind::Forbidden, .. }));
+    dev.reject(bad[0].change_id(), "forbidden", "no").unwrap();
     dev.write(space, |w| {
         w.add("stock", RecordId::new_v7(1), "left", -1)?;
         w.mutation("order.place", 1, Value::Null);
@@ -234,7 +245,7 @@ async fn a_queued_order_is_finished_by_the_backend_and_can_be_switched_off() {
     };
     server.switches().set(vec![switch(true)]);
     dev.write(space, |w| {
-        let second = w.create("order", [("item", Value::from("milk")), ("status", Value::from("queued"))])?;
+        let second = w.create("order", [("item", Value::from("milk"))])?;
         w.mutation("order.place", 1, Value::Text(second.to_string()));
         Ok(())
     })

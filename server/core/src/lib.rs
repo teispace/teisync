@@ -1382,6 +1382,8 @@ impl<S: SyncStore> Server<S> {
                 && self.intents.queued(call).is_some()
             {
                 let (tenant, id) = (session.tenant, cs.change_id);
+                // Arguments may repeat values events never carry in clear: then they stay out.
+                let call = if events::sensitive(self.schema.as_deref(), &cs.ops) { Err(call) } else { Ok(call) };
                 out.extend(self.events.intent(
                     "intent.queued",
                     tenant,
@@ -1432,7 +1434,8 @@ impl<S: SyncStore> Server<S> {
     ///
     /// Finishing is idempotent: the finish is logged under a change id derived from the intent's, so finishing again
     /// writes nothing and answers the first finish's seq ([`IntentFinished::again`]). Refused `not_found` when the
-    /// space logs no call under that id (or its log was compacted past it).
+    /// space logs no call to a queued mutation under that id (or its log was compacted past it): keep a mutation
+    /// queued while its calls wait, and turn it off with a kill switch instead of removing it.
     pub async fn finish_intent(
         &self,
         tenant: TenantId,
@@ -1460,6 +1463,7 @@ impl<S: SyncStore> Server<S> {
                 Some(Envelope::Plain(cs)) => cs.mutation,
                 _ => None,
             })
+            .filter(|call| self.intents.queued(call).is_some())
             .ok_or_else(not_found)?;
         let ending = Ending { change: finish_id(intent), intent, call: &call, failure: failure.as_deref() };
         let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
@@ -1580,7 +1584,7 @@ impl<S: SyncStore> Server<S> {
             let kind = if end.failure.is_some() { "intent.failed" } else { "intent.done" };
             let (space_ref, now) = (events::SpaceRef::from(&info), self.clock.now_ms());
             let (actor, call) = (Actor::server(device), end.call);
-            let ev = self.events.intent(kind, tenant, &space_ref, actor, end.intent, call, end.failure, 0, now)?;
+            let ev = self.events.intent(kind, tenant, &space_ref, actor, end.intent, Ok(call), end.failure, 0, now)?;
             batch.outbox.extend(ev);
         }
         let out = w.commit(batch).await?;
@@ -2119,12 +2123,21 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<(), (ErrorKind, String)> {
         let schema = self.schema.as_deref();
         for op in &cs.ops {
-            let Op::Create { coll, rec, .. } = op else {
+            let Op::Create { coll, rec, fields } = op else {
                 return Err((ErrorKind::Forbidden, "a queued call may only create records here".into()));
             };
-            let name = schema.and_then(|s| s.by_id(*coll)).map(|c| c.name.as_str());
-            if !name.is_some_and(|n| q.creates.iter().any(|c| c == n)) {
+            let Some(c) = schema.and_then(|s| s.by_id(*coll)).filter(|c| q.creates.contains(&c.name)) else {
                 return Err((ErrorKind::Forbidden, "a queued call may not create records of this collection".into()));
+            };
+            let listed = |tag| {
+                c.field_by_tag(tag).is_some_and(|f| {
+                    q.fields
+                        .iter()
+                        .any(|n| n.split_once('.').is_some_and(|(cn, fname)| cn == c.name && fname == f.name))
+                })
+            };
+            if !q.fields.is_empty() && !fields.iter().all(|(tag, _)| listed(*tag)) {
+                return Err((ErrorKind::Forbidden, "a queued call may not set this field".into()));
             }
             if existing.contains(&RecordKey { coll: *coll, rec: *rec }) {
                 return Err((ErrorKind::Forbidden, "a queued call may only create new records".into()));

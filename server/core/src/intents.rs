@@ -12,7 +12,8 @@
 //! arguments; the app's backend does the work and finishes it ([`crate::Server::finish_intent`]) with ops written as
 //! the server device, which reach the device like any change. The intent's id is the call's change id. In a server
 //! space a queued call may only create new records in the collections it names ([`Queued::creates`]); in a readable
-//! space it is checked like any member's write.
+//! space it is checked like any member's write. Its arguments are left out of the event (`args_withheld`) when its
+//! ops touch what events never carry in clear (a private, restricted or encrypted collection, a c3 or c4 field).
 
 use std::collections::HashMap;
 
@@ -59,6 +60,9 @@ pub struct Queued {
     /// The collections (by schema name) in which the call's own ops may create new records in a server space: the
     /// device's guess, such as the order in state `queued`. Nothing else is taken from the device there.
     pub creates: Vec<String>,
+    /// The fields (`collection.field`) those creates may set; empty: any field of the collection. The values are the
+    /// caller's claims: list here only fields the backend doesn't trust (an item, a note), never a status or a price.
+    pub fields: Vec<String>,
 }
 
 type Handler = Box<dyn Fn(&IntentCtx<'_>, &Value) -> IntentResult + Send + Sync>;
@@ -95,10 +99,10 @@ impl IntentMap {
     }
 
     /// Registers `name@version` as an async intent the app's backend finishes; in server spaces its calls may create
-    /// records in `creates` (collection names).
+    /// records as `queued` allows.
     #[must_use]
-    pub fn queue(mut self, name: impl Into<String>, version: u32, creates: Vec<String>) -> Self {
-        self.queued.insert((name.into(), version), Queued { creates });
+    pub fn queue(mut self, name: impl Into<String>, version: u32, queued: Queued) -> Self {
+        self.queued.insert((name.into(), version), queued);
         self
     }
 }

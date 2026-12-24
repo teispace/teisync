@@ -858,15 +858,20 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     stock, an SMS). The server accepts the call at once (`accepted{seq}`: the device's guess, such as the order in
     state `queued`, stays) and writes an `intent.queued` event (§8.5) with `intent` (the call's change id, which the
     device holds as its write's id), `name`, `version` and `args` (as JSON; `args_omitted` past the events' values
-    limit; never in private spaces, whose calls the server can't read). In a server space a queued call may only
-    create new records of the collections its intent names (`creates`); nothing else is taken from the device
-    there, and the server space's other rules apply (anyone not banned may call, §7.3). The backend does the work
+    limit; `args_withheld` when the call's ops touch what events never carry in clear: a private, restricted or
+    encrypted collection, a c3 or c4 field; never in private spaces, whose calls the server can't read). In a server
+    space a queued call may only create new records of the collections its intent names (`creates`), setting only
+    the fields it lists (`fields`, `collection.field`; none listed: any). Nothing else is taken from the device
+    there, and anyone not banned may call (§7.3), so the device's values are claims: the backend never trusts a
+    listed field, and a status or price is the backend's to write. The backend does the work
     and finishes the intent, `POST /v1/admin/spaces/{space}/intents/{intent}` `{"tenant", "ops", "failed"?}`
     (`Server::finish_intent`): its ops are written as the server device with an `intent.done` event, or
     `intent.failed` with `reason`, and reach devices like any change. The finish is logged under a change id derived
     from the intent's (`SHA-256("teisync/v1/intent-finish" ‖ intent)`, first 16 bytes as a UUIDv8), so a retried
     finish writes nothing and answers the first one's seq (`again: true`) while the space's dedupe record of it is
-    kept. The wire is unchanged: there is no `queued` push outcome (see #167 for that option).
+    kept. Only a call to a queued mutation can be finished (else `not_found`), so a mutation stays queued while its
+    calls wait (a kill switch stops new ones). The wire is unchanged: there is no `queued` push outcome (see #167
+    for that option).
 - **A kill switch per mutation** (#167): the operator turns a mutation off for a tenant or every tenant, a version
   or every version, in the configuration (`[[intents.off]]`) or through the admin API (`PUT`/`DELETE
   /v1/admin/mutations/{name}`, `GET /v1/admin/mutations`; stored in `mutation_switches` on every backend; each node

@@ -289,6 +289,8 @@ listen = "0.0.0.0:9464"
 # name = "order.place"
 # version = 1
 # creates = ["order"]             # in server spaces, the call's own ops may create new records of these collections
+# fields = ["order.item"]        # and set only these fields (empty: any); the values are the caller's claims, so
+#                                 # never list a status or a price the backend trusts
 #
 # [[intents.off]]
 # name = "sms.send"

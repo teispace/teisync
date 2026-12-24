@@ -9,6 +9,7 @@
 //! name = "order.place"
 //! version = 1
 //! creates = ["order"]       # in server spaces, the call's own ops may create records of these collections
+//! fields = ["order.item"]   # and set only these fields (empty: any); never a status or price the backend trusts
 //!
 //! [[intents.off]]           # a kill switch the configuration holds (the admin API adds stored ones)
 //! name = "sms.send"
@@ -28,7 +29,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use teisync_foundation::TenantId;
 use teisync_schema::Schema;
-use teisync_server_core::{IntentMap, Server};
+use teisync_server_core::{IntentMap, Queued, Server};
 use teisync_storage::{MutationSwitch, StoreError, SyncStore};
 use tracing::warn;
 
@@ -68,6 +69,9 @@ pub(crate) struct QueuedConfig {
     /// The collections a call may create records of in a server space.
     #[serde(default)]
     pub creates: Vec<String>,
+    /// The fields (`collection.field`) those creates may set; empty: any field. The values are the caller's claims.
+    #[serde(default)]
+    pub fields: Vec<String>,
 }
 
 /// `[[intents.off]]`.
@@ -111,7 +115,17 @@ impl IntentsConfig {
                     return Err(bad(format!("{}@{}: the schema has no collection {c:?}", q.name, q.version)));
                 }
             }
-            map = map.queue(q.name.clone(), q.version, q.creates.clone());
+            for f in &q.fields {
+                let known = f.split_once('.').is_some_and(|(c, field)| {
+                    q.creates.iter().any(|n| n == c)
+                        && schema.and_then(|s| s.collection(c)).is_some_and(|c| c.fields.contains_key(field))
+                });
+                if !known {
+                    return Err(bad(format!("{}@{}: {f:?} is no field of a collection in creates", q.name, q.version)));
+                }
+            }
+            let queued = Queued { creates: q.creates.clone(), fields: q.fields.clone() };
+            map = map.queue(q.name.clone(), q.version, queued);
         }
         Ok(map)
     }

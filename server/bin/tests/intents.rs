@@ -28,6 +28,7 @@ reload_ms = 200
 name = "order.place"
 version = 1
 creates = ["order"]
+fields = ["order.item"]
 "#;
 
 async fn call(addr: &str, method: &str, path: &str, body: &Json) -> (u16, Json) {
@@ -84,24 +85,26 @@ async fn an_order_placed_offline_is_queued_finished_by_the_backend_and_shown() {
         .unwrap()
         .unwrap();
 
-    // Offline: the order shows at once, in state "queued", with the call that asks the backend to place it.
+    // Offline: the order shows at once (no status yet: the app shows it as queued), with the call that asks the
+    // backend to place it. The call may set only the item; the status is the backend's.
     a.stop();
     let (order, intent) = a
         .write(space, |w| {
-            let order = w.create("order", [("item", "tea".into()), ("status", "queued".into())])?;
+            let order = w.create("order", [("item", "tea".into())])?;
             w.mutation("order.place", 1, Value::Text(order.to_string()));
             Ok(order)
         })
         .unwrap();
     let intent = intent.unwrap();
     let status_of = |c: &Client| c.read(|s| s.get(space, "order", order)).unwrap().map(|r| r.get("status"));
-    assert_eq!(status_of(&a), Some(Value::from("queued")));
+    assert_eq!(status_of(&a), Some(Value::Null));
     assert!(!a.read(|s| s.pending(space, 10)).unwrap().is_empty(), "waiting to go up");
 
     // Online: the server accepts the call as queued; the device's order stays.
     a.start();
     assert!(within(|| a.read(|s| s.pending(space, 10)).unwrap().is_empty()).await, "accepted");
-    assert_eq!(status_of(&a), Some(Value::from("queued")));
+    assert_eq!(status_of(&a), Some(Value::Null));
+    assert_eq!(a.read(teisync::Store::couldnt_sync).unwrap().len(), 0);
 
     // The backend reads its queue: the intent, with its arguments.
     let mut queued = None;
@@ -151,7 +154,7 @@ async fn an_order_placed_offline_is_queued_finished_by_the_backend_and_shown() {
     assert!(list["switches"].as_array().unwrap().iter().any(|s| s["name"] == "order.place"), "{list}");
     let place = |c: &Client, item: &str| {
         c.write(space, |w| {
-            let order = w.create("order", [("item", item.into()), ("status", "queued".into())])?;
+            let order = w.create("order", [("item", item.into())])?;
             w.mutation("order.place", 1, Value::Text(order.to_string()));
             Ok(())
         })

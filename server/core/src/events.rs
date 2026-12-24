@@ -361,6 +361,22 @@ impl Feed {
 }
 
 /// `record.*` matches every kind that starts with `record.`; anything else matches itself.
+/// Whether `ops` touch what events never carry in clear: a private, restricted or server-encrypted collection, or a
+/// field of class c3 or c4 or encrypted (design §5.1). A call's arguments may repeat those values, so its
+/// `intent.queued` event leaves them out. Without a schema nothing is classed.
+pub(crate) fn sensitive(schema: Option<&Schema>, ops: &[Op]) -> bool {
+    let Some(schema) = schema else { return false };
+    ops.iter().any(|op| {
+        let Some(c) = schema.by_id(op.collection()) else { return true };
+        let field = |tag| c.field_by_tag(tag).is_none_or(|f| !f.may_emit());
+        c.privacy == Privacy::Private
+            || c.server_encrypts()
+            || c.restricted()
+            || op.tag().is_some_and(field)
+            || matches!(op, Op::Create { fields, .. } if fields.iter().any(|(tag, _)| field(*tag)))
+    })
+}
+
 fn kind_matches(pattern: &str, kind: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => kind.starts_with(prefix),
@@ -688,7 +704,7 @@ impl Events {
     /// The event of an async intent (design §6.4): `intent.queued` when a device's call is accepted (with its
     /// arguments, `args`, unless they pass the size limit: `args_omitted`), `intent.done` or `intent.failed` (with
     /// `reason`) when the app's backend finishes it. `intent` is the call's change id; `entry` the batch entry the
-    /// event's `seq` comes from.
+    /// event's `seq` comes from. `call` is `Err` when its arguments must stay out ([`sensitive`]): `args_withheld`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn intent(
         &self,
@@ -697,7 +713,7 @@ impl Events {
         space: &SpaceRef,
         actor: Actor,
         intent: ChangeId,
-        call: &MutationCall,
+        call: Result<&MutationCall, &MutationCall>,
         reason: Option<&str>,
         entry: u32,
         now_ms: u64,
@@ -706,10 +722,16 @@ impl Events {
             return Ok(Vec::new());
         }
         let mut extra = Map::new();
+        let (withheld, call) = match call {
+            Ok(c) => (false, c),
+            Err(c) => (true, c),
+        };
         extra.insert("intent".into(), intent.to_string().into());
         extra.insert("name".into(), call.name.clone().into());
         extra.insert("version".into(), call.version.into());
-        if kind == "intent.queued" {
+        if kind == "intent.queued" && withheld {
+            extra.insert("args_withheld".into(), true.into());
+        } else if kind == "intent.queued" {
             let args = value_json(&call.args);
             if serde_json::to_vec(&args).map_or(usize::MAX, |v| v.len()) <= self.limits.max_values_bytes {
                 extra.insert("args".into(), args);
@@ -1262,5 +1284,38 @@ mod cloud_tests {
         assert!(hook("whsec_my-team-shared-key-2024").validate().is_ok());
         assert!(hook("a-plain-secret-of-16+").validate().is_ok());
         assert!(hook("whsec_short").validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod intent_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use teisync_foundation::{CollectionId, FieldTag, Value};
+
+    #[test]
+    fn arguments_stay_out_when_the_ops_touch_what_events_withhold() {
+        let schema = Schema::from_toml(
+            r#"
+version = 1
+[collections.order]
+id = 1
+fields = { item = { tag = 1, type = "text" }, phone = { tag = 2, type = "text", class = "c4" } }
+[collections.diary]
+id = 2
+privacy = "private"
+fields = { body = { tag = 1, type = "text" } }
+"#,
+        )
+        .unwrap();
+        let rec = RecordId::new_v7(1);
+        let set = |coll, tag| Op::Set { coll: CollectionId(coll), rec, tag: FieldTag(tag), value: Value::from("x") };
+        let create = |tag| Op::Create { coll: CollectionId(1), rec, fields: vec![(FieldTag(tag), Value::from("x"))] };
+        assert!(!sensitive(Some(&schema), &[set(1, 1), create(1)]));
+        assert!(sensitive(Some(&schema), &[set(1, 2)]), "a c4 field");
+        assert!(sensitive(Some(&schema), &[create(2)]), "a c4 field in a create");
+        assert!(sensitive(Some(&schema), &[set(2, 1)]), "a private collection");
+        assert!(sensitive(Some(&schema), &[set(9, 1)]), "a collection the schema doesn't know");
+        assert!(!sensitive(None, &[set(1, 2)]), "nothing is classed without a schema");
     }
 }
