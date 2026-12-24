@@ -38,6 +38,10 @@ pub(crate) enum Writes {
         /// Whether keys are deleted.
         del: bool,
     },
+    /// A `map<counter>`: `add` a delta to a key.
+    MapCounter,
+    /// A `map<set>`: `add` and `remove` an element of a key.
+    MapSet,
 }
 
 /// One field of a record.
@@ -203,6 +207,8 @@ fn writes(f: &teisync_schema::Field) -> Writes {
         MergeKind::Set => Writes::Set,
         MergeKind::Map => Writes::Map { del: true },
         MergeKind::MapMax | MergeKind::MapMin => Writes::Map { del: false },
+        MergeKind::MapCounter => Writes::MapCounter,
+        MergeKind::MapSet => Writes::MapSet,
         MergeKind::Review => Writes::Review,
         _ => Writes::Register,
     }

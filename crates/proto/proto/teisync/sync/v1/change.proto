@@ -154,6 +154,32 @@ message OpMsg {
     uint64 generation = 4;
     ValueMsg value = 5;
   }
+  // Adds to one key of a map<counter> field (design §4.2): each key is a counter.
+  message MapAdd {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    string key = 4;
+    sint64 delta = 5;
+  }
+  // Adds an element to one key of a map<set> field: each key is an observed-remove set.
+  message MapSetAdd {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    string key = 4;
+    ValueMsg elem = 5;
+  }
+  // Removes an element from one key of a map<set> field: only the adds (change ids, 16 bytes each) its writer had
+  // seen.
+  message MapSetRemove {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    string key = 4;
+    ValueMsg elem = 5;
+    repeated bytes observed = 6;
+  }
 
   oneof op {
     Create create = 1;
@@ -173,6 +199,10 @@ message OpMsg {
     KvDel kv_del = 15;
     DeleteSeries delete_series = 16;
     Reset reset = 17;
+    // 18 and 19 are taken by other ops (Redirect, Copy).
+    MapAdd map_add = 20;
+    MapSetAdd map_set_add = 21;
+    MapSetRemove map_set_remove = 22;
   }
 }
 
@@ -357,6 +387,14 @@ message FieldStateMsg {
     // The claiming change (16 bytes).
     bytes change_id = 4;
   }
+  // map<counter>: each key's counter.
+  message MapCounter {
+    map<string, Counter> entries = 1;
+  }
+  // map<set>: each key's set.
+  message MapSet {
+    map<string, Set> entries = 1;
+  }
 
   oneof state {
     Register register = 1;
@@ -366,6 +404,8 @@ message FieldStateMsg {
     Map map = 5;
     Ranked ranked = 6;
     Claim claim = 7;
+    MapCounter map_counter = 8;
+    MapSet map_set = 9;
   }
 }
 

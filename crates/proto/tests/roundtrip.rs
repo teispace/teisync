@@ -67,6 +67,16 @@ fn every_op() -> Vec<Op> {
         Op::KvDel { coll, key: b"theme".to_vec() },
         Op::DeleteSeries { coll, parent: RecordId::from_bytes([8; 16]) },
         Op::Reset { coll, rec, tag, generation: 3, value: Value::I64(-7) },
+        Op::MapAdd { coll, rec, tag, key: "yes".into(), delta: -2 },
+        Op::MapSetAdd { coll, rec, tag, key: "👍".into(), elem: Value::Uuid([4; 16]) },
+        Op::MapSetRemove {
+            coll,
+            rec,
+            tag,
+            key: "👍".into(),
+            elem: Value::Uuid([4; 16]),
+            observed: vec![ChangeId::from_bytes([2; 16])],
+        },
     ]
 }
 
@@ -171,6 +181,23 @@ fn record_state_round_trips() {
     fields
         .insert(FieldTag(7), FieldState::Claim { value: "bob".into(), stamp: st(5, 1), seq: Some(Seq(9)), change: c1 });
     fields.insert(FieldTag(8), FieldState::Claim { value: "ana".into(), stamp: st(6, 1), seq: None, change: c2 });
+    fields.insert(
+        FieldTag(9),
+        FieldState::MapCounter(BTreeMap::from([
+            ("yes".into(), Tally { total: 3, recent: BTreeMap::from([(c1, 2)]) }),
+            ("no".into(), Tally { total: 0, recent: BTreeMap::from([(c2, -1)]) }),
+        ])),
+    );
+    let mut el = SetElement::new(&x);
+    el.adds = BTreeSet::from([c2]);
+    el.removed = BTreeSet::from([c1]);
+    fields.insert(
+        FieldTag(10),
+        FieldState::MapSet(BTreeMap::from([
+            ("👍".into(), BTreeMap::from([(x.canonical(), el)])),
+            ("❤️".into(), BTreeMap::new()),
+        ])),
+    );
     let rec = Record {
         coll: CollectionId(7),
         id: RecordId::from_bytes([8; 16]),

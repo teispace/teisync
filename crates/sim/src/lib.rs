@@ -96,6 +96,8 @@ lon   = { tag = 8, type = "f64", merge_group = "position" }
 seen  = { tag = 9, type = "map<i64>", merge = "map<max>" }
 best  = { tag = 10, type = "i64", merge = "max", resettable = true }
 claim = { tag = 11, type = "text", merge = "first_wins" }
+votes = { tag = 12, type = "map<i64>", merge = "map<counter>" }
+reacts = { tag = 13, type = "map<set<text>>", merge = "map<set>" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -1386,8 +1388,18 @@ impl Sim {
                         3 if *held && v % 4 == 0 => w.reset("note", rec, "best", (v % 10) as i64)?,
                         3 if *held && v % 4 == 1 => w.set("note", rec, "best", (v % 100) as i64)?,
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
+                        // Now and then a key of a `map<counter>` or a `map<set>` instead of the plain kind.
+                        4 if v % 3 == 0 => {
+                            w.map_add("note", rec, "votes", &format!("k{}", (v / 3) % 3), (v % 7) as i64 - 3)?;
+                        }
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
+                        5 if v % 3 == 0 => {
+                            w.map_set_add("note", rec, "reacts", &format!("k{}", v % 2), format!("t{}", v % 4))?;
+                        }
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,
+                        6 if v % 3 == 0 => {
+                            w.map_set_remove("note", rec, "reacts", &format!("k{}", v % 2), format!("t{}", v % 4))?;
+                        }
                         6 => w.set_remove("note", rec, "tags", format!("t{}", v % 4))?,
                         7 if v % 2 == 0 => w.put("note", rec, "meta", &format!("k{}", v % 3), (v % 50) as i64)?,
                         7 => w.put("note", rec, "seen", &format!("k{}", v % 3), (v % 50) as i64)?,

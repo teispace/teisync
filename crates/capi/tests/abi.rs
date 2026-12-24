@@ -27,7 +27,7 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, best = { tag = 3, type = "i64", merge = "max", resettable = true } }
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, best = { tag = 3, type = "i64", merge = "max", resettable = true }, votes = { tag = 4, type = "map<i64>", merge = "map<counter>" }, reacts = { tag = 5, type = "map<set<text>>", merge = "map<set>" } }
 fts = ["body"]
 history_days = 90
 [collections.prefs]
@@ -311,6 +311,52 @@ fn reset_starts_a_max_over() {
     }
     let wrong = e.call::<pb::WriteReply>(Method::Write, &field(write_op::Op::Reset, "likes", 1));
     assert_eq!(wrong.unwrap_err().code(), ErrorCode::Invalid);
+}
+
+/// `map<counter>` and `map<set>` (design §4.2): `map_add`, `map_set_add` and `map_set_remove` write one key; a plain
+/// `add` doesn't fit a `map<counter>`.
+#[test]
+fn counter_and_set_maps_take_their_ops() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "hi");
+    let write = |op: write_op::Op| -> Result<pb::WriteReply, _> {
+        e.call(
+            Method::Write,
+            &pb::WriteRequest {
+                space: space.as_bytes().to_vec(),
+                ops: vec![pb::WriteOp { op: Some(op) }],
+                mutation: None,
+            },
+        )
+    };
+    let add = |key: &str, delta| {
+        write_op::Op::MapAdd(write_op::MapAdd {
+            collection: "note".into(),
+            id: id.clone(),
+            field: "votes".into(),
+            key: key.into(),
+            delta,
+        })
+    };
+    let elem = |key: &str, v: &str| write_op::MapSetElem {
+        collection: "note".into(),
+        id: id.clone(),
+        field: "reacts".into(),
+        key: key.into(),
+        elem: Some(Value::from(v).into()),
+    };
+    write(add("yes", 2)).unwrap();
+    write(add("yes", 1)).unwrap();
+    write(write_op::Op::MapSetAdd(elem("up", "ana"))).unwrap();
+    write(write_op::Op::MapSetAdd(elem("up", "bo"))).unwrap();
+    write(write_op::Op::MapSetRemove(elem("up", "ana"))).unwrap();
+    let row = e.get(space, &id).unwrap();
+    assert_eq!(text(&row, "votes"), Value::Map([("yes".to_owned(), Value::I64(3))].into()));
+    assert_eq!(text(&row, "reacts"), Value::Map([("up".to_owned(), Value::List(vec!["bo".into()]))].into()));
+    let plain =
+        write_op::Op::Add(write_op::Add { collection: "note".into(), id: id.clone(), field: "votes".into(), delta: 1 });
+    assert_eq!(write(plain).unwrap_err().code(), ErrorCode::Invalid);
 }
 
 /// Lost `first_wins` claims (design §4.2): none offline (no claim is decided before the server orders it); dismissing

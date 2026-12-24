@@ -105,6 +105,9 @@ pub(crate) enum Op {
     SetRemove { coll: String, id: RecordId, field: String, elem: Value },
     Put { coll: String, id: RecordId, field: String, key: String, value: Value },
     Del { coll: String, id: RecordId, field: String, key: String },
+    MapAdd { coll: String, id: RecordId, field: String, key: String, delta: i64 },
+    MapSetAdd { coll: String, id: RecordId, field: String, key: String, elem: Value },
+    MapSetRemove { coll: String, id: RecordId, field: String, key: String, elem: Value },
     Delete { coll: String, id: RecordId },
     Restore { coll: String, id: RecordId },
     KvPut { coll: String, key: Vec<u8>, value: Value, expires_at: Option<u64> },
@@ -142,6 +145,23 @@ impl TryFrom<pb::WriteOp> for Op {
                 Self::Put { id: record(&p.id)?, value: value(p.value)?, coll: p.collection, field: p.field, key: p.key }
             }
             W::Del(d) => Self::Del { id: record(&d.id)?, coll: d.collection, field: d.field, key: d.key },
+            W::MapAdd(a) => {
+                Self::MapAdd { id: record(&a.id)?, delta: a.delta, coll: a.collection, field: a.field, key: a.key }
+            }
+            W::MapSetAdd(e) => Self::MapSetAdd {
+                id: record(&e.id)?,
+                elem: value(e.elem)?,
+                coll: e.collection,
+                field: e.field,
+                key: e.key,
+            },
+            W::MapSetRemove(e) => Self::MapSetRemove {
+                id: record(&e.id)?,
+                elem: value(e.elem)?,
+                coll: e.collection,
+                field: e.field,
+                key: e.key,
+            },
             W::Delete(r) => Self::Delete { id: record(&r.id)?, coll: r.collection },
             W::Restore(r) => Self::Restore { id: record(&r.id)?, coll: r.collection },
             W::KvPut(k) => {

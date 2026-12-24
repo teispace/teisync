@@ -14,6 +14,9 @@
 //! Resettable `max` and `min` fields (written by `set` and by `reset` at a generation) get both sets of laws: their
 //! state is one ranked write, (generation, value, stamp).
 //!
+//! `map<counter>` and `map<set>` get both sets of laws too: each key is a counter or a set, so their state rebuilds
+//! from each key's deltas, adds and removes.
+//!
 //! Merge groups (fields that change together, written whole by the device store) are never torn: both fields hold one
 //! change's values in any delivery order.
 //!
@@ -53,6 +56,9 @@ const MAX_RESET: FieldTag = FieldTag(13);
 const MIN_RESET: FieldTag = FieldTag(14);
 /// `first_wins`: the server's order (each change's seq) decides.
 const FIRST: FieldTag = FieldTag(15);
+/// `map<counter>` and `map<set>`: each key a counter or a set.
+const MAP_COUNTER: FieldTag = FieldTag(16);
+const MAP_SET: FieldTag = FieldTag(17);
 
 /// The change id of writes a state join makes up (registers, maps, removes and the delete register don't read it).
 const JOIN: ChangeId = ChangeId::from_bytes([0xee; 16]);
@@ -72,6 +78,8 @@ fn kinds(t: FieldTag) -> Option<MergeKind> {
         MAP => MergeKind::Map,
         MAP_MAX => MergeKind::MapMax,
         MAP_MIN => MergeKind::MapMin,
+        MAP_COUNTER => MergeKind::MapCounter,
+        MAP_SET => MergeKind::MapSet,
         _ => MergeKind::Lww,
     })
 }
@@ -147,6 +155,8 @@ enum K {
     /// Resettable `max` and `min`: creates and sets (generation 0) among resets of a few generations.
     MaxReset,
     MinReset,
+    MapCounter,
+    MapSet,
     Append,
     /// The record's deleted register: deletes, restores, moves, and edits (which restore under `EditRestores`).
     Deletion,
@@ -168,6 +178,8 @@ fn tag(k: K) -> FieldTag {
         K::MapMin => MAP_MIN,
         K::MaxReset => MAX_RESET,
         K::MinReset => MIN_RESET,
+        K::MapCounter => MAP_COUNTER,
+        K::MapSet => MAP_SET,
         K::Append => APPEND,
     }
 }
@@ -185,6 +197,9 @@ enum Gen {
     Del(FieldTag, String),
     /// A write at a generation (a set writes at the one its device shows, a reset at one more).
     Reset(FieldTag, u64, Value),
+    MapAdd(String, i64),
+    MapSetAdd(String, Value),
+    MapSetRemove(String, Value, Vec<Index>),
     Append(Vec<Value>),
     Delete,
     Restore,
@@ -249,6 +264,21 @@ fn gen_op(k: K) -> BoxedStrategy<Gen> {
             ]
             .boxed()
         }
+        // A create gives keys their first deltas (null counts 0); a key's adds may be several in one change.
+        K::MapCounter => prop_oneof![
+            1 => prop::collection::btree_map(key(), prop_oneof![(-5i64..5).prop_map(Value::I64), Just(Value::Null)], 0..3)
+                .prop_map(|m| Gen::Create(vec![(MAP_COUNTER, Value::Map(m))])),
+            4 => (key(), -5i64..5).prop_map(|(k, d)| Gen::MapAdd(k, d)),
+        ]
+        .boxed(),
+        K::MapSet => prop_oneof![
+            1 => prop::collection::btree_map(key(), prop::collection::vec(scalar(), 0..3).prop_map(Value::List), 0..3)
+                .prop_map(|m| Gen::Create(vec![(MAP_SET, Value::Map(m))])),
+            3 => (key(), scalar()).prop_map(|(k, v)| Gen::MapSetAdd(k, v)),
+            2 => (key(), scalar(), prop::collection::vec(any::<Index>(), 0..3))
+                .prop_map(|(k, v, o)| Gen::MapSetRemove(k, v, o)),
+        ]
+        .boxed(),
         K::Append => prop::collection::vec(scalar(), 0..3).prop_map(Gen::Append).boxed(),
         K::Deletion => prop_oneof![
             2 => Just(Gen::Delete),
@@ -284,6 +314,13 @@ fn build(raw: Vec<(u8, u64, Vec<Gen>)>) -> Vec<ChangeSet> {
                 Gen::Put(tag, key, value) => Op::Put { coll: C, rec, tag, key, value },
                 Gen::Del(tag, key) => Op::Del { coll: C, rec, tag, key },
                 Gen::Reset(tag, generation, value) => Op::Reset { coll: C, rec, tag, generation, value },
+                Gen::MapAdd(key, delta) => Op::MapAdd { coll: C, rec, tag: MAP_COUNTER, key, delta },
+                Gen::MapSetAdd(key, elem) => Op::MapSetAdd { coll: C, rec, tag: MAP_SET, key, elem },
+                Gen::MapSetRemove(key, elem, picks) => {
+                    let observed =
+                        if earlier.is_empty() { Vec::new() } else { picks.iter().map(|p| *p.get(&earlier)).collect() };
+                    Op::MapSetRemove { coll: C, rec, tag: MAP_SET, key, elem, observed }
+                }
                 Gen::Append(items) => Op::Append { coll: C, rec, items, series: None },
                 Gen::Delete => Op::Delete { coll: C, rec },
                 Gen::Restore => Op::Restore { coll: C, rec },
@@ -428,8 +465,51 @@ fn as_writes(k: K, y: &Record) -> Vec<ChangeSet> {
                 .chain(by_stamp.into_iter().map(|(at, ops)| change(JOIN, at, ops)))
                 .collect()
         }
+        Some(FieldState::MapCounter(m)) => map_counter_writes(t, m),
+        Some(FieldState::MapSet(m)) => map_set_writes(t, m),
         Some(s) => panic!("no write rebuilds {s:?}"),
     }
+}
+
+/// Rebuilds a `map<counter>`: each key's deltas under their changes (one change per id, adding to every key it
+/// counted in), after an empty create.
+fn map_counter_writes(t: FieldTag, m: &BTreeMap<String, teisync_merge::Tally>) -> Vec<ChangeSet> {
+    let rec = rec();
+    let mut by_change: BTreeMap<ChangeId, Vec<Op>> = BTreeMap::new();
+    for (key, tally) in m {
+        assert_eq!(tally.total, 0);
+        for (id, delta) in &tally.recent {
+            by_change.entry(*id).or_default().push(Op::MapAdd {
+                coll: C,
+                rec,
+                tag: t,
+                key: key.clone(),
+                delta: *delta,
+            });
+        }
+    }
+    std::iter::once(empty(t, Value::Map(BTreeMap::new())))
+        .chain(by_change.into_iter().map(|(id, ops)| change(id, Stamp::default(), ops)))
+        .collect()
+}
+
+/// Rebuilds a `map<set>`: a create of every key, empty, then each key's adds and removes as a set's.
+fn map_set_writes(t: FieldTag, m: &BTreeMap<String, BTreeMap<Vec<u8>, teisync_merge::SetElement>>) -> Vec<ChangeSet> {
+    let rec = rec();
+    let keys = m.keys().map(|k| (k.clone(), Value::List(Vec::new()))).collect();
+    let mut out = vec![empty(t, Value::Map(keys))];
+    for (key, elems) in m {
+        for e in elems.values() {
+            for id in &e.adds {
+                let add = Op::MapSetAdd { coll: C, rec, tag: t, key: key.clone(), elem: e.value.clone() };
+                out.push(change(*id, Stamp::default(), vec![add]));
+            }
+            let observed = e.removed.iter().copied().collect();
+            let removed = Op::MapSetRemove { coll: C, rec, tag: t, key: key.clone(), elem: e.value.clone(), observed };
+            out.push(change(JOIN, Stamp::default(), vec![removed]));
+        }
+    }
+    out
 }
 
 /// Replica `x` after taking replica `y`'s state.
@@ -552,6 +632,8 @@ op_laws! {
     map_min => K::MapMin,
     max_reset => K::MaxReset,
     min_reset => K::MinReset,
+    map_counter => K::MapCounter,
+    map_set => K::MapSet,
     append => K::Append,
     deletion => K::Deletion,
 }
@@ -570,6 +652,8 @@ join_laws! {
     map_min_state => K::MapMin,
     max_reset_state => K::MaxReset,
     min_reset_state => K::MinReset,
+    map_counter_state => K::MapCounter,
+    map_set_state => K::MapSet,
     append_state => K::Append,
     deletion_state => K::Deletion,
 }

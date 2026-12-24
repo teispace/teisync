@@ -68,6 +68,17 @@ final class RecordsTests: XCTestCase {
         let reset = try await Todo.get(client, space: space, id: id)
         XCTAssertEqual(reset?.bestStreak, 1)
 
+        // A map<counter> and a map<set>: each key is a counter or a set.
+        try await client.write(space: space, [
+            Todo.addTallies(id, key: "yes", 2), Todo.addTallies(id, key: "yes", 1), Todo.addReactions(id, key: "up", id),
+        ])
+        let keyed = try await Todo.get(client, space: space, id: id)
+        XCTAssertEqual(keyed?.tallies, ["yes": 3])
+        XCTAssertEqual(keyed?.reactions, ["up": [id]])
+        try await client.write(space: space, [Todo.removeReactions(id, key: "up", id)])
+        let unreacted = try await Todo.get(client, space: space, id: id)
+        XCTAssertTrue(unreacted?.reactions?.isEmpty ?? true)
+
         try await client.write(space: space, [Todo.delete(id)])
         let live = try await Todo.list(client, space: space)
         XCTAssertTrue(live.isEmpty)

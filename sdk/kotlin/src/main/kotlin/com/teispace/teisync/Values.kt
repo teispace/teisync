@@ -147,6 +147,35 @@ public object Ops {
             }
         }
 
+    /** Adds [delta] (may be negative) to [key] of a `map<counter>` field: each key is a counter. */
+    public fun mapAdd(collection: String, id: ByteString, field: String, key: String, delta: Long): WriteOp =
+        writeOp {
+            mapAdd = WriteOpKt.mapAdd {
+                this.collection = collection
+                this.id = id
+                this.field = field
+                this.key = key
+                this.delta = delta
+            }
+        }
+
+    /** Adds an element to [key] of a `map<set>` field: each key is a set. */
+    public fun mapSetAdd(collection: String, id: ByteString, field: String, key: String, elem: Value): WriteOp =
+        writeOp { mapSetAdd = mapSetElem(collection, id, field, key, elem) }
+
+    /** Removes an element from [key] of a `map<set>` field (the adds this device has seen). */
+    public fun mapSetRemove(collection: String, id: ByteString, field: String, key: String, elem: Value): WriteOp =
+        writeOp { mapSetRemove = mapSetElem(collection, id, field, key, elem) }
+
+    private fun mapSetElem(collection: String, id: ByteString, field: String, key: String, elem: Value) =
+        WriteOpKt.mapSetElem {
+            this.collection = collection
+            this.id = id
+            this.field = field
+            this.key = key
+            this.elem = elem
+        }
+
     /** Moves a record to Trash. */
     public fun delete(collection: String, id: ByteString): WriteOp = writeOp { delete = recordRef(collection, id) }
 

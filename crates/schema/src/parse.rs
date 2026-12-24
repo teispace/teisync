@@ -1407,6 +1407,8 @@ fn parse_merge(s: &str) -> Option<MergeKind> {
         "map<max>" => MergeKind::MapMax,
         "map<min>" => MergeKind::MapMin,
         "first_wins" => MergeKind::FirstWins,
+        "map<counter>" => MergeKind::MapCounter,
+        "map<set>" => MergeKind::MapSet,
         _ => return None,
     })
 }
@@ -1430,6 +1432,9 @@ fn merge_fits(m: MergeKind, ty: &FieldType) -> bool {
             ty,
             FieldType::Map(v) if matches!(**v, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
         ),
+        // Each key a counter, or a set of elements.
+        MergeKind::MapCounter => matches!(ty, FieldType::Map(v) if **v == FieldType::I64),
+        MergeKind::MapSet => matches!(ty, FieldType::Map(v) if matches!(**v, FieldType::Set(_))),
         MergeKind::Ref => matches!(ty, FieldType::Ref(_)),
         MergeKind::Max | MergeKind::Min | MergeKind::Order => {
             matches!(ty, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
@@ -1648,6 +1653,22 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
         assert_eq!(crate::merge_name(MergeKind::MapMin), "map<min>");
         field(r#"type = "map<text>", merge = "map<min>""#).unwrap();
         for bad in [r#"type = "map<bool>", merge = "map<max>""#, r#"type = "i64", merge = "map<max>""#] {
+            assert!(field(bad).unwrap_err().to_string().contains("doesn't fit"), "{bad}");
+        }
+        // Each key a counter (`map<i64>`), or a set (`map<set<…>>`).
+        let s = field(r#"type = "map<i64>", merge = "map<counter>""#).unwrap();
+        assert_eq!(s.collection("p").unwrap().merge_kind(FieldTag(1)), Some(MergeKind::MapCounter));
+        let s = field(r#"type = "map<set<uuid>>", merge = "map<set>""#).unwrap();
+        assert_eq!(s.collection("p").unwrap().merge_kind(FieldTag(1)), Some(MergeKind::MapSet));
+        assert_eq!(crate::merge_name(MergeKind::MapCounter), "map<counter>");
+        assert_eq!(crate::merge_name(MergeKind::MapSet), "map<set>");
+        for bad in [
+            r#"type = "map<f64>", merge = "map<counter>""#,
+            r#"type = "i64", merge = "map<counter>""#,
+            r#"type = "map<text>", merge = "map<set>""#,
+            r#"type = "set<text>", merge = "map<set>""#,
+            r#"type = "map<list<text>>", merge = "map<set>""#,
+        ] {
             assert!(field(bad).unwrap_err().to_string().contains("doesn't fit"), "{bad}");
         }
     }

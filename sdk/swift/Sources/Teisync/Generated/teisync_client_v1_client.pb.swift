@@ -2377,6 +2377,34 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     set {op = .reset(newValue)}
   }
 
+  /// (16 is taken by another op: redirect.)
+  /// Adds to one key of a map<counter> field: each key is a counter.
+  public var mapAdd: Teisync_Client_V1_WriteOp.MapAdd {
+    get {
+      if case .mapAdd(let v)? = op {return v}
+      return Teisync_Client_V1_WriteOp.MapAdd()
+    }
+    set {op = .mapAdd(newValue)}
+  }
+
+  /// Adds an element to one key of a map<set> field: each key is a set.
+  public var mapSetAdd: Teisync_Client_V1_WriteOp.MapSetElem {
+    get {
+      if case .mapSetAdd(let v)? = op {return v}
+      return Teisync_Client_V1_WriteOp.MapSetElem()
+    }
+    set {op = .mapSetAdd(newValue)}
+  }
+
+  /// Removes an element from one key of a map<set> field (the adds this device has seen).
+  public var mapSetRemove: Teisync_Client_V1_WriteOp.MapSetElem {
+    get {
+      if case .mapSetRemove(let v)? = op {return v}
+      return Teisync_Client_V1_WriteOp.MapSetElem()
+    }
+    set {op = .mapSetRemove(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   /// The op.
@@ -2412,6 +2440,13 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     /// Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
     /// it, larger or not. A set of such a field writes at the generation this device shows.
     case reset(Teisync_Client_V1_WriteOp.Set)
+    /// (16 is taken by another op: redirect.)
+    /// Adds to one key of a map<counter> field: each key is a counter.
+    case mapAdd(Teisync_Client_V1_WriteOp.MapAdd)
+    /// Adds an element to one key of a map<set> field: each key is a set.
+    case mapSetAdd(Teisync_Client_V1_WriteOp.MapSetElem)
+    /// Removes an element from one key of a map<set> field (the adds this device has seen).
+    case mapSetRemove(Teisync_Client_V1_WriteOp.MapSetElem)
 
   }
 
@@ -2601,6 +2636,67 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     public var unknownFields = SwiftProtobuf.UnknownStorage()
 
     public init() {}
+  }
+
+  /// Adds to one key of a map<counter> field.
+  public nonisolated struct MapAdd: Sendable {
+    // SwiftProtobuf.Message conformance is added in an extension below. See the
+    // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+    // methods supported on all messages.
+
+    /// The collection.
+    public var collection: String = String()
+
+    /// The record (16 bytes).
+    public var id: Data = Data()
+
+    /// The field.
+    public var field: String = String()
+
+    /// The key.
+    public var key: String = String()
+
+    /// The amount (may be negative).
+    public var delta: Int64 = 0
+
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+    public init() {}
+  }
+
+  /// An element of one key of a map<set> field.
+  public nonisolated struct MapSetElem: Sendable {
+    // SwiftProtobuf.Message conformance is added in an extension below. See the
+    // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+    // methods supported on all messages.
+
+    /// The collection.
+    public var collection: String = String()
+
+    /// The record (16 bytes).
+    public var id: Data = Data()
+
+    /// The field.
+    public var field: String = String()
+
+    /// The key.
+    public var key: String = String()
+
+    /// The element.
+    public var elem: Teisync_Sync_V1_ValueMsg {
+      get {_elem ?? Teisync_Sync_V1_ValueMsg()}
+      set {_elem = newValue}
+    }
+    /// Returns true if `elem` has been explicitly set.
+    public var hasElem: Bool {self._elem != nil}
+    /// Clears the value of `elem`. Subsequent reads from it will return its default value.
+    public mutating func clearElem() {self._elem = nil}
+
+    public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+    public init() {}
+
+    fileprivate var _elem: Teisync_Sync_V1_ValueMsg? = nil
   }
 
   /// A record.
@@ -9570,7 +9666,7 @@ nonisolated extension Teisync_Client_V1_MutationCall: SwiftProtobuf.Message, Swi
 
 nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WriteOp"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}create\0\u{1}set\0\u{1}add\0\u{3}set_add\0\u{3}set_remove\0\u{1}put\0\u{1}del\0\u{1}delete\0\u{1}restore\0\u{3}kv_put\0\u{3}kv_del\0\u{1}resolve\0\u{1}append\0\u{1}ensure\0\u{1}reset\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}create\0\u{1}set\0\u{1}add\0\u{3}set_add\0\u{3}set_remove\0\u{1}put\0\u{1}del\0\u{1}delete\0\u{1}restore\0\u{3}kv_put\0\u{3}kv_del\0\u{1}resolve\0\u{1}append\0\u{1}ensure\0\u{1}reset\0\u{4}\u{2}map_add\0\u{3}map_set_add\0\u{3}map_set_remove\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9773,6 +9869,45 @@ nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftPro
           self.op = .reset(v)
         }
       }()
+      case 17: try {
+        var v: Teisync_Client_V1_WriteOp.MapAdd?
+        var hadOneofValue = false
+        if let current = self.op {
+          hadOneofValue = true
+          if case .mapAdd(let m) = current {v = m; self.op = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.op = .mapAdd(v)
+        }
+      }()
+      case 18: try {
+        var v: Teisync_Client_V1_WriteOp.MapSetElem?
+        var hadOneofValue = false
+        if let current = self.op {
+          hadOneofValue = true
+          if case .mapSetAdd(let m) = current {v = m; self.op = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.op = .mapSetAdd(v)
+        }
+      }()
+      case 19: try {
+        var v: Teisync_Client_V1_WriteOp.MapSetElem?
+        var hadOneofValue = false
+        if let current = self.op {
+          hadOneofValue = true
+          if case .mapSetRemove(let m) = current {v = m; self.op = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.op = .mapSetRemove(v)
+        }
+      }()
       default: break
       }
     }
@@ -9843,6 +9978,18 @@ nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftPro
     case .reset?: try {
       guard case .reset(let v)? = self.op else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 15)
+    }()
+    case .mapAdd?: try {
+      guard case .mapAdd(let v)? = self.op else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 17)
+    }()
+    case .mapSetAdd?: try {
+      guard case .mapSetAdd(let v)? = self.op else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 18)
+    }()
+    case .mapSetRemove?: try {
+      guard case .mapSetRemove(let v)? = self.op else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 19)
     }()
     case nil: break
     }
@@ -10173,6 +10320,110 @@ nonisolated extension Teisync_Client_V1_WriteOp.Del: SwiftProtobuf.Message, Swif
     if lhs.id != rhs.id {return false}
     if lhs.field != rhs.field {return false}
     if lhs.key != rhs.key {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_WriteOp.MapAdd: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = Teisync_Client_V1_WriteOp.protoMessageName + ".MapAdd"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}collection\0\u{1}id\0\u{1}field\0\u{1}key\0\u{1}delta\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.collection) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.id) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.field) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.key) }()
+      case 5: try { try decoder.decodeSingularSInt64Field(value: &self.delta) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.collection.isEmpty {
+      try visitor.visitSingularStringField(value: self.collection, fieldNumber: 1)
+    }
+    if !self.id.isEmpty {
+      try visitor.visitSingularBytesField(value: self.id, fieldNumber: 2)
+    }
+    if !self.field.isEmpty {
+      try visitor.visitSingularStringField(value: self.field, fieldNumber: 3)
+    }
+    if !self.key.isEmpty {
+      try visitor.visitSingularStringField(value: self.key, fieldNumber: 4)
+    }
+    if self.delta != 0 {
+      try visitor.visitSingularSInt64Field(value: self.delta, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_WriteOp.MapAdd, rhs: Teisync_Client_V1_WriteOp.MapAdd) -> Bool {
+    if lhs.collection != rhs.collection {return false}
+    if lhs.id != rhs.id {return false}
+    if lhs.field != rhs.field {return false}
+    if lhs.key != rhs.key {return false}
+    if lhs.delta != rhs.delta {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_WriteOp.MapSetElem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = Teisync_Client_V1_WriteOp.protoMessageName + ".MapSetElem"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}collection\0\u{1}id\0\u{1}field\0\u{1}key\0\u{1}elem\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.collection) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.id) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.field) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.key) }()
+      case 5: try { try decoder.decodeSingularMessageField(value: &self._elem) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.collection.isEmpty {
+      try visitor.visitSingularStringField(value: self.collection, fieldNumber: 1)
+    }
+    if !self.id.isEmpty {
+      try visitor.visitSingularBytesField(value: self.id, fieldNumber: 2)
+    }
+    if !self.field.isEmpty {
+      try visitor.visitSingularStringField(value: self.field, fieldNumber: 3)
+    }
+    if !self.key.isEmpty {
+      try visitor.visitSingularStringField(value: self.key, fieldNumber: 4)
+    }
+    try { if let v = self._elem {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_WriteOp.MapSetElem, rhs: Teisync_Client_V1_WriteOp.MapSetElem) -> Bool {
+    if lhs.collection != rhs.collection {return false}
+    if lhs.id != rhs.id {return false}
+    if lhs.field != rhs.field {return false}
+    if lhs.key != rhs.key {return false}
+    if lhs._elem != rhs._elem {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

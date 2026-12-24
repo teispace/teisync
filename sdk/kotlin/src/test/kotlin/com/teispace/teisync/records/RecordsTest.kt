@@ -90,6 +90,17 @@ class RecordsTest {
                     client.write(space, listOf(Todo.resetBestStreak(id, 1), Todo.setBestStreak(id, 0)))
                     assertEquals(1L, Todo.get(client, space, id)!!.bestStreak)
 
+                    // A map<counter> and a map<set>: each key is a counter or a set.
+                    client.write(
+                        space,
+                        listOf(Todo.addTallies(id, "yes", 2), Todo.addTallies(id, "yes", 1), Todo.addReactions(id, "up", id)),
+                    )
+                    val keyed = Todo.get(client, space, id)!!
+                    assertEquals(mapOf("yes" to 3L), keyed.tallies)
+                    assertEquals(mapOf("up" to listOf(id)), keyed.reactions)
+                    client.write(space, listOf(Todo.removeReactions(id, "up", id)))
+                    assertTrue(Todo.get(client, space, id)!!.reactions.isNullOrEmpty())
+
                     client.write(space, listOf(Todo.delete(id)))
                     assertTrue(Todo.list(client, space).isEmpty())
                     assertEquals(listOf(id), Todo.list(client, space, trash = true).map { it.id })
