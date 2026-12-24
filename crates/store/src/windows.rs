@@ -353,11 +353,14 @@ impl Store {
         let space =
             space.map(|b| SpaceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("space id".into()))).transpose()?;
         let ids: Ids = ids.map(|b| dec(&b)).transpose()?.unwrap_or_default();
-        let mut rows = Vec::with_capacity(ids.len());
+        let mut rows: Vec<Row> = Vec::with_capacity(ids.len());
         if let Some(space) = space {
             for (coll, rec) in ids {
                 let Some(name) = self.schema.by_id(CollectionId(coll)).map(|c| c.name.clone()) else { continue };
-                if let Some(row) = self.get(space, &name, RecordId::from_bytes(rec))? {
+                // A duplicate reads as the record that stands for it (design §4.3): once, where it first appears.
+                if let Some(row) = self.get(space, &name, RecordId::from_bytes(rec))?
+                    && !rows.iter().any(|r| r.id == row.id && r.space == row.space)
+                {
                     rows.push(row);
                 }
             }

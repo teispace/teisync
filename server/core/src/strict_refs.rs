@@ -66,15 +66,16 @@ impl<'s> StrictRefs<'s> {
         let record = |key: &RecordKey| next.get(key).or_else(|| self.records.get(key).and_then(Option::as_ref));
         for op in &cs.ops {
             for (field, key) in targets(self.schema, op) {
-                // Where the target's redirects lead (design §4.3).
+                // Where the target's redirects lead (design §4.3), among records that exist (as a device reads it).
+                let exists = |r: &&Record| r.created.is_some() || !r.fields.is_empty();
                 let mut at = record(&key);
                 for _ in 0..MAX_REDIRECT_HOPS {
-                    match at.and_then(|r| r.redirect).map(|to| record(&RecordKey { coll: key.coll, rec: to })) {
-                        Some(Some(r)) => at = Some(r),
+                    match at.and_then(|r| r.redirect).and_then(|to| record(&RecordKey { coll: key.coll, rec: to })) {
+                        Some(r) if exists(&r) => at = Some(r),
                         _ => break,
                     }
                 }
-                let live = at.is_some_and(|r| !r.is_deleted() && (r.created.is_some() || !r.fields.is_empty()));
+                let live = at.is_some_and(|r| !r.is_deleted() && exists(&r));
                 if !live {
                     let target = self.schema.by_id(key.coll).map_or("?", |c| c.name.as_str());
                     return Err(format!("missing_ref: {field} points at {}, no live record of `{target}`", key.rec));

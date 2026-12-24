@@ -195,9 +195,27 @@ impl<S: SyncStore> Server<S> {
             let want = limit.saturating_sub(u32::try_from(records.len()).unwrap_or(u32::MAX)).max(1);
             let page = self.store.snapshot_page(tenant, space, coll.id, after, want).await?;
             as_of.get_or_insert(page.as_of);
+            // A record redirected to another (design §4.3) is a duplicate: the one that stands for it is listed
+            // instead, when there is one this reader sees.
+            let targets: Vec<teisync_storage::RecordKey> = page
+                .records
+                .iter()
+                .filter_map(|r| r.redirect_to.map(|rec| teisync_storage::RecordKey { coll: coll.id, rec }))
+                .collect();
+            let mut standing: BTreeSet<RecordId> = BTreeSet::new();
+            if !targets.is_empty() {
+                for (key, row) in targets.iter().zip(self.store.records(tenant, space, &targets).await?) {
+                    let Some(row) = row else { continue };
+                    let mut record =
+                        postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                    self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
+                    if self.shown(&info, coll, member.as_ref(), reader, record).is_some() {
+                        standing.insert(key.rec);
+                    }
+                }
+            }
             for row in page.records {
-                // A record redirected to another (design §4.3) is a duplicate: the one that stands for it is listed.
-                if (row.deleted && !query.deleted) || row.redirect_to.is_some() {
+                if (row.deleted && !query.deleted) || row.redirect_to.is_some_and(|to| standing.contains(&to)) {
                     continue;
                 }
                 let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
