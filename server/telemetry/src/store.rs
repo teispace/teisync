@@ -1108,6 +1108,17 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("series_chunks", self.0.series_chunks(t, s, series, after, limit)).await
     }
 
+    async fn month_changes(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        months: &[u32],
+        after: Seq,
+        limit: Limit,
+    ) -> Result<ChangePage, StoreError> {
+        timed("month_changes", self.0.month_changes(t, s, months, after, limit)).await
+    }
+
     async fn first_seq_since(&self, t: TenantId, s: SpaceId, stamp: Hlc) -> Result<Seq, StoreError> {
         timed("first_seq_since", self.0.first_seq_since(t, s, stamp)).await
     }

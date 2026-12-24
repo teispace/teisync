@@ -12,8 +12,8 @@ use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SeriesChunk
 
 use crate::error::ProtoError;
 use crate::pb::{
-    ChangeSetMsg, ErrorCode, FieldStateMsg, FieldValue, KvIndexMsg, MutationCallMsg, OpMsg, RecordMsg, SeriesIndexMsg,
-    SeriesRef, StampMsg, ValueList, ValueMap, ValueMsg, field_state_msg as fs, op_msg, value_msg,
+    ChangeSetMsg, ErrorCode, FieldStateMsg, FieldValue, KvIndexMsg, MonthsIndexMsg, MutationCallMsg, OpMsg, RecordMsg,
+    SeriesIndexMsg, SeriesRef, StampMsg, ValueList, ValueMap, ValueMsg, field_state_msg as fs, op_msg, value_msg,
 };
 
 fn id16(field: &'static str, bytes: &[u8]) -> Result<[u8; 16], ProtoError> {
@@ -296,6 +296,13 @@ pub const EXT_FRANKING: u32 = 1;
 /// latest entries (design §5, §7.2).
 pub const EXT_KV: u32 = 3;
 
+/// The sealed header's `ext` key that carries the months the records a change touches were made in, for load by
+/// recency in private spaces (design §6.3, §7.2).
+pub const EXT_MONTHS: u32 = 4;
+
+/// The most months one change's months index names: a change touching records made over more months carries none.
+pub const MAX_MONTHS: usize = teisync_merge::MAX_MONTHS;
+
 /// The sealed change's stamp key that carries the server's franking tag (32 bytes; design §7.6).
 pub const STAMP_FRANKING_TAG: u32 = 1;
 
@@ -350,6 +357,28 @@ pub fn kv_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<Option<(CollectionId,
     let m = KvIndexMsg::decode(b.as_slice())?;
     let key = <[u8; 16]>::try_from(m.key.as_slice()).map_err(|_| ProtoError::Bad("KvIndexMsg.key"))?;
     Ok(Some((CollectionId(m.coll), key)))
+}
+
+/// The ext entry for the months a change's records were made in (see [`MonthsIndexMsg`]); `None` when it names none
+/// or more than [`MAX_MONTHS`].
+pub fn months_ext(months: &BTreeSet<u32>) -> Option<Vec<u8>> {
+    use prost::Message as _;
+    if months.is_empty() || months.len() > MAX_MONTHS {
+        return None;
+    }
+    Some(MonthsIndexMsg { months: months.iter().copied().collect() }.encode_to_vec())
+}
+
+/// Reads the months index from a sealed header's ext slot (`None` when absent). Refuses one that names no month or
+/// more than [`MAX_MONTHS`], or not in ascending order each once.
+pub fn months_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<Option<BTreeSet<u32>>, ProtoError> {
+    use prost::Message as _;
+    let Some(b) = ext.get(&EXT_MONTHS) else { return Ok(None) };
+    let m = MonthsIndexMsg::decode(b.as_slice())?;
+    if m.months.is_empty() || m.months.len() > MAX_MONTHS || !m.months.windows(2).all(|w| w[0] < w[1]) {
+        return Err(ProtoError::Bad("MonthsIndexMsg.months"));
+    }
+    Ok(Some(m.months.into_iter().collect()))
 }
 
 // ---- change sets ----

@@ -489,6 +489,8 @@ impl Store {
             }
         }
         drop(st);
+        // In a private space, whether its records may be evicted (load by recency) follows what it was sealed with.
+        recent::note_own(&self.conn, &self.schema, space, seq, &cs)?;
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 

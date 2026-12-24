@@ -50,8 +50,9 @@ pub const ACCOUNT_TABLES: [&str; 18] = [
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 23] = [
+pub const SPACE_TABLES: [&str; 24] = [
     "changes",
+    "change_months",
     "series",
     "series_deleted",
     "kv_latest",

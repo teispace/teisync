@@ -8,7 +8,7 @@ use teisync_merge::{ChangeSet, Record};
 use teisync_store::{FeedList, Franked, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
-use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
+use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, months_indexed, open, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -940,13 +940,7 @@ impl SyncEngine {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
-                    let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
-                    let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
-                    let (opened, held, franked) =
-                        self.open_run(space, &writers, changes.into_iter().filter(|(s, _)| *s > have));
-                    store.apply_remote_quarantining(space, &opened, &held)?;
-                    store.put_franking(space, &franked)?;
+                    self.apply_run(store, space, changes.into_iter().filter(|(s, _)| *s > have).collect())?;
                     self.pulling.remove(&space);
                 }
             }
@@ -976,6 +970,22 @@ impl SyncEngine {
             }
         }
         Ok(())
+    }
+
+    /// Opens a run of a space's changes and applies what opened; what doesn't goes to quarantine.
+    fn apply_run(&self, store: &mut Store, space: SpaceId, changes: Vec<(Seq, Envelope)>) -> Result<(), StoreError> {
+        let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
+        let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
+        let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
+        // Load by recency in a private space: which records the server can hand back by month (§6.3).
+        let indexed: BTreeSet<ChangeId> =
+            changes.iter().filter(|(_, e)| months_indexed(e)).map(|(_, e)| e.change_id()).collect();
+        let (opened, held, franked) = self.open_run(space, &writers, changes.into_iter());
+        if self.keyring.is_private(space) {
+            store.note_months(space, &opened, &indexed)?;
+        }
+        store.apply_remote_quarantining(space, &opened, &held)?;
+        store.put_franking(space, &franked)
     }
 
     /// Opens a run of a space's changes; what doesn't open goes to quarantine and the run goes on. Also returns
@@ -1015,6 +1025,7 @@ impl SyncEngine {
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
         type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
         let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
+        let mut indexed: BTreeSet<ChangeId> = BTreeSet::new();
         let schema = store.shared_schema();
         let mut kinds: BTreeMap<SpaceId, Option<String>> = BTreeMap::new();
         for q in store.quarantined()? {
@@ -1027,12 +1038,18 @@ impl SyncEngine {
             if let Ok(env) = Envelope::from_bytes(&q.body)
                 && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &writers)
             {
+                if months_indexed(&env) {
+                    indexed.insert(cs.change_id);
+                }
                 let (changes, franks) = by_space.entry(q.space).or_default();
                 changes.push((q.seq, cs));
                 franks.extend(franked(&env));
             }
         }
         for (space, (changes, franks)) in by_space {
+            if self.keyring.is_private(space) {
+                store.note_months(space, &changes, &indexed)?;
+            }
             store.apply_remote(space, &changes)?;
             store.put_franking(space, &franks)?;
         }

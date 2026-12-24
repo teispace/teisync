@@ -255,6 +255,15 @@ message KvIndexMsg {
   bytes key = 2;
 }
 
+// The months the records a change touches were made in (design §6.3, §7.2): a sealed change that touches a record of
+// a collection loading by recency carries it in its header's ext slot (key 4), so the server can hand back the
+// changes of an old record's month without reading them. Members check it against the body when they open the change.
+message MonthsIndexMsg {
+  // Months since January 1970 (UTC) of the UUIDv7 ids of the records touched (a chunk's or a series delete's:
+  // its parent), ascending, each once. Ids that aren't UUIDv7 add none.
+  repeated uint32 months = 1;
+}
+
 // A change sealed for a private space: header, nonce, ciphertext of the padded, compressed change set, signature.
 message SealedChange {
   // The cleartext header (also the AEAD associated data).

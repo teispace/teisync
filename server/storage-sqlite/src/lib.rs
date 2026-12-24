@@ -79,6 +79,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0040_blob_uploaders.sql"),
     include_str!("0041_account_feed.sql"),
     include_str!("0043_restore_marks.sql"),
+    include_str!("0044_change_months.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -764,6 +765,63 @@ impl SyncStore for SqliteStore {
             }
             let last = changes.last().map_or(after, |c| c.seq);
             Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
+        })
+        .await
+    }
+
+    async fn month_changes(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        months: &[u32],
+        after: Seq,
+        limit: Limit,
+    ) -> Result<ChangePage, StoreError> {
+        let months = months.to_vec();
+        call(&self.reader, move |conn| {
+            let tx = conn.transaction().db()?;
+            let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
+            if months.is_empty() {
+                return Ok(ChangePage { changes: Vec::new(), head: info.seq, has_more: false });
+            }
+            let marks = (0..months.len()).map(|i| format!("?{}", i + 5)).collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body FROM changes c
+                 WHERE c.tenant_id = ?1 AND c.space_id = ?2 AND c.seq IN (SELECT m.change_seq FROM change_months m
+                 WHERE m.tenant_id = ?1 AND m.space_id = ?2 AND m.change_seq > ?3 AND m.month IN ({marks}))
+                 ORDER BY c.seq LIMIT ?4"
+            );
+            let mut stmt = tx.prepare(&sql).db()?;
+            let rows = i64::from(limit.rows.max(1)) + 1;
+            let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
+                Box::new(t.as_bytes().to_vec()),
+                Box::new(s.as_bytes().to_vec()),
+                Box::new(after.0 as i64),
+                Box::new(rows),
+            ];
+            args.extend(months.iter().map(|m| Box::new(*m) as Box<dyn rusqlite::ToSql>));
+            let mut rows = stmt.query(rusqlite::params_from_iter(args.iter())).db()?;
+            let (mut changes, mut bytes, mut has_more) = (Vec::new(), 0usize, false);
+            while let Some(r) = rows.next().db()? {
+                let body: Vec<u8> = r.get(5).db()?;
+                bytes += body.len();
+                if changes.len() >= limit.rows.max(1) as usize || (!changes.is_empty() && bytes > limit.bytes as usize)
+                {
+                    has_more = true;
+                    break;
+                }
+                let change_id: Vec<u8> = r.get(1).db()?;
+                let device_id: Vec<u8> = r.get(2).db()?;
+                changes.push(StoredChange {
+                    seq: Seq(r.get::<_, i64>(0).db()? as u64),
+                    change_id: id(&change_id, ChangeId::from_slice, "change id")?,
+                    device_id: id(&device_id, DeviceId::from_slice, "device id")?,
+                    device_seq: DeviceSeq(r.get::<_, i64>(3).db()? as u64),
+                    hlc: Hlc::from_u64(r.get::<_, i64>(4).db()? as u64),
+                    body,
+                });
+            }
+            Ok(ChangePage { changes, head: info.seq, has_more })
         })
         .await
     }
@@ -4708,6 +4766,15 @@ fn commit_batch(
                 .db()?;
                 if let Some((key, first)) = c.series {
                     index_series(&tx, t, s, key, first, *seq, c.body.len())?;
+                }
+                for month in &c.months {
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO change_months (tenant_id, space_id, month, change_seq)
+                         VALUES (?1, ?2, ?3, ?4)",
+                    )
+                    .db()?
+                    .execute(params![tb, sb, month, seq.0 as i64])
+                    .db()?;
                 }
                 None
             }

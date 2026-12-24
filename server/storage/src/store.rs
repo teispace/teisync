@@ -1391,6 +1391,19 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<SeriesChunkRow>, StoreError>> + Send;
 
+    /// One page of the changes indexed under any of `months` (a sealed change's months index, design §6.3, §7.2), in
+    /// seq order after `after`, within `limit`; a change under several of them comes once, and one that left the log
+    /// is skipped. `head` is the space's head read first, so every indexed change up to it is in this page or a
+    /// later one. [`StoreError::SpaceNotFound`] when absent.
+    fn month_changes(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        months: &[u32],
+        after: Seq,
+        limit: Limit,
+    ) -> impl Future<Output = Result<ChangePage, StoreError>> + Send;
+
     /// The first kept seq whose change is stamped at or after `stamp`, or the head's next when there is none: every
     /// kept change below it is older than `stamp`. Reads from the floor up and stops at the first match, so it costs
     /// what a prune up to it would drop. [`StoreError::SpaceNotFound`] when absent.

@@ -429,6 +429,78 @@ fn sealed_latest_kv_changes_show_a_blinded_key_and_must_not_lie() {
 }
 
 #[test]
+fn sealed_changes_of_recent_records_show_their_months_and_must_not_lie() {
+    use prost::Message as _;
+    use std::collections::BTreeSet;
+    use teisync_crypto::sealed::{SealInput, SealedChange};
+    use teisync_foundation::Value;
+    use teisync_merge::SeriesChunk;
+
+    let schema = Schema::from_toml(
+        "version = 1\n[collections.ride]\nid = 1\nload = { instant_within = \"90d\", by = \"at\" }\n\
+         fields = { at = { tag = 1, type = \"i64\" } }\n[collections.track]\nid = 2\nkind = \"append\"\nparent = \"ride\"\n\
+         [collections.note]\nid = 3\nfields = { t = { tag = 1, type = \"text\" } }\n",
+    )
+    .unwrap();
+    let space = SpaceId::new_v7(1);
+    // 2024-03-01 and 2024-05-01; a derived id has no month.
+    let (march, may) = (RecordId::new_v7(1_709_251_200_000), RecordId::new_v7(1_714_521_600_000));
+    let derived = RecordId::derived(space, CollectionId(1), b"k");
+    let at = |rec| Op::Set { coll: CollectionId(1), rec, tag: teisync_foundation::FieldTag(1), value: Value::I64(1) };
+    let mut cs = change(space);
+    cs.ops = vec![at(march), at(may), at(derived)];
+    let keys = keyring(space, cs.device_id);
+    let sealed = seal(cs.clone(), &keys, &schema).unwrap();
+    // The server sees the months the records were made in, nothing else of them.
+    let months = BTreeSet::from([54 * 12 + 2, 54 * 12 + 4]);
+    assert_eq!(sealed.months_index().unwrap(), Some(months.clone()));
+    assert!(teisync_client::months_indexed(&sealed));
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
+    // A chunk of a ride's track says the ride's month.
+    let mut chunk = change(space);
+    let points = SeriesChunk { parent: march, seq: 1, points: vec![1, 1, 1, 0, 2] };
+    chunk.ops =
+        vec![Op::Append { coll: CollectionId(2), rec: RecordId::new_v7(9), items: vec![], series: Some(points) }];
+    assert_eq!(seal(chunk, &keys, &schema).unwrap().months_index().unwrap(), Some(BTreeSet::from([54 * 12 + 2])));
+    // A collection that doesn't load by recency says nothing; neither does a plain change.
+    let mut note = change(space);
+    note.ops = vec![Op::Set {
+        coll: CollectionId(3),
+        rec: march,
+        tag: teisync_foundation::FieldTag(1),
+        value: Value::from("x"),
+    }];
+    let note = seal(note, &keys, &schema).unwrap();
+    assert_eq!(note.months_index().unwrap(), None);
+    assert!(!teisync_client::months_indexed(&note));
+    assert_eq!(Envelope::Plain(cs.clone()).months_index().unwrap(), None);
+
+    // A writer whose header names other months than its body's records is caught by every member that opens it.
+    let forge = |ext: Vec<u8>| {
+        let input = SealInput {
+            change_id: cs.change_id,
+            device: cs.device_id,
+            device_seq: cs.device_seq.0,
+            hlc: cs.hlc,
+            collection: "ride",
+            prev_hash: [0; 32],
+            exposed: std::collections::BTreeMap::new(),
+            ext: std::collections::BTreeMap::from([(teisync_proto::EXT_MONTHS, ext)]),
+            body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
+        };
+        let key = keys.current(space).unwrap();
+        Envelope::Sealed(SealedChange::seal(&key, &keys.device_keys().unwrap(), &input).unwrap())
+    };
+    let fewer = forge(teisync_proto::months_ext(&BTreeSet::from([54 * 12 + 2])).unwrap());
+    assert!(matches!(open(space, &fewer, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+    assert!(open(space, &forge(teisync_proto::months_ext(&months).unwrap()), &keys, &[1, 2]).is_ok());
+    // An index that doesn't read, or lists months out of order or twice, is an error for the server as well.
+    for bad in [vec![0xff], teisync_proto::pb::MonthsIndexMsg { months: vec![5, 3] }.encode_to_vec()] {
+        assert!(forge(bad).months_index().is_err());
+    }
+}
+
+#[test]
 fn franked_changes_show_their_commitment_carry_the_tag_and_must_not_lie() {
     use prost::Message as _;
     use teisync_crypto::franking::Franking;

@@ -203,6 +203,11 @@ impl ChangeSet {
         kv_key(&self.ops)
     }
 
+    /// The months the records it touches were made in (see [`created_months`]).
+    pub fn created_months(&self) -> std::collections::BTreeSet<u32> {
+        created_months(&self.ops)
+    }
+
     /// Sums `Add` ops to the same field, keeping the first one's position, so a change holds one `Add` per field.
     pub fn squash_adds(&mut self) {
         let mut out: Vec<Op> = Vec::with_capacity(self.ops.len());
@@ -237,6 +242,24 @@ pub fn kv_key(ops: &[Op]) -> Option<(CollectionId, &[u8])> {
         }
     }
     out
+}
+
+/// The most months one sealed change's months index names: a change touching records made over more months carries
+/// none, and its records stay whole on every device (design §6.3).
+pub const MAX_MONTHS: usize = 1024;
+
+/// The months the records `ops` touch were made in ([`RecordId::created_month`]): each op's record, or for a series
+/// chunk or a series delete its parent; ids that aren't UUIDv7 have none. A sealed change of a collection that loads
+/// by recency carries them in the clear, so the server can hand an old record's changes back (design §6.3, §7.2).
+pub fn created_months(ops: &[Op]) -> std::collections::BTreeSet<u32> {
+    ops.iter()
+        .filter_map(|op| match (op, op.series_chunk()) {
+            (_, Some((key, _))) => Some(key.parent),
+            (Op::DeleteSeries { parent, .. }, None) => Some(*parent),
+            _ => op.record(),
+        })
+        .filter_map(|id| id.created_month())
+        .collect()
 }
 
 /// What `ops` say about series (see [`SeriesIndex`]).

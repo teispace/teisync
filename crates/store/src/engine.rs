@@ -52,6 +52,14 @@ const ENGINE_DDL: &[&str] = &[
      by_tag INTEGER NOT NULL, by_ms INTEGER NOT NULL, deleted INTEGER NOT NULL, seq INTEGER NOT NULL, due INTEGER NOT NULL, \
      PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_evicted_due ON _ts_evicted (due) WHERE due = 1",
+    // Private spaces (load by recency, design §6.3): whether every change this device applied to a record since its
+    // create carried a months index (`ok` 1), so the server can hand them all back and the record may be evicted; 0
+    // once one didn't. And the changes without one that came for a record already evicted, merged in when it is back.
+    "CREATE TABLE IF NOT EXISTS _ts_bucketed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     ok INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_stash (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     change_id BLOB NOT NULL, seq INTEGER NOT NULL, change BLOB NOT NULL, PRIMARY KEY (space, coll, id, change_id)) \
+     WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
     // behind them is pulled, after a restart too.

@@ -89,6 +89,15 @@ impl Envelope {
         }
     }
 
+    /// The months a sealed change's records were made in, from its header's months index (load by recency, design
+    /// §6.3, §7.2), as the server indexes it. `None` for plain changes and when the header carries none.
+    pub fn months_index(&self) -> Result<Option<BTreeSet<u32>>, ProtoError> {
+        match self {
+            Self::Plain(_) => Ok(None),
+            Self::Sealed(s) => teisync_proto::months_from_ext(&s.header.ext),
+        }
+    }
+
     /// The protobuf bytes (what the quarantine keeps).
     pub fn to_bytes(&self) -> Result<Vec<u8>, ProtoError> {
         Ok(pb::ChangeEnvelope::try_from(self.clone())?.encode_to_vec())
@@ -363,10 +372,23 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
                     .filter(|(coll, _)| schema.by_id(*coll).is_some_and(teisync_schema::Collection::latest))
                     .map(|(coll, k)| (teisync_proto::EXT_KV, teisync_proto::kv_ext(coll, key.blind_kv(coll.0, k)))),
             )
+            // The server hands an old record's changes back by the month it was made in (load by recency, §6.3).
+            .chain(
+                teisync_store::touches_recent(schema, &cs.ops)
+                    .then(|| teisync_proto::months_ext(&cs.created_months()))
+                    .flatten()
+                    .map(|b| (teisync_proto::EXT_MONTHS, b)),
+            )
             .collect(),
         body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
     };
     Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
+}
+
+/// Whether a sealed change carries a months index (load by recency, design §6.3): the server can hand it back with
+/// the months of the records it touches. Always `false` for a plain change.
+pub fn months_indexed(env: &Envelope) -> bool {
+    matches!(env, Envelope::Sealed(s) if s.header.ext.contains_key(&teisync_proto::EXT_MONTHS))
 }
 
 /// Who may write what in a space, as devices check a sealed change's author (design §7.3, §14.1 Rules): a list of
@@ -544,6 +566,12 @@ pub fn open(
         && cs.kv_key().is_none_or(|(c, k)| c != coll || key.blind_kv(c.0, k) != blinded)
     {
         return Err(SealError::Mismatch("the sealed body disagrees with its kv index"));
+    }
+    // The server hands changes back by their months index: it must name the months of the records the body touches.
+    if let Some(months) = teisync_proto::months_from_ext(&h.ext)?
+        && months != cs.created_months()
+    {
+        return Err(SealError::Mismatch("the sealed body disagrees with its months index"));
     }
     // The server tags the franking in the clear: the body must write that commitment to that record.
     if let Some(b) = h.ext.get(&teisync_proto::EXT_FRANKING) {

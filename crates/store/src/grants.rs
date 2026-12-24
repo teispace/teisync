@@ -25,9 +25,13 @@ impl Store {
     pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<Vec<SpaceId>, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
+        let fresh = newly_granted(&tx, grants)?;
         let tags = replace_grants(&tx, &self.schema, account, grants, now)?;
         tx.commit()?;
         self.notify(&tags);
+        if fresh {
+            self.evict_old()?;
+        }
         Ok(tags.left.into_iter().collect())
     }
 
@@ -48,6 +52,7 @@ impl Store {
         } else {
             list.grants.to_vec()
         };
+        let fresh = newly_granted(&tx, &whole)?;
         let tags = replace_grants(&tx, &self.schema, account, &whole, now)?;
         for (g, (head, keys)) in list.grants.iter().zip(list.heads) {
             tx.exec(
@@ -64,6 +69,9 @@ impl Store {
         }
         tx.commit()?;
         self.notify(&tags);
+        if fresh {
+            self.evict_old()?;
+        }
         Ok(FeedApplied { dropped: tags.left.into_iter().collect(), grants: whole, matches })
     }
 
@@ -221,6 +229,14 @@ fn replace_grants(
 }
 
 /// The grants held, by kind then id.
+/// Whether `grants` name a space the grants held don't, or in another mode: changes may have arrived for it before
+/// its grant (a member just added gets the space's log and its grant in either order), and load by recency (design
+/// §6.3) evicts only in spaces it knows the mode of, so a pass runs once the grant is there.
+fn newly_granted(conn: &rusqlite::Connection, grants: &[SpaceGrant]) -> Result<bool, StoreError> {
+    let held = read_grants(conn)?;
+    Ok(grants.iter().any(|g| !held.iter().any(|h| h.space == g.space && h.mode == g.mode)))
+}
+
 fn read_grants(conn: &rusqlite::Connection) -> Result<Vec<SpaceGrant>, StoreError> {
     let mut st =
         conn.prepare_cached("SELECT space, kind, mode, status, role, parent FROM _ts_grant ORDER BY kind, space")?;

@@ -14,7 +14,8 @@ mod sealed;
 
 pub use codec::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ZSTD_LEVEL, decode_frame, encode_frame};
 pub use convert::{
-    EXT_FRANKING, EXT_KV, EXT_SERIES, STAMP_FRANKING_TAG, kv_ext, kv_from_ext, series_ext, series_from_ext,
+    EXT_FRANKING, EXT_KV, EXT_MONTHS, EXT_SERIES, MAX_MONTHS, STAMP_FRANKING_TAG, kv_ext, kv_from_ext, months_ext,
+    months_from_ext, series_ext, series_from_ext,
 };
 pub use error::ProtoError;
 

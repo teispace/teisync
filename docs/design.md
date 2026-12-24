@@ -598,12 +598,32 @@ since the server opens old values by it.
   `POST /v1/spaces/{space}/fetch` (§8.1); an opened record stays for the window TTL. A record stays while it is
   pinned, has a change waiting to upload, is held by a subscription or listed by a window, or has no `by` value.
   - **Where.** Readable and server spaces the device syncs in full (§6.3.1): their server can hand a record back.
-    Not sync-rule spaces (their streams' `since` bounds them), restricted or `privacy = "private"` collections, local
-    spaces, nor, for now, private spaces, which keep every record until the server can serve one by a coarse
-    exposed bucket (#175 part 2).
+    Not sync-rule spaces (their streams' `since` bounds them), restricted or `privacy = "private"` collections of
+    those, nor local spaces. Private spaces too, by the month a record was made in (below).
+  - **Private spaces** (#175 part 2). The server can't read a record there, so it hands back the sealed changes of
+    the month a record was made in and the device makes the record again from them. A sealed change that touches a
+    record of a collection loading by recency (a chunk or a series delete: its parent) carries a **months index**
+    in its header's `ext[4]` (`MonthsIndexMsg`, §7.2): the calendar months (UTC, counted from January 1970) of the
+    UUIDv7 ids of every record it touches, ascending; ids that aren't UUIDv7 (derived, imported) add none, and a
+    change over more than 1024 months carries none. Members refuse a change whose index disagrees with its body.
+    The server indexes each change under its months (`change_months`, §8.2) and serves them to members from
+    `POST /v1/spaces/{space}/fetch` with `Fetch.months` (§8.1), in log order and by pages, `snapshot_seq` the head
+    read first. The device asks for the months of the records it fetches (at most 100 a request), opens the changes
+    as it opens the log's (one that can't open yet, for a key or a writer the membership log doesn't know, leaves the
+    records evicted for now; one refused for good is left out, as the log leaves it out), and merges each record's
+    ops and its series' chunks from scratch; the `snapshot_seq` rule below holds as for readable spaces. A record
+    goes only once every change this device applied to it since its create carried the index (`_ts_bucketed`):
+    one written by a device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id,
+    stays whole. A change without the index for a record already evicted is kept on the device (`_ts_stash`) and
+    merged in when the record is back, which then stays whole. A private space's snapshot never stores a record as
+    evicted nor drops a marker. What the server learns, listed in the privacy manifest as the collection's
+    `exposed: created_month`: for each such change the creation months of the records it touches (an edit to
+    something made in March 2024) and so how many changes each month gets; never which record, its collection
+    beyond the blinded one already in the header, or any value. A new device still reads the whole log once.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
-    and runs a full pass at most hourly as changes arrive (records age out without any write) and when it opens.
+    and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
+    a handshake grants a space it didn't hold (its log may have come first).
   - **Merging.** A change to an evicted record is not applied: the server holds it, and the fetch brings the
     record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
     device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
@@ -622,7 +642,9 @@ since the server opens old values by it.
   - **Storage.** What stays of an evicted record is its marker (about 60 bytes) and the ids of the changes it
     applied (`_ts_applied`, kept for every change). A simulated five-year account (a ride a day with a 300-point
     track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after five, against 0.82 MB and
-    3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB.
+    3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB. The same account in a private
+    space uses the same, and opening a four-year-old ride there downloads its month: about 30 rides' changes and
+    tracks.
 - **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays the same size with hundreds
   of them, and archived spaces sleep.
   - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status or
@@ -1157,7 +1179,7 @@ SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
          exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[1] = franking (§7.6),
-         ext[2] = the series index, ext[3] = the kv index)
+         ext[2] = the series index, ext[3] = the kv index, ext[4] = the months index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
@@ -1179,7 +1201,10 @@ may keep one older change per epoch until its TTL (devices merge by stamp). As w
 on it before any member opens the change: a writer whose index names a key its body doesn't write can have the
 server drop that key's change. Members then refuse the change and know which device sent it. Any writer of the space
 can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
-which in private spaces devices check. Readable spaces use the same envelope
+which in private spaces devices check. The **months index** (`MonthsIndexMsg` in `ext[4]`, only when the change
+touches a record of a collection that loads by recency, §6.3) lists the creation months of the UUIDv7 ids of the
+records the change touches, so the server hands back an old record's month without reading it; members refuse a
+change whose index doesn't match its body. Readable spaces use the same envelope
 without encryption, still signed.
 
 ### 7.3 Membership and rotation
@@ -1852,7 +1877,12 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     most 100 records, answered with a protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash
     included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
     before they were read, and in `kv_changes` the changes holding the chunks of the series they own. The members'
-    route's checks and refusals; devices take back what they evicted for its age with it.
+    route's checks and refusals; devices take back what they evicted for its age with it. In a private space it
+    takes `months` instead of records (at most 100; months since January 1970) and answers with one page of the
+    sealed changes whose months index names one of them, in `SnapshotPage.changes` (field 12) in log order, after
+    the seq in `page_token` (8 bytes, big-endian), at most `limit` (500) and 4 MiB, `has_more` and
+    `next_page_token` for the next page, and `snapshot_seq` the head read first. Only a member who may read the
+    space; records of a private space are refused (409), months of another space too (400).
   - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
     `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
     checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
@@ -1928,6 +1958,8 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
     async fn series_chunks(&self, t: TenantId, s: SpaceId, series: SeriesKey, after: Option<(u64, Seq)>, limit: u32)
         -> Result<Vec<SeriesChunkRow>, StoreError>;
+    async fn month_changes(&self, t: TenantId, s: SpaceId, months: &[u32], after: Seq, limit: Limit)
+        -> Result<ChangePage, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
 }
 pub trait SpaceWrite {

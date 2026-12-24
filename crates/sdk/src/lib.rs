@@ -545,13 +545,13 @@ fn open_http(
     server: Option<&str>,
     token: &str,
     rt: &tokio::runtime::Handle,
-    store: &Arc<Mutex<Store>>,
+    (store, ring): (&Arc<Mutex<Store>>, Option<Arc<teisync_client::StoreKeyring>>),
     changes: &broadcast::Sender<ChangeTags>,
 ) -> Result<Option<Arc<ephemeral::Http>>, Error> {
     let Some(url) = server else { return Ok(None) };
     let http = Arc::new(ephemeral::Http::new(url, token)?);
     authors::spawn(rt, http.clone(), store, changes.subscribe());
-    recent::spawn(rt, http.clone(), store, changes.subscribe());
+    recent::spawn(rt, http.clone(), ring, store, changes.subscribe());
     Ok(Some(http))
 }
 
@@ -633,7 +633,7 @@ impl Client {
             None => None,
         };
         #[cfg(feature = "http")]
-        let http = open_http(config.server.as_deref(), &config.token, &rt, &store, &changes)?;
+        let http = open_http(config.server.as_deref(), &config.token, &rt, (&store, ring.clone()), &changes)?;
         let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
         rt.spawn(d.run(rx, mailbox.clone()));
@@ -771,7 +771,7 @@ impl Client {
             }
             let http =
                 self.http.clone().ok_or(Error::NotConfigured("opening an evicted record needs Config::server"))?;
-            recent::fetch(&http, &Arc::downgrade(&self.store), space, &[(c, id)], true).await?;
+            recent::fetch(&http, self.ring.as_deref(), &Arc::downgrade(&self.store), space, &[(c, id)], true).await?;
         }
         if self.read(|s| s.is_evicted(space, coll, id))? {
             return Err(Error::Network("the record kept changing while it was fetched; try again".into()));

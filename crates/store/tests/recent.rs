@@ -2,7 +2,7 @@
 //! five-year account stays within a storage bound.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -95,17 +95,14 @@ fn open(now: u64) -> (Store, Arc<Wall>, SpaceId) {
 }
 
 fn open_with(schema: &str, now: u64) -> (Store, Arc<Wall>, SpaceId) {
+    open_in(schema, now, SpaceMode::Readable)
+}
+
+fn open_in(schema: &str, now: u64, mode: SpaceMode) -> (Store, Arc<Wall>, SpaceId) {
     let wall = Arc::new(Wall(AtomicU64::new(now)));
     let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(schema).unwrap()), wall.clone()).unwrap();
     let space = SpaceId::new_v7(1);
-    let g = SpaceGrant {
-        space,
-        kind: "team".into(),
-        mode: SpaceMode::Readable,
-        status: SpaceStatus::Active,
-        role: 2,
-        parent: None,
-    };
+    let g = SpaceGrant { space, kind: "team".into(), mode, status: SpaceStatus::Active, role: 2, parent: None };
     s.set_grants(AccountId::new_random(), &[g]).unwrap();
     (s, wall, space)
 }
@@ -133,10 +130,17 @@ fn used(s: &Store) -> i64 {
 /// A ride a day for five years, each with a track of 300 points, the device syncing daily: the bytes its database
 /// uses at the end of each year.
 fn five_years(schema: &str) -> (Store, SpaceId, Vec<i64>) {
+    let (s, space, sizes, _) = five_years_in(schema, SpaceMode::Readable);
+    (s, space, sizes)
+}
+
+/// [`five_years`] in a space of `mode`; in a private one every change carries its months index. Also returns the
+/// log.
+fn five_years_in(schema: &str, mode: SpaceMode) -> (Store, SpaceId, Vec<i64>, Vec<(Seq, ChangeSet)>) {
     let start = 1_600_000_000_000;
-    let (mut s, wall, space) = open_with(schema, start);
+    let (mut s, wall, space) = open_in(schema, start, mode);
     let mut server = Server::default();
-    let mut sizes = Vec::new();
+    let (mut sizes, mut log) = (Vec::new(), Vec::new());
     for day in 0..5 * 365 {
         let now = start + day * DAY;
         wall.0.store(now, Ordering::Relaxed);
@@ -145,12 +149,22 @@ fn five_years(schema: &str) -> (Store, SpaceId, Vec<i64>) {
             server.change(space, now, vec![ride(id, &format!("ride {day}"), now)]),
             server.change(space, now, vec![chunk(id, now, 300)]),
         ];
+        if mode == SpaceMode::Private {
+            s.note_months(space, &changes, &changes.iter().map(|(_, c)| c.change_id).collect()).unwrap();
+        }
         s.apply_remote(space, &changes).unwrap();
+        log.extend(changes);
         if day % 365 == 364 {
             sizes.push(used(&s));
         }
     }
-    (s, space, sizes)
+    (s, space, sizes, log)
+}
+
+/// The changes of `log` a server hands back for `months` (by their months index): those touching a record made in
+/// one of them.
+fn of_months(log: &[(Seq, ChangeSet)], months: &[u32]) -> Vec<(Seq, ChangeSet)> {
+    log.iter().filter(|(_, c)| c.created_months().iter().any(|m| months.contains(m))).cloned().collect()
 }
 
 #[test]
@@ -291,7 +305,8 @@ fn a_bootstrap_stores_old_records_as_evicted_and_private_spaces_keep_theirs() {
     assert!(s.is_evicted(space, "ride", old).unwrap() && title(&s, space, old).is_none());
     assert!(title(&s, space, new).is_some());
 
-    // A private space syncs in full too, but its server can't hand a record back: nothing goes there.
+    // A private space syncs in full too, but its server hands a record back only by the changes of its month, and
+    // only when every change of it said its month (`note_months`): nothing these changes touched goes there.
     let private = SpaceId::new_v7(2);
     let g = |space, mode| SpaceGrant {
         space,
@@ -503,4 +518,105 @@ fn changes_read_again_after_a_restore_dont_undo_newer_ones_on_evicted_records() 
     s.apply_remote(space, &log).unwrap();
     assert_eq!(listed(&s), vec![old], "not in Trash: the restore came after the trash");
     assert!(s.due_fetches(10).unwrap().is_empty(), "its start didn't change: nothing to fetch");
+}
+
+#[test]
+fn a_five_year_private_account_stays_within_a_bound_and_takes_old_rides_back_by_month() {
+    let (mut s, space, sizes, log) = five_years_in(SCHEMA, SpaceMode::Private);
+    let rides = s.list(space, "ride", false).unwrap().len();
+    assert!((90..=92).contains(&rides), "the last 90 days: {rides}");
+    let evicted = s.evicted(space, "ride", 0).unwrap();
+    assert_eq!(evicted.len(), 5 * 365 - rides);
+    let (_, _, whole) = five_years(&SCHEMA.replace("load = { instant_within = \"90d\", by = \"started\" }\n", ""));
+    eprintln!("private space, bytes used at the end of each year: by recency {sizes:?}, whole {whole:?}");
+    let per_ride = (sizes[4] - sizes[0]) / (4 * 365);
+    assert!(per_ride < 250, "{per_ride} bytes a ride: {sizes:?}");
+    assert!(sizes[4] * 4 < whole[4], "{sizes:?} against {whole:?}");
+
+    // Opening a four-year-old ride: the server hands back its month's changes (about 30 rides and their tracks), and
+    // the ride comes back whole from them; the month's other rides stay evicted.
+    let (old, _) = evicted[3 * 365];
+    let month = old.created_month().unwrap();
+    let changes = of_months(&log, &[month]);
+    assert!((50..=70).contains(&changes.len()), "{}", changes.len());
+    let head = log.last().unwrap().0;
+    s.fetched_changes(space, head, &changes, &[(RIDE, old)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", old).unwrap());
+    assert!(title(&s, space, old).is_some());
+    assert_eq!(points(&s, space, old), 300);
+    assert_eq!(s.evicted(space, "ride", 0).unwrap().len(), evicted.len() - 1);
+}
+
+#[test]
+fn a_private_space_evicts_only_what_its_server_can_hand_back_and_keeps_changes_without_months() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let mut log: Vec<(Seq, ChangeSet)> = Vec::new();
+    let mut indexed: BTreeSet<ChangeId> = BTreeSet::new();
+    // Applies changes as the engine does: `with_months` says whether they carried a months index.
+    let mut take =
+        |s: &mut Store, changes: Vec<(Seq, ChangeSet)>, with_months: bool, log: &mut Vec<(Seq, ChangeSet)>| {
+            if with_months {
+                indexed.extend(changes.iter().map(|(_, c)| c.change_id));
+            }
+            s.note_months(space, &changes, &indexed).unwrap();
+            s.apply_remote(space, &changes).unwrap();
+            log.extend(changes);
+        };
+    let (old, unmarked, derived) =
+        (RecordId::new_v7(start), RecordId::new_v7(start + 1), RecordId::derived(space, RIDE, b"settings"));
+    let made = vec![
+        server.change(space, start, vec![ride(old, "old ride", start)]),
+        server.change(space, start, vec![chunk(old, start, 50)]),
+        server.change(space, start, vec![Op::Add { coll: RIDE, rec: old, tag: FieldTag(3), delta: 2 }]),
+        server.change(space, start, vec![ride(derived, "derived", start)]),
+    ];
+    take(&mut s, made, true, &mut log);
+    // Sealed by a device whose schema didn't load rides by recency yet: no months index.
+    let c = server.change(space, start, vec![ride(unmarked, "unmarked", start)]);
+    take(&mut s, vec![c], false, &mut log);
+
+    let later = start + 100 * DAY;
+    wall.0.store(later, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap());
+    assert!(!s.is_evicted(space, "ride", unmarked).unwrap(), "a change of it had no months index");
+    assert!(!s.is_evicted(space, "ride", derived).unwrap(), "no UUIDv7 id: no month to hand it back by");
+
+    // While it is away, another device likes it (with the index) and an older one renames it (without).
+    let like = server.change(space, later, vec![Op::Add { coll: RIDE, rec: old, tag: FieldTag(3), delta: 3 }]);
+    take(&mut s, vec![like], true, &mut log);
+    let rename = server.change(
+        space,
+        later,
+        vec![Op::Set { coll: RIDE, rec: old, tag: FieldTag(1), value: Value::from("renamed") }],
+    );
+    let rename_seq = rename.0;
+    take(&mut s, vec![rename], false, &mut log);
+    assert!(s.is_evicted(space, "ride", old).unwrap());
+
+    // The server's answer for the month: only the changes that said it. One older than a change skipped since is not
+    // taken; the right one brings the ride back with what was kept for it.
+    let month = old.created_month().unwrap();
+    let answer: Vec<(Seq, ChangeSet)> = log
+        .iter()
+        .filter(|(_, c)| indexed.contains(&c.change_id) && c.created_months().contains(&month))
+        .cloned()
+        .collect();
+    assert_eq!(answer.len(), 4, "its create, its chunk and two likes; the derived ride has no month");
+    s.fetched_changes(space, Seq(rename_seq.0 - 1), &answer, &[(RIDE, old)], true).unwrap();
+    assert!(s.is_evicted(space, "ride", old).unwrap(), "a skipped change is newer than the answer");
+    let head = log.last().unwrap().0;
+    s.fetched_changes(space, head, &answer, &[(RIDE, old)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", old).unwrap());
+    assert_eq!(title(&s, space, old), Some(Value::from("renamed")), "the change kept while it was away merges in");
+    let likes = s.get(space, "ride", old).unwrap().unwrap().get("likes");
+    assert_eq!(likes, Value::I64(5));
+    assert_eq!(points(&s, space, old), 50);
+
+    // It took a change without the index: it stays now, past the window and the opened record's TTL.
+    wall.0.store(later + 30 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(!s.is_evicted(space, "ride", old).unwrap());
 }
