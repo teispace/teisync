@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use teisync_client::Envelope;
 use teisync_crypto::franking::Franking;
-use teisync_foundation::{AccountId, DeviceId, ErrorKind, RecordId, SpaceId, TenantId};
-use teisync_merge::{Op, Record};
+use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, RecordId, SpaceId, TenantId};
+use teisync_merge::{MutationCall, Op, Record};
 use teisync_schema::{Privacy, Schema};
 use teisync_storage::{
     FeedId, FeedStats, Member, MemberState, NewOutboxEvent, NewSpace, OutboxEvent, RecordKey, RecordUpsert, SpaceInfo,
@@ -683,6 +683,45 @@ impl Events {
             }
         }
         Ok(out)
+    }
+
+    /// The event of an async intent (design §6.4): `intent.queued` when a device's call is accepted (with its
+    /// arguments, `args`, unless they pass the size limit: `args_omitted`), `intent.done` or `intent.failed` (with
+    /// `reason`) when the app's backend finishes it. `intent` is the call's change id; `entry` the batch entry the
+    /// event's `seq` comes from.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn intent(
+        &self,
+        kind: &'static str,
+        tenant: TenantId,
+        space: &SpaceRef,
+        actor: Actor,
+        intent: ChangeId,
+        call: &MutationCall,
+        reason: Option<&str>,
+        entry: u32,
+        now_ms: u64,
+    ) -> Result<Vec<NewOutboxEvent>, CoreError> {
+        if self.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut extra = Map::new();
+        extra.insert("intent".into(), intent.to_string().into());
+        extra.insert("name".into(), call.name.clone().into());
+        extra.insert("version".into(), call.version.into());
+        if kind == "intent.queued" {
+            let args = value_json(&call.args);
+            if serde_json::to_vec(&args).map_or(usize::MAX, |v| v.len()) <= self.limits.max_values_bytes {
+                extra.insert("args".into(), args);
+            } else {
+                extra.insert("args_omitted".into(), true.into());
+            }
+        }
+        if let Some(r) = reason {
+            extra.insert("reason".into(), r.into());
+        }
+        let d = Draft { kind, tenant, space: Some(space), actor, collection: None, extra, values: None };
+        self.emit(&d, Some(entry), now_ms)
     }
 
     /// Events for membership changes: one `member.changed` per member, with `by` (the acting account, when an

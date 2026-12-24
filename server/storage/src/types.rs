@@ -1371,6 +1371,25 @@ pub struct StoredFieldKey {
     pub shredded_ms: Option<i64>,
 }
 
+/// A mutation the operator turned off (design §6.4, the kill switch). Devices' calls to it are refused while the
+/// switch is there: for now (`retryable`: devices push it again later, holding the space's later changes) or for
+/// good (the call goes to the device's "Couldn't sync" list with `message`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MutationSwitch {
+    /// The tenant it applies to; `None`: every tenant.
+    pub tenant: Option<TenantId>,
+    /// The mutation's name (`order.place`), at most 128 bytes.
+    pub name: String,
+    /// The version it applies to; `None`: every version.
+    pub version: Option<u32>,
+    /// Refused for now rather than for good.
+    pub retryable: bool,
+    /// What the app may show its user, at most 500 bytes.
+    pub message: String,
+    /// When it was set (Unix milliseconds).
+    pub updated_ms: i64,
+}
+
 /// A request to link a new device from a trusted one (design §7.4). The server relays it and checks each step;
 /// it never sees a key. Each step is written once.
 #[derive(Clone, PartialEq, Eq, Debug)]

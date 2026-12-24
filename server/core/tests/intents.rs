@@ -140,3 +140,120 @@ async fn an_offline_like_lands_once() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+const SHOP: &str = r#"
+version = 1
+[collections.order]
+id = 1
+fields = { item = { tag = 1, type = "text" }, status = { tag = 2, type = "text" } }
+[collections.stock]
+id = 2
+fields = { left = { tag = 1, type = "i64", merge = "counter" } }
+"#;
+
+fn outcome(reply: Incoming) -> PushOutcome {
+    let Incoming::PushResult { results, .. } = reply else { panic!("push result expected") };
+    results[0].1.clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_order_is_finished_by_the_backend_and_can_be_switched_off() {
+    let path = std::env::temp_dir().join(format!("teisync-queued-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SHOP).unwrap());
+    let intents = IntentMap::new().queue("order.place", 1, vec!["order".into()]);
+    let server =
+        Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock)).with_intents(Arc::new(intents));
+    let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "shop".into(),
+        mode: SpaceMode::Server,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_READER, state: MemberState::Active }],
+    };
+    server.store().create_space(tenant, ns).await.unwrap();
+    let mut dev = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
+    let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
+    let push = |dev: &mut Store| -> Vec<Envelope> {
+        dev.pending(space, 10).unwrap().into_iter().map(Envelope::Plain).collect()
+    };
+
+    // Offline: the order, in state "queued", and the call.
+    let (order, _) = dev
+        .write(space, |w| {
+            let order = w.create("order", [("item", Value::from("tea")), ("status", Value::from("queued"))])?;
+            w.mutation("order.place", 1, Value::Text(order.to_string()));
+            Ok(order)
+        })
+        .unwrap();
+    let call = push(&mut dev);
+    let intent = call[0].change_id();
+    let r = server.push(&session, space, call.clone()).await.unwrap();
+    let PushOutcome::Accepted(seq) = outcome(r.reply) else { panic!("accepted expected") };
+    dev.ack(intent, seq).unwrap();
+    assert_eq!(dev.get(space, "order", order).unwrap().unwrap().get("status"), Value::from("queued"));
+
+    // A queued call creates only new records of its collections.
+    dev.write(space, |w| {
+        w.add("stock", RecordId::new_v7(1), "left", -1)?;
+        w.mutation("order.place", 1, Value::Null);
+        Ok(())
+    })
+    .unwrap();
+    let bad = push(&mut dev);
+    let r = server.push(&session, space, bad.clone()).await.unwrap();
+    assert!(matches!(outcome(r.reply), PushOutcome::Rejected { kind: ErrorKind::Forbidden, .. }));
+    dev.reject(bad[0].change_id(), "forbidden", "no").unwrap();
+
+    // The backend charges, then finishes: its ops reach the device like any change; finishing again writes nothing.
+    let paid = Op::Set { coll: CollectionId(1), rec: order, tag: FieldTag(2), value: Value::from("paid") };
+    let done = server.finish_intent(tenant, space, intent, vec![paid.clone()], None).await.unwrap();
+    assert!(!done.again);
+    let again = server.finish_intent(tenant, space, intent, vec![paid], None).await.unwrap();
+    assert!(again.again && again.seq == done.seq && again.pushed.accepted.is_empty());
+    let changes: Vec<_> = done.pushed.accepted.iter().map(|(s, e)| (*s, plain(e))).collect();
+    dev.apply_remote(space, &changes).unwrap();
+    assert_eq!(dev.get(space, "order", order).unwrap().unwrap().get("status"), Value::from("paid"));
+    let unknown = server.finish_intent(tenant, space, teisync_foundation::ChangeId::new_random(), vec![], None).await;
+    assert!(matches!(unknown, Err(teisync_server_core::CoreError::Refused(ErrorKind::NotFound, _))));
+
+    // The kill switch: paused, the call waits on the device; off, it is refused for good with the message.
+    let switch = |retryable| teisync_storage::MutationSwitch {
+        tenant: None,
+        name: "order.place".into(),
+        version: Some(1),
+        retryable,
+        message: "Ordering is paused".into(),
+        updated_ms: 0,
+    };
+    server.switches().set(vec![switch(true)]);
+    dev.write(space, |w| {
+        let second = w.create("order", [("item", Value::from("milk")), ("status", Value::from("queued"))])?;
+        w.mutation("order.place", 1, Value::Text(second.to_string()));
+        Ok(())
+    })
+    .unwrap();
+    let call = push(&mut dev);
+    let r = server.push(&session, space, call.clone()).await.unwrap();
+    let PushOutcome::Rejected { kind, message, retryable } = outcome(r.reply) else { panic!("refused expected") };
+    assert_eq!((kind, retryable), (ErrorKind::Retry, true));
+    assert_eq!(message, "mutation_paused: order.place@1: Ordering is paused");
+    server.switches().set(vec![switch(false)]);
+    let r = server.push(&session, space, call.clone()).await.unwrap();
+    let PushOutcome::Rejected { kind, message, retryable } = outcome(r.reply) else { panic!("refused expected") };
+    assert_eq!((kind, retryable), (ErrorKind::Unsupported, false));
+    assert!(message.starts_with(teisync_server_core::MUTATION_DISABLED), "{message}");
+    server.switches().set(vec![]);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
