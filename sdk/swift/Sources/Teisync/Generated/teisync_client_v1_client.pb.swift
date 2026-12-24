@@ -1175,8 +1175,9 @@ public nonisolated enum Teisync_Client_V1_SyncStatus: SwiftProtobuf.Enum, Swift.
   /// Live: changes flow both ways.
   case live // = 4
 
-  /// This device was removed from its account: it erased what it held for the account, and sync stays off. Remove
-  /// the account root key from the platform key store and open a new client after the next sign-in.
+  /// This device was removed from its account: sync stays off for good and the data stays on the device. Tell the
+  /// person, and when the app chooses erase it (close the client and delete its database files), then remove the
+  /// account root key and the sign-in.
   case revoked // = 5
   case UNRECOGNIZED(Int)
 

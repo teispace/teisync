@@ -535,14 +535,14 @@ fn watches_watcher_counts_and_seqs_survive_the_wire() {
 fn device_revoked_survives_the_wire_and_reads_as_unauthorized_before() {
     use teisync_proto::pb;
     let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
-    let m = Incoming::DeviceRevoked { message: "this device was removed".into() };
-    assert_eq!(to_client(&mut c, &mut s, m.clone()), m);
+    let told = Incoming::DeviceRevoked { message: "this device was removed".into() };
+    assert_eq!(to_client(&mut c, &mut s, told.clone()), told);
 
-    let frame = s.encode(m, [9; 16]).unwrap();
-    let Some(pb::frame::Body::Error(e)) = &frame.body else { panic!("an error frame: {frame:?}") };
-    assert!(e.device_revoked && !e.retryable && e.request_id == 0);
+    let frame = s.encode(told, [9; 16]).unwrap();
+    let Some(pb::frame::Body::Error(err)) = &frame.body else { panic!("an error frame: {frame:?}") };
+    assert!(err.device_revoked && !err.retryable && err.request_id == 0);
     // What a device before the mark sees: the same frame without the field it doesn't know.
-    let before = pb::Frame { body: Some(pb::frame::Body::Error(pb::Error { device_revoked: false, ..e.clone() })) };
+    let before = pb::Frame { body: Some(pb::frame::Body::Error(pb::Error { device_revoked: false, ..err.clone() })) };
     assert_eq!(
         c.decode(before).unwrap(),
         Some(Incoming::Error {
@@ -554,14 +554,14 @@ fn device_revoked_survives_the_wire_and_reads_as_unauthorized_before() {
     );
     // Marked on anything but a session-wide unauthorized: a plain error.
     for (code, request_id) in [(pb::ErrorCode::Forbidden, 0), (pb::ErrorCode::Unauthorized, 3)] {
-        let odd = pb::Error { code: code as i32, request_id, ..e.clone() };
+        let odd = pb::Error { code: code as i32, request_id, ..err.clone() };
         let got = c.decode(pb::Frame { body: Some(pb::frame::Body::Error(odd)) }).unwrap();
         assert!(matches!(got, Some(Incoming::Error { .. })), "{got:?}");
     }
     // A frame whose kind this build doesn't know (Frame.body field 99, empty) decodes with no body: skipped, the
     // connection goes on.
     let newer = [0, 0x9a, 0x06, 0x00]; // plain encoding, then tag 99 length-delimited, length 0
-    let f = decode_frame(&newer).unwrap();
-    assert!(f.body.is_none());
-    assert_eq!(c.decode(f).unwrap(), None);
+    let skipped = decode_frame(&newer).unwrap();
+    assert!(skipped.body.is_none());
+    assert_eq!(c.decode(skipped).unwrap(), None);
 }

@@ -27,8 +27,8 @@ pub enum CoreError {
     /// A change couldn't be encoded.
     #[error("couldn't encode a change")]
     Encode,
-    /// The device was removed from its account: it stays out, whatever token it holds, and is told to erase what
-    /// it holds for the account (design §8b).
+    /// The device was removed from its account: it stays out, whatever token it holds, and is told so, to stop for
+    /// good (design §8b).
     #[error("unauthorized: this device was removed")]
     DeviceRevoked,
 }

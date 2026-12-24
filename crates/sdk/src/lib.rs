@@ -657,10 +657,29 @@ impl Client {
             #[cfg(feature = "http")]
             http,
         };
-        // A removed device erases what it holds, as `Client::wipe` does, before the status says so.
-        let erase = client.erase();
-        rt.spawn(d.on_revoked(move || erase.run().is_ok()).run(rx, client.mailbox.clone()));
+        // A removed device stops its key and file tasks for good; its data stays until the app wipes it.
+        rt.spawn(d.on_revoked(client.halt()).run(rx, client.mailbox.clone()));
         Ok(client)
+    }
+
+    /// Turns the key and file tasks off for good (held weakly, so this keeps neither alive): this device was
+    /// removed from its account.
+    #[cfg_attr(not(any(feature = "files", feature = "private")), allow(clippy::unused_self))]
+    fn halt(&self) -> impl Fn() + Send + 'static {
+        #[cfg(feature = "files")]
+        let files = self.files.as_ref().map(Arc::downgrade);
+        #[cfg(feature = "private")]
+        let keys = self.keys.as_ref().map(Arc::downgrade);
+        move || {
+            #[cfg(feature = "files")]
+            if let Some(f) = files.as_ref().and_then(std::sync::Weak::upgrade) {
+                f.set_on(false);
+            }
+            #[cfg(feature = "private")]
+            if let Some(k) = keys.as_ref().and_then(std::sync::Weak::upgrade) {
+                k.set_on(false);
+            }
+        }
     }
 
     /// Starts syncing. Does nothing once this device was removed ([`SyncStatus::Revoked`]).
@@ -1010,11 +1029,10 @@ impl Client {
         self.read(|s| s.window(id))
     }
 
-    /// The sync status, live. [`SyncStatus::Revoked`]: the server said this device was removed from its account, and
-    /// the device erased what it held for it, as [`Client::wipe`] does; remove the account root key and the sign-in
-    /// from the platform key store and tell the person. (A client opened again with them would register as a new
-    /// device and download everything again.) If the erase failed the status stays [`SyncStatus::Stopped`] instead:
-    /// the next open is refused again and erases again.
+    /// The sync status, live. [`SyncStatus::Revoked`]: the server said this device was removed from its account. It
+    /// stopped for good and kept its data: tell the person, and erase it with [`Client::wipe`] when the app chooses
+    /// (then remove the account root key and the sign-in from the platform key store). Opened again, it is refused
+    /// again.
     pub fn status(&self) -> watch::Receiver<SyncStatus> {
         self.status.clone()
     }

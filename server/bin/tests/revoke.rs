@@ -137,10 +137,11 @@ async fn a_revoked_device_reads_nothing_new() {
     drop((a1, a2, a3, a4, b));
 }
 
-/// A revoked device erases what it holds and tells the app (design §8b, #182): at once when it is connected, and at
-/// its next connection when it was offline. The device that revoked it syncs on.
+/// A revoked device stops for good and tells the app, keeping its data until the app erases it (design §8b, #182):
+/// at once when it is connected, and at its next connection when it was offline; opened again it is refused again.
+/// The device that revoked it syncs on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_revoked_device_erases_itself_and_says_so() {
+async fn a_revoked_device_stops_keeps_its_data_and_says_so() {
     let server = common::start(SCHEMA).await;
     let addr = server.addr.clone();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
@@ -181,32 +182,47 @@ async fn a_revoked_device_erases_itself_and_says_so() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(registered, "the three devices registered");
+    let revoked = |c: &Client| {
+        let mut status = c.status();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| *s == SyncStatus::Revoked))
+                .await
+                .expect("the device hears it was removed")
+                .unwrap();
+        }
+    };
 
-    // Connected when it is revoked: it hears at once, erases itself, then says so.
-    let mut status = online.status();
+    // Connected when it is revoked: it hears at once and stops, its data and keys still there.
     kept.revoke_device(device(&online)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| *s == SyncStatus::Revoked))
-        .await
-        .expect("the connected device hears it was removed")
-        .unwrap();
-    assert_eq!(body(&online, space, note), None, "its records are gone");
-    assert!(!online.has_key(space).unwrap(), "and its keys");
-    assert!(!path("online").exists(), "and its database file");
+    revoked(&online).await;
+    assert_eq!(body(&online, space, note), Some(Value::from("dear diary")), "nothing is erased");
+    assert!(online.has_key(space).unwrap(), "nor its keys");
+    // It syncs nothing any more: a write stays on the device, and start does nothing.
+    let (unsent, _) = online.write(space, |w| w.create("note", [("body", "from the lost phone".into())])).unwrap();
     online.start();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(*online.status().borrow(), SyncStatus::Revoked, "nothing starts it again");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(*online.status().borrow(), SyncStatus::Revoked);
+    assert_eq!(online.unsynced().unwrap().changes, 1, "the write never went up");
+    assert_eq!(body(&kept, space, unsent), None);
+    // The app erases it when it chooses.
+    online.wipe().unwrap();
+    assert_eq!(body(&online, space, note), None, "its records are gone");
+    assert!(!path("online").exists(), "and its database file");
 
-    // Offline when it is revoked: it hears at its next connection.
+    // Offline when it is revoked: it hears at its next connection, and keeps its data.
     let lost = device(&offline);
     offline.stop();
     kept.revoke_device(lost).await.unwrap();
-    assert_eq!(body(&offline, space, note), Some(Value::from("dear diary")), "offline, it still holds its data");
-    let mut status = offline.status();
     offline.start();
-    tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| *s == SyncStatus::Revoked))
-        .await
-        .expect("the device hears it was removed when it connects")
-        .unwrap();
+    revoked(&offline).await;
+    assert_eq!(body(&offline, space, note), Some(Value::from("dear diary")));
+    // Opened again before the app erased it: refused again, still not erased.
+    drop(offline);
+    let offline = client("offline");
+    revoked(&offline).await;
+    assert_eq!(device(&offline), lost, "the same device");
+    assert_eq!(body(&offline, space, note), Some(Value::from("dear diary")));
+    offline.wipe().unwrap();
     assert_eq!(body(&offline, space, note), None);
     assert!(!path("offline").exists());
 

@@ -486,10 +486,9 @@ impl Conn {
         }
     }
 
-    /// Sends a last error and ends the connection for `reason`; always `false`.
-    /// Ends the session of a device removed from its account, telling it to erase what it holds (design §8b): an
-    /// `unauthorized` error marked `device_revoked`, which a device that predates the mark takes as a plain one.
-    /// Returns `false` (the connection ends).
+    /// Ends the session of a device removed from its account, telling it so (design §8b): an `unauthorized` error
+    /// marked `device_revoked`, which a device that predates the mark takes as a plain one. Returns `false` (the
+    /// connection ends).
     async fn revoked(&mut self) -> bool {
         self.reason = "removed";
         self.quiet = false;
@@ -507,6 +506,7 @@ impl Conn {
         false
     }
 
+    /// Sends a last error and ends the connection for `reason`; always `false`.
     async fn close(&mut self, reason: &'static str, kind: ErrorKind, message: impl Into<String>) -> bool {
         self.reason = reason;
         // A routine end is no refusal: the inspector keeps it only as the close reason.

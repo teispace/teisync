@@ -499,10 +499,10 @@ fn a_server_asking_to_wait_is_obeyed() {
     assert_eq!(acts, [Action::Close]);
 }
 
-/// A device the server says was removed (design §8b): the host erases it first, then the status says so, and
-/// nothing starts the engine again.
+/// A device the server says was removed (design §8b): the host stops its other work first, then the status says so,
+/// and nothing starts the engine again.
 #[test]
-fn a_removed_device_stops_for_good_after_the_host_erases_it() {
+fn a_removed_device_stops_for_good() {
     let clock = Arc::new(AtomicU64::new(1_000));
     let mut server = Server::default();
     let mut devs = vec![device(&clock, 9)];
@@ -510,7 +510,7 @@ fn a_removed_device_stops_for_good_after_the_host_erases_it() {
     let d = &mut devs[0];
     let removed = Incoming::DeviceRevoked { message: "this device was removed".into() };
     let acts = d.engine.handle(&mut d.store, 2_000, Event::Received(removed)).unwrap();
-    assert_eq!(acts, [Action::Close, Action::Revoked, Action::Status(SyncStatus::Revoked)], "erased, then told");
+    assert_eq!(acts, [Action::Close, Action::Revoked, Action::Status(SyncStatus::Revoked)], "halted, then told");
     assert_eq!(d.engine.status(), SyncStatus::Revoked);
     assert_eq!(d.engine.next_tick_ms(), None, "no reconnect");
     for ev in [Event::Start, Event::Tick, Event::Disconnected] {

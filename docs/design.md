@@ -2487,18 +2487,17 @@ export class TeisyncEvents {
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
   store. "Keep a copy" is `copy_to_local` into a local space.
-- **A removed device erases itself** (`DeviceRevoked`, #182). When another of the account's devices or the app's
+- **A removed device stops for good** (`DeviceRevoked`, #182). When another of the account's devices or the app's
   backend removes a device (§7.3), the server ends its session with an `unauthorized` `Error` marked
   `device_revoked` (sync.proto field 6): at once on an open connection, else at its next handshake, which the
-  server refuses whatever token it holds. A device that knows the mark erases what it holds for the account as
-  `wipe()` does (nothing is flushed: the server takes nothing from it any more), stops for good, and only then turns
-  its status to `Revoked` (`SYNC_STATUS_REVOKED`), so an app that sees it knows the data is gone; it removes the
-  account root key and the sign-in from its key store (a client opened again with them would register as a new
-  device) and tells the person. An erase that fails leaves the status `Stopped`: the next open is refused again and
-  erases again. A device that predates the mark reads a plain
-  `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never makes
-  a device erase itself. The server's word is enough, as it is for refusing the device: a removal by the backend
-  is signed by nothing the device could check, and the device can't sync again either way.
+  server refuses whatever token it holds. A device that knows the mark stops syncing for good (its key and file
+  tasks too; `start` does nothing) and turns its status to `Revoked` (`SYNC_STATUS_REVOKED`). It keeps its data: the
+  device never erases itself on the server's word. The app tells the person and erases when it chooses (`wipe()`,
+  or closing the client and deleting its database files), then removes the account root key and the sign-in from
+  its key store (a client opened again with them would register as a new device). Opened again before that, the
+  device is refused again and reports `Revoked` again, still with its data. A device that predates the mark reads a
+  plain `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never
+  stops a device for good.
   `SpaceRevoked` needs nothing new: a space the account lost access to leaves the handshake's or an open
   connection's list of spaces, and the device drops it (above). Clients skip a frame kind newer than they are
   (its body decodes as none) instead of dropping the connection, so later server frames are additive.

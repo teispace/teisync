@@ -314,7 +314,7 @@ fn outcome_from_pb(o: pb::PushOutcome) -> Result<(ChangeId, PushOutcome), ProtoE
 }
 
 /// Whether an error says this device was removed (design §8b). Only for the session as a whole, and only as
-/// unauthorized: nothing else may make a device erase itself.
+/// unauthorized: nothing else may stop a device for good.
 fn revokes(e: &pb::Error) -> bool {
     e.device_revoked && e.request_id == 0 && error_kind(e.code) == ErrorKind::Unauthorized
 }

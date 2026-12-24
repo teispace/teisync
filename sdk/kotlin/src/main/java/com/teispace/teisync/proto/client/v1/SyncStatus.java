@@ -53,8 +53,9 @@ public enum SyncStatus
   SYNC_STATUS_LIVE(4),
   /**
    * <pre>
-   * This device was removed from its account: it erased what it held for the account, and sync stays off. Remove
-   * the account root key from the platform key store and open a new client after the next sign-in.
+   * This device was removed from its account: sync stays off for good and the data stays on the device. Tell the
+   * person, and when the app chooses erase it (close the client and delete its database files), then remove the
+   * account root key and the sign-in.
    * </pre>
    *
    * <code>SYNC_STATUS_REVOKED = 5;</code>
@@ -101,8 +102,9 @@ public enum SyncStatus
   public static final int SYNC_STATUS_LIVE_VALUE = 4;
   /**
    * <pre>
-   * This device was removed from its account: it erased what it held for the account, and sync stays off. Remove
-   * the account root key from the platform key store and open a new client after the next sign-in.
+   * This device was removed from its account: sync stays off for good and the data stays on the device. Tell the
+   * person, and when the app chooses erase it (close the client and delete its database files), then remove the
+   * account root key and the sign-in.
    * </pre>
    *
    * <code>SYNC_STATUS_REVOKED = 5;</code>

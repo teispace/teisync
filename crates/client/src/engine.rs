@@ -124,9 +124,9 @@ pub enum Action {
         /// How many other devices watch it.
         watchers: u32,
     },
-    /// The server says this device was removed from its account (design §8b): erase what it holds for the
-    /// account (the database, the keys in memory, cached files) before the status turns [`SyncStatus::Revoked`].
-    /// The engine stays stopped from now on.
+    /// The server says this device was removed from its account (design §8b): stop the host's other sync work for
+    /// good before the status turns [`SyncStatus::Revoked`]. The engine stays stopped from now on; the data stays
+    /// until the app erases it.
     Revoked,
 }
 
@@ -141,10 +141,9 @@ pub enum SyncStatus {
     Connecting,
     /// Live: changes flow both ways.
     Live,
-    /// This device was removed from its account (design §8b), by another of its devices or the app's backend. The
-    /// host erased what it held for the account before saying so, and sync stays off for good: remove the account
-    /// root key and the sign-in from the platform key store (a client opened again with them registers as a new
-    /// device), and open a new client once the person signs in again.
+    /// This device was removed from its account (design §8b), by another of its devices or the app's backend. Sync
+    /// stays off for good and the data stays on the device: the app tells the person and erases it when it chooses
+    /// (the SDK's `wipe`), then removes the account root key and the sign-in from the platform key store.
     Revoked,
 }
 
@@ -1234,7 +1233,7 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// The server says this device was removed: the host erases it, and the engine stays stopped for good.
+    /// The server said this device was removed: the engine stays stopped for good.
     fn revoked(&mut self, out: &mut Vec<Action>) {
         self.reset_session();
         self.conn = Conn::Stopped;
