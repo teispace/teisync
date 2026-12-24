@@ -1,0 +1,24 @@
+name: A first_wins field keeps the write the server ordered first, and the device that lost is told
+schema: |
+  version = 1
+  [collections.seat]
+  id = 1
+  fields = { owner = { tag = 1, type = "text", merge = "first_wins" } }
+spaces:
+  trip: { members: [alice, bob] }
+devices: { a: alice, watch: alice, b: bob }
+steps:
+  - online: [a, watch, b]
+  - write: { device: a, space: trip, ops: [{ create: { collection: seat, id: s1 } }] }
+  - expect: { device: b, space: trip, collection: seat, id: s1, fields: { owner: null } }
+  - offline: [b]
+  # a claims the seat; once another device has it, the server has ordered it.
+  - write: { device: a, space: trip, ops: [{ set: { collection: seat, id: s1, field: owner, value: alice } }] }
+  - expect: { device: watch, space: trip, collection: seat, id: s1, fields: { owner: alice } }
+  # b claims it offline: tentative until the server orders it, after a's.
+  - write: { device: b, space: trip, ops: [{ set: { collection: seat, id: s1, field: owner, value: bob } }] }
+  - expect: { device: b, space: trip, collection: seat, id: s1, fields: { owner: bob }, lost_claims: [] }
+  - online: [b]
+  - expect: { devices: [a, watch, b], space: trip, collection: seat, id: s1, fields: { owner: alice } }
+  - expect: { device: b, space: trip, collection: seat, id: s1, lost_claims: [{ field: owner, value: bob, winner: alice }] }
+  - expect: { devices: [a, watch], space: trip, collection: seat, id: s1, lost_claims: [] }
