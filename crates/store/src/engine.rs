@@ -43,6 +43,15 @@ const ENGINE_DDL: &[&str] = &[
     // holds them (a bucket that lets go of one drops it at once).
     "CREATE TABLE IF NOT EXISTS _ts_own (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Records a person pinned: time never evicts them (design §6.3).
+    "CREATE TABLE IF NOT EXISTS _ts_pin (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Records let go of for their age (load by recency, design §6.3): their `by` field and value, whether in Trash,
+    // the highest seq of a change skipped for them since, and whether they are due to come back unasked.
+    "CREATE TABLE IF NOT EXISTS _ts_evicted (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     by_tag INTEGER NOT NULL, by_ms INTEGER NOT NULL, deleted INTEGER NOT NULL, seq INTEGER NOT NULL, due INTEGER NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_evicted_due ON _ts_evicted (due) WHERE due = 1",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
     // behind them is pulled, after a restart too.

@@ -92,7 +92,9 @@ pub use notify::{Notice, NotifyClass, NotifyRequest, Reach, Recipients};
 pub use provider::{
     MAX_PROVIDER_CURSOR, MAX_PROVIDER_IDS, PROVIDED_VERSION, Provided, ProvidedWindow, WindowAsk, WindowProvider,
 };
-pub use read::{DEFAULT_READ_PAGE, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery};
+pub use read::{
+    DEFAULT_READ_PAGE, FetchedRecords, MAX_FETCH, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery,
+};
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
 pub use search::{DEFAULT_SEARCH_LIMIT, SearchBuilt, SearchHit, SearchPage, SearchQuery};

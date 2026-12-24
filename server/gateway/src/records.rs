@@ -19,6 +19,14 @@
 //!   is the previous page's `next` (a device id), set when the page is full. Private spaces too: their devices name
 //!   authors from the device certificates instead.
 //!
+//! - `POST /v1/spaces/{space}/fetch`: records by id, each with its whole merge state, for a device taking back what it
+//!   let go of for its age (design §6.3, load by recency). The body is a protobuf `teisync.sync.v1.Fetch` naming at
+//!   most 100 records (`records`; the rest is ignored); the answer a protobuf `SnapshotPage` (both
+//!   `application/x-protobuf`): `records` as `plain`, Trash included, `removed` for those the server doesn't have or
+//!   won't show, `snapshot_seq` the space's head before they were read (each holds every change up to it), and in
+//!   `kv_changes` the changes holding the chunks of the series the records own (a ride's track). Server spaces, sync
+//!   rules and private spaces answer as for a records read.
+//!
 //! The caller must be allowed to read the space (`Access::can_read`: an active member by default), and sees only
 //! the records `Access::can_read_record` lets through. 401 without a valid token; 403 when not allowed, or when the
 //! space syncs by rules (its streams decide what each account sees); 404 for an unknown space or collection; 409 for
@@ -85,6 +93,7 @@ pub fn records_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S,
         .route("/v1/spaces/{space}/records/{collection}", get(read::<S, A, B>))
         .route("/v1/spaces/{space}/search/{collection}", get(search::<S, A, B>))
         .route("/v1/spaces/{space}/authors", get(authors::<S, A, B>))
+        .route("/v1/spaces/{space}/fetch", axum::routing::post(fetch::<S, A, B>))
         .with_state(gw)
 }
 
@@ -157,6 +166,76 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
         },
         Err(e) => read_refusal(&e),
     }
+}
+
+/// Fetches records by id, with their merge state.
+///
+/// `POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a
+/// protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the
+/// server doesn't have or won't show the caller, `snapshot_seq` the space's head before they were read, and in
+/// `kv_changes` the changes holding the chunks of the series they own. A device takes back with it what it let go
+/// of for its age (load by recency). Refused as a records read is: sync-rule spaces, private spaces.
+#[utoipa::path(
+    post,
+    path = "/v1/spaces/{space}/fetch",
+    operation_id = "fetchRecords",
+    tag = "spaces",
+    params(("space" = String, Path, description = "The space's id")),
+    request_body(content = Vec<u8>, content_type = "application/x-protobuf", description = "A `teisync.sync.v1.Fetch`"),
+    responses(
+        (status = 200, description = "A `teisync.sync.v1.SnapshotPage`", content_type = "application/x-protobuf", body = Vec<u8>),
+        (status = 400, description = "Not a `Fetch`, or more than 100 records", body = crate::openapi::Error),
+        (status = 403, description = "Not allowed to read the space, or it syncs by rules", body = crate::openapi::Error),
+        (status = 404, description = "No such space, or the server has no schema", body = crate::openapi::Error),
+        (status = 409, description = "A private space: its records are sealed", body = crate::openapi::Error),
+        (status = 500, description = "A stored record is damaged", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
+async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path(space): Path<String>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> Response {
+    use prost::Message;
+    use teisync_proto::pb;
+    let (store, allow) = (&**gw.server.store(), Allow { read_only: true, support: true });
+    let p = match principal_for(&*gw.auth, store, &*gw.clock, gw.server.limiter(), &headers, allow).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
+    let Ok(asked) = pb::Fetch::decode(body) else { return fail(StatusCode::BAD_REQUEST, "not a Fetch") };
+    let mut keys = Vec::with_capacity(asked.records.len());
+    for k in &asked.records {
+        let Some(id) = RecordId::from_slice(&k.id) else { return fail(StatusCode::BAD_REQUEST, "bad record id") };
+        keys.push((teisync_foundation::CollectionId(k.coll), id));
+    }
+    let got = match gw.server.fetch_records(p.tenant, space, Reader::Account(p.account), &keys).await {
+        Ok(got) => got,
+        Err(e) => return read_refusal(&e),
+    };
+    let mut series = Vec::with_capacity(got.series.len());
+    for (seq, cs) in got.series {
+        match pb::ChangeEnvelope::try_from(teisync_client::Envelope::Plain(cs)) {
+            Ok(change) => series.push(pb::SequencedChange { seq: seq.0, change: Some(change) }),
+            Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "a stored change is damaged"),
+        }
+    }
+    let page = pb::SnapshotPage {
+        scope: Some(pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }),
+        snapshot_seq: got.as_of.0,
+        records: got
+            .records
+            .into_iter()
+            .map(|r| pb::SnapshotRecord { body: Some(pb::snapshot_record::Body::Plain(r.into())) })
+            .collect(),
+        removed: got.removed.into_iter().map(|(c, i)| pb::RecordKey { coll: c.0, id: i.as_bytes().to_vec() }).collect(),
+        kv_changes: series,
+        ..pb::SnapshotPage::default()
+    };
+    ([(axum::http::header::CONTENT_TYPE, "application/x-protobuf")], page.encode_to_vec()).into_response()
 }
 
 /// Searches a space's records.
@@ -342,5 +421,5 @@ struct Author {
 
 /// The OpenAPI description of these routes (`crate::openapi`).
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(read, search, authors))]
+#[openapi(paths(read, search, authors, fetch))]
 pub(crate) struct Doc;

@@ -119,6 +119,8 @@ pub(crate) fn drop_left(
         "_ts_resnap",
         "_ts_franking",
         "_ts_author",
+        "_ts_pin",
+        "_ts_evicted",
         "_ts_acked",
         "_ts_repush",
         "_ts_restored",

@@ -497,7 +497,8 @@ Migrations are embedded in the binary and run at startup, in one transaction und
 lock on Postgres, `GET_LOCK` on MySQL), so several nodes starting together apply them once. To upgrade:
 
 1. Back up the database.
-2. Read the release notes for migrations that rewrite large tables; run those in a quiet hour.
+2. Read the release notes and [Upgrading](upgrading.md) for migrations that rewrite large tables; run those in a
+   quiet hour.
 3. Roll the nodes one at a time. New nodes migrate on start; older nodes keep serving until they're replaced, so
    migrations are additive (new tables and columns) within a release line.
 

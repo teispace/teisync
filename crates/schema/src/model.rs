@@ -131,6 +131,25 @@ pub enum Load {
     Pinned,
     /// Server data kept as an evictable cache (feeds).
     Cache,
+    /// By recency (`load = { instant_within = "30d", by = "last_at" }`, design §6.3): records whose `by` field (an
+    /// `i64` of Unix milliseconds) is within the window stay on a device; older ones leave it, and opening one
+    /// fetches it again (`else = "lazy"`, the only fallback so far). A record with no `by` value stays.
+    Recent {
+        /// The window, in milliseconds.
+        within_ms: u64,
+        /// The `i64` field (Unix milliseconds) that dates a record.
+        by: FieldTag,
+    },
+}
+
+impl Load {
+    /// The window and field of a collection that loads by recency.
+    pub fn recent(self) -> Option<(u64, FieldTag)> {
+        match self {
+            Load::Recent { within_ms, by } => Some((within_ms, by)),
+            _ => None,
+        }
+    }
 }
 
 /// Whether a collection may be readable by the server.

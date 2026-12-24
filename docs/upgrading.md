@@ -1,0 +1,133 @@
+# Upgrading
+
+What changes between two commits for whoever runs the server and whoever builds an app on the SDK. The steps of an
+upgrade itself (back up, roll the nodes, roll back) are in [Running in production § Upgrades and
+migrations](operations.md#upgrades-and-migrations).
+
+## From `c9a1225a` to `f314dee3`
+
+`c9a1225a` (#363, 22 December 2026) is the commit apps pinned before the first tag; `f314dee3` (#373) is the
+commit proposed for that tag (#404). Between them are 32 pull requests, the restore work (#388, #398, #400) and the
+review fixes (#387, #390, #392, #395, #396) among them.
+
+**In short:** upgrade the server first, then ship the app builds. Apps on `c9a1225a` keep syncing with the new
+server. Four additive migrations run at start. No configuration change is required. No app code has to change:
+everything new in the SDK, the C ABI, Swift and Kotlin is additive.
+
+### Database migrations
+
+Four on every backend, run at start under the migration lock before the node serves, as always:
+
+| Backend | Files | Recorded version |
+|---|---|---|
+| Postgres | `0039_record_search`, `0040_blob_uploaders`, `0041_account_feed`, `0043_restore_marks` | `teisync_migrations` 38 to 42 |
+| MySQL | `0035_record_search`, `0036_blob_uploaders`, `0037_account_feed`, `0039_restore_marks` | `teisync_migrations` 34 to 38 |
+| SQLite | the Postgres file names | `PRAGMA user_version` 38 to 42 |
+
+The recorded version counts migrations, not file names (there is no `0042` file on Postgres or SQLite, nor `0038` on
+MySQL).
+
+- **`record_search`, `search_builds`** (#364): new, empty tables for server-side search.
+- **`blob_uploaders`** (#395): a new, empty table, the account that first asked to upload a file no space holds yet.
+- **Account feed** (#389): `spaces.changed_ms` and `members.changed_ms` (`NOT NULL DEFAULT 0`), a new
+  `space_departures` table, and on Postgres and SQLite a new index `members_by_account` on `members (tenant_id,
+  account_id)` (MySQL has had one since `0001`).
+- **Restore marks** (#388): `device_seqs.restored` (`DEFAULT false`).
+
+**How long.** Adding a column with a constant default rewrites nothing on Postgres 11 and later, MySQL 8.0 (instant
+DDL) or SQLite. Only the `members_by_account` index on Postgres and SQLite takes time that grows with data: one pass
+over `members`, seconds unless it holds millions of rows. On Postgres, writes to `members` wait while it builds. Then,
+if the app's schema has `fts` fields, the server builds their search index in the background after start (it logs
+`search index built`); it serves meanwhile.
+
+**The older server on the migrated database** starts and serves (an older binary applies only the migrations it
+knows and doesn't refuse newer ones), so rolling back by swapping the binary works. What it doesn't do while it
+runs:
+
+- stamp `changed_ms`: a device on the new SDK that kept its account-feed cursor across the rollback may not see a
+  space the old binary changed until that space changes again;
+- keep the deletion ledger: at start it removes the `teisync.ledger` feed (a configuration feed it doesn't know),
+  with any events not yet written to the file store; the new binary defines it again, but deletes made meanwhile
+  aren't in the ledger;
+- index records for search or bind new uploads to their uploader.
+
+So don't run old and new nodes side by side for longer than a rolling restart, and prefer fixing forward.
+
+### Configuration
+
+An unchanged `teisync.toml` starts. New and changed settings ([the whole file](reference/config.md)):
+
+- `[sync] group_commit` (default `true`): pushes to one space that wait for its lock share one commit (#375).
+  `[sync] feed_margin_ms` (default 300000): how far before a device's account-feed cursor a handshake reads (#389).
+- `[sessions] max_family_secs` (default 180 days): a sign-in made after the upgrade ends 180 days after it began,
+  however often it is refreshed, and the device signs in with its issuer again. Sign-ins from before the upgrade
+  have no end. `0` keeps the old behaviour (#392).
+- `[window_provider]` (off unless set): the app's backend ranks some streams' windows; its secret is
+  `TEISYNC_WINDOW_PROVIDER_SECRET`, the only new environment variable (#381).
+- `teisync-server new-epoch`: a new command, to run after every restore of the database (#388; [Backups and
+  restore](operations.md#backups-and-restore)).
+- **With the production compose:** `compose.prod.yml` now mounts `deploy/schema.toml`, so that file must exist
+  (`touch` it when the app has none), and Postgres archives its WAL to a new `pgbackup` volume: apply the `postgres`
+  service on its own first, as [Upgrades and migrations](operations.md#upgrades-and-migrations) says.
+  `ACME_EMAIL=internal` is new and optional (Caddy's own CA, for a staging machine).
+
+**The deletion ledger** (#398) is on whenever `[files]` is set, with either store, and needs nothing to configure.
+From the file store it needs:
+
+- to write, list and read objects under `ledger/<epoch>/`, in the same store as the files: with `store = "s3"`,
+  `PutObject`, `GetObject` and `ListBucket` on that prefix; with `store = "fs"`, a writable `dir`;
+- to keep them: the server never deletes ledger objects (they hold ids only, so they stay small), so no lifecycle
+  rule may expire `ledger/`, and backups of the file store include it;
+- never to be rolled back with the database: after a restore, `ledger/` must be as new as you have it.
+
+If the file store is unreachable, the ledger waits in the database; a million events behind, deletes, membership
+changes and erasures are answered "try again later" until it drains. Without `[files]` there is no ledger.
+
+### Order: server first
+
+The server accepts apps built on `c9a1225a` as before. The sync protocol is still version 1: the new handshake fields
+(`Hello.account_feed`, `account_cursor`; `Welcome.partial`, `left`, `spaces_digest`; `Window.next_cursor`) are
+additive, and a `Hello` without them gets the full space list with positions, as before. Nothing new answers
+`upgrade_required`.
+
+Ship the app builds on the new SDK after the server: they use the account feed, query pages and search, which the
+old server doesn't have, and they aren't tested against it.
+
+What apps on `c9a1225a` see differently from the new server (the review fixes):
+
+- **Private spaces (#396).** The server refuses for now (a retryable conflict) a change sealed under an older key
+  epoch than the space's, or under the current one while a rotation is due; the device seals it again once it has
+  the new key. When the app's backend removes or bans a member of a private space through the admin API, the server
+  now puts a removal request in the space's key log, and sealed writes there wait until an admin's device signs the
+  removal. Only the new SDK acts on that request, so **in a private space whose admins all run old builds, writes
+  stop after a backend removal until one of them updates**. Ship the new app before relying on backend removals from
+  private spaces.
+- **Files (#390, #395).** A file's id alone no longer attaches or downloads it, and a file no space holds yet is its
+  first uploader's until it is committed. Ordinary uploads are unaffected; files uploaded before the upgrade attach
+  as before.
+- **API keys (#387).** An API key no longer resets an account or reaches its recovery, device links, contact set,
+  account box or devices: those routes take the person's own sign-in.
+- **Sign-ins (#392).** Removing a device also ends the account's sign-ins bound to no device. New:
+  `POST /v1/auth/logout-all` and `DELETE /v1/admin/accounts/{account}/sessions`.
+
+### SDK, C ABI, Swift and Kotlin
+
+Nothing an app has to change: no renames, no removed or changed methods, no changed method ids or new required
+arguments. `include/teisync.h` is unchanged and the C ABI version is still 1; the client API (`client.v1`) only adds
+messages, fields and method ids. Code generated from an unchanged schema is unchanged. The device database gains
+tables on first open; nothing in it is rewritten.
+
+One packaging change: the Kotlin package now depends on `androidx.work:work-runtime` 2.10.1 (as `api`); an app that
+pins its own WorkManager gets the higher of the two.
+
+New, for an app to take up when it wants:
+
+| What | Rust SDK | C ABI method | Swift and Kotlin |
+|---|---|---|---|
+| History, undo and Trash (#377) | `Client::history`, `undo`, `trash` | 380, 381, 382 | `history`, `undo`, `trash` |
+| Background transfers (#371, #372, #373) | `plan_uploads`, `plan_download`, `report_transfer` | 370, 371, 372 | `BackgroundTransfers` (a background `URLSession`; a WorkManager `TransferWorker`) |
+| Archived spaces sleep (#389) | `Client::wake_space` | 400 | `wakeSpace`; `directSpace` derives a direct space's id |
+| Query pages (#379) | `Client::subscribe_page`, `Window::next_cursor` | `SubscribeRequest.limit`, `cursor` | `subscribePage` |
+
+New in the schema: merge groups (#367), `map<max>` and `map<min>` (#370), strict refs (#374). A schema that uses
+them needs app builds on the new SDK; `teisync schema check` in the app's CI says so.

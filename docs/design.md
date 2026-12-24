@@ -276,7 +276,8 @@ form lets one engine binary serve any app. The schema produces:
 [collections.note]
 id = 12
 kind = "table"
-load = "instant"            # instant | lazy | on_demand | pinned
+load = "instant"            # instant | lazy | on_demand | pinned, or by recency (§6.3):
+                            # { instant_within = "30d", by = "created", else = "lazy" }
 privacy = "inherit"         # inherit | private (forced private inside a readable space)
 write = "members"           # who may create/update/delete; server-run in readable, device-run in private
 retention_days = 0          # days a deleted record stays in Trash on the server (§6.5); 0 = until emptied
@@ -583,7 +584,44 @@ since the server opens old values by it.
   `on_demand` collections, feeds, one post's comments.
 - In **private** spaces the server can only select by space, collection, record id and exposed metadata.
 - Unsubscribed data stays for a TTL (default 7 days), then is evicted unless it has pending writes. Pinned data never
-  leaves.
+  leaves with time: `pin(space, collection, id)` (kept in `_ts_pin`) keeps a record through load by recency, the
+  window TTL, a stream's `since` window and the TTL of an own write in a sync-rule space, until `unpin`, which evicts
+  it at once if its time has passed. A pin never keeps what the account can no longer read (a bucket or space let go
+  of), nor a record the server emptied from Trash. Pinning a record evicted for its age brings it back.
+- **Load by recency** (#175). A table collection declared `load = { instant_within = "30d", by = "last_at",
+  else = "lazy" }` (`by` a live `i64` field of Unix milliseconds; the window a whole number of hours or days, at
+  least one day; `else` only `lazy` so far) keeps on a device only the records whose `by` is within the window: a
+  chat list's last month, a rider's last 90 days. Older ones leave the device with their merge state and the chunks
+  of their series (a ride's track); `_ts_evicted` keeps each one's id, `by` field and value, Trash state (followed as
+  other devices delete and restore it), the highest seq of a change skipped since, and whether it is due. `Client::evicted(space, collection, limit)` lists them newest first,
+  and `Client::open_record(space, collection, id)` (`get` for any other record) fetches one from
+  `POST /v1/spaces/{space}/fetch` (§8.1); an opened record stays for the window TTL. A record stays while it is
+  pinned, has a change waiting to upload, is held by a subscription or listed by a window, or has no `by` value.
+  - **Where.** Readable and server spaces the device syncs in full (§6.3.1): their server can hand a record back.
+    Not sync-rule spaces (their streams' `since` bounds them), restricted or `privacy = "private"` collections, local
+    spaces, nor, for now, private spaces, which keep every record until the server can serve one by a coarse
+    exposed bucket (#175 part 2).
+  - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
+    a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
+    and runs a full pass at most hourly as changes arrive (records age out without any write) and when it opens.
+  - **Merging.** A change to an evicted record is not applied: the server holds it, and the fetch brings the
+    record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
+    device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
+    again), so nothing that arrived during a fetch is lost, and a change applied twice changes nothing (§4.2). After
+    a server restore (§6.5) the seqs skipped are of the old log and are forgotten: those of the new log count, a
+    skipped change met again at a new seq among them, and an answer the old server sent is not taken. A change of its
+    own the device pushes again leaves an evicted record evicted, and a whole snapshot drops the markers of records it
+    doesn't name.
+    A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
+    A change that writes `by` marks the record due: the device fetches due records in the background as changes
+    arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
+    window, widens it or dates by another field; a space whose fetch fails waits for the next change, the others go
+    on. A whole record that arrives otherwise (a snapshot, a window, a bucket) is an ordinary record again. Only a
+    series' chunks leave a fetch's changes. Search (§14.2 B6) follows by its triggers.
+  - **Storage.** What stays of an evicted record is its marker (about 60 bytes) and the ids of the changes it
+    applied (`_ts_applied`, kept for every change). A simulated five-year account (a ride a day with a 300-point
+    track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after five, against 0.82 MB and
+    3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB.
 - **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays the same size with hundreds
   of them, and archived spaces sleep.
   - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status or
@@ -1808,6 +1846,11 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **The app's backend:** `GET /v1/admin/spaces/{space}/records/{collection}?tenant=…&…[&subject=…&issuer=…]`,
     with the admin token, for admin, support, export, and server-side AI or MCP tools. Each read is audited as
     `records.read` with the collection, the count and the account read for, never values or the subject.
+  - **Fetch by id** (#175, §6.3 load by recency): `POST /v1/spaces/{space}/fetch` with a protobuf `Fetch` naming at
+    most 100 records, answered with a protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash
+    included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
+    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. The members'
+    route's checks and refusals; devices take back what they evicted for its age with it.
   - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
     `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
     checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
@@ -2508,6 +2551,9 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   session) as well as in the engine. Only a device can prove that a transfer survives the app being killed and
   the OS relaunching it (`handleEventsForBackgroundURLSession`); CI drives the same plan/report path with an HTTP
   client standing in for the platform.
+- **Offload.** `offload(value)` drops this device's cached copy of a file and keeps the ref, and returns the bytes
+  freed; `fetch` downloads it again when it is opened. A file still waiting to upload, or one of a local space, is
+  refused, since its staged copy is the only one. A file past its field's `retain` can't come back once offloaded.
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
