@@ -405,7 +405,8 @@ impl Keys {
             Ok(_) | Err(Error::Server { status: 404, .. }) => {}
             Err(e) => return Err(e),
         }
-        self.rekey(true).await
+        let _one = self.rekeying.lock().await;
+        self.rekey_locked(true, true).await
     }
 
     /// Moves the account to a new root key ("lock everything", design §7.3): makes it, hands it to the devices in
@@ -490,11 +491,13 @@ impl Keys {
     /// whose log names an older one. With `rotate` false, only finishes what is pending.
     pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
         let _one = self.rekeying.lock().await;
-        self.rekey_locked(rotate).await
+        self.rekey_locked(rotate, false).await
     }
 
-    /// [`Keys::rekey`], with `rekeying` held by the caller.
-    async fn rekey_locked(&self, rotate: bool) -> Result<(), Error> {
+    /// [`Keys::rekey`], with `rekeying` held by the caller. With `catch_up` (a revoke the app asked for), a space
+    /// whose log moved on first is rekeyed again on the new head ([`Keys::rekey_space`]); otherwise a conflict is
+    /// tried again by the background task once its keys synced.
+    async fn rekey_locked(&self, rotate: bool, catch_up: bool) -> Result<(), Error> {
         if rotate {
             self.sync_box().await?;
         }
@@ -514,28 +517,12 @@ impl Keys {
             self.publish_or_adopt(&ab).await?;
         }
         let mut first = None;
-        // A revoke the app asked for catches up when the log moved on first (another member's change, or another
-        // device of this account rekeying for the same removal), within one CATCH_UP for all the spaces. The
-        // background task posts once; a conflict is tried again once its keys synced.
         let deadline = tokio::time::Instant::now() + CATCH_UP;
         for space in self.ring.stale_spaces() {
-            let build = || -> Result<Option<Vec<Vec<u8>>>, Error> {
-                let Some(rekey) = self.ring.rekey_events(space)? else { return Ok(None) };
-                let mut events = self.ring.missing_certs(space, &certs)?;
-                events.extend(rekey);
-                Ok(Some(events))
-            };
-            let posted = if rotate {
-                self.caught_up_by(deadline, || async {
-                    self.settled_by(space, deadline).await;
-                    match build()? {
-                        Some(events) => self.post(space, events).await,
-                        None => Ok(()),
-                    }
-                })
-                .await
+            let posted = if catch_up {
+                self.rekey_space(space, &certs, deadline).await
             } else {
-                match build()? {
+                match self.rekey_events(space, &certs)? {
                     Some(events) => self.post(space, events).await,
                     None => continue,
                 }
@@ -545,6 +532,46 @@ impl Keys {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// The events that move `space` to a new epoch, with the device certificates its log lacks: `None` when it
+    /// needs none.
+    fn rekey_events(&self, space: SpaceId, certs: &[DeviceCert]) -> Result<Option<Vec<Vec<u8>>>, Error> {
+        let Some(rekey) = self.ring.rekey_events(space)? else { return Ok(None) };
+        let mut events = self.ring.missing_certs(space, certs)?;
+        events.extend(rekey);
+        Ok(Some(events))
+    }
+
+    /// Rekeys `space`, and when its log moved on first (409: another member's change, or another device of this
+    /// account rekeying for the same removal) waits for this space's log to move here and builds the rekey again on
+    /// the new head, up to [`CATCH_UP_TRIES`] times. `deadline` is shared by every space of one revoke, so the whole
+    /// revoke waits at most [`CATCH_UP`]; events of other spaces don't count as this one catching up.
+    async fn rekey_space(
+        &self,
+        space: SpaceId,
+        certs: &[DeviceCert],
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        let mut tries = 1;
+        loop {
+            self.settled_by(space, deadline).await;
+            // Watched from before the attempt, so events that land while it runs count.
+            let mut moved = self.received.subscribe();
+            let before = self.ring.key_cursor(space);
+            let Some(events) = self.rekey_events(space, certs)? else { return Ok(()) };
+            match self.post(space, events).await {
+                Err(e @ Error::Server { status: 409, .. }) if tries < CATCH_UP_TRIES => {
+                    tries += 1;
+                    while self.ring.key_cursor(space) == before {
+                        if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                            return Err(e);
+                        }
+                    }
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Publishes a box key made here. When another device of the account published one of the same or a later
@@ -598,7 +625,7 @@ impl Keys {
             Some(_) => false,
         };
         if stale {
-            self.rekey_locked(true).await?;
+            self.rekey_locked(true, false).await?;
         }
         Ok(true)
     }
@@ -861,18 +888,11 @@ impl Keys {
     /// head, up to [`CATCH_UP_TRIES`] times within [`CATCH_UP`]. A change that is no longer valid at the new head
     /// fails as building it does (the last admin leaving, say); the conflict comes back only when this device
     /// didn't catch up in time (offline, say).
-    pub(crate) async fn caught_up<F>(&self, attempt: impl FnMut() -> F) -> Result<(), Error>
+    pub(crate) async fn caught_up<F>(&self, mut attempt: impl FnMut() -> F) -> Result<(), Error>
     where
         F: Future<Output = Result<(), Error>>,
     {
-        self.caught_up_by(tokio::time::Instant::now() + CATCH_UP, attempt).await
-    }
-
-    /// [`Keys::caught_up`] until `deadline`: past it, one attempt and no more waiting.
-    async fn caught_up_by<F>(&self, deadline: tokio::time::Instant, mut attempt: impl FnMut() -> F) -> Result<(), Error>
-    where
-        F: Future<Output = Result<(), Error>>,
-    {
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
         let mut tries = 1;
         loop {
             // Watch from before the attempt, so events that land while it runs count.
