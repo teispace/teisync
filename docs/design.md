@@ -1279,8 +1279,8 @@ touches a record of a collection that loads by recency, §6.3) lists, for each c
 records of those collections the change touches, `HMAC(blind subkey, "teisync/v1/month" ‖ month (4, BE))[..16]`
 with the epoch's `blind` subkey (the kv index's key, no new key): the server groups a month's changes without learning
 the month; members refuse a bucket that is no month of the body's records. Buckets are per epoch, like the kv index's
-blinded keys: a rotation blinds anew, and a member asks for a month under every epoch it holds a key of. Readable spaces use the same envelope
-without encryption, still signed.
+blinded keys: a rotation blinds anew, and a member asks for a month under every epoch it holds a key of. Readable
+spaces use the same envelope without encryption, still signed.
 
 ### 7.3 Membership and rotation
 
