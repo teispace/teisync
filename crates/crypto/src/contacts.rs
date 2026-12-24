@@ -23,10 +23,12 @@ use zeroize::Zeroize;
 
 use crate::CryptoError;
 use crate::delivery::AccountCard;
-use crate::keys::{AccountKeys, BoxKeys, BoxPublic, SignPublic, sig_serde, verify};
-use crate::link::{LinkId, LinkSecret, transcript_of};
+use crate::keys::{
+    AccountKeys, BoxKeys, BoxPublic, SignPublic, Versioned, read_versioned, sig_serde, verify, write_v2,
+};
+use crate::link::{LinkId, LinkKey, LinkSecret, transcript_of};
 use crate::prim::{Secret32, random};
-use crate::wrap::{Sealed, Wrap, open_sealed, open_wrap, seal_to, seal_wrap};
+use crate::wrap::{HybridSealed, Recipient, Sealed, Wrap, open_wrap, seal_wrap};
 
 /// The most contacts a set holds.
 pub const MAX_CONTACTS: usize = 8;
@@ -36,6 +38,8 @@ const CONTACTS_V1: u8 = 1;
 const SET_PURPOSE: &str = "recovery-contacts";
 const SHARE_PURPOSE: &str = "recovery-share";
 const ANSWER_PURPOSE: &str = "recovery-share-answer";
+/// The signature purpose of a format-2 (hybrid) answer.
+const ANSWER_PURPOSE_V2: &str = "recovery-share-answer-v2";
 
 // GF(2⁸) with the AES polynomial x⁸ + x⁴ + x³ + x + 1, without branches or tables on secret data.
 fn mul(a: u8, b: u8) -> u8 {
@@ -312,9 +316,19 @@ impl ContactSet {
 }
 
 /// A contact's answer to an ask: its share sealed to the asking device's box key, bound to the exchange's
-/// transcript and the owner, and signed by the contact.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// transcript and the owner, and signed by the contact. Hybrid (format 2) when the asking device sent an ML-KEM key
+/// (#129), classic (format 1, as before) otherwise.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ShareAnswer {
+    contact: SignPublic,
+    owner: SignPublic,
+    transcript: [u8; 32],
+    sealed: Wrap,
+    sig: [u8; 64],
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShareAnswerV1 {
     contact: SignPublic,
     owner: SignPublic,
     transcript: [u8; 32],
@@ -323,35 +337,52 @@ pub struct ShareAnswer {
     sig: [u8; 64],
 }
 
+#[derive(Serialize, Deserialize)]
+struct ShareAnswerV2 {
+    contact: SignPublic,
+    owner: SignPublic,
+    transcript: [u8; 32],
+    sealed: HybridSealed,
+    #[serde(with = "sig_serde")]
+    sig: [u8; 64],
+}
+
+/// What the contact signs, and under which purpose: each format under its own.
 fn answer_bytes(
     contact: &SignPublic,
     owner: &SignPublic,
     t: &[u8; 32],
-    sealed: &Sealed,
-) -> Result<Vec<u8>, CryptoError> {
-    postcard::to_stdvec(&(contact, owner, t, sealed)).map_err(|_| CryptoError::Malformed("share answer"))
+    sealed: &Wrap,
+) -> Result<(&'static str, Vec<u8>), CryptoError> {
+    let bytes = match sealed {
+        Wrap::Classic(s) => postcard::to_stdvec(&(contact, owner, t, s)).map(|b| (ANSWER_PURPOSE, b)),
+        Wrap::Hybrid(s) => postcard::to_stdvec(&(contact, owner, t, s)).map(|b| (ANSWER_PURPOSE_V2, b)),
+    };
+    bytes.map_err(|_| CryptoError::Malformed("share answer"))
 }
 
 impl ShareAnswer {
-    /// The contact's answer to ask `id` from box key `public`, after the owner and the contact compared the codes:
-    /// `share` (from [`ContactSet::open_share`]) sealed to `public`.
+    /// The contact's answer to ask `id` from `key`, after the owner and the contact compared the codes: `share`
+    /// (from [`ContactSet::open_share`]) sealed to `key`, hybrid when it has an ML-KEM key.
     pub fn new(
         contact: &AccountKeys,
         set: &ContactSet,
         share: &Share,
         id: &LinkId,
-        public: BoxPublic,
+        key: &LinkKey,
         n_nonce: &[u8; 32],
         c_nonce: &[u8; 32],
     ) -> Result<Self, CryptoError> {
-        let t = transcript_of(id, &public, n_nonce, c_nonce);
+        let t = transcript_of(id, key, n_nonce, c_nonce);
         let owner = set.owner();
         let mut b = share.to_bytes();
-        let sealed = seal_to(public, ANSWER_PURPOSE, &[t.as_slice(), &owner.0].concat(), &b);
+        let to = Recipient { boxk: key.public, pq: key.pq.clone() };
+        let sealed = seal_wrap(&to, ANSWER_PURPOSE, &[t.as_slice(), &owner.0].concat(), &b);
         b.zeroize();
         let sealed = sealed?;
         let me = contact.identity_public();
-        let sig = contact.sign(ANSWER_PURPOSE, &answer_bytes(&me, &owner, &t, &sealed)?);
+        let (purpose, bytes) = answer_bytes(&me, &owner, &t, &sealed)?;
+        let sig = contact.sign(purpose, &bytes);
         Ok(Self { contact: me, owner, transcript: t, sealed, sig })
     }
 
@@ -360,36 +391,68 @@ impl ShareAnswer {
         self.contact
     }
 
+    /// Whether the share is sealed with the hybrid KEM.
+    pub fn is_hybrid(&self) -> bool {
+        self.sealed.is_hybrid()
+    }
+
     /// Checks it is signed by its contact, for the transcript `t` (what a server checks with `t` from the ask it
     /// stored, and the contact's pinned identity).
     pub fn verify(&self, t: &[u8; 32]) -> Result<(), CryptoError> {
         if &self.transcript != t {
             return Err(CryptoError::Malformed("share answer"));
         }
-        verify(&self.contact, ANSWER_PURPOSE, &answer_bytes(&self.contact, &self.owner, t, &self.sealed)?, &self.sig)
+        let (purpose, bytes) = answer_bytes(&self.contact, &self.owner, t, &self.sealed)?;
+        verify(&self.contact, purpose, &bytes, &self.sig)
     }
 
     /// Opens it on the asking device: checks it against `set` (the contact is in it, for its owner) and the
-    /// exchange (`secret` and the contact's nonce), and returns the share.
+    /// exchange (`secret` and the contact's nonce), and returns the share. Only a hybrid answer opens: the asking
+    /// device sent an ML-KEM key, so a classic one is a downgrade.
     pub fn open(&self, set: &ContactSet, secret: &LinkSecret, c_nonce: &[u8; 32]) -> Result<Share, CryptoError> {
-        let t = transcript_of(&secret.id(), &secret.public(), &secret.nonce(), c_nonce);
+        let t = secret.transcript(c_nonce);
         self.verify(&t)?;
         let e = set.entry(&self.contact)?;
         if self.owner != set.owner() {
             return Err(CryptoError::Malformed("another account's share"));
         }
-        let b = open_sealed(secret.box_keys(), &self.sealed, ANSWER_PURPOSE, &[t.as_slice(), &self.owner.0].concat())?;
+        let ctx = [t.as_slice(), &self.owner.0].concat();
+        let b = open_wrap(&secret.box_keys().holder(), &self.sealed, ANSWER_PURPOSE, &ctx, true)?;
         ContactSet::checked(e, b)
     }
 
-    /// Its bytes.
+    /// Its bytes: format 1 for a classic answer (as before #129), format 2 for a hybrid one.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CryptoError> {
-        postcard::to_stdvec(self).map_err(|_| CryptoError::Malformed("share answer"))
+        let (contact, owner, transcript, sig) = (self.contact, self.owner, self.transcript, self.sig);
+        match &self.sealed {
+            Wrap::Classic(s) => {
+                postcard::to_stdvec(&ShareAnswerV1 { contact, owner, transcript, sealed: s.clone(), sig })
+                    .map_err(|_| CryptoError::Malformed("share answer"))
+            }
+            Wrap::Hybrid(s) => {
+                write_v2(&ShareAnswerV2 { contact, owner, transcript, sealed: s.clone(), sig }, "share answer")
+            }
+        }
     }
 
-    /// An answer from its bytes (not yet verified).
+    /// An answer from its bytes in either format (not yet verified).
     pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
-        postcard::from_bytes(b).map_err(|_| CryptoError::Malformed("share answer"))
+        Ok(match read_versioned::<ShareAnswerV2, ShareAnswerV1>(b).ok_or(CryptoError::Malformed("share answer"))? {
+            Versioned::V2(a) => Self {
+                contact: a.contact,
+                owner: a.owner,
+                transcript: a.transcript,
+                sealed: Wrap::Hybrid(a.sealed),
+                sig: a.sig,
+            },
+            Versioned::V1(a) => Self {
+                contact: a.contact,
+                owner: a.owner,
+                transcript: a.transcript,
+                sealed: Wrap::Classic(a.sealed),
+                sig: a.sig,
+            },
+        })
     }
 }
 
@@ -455,9 +518,11 @@ mod tests {
                 let ask = LinkSecret::generate().unwrap();
                 let c_nonce = random::<32>().unwrap();
                 let share = set.open_share(c).unwrap();
-                let answer =
-                    ShareAnswer::new(c, &set, &share, &ask.id(), ask.public(), &ask.nonce(), &c_nonce).unwrap();
-                let answer = ShareAnswer::from_bytes(&answer.to_bytes().unwrap()).unwrap();
+                let answer = ShareAnswer::new(c, &set, &share, &ask.id(), &ask.key(), &ask.nonce(), &c_nonce).unwrap();
+                assert!(answer.is_hybrid(), "a device with an ML-KEM key gets the hybrid seal");
+                let bytes = answer.to_bytes().unwrap();
+                assert!(bytes.starts_with(&crate::keys::V2_PREFIX) && bytes.len() < 2048, "{} bytes", bytes.len());
+                let answer = ShareAnswer::from_bytes(&bytes).unwrap();
                 assert!(answer.open(&set, &ask, &random::<32>().unwrap()).is_err(), "another transcript");
                 answer.open(&set, &ask, &c_nonce).unwrap()
             })
@@ -473,5 +538,48 @@ mod tests {
         let mut forged = set.clone();
         forged.body.threshold = 3;
         assert!(forged.verify().is_err());
+    }
+
+    #[test]
+    fn a_device_without_an_ml_kem_key_gets_a_classic_answer_and_a_new_one_refuses_it() {
+        let owner = AccountKeys::generate().unwrap();
+        let contacts: Vec<AccountKeys> = (0..2).map(|_| AccountKeys::generate().unwrap()).collect();
+        let cards: Vec<AccountCard> = contacts.iter().map(|c| AccountCard::new(c).unwrap()).collect();
+        let set = ContactSet::seal(&owner, &cards, 2, 7).unwrap();
+        let c = &contacts[0];
+        let share = set.open_share(c).unwrap();
+        let (id, n_nonce, c_nonce) = (random::<16>().unwrap(), random::<32>().unwrap(), random::<32>().unwrap());
+
+        // A device made before #129 sends its box key only: a format-1 answer, under the format-1 transcript and
+        // signature purpose, as before.
+        let old = BoxKeys::generate().unwrap();
+        let key = LinkKey::classic(old.public());
+        let answer = ShareAnswer::new(c, &set, &share, &id, &key, &n_nonce, &c_nonce).unwrap();
+        assert!(!answer.is_hybrid());
+        let bytes = answer.to_bytes().unwrap();
+        assert!(!bytes.starts_with(&crate::keys::V2_PREFIX), "format 1 has no prefix");
+        let v1: ShareAnswerV1 = postcard::from_bytes(&bytes).unwrap();
+        let t = transcript_of(&id, &key, &n_nonce, &c_nonce);
+        let signed = postcard::to_stdvec(&(&v1.contact, &v1.owner, &v1.transcript, &v1.sealed)).unwrap();
+        verify(&c.identity_public(), ANSWER_PURPOSE, &signed, &v1.sig).unwrap();
+        let answer = ShareAnswer::from_bytes(&bytes).unwrap();
+        answer.verify(&t).unwrap();
+        let ctx = [t.as_slice(), &owner.identity_public().0].concat();
+        let b = open_wrap(&old.holder(), &answer.sealed, ANSWER_PURPOSE, &ctx, false).unwrap();
+        assert_eq!(ContactSet::checked(set.entry(&c.identity_public()).unwrap(), b).unwrap().x, share.x);
+
+        // A new device sent its ML-KEM key: an answer sealed classic to its box key alone doesn't open, and
+        // neither does one sealed to another ML-KEM key.
+        let ask = LinkSecret::generate().unwrap();
+        let stripped = LinkKey::classic(ask.public());
+        let classic = ShareAnswer::new(c, &set, &share, &ask.id(), &stripped, &ask.nonce(), &c_nonce).unwrap();
+        assert!(classic.open(&set, &ask, &c_nonce).is_err(), "a downgrade");
+        let half = LinkKey { public: ask.public(), pq: LinkSecret::generate().unwrap().key().pq };
+        let swapped = ShareAnswer::new(c, &set, &share, &ask.id(), &half, &ask.nonce(), &c_nonce).unwrap();
+        assert!(swapped.open(&set, &ask, &c_nonce).is_err(), "another ML-KEM key");
+        // A hybrid answer with a flipped signature bit doesn't verify.
+        let mut tampered = ShareAnswer::new(c, &set, &share, &ask.id(), &ask.key(), &ask.nonce(), &c_nonce).unwrap();
+        tampered.sig[0] ^= 1;
+        assert!(tampered.verify(&ask.transcript(&c_nonce)).is_err());
     }
 }
