@@ -65,6 +65,7 @@ import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.SearchReply
 import com.teispace.teisync.proto.client.v1.HistoryReply
+import com.teispace.teisync.proto.client.v1.Touched
 import com.teispace.teisync.proto.client.v1.TrashReply
 import com.teispace.teisync.proto.client.v1.UndoReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
@@ -232,9 +233,13 @@ import kotlin.concurrent.write
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import com.teispace.teisync.proto.client.v1.ContactRecoveryAskReply
 import com.teispace.teisync.proto.client.v1.ContactRecoveryCodeReply
@@ -784,6 +789,82 @@ public class TeisyncClient(
     /** What changed, after every local write and every applied server batch. */
     public fun changes(): Flow<ChangesItem> =
         stream(Method.METHOD_CHANGES, changesRequest {}) { ChangesItem.parseFrom(it) }
+
+    // Live reads
+
+    /**
+     * A live list for a screen: a collection's records in a space ([list]) now, then again each time a change touches
+     * that collection there and the list is different. A collector that falls behind gets the newest list, not every
+     * one in between. Cancelling the collector stops it; closing the client ends it with a [CancellationException],
+     * as [changes] does.
+     */
+    public fun observeList(space: ByteString, collection: String, trash: Boolean = false): Flow<List<Row>> =
+        observing({ item -> item.recordsList.any { it.space == space && it.collection == collection } }) {
+            list(space, collection, trash)
+        }
+
+    /**
+     * A live record for a detail screen: [get] now, then again each time a change touches that record and it is
+     * different (null once it is gone; a deleted record is still returned, see `hasDeleted()`). Ends as [observeList]
+     * does.
+     */
+    public fun observeRecord(space: ByteString, collection: String, id: ByteString): Flow<Row?> =
+        observing({ item ->
+            item.recordsList.any { it.space == space && it.collection == collection && it.idsList.contains(id) }
+        }) {
+            get(space, collection, id)
+        }
+
+    /**
+     * A live query: [query] now, then again each time a change touches one of [collections] (table or kv, by name, in
+     * any space) and the rows are different. Name every collection the SQL reads: the SQL itself is not parsed. Ends
+     * as [observeList] does.
+     */
+    public fun observeQuery(
+        sql: String,
+        args: List<Value> = emptyList(),
+        collections: Set<String>,
+    ): Flow<List<List<Value>>> = observe(collections) { query(sql, args) }
+
+    /**
+     * Any read made live: [read] now, then again each time a change touches one of [collections] (table or kv, by
+     * name; only in [space] when given) and its result is different. For reads the other `observe` methods don't
+     * cover, such as several reads combined into one UI state. Ends as [observeList] does.
+     */
+    public fun <T> observe(collections: Set<String>, space: ByteString? = null, read: suspend () -> T): Flow<T> {
+        val named = { t: Touched -> t.collection in collections && (space == null || t.space == space) }
+        return observing({ item -> item.recordsList.any(named) || item.kvList.any(named) }, read)
+    }
+
+    /**
+     * Reads now, then after each change [touches] matches (or after the change stream lagged), emitting only new
+     * results. The change stream opens before the first read, so a write between the two is not missed, and the
+     * changes that arrive during a read are coalesced into one more read.
+     */
+    private fun <T> observing(touches: (ChangesItem) -> Boolean, read: suspend () -> T): Flow<T> = channelFlow {
+        // Holds at most one pending "read again", however many changes arrive meanwhile.
+        val dirty = Channel<Unit>(Channel.CONFLATED)
+        // Undispatched, the engine stream is open (and has asked for its first item) before the first read.
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                changes().collect { if (it.lagged || touches(it)) dirty.trySend(Unit) }
+                dirty.close()
+            } catch (e: Throwable) {
+                // The client closed (a CancellationException) or the stream failed: the reads end with it.
+                dirty.close(e)
+                throw e
+            }
+        }
+        var last = read()
+        send(last)
+        for (signal in dirty) {
+            val now = read()
+            if (now != last) {
+                last = now
+                send(now)
+            }
+        }
+    }.conflate()
 
     /**
      * Other devices' ephemeral messages as they arrive (a message without a value: that device left). An item with

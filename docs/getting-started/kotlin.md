@@ -61,8 +61,8 @@ suspend fun quickstart(context: android.content.Context, token: String) {
     // Reads are local.
     val body = client.get(space, "note", note)?.fieldsMap?.get("body")?.textValue
 
-    // Redraw when something changes: a local write, or changes from the server.
-    client.changes().collect { println("${client.list(space, "note").size} notes") }
+    // A live list: the notes now, then again whenever a local write or a change from the server alters them.
+    client.observeList(space, "note").collect { notes -> println("${notes.size} notes") }
 }
 ```
 

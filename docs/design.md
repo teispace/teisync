@@ -2913,6 +2913,12 @@ lines each.
   | Live data | `AsyncSequence` | `Flow` | `AsyncIterable` | `Stream` | async iterator | `IAsyncEnumerable` |
 
   Errors map to one stable kind enum plus append-only codes (`ErrorKind`, §10).
+- **Live reads:** `observeList`, `observeRecord`, `observeQuery` and `observe` (any read, named by the collections
+  it reads) turn a read into live data, in the runtime on top of the changes stream, with no method of their own.
+  Each opens the changes stream before its first read, so no write between the two is missed; reads again after a
+  change that touches what it reads (or after the stream lagged), with the changes that arrive during a read
+  coalesced into one more read; and emits only results that differ from the last. A slow reader gets the newest
+  result, not every one in between. Swift returns an `AsyncThrowingStream`, Kotlin a `Flow`.
 - **Versioning:** one version for every package, released together with trusted publishing and attestations.
 
 ### 11.4 Server and backend SDKs
