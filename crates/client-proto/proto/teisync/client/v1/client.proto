@@ -769,6 +769,10 @@ enum SyncStatus {
   SYNC_STATUS_CONNECTING = 3;
   // Live: changes flow both ways.
   SYNC_STATUS_LIVE = 4;
+  // This device was removed from its account: sync stays off for good and the data stays on the device. Tell the
+  // person, and when the app chooses erase it (close the client and delete its database files), then remove the
+  // account root key and the sign-in.
+  SYNC_STATUS_REVOKED = 5;
 }
 
 // One status update (the first item is the current status).

@@ -286,6 +286,7 @@ pub(crate) fn status(s: SyncStatus) -> pb::SyncStatus {
         SyncStatus::Offline => pb::SyncStatus::Offline,
         SyncStatus::Connecting => pb::SyncStatus::Connecting,
         SyncStatus::Live => pb::SyncStatus::Live,
+        SyncStatus::Revoked => pb::SyncStatus::Revoked,
     }
 }
 

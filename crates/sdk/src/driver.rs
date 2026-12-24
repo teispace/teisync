@@ -46,6 +46,8 @@ pub(crate) struct Driver {
     seen_ms: u64,
     /// How many times the task woke (for the tests that prove an idle client sleeps).
     wakes: Arc<AtomicU64>,
+    /// Stops the client's other background work (keys, files) for good, when the server says the device was removed.
+    on_revoked: Option<Box<dyn Fn() + Send>>,
 }
 
 async fn recv(link: &mut Option<Link>) -> Option<Vec<u8>> {
@@ -86,7 +88,15 @@ impl Driver {
             presence,
             seen_ms: 0,
             wakes: Arc::default(),
+            on_revoked: None,
         }
+    }
+
+    /// Runs `halt` when the server says this device was removed, before the status turns [`SyncStatus::Revoked`]:
+    /// it stops the client's other background work. Nothing is erased; the app decides ([`crate::Client::wipe`]).
+    pub(crate) fn on_revoked(mut self, halt: impl Fn() + Send + 'static) -> Self {
+        self.on_revoked = Some(Box::new(halt));
+        self
     }
 
     /// When the engine next needs a tick, as a timer deadline: its own deadline, capped by [`SAFETY_NET`] while
@@ -98,7 +108,8 @@ impl Driver {
             .engine
             .next_tick_ms()
             .map(|at| if wall < self.seen_ms { now } else { now + Duration::from_millis(at.saturating_sub(wall)) });
-        let net = (self.engine.status() != SyncStatus::Stopped).then(|| now + SAFETY_NET);
+        let on = !matches!(self.engine.status(), SyncStatus::Stopped | SyncStatus::Revoked);
+        let net = on.then(|| now + SAFETY_NET);
         match (due, net) {
             (Some(d), Some(n)) => Some(d.min(n)),
             (d, n) => d.or(n),
@@ -221,6 +232,14 @@ impl Driver {
                         }
                     }
                     Action::Watchers { space, channel, watchers } => self.presence.told(space, channel, watchers),
+                    // Erased before the status says so (the engine's `Status(Revoked)` comes after this action).
+                    // Before the status says so: nothing of the client syncs any more.
+                    Action::Revoked => {
+                        self.drop_link();
+                        if let Some(halt) = &self.on_revoked {
+                            halt();
+                        }
+                    }
                     // `ConnectAfter`: the engine's next deadline carries the reconnect (see `next_wake`).
                     _ => {}
                 }

@@ -636,8 +636,7 @@ impl Client {
         let http = open_http(config.server.as_deref(), &config.token, &rt, &store, &changes)?;
         let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
-        rt.spawn(d.run(rx, mailbox.clone()));
-        Ok(Self {
+        let client = Self {
             #[cfg(feature = "share")]
             live: share_live::LiveLinks::open(&store)?,
             store,
@@ -657,11 +656,37 @@ impl Client {
             keys,
             #[cfg(feature = "http")]
             http,
-        })
+        };
+        // A removed device stops its key and file tasks for good; its data stays until the app wipes it.
+        rt.spawn(d.on_revoked(client.halt()).run(rx, client.mailbox.clone()));
+        Ok(client)
     }
 
-    /// Starts syncing.
+    /// Turns the key and file tasks off for good (held weakly, so this keeps neither alive): this device was
+    /// removed from its account.
+    #[cfg_attr(not(any(feature = "files", feature = "private")), allow(clippy::unused_self))]
+    fn halt(&self) -> impl Fn() + Send + 'static {
+        #[cfg(feature = "files")]
+        let files = self.files.as_ref().map(Arc::downgrade);
+        #[cfg(feature = "private")]
+        let keys = self.keys.as_ref().map(Arc::downgrade);
+        move || {
+            #[cfg(feature = "files")]
+            if let Some(f) = files.as_ref().and_then(std::sync::Weak::upgrade) {
+                f.set_on(false);
+            }
+            #[cfg(feature = "private")]
+            if let Some(k) = keys.as_ref().and_then(std::sync::Weak::upgrade) {
+                k.set_on(false);
+            }
+        }
+    }
+
+    /// Starts syncing. Does nothing once this device was removed ([`SyncStatus::Revoked`]).
     pub fn start(&self) {
+        if *self.status.borrow() == SyncStatus::Revoked {
+            return;
+        }
         #[cfg(feature = "files")]
         if let Some(f) = &self.files {
             f.set_on(true);
@@ -1004,7 +1029,10 @@ impl Client {
         self.read(|s| s.window(id))
     }
 
-    /// The sync status, live.
+    /// The sync status, live. [`SyncStatus::Revoked`]: the server said this device was removed from its account. It
+    /// stopped for good and kept its data: tell the person, and erase it with [`Client::wipe`] when the app chooses
+    /// (then remove the account root key and the sign-in from the platform key store). Opened again, it is refused
+    /// again.
     pub fn status(&self) -> watch::Receiver<SyncStatus> {
         self.status.clone()
     }
