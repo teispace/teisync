@@ -32,6 +32,7 @@
 - [The sync inspector](guides/inspector.md)
 - [Backups and restore](guides/backups.md)
 - [Running in production](operations.md)
+- [Upgrading](upgrading.md)
 - [Kubernetes and scaling](kubernetes.md)
 - [Moving from Firebase, PowerSync or Supabase](guides/migrating.md)
 
