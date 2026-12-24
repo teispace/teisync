@@ -81,7 +81,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0036_blob_uploaders.sql"),
     include_str!("migrations/0037_account_feed.sql"),
     include_str!("migrations/0039_restore_marks.sql"),
-    include_str!("migrations/0040_change_months.sql"),
+    include_str!("migrations/0041_change_months.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.

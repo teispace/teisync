@@ -79,7 +79,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0040_blob_uploaders.sql"),
     include_str!("0041_account_feed.sql"),
     include_str!("0043_restore_marks.sql"),
-    include_str!("0044_change_months.sql"),
+    include_str!("0045_change_months.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;

@@ -84,7 +84,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0040_blob_uploaders.sql"),
     include_str!("migrations/0041_account_feed.sql"),
     include_str!("migrations/0043_restore_marks.sql"),
-    include_str!("migrations/0044_change_months.sql"),
+    include_str!("migrations/0045_change_months.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
