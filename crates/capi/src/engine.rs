@@ -56,6 +56,8 @@ pub(crate) struct Engine {
     remote: Arc<methods::Remote>,
     registry: Arc<Registry>,
     next: AtomicU64,
+    /// Set once a `METHOD_WIPE` starts: the engine refuses every later call and stream.
+    spent: Arc<AtomicBool>,
 }
 
 /// A transport for engines opened without a server URL: always offline.
@@ -124,7 +126,15 @@ impl Engine {
         };
         let client = opened.map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
         let device_id = client.read(|s| Ok(s.device_id())).map_err(|e| pb::Error::new(e.kind(), e.to_string()))?;
-        let engine = Self { rt, client, schema, remote, registry: Arc::default(), next: AtomicU64::new(1) };
+        let engine = Self {
+            rt,
+            client,
+            schema,
+            remote,
+            registry: Arc::default(),
+            next: AtomicU64::new(1),
+            spent: Arc::default(),
+        };
         Ok((engine, pb::OpenReply { device_id: device_id.as_bytes().to_vec() }))
     }
 
@@ -138,13 +148,18 @@ impl Engine {
     pub(crate) fn call(&self, id: u64, method: u32, req: Vec<u8>, done: &mut Option<Completer>) {
         let registry = self.registry.clone();
         let client = self.client.clone();
-        let (schema, remote) = (self.schema.clone(), self.remote.clone());
+        let (schema, remote, spent) = (self.schema.clone(), self.remote.clone(), self.spent.clone());
         let mut tasks = self.registry.lock();
         let Some(done) = done.take() else { return };
+        // A wipe that decodes spends the engine as it starts, whatever its outcome (on an error the client may
+        // already run on an empty in-memory database), and a second one can't run beside it.
+        let wiping = method == Method::Wipe as u32 && pb::WipeRequest::decode(req.as_slice()).is_ok();
         let handle = self.rt.spawn(async move {
+            let refused = if wiping { spent.swap(true, Ordering::AcqRel) } else { spent.load(Ordering::Acquire) };
             // Methods that wait on the network run on the runtime; the rest touch the database and run on the
             // blocking pool. Either way a panic is an INTERNAL error, not an unwind.
             let joined = match methods::remote(method) {
+                _ if refused => Ok(Err(wiped())),
                 Some(m) => Ok(AssertUnwindSafe(methods::call_remote(&client, &remote, m, &req))
                     .catch_unwind()
                     .await
@@ -169,6 +184,7 @@ impl Engine {
         let credit = Arc::new(Semaphore::new(0));
         let registry = self.registry.clone();
         let source = match Method::try_from(method as i32) {
+            _ if self.spent.load(Ordering::Acquire) => Err(wiped()),
             Ok(Method::Status) => pb::StatusRequest::decode(req)
                 .map(|_| Source::Status(self.client.status()))
                 .map_err(|e| invalid(format!("StatusRequest: {e}"))),
@@ -248,6 +264,11 @@ fn outcome(joined: Result<Result<Vec<u8>, Fail>, JoinError>) -> Option<Result<Ve
         Err(e) if e.is_cancelled() => None,
         Err(_) => Some(Err(panicked())),
     }
+}
+
+/// The error of every call and stream after a wipe.
+fn wiped() -> Fail {
+    invalid("this engine's device was wiped: close it, and open a new one for the next account")
 }
 
 /// The error of a method that panicked.

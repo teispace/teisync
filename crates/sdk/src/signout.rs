@@ -1,5 +1,5 @@
 //! Sign-out without losing unsynced edits: flush with a deadline, what is still pending, discarding it on request,
-//! and a full local wipe.
+//! and a local wipe, in full or keeping the local spaces.
 //!
 //! An app signs out like this: [`Client::flush`] for a few seconds; if anything is left, show "3 changes not
 //! synced" from [`Client::pending_summary`] and let the person sync (flush again), discard
@@ -81,7 +81,8 @@ impl Client {
     /// choose to discard.
     ///
     /// The client is spent afterwards (it runs on an empty in-memory database): drop every clone, remove the
-    /// account root key from the platform key store, and open a new client for the next account.
+    /// account root key from the platform key store, and open a new client for the next account. On an error the
+    /// client may be spent too: drop it, open the path again and wipe again.
     pub fn wipe(&self) -> Result<(), Error> {
         self.stop();
         self.store.lock().unwrap_or_else(PoisonError::into_inner).wipe()?;
@@ -91,6 +92,49 @@ impl Client {
         #[cfg(feature = "files")]
         if let Some(f) = &self.files {
             f.wipe().map_err(crate::StoreError::File)?;
+        }
+        Ok(())
+    }
+
+    /// Erases what this device holds for the account, as [`Client::wipe`] does, but keeps its local spaces
+    /// ([`Client::create_local_space`]: guest data, a copy kept with [`Client::copy_to_local`]) and the files their
+    /// records refer to. Erased: the synced spaces' records (`sync = false` collections in them too), the outbox
+    /// (nothing is uploaded first), "Couldn't sync", cursors, sealed keys and the keys in memory, the device id,
+    /// and every other staged upload and cached download. The database file stays, scrubbed and vacuumed, with a
+    /// new device id, so a client opened on it next (for another account, or signed out) finds the local spaces.
+    ///
+    /// The client is spent afterwards, as after [`Client::wipe`]: drop every clone, remove the account root key and
+    /// the sign-in from the platform key store, and open a new client on the same path. A client without a database
+    /// path keeps nothing. On an error (a file that couldn't be removed, another connection still reading the
+    /// database: [`ErrorKind::Retry`](crate::ErrorKind::Retry)) the keys in memory are dropped all the same and the
+    /// client may be spent too: drop it, open the path again and wipe again.
+    pub fn wipe_keeping_local(&self) -> Result<(), Error> {
+        self.stop();
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(feature = "files")]
+            let keep = match &self.files {
+                Some(_) => {
+                    let mut ids = std::collections::BTreeSet::new();
+                    for l in store.local_spaces()? {
+                        ids.extend(crate::files::blob_ids(&store, l.space)?);
+                        // Files an undo or restore in the space can put back.
+                        store.history_file_refs(l.space, &mut |b| ids.extend(crate::files::stored_ids_of(b)))?;
+                    }
+                    ids
+                }
+                None => std::collections::BTreeSet::new(),
+            };
+            let wiped = store.wipe_keeping_local();
+            // The keys go whatever happened to the files.
+            if let Some(r) = &self.ring {
+                r.forget();
+            }
+            wiped?;
+            #[cfg(feature = "files")]
+            if let Some(f) = &self.files {
+                f.wipe_except(&keep).map_err(crate::StoreError::File)?;
+            }
         }
         Ok(())
     }
