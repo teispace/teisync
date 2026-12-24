@@ -948,10 +948,13 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
       each add once and a delete it saw stays. `first_wins` claims go pending first and take the seq the new log
       gives their change, applied before or not. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
-      and changes nothing: it has no counter in it. Below the restored server's floor the space comes as a snapshot,
-      which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
-      other devices push again applies once more on top, and its own queued changes show on top of the snapshot
-      until the server takes them (an accepted one goes into the confirmed state, a `duplicate` is in it already);
+      and changes nothing: it has no counter in it. Changes held in quarantine came at the old log's seqs and are let
+      go of: the log read again brings each the restored server has at its new seq (opened at the old one, a change
+      would move the applied seq past what the read hasn't brought yet). Below the restored server's floor the space
+      comes as a snapshot, which replaces the confirmed state: the space then forgets which changes it applied
+      (`_ts_restored`), so what other devices push again applies once more on top, and its own queued changes show
+      on top of the snapshot until the server takes them (an accepted one goes into the confirmed state, a
+      `duplicate` is in it already);
     - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
       log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
       with other ops has those ops applied on top.
@@ -1022,12 +1025,14 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
       leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
       a refused key pull ends that.
-    - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
-      log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
-      current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of
-      the accounts they added). The server takes another account's certificate from an active member for an account
-      the log names. Relays go in batches of 100 entries; a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked
-      against its signer's card and identity changes as on the server now.
+    - What goes back after the entries: each device's certificate (posted once the read settles, not while it
+      reads, nor while events the device posted are still on their way to it: each post is an entry every device
+      reads through) and the certificates it verified of accounts the log names, the key of each epoch as wrapped to
+      its account, and from an admin's or the rotator's device the current epoch's key wrapped to every member (and,
+      from the device that posted the entries, the history keys of the accounts they added). The server takes another
+      account's certificate from an active member for an account the log names. Relays go in batches of 100 entries;
+      a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked against its signer's card and identity changes as
+      on the server now.
     - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, the
       history keys of an account added after the restore point when the device that posts its addition back may not
       wrap them, and the account box (outside the key log). An entry whose check needs a card or identity change the

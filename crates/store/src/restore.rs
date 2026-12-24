@@ -80,6 +80,10 @@ impl Store {
             for t in ["_ts_boot", "_ts_boot_seen"] {
                 tx.exec(&format!("DELETE FROM {t}"), [])?;
             }
+            // Changes held for a key or certificate are the old log's, at its seqs: opened later, one would move the
+            // applied seq of the log read again past changes it hasn't brought yet, which the device then never
+            // applies (#423). The log read again brings each the restored server has once more, at its seq there.
+            tx.exec("DELETE FROM _ts_quarantine", [])?;
             tx.exec(
                 "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
                  SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
