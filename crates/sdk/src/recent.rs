@@ -8,7 +8,7 @@
 //! and server spaces, and in a private space for the sealed changes of the months the records were made in, which
 //! this device opens and makes the records again from.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use prost::Message;
@@ -24,6 +24,9 @@ use crate::ephemeral::Http;
 
 /// The most records one fetch names (the server's limit).
 const BATCH: usize = 100;
+
+/// The most month buckets one fetch names (the server's limit).
+const MAX_BUCKETS: usize = 100;
 
 /// Starts the task that fetches due records after changes arrive. It ends with the client (its store goes).
 pub(crate) fn spawn(
@@ -157,10 +160,10 @@ async fn ask_server(http: &Http, space: SpaceId, ask: &pb::Fetch) -> Result<pb::
     pb::SnapshotPage::decode(bytes).map_err(|_| bad("no SnapshotPage"))
 }
 
-/// [`fetch`] in a private space: asks for the sealed changes of the months `keys` were made in (their UUIDv7 ids;
-/// a record without one is never evicted there), page by page, opens them as the log's changes open, and has the
-/// store make the records again from them ([`Store::fetched_changes`]). A change that doesn't open is left out, as
-/// the log leaves it out until it opens.
+/// [`fetch`] in a private space: asks for the sealed changes of the months `keys` were made in (their UUIDv7 ids; a
+/// record without one is never evicted there), blinded under each epoch this device holds, page by page, opens them as
+/// the log's changes open, and has the store make the records again from them ([`Store::fetched_changes`]). A change
+/// that doesn't open is left out, as the log leaves it out until it opens.
 async fn fetch_sealed(
     http: &Http,
     ring: &StoreKeyring,
@@ -170,28 +173,43 @@ async fn fetch_sealed(
     opened: bool,
 ) -> Result<ChangeTags, Error> {
     let months: BTreeSet<u32> = keys.iter().filter_map(|(_, id)| id.created_month()).collect();
-    if months.is_empty() {
+    // A month is blinded anew in each epoch (design §7.2): its changes sit under one bucket per epoch they were sealed
+    // in, so ask for its bucket under every epoch this device holds a key of.
+    let last = ring.current(space).map_or(0, |k| k.epoch);
+    let buckets: Vec<[u8; 16]> = (0..=last)
+        .filter_map(|e| ring.epoch(space, e))
+        .flat_map(|k| months.iter().map(move |m| k.blind_month(*m)).collect::<Vec<_>>())
+        .collect();
+    if buckets.is_empty() {
         return Ok(ChangeTags::default());
     }
-    let (mut as_of, mut after, mut sealed) = (None, 0u64, Vec::new());
-    loop {
-        let ask = pb::Fetch {
-            scope: Some(pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }),
-            months: months.iter().copied().collect(),
-            page_token: if after == 0 { Vec::new() } else { after.to_be_bytes().to_vec() },
-            ..pb::Fetch::default()
-        };
-        let page = ask_server(http, space, &ask).await?;
-        as_of.get_or_insert(page.snapshot_seq);
-        for c in page.changes {
-            let env = c.change.map(Envelope::try_from).ok_or_else(|| bad("an empty change"))?;
-            sealed.push((Seq(c.seq), env.map_err(|_| bad("a damaged change"))?));
-        }
-        let next = <[u8; 8]>::try_from(page.next_page_token.as_slice()).map(u64::from_be_bytes);
-        match next {
-            Ok(n) if page.has_more && n > after => after = n,
-            _ if page.has_more => return Err(bad("a page token that doesn't move on")),
-            _ => break,
+    let (mut as_of, mut sealed) = (u64::MAX, BTreeMap::new());
+    for group in buckets.chunks(MAX_BUCKETS) {
+        let mut after = 0u64;
+        let mut first = true;
+        loop {
+            let ask = pb::Fetch {
+                scope: Some(pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }),
+                month_buckets: group.iter().map(|b| b.to_vec()).collect(),
+                page_token: if after == 0 { Vec::new() } else { after.to_be_bytes().to_vec() },
+                ..pb::Fetch::default()
+            };
+            let page = ask_server(http, space, &ask).await?;
+            // Every group's answer holds the changes up to its own head: together, up to the lowest.
+            if first {
+                as_of = as_of.min(page.snapshot_seq);
+                first = false;
+            }
+            for c in page.changes {
+                let env = c.change.map(Envelope::try_from).ok_or_else(|| bad("an empty change"))?;
+                sealed.insert(Seq(c.seq), env.map_err(|_| bad("a damaged change"))?);
+            }
+            let next = <[u8; 8]>::try_from(page.next_page_token.as_slice()).map(u64::from_be_bytes);
+            match next {
+                Ok(n) if page.has_more && n > after => after = n,
+                _ if page.has_more => return Err(bad("a page token that doesn't move on")),
+                _ => break,
+            }
         }
     }
     let Some(s) = store.upgrade() else { return Ok(ChangeTags::default()) };
@@ -210,5 +228,5 @@ async fn fetch_sealed(
         );
     }
     restored_meanwhile(&s, epoch.as_deref())?;
-    Ok(s.fetched_changes(space, Seq(as_of.unwrap_or_default()), &changes, keys, opened)?)
+    Ok(s.fetched_changes(space, Seq(as_of), &changes, keys, opened)?)
 }

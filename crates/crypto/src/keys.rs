@@ -517,11 +517,32 @@ impl EpochKey {
         msg.extend_from_slice(key);
         hmac16(&self.subkey("blind"), &msg)
     }
+
+    /// The bucket of a calendar month (months since January 1970) for a sealed header's months index (load by
+    /// recency, design §6.3, §7.2): HMAC(blind subkey, "teisync/v1/month" ‖ month (4, BE)), 16 bytes. Stable within an
+    /// epoch, so the server groups a month's changes without learning which month a bucket is; a member asks for a
+    /// month's buckets under every epoch it holds.
+    pub fn blind_month(&self, month: u32) -> [u8; 16] {
+        let mut msg = Vec::with_capacity(20);
+        msg.extend_from_slice(b"teisync/v1/month");
+        msg.extend_from_slice(&month.to_be_bytes());
+        hmac16(&self.subkey("blind"), &msg)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn month_buckets_are_keyed_per_epoch() {
+        let space = SpaceId::new_v7(1);
+        let (a, b) = (EpochKey::generate(space, 1).unwrap(), EpochKey::generate(space, 2).unwrap());
+        assert_eq!(a.blind_month(654), a.blind_month(654));
+        assert_ne!(a.blind_month(654), a.blind_month(655));
+        assert_ne!(a.blind_month(654), b.blind_month(654), "a new epoch blinds anew");
+        assert_ne!(a.blind_month(654), a.blind_kv(654, b""), "its own purpose");
+    }
 
     #[test]
     fn root_derivation_is_stable_and_certs_verify() {

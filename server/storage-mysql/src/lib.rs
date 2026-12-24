@@ -82,7 +82,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_account_feed.sql"),
     include_str!("migrations/0039_restore_marks.sql"),
     include_str!("migrations/0040_mutation_switches.sql"),
-    include_str!("migrations/0041_change_months.sql"),
+    include_str!("migrations/0042_change_months.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1164,7 +1164,7 @@ impl SyncStore for MyStore {
         &self,
         t: TenantId,
         s: SpaceId,
-        months: &[u32],
+        months: &[[u8; 16]],
         after: Seq,
         limit: Limit,
     ) -> Result<ChangePage, StoreError> {
@@ -1182,7 +1182,7 @@ impl SyncStore for MyStore {
             vec!["?"; months.len()].join(",")
         );
         let mut p = vec![b(t.as_bytes()), b(s.as_bytes()), b(t.as_bytes()), b(s.as_bytes()), u(after.0)];
-        p.extend(months.iter().map(|m| int(*m)));
+        p.extend(months.iter().map(|m| b(m)));
         p.push(u(u64::from(limit.rows.max(1)) + 1));
         let rows: Vec<Row> = tx.exec(sql, p).await.my()?;
         tx.commit().await.my()?;
@@ -5198,7 +5198,7 @@ impl MyWrite {
                             u(ch.body.len() as u64),
                         ]);
                     }
-                    month_rows.extend(ch.months.iter().map(|m| [tb.clone(), sb.clone(), int(*m), u(seq.0)]));
+                    month_rows.extend(ch.months.iter().map(|m| [tb.clone(), sb.clone(), b(m), u(seq.0)]));
                     Value::NULL
                 }
                 (BatchEntry::Reject(r), _) => Value::from(r.code.as_str()),

@@ -133,8 +133,9 @@ pub struct CollectionPrivacy {
     /// The field that says whose data a record is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
-    /// What a private space shows the server of its records as a whole: `created_month` when it loads by recency
-    /// (design §6.3, §7.2), the month each record a sealed change touches was made in.
+    /// What a private space shows the server of its records as a whole: `blinded_created_month` when it loads by
+    /// recency (design §6.3, §7.2), a keyed hash per epoch of the month each record a sealed change touches was made
+    /// in: which changes share a month, not which month.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exposed: Option<&'static str>,
     /// Its fields, by tag.
@@ -184,7 +185,7 @@ impl CollectionPrivacy {
             private: c.privacy == Privacy::Private,
             visibility: readers(c, &c.visibility),
             subject: c.subject.and_then(|t| c.field_by_tag(t)).map(|f| f.name.clone()),
-            exposed: (c.sync && c.load.recent().is_some()).then_some("created_month"),
+            exposed: (c.sync && c.load.recent().is_some()).then_some("blinded_created_month"),
             fields: fields
                 .into_iter()
                 .map(|f| FieldPrivacy {
@@ -407,7 +408,7 @@ mod tests {
         )
         .unwrap();
         let got = serde_json::to_value(s.privacy_manifest()).unwrap();
-        assert_eq!(got["collections"][0]["exposed"], "created_month");
+        assert_eq!(got["collections"][0]["exposed"], "blinded_created_month");
         assert!(got["collections"][1].get("exposed").is_none());
     }
 

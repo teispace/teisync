@@ -171,7 +171,8 @@ pub trait SyncStore: Send + Sync + 'static {
         async { Ok(AccountFeed::default()) }
     }
 
-    /// Active memberships whose expiry is at or before `now_ms`, across tenants, soonest first: the server removes them.
+    /// Active memberships whose expiry is at or before `now_ms`, across tenants, soonest first: the server removes
+    /// them.
     fn expired_members(
         &self,
         now_ms: i64,
@@ -421,14 +422,14 @@ pub trait SyncStore: Send + Sync + 'static {
         account: Option<AccountId>,
     ) -> impl Future<Output = Result<Option<AccountId>, StoreError>> + Send;
 
-    /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices,
-    /// card, recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published under `window_key`.
-    /// Its devices' bindings to spaces name the nil account from then on (records it wrote name no author), and stay,
-    /// so no other account can take its device ids.
-    /// Files it committed that spaces still hold no longer name it, and files it uploaded that no space holds yet stay
-    /// bound, to the nil account ([`Self::blob_claim`]), so nobody takes their bytes before they are collected. Its spaces and memberships are the caller's to delete or end first; `existed` says the
-    /// caller found some. Returns whether the account existed (`existed`, or any row here), and only then writes
-    /// `events` (about no space, seq 0).
+    /// Erases what the server keeps about an account itself, in one transaction: its pinned identity, devices, card,
+    /// recovery envelopes, sessions, API keys, support requests, device links, file quota and the windows published
+    /// under `window_key`. Its devices' bindings to spaces name the nil account from then on (records it wrote name no
+    /// author), and stay, so no other account can take its device ids. Files it committed that spaces still hold no
+    /// longer name it, and files it uploaded that no space holds yet stay bound, to the nil account
+    /// ([`Self::blob_claim`]), so nobody takes their bytes before they are collected. Its spaces and memberships are
+    /// the caller's to delete or end first; `existed` says the caller found some. Returns whether the account existed
+    /// (`existed`, or any row here), and only then writes `events` (about no space, seq 0).
     fn account_erase(
         &self,
         tenant: TenantId,
@@ -638,9 +639,9 @@ pub trait SyncStore: Send + Sync + 'static {
         now_ms: i64,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
-    /// The notify worker's backlog across tenants: how many notifications wait, when the oldest was queued and when
-    /// the earliest is due, how many scheduled notifications are armed and when the earliest is due. For the metrics, every few seconds:
-    /// both tables are small next to the change logs, and the earliest due time comes from an index.
+    /// The notify worker's backlog across tenants: how many notifications wait, when the oldest was queued and when the
+    /// earliest is due, how many scheduled notifications are armed and when the earliest is due. For the metrics, every
+    /// few seconds: both tables are small next to the change logs, and the earliest due time comes from an index.
     fn notify_stats(&self) -> impl Future<Output = Result<NotifyStats, StoreError>> + Send;
 
     /// The accounts the devices that wrote in a space write for (design §14.1, G1), in device id order after
@@ -1172,7 +1173,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<SpaceInfo>, StoreError>> + Send;
 
-    /// A page of a space's own members (not the ones it inherits) in account id order, after `after` (`None`: from the start).
+    /// A page of a space's own members (not the ones it inherits) in account id order, after `after` (`None`: from the
+    /// start).
     fn members_page(
         &self,
         tenant: TenantId,
@@ -1208,8 +1210,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<AuditRecord>, StoreError>> + Send;
 
-    /// Every member of a space, by account id: its own rows, and its parent's active members (an account's own active row
-    /// wins).
+    /// Every member of a space, by account id: its own rows, and its parent's active members (an account's own active
+    /// row wins).
     fn members(&self, tenant: TenantId, space: SpaceId)
     -> impl Future<Output = Result<Vec<Member>, StoreError>> + Send;
 
@@ -1392,7 +1394,7 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<SeriesChunkRow>, StoreError>> + Send;
 
-    /// One page of the changes indexed under any of `months` (a sealed change's months index, design §6.3, §7.2), in
+    /// One page of the changes indexed under any of `months` (a sealed change's blinded months, design §6.3, §7.2), in
     /// seq order after `after`, within `limit`; a change under several of them comes once, and one that left the log
     /// is skipped. `head` is the space's head read first, so every indexed change up to it is in this page or a
     /// later one. [`StoreError::SpaceNotFound`] when absent.
@@ -1400,7 +1402,7 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         tenant: TenantId,
         space: SpaceId,
-        months: &[u32],
+        months: &[[u8; 16]],
         after: Seq,
         limit: Limit,
     ) -> impl Future<Output = Result<ChangePage, StoreError>> + Send;

@@ -574,51 +574,59 @@ pub async fn series_index_and_delete<S: SyncStore>(store: &S) {
     assert_eq!(w.series_deleted(&[track]).await.unwrap(), []);
 }
 
-/// Load by recency in private spaces (design §6.3, §7.2): sealed changes are indexed under each month of their
-/// months index; a read by months pages in seq order, names a change once, and skips one that left the log.
+/// Load by recency in private spaces (design §6.3, §7.2): sealed changes are indexed under each blinded month of
+/// their months index (16 bytes); a read by buckets pages in seq order, names a change once, and skips one that left
+/// the log.
 pub async fn month_changes_by_month<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
     let d = DeviceId::new_random();
-    let at = |n: u64, months: &[u32]| NewChange { months: months.to_vec(), ..change(d, n, vec![n as u8; 4]) };
+    let at = |n: u64, months: &[u8]| NewChange {
+        months: months.iter().map(|m| [*m; 16]).collect(),
+        ..change(d, n, vec![n as u8; 4])
+    };
     let ride = SeriesKey { coll: CollectionId(2), parent: RecordId::from_bytes([1; 16]) };
     // seq 1: March; 2: March and May; 3: none; 4: May; 5: a ride's chunk, of July.
     let first =
         [at(1, &[3]), at(2, &[3, 5]), at(3, &[]), at(4, &[5]), NewChange { series: Some((ride, 1)), ..at(5, &[7]) }];
     commit(store, t, s, accepts(&first)).await.unwrap();
     let seqs = |p: &ChangePage| p.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>();
-    let read = |months: &'static [u32], after: u64, rows: u32| {
+    let read = |months: &'static [[u8; 16]], after: u64, rows: u32| {
         store.month_changes(t, s, months, Seq(after), Limit::rows(rows))
     };
-    let p = read(&[3], 0, 10).await.unwrap();
+    let p = read(&[[3; 16]], 0, 10).await.unwrap();
     assert_eq!((seqs(&p), p.has_more, p.head), (vec![1, 2], false, Seq(5)));
     assert_eq!(p.changes[1].body, vec![2; 4]);
-    assert_eq!(seqs(&read(&[3, 5], 0, 10).await.unwrap()), vec![1, 2, 4], "a change under two months comes once");
-    let p = read(&[3, 5], 0, 1).await.unwrap();
+    assert_eq!(
+        seqs(&read(&[[3; 16], [5; 16]], 0, 10).await.unwrap()),
+        vec![1, 2, 4],
+        "a change under two months comes once"
+    );
+    let p = read(&[[3; 16], [5; 16]], 0, 1).await.unwrap();
     assert_eq!((seqs(&p), p.has_more), (vec![1], true));
-    let p = read(&[3, 5], 1, 1).await.unwrap();
+    let p = read(&[[3; 16], [5; 16]], 1, 1).await.unwrap();
     assert_eq!((seqs(&p), p.has_more), (vec![2], true));
-    let p = read(&[3, 5], 2, 1).await.unwrap();
+    let p = read(&[[3; 16], [5; 16]], 2, 1).await.unwrap();
     assert_eq!((seqs(&p), p.has_more), (vec![4], false));
-    assert_eq!(seqs(&read(&[1, 9], 0, 10).await.unwrap()), Vec::<u64>::new());
+    assert_eq!(seqs(&read(&[[1; 16], [9; 16]], 0, 10).await.unwrap()), Vec::<u64>::new());
     assert_eq!(seqs(&read(&[], 0, 10).await.unwrap()), Vec::<u64>::new());
     // By bytes: at least one change, and no more once past the limit.
-    let p = store.month_changes(t, s, &[3, 5], Seq::ZERO, Limit { rows: 10, bytes: 5 }).await.unwrap();
+    let p = store.month_changes(t, s, &[[3; 16], [5; 16]], Seq::ZERO, Limit { rows: 10, bytes: 5 }).await.unwrap();
     assert_eq!((seqs(&p), p.has_more), (vec![1], true));
     assert!(matches!(
-        store.month_changes(TenantId::new_random(), s, &[3], Seq::ZERO, Limit::rows(10)).await,
+        store.month_changes(TenantId::new_random(), s, &[[3; 16]], Seq::ZERO, Limit::rows(10)).await,
         Err(StoreError::SpaceNotFound)
     ));
     // A deleted series' chunk leaves the log, and its month with it.
-    assert_eq!(seqs(&read(&[7], 0, 10).await.unwrap()), vec![5]);
+    assert_eq!(seqs(&read(&[[7; 16]], 0, 10).await.unwrap()), vec![5]);
     commit(store, t, s, CommitBatch { series_deleted: vec![ride], ..accepts(&[at(6, &[])]) }).await.unwrap();
-    assert_eq!(seqs(&read(&[7], 0, 10).await.unwrap()), Vec::<u64>::new());
+    assert_eq!(seqs(&read(&[[7; 16]], 0, 10).await.unwrap()), Vec::<u64>::new());
     // Deleting the space drops its index.
     store.space_delete(t, s, vec![]).await.unwrap();
     store
         .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Private, vec![]) })
         .await
         .unwrap();
-    assert_eq!(seqs(&read(&[3, 5], 0, 10).await.unwrap()), Vec::<u64>::new());
+    assert_eq!(seqs(&read(&[[3; 16], [5; 16]], 0, 10).await.unwrap()), Vec::<u64>::new());
 }
 
 /// The seqs of the changes `s` keeps, from its floor.

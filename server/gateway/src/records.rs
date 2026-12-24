@@ -170,15 +170,15 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// Fetches records by id, with their merge state.
 ///
-/// `POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a
-/// protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the
-/// server doesn't have or won't show the caller, `snapshot_seq` the space's head before they were read, and in
-/// `kv_changes` the changes holding the chunks of the series they own. A device takes back with it what it let go
-/// of for its age (load by recency). Refused as a records read is: sync-rule spaces, private spaces. In a private
-/// space it takes `months` instead (at most 100, months since January 1970) and answers with one page of the sealed
-/// changes whose months index names one of them, in `changes` in log order, after the seq in `page_token` (8 bytes,
-/// big-endian; empty: from the start), at most `limit` (500), with `has_more`, `next_page_token` and `snapshot_seq`
-/// (the head read first). Only a member who may read the space.
+/// `POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a protobuf
+/// `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the server doesn't
+/// have or won't show the caller, `snapshot_seq` the space's head before they were read, and in `kv_changes` the
+/// changes holding the chunks of the series they own. A device takes back with it what it let go of for its age (load
+/// by recency). Refused as a records read is: sync-rule spaces, private spaces. In a private space it takes
+/// `month_buckets` instead (at most 100, each 16 bytes: a month blinded with an epoch's key, as in a sealed header's
+/// months index) and answers with one page of the sealed changes whose months index names one of them, in `changes` in
+/// log order, after the seq in `page_token` (8 bytes, big-endian; empty: from the start), at most `limit` (500), with
+/// `has_more`, `next_page_token` and `snapshot_seq` (the head read first). Only a member who may read the space.
 #[utoipa::path(
     post,
     path = "/v1/spaces/{space}/fetch",
@@ -188,10 +188,10 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
     request_body(content = Vec<u8>, content_type = "application/x-protobuf", description = "A `teisync.sync.v1.Fetch`"),
     responses(
         (status = 200, description = "A `teisync.sync.v1.SnapshotPage`", content_type = "application/x-protobuf", body = Vec<u8>),
-        (status = 400, description = "Not a `Fetch`, more than 100 records or months, records and months together, a bad page token, or months of a space that isn't private", body = crate::openapi::Error),
+        (status = 400, description = "Not a `Fetch`, more than 100 records or month buckets, both together, a bucket that isn't 16 bytes, a bad page token, or buckets of a space that isn't private", body = crate::openapi::Error),
         (status = 403, description = "Not allowed to read the space, or it syncs by rules", body = crate::openapi::Error),
         (status = 404, description = "No such space, or the server has no schema", body = crate::openapi::Error),
-        (status = 409, description = "Records of a private space: they are sealed (ask for months)", body = crate::openapi::Error),
+        (status = 409, description = "Records of a private space: they are sealed (ask for month buckets)", body = crate::openapi::Error),
         (status = 500, description = "A stored record is damaged", body = crate::openapi::Error),
     ),
     security(("device" = [])),
@@ -211,7 +211,7 @@ async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
     let Ok(asked) = pb::Fetch::decode(body) else { return fail(StatusCode::BAD_REQUEST, "not a Fetch") };
-    if !asked.months.is_empty() {
+    if !asked.month_buckets.is_empty() {
         return fetch_months(&gw, &p, space, &asked).await;
     }
     let mut keys = Vec::with_capacity(asked.records.len());
@@ -245,8 +245,9 @@ async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
     ([(axum::http::header::CONTENT_TYPE, "application/x-protobuf")], page.encode_to_vec()).into_response()
 }
 
-/// `POST /v1/spaces/{space}/fetch` with `months` (a private space, load by recency): one page of the sealed changes
-/// indexed under them, in `changes`, after the seq in `page_token` (8 bytes, big-endian; empty: from the start).
+/// `POST /v1/spaces/{space}/fetch` with `month_buckets` (a private space, load by recency): one page of the sealed
+/// changes indexed under those blinded months, in `changes`, after the seq in `page_token` (8 bytes, big-endian;
+/// empty: from the start).
 async fn fetch_months<S: SyncStore, A: Authenticator, B: Bus>(
     gw: &Gateway<S, A, B>,
     p: &teisync_auth::Principal,
@@ -256,7 +257,14 @@ async fn fetch_months<S: SyncStore, A: Authenticator, B: Bus>(
     use prost::Message;
     use teisync_proto::pb;
     if !asked.records.is_empty() {
-        return fail(StatusCode::BAD_REQUEST, "a fetch names records or months, not both");
+        return fail(StatusCode::BAD_REQUEST, "a fetch names records or month buckets, not both");
+    }
+    let mut months = Vec::with_capacity(asked.month_buckets.len());
+    for m in &asked.month_buckets {
+        let Ok(m) = <[u8; 16]>::try_from(m.as_slice()) else {
+            return fail(StatusCode::BAD_REQUEST, "a month bucket is 16 bytes");
+        };
+        months.push(m);
     }
     let after = match asked.page_token.as_slice() {
         [] => 0,
@@ -265,7 +273,7 @@ async fn fetch_months<S: SyncStore, A: Authenticator, B: Bus>(
             Err(_) => return fail(StatusCode::BAD_REQUEST, "bad page token"),
         },
     };
-    let got = match gw.server.fetch_months(p.tenant, space, p.account, &asked.months, Seq(after), asked.limit).await {
+    let got = match gw.server.fetch_months(p.tenant, space, p.account, &months, Seq(after), asked.limit).await {
         Ok(got) => got,
         Err(e) => return read_refusal(&e),
     };

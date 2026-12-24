@@ -80,7 +80,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0041_account_feed.sql"),
     include_str!("0043_restore_marks.sql"),
     include_str!("0044_mutation_switches.sql"),
-    include_str!("0045_change_months.sql"),
+    include_str!("0046_change_months.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -774,7 +774,7 @@ impl SyncStore for SqliteStore {
         &self,
         t: TenantId,
         s: SpaceId,
-        months: &[u32],
+        months: &[[u8; 16]],
         after: Seq,
         limit: Limit,
     ) -> Result<ChangePage, StoreError> {
@@ -800,7 +800,7 @@ impl SyncStore for SqliteStore {
                 Box::new(after.0 as i64),
                 Box::new(rows),
             ];
-            args.extend(months.iter().map(|m| Box::new(*m) as Box<dyn rusqlite::ToSql>));
+            args.extend(months.iter().map(|m| Box::new(m.to_vec()) as Box<dyn rusqlite::ToSql>));
             let mut rows = stmt.query(rusqlite::params_from_iter(args.iter())).db()?;
             let (mut changes, mut bytes, mut has_more) = (Vec::new(), 0usize, false);
             while let Some(r) = rows.next().db()? {
@@ -4820,7 +4820,7 @@ fn commit_batch(
                          VALUES (?1, ?2, ?3, ?4)",
                     )
                     .db()?
-                    .execute(params![tb, sb, month, seq.0 as i64])
+                    .execute(params![tb, sb, month.as_slice(), seq.0 as i64])
                     .db()?;
                 }
                 None

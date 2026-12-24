@@ -85,7 +85,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0041_account_feed.sql"),
     include_str!("migrations/0043_restore_marks.sql"),
     include_str!("migrations/0044_mutation_switches.sql"),
-    include_str!("migrations/0045_change_months.sql"),
+    include_str!("migrations/0046_change_months.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -1122,7 +1122,7 @@ impl SyncStore for PgStore {
         &self,
         t: TenantId,
         s: SpaceId,
-        months: &[u32],
+        months: &[[u8; 16]],
         after: Seq,
         limit: Limit,
     ) -> Result<ChangePage, StoreError> {
@@ -1135,12 +1135,12 @@ impl SyncStore for PgStore {
             .await
             .pg()?;
         let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
-        let months: Vec<i64> = months.iter().map(|m| i64::from(*m)).collect();
+        let months: Vec<&[u8]> = months.iter().map(<[u8; 16]>::as_slice).collect();
         let stmt = tx
             .prepare_cached(
                 "SELECT c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body FROM changes c
                  WHERE c.tenant_id = $1 AND c.space_id = $2 AND c.seq IN (SELECT m.change_seq FROM change_months m
-                 WHERE m.tenant_id = $1 AND m.space_id = $2 AND m.change_seq > $3 AND m.month = ANY($4::bigint[]))
+                 WHERE m.tenant_id = $1 AND m.space_id = $2 AND m.change_seq > $3 AND m.month = ANY($4::bytea[]))
                  ORDER BY c.seq LIMIT $5",
             )
             .await
@@ -5213,7 +5213,7 @@ impl PgWrite {
         let (mut col_seq, mut col_device, mut col_device_seq, mut col_hlc, mut col_body, mut col_change) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut indexed = Vec::new();
-        let mut month_rows: Vec<(i64, i64)> = Vec::new();
+        let mut month_rows: Vec<(&[u8], i64)> = Vec::new();
         for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
             match (e, seq) {
                 (BatchEntry::Accept(ch), Some(seq)) => {
@@ -5228,7 +5228,7 @@ impl PgWrite {
                     if let Some((key, first)) = ch.series {
                         indexed.push((key, first, *seq, ch.body.len()));
                     }
-                    month_rows.extend(ch.months.iter().map(|m| (i64::from(*m), seq.0 as i64)));
+                    month_rows.extend(ch.months.iter().map(|m| (m.as_slice(), seq.0 as i64)));
                 }
                 (BatchEntry::Reject(r), _) => rejected.push(Some(r.code.as_str())),
                 (BatchEntry::Accept(_), None) => {
@@ -5415,16 +5415,16 @@ async fn write_kv<C: GenericClient>(c: &C, t: TenantId, s: SpaceId, kv: &KvPlan)
 }
 
 /// Indexes sealed changes by the months of their months index: `(month, change seq)`.
-async fn index_months(c: &Object, t: TenantId, s: SpaceId, rows: &[(i64, i64)]) -> Result<(), StoreError> {
+async fn index_months(c: &Object, t: TenantId, s: SpaceId, rows: &[(&[u8], i64)]) -> Result<(), StoreError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let months: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let months: Vec<&[u8]> = rows.iter().map(|r| r.0).collect();
     let changes: Vec<i64> = rows.iter().map(|r| r.1).collect();
     let stmt = c
         .prepare_cached(
             "INSERT INTO change_months (tenant_id, space_id, month, change_seq)
-             SELECT $1, $2, * FROM UNNEST($3::bigint[], $4::bigint[]) ON CONFLICT DO NOTHING",
+             SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[]) ON CONFLICT DO NOTHING",
         )
         .await
         .pg()?;

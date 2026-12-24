@@ -4152,6 +4152,7 @@ dependencies = [
  "postcard",
  "prost",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

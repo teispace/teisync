@@ -33,7 +33,7 @@ const SCAN_PAGES: usize = 10;
 /// The most records one fetch by id names ([`Server::fetch_records`]).
 pub const MAX_FETCH: usize = 100;
 
-/// The most months one fetch of a private space's changes names ([`Server::fetch_months`]).
+/// The most month buckets one fetch of a private space's changes names ([`Server::fetch_months`]).
 pub const MAX_FETCH_MONTHS: usize = 100;
 
 /// The most changes one page of [`Server::fetch_months`] holds, and its size when the caller doesn't say.
@@ -301,8 +301,9 @@ impl<S: SyncStore> Server<S> {
         Ok(out)
     }
 
-    /// One page of a private space's sealed changes indexed under any of `months` (design §6.3, load by recency): a
-    /// member's device takes back an old record by replaying the changes of the month it was made in. After seq
+    /// One page of a private space's sealed changes indexed under any of the blinded `months` (design §6.3, §7.2,
+    /// load by recency): a member's device takes back an old record by replaying the changes of the month it was
+    /// made in. After seq
     /// `after`, at most `limit` (0: [`MAX_MONTH_PAGE`]) and a few MiB. Only an account that may read the space
     /// ([`Access::can_read`](crate::Access::can_read)); refused for a space that isn't private (its records are
     /// fetched by id, [`Server::fetch_records`]) and for more than [`MAX_FETCH_MONTHS`] months.
@@ -311,12 +312,12 @@ impl<S: SyncStore> Server<S> {
         tenant: TenantId,
         space: SpaceId,
         account: AccountId,
-        months: &[u32],
+        months: &[[u8; 16]],
         after: Seq,
         limit: u32,
     ) -> Result<FetchedMonths, CoreError> {
         if months.len() > MAX_FETCH_MONTHS {
-            return Err(refused(ErrorKind::TooLarge, "a fetch names at most 100 months"));
+            return Err(refused(ErrorKind::TooLarge, "a fetch names at most 100 month buckets"));
         }
         let info =
             self.store.space(tenant, space).await?.ok_or_else(|| refused(ErrorKind::NotFound, "no such space"))?;

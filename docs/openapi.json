@@ -4029,7 +4029,7 @@
           "spaces"
         ],
         "summary": "Fetches records by id, with their merge state.",
-        "description": "`POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a\nprotobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the\nserver doesn't have or won't show the caller, `snapshot_seq` the space's head before they were read, and in\n`kv_changes` the changes holding the chunks of the series they own. A device takes back with it what it let go\nof for its age (load by recency). Refused as a records read is: sync-rule spaces, private spaces. In a private\nspace it takes `months` instead (at most 100, months since January 1970) and answers with one page of the sealed\nchanges whose months index names one of them, in `changes` in log order, after the seq in `page_token` (8 bytes,\nbig-endian; empty: from the start), at most `limit` (500), with `has_more`, `next_page_token` and `snapshot_seq`\n(the head read first). Only a member who may read the space.",
+        "description": "`POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a\nprotobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the\nserver doesn't have or won't show the caller, `snapshot_seq` the space's head before they were read, and in\n`kv_changes` the changes holding the chunks of the series they own. A device takes back with it what it let go\nof for its age (load by recency). Refused as a records read is: sync-rule spaces, private spaces. In a private\nspace it takes `month_buckets` instead (at most 100, each 16 bytes: a month blinded with an epoch's key, as in a\nsealed header's months index) and answers with one page of the sealed changes whose months index names one of them, in `changes` in log order, after the seq in `page_token` (8 bytes,\nbig-endian; empty: from the start), at most `limit` (500), with `has_more`, `next_page_token` and `snapshot_seq`\n(the head read first). Only a member who may read the space.",
         "operationId": "fetchRecords",
         "parameters": [
           {
@@ -4075,7 +4075,7 @@
             }
           },
           "400": {
-            "description": "Not a `Fetch`, more than 100 records or months, records and months together, a bad page token, or months of a space that isn't private",
+            "description": "Not a `Fetch`, more than 100 records or month buckets, both together, a bucket that isn't 16 bytes, a bad page token, or buckets of a space that isn't private",
             "content": {
               "application/json": {
                 "schema": {
@@ -4108,7 +4108,7 @@
             }
           },
           "409": {
-            "description": "Records of a private space: they are sealed (ask for months)",
+            "description": "Records of a private space: they are sealed (ask for month buckets)",
             "content": {
               "application/json": {
                 "schema": {

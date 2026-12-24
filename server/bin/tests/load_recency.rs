@@ -158,9 +158,11 @@ async fn old_rides_leave_the_device_and_come_back_when_opened() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story: share, evict, open, then the endpoint and what the server stores
 async fn old_rides_of_a_private_space_come_back_from_their_month() {
     use teisync::keys::{AccountKeys, ROLE_WRITER};
-    let server = common::start(SCHEMA).await;
+    // On its own SQLite file: the test reads what the server stores.
+    let server = common::start_with(SCHEMA, &common::Options { sqlite: true, ..common::Options::default() }).await;
     let addr = server.addr.clone();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let (ana, bo) = (common::subject("ana"), common::subject("bo"));
@@ -236,25 +238,43 @@ async fn old_rides_of_a_private_space_come_back_from_their_month() {
             (r.status().as_u16(), r.bytes().await.unwrap())
         }
     };
-    let months = |months: Vec<u32>, limit: u32, page_token: Vec<u8>| {
-        pb::Fetch { months, limit, page_token, ..pb::Fetch::default() }.encode_to_vec()
+    let ask = |month_buckets: Vec<Vec<u8>>, limit: u32, page_token: Vec<u8>| {
+        pb::Fetch { month_buckets, limit, page_token, ..pb::Fetch::default() }.encode_to_vec()
     };
+    // The server holds each change under opaque 16-byte buckets, never the month: here, one bucket for this month's
+    // changes (all sealed in the space's first epoch).
+    let db = rusqlite::Connection::open(server.dir.join("data.db")).unwrap();
+    let mut st = db.prepare("SELECT DISTINCT month, typeof(month) FROM change_months WHERE space_id = ?1").unwrap();
+    let stored: Vec<(Vec<u8>, String)> = st
+        .query_map([space.as_bytes().as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     let month = old.created_month().unwrap();
-    let (status, bytes) = post(common::token(&bo), months(vec![month], 0, vec![])).await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let (bucket, kind) = stored[0].clone();
+    assert_eq!((kind.as_str(), bucket.len()), ("blob", 16));
+    assert!(!bucket.windows(4).any(|w| w == month.to_be_bytes() || w == month.to_le_bytes()), "no plain month");
+    let (status, bytes) = post(common::token(&bo), ask(vec![bucket.clone()], 0, vec![])).await;
     assert_eq!(status, 200);
     let page = pb::SnapshotPage::decode(bytes).unwrap();
     // Both rides, the track and two likes, all made this month; sealed.
     assert_eq!(page.changes.len(), 5);
     assert!(!page.has_more && page.snapshot_seq >= page.changes.last().unwrap().seq);
-    let (status, bytes) = post(common::token(&bo), months(vec![month], 2, vec![])).await;
+    let (status, bytes) = post(common::token(&bo), ask(vec![bucket.clone()], 2, vec![])).await;
     let first = pb::SnapshotPage::decode(bytes).unwrap();
     assert_eq!((status, first.changes.len(), first.has_more), (200, 2, true));
-    let (_, bytes) = post(common::token(&bo), months(vec![month], 0, first.next_page_token.clone())).await;
+    let (_, bytes) = post(common::token(&bo), ask(vec![bucket.clone()], 0, first.next_page_token.clone())).await;
     assert_eq!(pb::SnapshotPage::decode(bytes).unwrap().changes.len(), 3);
-    assert_eq!(post(common::token(&bo), months(vec![month + 1], 0, vec![])).await.0, 200);
-    assert_eq!(post(common::token(&common::subject("stranger")), months(vec![month], 0, vec![])).await.0, 403);
-    assert_eq!(post(common::token(&bo), months((0..101).collect(), 0, vec![])).await.0, 400);
-    assert_eq!(post(common::token(&bo), months(vec![month], 0, vec![1, 2])).await.0, 400, "a bad page token");
+    // The month in the clear names no bucket.
+    let mut plain = vec![0; 12];
+    plain.extend(month.to_be_bytes());
+    let (_, bytes) = post(common::token(&bo), ask(vec![plain], 0, vec![])).await;
+    assert_eq!(pb::SnapshotPage::decode(bytes).unwrap().changes.len(), 0);
+    assert_eq!(post(common::token(&common::subject("stranger")), ask(vec![bucket.clone()], 0, vec![])).await.0, 403);
+    assert_eq!(post(common::token(&bo), ask(vec![bucket.clone(); 101], 0, vec![])).await.0, 400);
+    assert_eq!(post(common::token(&bo), ask(vec![vec![1; 15]], 0, vec![])).await.0, 400, "a bucket is 16 bytes");
+    assert_eq!(post(common::token(&bo), ask(vec![bucket], 0, vec![1, 2])).await.0, 400, "a bad page token");
     let records =
         pb::Fetch { records: vec![pb::RecordKey { coll: 1, id: old.as_bytes().to_vec() }], ..pb::Fetch::default() };
     assert_eq!(post(common::token(&bo), records.encode_to_vec()).await.0, 409, "its records are sealed");

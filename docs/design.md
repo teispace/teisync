@@ -601,29 +601,30 @@ since the server opens old values by it.
     Not sync-rule spaces (their streams' `since` bounds them), restricted or `privacy = "private"` collections of
     those, nor local spaces. Private spaces too, by the month a record was made in (below).
   - **Private spaces** (#175 part 2). The server can't read a record there, so it hands back the sealed changes of
-    the month a record was made in and the device makes the record again from them. A sealed change that touches a
-    record of a collection loading by recency (a chunk or a series delete: its parent) carries a **months index**
-    in its header's `ext[4]` (`MonthsIndexMsg`, §7.2): the calendar months (UTC, counted from January 1970) of the
-    UUIDv7 ids of the records of such collections it touches, ascending; ids that aren't UUIDv7 (derived, imported)
-    add none, and a change over more than 1024 months carries none. Members refuse an index that names a month no
-    record of the body was made in (unless the body holds an op they don't know); a month it leaves out keeps that
-    record whole on every device.
-    The server indexes each change under its months (`change_months`, §8.2) and serves them to members from
-    `POST /v1/spaces/{space}/fetch` with `Fetch.months` (§8.1), in log order and by pages, `snapshot_seq` the head
-    read first. The device asks for the months of the records it fetches (at most 100 a request), opens the changes
-    as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it opens and
-    then applies it to the record back here), and merges each record's ops, its series' chunks and deletes from
-    scratch; an answer without the record's create (a server node that didn't index it) leaves it evicted, and the
-    `snapshot_seq` rule below holds as for readable spaces. A record goes only once every change this device applied
-    to it since its create named its month (`_ts_bucketed`):
-    one written by a device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id,
-    stays whole. A change without the index for a record already evicted is kept on the device (`_ts_stash`) and
-    merged in when the record is back, which then stays whole. A private space's snapshot never stores a record as
-    evicted nor drops a marker. What the server learns, listed in the privacy manifest as the collection's
-    `exposed: created_month`: for each such change the creation months of the records of those collections it
-    touches (an edit to something made in March 2024) and so how many changes each month gets; never which record,
-    its collection beyond the blinded one already in the header, or any value. A new device still reads the whole
-    log once. Servers index only changes they accept with this build: upgrade them before the apps.
+    the month a record was made in, by an opaque bucket, and the device makes the record again from them. A sealed
+    change that touches a record of a collection loading by recency (a chunk or a series delete: its parent) carries
+    a **months index** in its header's `ext[4]` (`MonthsIndexMsg`, §7.2): for each calendar month (UTC, counted from
+    January 1970) of the UUIDv7 ids of the records of such collections it touches, that month blinded with the
+    epoch's `blind` subkey, 16 bytes, ascending; ids that aren't UUIDv7 (derived, imported) add none, and a change over
+    more than 1024 months carries none. Members refuse a bucket that is no month of a record of the body (unless the
+    body holds an op they don't know); a month it leaves out keeps that record whole on every device. The server
+    indexes each change under its buckets (`change_months`, §8.2) and serves them to members from
+    `POST /v1/spaces/{space}/fetch` with `Fetch.month_buckets` (§8.1), in log order and by pages, `snapshot_seq` the
+    head read first. A month's bucket differs in each epoch, so the device asks for a record's month under every
+    epoch it holds a key of (at most 100 buckets a request, the lowest `snapshot_seq` of the requests counting), opens
+    the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
+    opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
+    from scratch; an answer without the record's create (a server node that didn't index it) leaves it evicted, and
+    the `snapshot_seq` rule below holds as for readable spaces. A record goes only once every change this device
+    applied to it since its create named its month (`_ts_bucketed`): one written by a device whose schema didn't load
+    the collection by recency yet, or one without a UUIDv7 id, stays whole. A change without its month for a record
+    already evicted is kept on the device (`_ts_stash`) and merged in when the record is back, which then stays
+    whole. A private space's snapshot never stores a record as evicted nor drops a marker. What the server learns,
+    listed in the privacy manifest as the collection's `exposed: blinded_created_month`: within an epoch, which such
+    changes touch records made in the same month, and how many changes each such month gets; never which month, which
+    record, its collection beyond the blinded one already in the header, or any value. After a rotation the buckets
+    change, so a member removed with it can't compute later ones. A new device still reads the whole log once.
+    Servers index only changes they accept with this build: upgrade them before the apps.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
     and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
@@ -1217,7 +1218,7 @@ SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
          exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[1] = franking (§7.6),
-         ext[2] = the series index, ext[3] = the kv index, ext[4] = the months index)
+         ext[2] = the series index, ext[3] = the kv index, ext[4] = the blinded months index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
@@ -1240,9 +1241,11 @@ on it before any member opens the change: a writer whose index names a key its b
 server drop that key's change. Members then refuse the change and know which device sent it. Any writer of the space
 can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
 which in private spaces devices check. The **months index** (`MonthsIndexMsg` in `ext[4]`, only when the change
-touches a record of a collection that loads by recency, §6.3) lists the creation months of the UUIDv7 ids of the
-records of those collections the change touches, so the server hands back an old record's month without reading it;
-members refuse an index naming a month none of the body's records was made in. Readable spaces use the same envelope
+touches a record of a collection that loads by recency, §6.3) lists, for each creation month of the UUIDv7 ids of the
+records of those collections the change touches, `HMAC(blind subkey, "teisync/v1/month" ‖ month (4, BE))[..16]`
+with the epoch's `blind` subkey (the kv index's key, no new key): the server groups a month's changes without learning
+the month; members refuse a bucket that is no month of the body's records. Buckets are per epoch, like the kv index's
+blinded keys: a rotation blinds anew, and a member asks for a month under every epoch it holds a key of. Readable spaces use the same envelope
 without encryption, still signed.
 
 ### 7.3 Membership and rotation
@@ -1916,11 +1919,12 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
     before they were read, and in `kv_changes` the changes holding the chunks of the series they own. The members'
     route's checks and refusals; devices take back what they evicted for its age with it. In a private space it
-    takes `months` instead of records (at most 100; months since January 1970) and answers with one page of the
-    sealed changes whose months index names one of them, in `SnapshotPage.changes` (field 12) in log order, after
-    the seq in `page_token` (8 bytes, big-endian), at most `limit` (500) and 4 MiB, `has_more` and
-    `next_page_token` for the next page, and `snapshot_seq` the head read first. Only a member who may read the
-    space; records of a private space are refused (409), months of another space too (400).
+    takes `month_buckets` instead of records (at most 100, each 16 bytes: a month blinded with an epoch's key, as in
+    a sealed header's months index, §7.2) and answers with one page of the sealed changes whose months index names one
+    of them, in `SnapshotPage.changes` (field 12) in log order, after the seq in `page_token` (8 bytes, big-endian), at
+    most `limit` (500) and 4 MiB, `has_more` and `next_page_token` for the next page, and `snapshot_seq` the head
+    read first. Only a member who may read the space; records of a private space are refused (409), buckets of
+    another space too (400).
   - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
     `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
     checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
@@ -1996,7 +2000,7 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
     async fn series_chunks(&self, t: TenantId, s: SpaceId, series: SeriesKey, after: Option<(u64, Seq)>, limit: u32)
         -> Result<Vec<SeriesChunkRow>, StoreError>;
-    async fn month_changes(&self, t: TenantId, s: SpaceId, months: &[u32], after: Seq, limit: Limit)
+    async fn month_changes(&self, t: TenantId, s: SpaceId, months: &[[u8; 16]], after: Seq, limit: Limit)
         -> Result<ChangePage, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
 }

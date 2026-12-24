@@ -1129,7 +1129,7 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         &self,
         t: TenantId,
         s: SpaceId,
-        months: &[u32],
+        months: &[[u8; 16]],
         after: Seq,
         limit: Limit,
     ) -> Result<ChangePage, StoreError> {

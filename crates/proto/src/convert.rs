@@ -359,26 +359,28 @@ pub fn kv_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<Option<(CollectionId,
     Ok(Some((CollectionId(m.coll), key)))
 }
 
-/// The ext entry for the months a change's records were made in (see [`MonthsIndexMsg`]); `None` when it names none
-/// or more than [`MAX_MONTHS`].
-pub fn months_ext(months: &BTreeSet<u32>) -> Option<Vec<u8>> {
+/// The ext entry for the blinded months a change's records were made in (see [`MonthsIndexMsg`]); `None` when it
+/// names none or more than [`MAX_MONTHS`].
+pub fn months_ext(buckets: &BTreeSet<[u8; 16]>) -> Option<Vec<u8>> {
     use prost::Message as _;
-    if months.is_empty() || months.len() > MAX_MONTHS {
+    if buckets.is_empty() || buckets.len() > MAX_MONTHS {
         return None;
     }
-    Some(MonthsIndexMsg { months: months.iter().copied().collect() }.encode_to_vec())
+    Some(MonthsIndexMsg { buckets: buckets.iter().map(|b| b.to_vec()).collect() }.encode_to_vec())
 }
 
-/// Reads the months index from a sealed header's ext slot (`None` when absent). Refuses one that names no month or
-/// more than [`MAX_MONTHS`], or not in ascending order each once.
-pub fn months_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<Option<BTreeSet<u32>>, ProtoError> {
+/// Reads the blinded months index from a sealed header's ext slot (`None` when absent). Refuses one that names no
+/// bucket or more than [`MAX_MONTHS`], a bucket that isn't 16 bytes, or buckets not in ascending order each once.
+pub fn months_from_ext(ext: &BTreeMap<u32, Vec<u8>>) -> Result<Option<BTreeSet<[u8; 16]>>, ProtoError> {
     use prost::Message as _;
     let Some(b) = ext.get(&EXT_MONTHS) else { return Ok(None) };
     let m = MonthsIndexMsg::decode(b.as_slice())?;
-    if m.months.is_empty() || m.months.len() > MAX_MONTHS || !m.months.windows(2).all(|w| w[0] < w[1]) {
-        return Err(ProtoError::Bad("MonthsIndexMsg.months"));
+    let bad = ProtoError::Bad("MonthsIndexMsg.buckets");
+    if m.buckets.is_empty() || m.buckets.len() > MAX_MONTHS || !m.buckets.windows(2).all(|w| w[0] < w[1]) {
+        return Err(bad);
     }
-    Ok(Some(m.months.into_iter().collect()))
+    let buckets = m.buckets.iter().map(|b| <[u8; 16]>::try_from(b.as_slice())).collect::<Result<_, _>>();
+    buckets.map(Some).map_err(|_| bad)
 }
 
 // ---- change sets ----
