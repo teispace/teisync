@@ -545,15 +545,15 @@ impl Keys {
 
     /// Rekeys `space`, and when its log moved on first (409: another member's change, or another device of this
     /// account rekeying for the same removal) waits for this space's log to move here and builds the rekey again on
-    /// the new head, up to [`CATCH_UP_TRIES`] times. `deadline` is shared by every space of one revoke, so the whole
-    /// revoke waits at most [`CATCH_UP`]; events of other spaces don't count as this one catching up.
+    /// the new head. Each try waits for this space's log to move first (events of other spaces don't count), so a
+    /// rekey of many events another device posted is followed event by event without running out of tries; the
+    /// `deadline` shared by every space of one revoke bounds it, so the whole revoke waits at most [`CATCH_UP`].
     async fn rekey_space(
         &self,
         space: SpaceId,
         certs: &[DeviceCert],
         deadline: tokio::time::Instant,
     ) -> Result<(), Error> {
-        let mut tries = 1;
         loop {
             self.settled_by(space, deadline).await;
             // Watched from before the attempt, so events that land while it runs count.
@@ -561,8 +561,10 @@ impl Keys {
             let before = self.ring.key_cursor(space);
             let Some(events) = self.rekey_events(space, certs)? else { return Ok(()) };
             match self.post(space, events).await {
-                Err(e @ Error::Server { status: 409, .. }) if tries < CATCH_UP_TRIES => {
-                    tries += 1;
+                Err(e @ Error::Server { status: 409, .. }) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(e);
+                    }
                     while self.ring.key_cursor(space) == before {
                         if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
                             return Err(e);
