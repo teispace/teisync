@@ -1,0 +1,31 @@
+[package]
+name = "teisync-conformance"
+description = "The SDK conformance suite: YAML scenarios that every SDK runs against a local server (design §11.5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+teisync = { workspace = true, features = ["ws"] }
+teisync-auth.workspace = true
+teisync-bus.workspace = true
+teisync-foundation.workspace = true
+teisync-gateway.workspace = true
+teisync-schema.workspace = true
+teisync-server-core.workspace = true
+teisync-storage.workspace = true
+teisync-storage-sqlite.workspace = true
+axum = { workspace = true, features = ["tokio", "http1"] }
+jsonwebtoken.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"] }
+uuid.workspace = true
+
+[lints]
+workspace = true
