@@ -166,7 +166,11 @@ pub(crate) fn replay(conn: &mut Connection, schema: &Schema, now_ms: u64) -> Res
     if meta(conn, KNOWN)?.as_deref() == Some(known.as_slice()) {
         return Ok(());
     }
+    let first = meta(conn, KNOWN)?.is_none();
     let mut tx = conn.transaction()?;
+    if first {
+        note_older_states(&tx)?;
+    }
     let spaces: Vec<Vec<u8>> = {
         let mut st = tx.prepare_cached("SELECT space FROM _ts_unknown_state UNION SELECT space FROM _ts_unknown")?;
         st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
@@ -196,6 +200,28 @@ pub(crate) fn replay(conn: &mut Connection, schema: &Schema, now_ms: u64) -> Res
     Ok(())
 }
 
+/// Notes the records holding a state a build before these notes stored unknown (first open by this build): they
+/// weren't noted as they were saved.
+fn note_older_states(conn: &Connection) -> Result<(), StoreError> {
+    let mut st = conn.prepare_cached("SELECT space, state FROM _ts_base")?;
+    let mut rows = st.query([])?;
+    while let Some(row) = rows.next()? {
+        let (s, state): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
+        // One that doesn't read here is skipped, as replay skips it.
+        let (Some(space), Ok(rec)) = (SpaceId::from_slice(&s), dec::<Record>(&state)) else { continue };
+        if rec.holds_unknown() {
+            note_record(conn, space, &rec)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `e` says a stored row doesn't read in this build (a newer build's, after a downgrade): that row is kept
+/// and skipped. Any other error rolls the space back, to be read again at the next open.
+fn unreadable(e: &StoreError) -> bool {
+    matches!(e, StoreError::Corrupt(_))
+}
+
 /// [`replay`] for one space. An error leaves the space as it was (the caller rolls it back).
 fn replay_space(
     sp: &mut rusqlite::Savepoint<'_>,
@@ -213,8 +239,10 @@ fn replay_space(
     };
     for (coll, id) in records {
         let row = sp.savepoint()?;
-        if reread_record(&row, space, CollectionId(coll), &id, &mut touched.0).is_ok() {
-            row.commit()?;
+        match reread_record(&row, space, CollectionId(coll), &id, &mut touched.0) {
+            Ok(()) => row.commit()?,
+            Err(e) if unreadable(&e) => drop(row),
+            Err(e) => return Err(e),
         }
     }
 
@@ -266,7 +294,8 @@ fn replay_space(
                 touched.1.extend(op);
             }
             // Not readable here (a newer build's, after a downgrade): it stays as it is.
-            Err(_) => drop(row),
+            Err(e) if unreadable(&e) => drop(row),
+            Err(e) => return Err(e),
         }
     }
     if let Some(entry) = history.take() {
@@ -279,7 +308,7 @@ fn replay_space(
     Ok(())
 }
 
-/// Writes a replayed change's history entry; one that can't be written is left out, as history is a view.
+/// Writes a replayed change's history entry; one that doesn't read is left out, as history is a view.
 fn record_history(
     sp: &mut rusqlite::Savepoint<'_>,
     schema: &Schema,
@@ -288,8 +317,10 @@ fn record_history(
     now_ms: u64,
 ) -> Result<(), StoreError> {
     let row = sp.savepoint()?;
-    if before.record(&row, schema, space, change, stamp, now_ms).is_ok() {
-        row.commit()?;
+    match before.record(&row, schema, space, change, stamp, now_ms) {
+        Ok(()) => row.commit()?,
+        Err(e) if unreadable(&e) => drop(row),
+        Err(e) => return Err(e),
     }
     Ok(())
 }
@@ -342,9 +373,11 @@ fn apply_noted(
         if crate::recent::skip(conn, schema, n.space, &op, at, &mut ChangeTags::default())? {
             return Ok(None);
         }
-        // A write a state held off whose record is no longer here (let go of by rules): the server sends it whole
-        // when it comes back. (An op that was of a newer kind may be the one that makes the record.)
-        if n.held && load_base(conn, n.space, op.collection(), id)?.is_none() {
+        // A record no longer here (let go of by rules or a bucket): the server sends it whole when it comes back.
+        // Only an op that makes a record applies without one (one that was of a newer kind may be it); a write a
+        // state held off had its record then.
+        let makes = !n.held && matches!(op, Op::Create { .. } | Op::Append { .. });
+        if !makes && load_base(conn, n.space, op.collection(), id)?.is_none() {
             return Ok(None);
         }
     }

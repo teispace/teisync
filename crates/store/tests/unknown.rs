@@ -465,3 +465,103 @@ fn a_space_that_cant_be_rebuilt_is_read_again_at_the_next_open() {
     assert_eq!(noted(&path), 0);
     remove_db(&path);
 }
+
+/// A build before these notes kept a state it didn't know without noting the record: the first open by this build
+/// finds it, and the upgrade reads it.
+#[test]
+fn a_state_an_older_build_kept_unnoted_is_found_and_read() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task) = (CollectionId(1), RecordId::new_v7(5));
+    let writer = DeviceId::new_random();
+    let kind_of = |t: FieldTag| (t == BEST).then_some(MergeKind::Max);
+    let mut rec = Record::new(coll, task);
+    let at = Stamp::new(Hlc::new(10, 0), writer);
+    let create = Op::Create { coll, rec: task, fields: vec![(FieldTag(1), "t".into())] };
+    rec.apply(&create, at, ChangeId::new_random(), &kind_of, DeletePolicy::default()).unwrap();
+    let reset = Op::Reset { coll, rec: task, tag: BEST, generation: 1, value: Value::I64(5) };
+    rec.apply(&reset, at, ChangeId::new_random(), &kind_of, DeletePolicy::default()).unwrap();
+    let mut older_rec = rec.clone();
+    older_rec.fields.insert(BEST, FieldState::Unknown(FieldStateMsg::from(rec.fields[&BEST].clone()).encode_to_vec()));
+
+    let path = temp_path();
+    let mut older = open(&path);
+    older.apply_snapshot_page(space, Seq(1), true, &[], &[], &[older_rec], &[], &[], false).unwrap();
+    drop(older);
+    // As a build before #424 left it: no notes, no marker.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM _ts_unknown_state", []).unwrap();
+    conn.execute("DELETE FROM _ts_meta WHERE k = 'known_members'", []).unwrap();
+    drop(conn);
+
+    let upgraded = open(&path);
+    assert_eq!(upgraded.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(5));
+    drop(upgraded);
+    remove_db(&path);
+}
+
+/// An op that arrived of a newer kind and reads as a plain write applies only to a record still here: one let go of
+/// since isn't made again as a fragment.
+#[test]
+fn a_write_read_again_for_a_record_no_longer_here_makes_no_fragment() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task) = (CollectionId(1), RecordId::new_v7(5));
+    let writer = DeviceId::new_random();
+    let create =
+        change(space, writer, 10, vec![Op::Create { coll, rec: task, fields: vec![(FieldTag(1), "t".into())] }]);
+    let reset = Op::Reset { coll, rec: task, tag: BEST, generation: 1, value: Value::I64(5) };
+    let path = temp_path();
+    let mut older = open(&path);
+    older.apply_remote(space, &[(Seq(1), create), (Seq(2), change(space, writer, 20, vec![unknown(reset)]))]).unwrap();
+    drop(older);
+    // Let go of since (rules, a bucket): its confirmed and visible rows go.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM _ts_base", []).unwrap();
+    conn.execute("DELETE FROM c_task", []).unwrap();
+    drop(conn);
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    assert!(upgraded.get(space, "task", task).unwrap().is_none());
+    drop(upgraded);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let base: i64 = conn.query_row("SELECT count(*) FROM _ts_base", [], |r| r.get(0)).unwrap();
+    assert_eq!(base, 0);
+    drop(conn);
+    remove_db(&path);
+}
+
+/// A field a later change also wrote stays out of a replayed op's history: the record as it is now would show the
+/// later change's value as the one before.
+#[test]
+fn a_replayed_ops_history_leaves_out_fields_written_since() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task) = (CollectionId(1), RecordId::new_v7(5));
+    let writer = DeviceId::new_random();
+    let create = change(
+        space,
+        writer,
+        10,
+        vec![Op::Create { coll, rec: task, fields: vec![(FieldTag(1), "t".into()), (BEST, Value::I64(40))] }],
+    );
+    let reset = change(
+        space,
+        writer,
+        20,
+        vec![unknown(Op::Reset { coll, rec: task, tag: BEST, generation: 1, value: Value::I64(5) })],
+    );
+    let later = change(space, writer, 30, vec![Op::Set { coll, rec: task, tag: BEST, value: Value::I64(90) }]);
+    let path = temp_path();
+    let mut older = open(&path);
+    older.apply_remote(space, &[(Seq(1), create), (Seq(2), reset.clone()), (Seq(3), later)]).unwrap();
+    assert_eq!(older.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(90));
+    drop(older);
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    assert_eq!(upgraded.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(5), "the reset wins");
+    let history = upgraded.history(space, "task", task).unwrap();
+    let entry = history.iter().find(|e| e.change_id == reset.change_id);
+    assert!(entry.is_none_or(|e| e.fields.iter().all(|f| f.field != "best")), "{entry:?}");
+    drop(upgraded);
+    remove_db(&path);
+}

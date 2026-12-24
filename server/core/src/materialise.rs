@@ -176,9 +176,14 @@ pub(crate) fn search_row(schema: &Schema, key: RecordKey, rec: &Record) -> Optio
 /// A stored record, decoded. Field states an earlier build stored as unknown and this one knows read as what they
 /// are (design §4.3), so folds, reads and snapshots see them as a server that knew them from the start would.
 pub(crate) fn stored_record(body: &[u8]) -> Option<Record> {
+    reread_record(body).map(|(rec, _)| rec)
+}
+
+/// [`stored_record`], and whether a state read again changed it (its encoding then differs from `body`).
+pub(crate) fn reread_record(body: &[u8]) -> Option<(Record, bool)> {
     let mut rec = postcard::from_bytes::<Record>(body).ok()?;
-    teisync_proto::reread_record(&mut rec);
-    Some(rec)
+    let changed = teisync_proto::reread_record(&mut rec);
+    Some((rec, changed))
 }
 
 /// A stored plain change set, decoded; ops an earlier build stored as unknown and this one knows read as what they
