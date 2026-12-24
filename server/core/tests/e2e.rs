@@ -1652,49 +1652,9 @@ fn encoded(cs: &teisync_merge::ChangeSet) -> Vec<u8> {
     teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec()
 }
 
-/// A change carrying an op this build doesn't know is taken: the server and devices apply its known ops, skip the
-/// other, and store and pass it on byte for byte (design §14.1 G2/G3). In a server space the change is one a newer
-/// server wrote; devices get it from the log the same way.
-async fn an_unknown_op_passes_through(mode: SpaceMode) {
-    let account = AccountId::new_random();
-    let mut w = World::new(&[account]).await;
-    let space = w.space(mode, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
-    let newer = teisync_foundation::DeviceId::new_random();
-    let (cs, wire) = change_with_a_future_op(space, newer, w.now());
-    let teisync_merge::Op::Create { rec, .. } = cs.ops[0].clone() else { panic!("a create") };
-    if mode == SpaceMode::Server {
-        // Only the server writes here: the change is one a newer server's handler made, in the log already.
-        use teisync_storage::{BatchEntry, CommitBatch, NewChange, SpaceWrite};
-        let logged = NewChange {
-            change_id: cs.change_id,
-            device_id: newer,
-            device_seq: cs.device_seq,
-            hlc: cs.hlc,
-            body: postcard::to_stdvec(&cs).unwrap(),
-            series: None,
-            kv: None,
-        };
-        let wr = w.server.store().begin_write(w.tenant, space).await.unwrap();
-        wr.commit(CommitBatch { entries: vec![BatchEntry::Accept(logged)], ..CommitBatch::default() }).await.unwrap();
-    } else {
-        let outcome = push_as(&w, account, newer, space, vec![cs.clone()]).await;
-        assert!(matches!(outcome, PushOutcome::Accepted(_)), "{outcome:?}");
-
-        // The server keeps the op as it came and folds the known ones into its record.
-        let stored: Vec<teisync_merge::ChangeSet> =
-            w.stored_bodies(space).await.iter().map(|b| postcard::from_bytes(b).unwrap()).collect();
-        assert_eq!(stored.iter().map(encoded).collect::<Vec<_>>(), vec![wire.clone()]);
-        let page = w.server.store().snapshot_page(w.tenant, space, CollectionId(1), None, 10).await.unwrap();
-        let record: teisync_merge::Record = postcard::from_bytes(&page.records[0].body).unwrap();
-        assert_eq!(record.get(teisync_foundation::FieldTag(1)), Some(Value::from("from a newer device")));
-        assert_eq!(record.get(teisync_foundation::FieldTag(2)), Some(Value::I64(2)));
-    }
-
-    // Another device gets it byte for byte, applies what it knows, and skips the rest.
-    w.act(0, Event::Start).await;
-    let row = w.devs[0].store.get(space, "note", rec).unwrap().unwrap();
-    assert_eq!((row.get("body"), row.get("stars")), (Value::from("from a newer device"), Value::I64(2)));
-    let got: Vec<Vec<u8>> = w.devs[0]
+/// The plain changes device `i` received with id `change`, as the wire carries them.
+fn received_plain(w: &World, i: usize, change: teisync_foundation::ChangeId) -> Vec<Vec<u8>> {
+    w.devs[i]
         .received
         .iter()
         .filter_map(|m| match m {
@@ -1703,51 +1663,113 @@ async fn an_unknown_op_passes_through(mode: SpaceMode) {
         })
         .flatten()
         .filter_map(|(_, e)| match e {
-            Envelope::Plain(c) if c.change_id == cs.change_id => Some(encoded(c)),
+            Envelope::Plain(c) if c.change_id == change => Some(encoded(c)),
             _ => None,
         })
+        .collect()
+}
+
+/// A change in the log that carries an op this build doesn't know (a newer server took it, before a rolling
+/// upgrade reached this one) reaches devices byte for byte; they apply its known ops and skip the other (design
+/// §14.1 G2/G3).
+async fn an_unknown_op_in_the_log_passes_through(mode: SpaceMode) {
+    use teisync_storage::{BatchEntry, CommitBatch, NewChange, SpaceWrite};
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let space = w.space(mode, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    let newer = teisync_foundation::DeviceId::new_random();
+    let (cs, wire) = change_with_a_future_op(space, newer, w.now());
+    let teisync_merge::Op::Create { rec, .. } = cs.ops[0].clone() else { panic!("a create") };
+    let logged = NewChange {
+        change_id: cs.change_id,
+        device_id: newer,
+        device_seq: cs.device_seq,
+        hlc: cs.hlc,
+        body: postcard::to_stdvec(&cs).unwrap(),
+        series: None,
+        kv: None,
+    };
+    let wr = w.server.store().begin_write(w.tenant, space).await.unwrap();
+    wr.commit(CommitBatch { entries: vec![BatchEntry::Accept(logged)], ..CommitBatch::default() }).await.unwrap();
+
+    w.act(0, Event::Start).await;
+    let row = w.devs[0].store.get(space, "note", rec).unwrap().unwrap();
+    assert_eq!((row.get("body"), row.get("stars")), (Value::from("from a newer device"), Value::I64(2)));
+    assert_eq!(received_plain(&w, 0, cs.change_id), vec![wire]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_op_in_a_readable_space_log_passes_through() {
+    an_unknown_op_in_the_log_passes_through(SpaceMode::Readable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_op_in_a_server_space_log_passes_through() {
+    an_unknown_op_in_the_log_passes_through(SpaceMode::Server).await;
+}
+
+/// A server can't check an op it doesn't know, nor fold it into the records its snapshots serve: a plain push
+/// carrying one waits (refused for now, retryable) for an upgraded server, and holds back what comes after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_with_an_unknown_op_waits_for_an_upgraded_server() {
+    let account = AccountId::new_random();
+    let w = World::new(&[account]).await;
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    let newer = teisync_foundation::DeviceId::new_random();
+    let (cs, _) = change_with_a_future_op(space, newer, w.now());
+    let outcome = push_as(&w, account, newer, space, vec![cs.clone()]).await;
+    assert!(
+        matches!(&outcome, PushOutcome::Rejected { kind: ErrorKind::Unsupported, retryable: true, .. }),
+        "{outcome:?}"
+    );
+    assert!(w.stored_bodies(space).await.is_empty(), "nothing is logged");
+    // The same writes without it go through, in the place it held.
+    let mut known = cs;
+    known.change_id = teisync_foundation::ChangeId::new_random();
+    known.ops.retain(|op| !op.is_unknown());
+    let outcome = push_as(&w, account, newer, space, vec![known]).await;
+    assert!(matches!(outcome, PushOutcome::Accepted(_)), "{outcome:?}");
+}
+
+/// In a private space the server holds sealed changes it can't read: a newer device's change carrying an op this
+/// build doesn't know is taken, and another member opens it byte for byte, applies its known ops and skips the
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_op_passes_through_a_private_space() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account, account]).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true, true]).await;
+    w.act(0, Event::Start).await;
+    let writer = w.devs[0].store.device_id();
+    let (cs, wire) = change_with_a_future_op(space, writer, w.now());
+    let teisync_merge::Op::Create { rec, .. } = cs.ops[0].clone() else { panic!("a create") };
+    let schema = w.server.schema().cloned().unwrap();
+    let sealed = seal(cs.clone(), rings[0].as_ref(), &schema).unwrap();
+    let session = w.devs[0].session.clone().unwrap();
+    let p = w.server.push(&session, space, vec![sealed]).await.unwrap();
+    let Incoming::PushResult { results, .. } = p.reply else { panic!() };
+    assert!(matches!(results[0].1, PushOutcome::Accepted(_)), "{results:?}");
+
+    w.act(1, Event::Start).await;
+    let row = w.devs[1].store.get(space, "note", rec).unwrap().unwrap();
+    assert_eq!((row.get("body"), row.get("stars")), (Value::from("from a newer device"), Value::I64(2)));
+    assert_eq!(w.devs[1].store.quarantined().unwrap(), vec![]);
+    let opened: Vec<Vec<u8>> = w.devs[1]
+        .received
+        .iter()
+        .filter_map(|m| match m {
+            Incoming::Changes { changes, .. } => Some(changes),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|(_, e)| teisync_client::open(space, e, rings[1].as_ref(), &[ROLE_ADMIN]).ok())
+        .filter(|c| c.change_id == cs.change_id)
+        .map(|c| encoded(&c))
         .collect();
-    assert_eq!(got, vec![wire]);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_op_passes_through_a_readable_space() {
-    an_unknown_op_passes_through(SpaceMode::Readable).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_op_passes_through_a_server_space() {
-    an_unknown_op_passes_through(SpaceMode::Server).await;
-}
-
-/// The server can't check, seal or cut an op it doesn't know: where a collection has an access table, encrypted
-/// fields or restricted readers, a change carrying one is refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unknown_op_is_refused_where_the_server_must_check_it() {
-    let guarded = [
-        ("[collections.ledger]\nid = 4\naccess = { delete = [\"admin\"] }\n", ErrorKind::Forbidden),
-        ("[collections.ledger]\nid = 4\nvisibility = \"roles:[1]\"\n", ErrorKind::Invalid),
-    ];
-    for (extra, kind) in guarded {
-        let account = AccountId::new_random();
-        let w = World::with_schema(&[account], &format!("{SCHEMA}{extra}")).await;
-        let space =
-            w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
-        let newer = teisync_foundation::DeviceId::new_random();
-        let (cs, _) = change_with_a_future_op(space, newer, w.now());
-        let outcome = push_as(&w, account, newer, space, vec![cs.clone()]).await;
-        assert!(
-            matches!(&outcome, PushOutcome::Rejected { kind: k, retryable: false, .. } if *k == kind),
-            "{extra}: {outcome:?}"
-        );
-        // Without the op, the same writes go through (as the device's next change: a refusal takes its place).
-        let mut known = cs;
-        known.change_id = teisync_foundation::ChangeId::new_random();
-        known.device_seq = teisync_foundation::DeviceSeq(2);
-        known.ops.retain(|op| !op.is_unknown());
-        let outcome = push_as(&w, account, newer, space, vec![known]).await;
-        assert!(matches!(outcome, PushOutcome::Accepted(_)), "{extra}: {outcome:?}");
-    }
+    assert_eq!(opened, vec![wire]);
 }
 
 /// A field state this build doesn't know (a newer server's, after a rolling upgrade) reaches a device in a

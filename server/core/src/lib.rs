@@ -303,6 +303,9 @@ fn group_lost() -> CoreError {
     CoreError::Refused(ErrorKind::Retry, "the push wasn't answered; send it again".into())
 }
 
+/// Why a plain change carrying an op this server doesn't know waits (retryable).
+const UNKNOWN_OP: &str = "an op this server doesn't know waits for the server to be upgraded";
+
 /// A change's fate before commit.
 enum Verdict {
     /// Already answered: send the same answer again.
@@ -1690,16 +1693,22 @@ impl<S: SyncStore> Server<S> {
                     Verdict::Later(ErrorKind::Conflict, why)
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
-                        Ok(ops) => {
-                            if let Envelope::Plain(cs) = e {
+                        Ok(ops) => match e {
+                            // An op newer than this server (design §14.1 G2/G3): it can neither check nor fold it
+                            // into the records its snapshots serve, so the change waits for an upgraded server.
+                            Envelope::Plain(cs) if ops.as_deref().unwrap_or(&cs.ops).iter().any(Op::is_unknown) => {
+                                Verdict::Later(ErrorKind::Unsupported, UNKNOWN_OP.into())
+                            }
+                            Envelope::Plain(cs) => {
                                 let made = ops.as_deref().unwrap_or(&cs.ops).iter().filter_map(|op| match op {
                                     Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
                                     _ => None,
                                 });
                                 existing.extend(made);
+                                Verdict::Accept(ops)
                             }
-                            Verdict::Accept(ops)
-                        }
+                            Envelope::Sealed(_) => Verdict::Accept(ops),
+                        },
                         Err((kind, why)) => Verdict::Refuse(kind, why),
                     }
                 }
@@ -1917,13 +1926,8 @@ impl<S: SyncStore> Server<S> {
         if let (Envelope::Plain(cs), Some(schema), Some(m)) = (e, self.schema.as_deref(), member)
             && info.mode == SpaceMode::Readable
         {
-            let rules = schema.kind_rules(Some(&info.kind));
-            // Devices apply what the server let through: an op newer than this server can't be checked against a
-            // table, so it isn't let through where one decides who writes what.
-            if rules.per_op() && cs.ops.iter().any(Op::is_unknown) {
-                return Err((ErrorKind::Forbidden, "an op this server doesn't know can't be checked here".into()));
-            }
-            rules
+            schema
+                .kind_rules(Some(&info.kind))
                 .permits_all(m.role, &cs.ops, &|coll, rec| existing.contains(&RecordKey { coll, rec }))
                 .map_err(|why| (ErrorKind::Forbidden, why))?;
         }

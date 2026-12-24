@@ -202,10 +202,14 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
   `FieldStateMsg` the same way as an unknown field state. Every apply skips an unknown op, and no op this build
   knows changes an unknown state (it reads as null), the same way on every device and on the server. Both are
   stored and passed on byte for byte, in changes and in snapshot pages. An `OpMsg` with a known op and fields it
-  doesn't know besides is still that op, as before. Readable and server spaces take a change carrying an unknown op
-  unless the server would have to check it: where a collection has an access table (`forbidden`), encrypted fields
-  or readers it is kept from (`invalid`). Devices let one through their own rules checks, since they don't apply
-  it. Devices released before this still refuse such a change.
+  doesn't know besides is still that op, as before. Private spaces: the server holds sealed changes it can't read
+  anyway, and devices let an unknown op through their rules checks, since they don't apply it. Readable and server
+  spaces: a server can neither check an op it doesn't know nor fold it into the records its snapshots serve, so a
+  plain push carrying one is refused for now (`unsupported`, retryable) until the server knows it; servers upgrade
+  before devices write a new op. A change already in the log with one (a newer server took it) is sent on as it is,
+  without it where a collection is restricted (it can't tell what the op reads). A build that adds an op or state
+  re-reads the unknowns it stored, which hold the whole encoding. Devices released before this still refuse such
+  a change.
 
 ### 4.4 Device-side writes and the outbox **[frozen: durability]**
 
