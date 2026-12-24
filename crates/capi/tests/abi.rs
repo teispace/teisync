@@ -903,6 +903,62 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     assert_eq!(heard.next().0, TsyncStatus::Cancelled);
 }
 
+/// Signed records (#168, design §7.8): an engine with an account signs its creates in a `signed` collection, and
+/// VERIFY_RECORD names the signer and says whether the record still verifies; without an account such a create fails.
+#[test]
+fn a_signed_record_verifies_through_the_abi() {
+    let schema = r#"
+version = 1
+[collections.service]
+id = 1
+signed = true
+fields = { work = { tag = 1, type = "text" }, sig = { tag = 9, type = "bytes", signature = true } }
+"#;
+    let space = SpaceId::new_v7(1);
+    let write = |e: &Engine, op: write_op::Op| {
+        let req = pb::WriteRequest {
+            space: space.as_bytes().to_vec(),
+            ops: vec![pb::WriteOp { op: Some(op) }],
+            mutation: None,
+        };
+        e.call::<pb::WriteReply>(Method::Write, &req)
+    };
+    let create = || {
+        write_op::Op::Create(write_op::Create {
+            collection: "service".into(),
+            id: vec![],
+            fields: [("work".to_owned(), Value::from("new chain").into())].into(),
+        })
+    };
+    let plain = Engine::open(&pb::OpenRequest { schema: schema.into(), ..Default::default() }).unwrap().0;
+    assert_eq!(write(&plain, create()).unwrap_err().code(), ErrorCode::Invalid, "signing needs an account");
+
+    let req = pb::OpenRequest { schema: schema.into(), account_root: vec![9; 32], ..Default::default() };
+    let (e, opened) = Engine::open(&req).unwrap();
+    let id = write(&e, create()).unwrap().created.remove(0);
+    let verify = |id: Vec<u8>| {
+        let req = pb::VerifyRecordRequest { space: space.as_bytes().to_vec(), collection: "service".into(), id };
+        e.call::<pb::VerifyRecordReply>(Method::VerifyRecord, &req).unwrap().signature
+    };
+    let sig = verify(id.clone()).unwrap();
+    assert_eq!(sig.status(), pb::SignatureStatus::Intact);
+    let card = e.call::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default()).unwrap();
+    assert_eq!((sig.device, sig.identity), (opened.device_id, card.identity));
+    assert_eq!(sig.signed.get("work").cloned().map(|v| Value::try_from(v).unwrap()), Some(Value::from("new chain")));
+    assert!(sig.edited.is_empty() && sig.problem.is_empty() && sig.signed_ms > 0);
+
+    let edit = write_op::Op::Set(write_op::Set {
+        collection: "service".into(),
+        id: id.clone(),
+        field: "work".into(),
+        value: Some(Value::from("new chain and tyre").into()),
+    });
+    write(&e, edit).unwrap();
+    let sig = verify(id).unwrap();
+    assert_eq!((sig.status(), sig.edited), (pb::SignatureStatus::Edited, vec!["work".to_owned()]));
+    assert_eq!(verify(SpaceId::new_v7(2).as_bytes().to_vec()), None, "no such record");
+}
+
 #[test]
 fn invitations_say_what_they_need() {
     let e = Engine::local();

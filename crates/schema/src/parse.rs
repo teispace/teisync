@@ -124,6 +124,8 @@ struct RawCollection {
     visibility: Option<String>,
     #[serde(default)]
     access: Option<RawAccess>,
+    #[serde(default)]
+    signed: bool,
 }
 
 /// A collection's create, update and delete table (design §14.1 Rules, [`crate::permits`]).
@@ -215,6 +217,8 @@ struct RawField {
     merge_group: Option<String>,
     #[serde(default)]
     strict: bool,
+    #[serde(default)]
+    signature: bool,
 }
 
 /// `deprecated = true`, or the reason.
@@ -272,6 +276,36 @@ fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Fi
         return Err(bad(format!("collection `{name}`: only table collections have a franking field")));
     }
     Ok(())
+}
+
+/// A `signed = true` collection (design §7.8) is a table with one live signature field, read by whoever reads the
+/// record; a signature field is only in one.
+fn check_signed(
+    name: &str,
+    signed: bool,
+    kind: CollectionKind,
+    fields: &BTreeMap<String, Field>,
+) -> Result<(), SchemaError> {
+    let live: Vec<&Field> = fields.values().filter(|f| f.signature && !f.retired).collect();
+    if !signed {
+        if fields.values().any(|f| f.signature) {
+            return Err(bad(format!("collection `{name}`: a signature field is for `signed = true` collections")));
+        }
+        return Ok(());
+    }
+    if kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{name}`: only table collections are `signed`")));
+    }
+    match live.as_slice() {
+        [f] if f.visibility.is_restricted() => Err(bad(format!(
+            "collection `{name}`: its signature field `{}` is read by everyone who reads the record",
+            f.name
+        ))),
+        [_] => Ok(()),
+        _ => Err(bad(format!(
+            "collection `{name}`: `signed = true` needs one live field with `signature = true` (type `bytes`)"
+        ))),
+    }
 }
 
 /// The field a collection's `subject` names: a live one.
@@ -429,6 +463,7 @@ impl Schema {
             let mut visibility = resolve_visibility(name, rc, &mut fields)?;
             let permits = permits_of(name, rc, &spaces, &mut visibility, &mut fields)?;
             check_merge_groups(name, &fields, &permits)?;
+            check_signed(name, rc.signed, kind, &fields)?;
             for (iname, cols) in &rc.indexes {
                 if !is_ident(iname) || cols.is_empty() {
                     return Err(bad(format!("index `{name}.{iname}`: bad name or no fields")));
@@ -463,6 +498,7 @@ impl Schema {
                 sync: rc.sync,
                 subject,
                 history_days: rc.history_days,
+                signed: rc.signed,
             };
             protect::check(&collection)?;
             collections.insert(name.clone(), collection);
@@ -971,10 +1007,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
     {
         return Err(bad(format!("field `{at}`: references unknown collection `{target}`")));
     }
-    let merge = match rf.merge.as_deref() {
-        None => default_merge(&ty),
-        Some(m) => parse_merge(m).ok_or_else(|| bad(format!("field `{at}`: unknown merge `{m}`")))?,
-    };
+    let merge = merge_of(&at, rf, &ty)?;
     if !merge_fits(merge, &ty) {
         return Err(bad(format!("field `{at}`: merge `{merge:?}` doesn't fit type `{}`", rf.ty)));
     }
@@ -1030,6 +1063,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             )));
         }
     }
+    check_signature_field(&at, rf, &ty, merge)?;
     // The server checks a strict ref's target in clear: not a value it seals.
     if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
         return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
@@ -1055,12 +1089,45 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         aliases: rf.aliases.clone(),
         merge_group: rf.merge_group.clone(),
         strict: rf.strict,
+        signature: rf.signature,
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
             Some(RawDeprecated::Why(why)) => Some(why.clone()),
         },
     })
+}
+
+/// A field's merge kind: the one it names, else its type's default (`immutable` for a signature, which its create
+/// writes once, design §7.8).
+fn merge_of(at: &str, rf: &RawField, ty: &FieldType) -> Result<MergeKind, SchemaError> {
+    match rf.merge.as_deref() {
+        None if rf.signature => Ok(MergeKind::Immutable),
+        None => Ok(default_merge(ty)),
+        Some(m) => parse_merge(m).ok_or_else(|| bad(format!("field `{at}`: unknown merge `{m}`"))),
+    }
+}
+
+/// A signature field (design §7.8) holds the record's signature: bytes, merged `immutable`, synced, and read by
+/// everyone who reads the record.
+fn check_signature_field(at: &str, rf: &RawField, ty: &FieldType, merge: MergeKind) -> Result<(), SchemaError> {
+    if rf.signature
+        && (*ty != FieldType::Bytes
+            || merge != MergeKind::Immutable
+            || rf.local
+            || rf.franking
+            || rf.merge_group.is_some()
+            || rf.server_encrypt.is_some()
+            || rf.exposed.is_some()
+            || rf.visibility.is_some())
+    {
+        return Err(bad(format!(
+            "field `{at}`: a signature field holds the record's signature: type `bytes`, merge `immutable`, synced \
+             and read by everyone who reads the record (no local, franking, merge_group, server_encrypt, exposed or \
+             visibility)"
+        )));
+    }
+    Ok(())
 }
 
 /// Merge groups (design §4.2): each has at least two live fields, and its fields are read by
@@ -1639,6 +1706,48 @@ colour="red""#,
             assert!(Schema::from_toml(&toml).is_err(), "{bad}");
         }
         assert!(Schema::from_toml("version = 1\n[collections.p]\nid = 1\nkind = \"kv\"\nfts = [\"x\"]").is_err());
+    }
+
+    #[test]
+    fn a_signed_collection_has_one_signature_field_it_signs_around() {
+        let entry = |extra: &str, sig: &str| {
+            format!(
+                "version = 1\n[collections.service]\nid = 1\n{extra}\nfields = {{ work = {{ tag = 1, type = \"text\" }}, \
+                 price = {{ tag = 2, type = \"i64\", visibility = \"roles:[1]\" }}, \
+                 memo = {{ tag = 3, type = \"text\", local = true }}{sig} }}"
+            )
+        };
+        let sig = ", sig = { tag = 9, type = \"bytes\", signature = true }";
+        let s = Schema::from_toml(&entry("signed = true", sig)).unwrap();
+        let c = &s.collections["service"];
+        assert!(c.signed);
+        let f = c.signature_field().unwrap();
+        assert_eq!((f.tag, f.merge), (FieldTag(9), MergeKind::Immutable));
+        let signable: Vec<&str> = c.fields.values().filter(|f| f.signable()).map(|f| f.name.as_str()).collect();
+        assert_eq!(signable, ["work"], "not the signature, a field with its own visibility, nor a local one");
+        let plain = Schema::from_toml(&entry("", "")).unwrap();
+        assert!(!plain.collections["service"].signed && plain.collections["service"].signature_field().is_none());
+        for (extra, sig, why) in [
+            ("signed = true", "", "no signature field"),
+            ("", sig, "a signature field outside a signed collection"),
+            ("signed = true", ", sig = { tag = 9, type = \"text\", signature = true }", "not bytes"),
+            (
+                "signed = true",
+                ", sig = { tag = 9, type = \"bytes\", merge = \"lww\", signature = true }",
+                "not immutable",
+            ),
+            ("signed = true", ", sig = { tag = 9, type = \"bytes\", signature = true, local = true }", "local"),
+            (
+                "signed = true",
+                ", sig = { tag = 9, type = \"bytes\", signature = true, visibility = \"roles:[1]\" }",
+                "hidden",
+            ),
+            ("signed = true", &format!("{sig}, sig2 = {{ tag = 10, type = \"bytes\", signature = true }}"), "two"),
+        ] {
+            assert!(Schema::from_toml(&entry(extra, sig)).is_err(), "{why}");
+        }
+        let kv = "version = 1\n[collections.p]\nid = 1\nkind = \"kv\"\nsigned = true";
+        assert!(Schema::from_toml(kv).is_err(), "tables only");
     }
 
     #[test]

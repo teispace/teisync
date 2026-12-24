@@ -358,6 +358,10 @@ enum Method {
   // EvictedRequest -> EvictedReply. The records of a collection this device let go of for their age, newest first,
   // to list them; OPEN_RECORD brings one back. Local.
   METHOD_EVICTED = 415;
+  // VerifyRecordRequest -> VerifyRecordReply. Checks the signature of a record of a `signed` collection (design §7.8,
+  // #168): who signed, when, what, and whether it still verifies. Local: no keys, no network. 420 to 429 are signed
+  // records'.
+  METHOD_VERIFY_RECORD = 420;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -3359,4 +3363,58 @@ message TrashItem {
   uint64 deleted_ms = 3;
   // When it leaves Trash for good; absent when its collection keeps Trash until emptied.
   optional uint64 expires_ms = 4;
+}
+
+// Checks the signature of a record of a `signed = true` collection (design §7.8) against the record as this device
+// holds it. A device with OpenRequest's account signs each record it creates in such a collection; without one the
+// create fails (INVALID).
+message VerifyRecordRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// The record's signature, checked.
+message VerifyRecordReply {
+  // Absent when this device doesn't hold the record.
+  RecordSignature signature = 1;
+}
+
+// What a record's signature says of it now.
+enum SignatureStatus {
+  // Not sent.
+  SIGNATURE_STATUS_UNSPECIFIED = 0;
+  // Its collection isn't signed, or the record has no signature (created before the collection was signed, by an app
+  // on an older schema, or by the app's backend).
+  SIGNATURE_STATUS_UNSIGNED = 1;
+  // The signature and certificate verify, and every signed field still holds its signed value: it verifies.
+  SIGNATURE_STATUS_INTACT = 2;
+  // The signature and certificate verify, but the fields in `edited` changed since.
+  SIGNATURE_STATUS_EDITED = 3;
+  // The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, or it was made for
+  // another record (`problem`).
+  SIGNATURE_STATUS_INVALID = 4;
+}
+
+// A record's signature. It covers what the record's create wrote (not `local` fields, nor those with their own
+// visibility or `server_encrypt`), so an edit leaves it EDITED with the signed values still readable.
+message RecordSignature {
+  // What it says. Only INTACT verifies.
+  SignatureStatus status = 1;
+  // The device that signed (16 bytes); empty unless the certificate and signature verify.
+  bytes device = 2;
+  // The account identity that certified that device (32 bytes): compare it with the identity of an account card the
+  // app trusts. Empty unless the certificate and signature verify.
+  bytes identity = 3;
+  // When the device signed: the create's time (ms since the Unix epoch); 0 when unsigned or unreadable.
+  uint64 signed_ms = 4;
+  // The signed values by field name (a field this schema doesn't know by its tag, in decimal).
+  map<string, teisync.sync.v1.ValueMsg> signed = 5;
+  // The signed fields whose value changed since, by name.
+  repeated string edited = 6;
+  // Why it's INVALID.
+  string problem = 7;
 }

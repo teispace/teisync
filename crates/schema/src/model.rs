@@ -292,6 +292,23 @@ pub struct Field {
     /// that points it at no live record of the target collection (`missing_ref`); a record it points at may still be
     /// deleted, which leaves the reference dangling as any `ref`.
     pub strict: bool,
+    /// Bytes fields of a `signed` collection: holds the record's signature (`signature = true`, design §7.8), which
+    /// the device that creates the record writes; apps never write it. Merge `immutable`.
+    pub signature: bool,
+}
+
+impl Field {
+    /// Whether a record's signature covers this field's value (design §7.8): a synced field everyone who reads the
+    /// record reads in clear, other than the signature itself. Fields with their own visibility (or `read` group)
+    /// and `server_encrypt` fields are left out, so a signature never shows a reader a value hidden from it, nor
+    /// puts a sealed value on the server in clear.
+    pub fn signable(&self) -> bool {
+        !self.signature
+            && !self.local
+            && !self.retired
+            && !self.visibility.is_restricted()
+            && self.server_encrypt.is_none()
+    }
 }
 
 /// One collection.
@@ -341,6 +358,10 @@ pub struct Collection {
     /// (design §8b). Entries go after that many days, and past [`HISTORY_PER_RECORD`](crate::HISTORY_PER_RECORD)
     /// for one record.
     pub history_days: u32,
+    /// Table collections only: `signed = true` (design §7.8). The device that creates a record signs the values its
+    /// create wrote into the collection's signature field ([`Collection::signature_field`]), with its device
+    /// certificate, so anyone who reads the record can check who wrote what, after compaction and moves too.
+    pub signed: bool,
 }
 
 /// What a kv collection's log keeps of its writes (design §5).
@@ -437,6 +458,11 @@ impl Collection {
         schema.collections.values().filter(move |c| {
             c.parent.as_ref().is_some_and(|p| p.collection == self.name && p.on_delete == OnDelete::Cascade)
         })
+    }
+
+    /// The live signature field of a `signed` collection (design §7.8).
+    pub fn signature_field(&self) -> Option<&Field> {
+        self.fields.values().find(|f| f.signature && !f.retired).filter(|_| self.signed)
     }
 
     /// The live franking field, if the collection has one.

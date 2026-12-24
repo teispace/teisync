@@ -130,6 +130,12 @@ public typealias UndoSkip = Teisync_Client_V1_UndoSkip
 /// A deleted record that can still be restored: `collection`, `row`, `deletedMs` and `expiresMs` (`hasExpiresMs`
 /// false when its collection keeps Trash until emptied).
 public typealias TrashItem = Teisync_Client_V1_TrashItem
+/// A record's signature, checked (`verifyRecord`): `status` (only `.intact` verifies), `device` and `identity` (the
+/// account identity that certified the device; empty unless the signature verifies), `signedMs`, the `signed` values
+/// by field name, the fields `edited` since, and the `problem` when `.invalid`.
+public typealias RecordSignature = Teisync_Client_V1_RecordSignature
+/// What a record's signature says of it now (`RecordSignature.status`).
+public typealias SignatureStatus = Teisync_Client_V1_SignatureStatus
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
 /// An ask to this account as another account's recovery contact.
@@ -701,6 +707,19 @@ public final class TeisyncClient: @unchecked Sendable {
         req.id = id
         let reply: Teisync_Client_V1_HistoryReply = try await call(.history, req)
         return reply.entries
+    }
+
+    /// Checks the signature of a record of a `signed = true` collection (design §7.8): who signed it (device and
+    /// account identity), when, the signed values, and whether it still verifies (`.intact`; an edit since leaves it
+    /// `.edited`). A client opened with an account signs each record it creates in such a collection; without one the
+    /// create throws `.invalid`. nil when this device doesn't hold the record. Local: no keys, no network.
+    public func verifyRecord(space: Data, collection: String, id: Data) async throws -> RecordSignature? {
+        var req = Teisync_Client_V1_VerifyRecordRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_VerifyRecordReply = try await call(.verifyRecord, req)
+        return reply.hasSignature ? reply.signature : nil
     }
 
     /// Undoes a change from `history(space:collection:id:)` with a new change that syncs like any write: fields back

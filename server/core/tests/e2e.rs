@@ -1597,3 +1597,111 @@ async fn a_device_id_stays_with_its_account() {
     assert!(forbidden(&push_as(&w, bob, phone, one, again).await));
     assert_eq!(w.server.read_authors(w.tenant, one, bob, None, 10).await.unwrap(), vec![]);
 }
+
+/// [`SCHEMA`] plus a workshop's service entries, signed by the device that writes them (design §7.8).
+const SIGNED: &str = r#"
+[collections.service]
+id = 4
+signed = true
+fields = { work = { tag = 1, type = "text" }, km = { tag = 2, type = "i64" }, sig = { tag = 9, type = "bytes", signature = true } }
+"#;
+
+/// The signature check of a service entry on device `i`.
+fn service_signature(
+    w: &World,
+    i: usize,
+    space: SpaceId,
+    id: teisync_foundation::RecordId,
+) -> teisync_client::signed::SignatureCheck {
+    let store = &w.devs[i].store;
+    let rec = store.record_state(space, "service", id).unwrap().unwrap();
+    teisync_client::signed::check(store.schema().collection("service").unwrap(), &rec)
+}
+
+/// Signed records (#168): a workshop's service entry still verifies, naming the workshop's device and account
+/// identity, after the bike's owner moves it to the space the bike goes to and the server compacts that space, on a
+/// device of the buyer that bootstraps from the snapshot. A later edit shows as edited; a tampered signature, or one
+/// copied from another record, fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_record_verifies_after_a_move_and_compaction() {
+    use teisync_client::signed::{DeviceSigner, SignatureStatus};
+    use teisync_foundation::FieldTag;
+    use teisync_merge::FieldState;
+
+    let (shop, owner, buyer) = (AccountId::new_random(), AccountId::new_random(), AccountId::new_random());
+    let mut w = World::with_schema(&[shop, owner, buyer], &format!("{SCHEMA}{SIGNED}")).await;
+    let members = |accounts: &[AccountId]| {
+        accounts.iter().map(|a| Member { account: *a, role: ROLE_ADMIN, state: MemberState::Active }).collect()
+    };
+    let bike = w.space(SpaceMode::Readable, members(&[shop, owner])).await;
+    let sold = w.space(SpaceMode::Readable, members(&[owner, buyer])).await;
+
+    // The workshop's device signs with its own key, certified by the workshop's account.
+    let shop_keys = AccountKeys::generate().unwrap();
+    let device = Arc::new(DeviceKeys::generate().unwrap());
+    let shop_device = w.devs[0].store.device_id();
+    let cert = shop_keys.certify(shop_device, &device.public(), 1);
+    w.devs[0].store.set_record_signer(Some(Arc::new(DeviceSigner::new(device.clone(), cert))));
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    let (entry, _) = w.devs[0]
+        .store
+        .write(bike, |x| x.create("service", [("work", "new chain".into()), ("km", 1200.into())]))
+        .unwrap();
+    w.act(0, Event::LocalWrite(bike)).await;
+
+    let at_owner = service_signature(&w, 1, bike, entry);
+    assert_eq!(at_owner.status, SignatureStatus::Intact);
+    assert!(at_owner.verifies());
+    let signer = at_owner.signer.unwrap();
+    assert_eq!((signer.device, signer.identity), (shop_device, shop_keys.identity_public()));
+    assert_eq!(signer.device_key, device.sign_public());
+    assert_eq!(at_owner.signed, vec![(FieldTag(1), Value::from("new chain")), (FieldTag(2), Value::from(1200))]);
+
+    // The bike is sold: its owner moves the entry to the space the buyer shares, then the window passes.
+    let moved = w.devs[1]
+        .store
+        .move_records(bike, sold, &[teisync_store::RecordRef { collection: "service".into(), id: entry }])
+        .unwrap();
+    assert_eq!(moved, 1);
+    w.act(1, Event::LocalWrite(sold)).await;
+    w.act(1, Event::LocalWrite(bike)).await;
+    w.clock.store(100_000, Ordering::Relaxed);
+    let info = w.server.store().space(w.tenant, sold).await.unwrap().unwrap();
+    assert_eq!(w.server.compact(w.tenant, &info, w.now(), 1000).await.unwrap(), 1, "the move's create goes");
+
+    // The buyer's device reads the space from the snapshot, and the entry still verifies there.
+    w.act(2, Event::Start).await;
+    assert_eq!(service_signature(&w, 2, sold, entry), at_owner);
+
+    // An edit after the signature: the signed values stand, and the record no longer verifies as signed.
+    w.devs[2].store.write(sold, |x| x.set("service", entry, "km", 900)).unwrap();
+    let edited = service_signature(&w, 2, sold, entry);
+    assert_eq!(edited.status, SignatureStatus::Edited);
+    assert!(!edited.verifies());
+    assert_eq!((edited.edited.clone(), edited.signed.clone()), (vec![FieldTag(2)], at_owner.signed.clone()));
+    assert_eq!(edited.signer, at_owner.signer);
+
+    // A tampered signature, or one taken from another record, fails.
+    let rec = w.devs[1].store.record_state(sold, "service", entry).unwrap().unwrap();
+    let service = w.devs[1].store.schema().collection("service").unwrap().clone();
+    let Some(FieldState::Register { value: teisync_foundation::Value::Bytes(bundle), stamp }) =
+        rec.fields.get(&FieldTag(9)).cloned()
+    else {
+        panic!("no signature");
+    };
+    let with = |bytes: Vec<u8>| {
+        let mut r = rec.clone();
+        r.fields.insert(FieldTag(9), FieldState::Register { value: Value::Bytes(bytes), stamp });
+        teisync_client::signed::check(&service, &r)
+    };
+    let mut flipped = bundle.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 1;
+    assert_eq!(with(flipped).status, SignatureStatus::Invalid, "the signature's last byte");
+    let mut other = rec.clone();
+    other.id = teisync_foundation::RecordId::new_v7(1);
+    let copied = teisync_client::signed::check(&service, &other);
+    assert_eq!((copied.status, copied.problem), (SignatureStatus::Invalid, Some("signed for another record")));
+    assert!(with(bundle).verifies());
+}

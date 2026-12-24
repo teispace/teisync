@@ -795,6 +795,42 @@ final class TeisyncTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testSignedRecordsVerify() async throws {
+        let signed = """
+        version = 1
+        [collections.service]
+        id = 1
+        signed = true
+        fields = { work = { tag = 1, type = "text" }, sig = { tag = 9, type = "bytes", signature = true } }
+        """
+        let space = newSpace()
+        let plain = try TeisyncClient(schema: signed)
+        do {
+            _ = try await plain.write(space: space, [.create("service", ["work": .text("new chain")])])
+            XCTFail("signing needs an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        plain.close()
+
+        let client = try TeisyncClient(schema: signed, accountRoot: Data(repeating: 9, count: 32))
+        let id = try await client.write(space: space, [.create("service", ["work": .text("new chain")])]).created[0]
+        var sig = try await client.verifyRecord(space: space, collection: "service", id: id)
+        XCTAssertEqual(sig?.status, .intact)
+        XCTAssertEqual(sig?.device, client.deviceID)
+        let card = try await client.accountCard()
+        XCTAssertEqual(sig?.identity, card.identity)
+        XCTAssertEqual(sig?.signed["work"]?.textValue, "new chain")
+
+        _ = try await client.write(space: space, [.set("service", id: id, "work", .text("new chain and tyre"))])
+        sig = try await client.verifyRecord(space: space, collection: "service", id: id)
+        XCTAssertEqual(sig?.status, .edited)
+        XCTAssertEqual(sig?.edited, ["work"])
+        let none = try await client.verifyRecord(space: space, collection: "service", id: newSpace())
+        XCTAssertNil(none)
+        client.close()
+    }
+
     func testInvitationsNeedAnAccountAndAServer() async throws {
         let space = newSpace()
         let plain = try TeisyncClient(schema: schema)

@@ -48,6 +48,8 @@ pub struct Store {
     pub(crate) wall: Arc<dyn Clock>,
     listeners: Vec<Listener>,
     pub(crate) window_ttl_ms: u64,
+    /// Signs creates in `signed` collections (design §7.8), when the client gave it this device's keys.
+    pub(crate) signer: Option<Arc<dyn crate::RecordSigner>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -99,7 +101,16 @@ impl Store {
             None => HlcClock::new(),
         };
         crate::history::prune(&conn, &schema, wall.now_ms())?;
-        let mut store = Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS };
+        let mut store = Self {
+            conn,
+            schema,
+            device,
+            clock,
+            wall,
+            listeners: Vec::new(),
+            window_ttl_ms: WINDOW_TTL_MS,
+            signer: None,
+        };
         store.follow_visibility()?;
         Ok(store)
     }
@@ -282,7 +293,7 @@ impl Store {
         let stamp = Stamp::new(hlc, self.device);
         let change = ChangeId::new_random();
         let tx = self.conn.transaction()?;
-        let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall);
+        let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall, self.signer.as_deref());
         let out = f(&mut w)?;
         let (mut ops, mut mutation, tags, before) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {

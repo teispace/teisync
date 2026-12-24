@@ -273,3 +273,37 @@ async fn a_store_key_without_a_codec_fails_closed() {
     assert_eq!(err.kind(), teisync::ErrorKind::Unsupported, "{err}");
     let _ = std::fs::remove_file(&path);
 }
+
+/// Signed records (#168, design §7.8): with an account the client signs what it creates in a `signed` collection,
+/// and anyone holding the record checks it; without keys such a create is refused, and an edit shows as edited.
+#[tokio::test]
+async fn a_client_signs_its_creates_in_a_signed_collection() {
+    const SIGNED: &str = r#"
+version = 1
+[collections.service]
+id = 1
+signed = true
+fields = { work = { tag = 1, type = "text" }, km = { tag = 2, type = "i64" }, sig = { tag = 9, type = "bytes", signature = true } }
+"#;
+    let schema = Arc::new(Schema::from_toml(SIGNED).unwrap());
+    let space = SpaceId::new_v7(1);
+    let fields = || [("work", Value::from("new chain")), ("km", Value::from(1200))];
+
+    let plain = Client::open(Config::new(schema.clone()), Offline).unwrap();
+    let err = plain.write(space, |w| w.create("service", fields())).unwrap_err();
+    assert_eq!(err.kind(), teisync::ErrorKind::Invalid, "{err}");
+
+    let keys = Arc::new(teisync::keys::AccountKeys::generate().unwrap());
+    let shop = Client::open(Config::new(schema).account(keys.clone()), Offline).unwrap();
+    let (id, _) = shop.write(space, |w| w.create("service", fields())).unwrap();
+    let sig = shop.verify_record(space, "service", id).unwrap().unwrap();
+    assert!(sig.verifies(), "{sig:?}");
+    assert_eq!(sig.identity, Some(keys.identity_public()));
+    assert_eq!(sig.device, Some(shop.read(|s| Ok(s.device_id())).unwrap()));
+    assert_eq!(sig.signed.get("km"), Some(&Value::from(1200)));
+
+    shop.write(space, |w| w.set("service", id, "km", 900)).unwrap();
+    let sig = shop.verify_record(space, "service", id).unwrap().unwrap();
+    assert_eq!((sig.status, sig.edited), (teisync::SignatureStatus::Edited, vec!["km".to_owned()]));
+    assert_eq!(shop.verify_record(space, "service", teisync::RecordId::new_v7(1)).unwrap(), None);
+}

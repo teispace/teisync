@@ -832,6 +832,34 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun signedRecordsVerify() = test {
+        val signed = """
+            version = 1
+            [collections.service]
+            id = 1
+            signed = true
+            fields = { work = { tag = 1, type = "text" }, sig = { tag = 9, type = "bytes", signature = true } }
+        """.trimIndent()
+        val space = newSpace()
+        val entry = listOf(Ops.create("service", mapOf("work" to Values.text("new chain"))))
+        TeisyncClient(signed).use { client -> assertInvalid { client.write(space, entry) } }
+        TeisyncClient(signed, accountRoot = ByteString.copyFrom(ByteArray(32) { 9 })).use { client ->
+            val id = client.write(space, entry).getCreated(0)
+            var sig = client.verifyRecord(space, "service", id)!!
+            assertEquals(SignatureStatus.SIGNATURE_STATUS_INTACT, sig.status)
+            assertEquals(client.deviceId, sig.device)
+            assertEquals(client.accountCard().identity, sig.identity)
+            assertEquals("new chain", sig.signedMap["work"]?.textValue)
+
+            client.write(space, listOf(Ops.set("service", id, "work", Values.text("new chain and tyre"))))
+            sig = client.verifyRecord(space, "service", id)!!
+            assertEquals(SignatureStatus.SIGNATURE_STATUS_EDITED, sig.status)
+            assertEquals(listOf("work"), sig.editedList)
+            assertNull(client.verifyRecord(space, "service", newSpace()))
+        }
+    }
+
+    @Test
     fun invitationsNeedAnAccountAndAServer() = test {
         val space = newSpace()
         TeisyncClient(schema).use { assertInvalid { it.invitations() } }
