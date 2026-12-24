@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use teisync_foundation::{ChangeId, Stamp, Value};
+use teisync_foundation::{ChangeId, Seq, Stamp, Value};
 
 /// How concurrent writes to a field combine. Declared per field in the schema; never changed in place.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -36,6 +36,10 @@ pub enum MergeKind {
     MapMax,
     /// A map whose keys each keep their smallest value (`map<min>`). Keys are put, never deleted.
     MapMin,
+    /// The first write in the server's order wins (`first_wins`: a username, a seat): the lowest seq, whatever
+    /// order devices apply changes in. A write still pending ranks after every sequenced one, so it is tentative
+    /// until the server orders it. A null claims nothing.
+    FirstWins,
 }
 
 /// A field's merged state: enough to merge any later write without the history.
@@ -80,6 +84,18 @@ pub enum FieldState {
         stamp: Stamp,
         /// Its generation: a reset writes one more than its writer showed, so it beats every value before it.
         generation: u64,
+    },
+    /// `first_wins`: the winning claim, ranked by (seq, stamp) with a pending one (no seq yet) after every sequenced
+    /// one. (After `Ranked` so the device store's encoding of earlier states doesn't move.)
+    Claim {
+        /// The claimed value.
+        value: Value,
+        /// The stamp of the write that claimed it.
+        stamp: Stamp,
+        /// The seq the server gave its change; `None` while it is pending on this device.
+        seq: Option<Seq>,
+        /// The change that claimed it.
+        change: ChangeId,
     },
 }
 
@@ -220,7 +236,10 @@ impl FieldState {
     /// The value an app reads.
     pub fn value(&self) -> Value {
         match self {
-            Self::Register { value, .. } | Self::Review { value, .. } | Self::Ranked { value, .. } => value.clone(),
+            Self::Register { value, .. }
+            | Self::Review { value, .. }
+            | Self::Ranked { value, .. }
+            | Self::Claim { value, .. } => value.clone(),
             Self::Counter(t) => Value::I64(t.value()),
             Self::Set(m) => Value::List(m.values().filter(|e| e.present()).map(|e| e.value.clone()).collect()),
             Self::Map(m) => Value::Map(m.iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect()),
@@ -307,6 +326,38 @@ impl FieldState {
             *g = generation;
         }
         None
+    }
+
+    /// Merges a write to a `first_wins` field by change `change` at `stamp`, sequenced at `seq` (`None`: pending), or
+    /// starts one. The lowest seq wins; a pending write ranks after every sequenced one, and pending ones by stamp;
+    /// a tie (one change writing the field twice) keeps the first value. The same change sequenced replaces its
+    /// pending claim. A null claims nothing; any other state (an unknown one) stays.
+    pub(crate) fn claim(
+        this: Option<&mut Self>,
+        value: Value,
+        stamp: Stamp,
+        seq: Option<Seq>,
+        change: ChangeId,
+    ) -> Option<Self> {
+        if value.is_null() {
+            return None;
+        }
+        let rank = |seq: Option<Seq>, stamp: Stamp| (seq.is_none(), seq.unwrap_or(Seq::ZERO), stamp);
+        let Some(cur) = this else { return Some(Self::Claim { value, stamp, seq, change }) };
+        if let Self::Claim { value: v, stamp: s, seq: q, change: c } = cur
+            && rank(seq, stamp) < rank(*q, *s)
+        {
+            (*v, *s, *q, *c) = (value, stamp, seq, change);
+        }
+        None
+    }
+
+    /// The change whose claim a `first_wins` field holds, and its seq (`None`: pending).
+    pub fn claimed_by(&self) -> Option<(ChangeId, Option<Seq>)> {
+        match self {
+            Self::Claim { change, seq, .. } => Some((*change, *seq)),
+            _ => None,
+        }
     }
 
     /// The generation a resettable `max` or `min` field shows: 0 until a reset wrote it.

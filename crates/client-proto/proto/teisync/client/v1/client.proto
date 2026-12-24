@@ -367,6 +367,11 @@ enum Method {
   // EvictedRequest -> EvictedReply. The records of a collection this device let go of for their age, newest first,
   // to list them; OPEN_RECORD brings one back. Local.
   METHOD_EVICTED = 415;
+  // LostClaimsRequest -> LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
+  // server's order, oldest first, so the app can tell the person. Local.
+  METHOD_LOST_CLAIMS = 430;
+  // DismissLostClaimsRequest -> DismissLostClaimsReply. Takes changes off METHOD_LOST_CLAIMS. Local.
+  METHOD_DISMISS_LOST_CLAIMS = 431;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -796,6 +801,9 @@ message ChangesItem {
   // device just dropped (16 bytes each). Their records are in `records` and `kv` too. METHOD_LEFT_SPACES keeps them
   // for an app that wasn't listening or fell behind.
   repeated bytes left_spaces = 4;
+  // This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+  // METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+  repeated bytes lost_claims = 5;
 }
 
 // A collection of a space that changed.
@@ -2120,6 +2128,46 @@ message DismissLeftSpacesRequest {
 
 // The spaces are off the list.
 message DismissLeftSpacesReply {}
+
+// This device's first_wins writes that lost to an earlier one in the server's order (design §4.2), oldest first, so
+// the app can tell the person ("that name was taken"). Each stays listed until METHOD_DISMISS_LOST_CLAIMS. A write
+// still pending shows as written, tentatively, until the server orders it.
+message LostClaimsRequest {}
+
+// The lost claims.
+message LostClaimsReply {
+  // Oldest first.
+  repeated LostClaim claims = 1;
+}
+
+// One first_wins write that lost.
+message LostClaim {
+  // The change that made it (16 bytes): the id its write returned.
+  bytes change_id = 1;
+  // The space (16 bytes).
+  bytes space = 2;
+  // The collection.
+  string collection = 3;
+  // The record (16 bytes).
+  bytes id = 4;
+  // The field.
+  string field = 5;
+  // The value this device claimed.
+  teisync.sync.v1.ValueMsg value = 6;
+  // The value the field holds: the winning claim, when this device found out.
+  teisync.sync.v1.ValueMsg winner = 7;
+  // When this device found out (Unix ms).
+  uint64 at_ms = 8;
+}
+
+// Takes changes off METHOD_LOST_CLAIMS once the app has told the person. Changes not listed are skipped.
+message DismissLostClaimsRequest {
+  // The changes (16 bytes each).
+  repeated bytes changes = 1;
+}
+
+// The changes are off the list.
+message DismissLostClaimsReply {}
 
 // Opens a space that sleeps: archived spaces aren't pulled until they move, so call this when the person opens one.
 message WakeSpaceRequest {
