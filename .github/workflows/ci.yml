@@ -168,8 +168,17 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk@4.1.2
+      # Robolectric downloads its Android jar (android-all-instrumented) while the tests run. Keep it between runs,
+      # and fetch it from Google's mirror of Maven Central, which doesn't answer 429 like Maven Central did (#403).
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('sdk/kotlin/gradle/libs.versions.toml', 'sdk/kotlin/src/test/**/*.kt') }}
+          restore-keys: robolectric-
       - run: cargo test -p teisync-jni
       - run: ./gradlew test --console=plain
+        env:
+          ROBOLECTRIC_REPO_URL: https://maven-central.storage-download.googleapis.com/maven2
       - name: Generated protobuf code is current
         run: |
           curl -sSfL -o "$RUNNER_TEMP/protoc.zip" \
