@@ -264,6 +264,45 @@ final class TeisyncTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testLiveReads() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let note = try await client.write(space: space, [.create("note", ["body": .text("one")])]).created[0]
+        var lists = client.observeList(space: space, collection: "note").makeAsyncIterator()
+        var records = client.observeRecord(space: space, collection: "note", id: note).makeAsyncIterator()
+        var counts = client.observeQuery("SELECT count(*) FROM c_note", collections: ["note"]).makeAsyncIterator()
+        // Each starts with what is there now; its change stream is open by then, so no later write is missed.
+        let first = try await lists.next()
+        XCTAssertEqual(first?.count, 1)
+        let record = try await records.next()
+        XCTAssertEqual(record??.fields["body"]?.textValue, "one")
+        let count = try await counts.next()
+        XCTAssertEqual(count?.first?.first?.i64Value, 1)
+
+        // Writes elsewhere (another space, a kv collection) don't make a new list.
+        try await client.write(space: newSpace(), [.create("note", ["body": .text("elsewhere")])])
+        try await client.write(space: space, [.kvPut("prefs", key: Data("k".utf8), .text("v"))])
+        try await client.write(space: space, [.create("note", ["body": .text("two")])])
+        let second = try await lists.next()
+        XCTAssertEqual(second?.map { $0.fields["body"]?.textValue }, ["one", "two"])
+        // The query reads every space, so the other space's note counts too (a count in between may be skipped).
+        var n: Int64 = 0
+        while n != 3 { n = try await counts.next()?.first?.first?.i64Value ?? 3 }
+
+        // The record changes only with its own writes.
+        try await client.write(space: space, [.set("note", id: note, "body", .text("edited"))])
+        let edited = try await records.next()
+        XCTAssertEqual(edited??.fields["body"]?.textValue, "edited")
+
+        let third = try await lists.next()
+        XCTAssertEqual(third?.first?.fields["body"]?.textValue, "edited")
+
+        // Closing the client ends them.
+        client.close()
+        let end = try await lists.next()
+        XCTAssertNil(end)
+    }
+
     func testCloseWhileCallsAreInFlight() async throws {
         // close() on one thread while others call in: every call either completes, sees the client closed, or is
         // cancelled by the close; none touches a freed handle.
