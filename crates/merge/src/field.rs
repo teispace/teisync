@@ -66,6 +66,10 @@ pub enum FieldState {
     Set(BTreeMap<Vec<u8>, SetElement>),
     /// `map`, `map<max>`, `map<min>`: each key's value (or deletion) and stamp.
     Map(BTreeMap<String, (Stamp, Option<Value>)>),
+    /// A state this build doesn't know, from a newer kind (design §14.1 G2/G3): its `FieldStateMsg` encoding,
+    /// kept so the record is stored and passed on unchanged. It reads as null, and no write this build knows
+    /// changes it (they are skipped, the same way on every device).
+    Unknown(Vec<u8>),
 }
 
 /// How many of a counter's latest changes keep their own delta. Older ones fold into the total, so a counter's
@@ -209,6 +213,7 @@ impl FieldState {
             Self::Counter(t) => Value::I64(t.value()),
             Self::Set(m) => Value::List(m.values().filter(|e| e.present()).map(|e| e.value.clone()).collect()),
             Self::Map(m) => Value::Map(m.iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect()),
+            Self::Unknown(_) => Value::Null,
         }
     }
 

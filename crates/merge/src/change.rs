@@ -60,6 +60,10 @@ pub enum Op {
     KvDel { coll: CollectionId, key: Vec<u8> },
     /// Deletes every chunk of a series (the parent's points in append collection `coll`), for good.
     DeleteSeries { coll: CollectionId, parent: RecordId },
+    /// An op this build doesn't know, from a newer device (design §14.1 G2/G3): `bytes` is its `OpMsg` encoding,
+    /// kept so the change is stored and passed on unchanged. Every apply skips it, the same way on every device; it
+    /// names no collection ([`Op::collection`] gives `CollectionId(0)`, which no schema uses) and no record.
+    Unknown { bytes: Vec<u8> },
 }
 
 /// A series chunk (design §4.3): points of one parent record, numbered per parent.
@@ -93,7 +97,7 @@ impl SeriesIndex {
 }
 
 impl Op {
-    /// The collection the op writes to.
+    /// The collection the op writes to; `CollectionId(0)` (no collection) for an unknown op.
     pub fn collection(&self) -> CollectionId {
         match self {
             Self::Create { coll, .. }
@@ -112,7 +116,13 @@ impl Op {
             | Self::KvPut { coll, .. }
             | Self::KvDel { coll, .. }
             | Self::DeleteSeries { coll, .. } => *coll,
+            Self::Unknown { .. } => CollectionId(0),
         }
+    }
+
+    /// Whether this build doesn't know the op ([`Op::Unknown`]).
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
     }
 
     /// The field the op writes to; `None` for ops on a whole record, kv ops and series ops.
@@ -138,7 +148,7 @@ impl Op {
         }
     }
 
-    /// The record the op writes to; `None` for kv ops and series deletes.
+    /// The record the op writes to; `None` for kv ops, series deletes and unknown ops.
     pub fn record(&self) -> Option<RecordId> {
         match self {
             Self::Create { rec, .. }
@@ -154,7 +164,7 @@ impl Op {
             | Self::Delete { rec, .. }
             | Self::Restore { rec, .. }
             | Self::Move { rec, .. } => Some(*rec),
-            Self::KvPut { .. } | Self::KvDel { .. } | Self::DeleteSeries { .. } => None,
+            Self::KvPut { .. } | Self::KvDel { .. } | Self::DeleteSeries { .. } | Self::Unknown { .. } => None,
         }
     }
 }

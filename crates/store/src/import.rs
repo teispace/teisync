@@ -216,8 +216,10 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
             };
             return vec![Op::Append { coll, rec, items, series: None }];
         }
-        let fields = mine.fields.iter().map(|(t, s)| (*t, s.value())).collect();
-        return vec![Op::Create { coll, rec, fields }];
+        // A state this build doesn't know has no op to write it with: it stays behind.
+        let fields =
+            mine.fields.iter().filter(|(_, s)| !matches!(s, FieldState::Unknown(_))).map(|(t, s)| (*t, s.value()));
+        return vec![Op::Create { coll, rec, fields: fields.collect() }];
     };
     if theirs.is_deleted() || c.kind != CollectionKind::Table {
         return Vec::new();
@@ -238,7 +240,8 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
             FieldState::Counter(t) if have.is_none() => {
                 ops.push(Op::Add { coll, rec, tag, delta: t.value() });
             }
-            FieldState::Counter(_) => {}
+            // A state this build doesn't know has no op to write it with.
+            FieldState::Counter(_) | FieldState::Unknown(_) => {}
             FieldState::Set(elems) => {
                 let present = |v: &Value| match have {
                     Some(FieldState::Set(t)) => t.values().any(|e| e.present() && e.value == *v),

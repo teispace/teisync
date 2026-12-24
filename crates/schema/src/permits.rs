@@ -233,10 +233,15 @@ impl<'a> KindRules<'a> {
 
     /// Whether `role` may make `op`; the refusal says why. `exists`: the op's record was there before it (as the
     /// checker holds it): a `Create` of such a record writes its fields over the stored ones, so it is checked as
-    /// an update of each. A collection the schema doesn't have is left to the change's validation.
+    /// an update of each. A collection the schema doesn't have is left to the change's validation, and an op this
+    /// build doesn't know ([`Op::Unknown`]) passes: devices skip it, and a server holds back a change carrying one.
     pub fn permits(&self, role: u16, op: &Op, exists: bool) -> Result<(), String> {
         if !self.writes(role) {
             return Err("this role can't write here".into());
+        }
+        // An op newer than this build: devices skip it, so refusing it would only drop the known ops beside it.
+        if op.is_unknown() {
+            return Ok(());
         }
         let Some(coll) = self.schema.by_id(op.collection()) else { return Ok(()) };
         let built = std::cell::OnceCell::new();

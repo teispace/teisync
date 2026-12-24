@@ -305,6 +305,9 @@ fn group_lost() -> CoreError {
     CoreError::Refused(ErrorKind::Retry, "the push wasn't answered; send it again".into())
 }
 
+/// Why a plain change carrying an op this server doesn't know waits (retryable).
+const UNKNOWN_OP: &str = "an op this server doesn't know waits for the server to be upgraded";
+
 /// A change's fate before commit.
 enum Verdict {
     /// Already answered: send the same answer again.
@@ -861,12 +864,16 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// A change as devices are sent it: without its ops on restricted collections (design §6.3.2), whose records
-    /// reach devices only through their visibility buckets. Every reader gets the same change, so it is cut once.
-    /// The seq stays, so a device's position in the log moves on even when nothing is left.
+    /// reach devices only through their visibility buckets, nor, in a schema with any, ops this build doesn't know.
+    /// Every reader gets the same change, so it is cut once. The seq stays, so a device's position in the log moves
+    /// on even when nothing is left.
     pub(crate) fn for_devices(&self, e: Envelope) -> Envelope {
         match (e, self.schema.as_deref()) {
             (Envelope::Plain(mut cs), Some(schema)) => {
-                cs.ops.retain(|op| !schema.restricted(op.collection()));
+                // An op newer than this build names no collection it can read, so it is kept only where no
+                // collection is restricted.
+                let any_restricted = schema.collections.values().any(teisync_schema::Collection::restricted);
+                cs.ops.retain(|op| if op.is_unknown() { !any_restricted } else { !schema.restricted(op.collection()) });
                 Envelope::Plain(cs)
             }
             (e, _) => e,
@@ -1688,16 +1695,22 @@ impl<S: SyncStore> Server<S> {
                     Verdict::Later(ErrorKind::Conflict, why)
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
-                        Ok(ops) => {
-                            if let Envelope::Plain(cs) = e {
+                        Ok(ops) => match e {
+                            // An op newer than this server (design §14.1 G2/G3): it can neither check nor fold it
+                            // into the records its snapshots serve, so the change waits for an upgraded server.
+                            Envelope::Plain(cs) if ops.as_deref().unwrap_or(&cs.ops).iter().any(Op::is_unknown) => {
+                                Verdict::Later(ErrorKind::Unsupported, UNKNOWN_OP.into())
+                            }
+                            Envelope::Plain(cs) => {
                                 let made = ops.as_deref().unwrap_or(&cs.ops).iter().filter_map(|op| match op {
                                     Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
                                     _ => None,
                                 });
                                 existing.extend(made);
+                                Verdict::Accept(ops)
                             }
-                            Verdict::Accept(ops)
-                        }
+                            Envelope::Sealed(_) => Verdict::Accept(ops),
+                        },
                         Err((kind, why)) => Verdict::Refuse(kind, why),
                     }
                 }

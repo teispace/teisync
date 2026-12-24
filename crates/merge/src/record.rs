@@ -220,7 +220,9 @@ impl Record {
             Op::Delete { .. } => self.set_deleted(true, stamp, None),
             Op::Restore { .. } => self.set_deleted(false, stamp, None),
             Op::Move { to_space, .. } => self.set_deleted(true, stamp, Some(*to_space)),
-            Op::KvPut { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } => return Err(ApplyError::WrongRecord),
+            Op::KvPut { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } | Op::Unknown { .. } => {
+                return Err(ApplyError::WrongRecord);
+            }
         }
         Ok(())
     }
@@ -672,5 +674,47 @@ mod tests {
         let Some(Value::Map(m)) = once.get(META) else { panic!("{:?}", once.get(META)) };
         assert!(!m.iter().any(|(k, _)| k == "k"), "the later del wins: {m:?}");
         assert!(m.iter().any(|(k, v)| k == "j" && *v == Value::I64(2)));
+    }
+
+    #[test]
+    fn unknown_ops_and_states_are_skipped_the_same_way_everywhere() {
+        let rec = RecordId::new_v7(1);
+        let unknown = Op::Unknown { bytes: vec![0x8a, 0x01, 0x00] };
+        assert_eq!(unknown.collection(), CollectionId(0));
+        assert_eq!((unknown.record(), unknown.tag()), (None, None));
+        let mixed = change(1, 10, vec![unknown.clone(), s_op(rec, TITLE, "a".into()), unknown.clone()]);
+        let r = apply_all(rec, &[&mixed], DeletePolicy::DeleteWins);
+        assert_eq!(r.get(TITLE), Some("a".into()), "the known op applies");
+        let mut alone = Record::new(C, rec);
+        assert_eq!(
+            alone.apply(&unknown, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
+            Err(ApplyError::WrongRecord)
+        );
+        assert_eq!(alone, Record::new(C, rec), "an unknown op changes nothing");
+
+        // A field whose state is from a newer kind keeps it: no write this build knows changes it.
+        let state = FieldState::Unknown(vec![0x32, 0x00]);
+        for tag in [TITLE, ODO, LIKES, TAGS, META] {
+            let mut r = Record::new(C, rec);
+            r.fields.insert(tag, state.clone());
+            let writes = change(
+                2,
+                20,
+                vec![
+                    Op::Create { coll: C, rec, fields: vec![(tag, Value::I64(1))] },
+                    s_op(rec, tag, Value::I64(2)),
+                    Op::Add { coll: C, rec, tag, delta: 1 },
+                    Op::SetAdd { coll: C, rec, tag, elem: "x".into() },
+                    Op::Put { coll: C, rec, tag, key: "k".into(), value: 1i64.into() },
+                ],
+            );
+            r.apply_change(&writes, &kinds, DeletePolicy::DeleteWins);
+            assert_eq!(r.fields.get(&tag), Some(&state), "tag {tag:?}");
+            assert_eq!(r.get(tag), Some(Value::Null));
+        }
+    }
+
+    fn s_op(rec: RecordId, tag: FieldTag, value: Value) -> Op {
+        Op::Set { coll: C, rec, tag, value }
     }
 }
