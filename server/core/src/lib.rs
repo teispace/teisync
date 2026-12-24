@@ -1489,6 +1489,7 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// One pass over a server write, its space locked. `ending`: the async intent the write finishes.
+    #[allow(clippy::too_many_lines)] // one transaction, in order
     async fn write_once(
         &self,
         tenant: TenantId,
