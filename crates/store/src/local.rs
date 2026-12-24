@@ -137,6 +137,77 @@ enum Item {
 }
 
 impl Store {
+    /// Erases what this device holds for the account, as [`Store::wipe`] does, but keeps its local spaces: their
+    /// records, kv entries, series, history and pins. Everything else goes, with `secure_delete` on: the synced
+    /// spaces' records (`sync = false` collections in them too), the outbox, "Couldn't sync", cursors, grants,
+    /// sealed key material and the device id. The search indexes are dropped (the next open builds them again from
+    /// what is left), the database is vacuumed and the write-ahead log truncated, so neither file keeps the erased
+    /// content. Nothing is uploaded first.
+    ///
+    /// The file stays, with a new device id: a store opened on it next (for another account, or none) finds the
+    /// local spaces. This store goes on with a fresh in-memory database, as after [`Store::wipe`], so a late call
+    /// writes nothing to the file; drop it. An in-memory store keeps nothing.
+    pub fn wipe_keeping_local(&mut self) -> Result<(), StoreError> {
+        let on_disk = self.conn.path().is_some_and(|p| !p.is_empty());
+        self.conn.pragma_update(None, "secure_delete", true)?;
+        let tx = self.conn.transaction()?;
+        crate::fts::drop_all(&tx)?;
+        let tables: Vec<String> = {
+            let mut st = tx.prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name",
+            )?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        for t in &tables {
+            let q = sqlite::quote(t);
+            // A table keyed by space (`space`, or `_space` in a collection table) keeps the local spaces' rows
+            // (records, kv entries, series, history, pins); any other table is emptied.
+            let column: Option<String> = tx
+                .row(
+                    "SELECT name FROM pragma_table_info(?1) WHERE name IN ('space', '_space') ORDER BY name DESC",
+                    [t],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match (t.as_str(), column) {
+                ("_ts_local_space", _) => {}
+                // The clock goes on, so the local spaces' later writes stamp after their earlier ones.
+                ("_ts_meta", _) => {
+                    tx.exec("DELETE FROM _ts_meta WHERE k <> 'hlc'", [])?;
+                }
+                // Undone changes whose undo is still in the history kept (as history pruning keeps them).
+                ("_ts_undone", _) => {
+                    tx.exec(
+                        "DELETE FROM _ts_undone WHERE NOT EXISTS (SELECT 1 FROM _ts_history h WHERE h.change_id = \
+                         _ts_undone.change_id) OR NOT EXISTS (SELECT 1 FROM _ts_history h WHERE h.change_id = \
+                         _ts_undone.undo)",
+                        [],
+                    )?;
+                }
+                (_, Some(c)) => {
+                    let c = sqlite::quote(&c);
+                    tx.exec(
+                        &format!(
+                            "DELETE FROM {q} WHERE NOT EXISTS (SELECT 1 FROM _ts_local_space l WHERE l.space = {q}.{c})"
+                        ),
+                        [],
+                    )?;
+                }
+                (_, None) => {
+                    tx.exec(&format!("DELETE FROM {q}"), [])?;
+                }
+            }
+        }
+        crate::store::set_meta(&tx, "device_id", teisync_foundation::DeviceId::new_random().as_bytes())?;
+        tx.commit()?;
+        if on_disk {
+            // Rewrites the file without the freed pages, then empties the log.
+            self.conn.execute_batch("VACUUM")?;
+            self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        self.retire()
+    }
+
     /// Makes a space that lives only on this device: guest data before sign-in, drafts that must never leave.
     /// Everything written to it stays here; [`Store::copy_to_local`] copies synced data into it.
     pub fn create_local_space(&mut self, kind: &str) -> Result<SpaceId, StoreError> {

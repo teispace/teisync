@@ -372,6 +372,10 @@ enum Method {
   METHOD_LOST_CLAIMS = 430;
   // DismissLostClaimsRequest -> DismissLostClaimsReply. Takes changes off METHOD_LOST_CLAIMS. Local.
   METHOD_DISMISS_LOST_CLAIMS = 431;
+  // WipeRequest -> WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
+  // of it but the local spaces. The engine is spent afterwards: later calls and streams fail with INVALID; close
+  // it. Local.
+  METHOD_WIPE = 450;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2168,6 +2172,21 @@ message DismissLostClaimsRequest {
 
 // The changes are off the list.
 message DismissLostClaimsReply {}
+
+// Erases what this device holds for the account, without uploading anything (flush first, or let the person
+// choose to discard): sync stops; the database (records, outbox, "Couldn't sync", cursors, sealed keys, the device
+// id) is scrubbed with secure_delete; the keys in memory are zeroed; staged uploads and cached downloads are
+// deleted. The host then removes the account root key and the sign-in from its key store, closes the engine and
+// opens a new one for the next account.
+message WipeRequest {
+  // false: the database files are removed too. true: the local spaces (spaces that live only on this device, such
+  // as one IMPORT_SPACE read in, or guest data) and the files their records refer to stay; the database file stays,
+  // vacuumed, with a new device id, and an engine opened on the same path (and store key) finds them.
+  bool keep_local = 1;
+}
+
+// Wiped.
+message WipeReply {}
 
 // Opens a space that sleeps: archived spaces aren't pulled until they move, so call this when the person opens one.
 message WakeSpaceRequest {

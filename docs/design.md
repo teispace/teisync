@@ -2553,18 +2553,25 @@ export class TeisyncEvents {
   change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
-  store. "Keep a copy" is `copy_to_local` into a local space.
+  store. "Keep a copy" is `copy_to_local` into a local space, then `wipe_keeping_local()`: it erases the same way
+  (synced spaces' records, `sync = false` collections in them too, the outbox, "Couldn't sync", cursors, grants,
+  sealed keys, the device id, other staged and cached files) but keeps the local spaces (records, kv entries,
+  series, history, pins) and the files their records refer to. The database file stays, vacuumed and with its WAL
+  truncated so it holds none of the erased content, under a new device id; search indexes are built again at the
+  next open. Either way the client is spent (it runs on an empty in-memory database): the app drops it and opens a
+  new one, on the same path to find the local spaces. Apps on the bindings call C ABI `METHOD_WIPE` (450,
+  `keep_local`); the engine then refuses every later call and stream with `INVALID`, and Swift and Kotlin
+  `wipe(keepLocal:)` close the client.
 - **A removed device stops for good** (`DeviceRevoked`, #182). When another of the account's devices or the app's
   backend removes a device (§7.3), the server ends its session with an `unauthorized` `Error` marked
   `device_revoked` (sync.proto field 6): at once on an open connection, else at its next handshake, which the
   server refuses whatever token it holds. A device that knows the mark stops syncing for good (its key and file
   tasks too; `start` does nothing) and turns its status to `Revoked` (`SYNC_STATUS_REVOKED`). It keeps its data: the
   device never erases itself on the server's word. The app tells the person and erases when it chooses (`wipe()`,
-  or closing the client and deleting its database files), then removes the account root key and the sign-in from
-  its key store (a client opened again with them would register as a new device). Opened again before that, the
-  device is refused again and reports `Revoked` again, still with its data. A device that predates the mark reads a
-  plain `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never
-  stops a device for good.
+  C ABI `METHOD_WIPE`), then removes the account root key and the sign-in from its key store (a client opened
+  again with them would register as a new device). Opened again before that, the device is refused again and
+  reports `Revoked` again, still with its data. A device that predates the mark reads a plain `unauthorized`, as
+  before. Only a session-wide `unauthorized` carries it: an error about one request never stops a device for good.
   `SpaceRevoked` needs nothing new: a space the account lost access to leaves the handshake's or an open
   connection's list of spaces, and the device drops it (above). Clients skip a frame kind newer than they are
   (its body decodes as none) instead of dropping the connection, so later server frames are additive.

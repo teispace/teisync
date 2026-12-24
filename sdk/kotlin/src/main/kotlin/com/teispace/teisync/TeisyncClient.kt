@@ -225,6 +225,7 @@ import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
 import com.teispace.teisync.proto.client.v1.wakeSpaceRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
+import com.teispace.teisync.proto.client.v1.wipeRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
@@ -775,8 +776,8 @@ public class TeisyncClient(
     /**
      * The sync status: the current one first, then each change (coalesced while the collector is busy).
      * `SYNC_STATUS_REVOKED`: this device was removed from its account. Sync stays off for good and the data stays:
-     * tell the person, and when the app chooses, close the client, delete its database files and remove the account
-     * root key from the Keystore.
+     * tell the person, and when the app chooses, [wipe] and remove the account root key and the sign-in from the
+     * Keystore.
      */
     public fun status(): Flow<SyncStatus> =
         stream(Method.METHOD_STATUS, statusRequest {}) { StatusItem.parseFrom(it).status }
@@ -1246,6 +1247,24 @@ public class TeisyncClient(
     /** Takes the claims of [changes] off [lostClaims] once the app has told the person. Local. */
     public suspend fun dismissLostClaims(changes: List<ByteString>) {
         call(Method.METHOD_DISMISS_LOST_CLAIMS, dismissLostClaimsRequest { this.changes.addAll(changes) })
+    }
+
+    /**
+     * Erases what this device holds for the account, at sign-out or once [status] says `SYNC_STATUS_REVOKED`.
+     * Nothing is uploaded first. Sync stops; the database (records, the outbox, "Couldn't sync", cursors, sealed keys,
+     * the device id) is scrubbed and its files deleted; the keys in memory are zeroed; staged uploads and cached
+     * downloads are deleted.
+     *
+     * [keepLocal]: the local spaces (a space [importSpace] read in, guest data) and the files their records refer to
+     * stay. The database file stays, scrubbed, with a new device id, and a client opened on the same path (and store
+     * key) finds them.
+     *
+     * The client is closed afterwards. Then remove the account root key and the sign-in from the Keystore, and open a
+     * new client for the next account. Local.
+     */
+    public suspend fun wipe(keepLocal: Boolean = false) {
+        call(Method.METHOD_WIPE, wipeRequest { this.keepLocal = keepLocal })
+        close()
     }
 
     /**
