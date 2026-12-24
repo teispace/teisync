@@ -2553,7 +2553,10 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
         }
         Some(Envelope::Sealed(s))
     } else {
-        postcard::from_bytes(body).ok().map(Envelope::Plain)
+        // Ops an earlier build stored as unknown and this one knows read as what they are (design §4.3).
+        let mut cs: ChangeSet = postcard::from_bytes(body).ok()?;
+        teisync_proto::reread_change(&mut cs);
+        Some(Envelope::Plain(cs))
     }
 }
 

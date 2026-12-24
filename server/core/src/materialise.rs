@@ -173,6 +173,14 @@ pub(crate) fn search_row(schema: &Schema, key: RecordKey, rec: &Record) -> Optio
     Some(SearchUpsert { key, terms: (!terms.is_empty()).then_some(terms) })
 }
 
+/// A stored record, decoded. Field states an earlier build stored as unknown and this one knows read as what they
+/// are (design §4.3), so folds, reads and snapshots see them as a server that knew them from the start would.
+pub(crate) fn stored_record(body: &[u8]) -> Option<Record> {
+    let mut rec = postcard::from_bytes::<Record>(body).ok()?;
+    teisync_proto::reread_record(&mut rec);
+    Some(rec)
+}
+
 /// The stored records under `keys` (any order, repeats allowed), decoded; `None` for a key with no record yet.
 pub(crate) async fn load<W: SpaceWrite + Send>(
     w: &mut W,
@@ -187,9 +195,8 @@ pub(crate) async fn load<W: SpaceWrite + Send>(
     keys.into_iter()
         .zip(rows)
         .map(|(key, row)| {
-            let rec = row
-                .map(|r| postcard::from_bytes::<Record>(&r.body).map_err(|_| CoreError::Corrupt(r.seq)))
-                .transpose()?;
+            let rec =
+                row.map(|r| crate::materialise::stored_record(&r.body).ok_or(CoreError::Corrupt(r.seq))).transpose()?;
             Ok((key, rec))
         })
         .collect()

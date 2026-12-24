@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value as Json, json};
 use teisync_foundation::{CollectionId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
-use teisync_merge::Record;
 use teisync_schema::{Collection, Schema, search};
 use teisync_storage::{RecordKey, SearchTerm, SearchUpsert, StoreError, SyncStore};
 
@@ -135,7 +134,7 @@ impl<S: SyncStore> Server<S> {
         for (key, row) in keys.into_iter().zip(rows) {
             // Deleted since it was indexed, or gone: not a hit.
             let Some(row) = row.filter(|r| !r.deleted) else { continue };
-            let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+            let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
             let terms = search_row(schema, key, &record).and_then(|r| r.terms).unwrap_or_default();
             let score = search::server_score(&terms, &words);
             self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
@@ -188,7 +187,7 @@ impl<S: SyncStore> Server<S> {
             after = page.last().map(|r| (r.tenant, r.space, r.row.key.rec));
             let mut rows: BTreeMap<(TenantId, SpaceId), Vec<(SearchUpsert, Seq)>> = BTreeMap::new();
             for r in page {
-                let Ok(rec) = postcard::from_bytes::<Record>(&r.row.body) else {
+                let Some(rec) = crate::materialise::stored_record(&r.row.body) else {
                     out.skipped += 1;
                     continue;
                 };

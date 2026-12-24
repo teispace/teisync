@@ -1,0 +1,214 @@
+//! Ops and field states an earlier build stored as unknown apply once a build knows them (design §4.3): a device
+//! that heard of a reset before it was upgraded ends where a device that knew resets from the start is.
+#![allow(clippy::unwrap_used)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use prost::Message;
+use teisync_foundation::{
+    ChangeId, Clock, CollectionId, DeviceId, FieldTag, Hlc, RecordId, Seq, SpaceId, Stamp, Value,
+};
+use teisync_merge::{ChangeSet, DeletePolicy, FieldState, MergeKind, Op, Record};
+use teisync_proto::pb::{FieldStateMsg, OpMsg};
+use teisync_schema::Schema;
+use teisync_store::Store;
+
+const SCHEMA: &str = r#"
+version = 1
+[collections.task]
+id = 1
+[collections.task.fields]
+name     = { tag = 1, type = "text" }
+best     = { tag = 7, type = "i64", merge = "max", resettable = true }
+"#;
+
+const BEST: FieldTag = FieldTag(7);
+
+struct TestClock(AtomicU64);
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+fn schema() -> Arc<Schema> {
+    Arc::new(Schema::from_toml(SCHEMA).unwrap())
+}
+
+fn device() -> Store {
+    Store::open_in_memory(schema(), Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap()
+}
+
+fn open(path: &Path) -> Store {
+    Store::open(path, schema(), Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap()
+}
+
+fn temp_path() -> PathBuf {
+    std::env::temp_dir().join(format!("teisync-unknown-{}.db", ChangeId::new_random()))
+}
+
+fn remove_db(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.to_path_buf().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// The store at `path` as a build that knew less left it: an upgrade opens it next.
+fn as_an_older_build_left_it(path: &Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute("UPDATE _ts_meta SET v = x'00' WHERE k = 'known_members'", []).unwrap();
+}
+
+/// Ops the store keeps to apply later.
+fn noted(path: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row("SELECT count(*) FROM _ts_unknown", [], |r| r.get(0)).unwrap()
+}
+
+/// What a build that doesn't know `Reset` decodes of a change: each reset as an unknown op holding its encoding.
+fn as_an_older_build_reads(cs: &ChangeSet) -> ChangeSet {
+    let ops = cs
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Reset { .. } => Op::Unknown { bytes: OpMsg::try_from(op.clone()).unwrap().encode_to_vec() },
+            _ => op.clone(),
+        })
+        .collect();
+    ChangeSet { ops, ..cs.clone() }
+}
+
+type Rows = Vec<(Vec<u8>, bool, Vec<(String, Value)>)>;
+
+fn rows(s: &Store, space: SpaceId) -> Rows {
+    let mut rows: Vec<_> = s
+        .list(space, "task", false)
+        .unwrap()
+        .into_iter()
+        .chain(s.list(space, "task", true).unwrap())
+        .map(|r| (r.id.as_bytes().to_vec(), r.deleted, r.fields.into_iter().collect()))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+/// A device that heard of resets before it knew them skips them (the larger old value stays), keeps them, and once
+/// upgraded applies them: it ends where a device that knew them from the start is, and opening again changes
+/// nothing.
+#[test]
+fn a_reset_heard_before_an_upgrade_applies_after_it() {
+    let space = SpaceId::new_v7(1);
+    let (mut a, mut b) = (device(), device());
+    let mut log: Vec<(Seq, ChangeSet)> = Vec::new();
+    let take = |s: &mut Store, log: &mut Vec<(Seq, ChangeSet)>| {
+        for cs in s.pending(space, 10).unwrap() {
+            let seq = Seq(log.len() as u64 + 1);
+            s.ack(cs.change_id, seq).unwrap();
+            log.push((seq, cs));
+        }
+    };
+    let (task, _) = a.write(space, |w| w.create("task", [("name", "t".into()), ("best", 40.into())])).unwrap();
+    take(&mut a, &mut log);
+    b.apply_remote(space, &log).unwrap();
+    // Offline: `b` records 90, `a` starts a new season at 5 and then records 7 in it.
+    b.write(space, |w| w.set("task", task, "best", 90)).unwrap();
+    a.write(space, |w| w.reset("task", task, "best", 5)).unwrap();
+    a.write(space, |w| w.set("task", task, "best", 7)).unwrap();
+    take(&mut b, &mut log);
+    take(&mut a, &mut log);
+    assert!(log[1..].iter().all(|(_, cs)| matches!(&cs.ops[..], [Op::Reset { .. }])), "every write here is a reset");
+
+    let mut knew = device();
+    knew.apply_remote(space, &log).unwrap();
+    assert_eq!(knew.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(7));
+
+    let path = temp_path();
+    let mut older = open(&path);
+    let heard: Vec<_> = log.iter().map(|(seq, cs)| (*seq, as_an_older_build_reads(cs))).collect();
+    older.apply_remote(space, &heard).unwrap();
+    assert_eq!(older.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(40), "the resets are skipped");
+    drop(older);
+    assert_eq!(noted(&path), 3);
+
+    // Opened by the same build: nothing is read again.
+    drop(open(&path));
+    assert_eq!(noted(&path), 3);
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    assert_eq!(upgraded.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(7));
+    assert_eq!(rows(&upgraded, space), rows(&knew, space));
+    drop(upgraded);
+    assert_eq!(noted(&path), 0, "nothing is left to apply");
+
+    as_an_older_build_left_it(&path);
+    let again = open(&path);
+    assert_eq!(rows(&again, space), rows(&knew, space), "reading again changes nothing");
+    drop(again);
+    remove_db(&path);
+}
+
+/// A field state of a newer kind came in a snapshot page: a write to it is skipped and kept, and once upgraded the
+/// state reads as what it is and the write applies to it, as on a device that knew the state from the start. An op
+/// the upgraded build still doesn't know stays kept.
+#[test]
+fn a_write_an_unknown_state_held_off_applies_after_an_upgrade() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task) = (CollectionId(1), RecordId::new_v7(5));
+    let writer = DeviceId::new_random();
+    let stamp = |ms| Stamp::new(Hlc::new(ms, 0), writer);
+    let kind_of = |t: FieldTag| (t == BEST).then_some(MergeKind::Max);
+    let mut rec = Record::new(coll, task);
+    let create = Op::Create { coll, rec: task, fields: vec![(FieldTag(1), "t".into())] };
+    rec.apply(&create, stamp(10), ChangeId::new_random(), &kind_of, DeletePolicy::default()).unwrap();
+    let reset = Op::Reset { coll, rec: task, tag: BEST, generation: 0, value: Value::I64(5) };
+    rec.apply(&reset, stamp(20), ChangeId::new_random(), &kind_of, DeletePolicy::default()).unwrap();
+    assert!(matches!(rec.fields.get(&BEST), Some(FieldState::Ranked { generation: 0, .. })));
+    let mut unknown_to_it = rec.clone();
+    let encoded = FieldStateMsg::from(rec.fields[&BEST].clone()).encode_to_vec();
+    unknown_to_it.fields.insert(BEST, FieldState::Unknown(encoded));
+
+    // A plain set ranks at generation 0, the state's: the larger value wins.
+    let change = |ms, ops| ChangeSet {
+        change_id: ChangeId::new_random(),
+        space_id: space,
+        device_id: writer,
+        device_seq: teisync_foundation::DeviceSeq(ms),
+        base_seq: Seq(1),
+        hlc: Hlc::new(ms, 0),
+        schema: 1,
+        mutation: None,
+        ops,
+    };
+    let later = vec![
+        (Seq(2), change(30, vec![Op::Set { coll, rec: task, tag: BEST, value: Value::I64(90) }])),
+        (Seq(3), change(40, vec![Op::Set { coll, rec: task, tag: FieldTag(1), value: "u".into() }])),
+        (Seq(4), change(50, vec![Op::Unknown { bytes: vec![0x9a, 0x06, 0x00] }])),
+    ];
+
+    let mut knew = device();
+    knew.apply_snapshot_page(space, Seq(1), true, &[], &[], &[rec], &[], &[], false).unwrap();
+    knew.apply_remote(space, &later).unwrap();
+    assert_eq!(knew.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(90));
+
+    let path = temp_path();
+    let mut older = open(&path);
+    older.apply_snapshot_page(space, Seq(1), true, &[], &[], &[unknown_to_it], &[], &[], false).unwrap();
+    older.apply_remote(space, &later).unwrap();
+    let row = older.get(space, "task", task).unwrap().unwrap();
+    assert_eq!((row.get("name"), row.get("best")), (Value::from("u"), Value::Null), "the state reads as null");
+    drop(older);
+    assert_eq!(noted(&path), 2, "the held-off set and the op nobody here knows");
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    assert_eq!(upgraded.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(90));
+    assert_eq!(rows(&upgraded, space), rows(&knew, space));
+    drop(upgraded);
+    assert_eq!(noted(&path), 1, "the op this build doesn't know either stays");
+    remove_db(&path);
+}

@@ -4302,11 +4302,13 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "proptest",
+ "prost",
  "rusqlite",
  "serde",
  "serde_json",
  "teisync-foundation",
  "teisync-merge",
+ "teisync-proto",
  "teisync-schema",
  "teisync-sqlite-sys",
  "thiserror",

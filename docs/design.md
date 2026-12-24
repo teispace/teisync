@@ -2495,6 +2495,8 @@ export class TeisyncEvents {
   | `_ts_history` | per-record diffs of each change, for `history_days` collections |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
+  | `_ts_unknown` | ops the confirmed state couldn't take (§4.3): an op of a newer kind, or a write a field state of a newer kind held off, with its change, seq and stamp, in the order they came. When the store opens with a build whose known ops and states (`_ts_meta`) differ from the last one's, those it can now apply apply at their seq and the visible state is rebuilt, so it ends as a device that knew them from the start; the rest stay. A snapshot of a readable or server space drops those up to its seq (the server folded them in) |
+  | `_ts_unknown_state` | records whose confirmed state holds a field state of a newer kind: read again, on that same open, before the ops |
 
 - **Reads:**
   - A typed query plan from the schema: filters, order, limit, joins on `ref`.

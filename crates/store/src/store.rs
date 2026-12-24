@@ -85,10 +85,12 @@ impl Store {
         Self::with_connection(Connection::open_in_memory()?, schema, wall)
     }
 
-    fn with_connection(conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
+    fn with_connection(mut conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
         conn.set_prepared_statement_cache_capacity(crate::sql::CACHE_CAPACITY);
         crate::fts::register(&conn)?;
         engine::prepare(&conn, &schema)?;
+        // What an earlier build stored as unknown and this one knows applies now (design §4.3).
+        crate::unknown::replay(&mut conn, &schema)?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
             DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?
         } else {
@@ -898,6 +900,10 @@ pub(crate) fn apply_base(
     change: ChangeId,
     counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
+    // An op of a newer kind: skipped, and kept for a build that knows it (design §4.3).
+    if op.is_unknown() {
+        return crate::unknown::note_op(conn, space, change, (seq, stamp), op);
+    }
     // Series chunks have one copy, visible from the start (see `series`); the tags go with the visible apply.
     if series::apply(conn, schema, space, op, &mut ChangeTags::default())? {
         return Ok(());
@@ -914,6 +920,10 @@ pub(crate) fn apply_base(
                 return Ok(());
             }
             let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+            // A write a field state of a newer kind holds off, kept like an unknown op.
+            if let Some(held) = rec.blocked(op) {
+                crate::unknown::note_op(conn, space, change, (seq, stamp), &held)?;
+            }
             let (kind_of, policy) = kinds(schema, coll);
             let counted = counted.entry((coll, id)).or_default();
             let _ = rec.apply_op(op, stamp, change, Some(seq), &kind_of, policy, counted);
@@ -1036,6 +1046,9 @@ pub(crate) fn save_base(conn: &Connection, space: SpaceId, rec: &Record) -> Resu
         "INSERT OR REPLACE INTO _ts_base (space, coll, id, state) VALUES (?1, ?2, ?3, ?4)",
         params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?],
     )?;
+    if rec.holds_unknown() {
+        crate::unknown::note_record(conn, space, rec)?;
+    }
     Ok(())
 }
 
@@ -1219,7 +1232,7 @@ pub(crate) fn rebuild(
 }
 
 /// A space's mode from the last handshake's grants, if this device has one.
-fn grant_mode(conn: &Connection, space: SpaceId) -> Result<Option<SpaceMode>, StoreError> {
+pub(crate) fn grant_mode(conn: &Connection, space: SpaceId) -> Result<Option<SpaceMode>, StoreError> {
     let mode: Option<i16> =
         conn.row("SELECT mode FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0)).optional()?;
     Ok(mode.and_then(SpaceMode::from_code))
