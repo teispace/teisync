@@ -37,6 +37,7 @@ import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
 import com.teispace.teisync.proto.client.v1.LeaveWithReply
 import com.teispace.teisync.proto.client.v1.LeftSpacesReply
+import com.teispace.teisync.proto.client.v1.LostClaimsReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
 import com.teispace.teisync.proto.client.v1.LinkCodeReply
 import com.teispace.teisync.proto.client.v1.LinkFinishReply
@@ -101,6 +102,7 @@ import com.teispace.teisync.proto.client.v1.detachSpaceRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.dismissLeftSpacesRequest
+import com.teispace.teisync.proto.client.v1.dismissLostClaimsRequest
 import com.teispace.teisync.proto.client.v1.dropLiveShareRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.evictedRequest
@@ -121,6 +123,7 @@ import com.teispace.teisync.proto.client.v1.kvGetRequest
 import com.teispace.teisync.proto.client.v1.leaveRequest
 import com.teispace.teisync.proto.client.v1.leaveWithRequest
 import com.teispace.teisync.proto.client.v1.leftSpacesRequest
+import com.teispace.teisync.proto.client.v1.lostClaimsRequest
 import com.teispace.teisync.proto.client.v1.linkApproveRequest
 import com.teispace.teisync.proto.client.v1.linkBeginRequest
 import com.teispace.teisync.proto.client.v1.linkCancelRequest
@@ -380,6 +383,7 @@ public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 /** A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`. */
 public typealias LeftSpace = com.teispace.teisync.proto.client.v1.LeftSpace
+public typealias LostClaim = com.teispace.teisync.proto.client.v1.LostClaim
 
 /** A record a search found ([TeisyncClient.search]): `space`, `id`, `score` (BM25, higher is better), `snippet`. */
 public typealias SearchHit = com.teispace.teisync.proto.client.v1.SearchHit
@@ -1218,6 +1222,19 @@ public class TeisyncClient(
     /** Takes [spaces] off [leftSpaces] once the app has told the person. Local. */
     public suspend fun dismissLeftSpaces(spaces: List<ByteString>) {
         call(Method.METHOD_DISMISS_LEFT_SPACES, dismissLeftSpacesRequest { this.spaces.addAll(spaces) })
+    }
+
+    /**
+     * This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
+     * can tell the person ("that name was taken"). [changes] names the changes in `lostClaimsList` as it happens;
+     * this list keeps them until [dismissLostClaims]. A write still pending shows as written, tentatively. Local.
+     */
+    public suspend fun lostClaims(): List<LostClaim> =
+        LostClaimsReply.parseFrom(call(Method.METHOD_LOST_CLAIMS, lostClaimsRequest {})).claimsList
+
+    /** Takes the claims of [changes] off [lostClaims] once the app has told the person. Local. */
+    public suspend fun dismissLostClaims(changes: List<ByteString>) {
+        call(Method.METHOD_DISMISS_LOST_CLAIMS, dismissLostClaimsRequest { this.changes.addAll(changes) })
     }
 
     /**

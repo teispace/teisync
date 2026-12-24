@@ -84,7 +84,9 @@ impl Store {
                 "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
                  SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
                 [since],
-            )?;
+            )?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
+            // they go pending until the log read again gives them their seqs anew (design §4.2).
+            crate::claims::unsequence(&tx, &self.schema)?;
         }
         tx.commit()?;
         Ok(restored)
@@ -201,7 +203,7 @@ pub(crate) fn repush_taken(
         if let Some(b) = before.as_mut() {
             b.note(conn, schema, space, op)?;
         }
-        apply_base(conn, schema, space, op, stamp, change, &mut counted)?;
+        apply_base(conn, schema, space, op, (seq, stamp), change, &mut counted)?;
     }
     if let Some(b) = before {
         b.record(conn, schema, space, change, stamp, now_ms)?;

@@ -896,6 +896,9 @@ class TeisyncClientTest {
                 assertTrue(client.quarantined().isEmpty())
                 assertTrue("no handshake yet: nothing dropped", client.leftSpaces().isEmpty())
                 client.dismissLeftSpaces(listOf(space))
+                assertTrue("offline: no claim decided", client.lostClaims().isEmpty())
+                client.dismissLostClaims(listOf(reply.changeId))
+                assertInvalid { client.dismissLostClaims(listOf(ByteString.copyFrom(byteArrayOf(1, 2, 3)))) }
                 assertInvalid { client.dismissLeftSpaces(listOf(ByteString.copyFrom(byteArrayOf(1, 2, 3)))) }
                 // Waking a space is a request to pull it, offline too.
                 client.wakeSpace(space)

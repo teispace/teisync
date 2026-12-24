@@ -232,6 +232,7 @@ pub fn merge_name(m: MergeKind) -> &'static str {
         MergeKind::Review => "review",
         MergeKind::MapMax => "map<max>",
         MergeKind::MapMin => "map<min>",
+        MergeKind::FirstWins => "first_wins",
         _ => "lww",
     }
 }

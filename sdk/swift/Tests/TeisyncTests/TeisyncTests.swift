@@ -881,6 +881,15 @@ final class TeisyncTests: XCTestCase {
         let left = try await client.leftSpaces()
         XCTAssertTrue(left.isEmpty, "no handshake yet: nothing dropped")
         try await client.dismissLeftSpaces([space])
+        let lost = try await client.lostClaims()
+        XCTAssertTrue(lost.isEmpty, "offline: no claim decided")
+        try await client.dismissLostClaims([Data(repeating: 1, count: 16)])
+        do {
+            try await client.dismissLostClaims([Data([1, 2, 3])])
+            XCTFail("a change id has 16 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         do {
             try await client.dismissLeftSpaces([Data([1, 2, 3])])
             XCTFail("a space id has 16 bytes")

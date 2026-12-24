@@ -1063,7 +1063,8 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
     })
 }
 
-/// The flags that change how a field's writes are checked or merged (design §4.2): `strict` and `resettable`.
+/// The flags that change how a field's writes are checked or merged (design §4.2): `strict` and `resettable`, and
+/// `first_wins`, which needs the server's order.
 fn merge_flags(at: &str, rf: &RawField, ty: &FieldType, merge: MergeKind) -> Result<(), SchemaError> {
     // The server checks a strict ref's target in clear: not a value it seals.
     if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
@@ -1072,6 +1073,10 @@ fn merge_flags(at: &str, rf: &RawField, ty: &FieldType, merge: MergeKind) -> Res
     // A reset travels as its own op with a generation; a local field never travels.
     if rf.resettable && (!matches!(merge, MergeKind::Max | MergeKind::Min) || rf.local) {
         return Err(bad(format!("field `{at}`: only synced `max` and `min` fields are `resettable`")));
+    }
+    // The server's order decides: a field that never reaches it has none.
+    if merge == MergeKind::FirstWins && rf.local {
+        return Err(bad(format!("field `{at}`: a `first_wins` field is decided by the server's order: not `local`")));
     }
     Ok(())
 }
@@ -1266,6 +1271,7 @@ fn parse_merge(s: &str) -> Option<MergeKind> {
         "review" => MergeKind::Review,
         "map<max>" => MergeKind::MapMax,
         "map<min>" => MergeKind::MapMin,
+        "first_wins" => MergeKind::FirstWins,
         _ => return None,
     })
 }
@@ -1495,6 +1501,20 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
         ] {
             assert!(field(bad).unwrap_err().to_string().contains("resettable"), "{bad}");
         }
+    }
+
+    #[test]
+    fn first_wins() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "text", merge = "first_wins""#).unwrap();
+        assert_eq!(s.collection("p").unwrap().merge_kind(FieldTag(1)), Some(MergeKind::FirstWins));
+        assert_eq!(crate::merge_name(MergeKind::FirstWins), "first_wins");
+        field(r#"type = "uuid", merge = "first_wins""#).unwrap();
+        assert!(field(r#"type = "set<text>", merge = "first_wins""#).unwrap_err().to_string().contains("doesn't fit"));
+        let local = field(r#"type = "text", merge = "first_wins", local = true"#).unwrap_err();
+        assert!(local.to_string().contains("first_wins"), "{local}");
     }
 
     #[test]

@@ -110,6 +110,7 @@ public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
 /// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
 public typealias LeftSpace = Teisync_Client_V1_LeftSpace
+public typealias LostClaim = Teisync_Client_V1_LostClaim
 /// A record a search found: `space`, `id`, `score` (BM25, higher is better) and `snippet` when one was asked for
 /// (`hasSnippet`).
 public typealias SearchHit = Teisync_Client_V1_SearchHit
@@ -2203,6 +2204,22 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_DismissLeftSpacesRequest()
         req.spaces = spaces
         let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
+    }
+
+    /// This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
+    /// can tell the person ("that name was taken"). `changes()` names the changes in `lostClaims` as it happens; this
+    /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. Local.
+    public func lostClaims() async throws -> [LostClaim] {
+        let reply: Teisync_Client_V1_LostClaimsReply =
+            try await call(.lostClaims, Teisync_Client_V1_LostClaimsRequest())
+        return reply.claims
+    }
+
+    /// Takes the claims of `changes` off `lostClaims()` once the app has told the person. Local.
+    public func dismissLostClaims(_ changes: [Data]) async throws {
+        var req = Teisync_Client_V1_DismissLostClaimsRequest()
+        req.changes = changes
+        let _: Teisync_Client_V1_DismissLostClaimsReply = try await call(.dismissLostClaims, req)
     }
 
     /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never

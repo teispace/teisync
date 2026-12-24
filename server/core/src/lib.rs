@@ -1137,12 +1137,18 @@ impl<S: SyncStore> Server<S> {
         if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
             && let Some(schema) = &self.schema
         {
-            let accepted: Vec<&ChangeSet> = stored
+            // Each accepted change with the seq the commit gives it: the next ones after the space's, in order.
+            let mut at = info.seq;
+            let accepted: Vec<(Seq, &ChangeSet)> = stored
                 .iter()
                 .zip(&verdicts)
-                .filter_map(|(e, v)| match (e, v) {
-                    (Envelope::Plain(cs), Verdict::Accept(_)) => Some(cs),
-                    _ => None,
+                .filter(|(_, v)| matches!(v, Verdict::Accept(_)))
+                .filter_map(|(e, _)| {
+                    at = Seq(at.0 + 1);
+                    match e {
+                        Envelope::Plain(cs) => Some((at, cs)),
+                        Envelope::Sealed(_) => None,
+                    }
                 })
                 .collect();
             let streams = self.streams_for(&info);
@@ -1431,7 +1437,7 @@ impl<S: SyncStore> Server<S> {
                 g.check(schema, cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
             }
             let streams = self.streams_for(&info);
-            let folded = materialise::fold(&mut w, schema, &[cs], &streams).await?;
+            let folded = materialise::fold(&mut w, schema, &[(Seq(info.seq.0 + 1), cs)], &streams).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
         let buckets = rules::touched(&batch.buckets);

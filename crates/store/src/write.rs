@@ -195,7 +195,7 @@ impl<'a> Writer<'a> {
             self.schema,
             self.space,
             op,
-            self.stamp,
+            (None, self.stamp),
             self.change,
             &mut self.tags,
             &mut self.counted,

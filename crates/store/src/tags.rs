@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use teisync_foundation::{CollectionId, RecordId, SpaceId};
+use teisync_foundation::{ChangeId, CollectionId, RecordId, SpaceId};
 
 /// The records and kv collections one commit changed.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -14,12 +14,15 @@ pub struct ChangeTags {
     /// Spaces the account lost access to, whose data this device just dropped ([`crate::Store::left_spaces`]). Their
     /// records are in `records` and `kv` too, so views showing them refresh.
     pub left: BTreeSet<SpaceId>,
+    /// This device's changes that lost a `first_wins` claim to an earlier one in the server's order
+    /// ([`crate::Store::lost_claims`]).
+    pub lost_claims: BTreeSet<ChangeId>,
 }
 
 impl ChangeTags {
     /// Whether nothing changed.
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty() && self.kv.is_empty() && self.left.is_empty()
+        self.records.is_empty() && self.kv.is_empty() && self.left.is_empty() && self.lost_claims.is_empty()
     }
 
     /// Whether a collection of a space changed (a watched list re-runs when this is true).
@@ -37,5 +40,6 @@ impl ChangeTags {
         }
         self.kv.extend(other.kv);
         self.left.extend(other.left);
+        self.lost_claims.extend(other.lost_claims);
     }
 }
