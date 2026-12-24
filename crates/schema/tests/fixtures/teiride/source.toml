@@ -1,0 +1,6 @@
+# Where schema.toml and released.toml come from: the app's file at the commit that last changed it, and at the change
+# before (scripts/app-schemas.sh writes this file).
+repository = "teiride/teiride-app"
+path = "core/crates/sync/schema.toml"
+commit = "b839aa472a15166d6d263d620959c108c19c0ecf"
+released_commit = "6c77fdf0ad6b41f43ed25435c713df125927d08b"
