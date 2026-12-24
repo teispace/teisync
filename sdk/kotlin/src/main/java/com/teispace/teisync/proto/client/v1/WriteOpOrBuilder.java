@@ -257,5 +257,24 @@ public interface WriteOpOrBuilder extends
    */
   com.teispace.teisync.proto.client.v1.WriteOp.Append getAppend();
 
+  /**
+   * <pre>
+   * The one record for a key: created under its derived id unless this device holds it already.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+   * @return Whether the ensure field is set.
+   */
+  boolean hasEnsure();
+  /**
+   * <pre>
+   * The one record for a key: created under its derived id unless this device holds it already.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Ensure ensure = 14;</code>
+   * @return The ensure.
+   */
+  com.teispace.teisync.proto.client.v1.WriteOp.Ensure getEnsure();
+
   public com.teispace.teisync.proto.client.v1.WriteOp.OpCase getOpCase();
 }

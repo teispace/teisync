@@ -12,7 +12,8 @@ public interface WriteReplyOrBuilder extends
 
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -21,7 +22,8 @@ public interface WriteReplyOrBuilder extends
   java.util.List<com.google.protobuf.ByteString> getCreatedList();
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>
@@ -30,7 +32,8 @@ public interface WriteReplyOrBuilder extends
   int getCreatedCount();
   /**
    * <pre>
-   * The ids of the records made by Create and Append ops, in op order.
+   * The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+   * there already).
    * </pre>
    *
    * <code>repeated bytes created = 1;</code>

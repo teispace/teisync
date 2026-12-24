@@ -310,3 +310,34 @@ fn a_restore_before_the_create_keeps_its_stamp() {
     assert!(!b.get(space, "task", task).unwrap().unwrap().deleted, "the newer restore wins");
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
 }
+
+/// Design §14.1: two devices that make the one record for a key while offline end up with one record, its fields
+/// merged by kind; once a device holds it, ensuring it again leaves its edits.
+#[test]
+fn offline_ensures_of_one_key_converge_to_one_record() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(5_000);
+    let (ida, _) =
+        a.write(space, |w| w.ensure("task", b"settings", [("name", "a".into()), ("views", 1i64.into())])).unwrap();
+    let (idb, _) =
+        b.write(space, |w| w.ensure("task", b"settings", [("name", "b".into()), ("views", 2i64.into())])).unwrap();
+    assert_eq!(ida, idb, "every device derives the same id");
+    assert_eq!(a.write(space, |w| w.derived_id("task", b"settings")).unwrap().0, ida);
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    server.sync(&mut a, space);
+    let row = a.get(space, "task", ida).unwrap().unwrap();
+    assert_eq!(row.get("name"), Value::from("b"), "lww: the later create's value");
+    assert_eq!(row.get("views"), Value::I64(3), "a counter counts both creates");
+    assert_eq!(a.list(space, "task", false).unwrap().len(), 1, "one record");
+    assert_eq!(snapshot(&a, space), snapshot(&b, space));
+
+    // Held now: ensuring it again changes nothing, so an edit stays.
+    a.write(space, |w| w.set("task", ida, "name", "edited")).unwrap();
+    let (again, change) = a.write(space, |w| w.ensure("task", b"settings", [("name", "default".into())])).unwrap();
+    assert_eq!((again, change), (ida, None), "nothing written");
+    assert_eq!(a.get(space, "task", ida).unwrap().unwrap().get("name"), Value::from("edited"));
+    assert!(a.write(space, |w| w.ensure("prefs", b"k", [])).is_err(), "only table collections");
+}

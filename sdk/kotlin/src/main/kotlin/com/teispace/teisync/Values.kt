@@ -60,6 +60,20 @@ public object Ops {
             }
         }
 
+    /**
+     * The one record for [key] (a settings row, one metric per day): created with [fields] under its derived id
+     * ([TeisyncClient.recordId]) unless this device holds it already, in which case it stays as it is. Its id comes
+     * back in [WriteReply.getCreatedList] either way.
+     */
+    public fun ensure(collection: String, key: ByteString, fields: Map<String, Value> = emptyMap()): WriteOp =
+        writeOp {
+            ensure = WriteOpKt.ensure {
+                this.collection = collection
+                this.key = key
+                this.fields.putAll(fields)
+            }
+        }
+
     /** Writes a field. */
     public fun set(collection: String, id: ByteString, field: String, value: Value): WriteOp =
         writeOp { set = setMessage(collection, id, field, value) }

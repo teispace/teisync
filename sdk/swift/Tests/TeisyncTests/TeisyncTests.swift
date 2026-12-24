@@ -586,6 +586,15 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(dm, reversed)
         let settings = try await client.recordID(space: space, collection: "note", key: Data("settings".utf8))
         XCTAssertEqual(settings.count, 16)
+        // Ensure creates the one record under that id; once the device holds it, it leaves the record's edits.
+        let key = Data("settings".utf8)
+        let made = try await client.write(space: space, [.ensure("note", key: key, ["body": .text("first")])])
+        XCTAssertEqual(made.created, [settings])
+        _ = try await client.write(space: space, [.set("note", id: settings, "body", .text("edited"))])
+        let again = try await client.write(space: space, [.ensure("note", key: key, ["body": .text("second")])])
+        XCTAssertEqual(again.created, [settings])
+        let row = try await client.get(space: space, collection: "note", id: settings)
+        XCTAssertEqual(row?.fields["body"]?.textValue, "edited")
         client.close()
     }
 

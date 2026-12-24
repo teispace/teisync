@@ -571,6 +571,27 @@ fn derived_ids_match_the_engines() {
         key: b"settings".to_vec(),
     }));
     assert_eq!(got.unwrap().id, RecordId::derived(space, CollectionId(1), b"settings").as_bytes());
+    // Ensure makes that record once: its id comes back each time, and a second ensure leaves it as it is.
+    let ensure = |body: &str| {
+        let op = write_op::Op::Ensure(write_op::Ensure {
+            collection: "note".into(),
+            key: b"settings".to_vec(),
+            fields: [("body".to_owned(), Value::from(body).into())].into(),
+        });
+        let req = pb::WriteRequest {
+            space: space.as_bytes().to_vec(),
+            ops: vec![pb::WriteOp { op: Some(op) }],
+            mutation: None,
+        };
+        e.call::<pb::WriteReply>(Method::Write, &req).unwrap()
+    };
+    let first = ensure("first");
+    assert_eq!(first.created, [RecordId::derived(space, CollectionId(1), b"settings").as_bytes().to_vec()]);
+    assert_eq!(first.change_id.len(), 16);
+    let again = ensure("second");
+    assert_eq!((again.created, again.change_id), (first.created.clone(), vec![]), "nothing written");
+    let row = e.get(space, &first.created[0]).unwrap();
+    assert_eq!(Value::try_from(row.fields["body"].clone()).unwrap(), Value::from("first"));
 
     let missing =
         derive(Kind::Record(RecordOf { space: space.as_bytes().to_vec(), collection: "nope".into(), key: vec![] }));

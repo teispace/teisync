@@ -229,6 +229,34 @@ impl<'a> Writer<'a> {
         self.push(Op::Create { coll: cid, rec: id, fields })
     }
 
+    /// The id of the one record for `key` in table collection `coll` of this space: [`RecordId::derived`], which
+    /// every device and the server derive the same way (design §14.1).
+    pub fn derived_id(&self, coll: &str, key: &[u8]) -> Result<RecordId, StoreError> {
+        let (_, cid) = self.table(coll)?;
+        Ok(RecordId::derived(self.space, cid, key))
+    }
+
+    /// The one record for `key` in `coll` (a settings row, one metric per day): creates it with `fields` under its
+    /// [derived id](Self::derived_id) unless this device already holds it (live, in Trash, or let go of for its
+    /// age), and returns the id. Calling it again leaves the record and its later edits as they are;
+    /// [`Writer::create_with_id`] writes the fields over it instead. Devices that create it while offline converge
+    /// to one record, each field by its merge kind (for `lww`, the latest create's value).
+    pub fn ensure<'f>(
+        &mut self,
+        coll: &str,
+        key: &[u8],
+        fields: impl IntoIterator<Item = (&'f str, Value)>,
+    ) -> Result<RecordId, StoreError> {
+        let id = self.derived_id(coll, key)?;
+        let (_, cid) = self.table(coll)?;
+        let held = load_visible(self.conn, self.schema, self.space, cid, id)?.is_some()
+            || crate::recent::is_evicted(self.conn, self.space, cid, id)?;
+        if !held {
+            self.create_with_id(coll, id, fields)?;
+        }
+        Ok(id)
+    }
+
     /// Writes a register field.
     pub fn set(&mut self, coll: &str, rec: RecordId, field: &str, value: impl Into<Value>) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;

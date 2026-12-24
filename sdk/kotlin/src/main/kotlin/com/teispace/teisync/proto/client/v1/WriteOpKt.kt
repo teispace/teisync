@@ -500,6 +500,42 @@ public object WriteOpKt {
     public fun hasAppend(): kotlin.Boolean {
       return _builder.hasAppend()
     }
+
+    /**
+     * ```
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Ensure ensure = 14;`
+     */
+    public var ensure: com.teispace.teisync.proto.client.v1.WriteOp.Ensure
+      @kotlin.jvm.JvmName("getEnsure")
+        get() = _builder.ensure
+      @kotlin.jvm.JvmName("setEnsure")
+        set(value) {
+        _builder.ensure = value
+      }
+    /**
+     * ```
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Ensure ensure = 14;`
+     */
+    public fun clearEnsure() {
+      _builder.clearEnsure()
+    }
+    /**
+     * ```
+     * The one record for a key: created under its derived id unless this device holds it already.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Ensure ensure = 14;`
+     * @return Whether the ensure field is set.
+     */
+    public fun hasEnsure(): kotlin.Boolean {
+      return _builder.hasEnsure()
+    }
     public val opCase: com.teispace.teisync.proto.client.v1.WriteOp.OpCase
     @kotlin.jvm.JvmName("getOpCase")
       get() = _builder.opCase
@@ -658,6 +694,170 @@ public object WriteOpKt {
       /**
        * ```
        * Initial field values by name.
+       * ```
+       *
+       * `map<string, .teisync.sync.v1.ValueMsg> fields = 3;`
+       */
+      @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("clearFields")
+      public fun com.google.protobuf.kotlin.DslMap<kotlin.String, com.teispace.teisync.proto.sync.v1.ValueMsg, FieldsProxy>
+        .clear() {
+           _builder.clearFields()
+         }
+    }
+  }
+  @kotlin.jvm.JvmName("-initializeensure")
+  public inline fun ensure(block: com.teispace.teisync.proto.client.v1.WriteOpKt.EnsureKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Ensure =
+    com.teispace.teisync.proto.client.v1.WriteOpKt.EnsureKt.Dsl._create(com.teispace.teisync.proto.client.v1.WriteOp.Ensure.newBuilder()).apply { block() }._build()
+  /**
+   * ```
+   * The one record for `key` in a table collection (a settings row, one metric per day): created with `fields`
+   * under its derived id (design §14.1) unless this device holds it already (live, in Trash, or let go of for its
+   * age), in which case it stays as it is. Its id comes back in WriteReply.created either way.
+   * ```
+   *
+   * Protobuf type `teisync.client.v1.WriteOp.Ensure`
+   */
+  public object EnsureKt {
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    @com.google.protobuf.kotlin.ProtoDslMarker
+    public class Dsl private constructor(
+      private val _builder: com.teispace.teisync.proto.client.v1.WriteOp.Ensure.Builder
+    ) {
+      public companion object {
+        @kotlin.jvm.JvmSynthetic
+    @kotlin.PublishedApi
+        internal fun _create(builder: com.teispace.teisync.proto.client.v1.WriteOp.Ensure.Builder): Dsl = Dsl(builder)
+      }
+
+      @kotlin.jvm.JvmSynthetic
+  @kotlin.PublishedApi
+      internal fun _build(): com.teispace.teisync.proto.client.v1.WriteOp.Ensure = _builder.build()
+
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public var collection: kotlin.String
+        @kotlin.jvm.JvmName("getCollection")
+          get() = _builder.collection
+        @kotlin.jvm.JvmName("setCollection")
+          set(value) {
+          _builder.collection = value
+        }
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public fun clearCollection() {
+        _builder.clearCollection()
+      }
+
+      /**
+       * ```
+       * The key the id is derived from.
+       * ```
+       *
+       * `bytes key = 2;`
+       */
+      public var key: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getKey")
+          get() = _builder.key
+        @kotlin.jvm.JvmName("setKey")
+          set(value) {
+          _builder.key = value
+        }
+      /**
+       * ```
+       * The key the id is derived from.
+       * ```
+       *
+       * `bytes key = 2;`
+       */
+      public fun clearKey() {
+        _builder.clearKey()
+      }
+
+      /**
+       * An uninstantiable, behaviorless type to represent the field in
+       * generics.
+       */
+      @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+      public class FieldsProxy private constructor() : com.google.protobuf.kotlin.DslProxy()
+      /**
+       * ```
+       * Field values by name, written only when the record is created.
+       * ```
+       *
+       * `map<string, .teisync.sync.v1.ValueMsg> fields = 3;`
+       */
+       public val fields: com.google.protobuf.kotlin.DslMap<kotlin.String, com.teispace.teisync.proto.sync.v1.ValueMsg, FieldsProxy>
+        @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("getFieldsMap")
+        get() = com.google.protobuf.kotlin.DslMap(
+          _builder.fieldsMap
+        )
+      /**
+       * ```
+       * Field values by name, written only when the record is created.
+       * ```
+       *
+       * `map<string, .teisync.sync.v1.ValueMsg> fields = 3;`
+       */
+      @kotlin.jvm.JvmName("putFields")
+      public fun com.google.protobuf.kotlin.DslMap<kotlin.String, com.teispace.teisync.proto.sync.v1.ValueMsg, FieldsProxy>
+        .put(key: kotlin.String, value: com.teispace.teisync.proto.sync.v1.ValueMsg) {
+           _builder.putFields(key, value)
+         }
+      /**
+       * ```
+       * Field values by name, written only when the record is created.
+       * ```
+       *
+       * `map<string, .teisync.sync.v1.ValueMsg> fields = 3;`
+       */
+      @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("setFields")
+      @Suppress("NOTHING_TO_INLINE")
+      public inline operator fun com.google.protobuf.kotlin.DslMap<kotlin.String, com.teispace.teisync.proto.sync.v1.ValueMsg, FieldsProxy>
+        .set(key: kotlin.String, value: com.teispace.teisync.proto.sync.v1.ValueMsg) {
+           put(key, value)
+         }
+      /**
+       * ```
+       * Field values by name, written only when the record is created.
+       * ```
+       *
+       * `map<string, .teisync.sync.v1.ValueMsg> fields = 3;`
+       */
+      @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("removeFields")
+      public fun com.google.protobuf.kotlin.DslMap<kotlin.String, com.teispace.teisync.proto.sync.v1.ValueMsg, FieldsProxy>
+        .remove(key: kotlin.String) {
+           _builder.removeFields(key)
+         }
+      /**
+       * ```
+       * Field values by name, written only when the record is created.
+       * ```
+       *
+       * `map<string, .teisync.sync.v1.ValueMsg> fields = 3;`
+       */
+      @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("putAllFields")
+      public fun com.google.protobuf.kotlin.DslMap<kotlin.String, com.teispace.teisync.proto.sync.v1.ValueMsg, FieldsProxy>
+        .putAll(map: kotlin.collections.Map<kotlin.String, com.teispace.teisync.proto.sync.v1.ValueMsg>) {
+           _builder.putAllFields(map)
+         }
+      /**
+       * ```
+       * Field values by name, written only when the record is created.
        * ```
        *
        * `map<string, .teisync.sync.v1.ValueMsg> fields = 3;`
@@ -1836,6 +2036,9 @@ public inline fun com.teispace.teisync.proto.client.v1.WriteOp.copy(block: `com.
 public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Create.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.CreateKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Create =
   `com.teispace.teisync.proto.client.v1`.WriteOpKt.CreateKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
+public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Ensure.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.EnsureKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Ensure =
+  `com.teispace.teisync.proto.client.v1`.WriteOpKt.EnsureKt.Dsl._create(this.toBuilder()).apply { block() }._build()
+
 public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Set.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.SetKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Set =
   `com.teispace.teisync.proto.client.v1`.WriteOpKt.SetKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
@@ -1913,4 +2116,7 @@ public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.resolveOrNull: 
 
 public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.appendOrNull: com.teispace.teisync.proto.client.v1.WriteOp.Append?
   get() = if (hasAppend()) getAppend() else null
+
+public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.ensureOrNull: com.teispace.teisync.proto.client.v1.WriteOp.Ensure?
+  get() = if (hasEnsure()) getEnsure() else null
 
