@@ -292,6 +292,11 @@ pub struct Field {
     /// that points it at no live record of the target collection (`missing_ref`); a record it points at may still be
     /// deleted, which leaves the reference dangling as any `ref`.
     pub strict: bool,
+    /// `max` and `min` fields: resettable (`resettable = true`, design §4.2). Writes carry a generation: a set
+    /// writes at the generation the device shows and a reset at one more, so a reset beats every value before it
+    /// (a high score that starts over each season). Writes travel as `Reset` ops, which servers and devices
+    /// released before them skip or refuse.
+    pub resettable: bool,
 }
 
 /// One collection.

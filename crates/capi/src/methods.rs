@@ -1531,6 +1531,7 @@ fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail>
                     }
                     Op::Set { coll, id, field, value } => w.set(&coll, id, &field, value)?,
                     Op::Resolve { coll, id, field, value } => w.resolve(&coll, id, &field, value)?,
+                    Op::Reset { coll, id, field, value } => w.reset(&coll, id, &field, value)?,
                     Op::Add { coll, id, field, delta } => w.add(&coll, id, &field, delta)?,
                     Op::SetAdd { coll, id, field, elem } => w.set_add(&coll, id, &field, elem)?,
                     Op::SetRemove { coll, id, field, elem } => w.set_remove(&coll, id, &field, elem)?,

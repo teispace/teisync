@@ -216,6 +216,18 @@ impl Record {
                 map_write(m, k, key, stamp, value);
                 self.touch(stamp, policy);
             }
+            Op::Reset { tag, generation, value, .. } => {
+                let k = kind(*tag);
+                if !matches!(k, MergeKind::Max | MergeKind::Min) {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                }
+                if let Some(new) =
+                    FieldState::rank(self.fields.get_mut(tag), k == MergeKind::Max, *generation, value.clone(), stamp)
+                {
+                    self.fields.insert(*tag, new);
+                }
+                self.touch(stamp, policy);
+            }
             Op::Text { .. } => return Err(ApplyError::Unsupported),
             Op::Delete { .. } => self.set_deleted(true, stamp, None),
             Op::Restore { .. } => self.set_deleted(false, stamp, None),
@@ -679,7 +691,7 @@ mod tests {
     #[test]
     fn unknown_ops_and_states_are_skipped_the_same_way_everywhere() {
         let rec = RecordId::new_v7(1);
-        let unknown = Op::Unknown { bytes: vec![0x8a, 0x01, 0x00] };
+        let unknown = Op::Unknown { bytes: vec![0x9a, 0x06, 0x00] };
         assert_eq!(unknown.collection(), CollectionId(0));
         assert_eq!((unknown.record(), unknown.tag()), (None, None));
         let mixed = change(1, 10, vec![unknown.clone(), s_op(rec, TITLE, "a".into()), unknown.clone()]);
@@ -693,7 +705,7 @@ mod tests {
         assert_eq!(alone, Record::new(C, rec), "an unknown op changes nothing");
 
         // A field whose state is from a newer kind keeps it: no write this build knows changes it.
-        let state = FieldState::Unknown(vec![0x32, 0x00]);
+        let state = FieldState::Unknown(vec![0x9a, 0x06, 0x00]);
         for tag in [TITLE, ODO, LIKES, TAGS, META] {
             let mut r = Record::new(C, rec);
             r.fields.insert(tag, state.clone());

@@ -8,7 +8,8 @@ version = 1
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, \
   tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" }, \
-  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
+  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] }, \
+  best = { tag = 7, type = "i64", merge = "max", resettable = true } }
 fts = ["body", "tags"]
 history_days = 90
 [collections.prefs]
@@ -327,6 +328,19 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(restored?.deleted, false)
         let left = try await client.kvEntries(space: space, collection: "prefs")
         XCTAssertEqual(left.count, 1)
+
+        // A resettable max: a reset beats the larger value before it; sets after it merge as max again.
+        let best = { try await client.get(space: space, collection: "note", id: id)?.fields["best"]?.i64Value }
+        for (op, want) in [
+            (WriteOp.set("note", id: id, "best", .int(90)), 90),
+            (.reset("note", id: id, "best", .int(5)), 5),
+            (.set("note", id: id, "best", .int(3)), 5),
+            (.set("note", id: id, "best", .int(7)), 7),
+        ] as [(WriteOp, Int64)] {
+            try await client.write(space: space, [op])
+            let got = try await best()
+            XCTAssertEqual(got, want)
+        }
         client.close()
     }
 

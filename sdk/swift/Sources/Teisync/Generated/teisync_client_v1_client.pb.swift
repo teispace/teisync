@@ -2252,6 +2252,16 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     set {op = .ensure(newValue)}
   }
 
+  /// Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+  /// it, larger or not. A set of such a field writes at the generation this device shows.
+  public var reset: Teisync_Client_V1_WriteOp.Set {
+    get {
+      if case .reset(let v)? = op {return v}
+      return Teisync_Client_V1_WriteOp.Set()
+    }
+    set {op = .reset(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   /// The op.
@@ -2284,6 +2294,9 @@ public nonisolated struct Teisync_Client_V1_WriteOp: Sendable {
     case append(Teisync_Client_V1_WriteOp.Append)
     /// The one record for a key: created under its derived id unless this device holds it already.
     case ensure(Teisync_Client_V1_WriteOp.Ensure)
+    /// Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+    /// it, larger or not. A set of such a field writes at the generation this device shows.
+    case reset(Teisync_Client_V1_WriteOp.Set)
 
   }
 
@@ -9068,7 +9081,7 @@ nonisolated extension Teisync_Client_V1_MutationCall: SwiftProtobuf.Message, Swi
 
 nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WriteOp"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}create\0\u{1}set\0\u{1}add\0\u{3}set_add\0\u{3}set_remove\0\u{1}put\0\u{1}del\0\u{1}delete\0\u{1}restore\0\u{3}kv_put\0\u{3}kv_del\0\u{1}resolve\0\u{1}append\0\u{1}ensure\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}create\0\u{1}set\0\u{1}add\0\u{3}set_add\0\u{3}set_remove\0\u{1}put\0\u{1}del\0\u{1}delete\0\u{1}restore\0\u{3}kv_put\0\u{3}kv_del\0\u{1}resolve\0\u{1}append\0\u{1}ensure\0\u{1}reset\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9258,6 +9271,19 @@ nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftPro
           self.op = .ensure(v)
         }
       }()
+      case 15: try {
+        var v: Teisync_Client_V1_WriteOp.Set?
+        var hadOneofValue = false
+        if let current = self.op {
+          hadOneofValue = true
+          if case .reset(let m) = current {v = m; self.op = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.op = .reset(v)
+        }
+      }()
       default: break
       }
     }
@@ -9324,6 +9350,10 @@ nonisolated extension Teisync_Client_V1_WriteOp: SwiftProtobuf.Message, SwiftPro
     case .ensure?: try {
       guard case .ensure(let v)? = self.op else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
+    }()
+    case .reset?: try {
+      guard case .reset(let v)? = self.op else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 15)
     }()
     case nil: break
     }

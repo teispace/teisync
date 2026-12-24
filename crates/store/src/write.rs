@@ -270,11 +270,36 @@ impl<'a> Writer<'a> {
         Ok(id)
     }
 
-    /// Writes a register field.
+    /// Writes a register field. In a resettable `max` or `min` field (`resettable = true`) it writes at the
+    /// generation this device shows (a [`Op::Reset`] at that generation), so it loses to a reset it hadn't seen.
     pub fn set(&mut self, coll: &str, rec: RecordId, field: &str, value: impl Into<Value>) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
         let tag = Self::tag(c, field)?;
+        if c.field_by_tag(tag).is_some_and(|f| f.resettable) {
+            let generation = self.generation(cid, rec, tag)?;
+            return self.push(Op::Reset { coll: cid, rec, tag, generation, value: value.into() });
+        }
         self.push(Op::Set { coll: cid, rec, tag, value: value.into() })
+    }
+
+    /// Resets a resettable `max` or `min` field (`resettable = true`, design §4.2) to `value`: it writes at one
+    /// generation past the one this device shows, so it beats every value written before it, larger or not (a
+    /// season's best starting over). Values written at the new generation merge as `max` (`min`) again; a set that
+    /// hadn't seen the reset loses to it.
+    pub fn reset(&mut self, coll: &str, rec: RecordId, field: &str, value: impl Into<Value>) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
+        let tag = Self::tag(c, field)?;
+        if !c.field_by_tag(tag).is_some_and(|f| f.resettable) {
+            return Err(StoreError::Invalid(format!("field `{}.{field}` isn't resettable", c.name)));
+        }
+        let generation = self.generation(cid, rec, tag)?.saturating_add(1);
+        self.push(Op::Reset { coll: cid, rec, tag, generation, value: value.into() })
+    }
+
+    /// The generation a resettable field of a record shows on this device (0 before any reset).
+    fn generation(&self, coll: CollectionId, rec: RecordId, tag: FieldTag) -> Result<u64, StoreError> {
+        let shown = load_visible(self.conn, self.schema, self.space, coll, rec)?;
+        Ok(shown.and_then(|r| r.fields.get(&tag).map(FieldState::generation)).unwrap_or(0))
     }
 
     /// Picks the value of a `review` field, clearing the conflicts shown to the person.

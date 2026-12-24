@@ -536,6 +536,45 @@ public object WriteOpKt {
     public fun hasEnsure(): kotlin.Boolean {
       return _builder.hasEnsure()
     }
+
+    /**
+     * ```
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Set reset = 15;`
+     */
+    public var reset: com.teispace.teisync.proto.client.v1.WriteOp.Set
+      @kotlin.jvm.JvmName("getReset")
+        get() = _builder.reset
+      @kotlin.jvm.JvmName("setReset")
+        set(value) {
+        _builder.reset = value
+      }
+    /**
+     * ```
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Set reset = 15;`
+     */
+    public fun clearReset() {
+      _builder.clearReset()
+    }
+    /**
+     * ```
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Set reset = 15;`
+     * @return Whether the reset field is set.
+     */
+    public fun hasReset(): kotlin.Boolean {
+      return _builder.hasReset()
+    }
     public val opCase: com.teispace.teisync.proto.client.v1.WriteOp.OpCase
     @kotlin.jvm.JvmName("getOpCase")
       get() = _builder.opCase
@@ -2120,4 +2159,7 @@ public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.appendOrNull: c
 
 public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.ensureOrNull: com.teispace.teisync.proto.client.v1.WriteOp.Ensure?
   get() = if (hasEnsure()) getEnsure() else null
+
+public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.resetOrNull: com.teispace.teisync.proto.client.v1.WriteOp.Set?
+  get() = if (hasReset()) getReset() else null
 

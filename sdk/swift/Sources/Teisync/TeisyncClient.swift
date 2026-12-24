@@ -2368,6 +2368,12 @@ extension Teisync_Client_V1_WriteOp {
         make { $0.resolve = setMessage(collection, id, field, value) }
     }
 
+    /// Resets a resettable `max` or `min` field (`resettable = true`) to `value`: it beats every value written
+    /// before it, larger or not (a season's best starting over). Sets after it merge as `max` (`min`) again.
+    public static func reset(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
+        make { $0.reset = setMessage(collection, id, field, value) }
+    }
+
     private static func setMessage(_ collection: String, _ id: Data, _ field: String, _ value: Value) -> Set {
         var s = Set()
         s.collection = collection

@@ -237,6 +237,14 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
                     ops.push(Op::Set { coll, rec, tag, value: value.clone() });
                 }
             }
+            // A resettable `max` or `min` a reset wrote: its write at its generation, and the merge decides.
+            FieldState::Ranked { value, generation, .. } => {
+                let same = matches!(have, Some(FieldState::Ranked { value: v, generation: g, .. })
+                    if g == generation && v == value);
+                if !same {
+                    ops.push(Op::Reset { coll, rec, tag, generation: *generation, value: value.clone() });
+                }
+            }
             FieldState::Counter(t) if have.is_none() => {
                 ops.push(Op::Add { coll, rec, tag, delta: t.value() });
             }

@@ -1,0 +1,31 @@
+# Resettable max and min (design §4.2): writes carry a generation, so turning it on or off is breaking; a new
+# resettable field is compatible.
+=== old
+version = 1
+[collections.player]
+id = 1
+[collections.player.fields]
+best = { tag = 1, type = "i64", merge = "max" }
+fastest = { tag = 2, type = "f64", merge = "min", resettable = true }
+=== new
+version = 2
+[collections.player]
+id = 1
+[collections.player.fields]
+best = { tag = 1, type = "i64", merge = "max", resettable = true }
+fastest = { tag = 2, type = "f64", merge = "min" }
+season = { tag = 3, type = "i64", merge = "max", resettable = true }
+=== report
+schema 1 -> 2: 2 breaking, 0 needing care, 1 compatible
+
+breaking [field_resettable_changed] player.best: resettable false -> true
+  A plain set ranks below every reset, so writes from devices on the schema without it would lose to the field's last reset, and the two write different ops. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+breaking [field_resettable_changed] player.fastest: resettable true -> false
+  A plain set ranks below every reset, so writes from devices on the schema without it would lose to the field's last reset, and the two write different ops. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+compatible [field_added] player.season: added (tag 3, i64, resettable)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

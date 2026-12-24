@@ -66,6 +66,7 @@ fn every_op() -> Vec<Op> {
         Op::KvPut { coll, key: b"flag".to_vec(), value: Value::Bool(true), expires_at: None },
         Op::KvDel { coll, key: b"theme".to_vec() },
         Op::DeleteSeries { coll, parent: RecordId::from_bytes([8; 16]) },
+        Op::Reset { coll, rec, tag, generation: 3, value: Value::I64(-7) },
     ]
 }
 
@@ -166,6 +167,7 @@ fn record_state_round_trips() {
         FieldTag(5),
         FieldState::Map(BTreeMap::from([("a".into(), (st(3, 1), Some(Value::Null))), ("b".into(), (st(4, 1), None))])),
     );
+    fields.insert(FieldTag(6), FieldState::Ranked { value: Value::I64(4), stamp: st(4, 2), generation: 2 });
     let rec = Record {
         coll: CollectionId(7),
         id: RecordId::from_bytes([8; 16]),
@@ -274,10 +276,10 @@ fn bad_and_oversized_frames_are_rejected() {
     assert_eq!(decode_frame(&framed), Err(ProtoError::TooLarge { limit: MAX_FRAME_BYTES }));
 }
 
-/// An op from a newer build: `OpMsg` field 17, which this build doesn't declare.
+/// An op from a newer build: `OpMsg` field 99, which this build doesn't declare.
 #[derive(Clone, PartialEq, prost::Message)]
 struct FutureOpMsg {
-    #[prost(message, optional, tag = "17")]
+    #[prost(message, optional, tag = "99")]
     reset: Option<FutureReset>,
 }
 
@@ -319,10 +321,10 @@ fn an_unknown_op_is_kept_and_written_back_unchanged() {
 
 #[test]
 fn an_unknown_field_state_is_kept_and_written_back_unchanged() {
-    // FieldStateMsg field 6: a ranked register from a newer build (value, stamp, generation).
+    // FieldStateMsg field 99: a state from a newer build.
     #[derive(Clone, PartialEq, prost::Message)]
     struct FutureState {
-        #[prost(message, optional, tag = "6")]
+        #[prost(message, optional, tag = "99")]
         ranked: Option<FutureReset>,
     }
     let state = FutureState { ranked: Some(FutureReset { coll: 0, rec: vec![2; 16], generation: 4, value: 9 }) };

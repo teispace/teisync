@@ -82,6 +82,13 @@ public object Ops {
     public fun resolve(collection: String, id: ByteString, field: String, value: Value): WriteOp =
         writeOp { resolve = setMessage(collection, id, field, value) }
 
+    /**
+     * Resets a resettable `max` or `min` field (`resettable = true`) to [value]: it beats every value written before
+     * it, larger or not (a season's best starting over). Sets after it merge as `max` (`min`) again.
+     */
+    public fun reset(collection: String, id: ByteString, field: String, value: Value): WriteOp =
+        writeOp { reset = setMessage(collection, id, field, value) }
+
     private fun setMessage(collection: String, id: ByteString, field: String, value: Value) =
         WriteOpKt.set {
             this.collection = collection
