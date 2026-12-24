@@ -172,6 +172,7 @@ impl TryFrom<Op> for OpMsg {
             Op::DeleteSeries { coll, parent } => {
                 P::DeleteSeries(op_msg::DeleteSeries { coll: coll.0, parent: r(parent) })
             }
+            Op::Redirect { coll, rec, to } => P::Redirect(op_msg::Redirect { coll: coll.0, rec: r(rec), to: r(to) }),
             // Passed on as it came; bytes that don't read back as an unknown op would change what it is.
             Op::Unknown { bytes } => {
                 let back =
@@ -279,6 +280,11 @@ impl TryFrom<OpMsg> for Op {
             P::DeleteSeries(o) => {
                 Self::DeleteSeries { coll: c(o.coll), parent: record_id("DeleteSeries.parent", &o.parent)? }
             }
+            P::Redirect(o) => Self::Redirect {
+                coll: c(o.coll),
+                rec: record_id("Redirect.rec", &o.rec)?,
+                to: record_id("Redirect.to", &o.to)?,
+            },
         })
     }
 }
@@ -514,6 +520,7 @@ impl From<Record> for RecordMsg {
             deleted_stamp: Some(r.deleted.1.into()),
             moved_to: r.moved_to.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
             fields: r.fields.into_iter().map(|(t, f)| (t.0, f.into())).collect(),
+            redirect_to: r.redirect.map(|id| id.as_bytes().to_vec()).unwrap_or_default(),
         }
     }
 }
@@ -538,6 +545,11 @@ impl TryFrom<RecordMsg> for Record {
                 .into_iter()
                 .map(|(t, f)| Ok((FieldTag(t), f.try_into()?)))
                 .collect::<Result<_, ProtoError>>()?,
+            redirect: if m.redirect_to.is_empty() {
+                None
+            } else {
+                Some(record_id("RecordMsg.redirect_to", &m.redirect_to)?)
+            },
         })
     }
 }

@@ -367,6 +367,9 @@ enum Method {
   // EvictedRequest -> EvictedReply. The records of a collection this device let go of for their age, newest first,
   // to list them; OPEN_RECORD brings one back. Local.
   METHOD_EVICTED = 415;
+  // ResolveRequest -> ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
+  // records this device holds, or the id itself. Local.
+  METHOD_RESOLVE = 440;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -530,6 +533,8 @@ message WriteOp {
     Append append = 13;
     // The one record for a key: created under its derived id unless this device holds it already.
     Ensure ensure = 14;
+    // Marks a record a duplicate of a record with a smaller id (design §4.3).
+    Redirect redirect = 16;
   }
 
   // Creates a record.
@@ -553,6 +558,20 @@ message WriteOp {
     bytes key = 2;
     // Field values by name, written only when the record is created.
     map<string, teisync.sync.v1.ValueMsg> fields = 3;
+  }
+
+  // Marks record `id` a duplicate of record `to` in the same table collection (design §4.3): reads of `id` answer
+  // with `to`, lists and searches leave `id` out, and references to it resolve to `to` (METHOD_RESOLVE). `to` must be
+  // the smaller id (a larger one is refused); when several redirects name targets for one record, the smallest wins.
+  // The duplicate's fields stay as they were and aren't merged: copy what should survive into `to` in the same write.
+  // A redirect isn't undone.
+  message Redirect {
+    // The collection.
+    string collection = 1;
+    // The duplicate (16 bytes).
+    bytes id = 2;
+    // The record that stands for it (16 bytes), smaller than `id`.
+    bytes to = 3;
   }
 
   // Writes a field.
@@ -682,6 +701,8 @@ message Row {
   bytes created_by = 7;
   // The account of its newest write (the last writer), the same way.
   bytes updated_by = 8;
+  // The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+  bytes redirected_from = 9;
 }
 
 // Reads one record (also when in Trash).
@@ -3442,4 +3463,20 @@ message TrashItem {
   uint64 deleted_ms = 3;
   // When it leaves Trash for good; absent when its collection keeps Trash until emptied.
   optional uint64 expires_ms = 4;
+}
+
+// The id that stands for a record (design §4.3).
+message ResolveRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // A table collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// Where the record's redirects lead among the records this device holds, or its own id.
+message ResolveReply {
+  // The id (16 bytes).
+  bytes id = 1;
 }

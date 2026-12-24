@@ -602,6 +602,35 @@ fn derived_ids_match_the_engines() {
     assert_eq!(none.unwrap_err().code(), ErrorCode::Invalid);
 }
 
+/// Redirects (design §4.3): a duplicate points at the record with the smaller id; reads resolve it.
+#[test]
+fn redirects_resolve_to_the_smaller_id() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let (a, b) = (e.create(space, "first"), e.create(space, "second"));
+    let (small, big) = if a < b { (a, b) } else { (b, a) };
+    let redirect = |id: &[u8], to: &[u8]| {
+        let op =
+            write_op::Op::Redirect(write_op::Redirect { collection: "note".into(), id: id.to_vec(), to: to.to_vec() });
+        let req = pb::WriteRequest {
+            space: space.as_bytes().to_vec(),
+            ops: vec![pb::WriteOp { op: Some(op) }],
+            mutation: None,
+        };
+        e.call::<pb::WriteReply>(Method::Write, &req)
+    };
+    assert_eq!(redirect(&small, &big).unwrap_err().code(), ErrorCode::Invalid, "only to a smaller id");
+    assert_eq!(redirect(&big, &small).unwrap().change_id.len(), 16);
+    let resolve = |id: &[u8]| {
+        let req = pb::ResolveRequest { space: space.as_bytes().to_vec(), collection: "note".into(), id: id.to_vec() };
+        e.call::<pb::ResolveReply>(Method::Resolve, &req).unwrap().id
+    };
+    assert_eq!((resolve(&big), resolve(&small)), (small.clone(), small.clone()));
+    let row = e.get(space, &big).unwrap();
+    assert_eq!((row.id, row.redirected_from), (small.clone(), big));
+    assert_eq!(e.get(space, &small).unwrap().redirected_from, Vec::<u8>::new());
+}
+
 #[test]
 fn files_and_private_spaces_say_when_they_are_not_configured() {
     let e = Engine::local();

@@ -37,10 +37,20 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
             Op::KvPut { .. } | Op::KvDel { .. } => coll.kind == CollectionKind::Kv,
             Op::Append { series: Some(_), .. } | Op::DeleteSeries { .. } => series,
             Op::Append { series: None, .. } => coll.kind == CollectionKind::Append && !series,
+            Op::Redirect { .. } => coll.kind == CollectionKind::Table,
             _ => coll.kind != CollectionKind::Kv,
         };
         if !fits {
             return invalid(format!("this op doesn't fit collection {}", coll.name));
+        }
+        // Design §4.3: a redirect points to a smaller id, so chains always step down and never loop.
+        if let Op::Redirect { rec, to, .. } = op
+            && to >= rec
+        {
+            return invalid(format!(
+                "a redirect in {} points to a smaller id ({to} is not smaller than {rec})",
+                coll.name
+            ));
         }
         if let Some((_, chunk)) = op.series_chunk() {
             chunks = true;
@@ -135,6 +145,7 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
             Ok(RecordUpsert {
                 key,
                 deleted: rec.is_deleted(),
+                redirect_to: rec.redirect,
                 body: postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?,
             })
         })
@@ -144,14 +155,14 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
 
 /// A record's search row (design §14.2 B6), when the server indexes its collection: the terms of its searchable
 /// fields ([`Collection::server_fts`](teisync_schema::Collection::server_fts)), or none (the row goes) when it is
-/// deleted or they hold no word.
+/// deleted, redirected to another record (design §4.3), or they hold no word.
 pub(crate) fn search_row(schema: &Schema, key: RecordKey, rec: &Record) -> Option<SearchUpsert> {
     let fields = schema.by_id(key.coll)?.server_fts();
     if fields.is_empty() {
         return None;
     }
     let mut texts: Vec<String> = Vec::new();
-    if !rec.is_deleted() {
+    if !rec.is_deleted() && rec.redirect.is_none() {
         for f in fields {
             match rec.get(f.tag) {
                 Some(Value::Text(t)) => texts.push(t),

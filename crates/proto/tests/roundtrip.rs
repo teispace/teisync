@@ -66,6 +66,7 @@ fn every_op() -> Vec<Op> {
         Op::KvPut { coll, key: b"flag".to_vec(), value: Value::Bool(true), expires_at: None },
         Op::KvDel { coll, key: b"theme".to_vec() },
         Op::DeleteSeries { coll, parent: RecordId::from_bytes([8; 16]) },
+        Op::Redirect { coll, rec, to: RecordId::from_bytes([1; 16]) },
     ]
 }
 
@@ -174,6 +175,7 @@ fn record_state_round_trips() {
         deleted: (true, st(5, 2)),
         moved_to: Some(SpaceId::from_bytes([3; 16])),
         fields,
+        redirect: Some(RecordId::from_bytes([2; 16])),
     };
     let bytes = RecordMsg::from(rec.clone()).encode_to_vec();
     assert_eq!(Record::try_from(RecordMsg::decode(bytes.as_slice()).unwrap()).unwrap(), rec);

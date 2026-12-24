@@ -205,9 +205,14 @@ impl Store {
 }
 
 /// The ops that bring the target's record (if any) up to date with ours: a create (or append) when it has none;
-/// otherwise the fields we wrote later than it did.
+/// otherwise the fields we wrote later than it did. Our redirect (design §4.3) goes too, unless theirs is already as
+/// small.
 pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
     let (coll, rec) = (c.id, mine.id);
+    let redirect = mine
+        .redirect
+        .filter(|to| c.kind == CollectionKind::Table && theirs.and_then(|t| t.redirect).is_none_or(|have| *to < have))
+        .map(|to| Op::Redirect { coll, rec, to });
     let Some(theirs) = theirs else {
         if c.kind == CollectionKind::Append {
             let items = match mine.get(FieldTag(0)) {
@@ -219,7 +224,7 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
         // A state this build doesn't know has no op to write it with: it stays behind.
         let fields =
             mine.fields.iter().filter(|(_, s)| !matches!(s, FieldState::Unknown(_))).map(|(t, s)| (*t, s.value()));
-        return vec![Op::Create { coll, rec, fields: fields.collect() }];
+        return std::iter::once(Op::Create { coll, rec, fields: fields.collect() }).chain(redirect).collect();
     };
     if theirs.is_deleted() || c.kind != CollectionKind::Table {
         return Vec::new();
@@ -270,6 +275,7 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
             }
         }
     }
+    ops.extend(redirect);
     ops
 }
 

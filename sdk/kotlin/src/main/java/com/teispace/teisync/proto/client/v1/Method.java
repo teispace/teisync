@@ -1278,6 +1278,15 @@ public enum Method
    * <code>METHOD_EVICTED = 415;</code>
    */
   METHOD_EVICTED(415),
+  /**
+   * <pre>
+   * ResolveRequest -&gt; ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
+   * records this device holds, or the id itself. Local.
+   * </pre>
+   *
+   * <code>METHOD_RESOLVE = 440;</code>
+   */
+  METHOD_RESOLVE(440),
   UNRECOGNIZED(-1),
   ;
 
@@ -2543,6 +2552,15 @@ public enum Method
    * <code>METHOD_EVICTED = 415;</code>
    */
   public static final int METHOD_EVICTED_VALUE = 415;
+  /**
+   * <pre>
+   * ResolveRequest -&gt; ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
+   * records this device holds, or the id itself. Local.
+   * </pre>
+   *
+   * <code>METHOD_RESOLVE = 440;</code>
+   */
+  public static final int METHOD_RESOLVE_VALUE = 440;
 
 
   @java.lang.Override
@@ -2717,6 +2735,7 @@ public enum Method
       case 413: return METHOD_OFFLOAD;
       case 414: return METHOD_OPEN_RECORD;
       case 415: return METHOD_EVICTED;
+      case 440: return METHOD_RESOLVE;
       default: return null;
     }
   }

@@ -548,6 +548,8 @@ pub struct RecordUpsert {
     pub deleted: bool,
     /// The opaque encoded record.
     pub body: Vec<u8>,
+    /// The record that stands for this one, when a redirect made it a duplicate (design §4.3).
+    pub redirect_to: Option<RecordId>,
 }
 
 /// A stored materialised record.
@@ -561,6 +563,8 @@ pub struct RecordRow {
     pub deleted: bool,
     /// The opaque encoded record.
     pub body: Vec<u8>,
+    /// The record that stands for this one, when a redirect made it a duplicate (design §4.3).
+    pub redirect_to: Option<RecordId>,
 }
 
 /// A record's search terms in a readable or server space (design §14.2 B6), written with a commit

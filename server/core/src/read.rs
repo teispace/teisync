@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value as Json, json};
 use teisync_foundation::SeriesKey;
 use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
-use teisync_merge::{ChangeSet, Record};
+use teisync_merge::{ChangeSet, MAX_REDIRECT_HOPS, Record};
 use teisync_schema::{Collection, Privacy, Schema};
 use teisync_storage::{Member, MemberState, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore};
 
@@ -38,7 +38,8 @@ pub const MAX_FETCH: usize = 100;
 pub struct FetchedRecords {
     /// The space's head before the records were read: each record holds at least every change up to it.
     pub as_of: Seq,
-    /// The records the reader may see, each its whole merged state (Trash included).
+    /// The records the reader may see, each its whole merged state (Trash included), followed by the records the
+    /// redirects of any of them lead to (design §4.3).
     pub records: Vec<Record>,
     /// The keys asked for that the server doesn't have, or won't show this reader.
     pub removed: Vec<(CollectionId, RecordId)>,
@@ -195,7 +196,8 @@ impl<S: SyncStore> Server<S> {
             let page = self.store.snapshot_page(tenant, space, coll.id, after, want).await?;
             as_of.get_or_insert(page.as_of);
             for row in page.records {
-                if row.deleted && !query.deleted {
+                // A record redirected to another (design §4.3) is a duplicate: the one that stands for it is listed.
+                if (row.deleted && !query.deleted) || row.redirect_to.is_some() {
                     continue;
                 }
                 let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
@@ -276,6 +278,31 @@ impl<S: SyncStore> Server<S> {
                 }
             }
             out.records.push(record);
+        }
+        // A record redirected to another (design §4.3) comes with the records its redirects lead to, so the device
+        // reads it as the one that stands for it.
+        let mut held: BTreeSet<(CollectionId, RecordId)> = out.records.iter().map(|r| (r.coll, r.id)).collect();
+        let mut from: Vec<Record> = out.records.iter().filter(|r| r.redirect.is_some()).cloned().collect();
+        for _ in 0..MAX_REDIRECT_HOPS {
+            let targets: Vec<teisync_storage::RecordKey> = from
+                .iter()
+                .filter_map(|r| r.redirect.map(|to| (r.coll, to)))
+                .filter(|k| held.insert(*k))
+                .map(|(coll, rec)| teisync_storage::RecordKey { coll, rec })
+                .collect();
+            if targets.is_empty() {
+                break;
+            }
+            from.clear();
+            for (key, row) in targets.iter().zip(self.store.records(tenant, space, &targets).await?) {
+                let (Some(row), Some(coll)) = (row, schema.by_id(key.coll)) else { continue };
+                let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
+                if let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) {
+                    from.push(record.clone());
+                    out.records.push(record);
+                }
+            }
         }
         Ok(out)
     }

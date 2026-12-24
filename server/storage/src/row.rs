@@ -155,7 +155,10 @@ pub fn check_parent(space: SpaceId, parent: Option<&SpaceInfo>, is_parent: bool)
     }
 }
 
-/// A record from columns `at..at + 5`: collection id, record id, seq, deleted, body.
+/// The columns [`record_at`] reads, in its order.
+pub const RECORD_COLUMNS: &str = "coll, rec, seq, deleted, body, redirect_to";
+
+/// A record from columns `at..at + 6`: collection id, record id, seq, deleted, body, redirect target.
 pub fn record_at<B>(r: &impl Columns<B>, at: usize) -> Result<RecordRow, StoreError> {
     Ok(RecordRow {
         key: RecordKey {
@@ -165,6 +168,10 @@ pub fn record_at<B>(r: &impl Columns<B>, at: usize) -> Result<RecordRow, StoreEr
         seq: r.seq(at + 2)?,
         deleted: r.bool(at + 3)?,
         body: r.bytes(at + 4)?,
+        redirect_to: r
+            .opt_bytes(at + 5)?
+            .map(|b| RecordId::from_slice(&b).ok_or_else(|| corrupt("redirect target")))
+            .transpose()?,
     })
 }
 

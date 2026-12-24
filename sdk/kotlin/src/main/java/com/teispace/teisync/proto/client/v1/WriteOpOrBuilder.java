@@ -276,5 +276,24 @@ public interface WriteOpOrBuilder extends
    */
   com.teispace.teisync.proto.client.v1.WriteOp.Ensure getEnsure();
 
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   * @return Whether the redirect field is set.
+   */
+  boolean hasRedirect();
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   * @return The redirect.
+   */
+  com.teispace.teisync.proto.client.v1.WriteOp.Redirect getRedirect();
+
   public com.teispace.teisync.proto.client.v1.WriteOp.OpCase getOpCase();
 }

@@ -1361,7 +1361,7 @@ impl Sim {
                     let rec = RecordId::derived(space, schema_coll, &[(*r % 6) as u8]);
                     let v = (r >> 8) % 1000;
                     let word = if secret { format!("{SECRET}{v}") } else { format!("w{v}") };
-                    match (r >> 4) % 11 {
+                    match (r >> 4) % 12 {
                         0 => w.create_with_id(
                             "note",
                             rec,
@@ -1384,6 +1384,13 @@ impl Sim {
                         7 => w.put("note", rec, "seen", &format!("k{}", v % 3), (v % 50) as i64)?,
                         8 => w.delete("note", rec)?,
                         9 => w.restore("note", rec)?,
+                        // Two notes made as one (design §4.3): the larger id points to the smaller.
+                        10 => {
+                            let other = RecordId::derived(space, schema_coll, &[(v % 6) as u8]);
+                            if other != rec {
+                                w.redirect("note", rec.max(other), rec.min(other))?;
+                            }
+                        }
                         _ => {
                             let key = format!("k{}", v % 4);
                             if v % 5 == 0 {
@@ -2067,7 +2074,7 @@ impl Sim {
         Ok(())
     }
 
-    /// Every device's search indexes hold exactly the live records of their collection, with the text the table
+    /// Every device's search indexes hold exactly the live records of their collection (not redirected ones), with the text the table
     /// holds and its search keys (#185): the triggers kept them in step through every write, apply, snapshot,
     /// eviction and drop.
     fn check_search(&self) -> R<()> {
@@ -2077,9 +2084,11 @@ impl Sim {
                 "(CASE WHEN json_valid(r.tags) THEN (SELECT group_concat(value, ' ') FROM json_each(r.tags)) END)";
             for (coll, id, cols) in [("note", 1, ["r.title", items]), ("task", 3, ["r.status", "r.title"])] {
                 let sql = format!(
-                    "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0), (SELECT count(*) FROM _ts_fts_{id}), \
+                    "SELECT (SELECT count(*) FROM c_{coll} WHERE _deleted = 0 AND _redirect IS NULL), \
+                     (SELECT count(*) FROM _ts_fts_{id}), \
                      (SELECT count(*) FROM c_{coll} r JOIN _ts_fts_{id}_ids x ON x.space = r._space AND x.id = r.id \
-                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND f.c0 IS {a} AND f.c1 IS {b} \
+                      JOIN _ts_fts_{id} f ON f.rowid = x.rid WHERE r._deleted = 0 AND r._redirect IS NULL \
+                      AND f.c0 IS {a} AND f.c1 IS {b} \
                       AND f.kd IS teisync_search_keys('d', {a}, {b}) AND f.kl IS teisync_search_keys('l', {a}, {b}))",
                     a = cols[0],
                     b = cols[1]

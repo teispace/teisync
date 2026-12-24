@@ -107,6 +107,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     membership(&*store).await;
     account_feed_lists_what_changed(&*store).await;
     records_and_snapshot_pages(&*store).await;
+    record_redirects_round_trip(&*store).await;
     buckets_page_index_and_prune(&*store).await;
     search_rows_match_and_follow_writes(&*store).await;
     outbox_events_commit_with_writes(&*store).await;
@@ -1753,7 +1754,7 @@ pub async fn windows_publish_and_read<S: SyncStore>(store: &S) {
 
     let w = store.begin_write(t, s).await.unwrap();
     let batch = CommitBatch {
-        records: vec![RecordUpsert { key: recs[1], deleted: false, body: vec![7] }],
+        records: vec![RecordUpsert { key: recs[1], deleted: false, body: vec![7], redirect_to: None }],
         ..CommitBatch::default()
     };
     w.commit(batch).await.unwrap();
@@ -2222,6 +2223,51 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!(store.key_append(t, s2, racing(Seq::ZERO)).await.unwrap(), KeyAppend::Appended(vec![Seq(1)]));
 }
 
+/// A materialised record's redirect target (design §4.3) is stored with it and read back by every read of records,
+/// and a later upsert replaces it.
+pub async fn record_redirects_round_trip<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let coll = CollectionId(7);
+    let (winner, loser) = (RecordId::from_bytes([1; 16]), RecordId::from_bytes([2; 16]));
+    let up =
+        |rec, deleted, redirect_to| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![3], redirect_to };
+    let d = DeviceId::new_random();
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 1, vec![]))],
+        records: vec![up(winner, false, None), up(loser, false, Some(winner))],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, batch).await.unwrap();
+    let keys = [RecordKey { coll, rec: winner }, RecordKey { coll, rec: loser }];
+    let targets = |rows: &[Option<RecordRow>]| rows.iter().map(|r| r.as_ref().unwrap().redirect_to).collect::<Vec<_>>();
+    assert_eq!(targets(&store.records(t, s, &keys).await.unwrap()), vec![None, Some(winner)]);
+    let mut w = store.begin_write(t, s).await.unwrap();
+    assert_eq!(targets(&w.read_records(&keys).await.unwrap()), vec![None, Some(winner)]);
+    drop(w);
+    let page = store.snapshot_page(t, s, coll, None, 10).await.unwrap();
+    assert_eq!(page.records.iter().map(|r| r.redirect_to).collect::<Vec<_>>(), vec![None, Some(winner)]);
+    let scan = store.records_scan(coll, Some((t, s, RecordId::nil())), 10).await.unwrap();
+    let scanned: Vec<_> = scan.iter().filter(|r| (r.tenant, r.space) == (t, s)).map(|r| r.row.redirect_to).collect();
+    assert_eq!(scanned, vec![None, Some(winner)]);
+
+    // Deleted, the loser keeps its target; a later upsert without one clears it.
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 2, vec![]))],
+        records: vec![up(loser, true, Some(winner))],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, batch).await.unwrap();
+    let trash = store.trash_page(t, s, coll, None, 10).await.unwrap();
+    assert_eq!(trash.iter().map(|r| (r.key.rec, r.redirect_to)).collect::<Vec<_>>(), vec![(loser, Some(winner))]);
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change(d, 3, vec![]))],
+        records: vec![up(loser, false, None)],
+        ..CommitBatch::default()
+    };
+    commit(store, t, s, batch).await.unwrap();
+    assert_eq!(targets(&store.records(t, s, &keys).await.unwrap()), vec![None, None]);
+}
+
 /// Materialised records: read under the write lock and paged for bootstrap.
 pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     let (t, s) = fresh(store).await;
@@ -2230,7 +2276,12 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     recs.sort_unstable();
     let upserts = recs
         .iter()
-        .map(|r| RecordUpsert { key: RecordKey { coll, rec: *r }, deleted: false, body: r.as_bytes().to_vec() })
+        .map(|r| RecordUpsert {
+            key: RecordKey { coll, rec: *r },
+            deleted: false,
+            body: r.as_bytes().to_vec(),
+            redirect_to: None,
+        })
         .collect();
     let d = DeviceId::new_random();
     let batch = CommitBatch {
@@ -2240,7 +2291,7 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     };
     commit(store, t, s, batch).await.unwrap();
 
-    let gone = RecordUpsert { key: RecordKey { coll, rec: recs[1] }, deleted: true, body: vec![9] };
+    let gone = RecordUpsert { key: RecordKey { coll, rec: recs[1] }, deleted: true, body: vec![9], redirect_to: None };
     let batch = CommitBatch {
         entries: vec![BatchEntry::Accept(change(d, 2, vec![]))],
         records: vec![gone],
@@ -2376,7 +2427,7 @@ pub async fn buckets_page_index_and_prune<S: SyncStore>(store: &S) {
         present,
         sort: Some(i as i64),
     };
-    let rec = |i: usize, body: u8| RecordUpsert { key: key(i), deleted: false, body: vec![body; 3] };
+    let rec = |i: usize, body: u8| RecordUpsert { key: key(i), deleted: false, body: vec![body; 3], redirect_to: None };
     let d = DeviceId::new_random();
     let mut buckets: Vec<BucketUpsert> = (0..5).map(|i| row(b, i, true)).collect();
     buckets.push(BucketUpsert { rule: other_rule, ..row(c, 0, true) });
@@ -3217,7 +3268,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     for space in [s, k] {
         let batch = CommitBatch {
             entries: vec![BatchEntry::Accept(change(DeviceId::new_random(), 1, vec![1]))],
-            records: vec![RecordUpsert { key: rec, deleted: false, body: vec![2] }],
+            records: vec![RecordUpsert { key: rec, deleted: false, body: vec![2], redirect_to: None }],
             outbox: vec![ev(&feed, Some(0), 3)],
             ..CommitBatch::default()
         };
@@ -3692,7 +3743,7 @@ pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
     let (old, new, live) = (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3));
     let d = DeviceId::new_random();
     let at = |ms: u64, n: u64| NewChange { hlc: Hlc::new(ms, 0), ..change(d, n, vec![]) };
-    let up = |rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1] };
+    let up = |rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1], redirect_to: None };
     let steps = [(1_000, vec![up(old, true), up(live, false)]), (5_000, vec![up(new, true)])];
     for (n, (ms, records)) in steps.into_iter().enumerate() {
         let batch =
@@ -3714,7 +3765,8 @@ pub async fn trash_expiry_drops_tombstones_still_unchanged<S: SyncStore>(store: 
     let (a, b, c, live, elsewhere) =
         (RecordId::new_v7(1), RecordId::new_v7(2), RecordId::new_v7(3), RecordId::new_v7(4), RecordId::new_v7(5));
     let d = DeviceId::new_random();
-    let up = |coll, rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1] };
+    let up =
+        |coll, rec, deleted| RecordUpsert { key: RecordKey { coll, rec }, deleted, body: vec![1], redirect_to: None };
     let steps = [
         vec![up(coll, a, true), up(coll, b, true), up(coll, live, false), up(other, elsewhere, true)],
         vec![up(coll, c, true)],
@@ -3786,6 +3838,7 @@ pub async fn space_limits_and_live_records<S: SyncStore>(store: &S) {
         key: RecordKey { coll: CollectionId(coll), rec: RecordId::new_v7(n) },
         deleted,
         body: vec![1],
+        redirect_to: None,
     };
     let batch = CommitBatch {
         entries: vec![BatchEntry::Accept(change(DeviceId::new_random(), 1, vec![1]))],
@@ -3853,6 +3906,7 @@ pub async fn account_limits_and_totals_follow_spaces<S: SyncStore>(store: &S) {
         key: RecordKey { coll: CollectionId(coll), rec: RecordId::from_bytes([n as u8; 16]) },
         deleted,
         body: vec![1],
+        redirect_to: None,
     };
     let d = DeviceId::new_random();
     let batch = CommitBatch {
@@ -3955,6 +4009,7 @@ pub async fn account_totals_hold_under_concurrent_writers<S: SyncStore>(store: A
                     key: RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(added) },
                     deleted: false,
                     body: vec![1],
+                    redirect_to: None,
                 }],
                 ..CommitBatch::default()
             };

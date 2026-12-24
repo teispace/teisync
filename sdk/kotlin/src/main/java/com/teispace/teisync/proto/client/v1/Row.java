@@ -23,6 +23,7 @@ public  final class Row extends
     id_ = com.google.protobuf.ByteString.EMPTY;
     createdBy_ = com.google.protobuf.ByteString.EMPTY;
     updatedBy_ = com.google.protobuf.ByteString.EMPTY;
+    redirectedFrom_ = com.google.protobuf.ByteString.EMPTY;
   }
   public static final int SPACE_FIELD_NUMBER = 1;
   private com.google.protobuf.ByteString space_;
@@ -412,6 +413,45 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
   private void clearUpdatedBy() {
 
     updatedBy_ = getDefaultInstance().getUpdatedBy();
+  }
+
+  public static final int REDIRECTED_FROM_FIELD_NUMBER = 9;
+  private com.google.protobuf.ByteString redirectedFrom_;
+  /**
+   * <pre>
+   * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+   * </pre>
+   *
+   * <code>bytes redirected_from = 9;</code>
+   * @return The redirectedFrom.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getRedirectedFrom() {
+    return redirectedFrom_;
+  }
+  /**
+   * <pre>
+   * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+   * </pre>
+   *
+   * <code>bytes redirected_from = 9;</code>
+   * @param value The redirectedFrom to set.
+   */
+  private void setRedirectedFrom(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  
+    redirectedFrom_ = value;
+  }
+  /**
+   * <pre>
+   * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+   * </pre>
+   *
+   * <code>bytes redirected_from = 9;</code>
+   */
+  private void clearRedirectedFrom() {
+
+    redirectedFrom_ = getDefaultInstance().getRedirectedFrom();
   }
 
   public static com.teispace.teisync.proto.client.v1.Row parseFrom(
@@ -926,6 +966,46 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+     * </pre>
+     *
+     * <code>bytes redirected_from = 9;</code>
+     * @return The redirectedFrom.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getRedirectedFrom() {
+      return instance.getRedirectedFrom();
+    }
+    /**
+     * <pre>
+     * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+     * </pre>
+     *
+     * <code>bytes redirected_from = 9;</code>
+     * @param value The redirectedFrom to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRedirectedFrom(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setRedirectedFrom(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+     * </pre>
+     *
+     * <code>bytes redirected_from = 9;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRedirectedFrom() {
+      copyOnWrite();
+      instance.clearRedirectedFrom();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.Row)
   }
   @java.lang.Override
@@ -951,10 +1031,11 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             "updatedHlc_",
             "createdBy_",
             "updatedBy_",
+            "redirectedFrom_",
           };
           java.lang.String info =
-              "\u0000\b\u0000\u0000\u0001\b\b\u0001\u0000\u0000\u0001\n\u0002\n\u0003\u0007\u0004" +
-              "2\u0005\u0003\u0006\u0003\u0007\n\b\n";
+              "\u0000\t\u0000\u0000\u0001\t\t\u0001\u0000\u0000\u0001\n\u0002\n\u0003\u0007\u0004" +
+              "2\u0005\u0003\u0006\u0003\u0007\n\b\n\t\n";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

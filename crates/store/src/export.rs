@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! {"type":"record","collection":"note","id":"0193…","deleted":false,"fields":{"title":"Hi"},"created_by":"0193…","updated_by":"0193…"}
+//! {"type":"record","collection":"note","id":"0194…","deleted":false,"fields":{"title":"Hi"},"redirect_to":"0193…"}
 //! {"type":"items","collection":"log","id":"0193…","items":[…]}
 //! {"type":"kv","collection":"prefs","key":"theme","value":"dark"}        ("key_bytes":[…] when not UTF-8)
 //! {"type":"series","collection":"track","parent":"0193…","seq":1,"points":[[0,277,853],[1000,278,851]]}
@@ -104,7 +105,7 @@ impl Store {
             match c.kind {
                 CollectionKind::Table => {
                     for trash in [false, true] {
-                        for row in self.list(space, &c.name, trash)? {
+                        for row in self.list_rows(space, &c.name, trash, true)? {
                             let fields: Map<String, Json> = row
                                 .fields
                                 .iter()
@@ -117,6 +118,10 @@ impl Store {
                                 "type": "record", "collection": c.name, "id": row.id.to_string(),
                                 "deleted": row.deleted, "fields": fields,
                             });
+                            // A duplicate keeps the record that stands for it (design §4.3).
+                            if let Some(to) = row.redirect_to {
+                                l["redirect_to"] = to.to_string().into();
+                            }
                             // Who created and last wrote it, when known (design §14.1, G1).
                             if let Some(a) = row.created_by {
                                 l["created_by"] = a.to_string().into();
@@ -266,7 +271,11 @@ impl Store {
                     fields.push((f.name.clone(), json_value(&f.ty, v, file).map_err(|e| format!("{name}: {e}"))?));
                 }
                 n.records += 1;
-                Item::Record { coll: c.name.clone(), id: id("id")?, fields, deleted: j["deleted"] == true }
+                let redirect_to = match j["redirect_to"].as_str() {
+                    Some(t) => Some(t.parse::<RecordId>().map_err(|_| "`redirect_to` is not an id")?),
+                    None => None,
+                };
+                Item::Record { coll: c.name.clone(), id: id("id")?, fields, deleted: j["deleted"] == true, redirect_to }
             }
             Some("items") => {
                 let Some(c) = coll(CollectionKind::Append, false) else { return Ok(None) };
@@ -317,10 +326,14 @@ impl Store {
         self.write(target, |w| {
             for i in items {
                 match i {
-                    Item::Record { coll, id, fields, deleted } => {
+                    Item::Record { coll, id, fields, deleted, redirect_to } => {
                         w.create_with_id(&coll, id, fields.iter().map(|(k, v)| (k.as_str(), v.clone())))?;
                         if deleted {
                             w.delete(&coll, id)?;
+                        }
+                        // A target that isn't smaller never came from an export: it is left out.
+                        if let Some(to) = redirect_to.filter(|to| *to < id) {
+                            w.redirect(&coll, id, to)?;
                         }
                     }
                     Item::Items { coll, id, items } => w.append_with_id(&coll, id, items)?,
@@ -338,7 +351,7 @@ impl Store {
 
 /// One line, ready to write.
 enum Item {
-    Record { coll: String, id: RecordId, fields: Vec<(String, Value)>, deleted: bool },
+    Record { coll: String, id: RecordId, fields: Vec<(String, Value)>, deleted: bool, redirect_to: Option<RecordId> },
     Items { coll: String, id: RecordId, items: Vec<Value> },
     Kv { coll: String, key: Vec<u8>, value: Value },
     Series { coll: String, parent: RecordId, points: Points },

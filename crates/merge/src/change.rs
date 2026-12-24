@@ -64,6 +64,10 @@ pub enum Op {
     /// kept so the change is stored and passed on unchanged. Every apply skips it, the same way on every device; it
     /// names no collection ([`Op::collection`] gives `CollectionId(0)`, which no schema uses) and no record.
     Unknown { bytes: Vec<u8> },
+    /// Points a duplicate record (`rec`) at the record that stands for it (`to`) in the same space and collection
+    /// (design §4.3). `to` must be the smaller id: a redirect to a larger one is refused (server) and skipped
+    /// (devices). Readers resolve the loser to its target; its fields stay as they were and aren't merged.
+    Redirect { coll: CollectionId, rec: RecordId, to: RecordId },
 }
 
 /// A series chunk (design §4.3): points of one parent record, numbered per parent.
@@ -115,7 +119,8 @@ impl Op {
             | Self::Move { coll, .. }
             | Self::KvPut { coll, .. }
             | Self::KvDel { coll, .. }
-            | Self::DeleteSeries { coll, .. } => *coll,
+            | Self::DeleteSeries { coll, .. }
+            | Self::Redirect { coll, .. } => *coll,
             Self::Unknown { .. } => CollectionId(0),
         }
     }
@@ -163,7 +168,8 @@ impl Op {
             | Self::Text { rec, .. }
             | Self::Delete { rec, .. }
             | Self::Restore { rec, .. }
-            | Self::Move { rec, .. } => Some(*rec),
+            | Self::Move { rec, .. }
+            | Self::Redirect { rec, .. } => Some(*rec),
             Self::KvPut { .. } | Self::KvDel { .. } | Self::DeleteSeries { .. } | Self::Unknown { .. } => None,
         }
     }

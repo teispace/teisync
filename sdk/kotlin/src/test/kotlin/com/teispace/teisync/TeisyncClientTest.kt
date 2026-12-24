@@ -717,6 +717,19 @@ class TeisyncClientTest {
             val again = client.write(space, listOf(Ops.ensure("note", key, mapOf("body" to Values.text("second")))))
             assertEquals(listOf(settings), again.createdList)
             assertEquals("edited", client.get(space, "note", settings)?.fieldsMap?.get("body")?.textValue)
+            // A duplicate redirected to the smaller id reads as that record; a redirect to a larger id is refused.
+            val two = listOf(
+                Ops.create("note", mapOf("body" to Values.text("one"))),
+                Ops.create("note", mapOf("body" to Values.text("two"))),
+            )
+            val ids = client.write(space, two).createdList
+            val (small, big) = ids.sortedWith(ByteString.unsignedLexicographicalComparator())
+            assertInvalid { client.write(space, listOf(Ops.redirect("note", small, big))) }
+            client.write(space, listOf(Ops.redirect("note", big, small)))
+            assertEquals(small, client.resolve(space, "note", big))
+            val winner = client.get(space, "note", big)
+            assertEquals(small, winner?.id)
+            assertEquals(big, winner?.redirectedFrom)
             // Leaving with one's records (#156) needs another space, and an account the server has named.
             assertInvalid { client.leaveWith(space, space, 0) }
             assertInvalid { client.leaveWith(space, newSpace(), 0) }

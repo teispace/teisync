@@ -286,7 +286,8 @@ pub(crate) struct ChangesIn {
 #[derive(Debug, utoipa::ToSchema)]
 #[allow(dead_code)] // a description: `ops_from_json` reads it
 struct ServerOp {
-    /// `create`, `set`, `add` (a counter), `set_add`, `delete` or `restore`.
+    /// `create`, `set`, `add` (a counter), `set_add`, `delete`, `restore` or `redirect` (marks the record a duplicate
+    /// of `to`, a smaller id in the same collection: reads answer with `to`).
     op: String,
     /// The collection's name.
     collection: String,
@@ -301,6 +302,8 @@ struct ServerOp {
     value: Option<serde_json::Value>,
     /// With `add`: how much to add to the counter.
     delta: Option<i64>,
+    /// With `redirect`: the id of the record that stands for this one (UUID, smaller than `id`).
+    to: Option<String>,
 }
 
 /// The OpenAPI description of these routes (`crate::openapi`).

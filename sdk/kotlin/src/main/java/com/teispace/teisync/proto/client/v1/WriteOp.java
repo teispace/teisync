@@ -1516,6 +1516,547 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
     }
   }
 
+  public interface RedirectOrBuilder extends
+      // @@protoc_insertion_point(interface_extends:teisync.client.v1.WriteOp.Redirect)
+      com.google.protobuf.MessageLiteOrBuilder {
+
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    java.lang.String getCollection();
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    com.google.protobuf.ByteString
+        getCollectionBytes();
+
+    /**
+     * <pre>
+     * The duplicate (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @return The id.
+     */
+    com.google.protobuf.ByteString getId();
+
+    /**
+     * <pre>
+     * The record that stands for it (16 bytes), smaller than `id`.
+     * </pre>
+     *
+     * <code>bytes to = 3;</code>
+     * @return The to.
+     */
+    com.google.protobuf.ByteString getTo();
+  }
+  /**
+   * <pre>
+   * Marks record `id` a duplicate of record `to` in the same table collection (design §4.3): reads of `id` answer
+   * with `to`, lists and searches leave `id` out, and references to it resolve to `to` (METHOD_RESOLVE). `to` must be
+   * the smaller id (a larger one is refused); when several redirects name targets for one record, the smallest wins.
+   * The duplicate's fields stay as they were and aren't merged: copy what should survive into `to` in the same write.
+   * A redirect isn't undone.
+   * </pre>
+   *
+   * Protobuf type {@code teisync.client.v1.WriteOp.Redirect}
+   */
+  public  static final class Redirect extends
+      com.google.protobuf.GeneratedMessageLite<
+          Redirect, Redirect.Builder> implements
+      // @@protoc_insertion_point(message_implements:teisync.client.v1.WriteOp.Redirect)
+      RedirectOrBuilder {
+    private Redirect() {
+      collection_ = "";
+      id_ = com.google.protobuf.ByteString.EMPTY;
+      to_ = com.google.protobuf.ByteString.EMPTY;
+    }
+    public static final int COLLECTION_FIELD_NUMBER = 1;
+    private java.lang.String collection_;
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    @java.lang.Override
+    public java.lang.String getCollection() {
+      return collection_;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getCollectionBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(collection_);
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The collection to set.
+     */
+    private void setCollection(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      collection_ = value;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     */
+    private void clearCollection() {
+
+      collection_ = getDefaultInstance().getCollection();
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The bytes for collection to set.
+     */
+    private void setCollectionBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      collection_ = value.toStringUtf8();
+
+    }
+
+    public static final int ID_FIELD_NUMBER = 2;
+    private com.google.protobuf.ByteString id_;
+    /**
+     * <pre>
+     * The duplicate (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @return The id.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getId() {
+      return id_;
+    }
+    /**
+     * <pre>
+     * The duplicate (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @param value The id to set.
+     */
+    private void setId(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      id_ = value;
+    }
+    /**
+     * <pre>
+     * The duplicate (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     */
+    private void clearId() {
+
+      id_ = getDefaultInstance().getId();
+    }
+
+    public static final int TO_FIELD_NUMBER = 3;
+    private com.google.protobuf.ByteString to_;
+    /**
+     * <pre>
+     * The record that stands for it (16 bytes), smaller than `id`.
+     * </pre>
+     *
+     * <code>bytes to = 3;</code>
+     * @return The to.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getTo() {
+      return to_;
+    }
+    /**
+     * <pre>
+     * The record that stands for it (16 bytes), smaller than `id`.
+     * </pre>
+     *
+     * <code>bytes to = 3;</code>
+     * @param value The to to set.
+     */
+    private void setTo(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      to_ = value;
+    }
+    /**
+     * <pre>
+     * The record that stands for it (16 bytes), smaller than `id`.
+     * </pre>
+     *
+     * <code>bytes to = 3;</code>
+     */
+    private void clearTo() {
+
+      to_ = getDefaultInstance().getTo();
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        java.nio.ByteBuffer data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        java.nio.ByteBuffer data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        com.google.protobuf.ByteString data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        com.google.protobuf.ByteString data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(byte[] data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        byte[] data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseDelimitedFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseDelimitedFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        com.google.protobuf.CodedInputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect parseFrom(
+        com.google.protobuf.CodedInputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static Builder newBuilder() {
+      return (Builder) DEFAULT_INSTANCE.createBuilder();
+    }
+    public static Builder newBuilder(com.teispace.teisync.proto.client.v1.WriteOp.Redirect prototype) {
+      return DEFAULT_INSTANCE.createBuilder(prototype);
+    }
+
+    /**
+     * <pre>
+     * Marks record `id` a duplicate of record `to` in the same table collection (design §4.3): reads of `id` answer
+     * with `to`, lists and searches leave `id` out, and references to it resolve to `to` (METHOD_RESOLVE). `to` must be
+     * the smaller id (a larger one is refused); when several redirects name targets for one record, the smallest wins.
+     * The duplicate's fields stay as they were and aren't merged: copy what should survive into `to` in the same write.
+     * A redirect isn't undone.
+     * </pre>
+     *
+     * Protobuf type {@code teisync.client.v1.WriteOp.Redirect}
+     */
+    public static final class Builder extends
+        com.google.protobuf.GeneratedMessageLite.Builder<
+          com.teispace.teisync.proto.client.v1.WriteOp.Redirect, Builder> implements
+        // @@protoc_insertion_point(builder_implements:teisync.client.v1.WriteOp.Redirect)
+        com.teispace.teisync.proto.client.v1.WriteOp.RedirectOrBuilder {
+      // Construct using com.teispace.teisync.proto.client.v1.WriteOp.Redirect.newBuilder()
+      private Builder() {
+        super(DEFAULT_INSTANCE);
+      }
+
+
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The collection.
+       */
+      @java.lang.Override
+      public java.lang.String getCollection() {
+        return instance.getCollection();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The bytes for collection.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getCollectionBytes() {
+        return instance.getCollectionBytes();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollection(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setCollection(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearCollection() {
+        copyOnWrite();
+        instance.clearCollection();
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The bytes for collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollectionBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setCollectionBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The duplicate (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @return The id.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getId() {
+        return instance.getId();
+      }
+      /**
+       * <pre>
+       * The duplicate (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @param value The id to set.
+       * @return This builder for chaining.
+       */
+      public Builder setId(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setId(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The duplicate (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearId() {
+        copyOnWrite();
+        instance.clearId();
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The record that stands for it (16 bytes), smaller than `id`.
+       * </pre>
+       *
+       * <code>bytes to = 3;</code>
+       * @return The to.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getTo() {
+        return instance.getTo();
+      }
+      /**
+       * <pre>
+       * The record that stands for it (16 bytes), smaller than `id`.
+       * </pre>
+       *
+       * <code>bytes to = 3;</code>
+       * @param value The to to set.
+       * @return This builder for chaining.
+       */
+      public Builder setTo(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setTo(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The record that stands for it (16 bytes), smaller than `id`.
+       * </pre>
+       *
+       * <code>bytes to = 3;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearTo() {
+        copyOnWrite();
+        instance.clearTo();
+        return this;
+      }
+
+      // @@protoc_insertion_point(builder_scope:teisync.client.v1.WriteOp.Redirect)
+    }
+    @java.lang.Override
+    @java.lang.SuppressWarnings({"ThrowNull"})
+    protected final java.lang.Object dynamicMethod(
+        com.google.protobuf.GeneratedMessageLite.MethodToInvoke method,
+        java.lang.Object arg0, java.lang.Object arg1) {
+      switch (method) {
+        case NEW_MUTABLE_INSTANCE: {
+          return new com.teispace.teisync.proto.client.v1.WriteOp.Redirect();
+        }
+        case NEW_BUILDER: {
+          return new Builder();
+        }
+        case BUILD_MESSAGE_INFO: {
+            java.lang.Object[] objects = new java.lang.Object[] {
+              "collection_",
+              "id_",
+              "to_",
+            };
+            java.lang.String info =
+                "\u0000\u0003\u0000\u0000\u0001\u0003\u0003\u0000\u0000\u0000\u0001\u0208\u0002\n" +
+                "\u0003\n";
+            return newMessageInfo(DEFAULT_INSTANCE, info, objects);
+        }
+        case GET_DEFAULT_INSTANCE: {
+          return DEFAULT_INSTANCE;
+        }
+        case GET_PARSER: {
+          com.google.protobuf.Parser<com.teispace.teisync.proto.client.v1.WriteOp.Redirect> parser = PARSER;
+          if (parser == null) {
+            synchronized (com.teispace.teisync.proto.client.v1.WriteOp.Redirect.class) {
+              parser = PARSER;
+              if (parser == null) {
+                parser =
+                    new DefaultInstanceBasedParser<com.teispace.teisync.proto.client.v1.WriteOp.Redirect>(
+                        DEFAULT_INSTANCE);
+                PARSER = parser;
+              }
+            }
+          }
+          return parser;
+        }
+        case GET_MEMOIZED_IS_INITIALIZED: {
+          return (byte) 1;
+        }
+        // SET_MEMOIZED_IS_INITIALIZED is never called for this message.
+        // So it can do anything. Combine with default case for smaller codegen.
+        case SET_MEMOIZED_IS_INITIALIZED:
+      }
+      // Should never happen. Generates tight code to throw an exception.
+      throw null;
+    }
+
+
+    // @@protoc_insertion_point(class_scope:teisync.client.v1.WriteOp.Redirect)
+    private static final com.teispace.teisync.proto.client.v1.WriteOp.Redirect DEFAULT_INSTANCE;
+    static {
+      Redirect defaultInstance = new Redirect();
+      // New instances are implicitly immutable so no need to make
+      // immutable.
+      DEFAULT_INSTANCE = defaultInstance;
+      com.google.protobuf.GeneratedMessageLite.registerDefaultInstance(
+        Redirect.class, defaultInstance);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.Redirect getDefaultInstance() {
+      return DEFAULT_INSTANCE;
+    }
+
+    private static volatile com.google.protobuf.Parser<Redirect> PARSER;
+
+    public static com.google.protobuf.Parser<Redirect> parser() {
+      return DEFAULT_INSTANCE.getParserForType();
+    }
+  }
+
   public interface SetOrBuilder extends
       // @@protoc_insertion_point(interface_extends:teisync.client.v1.WriteOp.Set)
       com.google.protobuf.MessageLiteOrBuilder {
@@ -7695,6 +8236,7 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
     RESOLVE(12),
     APPEND(13),
     ENSURE(14),
+    REDIRECT(16),
     OP_NOT_SET(0);
     private final int value;
     private OpCase(int value) {
@@ -7724,6 +8266,7 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
         case 12: return RESOLVE;
         case 13: return APPEND;
         case 14: return ENSURE;
+        case 16: return REDIRECT;
         case 0: return OP_NOT_SET;
         default: return null;
       }
@@ -8720,6 +9263,76 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
    */
   private void clearEnsure() {
     if (opCase_ == 14) {
+      opCase_ = 0;
+      op_ = null;
+    }
+  }
+
+  public static final int REDIRECT_FIELD_NUMBER = 16;
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   */
+  @java.lang.Override
+  public boolean hasRedirect() {
+    return opCase_ == 16;
+  }
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.WriteOp.Redirect getRedirect() {
+    if (opCase_ == 16) {
+       return (com.teispace.teisync.proto.client.v1.WriteOp.Redirect) op_;
+    }
+    return com.teispace.teisync.proto.client.v1.WriteOp.Redirect.getDefaultInstance();
+  }
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   */
+  private void setRedirect(com.teispace.teisync.proto.client.v1.WriteOp.Redirect value) {
+    java.util.Objects.requireNonNull(value);
+    op_ = value;
+    opCase_ = 16;
+  }
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   */
+  private void mergeRedirect(com.teispace.teisync.proto.client.v1.WriteOp.Redirect value) {
+    java.util.Objects.requireNonNull(value);
+    if (opCase_ == 16 &&
+        op_ != com.teispace.teisync.proto.client.v1.WriteOp.Redirect.getDefaultInstance()) {
+      op_ = com.teispace.teisync.proto.client.v1.WriteOp.Redirect.newBuilder((com.teispace.teisync.proto.client.v1.WriteOp.Redirect) op_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      op_ = value;
+    }
+    opCase_ = 16;
+  }
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   */
+  private void clearRedirect() {
+    if (opCase_ == 16) {
       opCase_ = 0;
       op_ = null;
     }
@@ -9846,6 +10459,78 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+     */
+    @java.lang.Override
+    public boolean hasRedirect() {
+      return instance.hasRedirect();
+    }
+    /**
+     * <pre>
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.WriteOp.Redirect getRedirect() {
+      return instance.getRedirect();
+    }
+    /**
+     * <pre>
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+     */
+    public Builder setRedirect(com.teispace.teisync.proto.client.v1.WriteOp.Redirect value) {
+      copyOnWrite();
+      instance.setRedirect(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+     */
+    public Builder setRedirect(
+        com.teispace.teisync.proto.client.v1.WriteOp.Redirect.Builder builderForValue) {
+      copyOnWrite();
+      instance.setRedirect(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+     */
+    public Builder mergeRedirect(com.teispace.teisync.proto.client.v1.WriteOp.Redirect value) {
+      copyOnWrite();
+      instance.mergeRedirect(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+     */
+    public Builder clearRedirect() {
+      copyOnWrite();
+      instance.clearRedirect();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.WriteOp)
   }
   @java.lang.Override
@@ -9878,11 +10563,12 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             com.teispace.teisync.proto.client.v1.WriteOp.Set.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Append.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Ensure.class,
+            com.teispace.teisync.proto.client.v1.WriteOp.Redirect.class,
           };
           java.lang.String info =
-              "\u0000\u000e\u0001\u0000\u0001\u000e\u000e\u0000\u0000\u0000\u0001<\u0000\u0002<" +
+              "\u0000\u000f\u0001\u0000\u0001\u0010\u000f\u0000\u0000\u0000\u0001<\u0000\u0002<" +
               "\u0000\u0003<\u0000\u0004<\u0000\u0005<\u0000\u0006<\u0000\u0007<\u0000\b<\u0000" +
-              "\t<\u0000\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000\u000e<\u0000";
+              "\t<\u0000\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000\u000e<\u0000\u0010<\u0000";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

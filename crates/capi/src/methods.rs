@@ -1123,6 +1123,12 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 .collect();
             pb::EvictedReply { records }.encode_to_vec()
         }
+        Ok(Method::Resolve) => {
+            let r: pb::ResolveRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            let id = client.resolve(space, &r.collection, id).map_err(sdk)?;
+            pb::ResolveReply { id: id.as_bytes().to_vec() }.encode_to_vec()
+        }
         Ok(Method::Offload) => {
             let r: pb::OffloadRequest = decode(req)?;
             let freed = client.offload(&convert::value(r.value)?).map_err(sdk)?;
@@ -1584,6 +1590,7 @@ fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail>
                     Op::Ensure { coll, key, fields } => {
                         created.push(w.ensure(&coll, &key, fields.iter().map(|(n, v)| (n.as_str(), v.clone())))?);
                     }
+                    Op::Redirect { coll, id, to } => w.redirect(&coll, id, to)?,
                 }
             }
             if let Some((name, version, args)) = mutation {

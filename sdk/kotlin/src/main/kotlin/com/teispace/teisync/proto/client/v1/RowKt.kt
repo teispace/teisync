@@ -294,6 +294,31 @@ public object RowKt {
     public fun clearUpdatedBy() {
       _builder.clearUpdatedBy()
     }
+
+    /**
+     * ```
+     * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+     * ```
+     *
+     * `bytes redirected_from = 9;`
+     */
+    public var redirectedFrom: com.google.protobuf.ByteString
+      @kotlin.jvm.JvmName("getRedirectedFrom")
+        get() = _builder.redirectedFrom
+      @kotlin.jvm.JvmName("setRedirectedFrom")
+        set(value) {
+        _builder.redirectedFrom = value
+      }
+    /**
+     * ```
+     * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+     * ```
+     *
+     * `bytes redirected_from = 9;`
+     */
+    public fun clearRedirectedFrom() {
+      _builder.clearRedirectedFrom()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.Row.copy(block: `com.teispace.teisync.proto.client.v1`.RowKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.Row =

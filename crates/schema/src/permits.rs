@@ -93,7 +93,8 @@ impl Act {
             Op::Delete { .. } | Op::Restore { .. } | Op::Move { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } => {
                 (Self::Delete, None)
             }
-            // `KvPut`, and an op this build doesn't know: it changes something, an update.
+            // `KvPut`, a redirect (it marks the record a duplicate, design §4.3: an update of it as a whole), and an op
+            // this build doesn't know: it changes something, an update.
             _ => (Self::Update, None),
         }
     }
@@ -604,5 +605,7 @@ max_speed = { tag = 2, type = "i64" }
         assert_eq!(Act::of(&Op::KvPut { coll: c, key: vec![1], value: Value::Null, expires_at: None }).0, Act::Update);
         assert_eq!(Act::of(&Op::Restore { coll: c, rec: r }).0, Act::Delete);
         assert_eq!(Act::of(&Op::DeleteSeries { coll: c, parent: r }).0, Act::Delete);
+        let to = RecordId::from_bytes([0; 16]);
+        assert_eq!(Act::of(&Op::Redirect { coll: c, rec: r, to }), (Act::Update, None), "an update of the loser");
     }
 }

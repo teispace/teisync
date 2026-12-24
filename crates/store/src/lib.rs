@@ -59,7 +59,7 @@ pub use leave::{LEAVE_CHUNK, LEAVE_MUTATION, RecordRef};
 pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};
 pub use pending::{PendingChange, PendingTarget, PendingTouch};
-pub use read::Row;
+pub use read::{MAX_REDIRECT_HOPS, Row};
 pub use recent::EVICT_EVERY_MS;
 pub use restore::{ACKED_RETAIN_BYTES, ACKED_RETAIN_MS};
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
