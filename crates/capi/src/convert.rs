@@ -436,3 +436,25 @@ pub(crate) fn local_change(schema: &Schema, c: &ChangeSet) -> pb::LocalChange {
         kv,
     }
 }
+
+/// A record's signature for the wire (design §7.8).
+pub(crate) fn record_signature(s: teisync::RecordSignature) -> pb::RecordSignature {
+    use teisync::SignatureStatus as S;
+    let status = match s.status {
+        S::Unsigned => pb::SignatureStatus::Unsigned,
+        S::Intact => pb::SignatureStatus::Intact,
+        S::Edited => pb::SignatureStatus::Edited,
+        S::Invalid => pb::SignatureStatus::Invalid,
+        // A status this binding doesn't know yet.
+        _ => pb::SignatureStatus::Unspecified,
+    };
+    pb::RecordSignature {
+        status: status.into(),
+        device: s.device.map(|d| d.as_bytes().to_vec()).unwrap_or_default(),
+        identity: s.identity.map(|k| k.0.to_vec()).unwrap_or_default(),
+        signed_ms: s.signed_ms,
+        signed: s.signed.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        edited: s.edited,
+        problem: s.problem.unwrap_or_default().into(),
+    }
+}

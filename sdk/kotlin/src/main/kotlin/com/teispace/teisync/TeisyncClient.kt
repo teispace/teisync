@@ -78,6 +78,7 @@ import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
+import com.teispace.teisync.proto.client.v1.VerifyRecordReply
 import com.teispace.teisync.proto.client.v1.ReportTransferReply
 import com.teispace.teisync.proto.client.v1.TransferPlanReply
 import com.teispace.teisync.proto.client.v1.planDownloadRequest
@@ -226,6 +227,7 @@ import com.teispace.teisync.proto.client.v1.subscribeRequest
 import com.teispace.teisync.proto.client.v1.unpinRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
+import com.teispace.teisync.proto.client.v1.verifyRecordRequest
 import com.teispace.teisync.proto.client.v1.wakeSpaceRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
@@ -433,6 +435,16 @@ public typealias UndoSkip = com.teispace.teisync.proto.client.v1.UndoSkip
  * (`hasExpiresMs()` false when its collection keeps Trash until emptied).
  */
 public typealias TrashItem = com.teispace.teisync.proto.client.v1.TrashItem
+
+/**
+ * A record's signature, checked ([TeisyncClient.verifyRecord]): `status` (only `SIGNATURE_STATUS_INTACT` verifies),
+ * `device` and `identity` (the account identity that certified the device; empty unless the signature verifies),
+ * `signedMs`, the `signedMap` values by field name, the fields `editedList` since, and the `problem` when invalid.
+ */
+public typealias RecordSignature = com.teispace.teisync.proto.client.v1.RecordSignature
+
+/** What a record's signature says of it now ([RecordSignature.getStatus]). */
+public typealias SignatureStatus = com.teispace.teisync.proto.client.v1.SignatureStatus
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** An ask to this account as another account's recovery contact. */
@@ -1391,6 +1403,23 @@ public class TeisyncClient(
             this.id = id
         }
         return HistoryReply.parseFrom(call(Method.METHOD_HISTORY, request)).entriesList
+    }
+
+    /**
+     * Checks the signature of a record of a `signed = true` collection (design §7.8): who signed it (device and account
+     * identity), when, the signed values, and whether it still verifies (`SIGNATURE_STATUS_INTACT`; an edit since leaves
+     * it `SIGNATURE_STATUS_EDITED`). A client opened with an account signs each record it creates in such a collection;
+     * without one the create fails with `ERROR_CODE_INVALID`. Null when this device doesn't hold the record. Local: no
+     * keys, no network.
+     */
+    public suspend fun verifyRecord(space: ByteString, collection: String, id: ByteString): RecordSignature? {
+        val request = verifyRecordRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        val reply = VerifyRecordReply.parseFrom(call(Method.METHOD_VERIFY_RECORD, request))
+        return if (reply.hasSignature()) reply.signature else null
     }
 
     /**

@@ -327,7 +327,7 @@ impl Store {
             for i in items {
                 match i {
                     Item::Record { coll, id, fields, deleted, redirect_to } => {
-                        w.create_with_id(&coll, id, fields.iter().map(|(k, v)| (k.as_str(), v.clone())))?;
+                        w.create_copy(&coll, id, fields.iter().map(|(k, v)| (k.as_str(), v.clone())))?;
                         if deleted {
                             w.delete(&coll, id)?;
                         }

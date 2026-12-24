@@ -1280,6 +1280,16 @@ public enum Method
   METHOD_EVICTED(415),
   /**
    * <pre>
+   * VerifyRecordRequest -&gt; VerifyRecordReply. Checks the signature of a record of a `signed` collection (design §7.8,
+   * #168): who signed, when, what, and whether it still verifies. Local: no keys, no network. 420 to 429 are signed
+   * records'.
+   * </pre>
+   *
+   * <code>METHOD_VERIFY_RECORD = 420;</code>
+   */
+  METHOD_VERIFY_RECORD(420),
+  /**
+   * <pre>
    * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
    * server's order, oldest first, so the app can tell the person. Local.
    * </pre>
@@ -2571,6 +2581,16 @@ public enum Method
   public static final int METHOD_EVICTED_VALUE = 415;
   /**
    * <pre>
+   * VerifyRecordRequest -&gt; VerifyRecordReply. Checks the signature of a record of a `signed` collection (design §7.8,
+   * #168): who signed, when, what, and whether it still verifies. Local: no keys, no network. 420 to 429 are signed
+   * records'.
+   * </pre>
+   *
+   * <code>METHOD_VERIFY_RECORD = 420;</code>
+   */
+  public static final int METHOD_VERIFY_RECORD_VALUE = 420;
+  /**
+   * <pre>
    * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
    * server's order, oldest first, so the app can tell the person. Local.
    * </pre>
@@ -2769,6 +2789,7 @@ public enum Method
       case 413: return METHOD_OFFLOAD;
       case 414: return METHOD_OPEN_RECORD;
       case 415: return METHOD_EVICTED;
+      case 420: return METHOD_VERIFY_RECORD;
       case 430: return METHOD_LOST_CLAIMS;
       case 431: return METHOD_DISMISS_LOST_CLAIMS;
       case 440: return METHOD_RESOLVE;
