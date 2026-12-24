@@ -2262,12 +2262,13 @@ public final class TeisyncClient: @unchecked Sendable {
     /// (and store key) finds them.
     ///
     /// The client is closed afterwards. Then remove the account root key and the sign-in from the Keychain, and open a
-    /// new client for the next account. Local.
+    /// new client for the next account. When it throws the client is closed too: open the path again and wipe again
+    /// (`.retry`: another connection was still reading the database). Local.
     public func wipe(keepLocal: Bool = false) async throws {
+        defer { close() }
         var req = Teisync_Client_V1_WipeRequest()
         req.keepLocal = keepLocal
         let _: Teisync_Client_V1_WipeReply = try await call(.wipe, req)
-        close()
     }
 
     /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never

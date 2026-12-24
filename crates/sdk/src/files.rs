@@ -1222,6 +1222,16 @@ pub(crate) fn blob_ids(store: &Store, space: SpaceId) -> Result<BTreeSet<[u8; 16
     Ok(ids)
 }
 
+/// The ids of the files teisync stores for the file reference `value` (none when it doesn't decode).
+pub(crate) fn stored_ids_of(value: &BlobRefBytes) -> Vec<[u8; 16]> {
+    let mut ids = Vec::new();
+    if let Ok(r) = BlobRef::from_bytes(value) {
+        ids.push(*r.blob_id.as_bytes());
+        stored_ids(&r, &mut ids);
+    }
+    ids
+}
+
 /// The ids of the files teisync stores for `blob`: its own (unless inline or external) and its variants', at any
 /// depth.
 fn stored_ids(blob: &BlobRef, out: &mut Vec<[u8; 16]>) {

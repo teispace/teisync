@@ -1298,8 +1298,8 @@ public enum Method
   /**
    * <pre>
    * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
-   * of it but the local spaces. The engine is spent afterwards: later calls and streams fail with INVALID; close
-   * it. Local.
+   * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
+   * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
    * </pre>
    *
    * <code>METHOD_WIPE = 450;</code>
@@ -2590,8 +2590,8 @@ public enum Method
   /**
    * <pre>
    * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
-   * of it but the local spaces. The engine is spent afterwards: later calls and streams fail with INVALID; close
-   * it. Local.
+   * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
+   * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
    * </pre>
    *
    * <code>METHOD_WIPE = 450;</code>

@@ -56,7 +56,7 @@ pub(crate) struct Engine {
     remote: Arc<methods::Remote>,
     registry: Arc<Registry>,
     next: AtomicU64,
-    /// Set once `METHOD_WIPE` succeeded: the engine refuses every later call and stream.
+    /// Set once a `METHOD_WIPE` starts: the engine refuses every later call and stream.
     spent: Arc<AtomicBool>,
 }
 
@@ -151,11 +151,15 @@ impl Engine {
         let (schema, remote, spent) = (self.schema.clone(), self.remote.clone(), self.spent.clone());
         let mut tasks = self.registry.lock();
         let Some(done) = done.take() else { return };
+        // A wipe that decodes spends the engine as it starts, whatever its outcome (on an error the client may
+        // already run on an empty in-memory database), and a second one can't run beside it.
+        let wiping = method == Method::Wipe as u32 && pb::WipeRequest::decode(req.as_slice()).is_ok();
         let handle = self.rt.spawn(async move {
+            let refused = if wiping { spent.swap(true, Ordering::AcqRel) } else { spent.load(Ordering::Acquire) };
             // Methods that wait on the network run on the runtime; the rest touch the database and run on the
             // blocking pool. Either way a panic is an INTERNAL error, not an unwind.
             let joined = match methods::remote(method) {
-                _ if spent.load(Ordering::Acquire) => Ok(Err(wiped())),
+                _ if refused => Ok(Err(wiped())),
                 Some(m) => Ok(AssertUnwindSafe(methods::call_remote(&client, &remote, m, &req))
                     .catch_unwind()
                     .await
@@ -168,9 +172,6 @@ impl Engine {
                     .await
                 }
             };
-            if method == Method::Wipe as u32 && matches!(joined, Ok(Ok(_))) {
-                spent.store(true, Ordering::Release);
-            }
             registry.lock().remove(&id);
             done.settle(outcome(joined));
         });

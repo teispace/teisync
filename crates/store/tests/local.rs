@@ -32,6 +32,9 @@ fields = { name = { tag = 1, type = "text" } }
 id = 6
 kind = "append"
 parent = "ride"
+[collections.place]
+id = 7
+fields = { space = { tag = 1, type = "text" } }
 "#;
 
 struct TestClock(AtomicU64);
@@ -212,6 +215,8 @@ fn a_wipe_can_keep_the_local_spaces() {
     let ride = s.write(kept, |w| w.create("ride", [("name", "Hills".into())])).unwrap().0;
     let pts = teisync_foundation::Points::new(2, vec![1, 2]).unwrap();
     s.write(kept, |w| w.append_series("track", ride, &pts)).unwrap();
+    // A field named `space` doesn't confuse which space a record is in.
+    let (place, _) = s.write(kept, |w| w.create("place", [("space", "home".into())])).unwrap();
     let device = s.device_id();
     let on_disk = || {
         let mut raw = std::fs::read(&path).unwrap();
@@ -247,6 +252,7 @@ fn a_wipe_can_keep_the_local_spaces() {
     assert_eq!(s.kv_get(kept, "prefs", b"units").unwrap(), Some(Value::from("km")));
     let track = s.read_series(kept, "track", ride, teisync_store::SeriesRange::default()).unwrap();
     assert_eq!(track.parts.len(), 1);
+    assert_eq!(s.get(kept, "place", place).unwrap().unwrap().get("space"), Value::from("home"));
     assert!(s.get(account, "note", mine).unwrap().is_none());
     assert!(s.get(account, "note", other).unwrap().is_none());
     assert_eq!(s.kv_get(account, "prefs", b"units").unwrap(), None);

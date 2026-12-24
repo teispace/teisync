@@ -164,7 +164,9 @@ impl Store {
             // (records, kv entries, series, history, pins); any other table is emptied.
             let column: Option<String> = tx
                 .row(
-                    "SELECT name FROM pragma_table_info(?1) WHERE name IN ('space', '_space') ORDER BY name DESC",
+                    // `_space` first: a collection table's own field may be called `space`.
+                    "SELECT name FROM pragma_table_info(?1) WHERE name IN ('space', '_space') \
+                     ORDER BY name = '_space' DESC",
                     [t],
                     |r| r.get(0),
                 )
@@ -201,9 +203,16 @@ impl Store {
         crate::store::set_meta(&tx, "device_id", teisync_foundation::DeviceId::new_random().as_bytes())?;
         tx.commit()?;
         if on_disk {
-            // Rewrites the file without the freed pages, then empties the log.
+            // Rewrites the file without the freed pages, then empties the log. A reader on another connection keeps
+            // the log from emptying (it would keep the erased content): busy, wipe again once it's gone.
             self.conn.execute_batch("VACUUM")?;
-            self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+            let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy != 0 {
+                return Err(StoreError::Db(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("another connection reads the database: the log keeps erased content".into()),
+                )));
+            }
         }
         self.retire()
     }

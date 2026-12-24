@@ -1356,7 +1356,7 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             pb::DismissLostClaimsReply {}.encode_to_vec()
         }
         Ok(Method::Wipe) => {
-            // The engine refuses every later call and stream once this succeeds (`Engine::call`).
+            // The engine refuses every later call and stream once this starts (`Engine::call`).
             if decode::<pb::WipeRequest>(req)?.keep_local {
                 client.wipe_keeping_local().map_err(sdk)?;
             } else {

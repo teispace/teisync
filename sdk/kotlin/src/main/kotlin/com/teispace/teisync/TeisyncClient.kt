@@ -1260,11 +1260,15 @@ public class TeisyncClient(
      * key) finds them.
      *
      * The client is closed afterwards. Then remove the account root key and the sign-in from the Keystore, and open a
-     * new client for the next account. Local.
+     * new client for the next account. When it throws the client is closed too: open the path again and wipe again
+     * (`ERROR_CODE_RETRY`: another connection was still reading the database). Local.
      */
     public suspend fun wipe(keepLocal: Boolean = false) {
-        call(Method.METHOD_WIPE, wipeRequest { this.keepLocal = keepLocal })
-        close()
+        try {
+            call(Method.METHOD_WIPE, wipeRequest { this.keepLocal = keepLocal })
+        } finally {
+            close()
+        }
     }
 
     /**

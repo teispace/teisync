@@ -81,7 +81,8 @@ impl Client {
     /// choose to discard.
     ///
     /// The client is spent afterwards (it runs on an empty in-memory database): drop every clone, remove the
-    /// account root key from the platform key store, and open a new client for the next account.
+    /// account root key from the platform key store, and open a new client for the next account. On an error the
+    /// client may be spent too: drop it, open the path again and wipe again.
     pub fn wipe(&self) -> Result<(), Error> {
         self.stop();
         self.store.lock().unwrap_or_else(PoisonError::into_inner).wipe()?;
@@ -104,7 +105,9 @@ impl Client {
     ///
     /// The client is spent afterwards, as after [`Client::wipe`]: drop every clone, remove the account root key and
     /// the sign-in from the platform key store, and open a new client on the same path. A client without a database
-    /// path keeps nothing.
+    /// path keeps nothing. On an error (a file that couldn't be removed, another connection still reading the
+    /// database: [`ErrorKind::Retry`](crate::ErrorKind::Retry)) the keys in memory are dropped all the same and the
+    /// client may be spent too: drop it, open the path again and wipe again.
     pub fn wipe_keeping_local(&self) -> Result<(), Error> {
         self.stop();
         {
@@ -115,19 +118,23 @@ impl Client {
                     let mut ids = std::collections::BTreeSet::new();
                     for l in store.local_spaces()? {
                         ids.extend(crate::files::blob_ids(&store, l.space)?);
+                        // Files an undo or restore in the space can put back.
+                        store.history_file_refs(l.space, &mut |b| ids.extend(crate::files::stored_ids_of(b)))?;
                     }
                     ids
                 }
                 None => std::collections::BTreeSet::new(),
             };
-            store.wipe_keeping_local()?;
+            let wiped = store.wipe_keeping_local();
+            // The keys go whatever happened to the files.
+            if let Some(r) = &self.ring {
+                r.forget();
+            }
+            wiped?;
             #[cfg(feature = "files")]
             if let Some(f) = &self.files {
                 f.wipe_except(&keep).map_err(crate::StoreError::File)?;
             }
-        }
-        if let Some(r) = &self.ring {
-            r.forget();
         }
         Ok(())
     }
