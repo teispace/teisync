@@ -361,8 +361,7 @@ impl Client {
     ) -> Result<Option<Value>, Error> {
         if let Some(f) = &self.files {
             // Checked as any file attached without a field: one no field takes is left out, as a missing file.
-            let (_, policy) = f.field_policy(None)?;
-            let policy = crate::files::Policy { policy, field: None };
+            let policy = crate::files::Policy { policy: f.field_policy(None)?.policy, field: None };
             return match f.attach_reader(space, entry, FileMode::Sealed, media, name, &policy) {
                 Err(Error::File(_)) => Ok(None),
                 r => r.map(Some),

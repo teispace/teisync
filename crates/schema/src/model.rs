@@ -178,6 +178,49 @@ pub enum UploadMode {
     External,
 }
 
+/// How a device makes one variant of an image (design §9): scaled to fit `max` pixels on its longer side, never up,
+/// and encoded as `format`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct VariantSpec {
+    /// The longest side in pixels (16–4096).
+    pub max: u32,
+    /// The encoding.
+    pub format: VariantFormat,
+}
+
+/// A variant's encoding.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[non_exhaustive]
+pub enum VariantFormat {
+    /// JPEG (quality 80): small; no transparency.
+    #[default]
+    Jpeg,
+    /// PNG: lossless, with transparency.
+    Png,
+    /// WebP, lossless, with transparency.
+    Webp,
+}
+
+impl VariantFormat {
+    /// The media type of its files.
+    pub const fn media_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    /// Its name in a schema (`jpeg`, `png`, `webp`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+            Self::Webp => "webp",
+        }
+    }
+}
+
 /// A field's type.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum FieldType {
@@ -255,8 +298,11 @@ pub struct Field {
     pub exposed: Option<String>,
     /// Blob fields: how the bytes are stored.
     pub upload: Option<UploadMode>,
-    /// Blob fields: variants made from the file (`thumb_256`…).
+    /// Blob fields: variants made from the file (`thumb_256`…), by name; from either form of `variants`.
     pub variants: Vec<String>,
+    /// Blob fields: how the device makes each variant it makes (`variants = { thumb = { max = 256 } }`), by name;
+    /// empty for the names-only form, whose variants something else makes.
+    pub variant_specs: BTreeMap<String, VariantSpec>,
     /// Blob fields: the largest file in bytes (`max_bytes`), checked on the device and by the server (design §9).
     pub max_bytes: Option<u64>,
     /// Blob fields: the media types a file may have (`types = ["image/*", "application/pdf"]`); empty takes any.

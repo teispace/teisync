@@ -45,7 +45,7 @@ private val schema = """
     tags = { tag = 3, type = "set<text>" }
     meta = { tag = 4, type = "map<text>" }
     photo = { tag = 5, type = "blob" }
-    avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] }
+    avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"], variants = { thumb = { max = 64 } } }
     best = { tag = 7, type = "i64", merge = "max", resettable = true }
     [collections.points]
     id = 4
@@ -536,6 +536,14 @@ class TeisyncClientTest {
                 val png = ByteString.copyFromUtf8("png")
                 val value = client.attachField(space, "card", "avatar", png, "image/png")
                 assertEquals(png, client.fetch(value))
+                // Not an image this build decodes: no variants, and asking for one says so.
+                val info = client.fileInfo(value)
+                assertEquals(3L, info.size)
+                assertEquals("image/png", info.mediaType)
+                assertEquals(FileMode.FILE_MODE_DIRECT, info.mode)
+                assertEquals(emptyList<String>(), info.variantsList)
+                assertNull(client.fetchVariant(value, "thumb"))
+                assertFalse(client.fetchVariantToPath(value, "thumb", java.io.File(dir, "t.jpg").path))
                 val big = java.io.File(dir, "big.png").apply { writeBytes(ByteArray(11)) }
                 try {
                     client.attachFieldPath(space, "card", "avatar", big.path, "image/png")

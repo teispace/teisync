@@ -20,6 +20,9 @@ ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:serde", "dep:serde_json", "dep:base64"]
 ## Files: attach, upload in the background, fetch.
 files = ["http", "dep:teisync-blobs", "tokio/fs", "reqwest/stream", "dep:tokio-util", "dep:sha2", "dep:futures-util", "dep:bytes"]
+## Variants of images (thumbnails, previews) made on the device when a file is attached for a blob field whose
+## schema names them: the pure-Rust `image` crate with JPEG, PNG and WebP. Off by default (library size on mobile).
+variants = ["files", "dep:image"]
 ## Private spaces: register this device, create spaces, add and remove members.
 private = ["http"]
 ## Export a space as a zip of JSON and its files, and import one into a local space (design §8b).
@@ -30,6 +33,7 @@ share = ["private", "dep:base64", "teisync-crypto/share"]
 [dependencies]
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+image = { workspace = true, optional = true, features = ["jpeg", "png", "webp"] }
 futures-util = { workspace = true, optional = true, features = ["sink"] }
 rustls = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true, features = ["rustls-no-provider", "json"] }

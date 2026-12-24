@@ -1,0 +1,23 @@
+Variants the device makes: a new or changed spec is compatible, and files already attached keep theirs.
+=== old
+version = 1
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", variants = ["thumb"] }, clip = { tag = 2, type = "blob", variants = { thumb = { max = 256 } } } }
+=== new
+version = 2
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", variants = { thumb = { max = 256, format = "webp" } } }, clip = { tag = 2, type = "blob", variants = { thumb = { max = 320 }, preview = { max = 1024, format = "png" } } } }
+=== report
+schema 1 -> 2: 0 breaking, 0 needing care, 2 compatible
+
+compatible [field_variants_changed] post.photo: variants [thumb] -> [thumb 256px webp]
+  Files already attached keep the variants they were made with; devices make the new ones for files attached once they run this schema.
+
+compatible [field_variants_changed] post.clip: variants [thumb 256px jpeg] -> [preview 1024px png, thumb 320px jpeg]
+  Files already attached keep the variants they were made with; devices make the new ones for files attached once they run this schema.
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

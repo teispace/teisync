@@ -1129,6 +1129,33 @@ public enum Method
   METHOD_LEAVE_WITH(330),
   /**
    * <pre>
+   * FileInfoRequest -&gt; FileInfoReply. What a file reference says about its file: size, media type, name, pixel size,
+   * length, its variants' names and how it is stored. Local; needs no files config.
+   * </pre>
+   *
+   * <code>METHOD_FILE_INFO = 340;</code>
+   */
+  METHOD_FILE_INFO(340),
+  /**
+   * <pre>
+   * FetchVariantRequest -&gt; FetchVariantReply. The bytes of one variant of a file (a thumbnail), fetched without the
+   * original: staged or cached on this device, or downloaded and checked. Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT = 341;</code>
+   */
+  METHOD_FETCH_VARIANT(341),
+  /**
+   * <pre>
+   * FetchVariantToPathRequest -&gt; FetchVariantToPathReply. Writes one variant of a file to a path like FETCH_TO_PATH.
+   * Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT_TO_PATH = 342;</code>
+   */
+  METHOD_FETCH_VARIANT_TO_PATH(342),
+  /**
+   * <pre>
    * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
    * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
    * </pre>
@@ -2384,6 +2411,33 @@ public enum Method
   public static final int METHOD_LEAVE_WITH_VALUE = 330;
   /**
    * <pre>
+   * FileInfoRequest -&gt; FileInfoReply. What a file reference says about its file: size, media type, name, pixel size,
+   * length, its variants' names and how it is stored. Local; needs no files config.
+   * </pre>
+   *
+   * <code>METHOD_FILE_INFO = 340;</code>
+   */
+  public static final int METHOD_FILE_INFO_VALUE = 340;
+  /**
+   * <pre>
+   * FetchVariantRequest -&gt; FetchVariantReply. The bytes of one variant of a file (a thumbnail), fetched without the
+   * original: staged or cached on this device, or downloaded and checked. Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT = 341;</code>
+   */
+  public static final int METHOD_FETCH_VARIANT_VALUE = 341;
+  /**
+   * <pre>
+   * FetchVariantToPathRequest -&gt; FetchVariantToPathReply. Writes one variant of a file to a path like FETCH_TO_PATH.
+   * Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT_TO_PATH = 342;</code>
+   */
+  public static final int METHOD_FETCH_VARIANT_TO_PATH_VALUE = 342;
+  /**
+   * <pre>
    * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
    * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
    * </pre>
@@ -2680,6 +2734,9 @@ public enum Method
       case 322: return METHOD_DENY_SUPPORT;
       case 323: return METHOD_REVOKE_SUPPORT;
       case 330: return METHOD_LEAVE_WITH;
+      case 340: return METHOD_FILE_INFO;
+      case 341: return METHOD_FETCH_VARIANT;
+      case 342: return METHOD_FETCH_VARIANT_TO_PATH;
       case 350: return METHOD_SEARCH;
       case 370: return METHOD_PLAN_UPLOADS;
       case 371: return METHOD_PLAN_DOWNLOAD;
