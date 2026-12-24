@@ -74,7 +74,7 @@ pub use export::{ExportCounts, ExportLines};
 pub use feed::{FEED_MARGIN_MS, FEED_MAX_AGE_MS};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
-pub use generations::RESET_NEXT;
+pub use generations::{MAX_GENERATION_SKIP, RESET_NEXT};
 pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
