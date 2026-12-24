@@ -20,7 +20,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::CryptoError;
-use crate::keys::{AccountKeys, BoxKeys, BoxPublic, SignPublic, Versioned, read_versioned, sig_serde, verify, write_v2};
+use crate::keys::{
+    AccountKeys, BoxKeys, BoxPublic, SignPublic, Versioned, read_versioned, sig_serde, verify, write_v2,
+};
 use crate::pq::PqPublic;
 use crate::prim::{Secret32, random, sha256};
 use crate::wrap::{HybridSealed, Recipient, Sealed, Wrap, open_wrap, seal_wrap};
@@ -305,18 +307,12 @@ impl LinkAnswer {
     /// An answer from its bytes in either format (not yet verified: see [`LinkAnswer::verify`]).
     pub fn from_bytes(b: &[u8]) -> Result<Self, CryptoError> {
         match read_versioned::<AnswerV2, AnswerV1>(b).ok_or(CryptoError::Malformed("link answer"))? {
-            Versioned::V2(a) => Ok(Self {
-                identity: a.identity,
-                transcript: a.transcript,
-                sealed: Wrap::Hybrid(a.sealed),
-                sig: a.sig,
-            }),
-            Versioned::V1(a) => Ok(Self {
-                identity: a.identity,
-                transcript: a.transcript,
-                sealed: Wrap::Classic(a.sealed),
-                sig: a.sig,
-            }),
+            Versioned::V2(a) => {
+                Ok(Self { identity: a.identity, transcript: a.transcript, sealed: Wrap::Hybrid(a.sealed), sig: a.sig })
+            }
+            Versioned::V1(a) => {
+                Ok(Self { identity: a.identity, transcript: a.transcript, sealed: Wrap::Classic(a.sealed), sig: a.sig })
+            }
         }
     }
 }
@@ -379,6 +375,33 @@ mod tests {
         assert!(n.open(&other, &answer).is_err());
         assert!(answer.verify(&transcript_of(&n.id(), &key, &n_nonce, &other)).is_err());
     }
+
+    /// Fixed vectors for the format-2 hashes, so another implementation can check its bytes. The keys come from a
+    /// fixed seed; the commitment, transcript and code were computed independently (Python's hashlib) from the
+    /// formulas in the module docs and design §7.4.
+    #[test]
+    fn vectors_are_stable() {
+        let keys = BoxKeys::from_seed(Secret32::from_bytes([7; 32]));
+        let key = LinkKey { public: keys.public(), pq: Some(keys.pq_public().clone()) };
+        let (id, n_nonce, t_nonce) = ([1u8; 16], [2u8; 32], [3u8; 32]);
+        assert_eq!(hex(&key.public.0), VECTOR_PUBLIC);
+        assert_eq!(hex(&key.pq_hash().unwrap()), VECTOR_PQ_HASH);
+        assert_eq!(hex(&commitment(&id, &key, &n_nonce)), VECTOR_COMMITMENT);
+        assert_eq!(hex(&transcript_of(&id, &key, &n_nonce, &t_nonce)), VECTOR_TRANSCRIPT);
+        assert_eq!(code(&id, &key, &n_nonce, &t_nonce), VECTOR_CODE);
+        // Format 1, for a device without an ML-KEM key, is unchanged.
+        let classic = LinkKey::classic(keys.public());
+        assert_eq!(hex(&commitment(&id, &classic, &n_nonce)), VECTOR_COMMITMENT_V1);
+        assert_eq!(code(&id, &classic, &n_nonce, &t_nonce), VECTOR_CODE_V1);
+    }
+
+    const VECTOR_PUBLIC: &str = "5fd47633b5e43fca7bad1bfbe424feacb175d9d4d4a30f166dbd30636f0b446b";
+    const VECTOR_PQ_HASH: &str = "a7cdd7c116080929c720ef3b29348aa0f119b16370b437d54fc86386af61f03e";
+    const VECTOR_COMMITMENT: &str = "6bd4a257a663ee0eb3d6e5189b42499bc5e090de89851735ae1a678084d333ca";
+    const VECTOR_TRANSCRIPT: &str = "1452dcbdc59e18b8a4518d6e071ebf1ba7a8c5fc7002ea06253c49143e490e09";
+    const VECTOR_CODE: &str = "297965";
+    const VECTOR_COMMITMENT_V1: &str = "f95a27e381757f1b217b9edba2aeb9f5cfe6af55cb7586181c5300bda53f957c";
+    const VECTOR_CODE_V1: &str = "638416";
 
     #[test]
     fn a_device_without_an_ml_kem_key_gets_the_format_1_seal() {

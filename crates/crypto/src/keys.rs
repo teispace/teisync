@@ -256,10 +256,6 @@ impl BoxKeys {
     pub fn public(&self) -> BoxPublic {
         self.public
     }
-
-    pub(crate) fn secret(&self) -> &BoxSecret {
-        &self.secret
-    }
 }
 
 /// One install's keys. The host seals the seeds with the Secure Enclave or Android Keystore.

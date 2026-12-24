@@ -1398,6 +1398,9 @@ pub struct DeviceLink {
     pub id: [u8; 16],
     /// The new device's box public key.
     pub public: [u8; 32],
+    /// The new device's ML-KEM-768 public key, beside its box key (#129); `None` from a device made before, which
+    /// gets the classic seal.
+    pub pq: Option<Vec<u8>>,
     /// The new device's commitment to its nonce.
     pub commitment: [u8; 32],
     /// When it was made (Unix milliseconds).
@@ -1634,7 +1637,7 @@ pub enum ShareOpen {
 }
 
 impl DeviceLink {
-    /// A link from its stored columns, in table order (for backends).
+    /// A link from its stored columns, in [`crate::row::LINK_COLUMNS`] order (for backends).
     #[allow(clippy::too_many_arguments)] // one per column
     pub fn from_columns(
         id: &[u8],
@@ -1645,6 +1648,7 @@ impl DeviceLink {
         challenge: Option<&[u8]>,
         reveal: Option<&[u8]>,
         answer: Option<Vec<u8>>,
+        pq: Option<Vec<u8>>,
     ) -> Result<Self, crate::StoreError> {
         fn fixed<const N: usize>(b: &[u8], what: &str) -> Result<[u8; N], crate::StoreError> {
             b.try_into().map_err(|_| crate::StoreError::Corrupt(format!("bad link {what}")))
@@ -1652,6 +1656,7 @@ impl DeviceLink {
         Ok(Self {
             id: fixed(id, "id")?,
             public: fixed(public, "public key")?,
+            pq,
             commitment: fixed(commitment, "commitment")?,
             created_ms,
             expires_ms,
