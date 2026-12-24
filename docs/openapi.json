@@ -14948,7 +14948,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "description": "`create`, `set`, `add` (a counter), `set_add`, `delete` or `restore`."
+            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `delete` or `restore`."
           },
           "collection": {
             "type": "string",
@@ -14970,10 +14970,10 @@
               "string",
               "null"
             ],
-            "description": "With `set`, `add` and `set_add`: the field's name."
+            "description": "With `set`, `add`, `set_add` and `reset`: the field's name."
           },
           "value": {
-            "description": "With `set`: the new value; with `set_add`: the element to add."
+            "description": "With `set` and `reset`: the new value; with `set_add`: the element to add."
           },
           "delta": {
             "type": [
@@ -14982,6 +14982,15 @@
             ],
             "format": "int64",
             "description": "With `add`: how much to add to the counter."
+          },
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a\nresettable field writes at the field's generation.",
+            "minimum": 0
           }
         }
       },

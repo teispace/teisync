@@ -215,6 +215,8 @@ struct RawField {
     merge_group: Option<String>,
     #[serde(default)]
     strict: bool,
+    #[serde(default)]
+    resettable: bool,
 }
 
 /// A blob field's `variants`: names only (`["thumb_256"]`, made by something else), or how the device makes each
@@ -1096,10 +1098,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             )));
         }
     }
-    // The server checks a strict ref's target in clear: not a value it seals.
-    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
-        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
-    }
+    merge_flags(&at, rf, &ty, merge)?;
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -1122,12 +1121,26 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         aliases: rf.aliases.clone(),
         merge_group: rf.merge_group.clone(),
         strict: rf.strict,
+        resettable: rf.resettable,
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
             Some(RawDeprecated::Why(why)) => Some(why.clone()),
         },
     })
+}
+
+/// The flags that change how a field's writes are checked or merged (design §4.2): `strict` and `resettable`.
+fn merge_flags(at: &str, rf: &RawField, ty: &FieldType, merge: MergeKind) -> Result<(), SchemaError> {
+    // The server checks a strict ref's target in clear: not a value it seals.
+    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
+        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
+    }
+    // A reset travels as its own op with a generation; a local field never travels.
+    if rf.resettable && (!matches!(merge, MergeKind::Max | MergeKind::Min) || rf.local) {
+        return Err(bad(format!("field `{at}`: only synced `max` and `min` fields are `resettable`")));
+    }
+    Ok(())
 }
 
 /// Merge groups (design §4.2): each has at least two live fields, and its fields are read by
@@ -1562,6 +1575,25 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
         field(r#"type = "map<text>", merge = "map<min>""#).unwrap();
         for bad in [r#"type = "map<bool>", merge = "map<max>""#, r#"type = "i64", merge = "map<max>""#] {
             assert!(field(bad).unwrap_err().to_string().contains("doesn't fit"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resettable_max_and_min() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "i64", merge = "max", resettable = true"#).unwrap();
+        let f = s.collection("p").unwrap().field_by_tag(FieldTag(1)).unwrap();
+        assert!(f.resettable && f.merge == MergeKind::Max);
+        field(r#"type = "f64", merge = "min", resettable = true"#).unwrap();
+        assert!(!field(r#"type = "i64", merge = "max""#).unwrap().collection("p").unwrap().fields["x"].resettable);
+        for bad in [
+            r#"type = "i64", resettable = true"#,
+            r#"type = "i64", merge = "counter", resettable = true"#,
+            r#"type = "i64", merge = "max", local = true, resettable = true"#,
+        ] {
+            assert!(field(bad).unwrap_err().to_string().contains("resettable"), "{bad}");
         }
     }
 

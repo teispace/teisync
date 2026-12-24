@@ -27,7 +27,7 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, best = { tag = 3, type = "i64", merge = "max", resettable = true } }
 fts = ["body"]
 history_days = 90
 [collections.prefs]
@@ -279,6 +279,38 @@ fn write_then_read_locally() {
     };
     let _: pb::WriteReply = e.call(Method::Write, &del).unwrap();
     assert!(e.get(space, &id).unwrap().deleted);
+}
+
+/// A resettable `max` (design §4.2): `reset` beats the larger value before it, and sets after it merge as `max`.
+#[test]
+fn reset_starts_a_max_over() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "hi");
+    let field = |op: fn(write_op::Set) -> write_op::Op, name: &str, v: i64| pb::WriteRequest {
+        space: space.as_bytes().to_vec(),
+        ops: vec![pb::WriteOp {
+            op: Some(op(write_op::Set {
+                collection: "note".into(),
+                id: id.clone(),
+                field: name.into(),
+                value: Some(Value::I64(v).into()),
+            })),
+        }],
+        mutation: None,
+    };
+    let best = |e: &Engine| text(&e.get(space, &id).unwrap(), "best");
+    for (op, v, want) in [
+        (write_op::Op::Set as fn(_) -> _, 90, 90),
+        (write_op::Op::Reset, 5, 5),
+        (write_op::Op::Set, 3, 5),
+        (write_op::Op::Set, 7, 7),
+    ] {
+        let _: pb::WriteReply = e.call(Method::Write, &field(op, "best", v)).unwrap();
+        assert_eq!(best(&e), Value::I64(want));
+    }
+    let wrong = e.call::<pb::WriteReply>(Method::Write, &field(write_op::Op::Reset, "likes", 1));
+    assert_eq!(wrong.unwrap_err().code(), ErrorCode::Invalid);
 }
 
 #[test]

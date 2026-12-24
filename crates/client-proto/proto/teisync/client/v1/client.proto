@@ -530,6 +530,9 @@ message WriteOp {
     Append append = 13;
     // The one record for a key: created under its derived id unless this device holds it already.
     Ensure ensure = 14;
+    // Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+    // it, larger or not. A set of such a field writes at the generation this device shows.
+    Set reset = 15;
   }
 
   // Creates a record.

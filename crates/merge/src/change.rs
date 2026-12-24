@@ -29,7 +29,8 @@ pub struct MutationCall {
 pub enum Op {
     /// Creates a record with initial field values.
     Create { coll: CollectionId, rec: RecordId, fields: Vec<(FieldTag, Value)> },
-    /// Writes a register field (`lww`, `max`, `min`, `order`, `ref`, `immutable`, `review`).
+    /// Writes a register field (`lww`, `max`, `min`, `order`, `ref`, `immutable`, `review`). In a resettable `max`
+    /// or `min` field it writes at generation 0 ([`Op::Reset`]).
     Set { coll: CollectionId, rec: RecordId, tag: FieldTag, value: Value },
     /// Picks a value for a `review` field, clearing the conflicts its writer saw.
     Resolve { coll: CollectionId, rec: RecordId, tag: FieldTag, value: Value },
@@ -64,6 +65,11 @@ pub enum Op {
     /// kept so the change is stored and passed on unchanged. Every apply skips it, the same way on every device; it
     /// names no collection ([`Op::collection`] gives `CollectionId(0)`, which no schema uses) and no record.
     Unknown { bytes: Vec<u8> },
+    /// Writes a resettable `max` or `min` field (`resettable = true`, design §4.2) at a generation: a value of a
+    /// higher generation wins whatever it is, and within one generation the field merges as `max` (`min`). A set
+    /// writes at the generation its writer showed, a reset at one more. (After `Unknown` so the device store's
+    /// encoding of earlier ops doesn't move.)
+    Reset { coll: CollectionId, rec: RecordId, tag: FieldTag, generation: u64, value: Value },
 }
 
 /// A series chunk (design §4.3): points of one parent record, numbered per parent.
@@ -115,7 +121,8 @@ impl Op {
             | Self::Move { coll, .. }
             | Self::KvPut { coll, .. }
             | Self::KvDel { coll, .. }
-            | Self::DeleteSeries { coll, .. } => *coll,
+            | Self::DeleteSeries { coll, .. }
+            | Self::Reset { coll, .. } => *coll,
             Self::Unknown { .. } => CollectionId(0),
         }
     }
@@ -135,7 +142,8 @@ impl Op {
             | Self::SetRemove { tag, .. }
             | Self::Put { tag, .. }
             | Self::Del { tag, .. }
-            | Self::Text { tag, .. } => Some(*tag),
+            | Self::Text { tag, .. }
+            | Self::Reset { tag, .. } => Some(*tag),
             _ => None,
         }
     }
@@ -163,7 +171,8 @@ impl Op {
             | Self::Text { rec, .. }
             | Self::Delete { rec, .. }
             | Self::Restore { rec, .. }
-            | Self::Move { rec, .. } => Some(*rec),
+            | Self::Move { rec, .. }
+            | Self::Reset { rec, .. } => Some(*rec),
             Self::KvPut { .. } | Self::KvDel { .. } | Self::DeleteSeries { .. } | Self::Unknown { .. } => None,
         }
     }

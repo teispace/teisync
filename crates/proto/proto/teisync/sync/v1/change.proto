@@ -145,6 +145,15 @@ message OpMsg {
     uint32 coll = 1;
     bytes parent = 2;
   }
+  // Writes a resettable max or min field at a generation (design §4.2): a set at the generation its writer showed,
+  // a reset at one more. A higher generation wins whatever its value; within one the field merges as max (min).
+  message Reset {
+    uint32 coll = 1;
+    bytes rec = 2;
+    uint32 tag = 3;
+    uint64 generation = 4;
+    ValueMsg value = 5;
+  }
 
   oneof op {
     Create create = 1;
@@ -163,6 +172,7 @@ message OpMsg {
     KvPut kv_put = 14;
     KvDel kv_del = 15;
     DeleteSeries delete_series = 16;
+    Reset reset = 17;
   }
 }
 
@@ -331,6 +341,13 @@ message FieldStateMsg {
   message Map {
     map<string, Entry> entries = 1;
   }
+  // A resettable max or min field once a reset wrote it: one value, its stamp and its generation, ranked by
+  // (generation, value, stamp).
+  message Ranked {
+    ValueMsg value = 1;
+    StampMsg stamp = 2;
+    uint64 generation = 3;
+  }
 
   oneof state {
     Register register = 1;
@@ -338,6 +355,7 @@ message FieldStateMsg {
     Counter counter = 3;
     Set set = 4;
     Map map = 5;
+    Ranked ranked = 6;
   }
 }
 
