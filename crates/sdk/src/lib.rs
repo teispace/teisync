@@ -659,12 +659,15 @@ impl Client {
         };
         // A removed device erases what it holds, as `Client::wipe` does, before the status says so.
         let erase = client.erase();
-        rt.spawn(d.on_revoked(move || _ = erase.run()).run(rx, client.mailbox.clone()));
+        rt.spawn(d.on_revoked(move || erase.run().is_ok()).run(rx, client.mailbox.clone()));
         Ok(client)
     }
 
-    /// Starts syncing.
+    /// Starts syncing. Does nothing once this device was removed ([`SyncStatus::Revoked`]).
     pub fn start(&self) {
+        if *self.status.borrow() == SyncStatus::Revoked {
+            return;
+        }
         #[cfg(feature = "files")]
         if let Some(f) = &self.files {
             f.set_on(true);
@@ -1008,8 +1011,10 @@ impl Client {
     }
 
     /// The sync status, live. [`SyncStatus::Revoked`]: the server said this device was removed from its account, and
-    /// the device erased what it held for it, as [`Client::wipe`] does; remove the account root key from the
-    /// platform key store and tell the person.
+    /// the device erased what it held for it, as [`Client::wipe`] does; remove the account root key and the sign-in
+    /// from the platform key store and tell the person. (A client opened again with them would register as a new
+    /// device and download everything again.) If the erase failed the status stays [`SyncStatus::Stopped`] instead:
+    /// the next open is refused again and erases again.
     pub fn status(&self) -> watch::Receiver<SyncStatus> {
         self.status.clone()
     }

@@ -143,7 +143,8 @@ pub enum SyncStatus {
     Live,
     /// This device was removed from its account (design §8b), by another of its devices or the app's backend. The
     /// host erased what it held for the account before saying so, and sync stays off for good: remove the account
-    /// root key from the platform key store, and open a new client once the person signs in again.
+    /// root key and the sign-in from the platform key store (a client opened again with them registers as a new
+    /// device), and open a new client once the person signs in again.
     Revoked,
 }
 

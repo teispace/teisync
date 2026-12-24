@@ -2493,7 +2493,9 @@ export class TeisyncEvents {
   server refuses whatever token it holds. A device that knows the mark erases what it holds for the account as
   `wipe()` does (nothing is flushed: the server takes nothing from it any more), stops for good, and only then turns
   its status to `Revoked` (`SYNC_STATUS_REVOKED`), so an app that sees it knows the data is gone; it removes the
-  account root key from its key store and tells the person. A device that predates the mark reads a plain
+  account root key and the sign-in from its key store (a client opened again with them would register as a new
+  device) and tells the person. An erase that fails leaves the status `Stopped`: the next open is refused again and
+  erases again. A device that predates the mark reads a plain
   `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never makes
   a device erase itself. The server's word is enough, as it is for refusing the device: a removal by the backend
   is signed by nothing the device could check, and the device can't sync again either way.
