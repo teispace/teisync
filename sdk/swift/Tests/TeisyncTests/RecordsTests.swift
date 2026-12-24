@@ -62,6 +62,12 @@ final class RecordsTests: XCTestCase {
         XCTAssertEqual(after?.title, "The plan")
         XCTAssertNil(after?.done)
 
+        // A resettable max: a reset beats the larger value before it.
+        try await client.write(space: space, [Todo.setBestStreak(id, 9)])
+        try await client.write(space: space, [Todo.resetBestStreak(id, 1), Todo.setBestStreak(id, 0)])
+        let reset = try await Todo.get(client, space: space, id: id)
+        XCTAssertEqual(reset?.bestStreak, 1)
+
         try await client.write(space: space, [Todo.delete(id)])
         let live = try await Todo.list(client, space: space)
         XCTAssertTrue(live.isEmpty)

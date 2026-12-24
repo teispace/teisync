@@ -130,9 +130,24 @@ fn parse_ops(schema: &Schema, list: &[Json]) -> Result<Vec<Op>, (ErrorKind, Stri
                     })?;
                     Op::Create { coll: c, rec, fields }
                 }
+                // A resettable field's set goes at its generation, which the server fills in.
                 "set" => {
                     let f = named()?;
                     Op::Set { coll: c, rec, tag: f.tag, value: value(&f.ty, o.get("value").unwrap_or(&Json::Null))? }
+                }
+                // A resettable `max` or `min` field started over (design §4.2): one past the field's generation,
+                // which the server fills in, unless the backend names the generation.
+                "reset" => {
+                    let f = named()?;
+                    if !f.resettable {
+                        return Err(bad(format!("{}.{} isn't resettable", coll.name, f.name)));
+                    }
+                    let generation = match o.get("generation") {
+                        None | Some(Json::Null) => crate::RESET_NEXT,
+                        Some(g) => g.as_u64().ok_or_else(|| bad("\"generation\" is a whole number"))?,
+                    };
+                    let v = value(&f.ty, o.get("value").unwrap_or(&Json::Null))?;
+                    Op::Reset { coll: c, rec, tag: f.tag, generation, value: v }
                 }
                 "add" => {
                     let delta = o.get("delta").and_then(Json::as_i64).ok_or_else(|| bad("\"delta\" is required"))?;
@@ -239,6 +254,26 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
         ] {
             assert!(ops_from_json(&schema, &bad).is_err(), "{bad}");
         }
+    }
+
+    /// A resettable field (design §4.2): `reset` goes one past the field's generation unless the backend names one;
+    /// `set` stays a set (the server writes it at the field's generation).
+    #[test]
+    fn a_resettable_field_takes_reset() {
+        let schema = Schema::from_toml(
+            "version = 1\n[collections.p]\nid = 1\nfields = { best = { tag = 1, type = \"i64\", merge = \"max\", \
+             resettable = true }, top = { tag = 2, type = \"i64\", merge = \"max\" } }",
+        )
+        .unwrap();
+        let id = "0193a1b2-0000-7000-8000-000000000001";
+        let op = |op: &str, f: &str, g: serde_json::Value| serde_json::json!([{"op": op, "collection": "p", "id": id, "field": f, "value": 5, "generation": g}]);
+        let ops = ops_from_json(&schema, &op("reset", "best", 2.into())).unwrap();
+        assert!(matches!(ops[0], Op::Reset { tag: FieldTag(1), generation: 2, value: Value::I64(5), .. }));
+        let ops = ops_from_json(&schema, &op("reset", "best", serde_json::Value::Null)).unwrap();
+        assert!(matches!(ops[0], Op::Reset { generation: crate::RESET_NEXT, .. }));
+        assert!(matches!(ops_from_json(&schema, &op("set", "best", 0.into())).unwrap()[0], Op::Set { .. }));
+        assert!(ops_from_json(&schema, &op("reset", "top", 1.into())).unwrap_err().1.contains("isn't resettable"));
+        assert!(ops_from_json(&schema, &op("reset", "best", "x".into())).is_err());
     }
 
     /// A backend writes a merge group whole (design §4.2): the server has no device's view to fill in the rest.

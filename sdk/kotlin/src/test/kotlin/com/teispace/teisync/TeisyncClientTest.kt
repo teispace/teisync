@@ -1,6 +1,7 @@
 package com.teispace.teisync
 
 import com.google.protobuf.ByteString
+import com.teispace.teisync.proto.client.v1.StatusItem
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -46,6 +47,7 @@ private val schema = """
     meta = { tag = 4, type = "map<text>" }
     photo = { tag = 5, type = "blob" }
     avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"], variants = { thumb = { max = 64 } } }
+    best = { tag = 7, type = "i64", merge = "max", resettable = true }
     [collections.points]
     id = 4
     kind = "append"
@@ -309,6 +311,14 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun aRevokedStatusDecodes() {
+        // status = SYNC_STATUS_REVOKED (5): the device was removed; sync stays off (design §8b).
+        val item = StatusItem.parseFrom(byteArrayOf(0x08, 0x05))
+        assertEquals(SyncStatus.SYNC_STATUS_REVOKED, item.status)
+        assertEquals(5, SyncStatus.SYNC_STATUS_REVOKED.number)
+    }
+
+    @Test
     fun cancellingTheCollectorCancelsTheStream() = test {
         TeisyncClient(schema).use { client ->
             val seen = mutableListOf<SyncStatus>()
@@ -422,6 +432,17 @@ class TeisyncClientTest {
             client.write(space, listOf(Ops.restore("card", id)))
             assertFalse(client.get(space, "card", id)!!.deleted)
             assertEquals(1, client.kvEntries(space, "prefs").size)
+
+            // A resettable max: a reset beats the larger value before it; sets after it merge as max again.
+            for ((op, want) in listOf(
+                Ops.set("card", id, "best", Values.int(90)) to 90L,
+                Ops.reset("card", id, "best", Values.int(5)) to 5L,
+                Ops.set("card", id, "best", Values.int(3)) to 5L,
+                Ops.set("card", id, "best", Values.int(7)) to 7L,
+            )) {
+                client.write(space, listOf(op))
+                assertEquals(want, client.get(space, "card", id)!!.fieldsMap["best"]?.i64Value)
+            }
         }
     }
 

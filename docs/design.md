@@ -119,7 +119,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | Kind | Op | Rule |
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
-| `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp. `resettable = true` adds `reset(v)`: see below |
 | `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
@@ -154,6 +154,19 @@ strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving r
 one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
 are unchanged.
 
+**Resettable `max` and `min`** (`resettable = true` on a `max` or `min` field, #158) add an op and a field state.
+Every write is a `Reset` op carrying a generation and a value, and once one has written the field its state is
+ranked: the value, its stamp and its generation, ordered by (generation, value, stamp), values compared as `max`
+(`min`) compares them. A `set` writes at the generation the device shows and `reset(v)` at one more, so a reset beats
+every value written before it, larger or not (a season's best starting over), and a set that hadn't seen it loses.
+A plain `Set` or a create's value ranks at generation 0, as does the register the field held before its first reset,
+so the order writes arrive in doesn't matter. A device writes such a field only on a record it holds (it writes at
+the generation it can see). In readable and server spaces the server refuses a reset more than 65,536 generations
+past the field's (`invalid`, `generation_skip`), so no write puts the field out of reach of later resets, and it fills in
+the generation of the backend's writes (a `set` at the field's, a `reset` one past it). Devices and servers released
+before this skip or refuse the op (§4.3), and the flag isn't turned on or off for an existing field. Existing kinds
+and their bytes are unchanged.
+
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
 instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5),
@@ -183,6 +196,7 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
    | SetRemove{rec, tag, e, observed} | Put{rec, tag, k, v} | Del{rec, tag, k} | Append{coll, chunk}
    | Text{rec, tag, update} | Delete{rec} | Restore{rec} | Move{rec, to_space}
    | KvPut{coll, key, v, expires_at} | KvDel{coll, key} | DeleteSeries{coll, parent}
+   | Reset{rec, tag, generation, v}                          // resettable max/min (§4.2): proto field 17
 Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}   // series: proto fields 4–6
 ```
 
@@ -297,6 +311,7 @@ pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the 
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 lat      = { tag = 12, type = "f64", merge_group = "place" }  # fields that change together merge as one write (§4.2)
 lon      = { tag = 13, type = "f64", merge_group = "place" }
+best     = { tag = 14, type = "i64", merge = "max", resettable = true }  # reset(v) starts it over (§4.2)
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 # fts = ["title", "tags"] at the collection's top level: text fields devices index for full-text search (§14.2 B6)
@@ -573,7 +588,7 @@ since the server opens old values by it.
 | S→C | `Poke` | "space S has reached seq N" (also the silent-push payload) |
 | both | `Ping` / `Pong` | keepalive (30 s; dropped at 75 s), token expiry countdown |
 | C→S | `Refresh` | new token on the open socket |
-| S→C | `Error` | stable code: `forbidden`, `invalid`, `too_large`, `clock_ahead`, `must_resync`, `upgrade_required`, `retry_after`, … |
+| S→C | `Error` | stable code: `forbidden`, `invalid`, `too_large`, `clock_ahead`, `must_resync`, `upgrade_required`, `retry_after`, …; a removed device's `unauthorized` is marked `device_revoked` (§8b) |
 | both | `Blob*` | negotiate, presign, commit (§9) |
 
 ### 6.3 Streams (partial sync)
@@ -2562,6 +2577,20 @@ export class TeisyncEvents {
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
   store. "Keep a copy" is `copy_to_local` into a local space.
+- **A removed device stops for good** (`DeviceRevoked`, #182). When another of the account's devices or the app's
+  backend removes a device (§7.3), the server ends its session with an `unauthorized` `Error` marked
+  `device_revoked` (sync.proto field 6): at once on an open connection, else at its next handshake, which the
+  server refuses whatever token it holds. A device that knows the mark stops syncing for good (its key and file
+  tasks too; `start` does nothing) and turns its status to `Revoked` (`SYNC_STATUS_REVOKED`). It keeps its data: the
+  device never erases itself on the server's word. The app tells the person and erases when it chooses (`wipe()`,
+  or closing the client and deleting its database files), then removes the account root key and the sign-in from
+  its key store (a client opened again with them would register as a new device). Opened again before that, the
+  device is refused again and reports `Revoked` again, still with its data. A device that predates the mark reads a
+  plain `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never
+  stops a device for good.
+  `SpaceRevoked` needs nothing new: a space the account lost access to leaves the handshake's or an open
+  connection's list of spaces, and the device drops it (above). Clients skip a frame kind newer than they are
+  (its body decodes as none) instead of dropping the connection, so later server frames are additive.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite

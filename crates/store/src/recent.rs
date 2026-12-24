@@ -360,7 +360,7 @@ pub(crate) fn skip(
     let st = enc(&stamp)?;
     let written = match op {
         Op::Create { fields, .. } => fields.iter().find(|(t, _)| *t == by).map(|(_, v)| v),
-        Op::Set { tag, value, .. } if *tag == by => Some(value),
+        Op::Set { tag, value, .. } | Op::Reset { tag, value, .. } if *tag == by => Some(value),
         _ => None,
     };
     match op {

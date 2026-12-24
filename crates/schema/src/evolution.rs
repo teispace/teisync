@@ -826,6 +826,18 @@ impl Checker<'_> {
                 &format!("Devices on either schema would merge concurrent writes differently and diverge. {NEW_FIELD}"),
             );
         }
+        if of.resettable != nf.resettable {
+            self.care(
+                Verdict::Breaking,
+                "field_resettable_changed",
+                at,
+                format!("resettable {} -> {}", of.resettable, nf.resettable),
+                &format!(
+                    "A plain set ranks below every reset, so writes from devices on the schema without it would lose \
+                     to the field's last reset, and the two write different ops. {NEW_FIELD}"
+                ),
+            );
+        }
         if of.local != nf.local {
             self.care(
                 Verdict::Breaking,
@@ -1212,12 +1224,14 @@ fn visibility_why(o: &Collection, n: &Collection) -> String {
     }
 }
 
-/// What an added field declares beyond its type that matters to the rollout: visibility, encryption, merge group.
+/// What an added field declares beyond its type that matters to the rollout: visibility, encryption, merge group,
+/// resettable.
 fn traits(f: &Field) -> String {
     let visibility = f.visibility.is_restricted().then(|| format!(", visibility {}", f.visibility));
     let encrypt = f.server_encrypt.map(|k| format!(", server_encrypt {}", name_of(k)));
     let group = f.merge_group.as_ref().map(|g| format!(", merge_group {g}"));
-    visibility.unwrap_or_default() + &encrypt.unwrap_or_default() + &group.unwrap_or_default()
+    let reset = if f.resettable { ", resettable" } else { "" };
+    visibility.unwrap_or_default() + &encrypt.unwrap_or_default() + &group.unwrap_or_default() + reset
 }
 
 /// The parameters a stream's keys take from the device.

@@ -124,6 +124,10 @@ pub enum Action {
         /// How many other devices watch it.
         watchers: u32,
     },
+    /// The server says this device was removed from its account (design §8b): stop the host's other sync work for
+    /// good before the status turns [`SyncStatus::Revoked`]. The engine stays stopped from now on; the data stays
+    /// until the app erases it.
+    Revoked,
 }
 
 /// The status shown to the user.
@@ -137,6 +141,10 @@ pub enum SyncStatus {
     Connecting,
     /// Live: changes flow both ways.
     Live,
+    /// This device was removed from its account (design §8b), by another of its devices or the app's backend. Sync
+    /// stays off for good and the data stays on the device: the app tells the person and erases it when it chooses
+    /// (the SDK's `wipe`), then removes the account root key and the sign-in from the platform key store.
+    Revoked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +198,8 @@ pub struct SyncEngine {
     /// Spaces the server last said take no writes (read-only, frozen, archived, being deleted). It refuses their
     /// changes for now, so they are tried again with growing pauses, and at once when it lists the space as active.
     closed: BTreeSet<SpaceId>,
+    /// The server said this device was removed: stopped for good.
+    revoked: bool,
 }
 
 impl SyncEngine {
@@ -219,6 +229,7 @@ impl SyncEngine {
             woken: BTreeSet::new(),
             sent_cursor: false,
             closed: BTreeSet::new(),
+            revoked: false,
         }
     }
 
@@ -268,7 +279,8 @@ impl SyncEngine {
         let mut out = Vec::new();
         match ev {
             Event::Start => {
-                if self.conn == Conn::Stopped {
+                // A removed device's data is gone: nothing starts it again.
+                if self.conn == Conn::Stopped && !self.revoked {
                     self.conn = Conn::Connecting;
                     out.push(Action::Connect);
                 }
@@ -956,6 +968,7 @@ impl SyncEngine {
             {
                 self.refused(store, about, kind, &message, out)?;
             }
+            Incoming::DeviceRevoked { .. } => self.revoked(out),
             Incoming::Error { kind, retry_after_ms, .. } => {
                 if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {
                     // The host must refresh the token or ask for an update; stop until told to start.
@@ -1242,8 +1255,18 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// The server said this device was removed: the engine stays stopped for good.
+    fn revoked(&mut self, out: &mut Vec<Action>) {
+        self.reset_session();
+        self.conn = Conn::Stopped;
+        self.revoked = true;
+        out.push(Action::Close);
+        out.push(Action::Revoked);
+    }
+
     fn update_status(&mut self, out: &mut Vec<Action>) {
         let s = match self.conn {
+            Conn::Stopped if self.revoked => SyncStatus::Revoked,
             Conn::Stopped => SyncStatus::Stopped,
             Conn::Waiting => SyncStatus::Offline,
             Conn::Connecting | Conn::Handshaking => SyncStatus::Connecting,

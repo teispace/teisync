@@ -11,6 +11,9 @@
 //!   idempotent, and agrees with delivering both replicas' changes. A `review` field has no such form: the floor of
 //!   its newest resolve is no single write, so it gets the op laws only.
 //!
+//! Resettable `max` and `min` fields (written by `set` and by `reset` at a generation) get both sets of laws: their
+//! state is one ranked write, (generation, value, stamp).
+//!
 //! Merge groups (fields that change together, written whole by the device store) are never torn: both fields hold one
 //! change's values in any delivery order.
 //!
@@ -45,6 +48,9 @@ const SET: FieldTag = FieldTag(9);
 const MAP: FieldTag = FieldTag(10);
 const MAP_MAX: FieldTag = FieldTag(11);
 const MAP_MIN: FieldTag = FieldTag(12);
+/// Resettable `max` and `min` (`resettable = true`): the kinds are `max` and `min`, written by `set` and `reset`.
+const MAX_RESET: FieldTag = FieldTag(13);
+const MIN_RESET: FieldTag = FieldTag(14);
 
 /// The change id of writes a state join makes up (registers, maps, removes and the delete register don't read it).
 const JOIN: ChangeId = ChangeId::from_bytes([0xee; 16]);
@@ -53,8 +59,8 @@ const JOIN: ChangeId = ChangeId::from_bytes([0xee; 16]);
 fn kinds(t: FieldTag) -> Option<MergeKind> {
     Some(match t {
         APPEND | IMMUTABLE => MergeKind::Immutable,
-        MAX => MergeKind::Max,
-        MIN => MergeKind::Min,
+        MAX | MAX_RESET => MergeKind::Max,
+        MIN | MIN_RESET => MergeKind::Min,
         ORDER => MergeKind::Order,
         REF => MergeKind::Ref,
         REVIEW => MergeKind::Review,
@@ -135,6 +141,9 @@ enum K {
     Map,
     MapMax,
     MapMin,
+    /// Resettable `max` and `min`: creates and sets (generation 0) among resets of a few generations.
+    MaxReset,
+    MinReset,
     Append,
     /// The record's deleted register: deletes, restores, moves, and edits (which restore under `EditRestores`).
     Deletion,
@@ -154,6 +163,8 @@ fn tag(k: K) -> FieldTag {
         K::Map => MAP,
         K::MapMax => MAP_MAX,
         K::MapMin => MAP_MIN,
+        K::MaxReset => MAX_RESET,
+        K::MinReset => MIN_RESET,
         K::Append => APPEND,
     }
 }
@@ -169,6 +180,8 @@ enum Gen {
     SetRemove(Value, Vec<Index>),
     Put(FieldTag, String, Value),
     Del(FieldTag, String),
+    /// A write at a generation (a set writes at the one its device shows, a reset at one more).
+    Reset(FieldTag, u64, Value),
     Append(Vec<Value>),
     Delete,
     Restore,
@@ -224,6 +237,15 @@ fn gen_op(k: K) -> BoxedStrategy<Gen> {
             ]
             .boxed()
         }
+        K::MaxReset | K::MinReset => {
+            let t = tag(k);
+            prop_oneof![
+                1 => value().prop_map(move |v| Gen::Create(vec![(t, v)])),
+                2 => value().prop_map(move |v| Gen::Set(t, v)),
+                4 => (0u64..3, value()).prop_map(move |(g, v)| Gen::Reset(t, g, v)),
+            ]
+            .boxed()
+        }
         K::Append => prop::collection::vec(scalar(), 0..3).prop_map(Gen::Append).boxed(),
         K::Deletion => prop_oneof![
             2 => Just(Gen::Delete),
@@ -258,6 +280,7 @@ fn build(raw: Vec<(u8, u64, Vec<Gen>)>) -> Vec<ChangeSet> {
                 }
                 Gen::Put(tag, key, value) => Op::Put { coll: C, rec, tag, key, value },
                 Gen::Del(tag, key) => Op::Del { coll: C, rec, tag, key },
+                Gen::Reset(tag, generation, value) => Op::Reset { coll: C, rec, tag, generation, value },
                 Gen::Append(items) => Op::Append { coll: C, rec, items, series: None },
                 Gen::Delete => Op::Delete { coll: C, rec },
                 Gen::Restore => Op::Restore { coll: C, rec },
@@ -356,6 +379,11 @@ fn as_writes(k: K, y: &Record) -> Vec<ChangeSet> {
         Some(FieldState::Register { value, stamp }) => {
             vec![change(JOIN, *stamp, vec![Op::Set { coll: C, rec, tag: t, value: value.clone() }])]
         }
+        Some(FieldState::Ranked { value, stamp, generation }) => vec![change(
+            JOIN,
+            *stamp,
+            vec![Op::Reset { coll: C, rec, tag: t, generation: *generation, value: value.clone() }],
+        )],
         Some(FieldState::Counter(tally)) => {
             // Histories here are far shorter than `COUNTER_RECENT`: nothing folds.
             assert_eq!(tally.total, 0);
@@ -519,6 +547,8 @@ op_laws! {
     map => K::Map,
     map_max => K::MapMax,
     map_min => K::MapMin,
+    max_reset => K::MaxReset,
+    min_reset => K::MinReset,
     append => K::Append,
     deletion => K::Deletion,
 }
@@ -535,6 +565,8 @@ join_laws! {
     map_state => K::Map,
     map_max_state => K::MapMax,
     map_min_state => K::MapMin,
+    max_reset_state => K::MaxReset,
+    min_reset_state => K::MinReset,
     append_state => K::Append,
     deletion_state => K::Deletion,
 }

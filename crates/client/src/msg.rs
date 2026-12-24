@@ -429,4 +429,11 @@ pub enum Incoming {
         /// limits and when the server is shutting down.
         retry_after_ms: u32,
     },
+    /// This device was removed from its account (design §8b): it stops for good and keeps its data until the app
+    /// erases it. On the wire an `unauthorized` error marked `device_revoked`, so a device that predates it stops
+    /// as for any refused sign-in.
+    DeviceRevoked {
+        /// Details (never private values).
+        message: String,
+    },
 }

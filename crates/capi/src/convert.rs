@@ -99,6 +99,7 @@ pub(crate) enum Op {
     Create { coll: String, id: Option<RecordId>, fields: Vec<(String, Value)> },
     Set { coll: String, id: RecordId, field: String, value: Value },
     Resolve { coll: String, id: RecordId, field: String, value: Value },
+    Reset { coll: String, id: RecordId, field: String, value: Value },
     Add { coll: String, id: RecordId, field: String, delta: i64 },
     SetAdd { coll: String, id: RecordId, field: String, elem: Value },
     SetRemove { coll: String, id: RecordId, field: String, elem: Value },
@@ -126,6 +127,9 @@ impl TryFrom<pb::WriteOp> for Op {
             W::Set(s) => Self::Set { id: record(&s.id)?, value: value(s.value)?, coll: s.collection, field: s.field },
             W::Resolve(s) => {
                 Self::Resolve { id: record(&s.id)?, value: value(s.value)?, coll: s.collection, field: s.field }
+            }
+            W::Reset(s) => {
+                Self::Reset { id: record(&s.id)?, value: value(s.value)?, coll: s.collection, field: s.field }
             }
             W::Add(a) => Self::Add { id: record(&a.id)?, delta: a.delta, coll: a.collection, field: a.field },
             W::SetAdd(e) => {
@@ -282,6 +286,7 @@ pub(crate) fn status(s: SyncStatus) -> pb::SyncStatus {
         SyncStatus::Offline => pb::SyncStatus::Offline,
         SyncStatus::Connecting => pb::SyncStatus::Connecting,
         SyncStatus::Live => pb::SyncStatus::Live,
+        SyncStatus::Revoked => pb::SyncStatus::Revoked,
     }
 }
 

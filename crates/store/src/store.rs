@@ -887,6 +887,9 @@ pub(crate) fn apply_base(
         _ => {
             let Some(id) = op.record() else { return Ok(()) };
             let coll = op.collection();
+            if !fits(schema, op) {
+                return Ok(());
+            }
             let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
             let (kind_of, policy) = kinds(schema, coll);
             let _ = rec.apply_op(op, stamp, change, &kind_of, policy, counted.entry((coll, id)).or_default());
@@ -921,6 +924,9 @@ pub(crate) fn apply_visible(
         _ => {
             let Some(id) = op.record() else { return Ok(()) };
             let coll = op.collection();
+            if !fits(schema, op) {
+                return Ok(());
+            }
             let mut rec = load_visible(conn, schema, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
             let (kind_of, policy) = kinds(schema, coll);
             let _ = rec.apply_op(op, stamp, change, &kind_of, policy, counted.entry((coll, id)).or_default());
@@ -929,6 +935,14 @@ pub(crate) fn apply_visible(
         }
     }
     Ok(())
+}
+
+/// Whether an op fits what the schema says of its field beyond the merge kind: a `Reset` writes a resettable field
+/// only (design §4.2), so one aimed at a plain `max` or `min` (which the server refuses) is skipped on every device
+/// alike, in private spaces too.
+fn fits(schema: &Schema, op: &Op) -> bool {
+    let Op::Reset { coll, tag, .. } = op else { return true };
+    schema.by_id(*coll).and_then(|c| c.field_by_tag(*tag)).is_none_or(|f| f.resettable)
 }
 
 pub(crate) fn kinds(

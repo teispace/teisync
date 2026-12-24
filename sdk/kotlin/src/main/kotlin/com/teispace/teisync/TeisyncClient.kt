@@ -768,7 +768,12 @@ public class TeisyncClient(
         return QueryReply.parseFrom(call(Method.METHOD_QUERY, request)).rowsList.map { it.valuesList }
     }
 
-    /** The sync status: the current one first, then each change (coalesced while the collector is busy). */
+    /**
+     * The sync status: the current one first, then each change (coalesced while the collector is busy).
+     * `SYNC_STATUS_REVOKED`: this device was removed from its account. Sync stays off for good and the data stays:
+     * tell the person, and when the app chooses, close the client, delete its database files and remove the account
+     * root key from the Keystore.
+     */
     public fun status(): Flow<SyncStatus> =
         stream(Method.METHOD_STATUS, statusRequest {}) { StatusItem.parseFrom(it).status }
 

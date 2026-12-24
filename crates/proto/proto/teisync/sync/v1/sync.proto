@@ -534,6 +534,10 @@ message Error {
   uint64 request_id = 4;
   // Milliseconds to wait before retrying (0 = the client's own backoff).
   uint32 retry_after_ms = 5;
+  // With code unauthorized, on a session as a whole: this device was removed from its account (design §8b,
+  // `DeviceRevoked`). A device that knows this field stops for good and tells the app, which decides whether to
+  // erase its data; one that predates it sees a plain unauthorized, as before.
+  bool device_revoked = 6;
 }
 
 // How a blob's bytes are stored (design §9) [frozen].

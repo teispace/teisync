@@ -2300,7 +2300,10 @@ public final class TeisyncClient: @unchecked Sendable {
 
     // MARK: Streams
 
-    /// The sync status: the current one first, then each change (coalesced while the reader is busy).
+    /// The sync status: the current one first, then each change (coalesced while the reader is busy). `.revoked`:
+    /// this device was removed from its account. Sync stays off for good and the data stays: tell the person, and
+    /// when the app chooses, close the client, delete its database files and remove the account root key from the
+    /// Keychain.
     public func status() throws -> TeisyncStream<SyncStatus> {
         try stream(.status, Teisync_Client_V1_StatusRequest()) { (item: Teisync_Client_V1_StatusItem) in item.status }
     }
@@ -2396,6 +2399,12 @@ extension Teisync_Client_V1_WriteOp {
     /// Picks the value of a review field.
     public static func resolve(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
         make { $0.resolve = setMessage(collection, id, field, value) }
+    }
+
+    /// Resets a resettable `max` or `min` field (`resettable = true`) to `value`: it beats every value written
+    /// before it, larger or not (a season's best starting over). Sets after it merge as `max` (`min`) again.
+    public static func reset(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
+        make { $0.reset = setMessage(collection, id, field, value) }
     }
 
     private static func setMessage(_ collection: String, _ id: Data, _ field: String, _ value: Value) -> Set {

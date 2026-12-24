@@ -286,7 +286,7 @@ pub(crate) struct ChangesIn {
 #[derive(Debug, utoipa::ToSchema)]
 #[allow(dead_code)] // a description: `ops_from_json` reads it
 struct ServerOp {
-    /// `create`, `set`, `add` (a counter), `set_add`, `delete` or `restore`.
+    /// `create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `delete` or `restore`.
     op: String,
     /// The collection's name.
     collection: String,
@@ -295,12 +295,15 @@ struct ServerOp {
     /// With `create`: the record's first fields, by name.
     #[schema(value_type = Option<Object>)]
     fields: Option<serde_json::Value>,
-    /// With `set`, `add` and `set_add`: the field's name.
+    /// With `set`, `add`, `set_add` and `reset`: the field's name.
     field: Option<String>,
-    /// With `set`: the new value; with `set_add`: the element to add.
+    /// With `set` and `reset`: the new value; with `set_add`: the element to add.
     value: Option<serde_json::Value>,
     /// With `add`: how much to add to the counter.
     delta: Option<i64>,
+    /// With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a
+    /// resettable field writes at the field's generation.
+    generation: Option<u64>,
 }
 
 /// The OpenAPI description of these routes (`crate::openapi`).

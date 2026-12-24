@@ -94,6 +94,7 @@ born  = { tag = 6, type = "i64", merge = "immutable" }
 lat   = { tag = 7, type = "f64", merge_group = "position" }
 lon   = { tag = 8, type = "f64", merge_group = "position" }
 seen  = { tag = 9, type = "map<i64>", merge = "map<max>" }
+best  = { tag = 10, type = "i64", merge = "max", resettable = true }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -1376,6 +1377,10 @@ impl Sim {
                                 w.set("note", rec, if v % 2 == 0 { "lon" } else { "lat" }, -(v as f64))?;
                             }
                         }
+                        // A resettable max on a note the device holds: a set at the generation it shows, or a
+                        // reset past it.
+                        3 if *held && v % 4 == 0 => w.reset("note", rec, "best", (v % 10) as i64)?,
+                        3 if *held && v % 4 == 1 => w.set("note", rec, "best", (v % 100) as i64)?,
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,

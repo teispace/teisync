@@ -129,5 +129,6 @@ New, for an app to take up when it wants:
 | Archived spaces sleep (#389) | `Client::wake_space` | 400 | `wakeSpace`; `directSpace` derives a direct space's id |
 | Query pages (#379) | `Client::subscribe_page`, `Window::next_cursor` | `SubscribeRequest.limit`, `cursor` | `subscribePage` |
 
-New in the schema: merge groups (#367), `map<max>` and `map<min>` (#370), strict refs (#374). A schema that uses
-them needs app builds on the new SDK; `teisync schema check` in the app's CI says so.
+New in the schema: merge groups (#367), `map<max>` and `map<min>` (#370), strict refs (#374), resettable `max` and
+`min` (`resettable = true`, #158). A schema that uses them needs app builds on the new SDK; `teisync schema check` in
+the app's CI says so.
