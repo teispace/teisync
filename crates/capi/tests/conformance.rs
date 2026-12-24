@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prost::Message;
 use teisync_capi::{
@@ -25,7 +25,8 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *cons
     let _ = tx.send((status, bytes));
 }
 
-/// A callback context that lives until dropped.
+/// A callback context that lives until dropped. Drop it only after its call's or stream's last callback; when that
+/// never came, [`Ctx::leak`] it, as the engine may still call it.
 struct Ctx {
     ptr: *mut Sender<Event>,
     rx: Receiver<Event>,
@@ -38,7 +39,16 @@ impl Ctx {
     }
 
     fn next(&self) -> Result<Event, Failure> {
-        self.rx.recv_timeout(WAIT).map_err(|_| Failure::new(ErrorKind::Io, "no callback"))
+        self.next_within(WAIT)
+    }
+
+    fn next_within(&self, wait: Duration) -> Result<Event, Failure> {
+        self.rx.recv_timeout(wait).map_err(|_| Failure::new(ErrorKind::Io, "no callback"))
+    }
+
+    /// Leaves the sender to the engine for good.
+    fn leak(self) {
+        std::mem::forget(self);
     }
 }
 
@@ -64,7 +74,13 @@ impl AbiDevice {
             tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.ptr.cast())
         };
         assert_ne!(id, 0);
-        let (status, out) = ctx.next()?;
+        let (status, out) = match ctx.next() {
+            Ok(event) => event,
+            Err(e) => {
+                ctx.leak();
+                return Err(e);
+            }
+        };
         match status {
             TsyncStatus::Ok => Ok(R::decode(out.as_slice()).unwrap()),
             TsyncStatus::Error => Err(failure(&pb::Error::decode(out.as_slice()).unwrap())),
@@ -72,7 +88,9 @@ impl AbiDevice {
         }
     }
 
-    fn wait_live(&self) -> Result<(), Failure> {
+    /// Waits (for [`WAIT`] at most) until the engine's status is `want`.
+    fn wait_status(&self, want: pb::SyncStatus) -> Result<(), Failure> {
+        let deadline = Instant::now() + WAIT;
         let ctx = Ctx::new();
         let s = unsafe {
             tsync_v1_stream_open(self.0, Method::Status as u32, std::ptr::null(), 0, Some(on_event), ctx.ptr.cast())
@@ -80,20 +98,30 @@ impl AbiDevice {
         assert_ne!(s, 0);
         let result = loop {
             unsafe { tsync_v1_stream_credit(self.0, s, 1) };
-            match ctx.next() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match ctx.next_within(left) {
                 Ok((TsyncStatus::Item, bytes))
-                    if pb::StatusItem::decode(bytes.as_slice()).unwrap().status() == pb::SyncStatus::Live =>
+                    if pb::StatusItem::decode(bytes.as_slice()).unwrap().status() == want =>
                 {
                     break Ok(());
                 }
                 Ok((TsyncStatus::Item, _)) => {}
                 Ok((status, _)) => break Err(Failure::new(ErrorKind::Io, format!("status stream ended: {status:?}"))),
-                Err(e) => break Err(e),
+                Err(_) => break Err(Failure::new(ErrorKind::Io, format!("the device never went {want:?}"))),
             }
         };
         unsafe { tsync_v1_cancel(self.0, s) };
         // The context must outlive the stream: wait for its last callback before dropping it.
-        while !matches!(ctx.next(), Ok((TsyncStatus::Cancelled | TsyncStatus::Ok | TsyncStatus::Error, _)) | Err(_)) {}
+        loop {
+            match ctx.next() {
+                Ok((TsyncStatus::Cancelled | TsyncStatus::Ok | TsyncStatus::Error, _)) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    ctx.leak();
+                    break;
+                }
+            }
+        }
         result
     }
 }
@@ -204,12 +232,13 @@ fn write_op(op: &Op) -> write_op::Op {
 impl Device for AbiDevice {
     fn start(&mut self) -> Result<(), Failure> {
         let _: pb::StartReply = self.call(Method::Start, &pb::StartRequest {})?;
-        self.wait_live()
+        self.wait_status(pb::SyncStatus::Live)
     }
 
     fn stop(&mut self) -> Result<(), Failure> {
         let _: pb::StopReply = self.call(Method::Stop, &pb::StopRequest {})?;
-        Ok(())
+        // Stopped, so nothing more is pushed or pulled: the writes that follow are offline ones.
+        self.wait_status(pb::SyncStatus::Stopped)
     }
 
     fn write(&mut self, space: SpaceId, ops: &[Op]) -> Result<(), Failure> {

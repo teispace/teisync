@@ -8,8 +8,8 @@ use teisync_foundation::{ChangeId, ErrorKind, RecordId, SpaceId, Value};
 
 use crate::runner::{Device, Driver, Failure, HistoryEntry, LostClaim, Op, Record, TrashItem, Undone};
 
-/// How long a device waits for its connection to come up.
-const LIVE_WAIT: Duration = Duration::from_secs(10);
+/// How long a device waits for its connection to come up or go down.
+const STATUS_WAIT: Duration = Duration::from_secs(10);
 
 fn failure(e: &Error) -> Failure {
     Failure::new(e.kind(), e.to_string())
@@ -49,21 +49,29 @@ struct SdkDevice {
     client: Client,
 }
 
+impl SdkDevice {
+    /// Waits (for [`STATUS_WAIT`] at most) until the client's status is `want`.
+    fn wait(&self, want: SyncStatus) -> Result<(), Failure> {
+        let mut status = self.client.status();
+        self.rt.block_on(async {
+            match tokio::time::timeout(STATUS_WAIT, status.wait_for(|s| *s == want)).await {
+                Ok(Ok(_)) => Ok(()),
+                _ => Err(Failure::new(ErrorKind::Io, format!("the device never went {want:?}"))),
+            }
+        })
+    }
+}
+
 impl Device for SdkDevice {
     fn start(&mut self) -> Result<(), Failure> {
         self.client.start();
-        let mut status = self.client.status();
-        self.rt.block_on(async {
-            match tokio::time::timeout(LIVE_WAIT, status.wait_for(|s| *s == SyncStatus::Live)).await {
-                Ok(Ok(_)) => Ok(()),
-                _ => Err(Failure::new(ErrorKind::Io, "the device never went live")),
-            }
-        })
+        self.wait(SyncStatus::Live)
     }
 
     fn stop(&mut self) -> Result<(), Failure> {
         self.client.stop();
-        Ok(())
+        // Stopped, so nothing more is pushed or pulled: the writes that follow are offline ones.
+        self.wait(SyncStatus::Stopped)
     }
 
     fn write(&mut self, space: SpaceId, ops: &[Op]) -> Result<(), Failure> {
