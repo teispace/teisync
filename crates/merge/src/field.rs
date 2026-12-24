@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use teisync_foundation::{ChangeId, Stamp, Value};
+use teisync_foundation::{ChangeId, Seq, Stamp, Value};
 
 /// How concurrent writes to a field combine. Declared per field in the schema; never changed in place.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -36,6 +36,10 @@ pub enum MergeKind {
     MapMax,
     /// A map whose keys each keep their smallest value (`map<min>`). Keys are put, never deleted.
     MapMin,
+    /// The first write in the server's order wins (`first_wins`: a username, a seat): the lowest seq, whatever
+    /// order devices apply changes in. A write still pending ranks after every sequenced one, so it is tentative
+    /// until the server orders it. A null claims nothing.
+    FirstWins,
 }
 
 /// A field's merged state: enough to merge any later write without the history.
@@ -70,6 +74,29 @@ pub enum FieldState {
     /// kept so the record is stored and passed on unchanged. It reads as null, and no write this build knows
     /// changes it (they are skipped, the same way on every device).
     Unknown(Vec<u8>),
+    /// A resettable `max` or `min` field (`resettable = true`) once a [`crate::Op::Reset`] wrote it: the value, its
+    /// stamp and its generation, ranked by (generation, value, stamp). A `set` ranks at generation 0. (After
+    /// `Unknown` so the device store's encoding of earlier states doesn't move.)
+    Ranked {
+        /// The current value.
+        value: Value,
+        /// The stamp of the write that set it.
+        stamp: Stamp,
+        /// Its generation: a reset writes one more than its writer showed, so it beats every value before it.
+        generation: u64,
+    },
+    /// `first_wins`: the winning claim, ranked by (seq, stamp) with a pending one (no seq yet) after every sequenced
+    /// one. (After `Ranked` so the device store's encoding of earlier states doesn't move.)
+    Claim {
+        /// The claimed value.
+        value: Value,
+        /// The stamp of the write that claimed it.
+        stamp: Stamp,
+        /// The seq the server gave its change; `None` while it is pending on this device.
+        seq: Option<Seq>,
+        /// The change that claimed it.
+        change: ChangeId,
+    },
 }
 
 /// How many of a counter's latest changes keep their own delta. Older ones fold into the total, so a counter's
@@ -209,7 +236,10 @@ impl FieldState {
     /// The value an app reads.
     pub fn value(&self) -> Value {
         match self {
-            Self::Register { value, .. } | Self::Review { value, .. } => value.clone(),
+            Self::Register { value, .. }
+            | Self::Review { value, .. }
+            | Self::Ranked { value, .. }
+            | Self::Claim { value, .. } => value.clone(),
             Self::Counter(t) => Value::I64(t.value()),
             Self::Set(m) => Value::List(m.values().filter(|e| e.present()).map(|e| e.value.clone()).collect()),
             Self::Map(m) => Value::Map(m.iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect()),
@@ -240,6 +270,10 @@ impl FieldState {
                     *s = stamp;
                 }
             }
+            // A set in a field a reset wrote ranks at generation 0.
+            (MergeKind::Max | MergeKind::Min, cur @ Self::Ranked { .. }) => {
+                Self::rank(Some(cur), kind == MergeKind::Max, 0, value, stamp);
+            }
             (MergeKind::Review, Self::Review { value: v, stamp: s, conflicts, resolved }) => {
                 if stamp == *s {
                     return None;
@@ -262,6 +296,76 @@ impl FieldState {
             _ => {}
         }
         None
+    }
+
+    /// Merges a write at `generation` into a resettable `max` or `min` field, or starts one. The order is
+    /// (generation, value, stamp): a higher generation wins whatever its value, and within one the field merges as
+    /// `max` (`min`) does. A register (the field before any reset) ranks at generation 0 and becomes ranked, so the
+    /// state is the same whichever of a set and a reset arrives first. Any other state (an unknown one) stays.
+    pub(crate) fn rank(
+        this: Option<&mut Self>,
+        max: bool,
+        generation: u64,
+        value: Value,
+        stamp: Stamp,
+    ) -> Option<Self> {
+        let Some(cur) = this else { return Some(Self::Ranked { value, stamp, generation }) };
+        if let Self::Register { value: v, stamp: s } = cur {
+            let (v, s) = (std::mem::replace(v, Value::Null), *s);
+            *cur = Self::Ranked { value: v, stamp: s, generation: 0 };
+        }
+        let Self::Ranked { value: v, stamp: s, generation: g } = cur else { return None };
+        let wins = match generation.cmp(g) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => extreme_wins(max, &value, stamp, v, *s),
+        };
+        if wins {
+            *v = value;
+            *s = stamp;
+            *g = generation;
+        }
+        None
+    }
+
+    /// Merges a write to a `first_wins` field by change `change` at `stamp`, sequenced at `seq` (`None`: pending), or
+    /// starts one. The lowest seq wins; a pending write ranks after every sequenced one, and pending ones by stamp;
+    /// a tie (one change writing the field twice) keeps the first value. The same change sequenced replaces its
+    /// pending claim. A null claims nothing; any other state (an unknown one) stays.
+    pub(crate) fn claim(
+        this: Option<&mut Self>,
+        value: Value,
+        stamp: Stamp,
+        seq: Option<Seq>,
+        change: ChangeId,
+    ) -> Option<Self> {
+        if value.is_null() {
+            return None;
+        }
+        let rank = |seq: Option<Seq>, stamp: Stamp| (seq.is_none(), seq.unwrap_or(Seq::ZERO), stamp);
+        let Some(cur) = this else { return Some(Self::Claim { value, stamp, seq, change }) };
+        if let Self::Claim { value: v, stamp: s, seq: q, change: c } = cur
+            && rank(seq, stamp) < rank(*q, *s)
+        {
+            (*v, *s, *q, *c) = (value, stamp, seq, change);
+        }
+        None
+    }
+
+    /// The change whose claim a `first_wins` field holds, and its seq (`None`: pending).
+    pub fn claimed_by(&self) -> Option<(ChangeId, Option<Seq>)> {
+        match self {
+            Self::Claim { change, seq, .. } => Some((*change, *seq)),
+            _ => None,
+        }
+    }
+
+    /// The generation a resettable `max` or `min` field shows: 0 until a reset wrote it.
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Ranked { generation, .. } => *generation,
+            _ => 0,
+        }
     }
 
     /// Settles a review field's values written before `upto`, the stamp of a person's pick (they had seen
@@ -320,6 +424,32 @@ mod tests {
             // Text ranks above numbers; a null never wins.
             assert_eq!(forward, Some(if kind == MergeKind::Max { "a".into() } else { Value::I64(1) }));
         }
+    }
+
+    #[test]
+    fn a_reset_beats_every_value_before_it() {
+        // A season's best of 90, then a reset to 3: a later set of 50 at the old generation loses, at the new one wins.
+        let mut f = FieldState::set(None, MergeKind::Max, Value::I64(90), st(1)).unwrap();
+        FieldState::rank(Some(&mut f), true, 1, Value::I64(3), st(2));
+        assert_eq!((f.value(), f.generation()), (Value::I64(3), 1));
+        FieldState::set(Some(&mut f), MergeKind::Max, Value::I64(50), st(3));
+        FieldState::rank(Some(&mut f), true, 0, Value::I64(70), st(4));
+        assert_eq!(f.value(), Value::I64(3), "writes of the old generation lose");
+        FieldState::rank(Some(&mut f), true, 1, Value::I64(50), st(5));
+        assert_eq!(f.value(), Value::I64(50), "within a generation it is a max");
+        FieldState::rank(Some(&mut f), true, 1, Value::Null, st(6));
+        assert_eq!(f.value(), Value::I64(50), "a null never wins within one");
+        // A reset first, then the set it beat: the same state.
+        let mut g = FieldState::rank(None, true, 1, Value::I64(3), st(2)).unwrap();
+        FieldState::set(Some(&mut g), MergeKind::Max, Value::I64(90), st(1));
+        assert_eq!(g, FieldState::Ranked { value: Value::I64(3), stamp: st(2), generation: 1 });
+        // `min` the other way round; an unknown state stays.
+        let mut m = FieldState::rank(None, false, 0, Value::I64(5), st(1)).unwrap();
+        FieldState::rank(Some(&mut m), false, 0, Value::I64(2), st(2));
+        assert_eq!(m.value(), Value::I64(2));
+        let mut u = FieldState::Unknown(vec![1]);
+        FieldState::rank(Some(&mut u), true, 9, Value::I64(1), st(1));
+        assert_eq!(u, FieldState::Unknown(vec![1]));
     }
 
     #[test]

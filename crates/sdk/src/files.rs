@@ -17,7 +17,7 @@
 //! so; releases are a few bytes and go whenever online. Bytes stream from and to disk: a transfer holds one
 //! chunk (4 MiB) at most.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,7 +26,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use teisync_blobs::{Addr, BlobRef, Body, SealOptions};
 use teisync_foundation::{BlobRefBytes, Clock, ErrorKind, SpaceId, Value};
-use teisync_schema::{FilePolicy, UploadMode};
+use teisync_schema::{FilePolicy, UploadMode, VariantSpec};
 use teisync_store::{FileObject, NewUpload, Store, StoreError, Upload, staged_name};
 use tokio::sync::Notify;
 
@@ -101,6 +101,55 @@ pub struct FileUsage {
     pub space_bytes: Option<u64>,
     /// The space's quota.
     pub space_quota: Option<u64>,
+}
+
+/// What a file reference (a `blob` field's value) says about its file, read on this device without the network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileInfo {
+    /// The file's size in bytes.
+    pub size: u64,
+    /// Its media type.
+    pub media_type: String,
+    /// Its name, when it has one.
+    pub name: Option<String>,
+    /// Its width and height in pixels, when known (an image this device or the attaching one decoded).
+    pub dims: Option<(u32, u32)>,
+    /// Its length in milliseconds, for audio and video, when known.
+    pub duration_ms: Option<u64>,
+    /// The names of its variants (`thumb`…), each fetched on its own with [`Client::fetch_variant`].
+    pub variants: Vec<String>,
+    /// How it is stored; `None` for a file the app manages (`external`).
+    pub mode: Option<FileMode>,
+}
+
+impl FileInfo {
+    pub(crate) fn of(value: &BlobRefBytes) -> Result<Self, Error> {
+        let b = BlobRef::from_bytes(value).map_err(invalid)?;
+        let mode = match b.body {
+            Body::Inline { .. } => Some(FileMode::Inline),
+            Body::Direct { .. } => Some(FileMode::Direct),
+            Body::Sealed(_) | Body::SealedCdc(_) => Some(FileMode::Sealed),
+            _ => None,
+        };
+        Ok(Self {
+            size: b.size,
+            media_type: b.media_type,
+            name: b.name,
+            dims: b.dims.map(|d| (d.width, d.height)),
+            duration_ms: b.duration_ms,
+            variants: b.variants.into_keys().collect(),
+            mode,
+        })
+    }
+}
+
+/// How a blob field stores its files: the mode its `upload` says (`None`: the caller's), its upload policy, and the
+/// variants the device makes.
+pub(crate) struct FieldFiles {
+    pub(crate) mode: Option<FileMode>,
+    pub(crate) policy: FilePolicy,
+    pub(crate) variants: BTreeMap<String, VariantSpec>,
 }
 
 /// Where the files API is and where files are kept on this device.
@@ -234,27 +283,34 @@ impl Files {
         self.wake.notify_one();
     }
 
-    /// Queues telling the server that `space` no longer needs the file; drops this device's copies of it.
+    /// Queues telling the server that `space` no longer needs the file and its variants (each its own file);
+    /// drops this device's copies of them.
     pub(crate) fn release(&self, space: SpaceId, value: &BlobRefBytes) -> Result<(), Error> {
         let blob = BlobRef::from_bytes(value).map_err(invalid)?;
-        if !matches!(blob.body, Body::Direct { .. } | Body::Sealed(_) | Body::SealedCdc(_)) {
+        let mut ids = Vec::new();
+        stored_ids(&blob, &mut ids);
+        if ids.is_empty() {
             return Ok(()); // inline and external files have nothing stored by teisync
         }
-        let id = *blob.blob_id.as_bytes();
-        let staged = {
+        let mut staged = Vec::new();
+        {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             if store.is_local_space(space)? {
                 // Never uploaded (see `attach_reader`): only this device's copies go, unless something else
                 // still needs them.
-                return self.forget_local(&store, space, [id]);
+                return self.forget_local(&store, space, ids);
             }
-            store.queue_release(id, space)?
-        };
-        if let Some(dir) = staged {
+            for id in &ids {
+                staged.extend(store.queue_release(*id, space)?);
+            }
+        }
+        for dir in staged {
             let _ = std::fs::remove_dir_all(dir);
         }
-        let _ = std::fs::remove_file(self.cached(&id));
-        let _ = std::fs::remove_dir_all(self.download_dir(&id));
+        for id in &ids {
+            let _ = std::fs::remove_file(self.cached(id));
+            let _ = std::fs::remove_dir_all(self.download_dir(id));
+        }
         self.wake.notify_one();
         Ok(())
     }
@@ -380,10 +436,12 @@ impl Files {
 
     /// How a file for `field` is stored and what it may be: the field's `upload` (`None` when it names a mode the
     /// caller gives) and policy; for no field, the loosest policy of the schema's blob fields.
-    pub(crate) fn field_policy(&self, field: Option<(&str, &str)>) -> Result<(Option<FileMode>, FilePolicy), Error> {
+    pub(crate) fn field_policy(&self, field: Option<(&str, &str)>) -> Result<FieldFiles, Error> {
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let schema = store.schema();
-        let Some((collection, name)) = field else { return Ok((None, schema.loosest_file_policy())) };
+        let Some((collection, name)) = field else {
+            return Ok(FieldFiles { mode: None, policy: schema.loosest_file_policy(), variants: BTreeMap::new() });
+        };
         let f = schema.blob_field(collection, name).ok_or_else(|| {
             Error::Store(StoreError::Unknown { what: "blob field", name: format!("{collection}.{name}") })
         })?;
@@ -396,7 +454,7 @@ impl Files {
                 return Err(invalid("an external field's files are the app's: write the reference"));
             }
         };
-        Ok((Some(mode), f.file_policy()))
+        Ok(FieldFiles { mode: Some(mode), policy: f.file_policy(), variants: f.variant_specs.clone() })
     }
 
     /// Stages `bytes` and queues the upload; returns the field value. With `field` (`collection`, `field`) the
@@ -410,15 +468,17 @@ impl Files {
         name: Option<String>,
         field: Option<(&str, &str)>,
     ) -> Result<Value, Error> {
-        let (own, policy) = self.field_policy(field)?;
-        let mode = own.unwrap_or(mode);
-        policy.check(bytes.len() as u64, media_type).map_err(Error::File)?;
+        let ff = self.field_policy(field)?;
+        let mode = ff.mode.unwrap_or(mode);
+        ff.policy.check(bytes.len() as u64, media_type).map_err(Error::File)?;
         if mode == FileMode::Inline {
             let blob = teisync_blobs::inline(bytes.to_vec(), media_type, name).map_err(invalid)?;
             return Ok(Value::Blob(blob.to_bytes().map_err(invalid)?));
         }
-        let up = Policy::for_upload(field, &policy);
-        self.attach_reader(space, bytes, mode, media_type, name, &up)
+        let up = Policy::for_upload(field, &ff.policy);
+        let mut blob = self.stage(space, bytes, mode, media_type, name, &up)?;
+        self.add_variants(&mut blob, space, mode, bytes, media_type, &ff.variants, &up);
+        Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
     }
 
     /// Stages the file at `path` without holding it in memory (chunk by chunk) and queues the upload; `field` as
@@ -432,21 +492,60 @@ impl Files {
         name: Option<String>,
         field: Option<(&str, &str)>,
     ) -> Result<Value, Error> {
-        let (own, policy) = self.field_policy(field)?;
-        let mode = own.unwrap_or(mode);
+        let ff = self.field_policy(field)?;
+        let mode = ff.mode.unwrap_or(mode);
         let size = std::fs::metadata(path).map_err(invalid)?.len();
-        policy.check(size, media_type).map_err(Error::File)?;
+        ff.policy.check(size, media_type).map_err(Error::File)?;
         if mode == FileMode::Inline {
             return self.attach(space, &std::fs::read(path).map_err(invalid)?, mode, media_type, name, field);
         }
         let file = std::io::BufReader::new(std::fs::File::open(path).map_err(invalid)?);
-        let up = Policy::for_upload(field, &policy);
-        self.attach_reader(space, file, mode, media_type, name, &up)
+        let up = Policy::for_upload(field, &ff.policy);
+        let mut blob = self.stage(space, file, mode, media_type, name, &up)?;
+        // Variants need the image in memory: only for images small enough to decode.
+        if crate::variants::wanted(&ff.variants, media_type, size)
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            self.add_variants(&mut blob, space, mode, &bytes, media_type, &ff.variants, &up);
+        }
+        Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
+    }
+
+    /// Makes the variants `specs` asks for of the image in `bytes` (with the `variants` feature; nothing without
+    /// it, or for a file that isn't an image this device decodes), stages each as its own file in the original's
+    /// mode, and records them and the images' sizes in `blob`. Best effort: a variant that can't be made, or that
+    /// the field's policy refuses, is left out; the original is attached either way.
+    #[allow(clippy::too_many_arguments)]
+    fn add_variants(
+        &self,
+        blob: &mut BlobRef,
+        space: SpaceId,
+        mode: FileMode,
+        bytes: &[u8],
+        media_type: &str,
+        specs: &BTreeMap<String, VariantSpec>,
+        up: &Policy,
+    ) {
+        if !crate::variants::wanted(specs, media_type, bytes.len() as u64) {
+            return;
+        }
+        let Some((dims, variants)) = crate::variants::make(bytes, specs) else { return };
+        blob.dims = Some(teisync_blobs::Dims { width: dims.0, height: dims.1 });
+        for v in variants {
+            if up.policy.check(v.bytes.len() as u64, v.media_type).is_err() {
+                continue;
+            }
+            if let Ok(mut vb) = self.stage(space, &v.bytes[..], mode, v.media_type, None, up) {
+                vb.dims = Some(teisync_blobs::Dims { width: v.width, height: v.height });
+                blob.variants.insert(v.name, vb);
+            }
+        }
     }
 
     /// Stages what `reader` yields, object by object, and queues the upload (none for a local space). The file is
     /// checked against `policy` once its size is known (a reader's isn't before); the field and media type go
     /// with the upload as `policy` says.
+    #[cfg(feature = "export")]
     pub(crate) fn attach_reader<R: Read>(
         &self,
         space: SpaceId,
@@ -456,6 +555,20 @@ impl Files {
         name: Option<String>,
         policy: &Policy,
     ) -> Result<Value, Error> {
+        let blob = self.stage(space, reader, mode, media_type, name, policy)?;
+        Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
+    }
+
+    /// `Files::attach_reader`, returning the reference before it is encoded.
+    fn stage<R: Read>(
+        &self,
+        space: SpaceId,
+        reader: R,
+        mode: FileMode,
+        media_type: &str,
+        name: Option<String>,
+        policy: &Policy,
+    ) -> Result<BlobRef, Error> {
         let (blob, objects, dir) = match mode {
             FileMode::Inline => return Err(invalid("inline files are attached from bytes")),
             FileMode::Direct => {
@@ -537,7 +650,33 @@ impl Files {
             }
         }
         self.wake.notify_one();
-        Ok(Value::Blob(blob.to_bytes().map_err(invalid)?))
+        Ok(blob)
+    }
+
+    /// The bytes of `value`'s variant `name`, fetched like any file (from this device, or downloaded and checked)
+    /// without the original; `None` when the file has no such variant.
+    /// A variant whose own upload never reached the server (refused, or a quota) reads as absent too.
+    pub(crate) async fn fetch_variant(&self, value: &BlobRefBytes, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        let Some(v) = variant_of(value, name)? else { return Ok(None) };
+        match self.fetch(&v).await {
+            Err(e) if e.kind() == teisync_foundation::ErrorKind::NotFound => Ok(None),
+            r => r.map(Some),
+        }
+    }
+
+    /// Writes `value`'s variant `name` to `dest` like [`Files::fetch_to_path`]; `false` when the file has no such
+    /// variant.
+    pub(crate) async fn fetch_variant_to_path(
+        &self,
+        value: &BlobRefBytes,
+        name: &str,
+        dest: &Path,
+    ) -> Result<bool, Error> {
+        let Some(v) = variant_of(value, name)? else { return Ok(false) };
+        match self.fetch_to_path(&v, dest).await {
+            Err(e) if e.kind() == teisync_foundation::ErrorKind::NotFound => Ok(false),
+            r => r.map(|()| true),
+        }
     }
 
     /// Starts the worker for `files` on the current runtime. It holds the files only weakly and ends when the
@@ -971,9 +1110,7 @@ impl Files {
         if let Ok(b) = tokio::fs::read(self.cached(&id)).await {
             return Ok(b);
         }
-        let net = |f: Fail| match f {
-            Fail::Retry(why) | Fail::Never(why) => download_failed(why),
-        };
+        let net = download_error;
         let staged = self.staging(&id);
         let plain = match &blob.body {
             Body::Direct { .. } => {
@@ -1050,10 +1187,30 @@ pub(crate) fn blob_ids(store: &Store, space: SpaceId) -> Result<BTreeSet<[u8; 16
     let mut ids = BTreeSet::new();
     store.file_refs(space, &mut |b| {
         if let Ok(r) = BlobRef::from_bytes(b) {
+            let mut all = Vec::new();
+            stored_ids(&r, &mut all);
             ids.insert(*r.blob_id.as_bytes());
+            ids.extend(all);
         }
     })?;
     Ok(ids)
+}
+
+/// The ids of the files teisync stores for `blob`: its own (unless inline or external) and its variants', at any
+/// depth.
+fn stored_ids(blob: &BlobRef, out: &mut Vec<[u8; 16]>) {
+    if matches!(blob.body, Body::Direct { .. } | Body::Sealed(_) | Body::SealedCdc(_)) {
+        out.push(*blob.blob_id.as_bytes());
+    }
+    for v in blob.variants.values() {
+        stored_ids(v, out);
+    }
+}
+
+/// The encoded reference of `value`'s variant `name`, when it has one.
+fn variant_of(value: &BlobRefBytes, name: &str) -> Result<Option<BlobRefBytes>, Error> {
+    let blob = BlobRef::from_bytes(value).map_err(invalid)?;
+    blob.variants.get(name).map(|v| v.to_bytes().map_err(invalid)).transpose()
 }
 
 /// A response's status as a transfer result: 4xx other than 401, 408 and 429 won't get better by retrying.
@@ -1122,8 +1279,13 @@ fn kept(e: impl std::fmt::Display) -> (Error, bool) {
 
 /// A network failure: the partial file stays for the next attempt.
 fn retry(f: Fail) -> (Error, bool) {
+    (download_error(f), true)
+}
+
+/// A download that failed, as [`download_failed`] says.
+fn download_error(f: Fail) -> Error {
     match f {
-        Fail::Retry(why) | Fail::Never(why) => (download_failed(why), true),
+        Fail::Retry(why) | Fail::Never(why) => download_failed(why),
     }
 }
 

@@ -8199,6 +8199,312 @@
         ]
       }
     },
+    "/v1/admin/spaces/{space}/intents/{intent}": {
+      "post": {
+        "tags": [
+          "admin-data"
+        ],
+        "summary": "Finishes an async intent.",
+        "description": "The app's backend did the work a queued call asked for (a payment, stock, an SMS) and writes its outcome into the\nspace as the server; connected devices get it live.",
+        "operationId": "finishIntent",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "intent",
+            "in": "path",
+            "description": "The intent: the call's change id (UUID), as `intent.queued` names it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IntentFinish"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Finished, now or before",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntentFinished"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No such space or intent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A limit is reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/mutations": {
+      "get": {
+        "tags": [
+          "admin-ops"
+        ],
+        "summary": "Lists the mutations turned off.",
+        "operationId": "listMutationSwitches",
+        "responses": {
+          "200": {
+            "description": "The switches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationSwitches"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
+    "/v1/admin/mutations/{name}": {
+      "put": {
+        "tags": [
+          "admin-ops"
+        ],
+        "summary": "Turns a mutation off.",
+        "operationId": "setMutationSwitch",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The mutation's name (`order.place`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MutationSwitchPut"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Turned off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationSwitchOut"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The configuration holds this switch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "admin-ops"
+        ],
+        "summary": "Turns a mutation back on.",
+        "operationId": "clearMutationSwitch",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The mutation's name (`order.place`)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "description": "The tenant (UUID); leave out for the switch of every tenant (the server's admin token only).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "The version; leave out for the switch of every version.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Turned back on"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "description": "No such switch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The configuration holds this switch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "admin": []
+          }
+        ]
+      }
+    },
     "/v1/admin/spaces/{space}/limits": {
       "get": {
         "tags": [
@@ -12502,6 +12808,55 @@
           }
         }
       },
+      "IntentFinish": {
+        "type": "object",
+        "description": "How the app's backend finished an async intent.",
+        "required": [
+          "tenant",
+          "ops"
+        ],
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "description": "The tenant (UUID)."
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "The ops to write as the server (`ServerOp`s, as `POST …/changes` takes them); may be empty."
+          },
+          "failed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "It failed, for this reason (what the app may show); leave out when it succeeded."
+          }
+        },
+        "additionalProperties": false
+      },
+      "IntentFinished": {
+        "type": "object",
+        "description": "An async intent finished.",
+        "required": [
+          "seq",
+          "again"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Where the finish is in the space's log.",
+            "minimum": 0
+          },
+          "again": {
+            "type": "boolean",
+            "description": "It was finished before: nothing new was written."
+          }
+        }
+      },
       "Invite": {
         "type": "object",
         "description": "An open invitation.",
@@ -13083,6 +13438,107 @@
               "$ref": "#/components/schemas/MembershipEventResult"
             },
             "description": "One result per event, in the order sent."
+          }
+        }
+      },
+      "MutationSwitchOut": {
+        "type": "object",
+        "description": "A switch, as listed.",
+        "required": [
+          "name",
+          "retryable",
+          "message",
+          "updated_ms",
+          "origin"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The mutation's name."
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version it turns off; `null`: every version.",
+            "minimum": 0
+          },
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tenant (UUID); `null`: every tenant."
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Refused for now (`retry`) rather than for good (`unsupported`)."
+          },
+          "message": {
+            "type": "string",
+            "description": "What the app may show."
+          },
+          "updated_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was set (Unix milliseconds; 0 for the configuration's)."
+          },
+          "origin": {
+            "type": "string",
+            "description": "`config` or `admin`."
+          }
+        }
+      },
+      "MutationSwitchPut": {
+        "type": "object",
+        "description": "How to turn a mutation off.",
+        "required": [
+          "retryable",
+          "message"
+        ],
+        "properties": {
+          "tenant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The tenant (UUID); leave out for every tenant (the server's admin token only)."
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The version; leave out for every version.",
+            "minimum": 0
+          },
+          "retryable": {
+            "type": "boolean",
+            "description": "Refuse calls for now (devices push them again later) rather than for good."
+          },
+          "message": {
+            "type": "string",
+            "description": "What the app may show its user (at most 500 bytes)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MutationSwitches": {
+        "type": "object",
+        "description": "The switches.",
+        "required": [
+          "switches"
+        ],
+        "properties": {
+          "switches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MutationSwitchOut"
+            },
+            "description": "The configuration's first, then the stored ones."
           }
         }
       },
@@ -14492,7 +14948,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "description": "`create`, `set`, `add` (a counter), `set_add`, `delete` or `restore`."
+            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `delete` or `restore`."
           },
           "collection": {
             "type": "string",
@@ -14514,10 +14970,10 @@
               "string",
               "null"
             ],
-            "description": "With `set`, `add` and `set_add`: the field's name."
+            "description": "With `set`, `add`, `set_add` and `reset`: the field's name."
           },
           "value": {
-            "description": "With `set`: the new value; with `set_add`: the element to add."
+            "description": "With `set` and `reset`: the new value; with `set_add`: the element to add."
           },
           "delta": {
             "type": [
@@ -14526,6 +14982,15 @@
             ],
             "format": "int64",
             "description": "With `add`: how much to add to the counter."
+          },
+          "generation": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a\nresettable field writes at the field's generation.",
+            "minimum": 0
           }
         }
       },

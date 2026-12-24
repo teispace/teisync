@@ -89,7 +89,8 @@ impl Act {
             | Op::SetRemove { tag, .. }
             | Op::Put { tag, .. }
             | Op::Del { tag, .. }
-            | Op::Text { tag, .. } => (Self::Update, Some(*tag)),
+            | Op::Text { tag, .. }
+            | Op::Reset { tag, .. } => (Self::Update, Some(*tag)),
             Op::Delete { .. } | Op::Restore { .. } | Op::Move { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } => {
                 (Self::Delete, None)
             }
@@ -263,7 +264,7 @@ impl<'a> KindRules<'a> {
     }
 
     /// What an expression sees of `op` (design §14.1 Rules, [`crate::cel`]): the values it writes, by field name. A
-    /// `Create` gives its fields; `Set`, `Resolve`, `Add` (the delta), `SetAdd` and `SetRemove` (the element), `Put`
+    /// `Create` gives its fields; `Set`, `Resolve`, `Reset` (the value), `Add` (the delta), `SetAdd` and `SetRemove` (the element), `Put`
     /// (`{key: value}`), `Del` (`{key: null}`) and `Text` (the update's bytes) the one field they write; `Append`
     /// `items`; `KvPut` `key` (bytes) and `value`; `KvDel` `key`; the rest nothing. Ids read as text, files as null.
     fn input(coll: &Collection, op: &Op, role: u16) -> Input {
@@ -273,7 +274,7 @@ impl<'a> KindRules<'a> {
             Op::Create { fields, .. } => {
                 new.extend(fields.iter().map(|(t, v)| (name(*t), val(v))));
             }
-            Op::Set { tag, value, .. } | Op::Resolve { tag, value, .. } => {
+            Op::Set { tag, value, .. } | Op::Resolve { tag, value, .. } | Op::Reset { tag, value, .. } => {
                 new.insert(name(*tag), val(value));
             }
             Op::Add { tag, delta, .. } => {

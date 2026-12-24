@@ -73,6 +73,8 @@ mod support;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
 mod transport;
+#[cfg(feature = "files")]
+mod variants;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -84,7 +86,8 @@ pub use ephemeral::{Delivery, Ephemeral, EphemeralOut, Published, Watching};
 pub use export::{EXPORT_FORMAT, EXPORT_VERSION, ExportSummary, ImportSummary};
 #[cfg(feature = "files")]
 pub use files::{
-    FileMode, FileUsage, FilesConfig, TransferConditions, TransferPlan, TransferPolicy, TransferReport, TransferTask,
+    FileInfo, FileMode, FileUsage, FilesConfig, TransferConditions, TransferPlan, TransferPolicy, TransferReport,
+    TransferTask,
 };
 pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
@@ -115,9 +118,9 @@ pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
     Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported, LeftSpace,
-    LocalSpace, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT,
-    SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store, StoreError,
-    TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
+    LocalSpace, LostClaim, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT,
+    SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store,
+    StoreError, TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -632,8 +635,7 @@ impl Client {
         let http = open_http(config.server.as_deref(), &config.token, &rt, &store, &changes)?;
         let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
-        rt.spawn(d.run(rx, mailbox.clone()));
-        Ok(Self {
+        let client = Self {
             #[cfg(feature = "share")]
             live: share_live::LiveLinks::open(&store)?,
             store,
@@ -653,11 +655,37 @@ impl Client {
             keys,
             #[cfg(feature = "http")]
             http,
-        })
+        };
+        // A removed device stops its key and file tasks for good; its data stays until the app wipes it.
+        rt.spawn(d.on_revoked(client.halt()).run(rx, client.mailbox.clone()));
+        Ok(client)
     }
 
-    /// Starts syncing.
+    /// Turns the key and file tasks off for good (held weakly, so this keeps neither alive): this device was
+    /// removed from its account.
+    #[cfg_attr(not(any(feature = "files", feature = "private")), allow(clippy::unused_self))]
+    fn halt(&self) -> impl Fn() + Send + 'static {
+        #[cfg(feature = "files")]
+        let files = self.files.as_ref().map(Arc::downgrade);
+        #[cfg(feature = "private")]
+        let keys = self.keys.as_ref().map(Arc::downgrade);
+        move || {
+            #[cfg(feature = "files")]
+            if let Some(f) = files.as_ref().and_then(std::sync::Weak::upgrade) {
+                f.set_on(false);
+            }
+            #[cfg(feature = "private")]
+            if let Some(k) = keys.as_ref().and_then(std::sync::Weak::upgrade) {
+                k.set_on(false);
+            }
+        }
+    }
+
+    /// Starts syncing. Does nothing once this device was removed ([`SyncStatus::Revoked`]).
     pub fn start(&self) {
+        if *self.status.borrow() == SyncStatus::Revoked {
+            return;
+        }
         #[cfg(feature = "files")]
         if let Some(f) = &self.files {
             f.set_on(true);
@@ -929,6 +957,19 @@ impl Client {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
     }
 
+    /// This device's `first_wins` writes that lost to an earlier one in the server's order (design §4.2), oldest
+    /// first, so the app can tell the person ("that name was taken"). [`Client::changes`] names the changes in
+    /// [`ChangeTags::lost_claims`] as it happens; this list keeps them until [`Client::dismiss_lost_claims`]. A write
+    /// still pending shows as written, tentatively, until the server orders it. See [`Store::lost_claims`].
+    pub fn lost_claims(&self) -> Result<Vec<LostClaim>, Error> {
+        self.read(Store::lost_claims)
+    }
+
+    /// Takes the claims of `changes` off [`Client::lost_claims`] once the app has told the person.
+    pub fn dismiss_lost_claims(&self, changes: &[ChangeId]) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_lost_claims(changes)?)
+    }
+
     /// Opens a space that sleeps (design §6.3): an archived space isn't pulled until it moves, so a device that
     /// never synced it has none of its records. Call it when the person opens one; it is pulled now (or once
     /// connected) and kept up to date while the client runs. Does nothing for other spaces, which sync anyway.
@@ -1000,7 +1041,10 @@ impl Client {
         self.read(|s| s.window(id))
     }
 
-    /// The sync status, live.
+    /// The sync status, live. [`SyncStatus::Revoked`]: the server said this device was removed from its account. It
+    /// stopped for good and kept its data: tell the person, and erase it with [`Client::wipe`] when the app chooses
+    /// (then remove the account root key and the sign-in from the platform key store). Opened again, it is refused
+    /// again.
     pub fn status(&self) -> watch::Receiver<SyncStatus> {
         self.status.clone()
     }
@@ -2047,6 +2091,37 @@ impl Client {
         self.files()?.fetch_to_path(b, dest).await
     }
 
+    /// What a file reference (a `blob` field's value) says about its file: size, media type, name, pixel size, length,
+    /// the names of its variants and how it is stored. Read on this device; needs neither the network nor files on.
+    #[cfg(feature = "files")]
+    pub fn file_info(&self, value: &Value) -> Result<FileInfo, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        FileInfo::of(b)
+    }
+
+    /// The bytes of a file's variant `name` (a thumbnail, a preview), fetched on their own: a list shows thumbnails
+    /// without downloading the originals. From this device when staged or cached, else downloaded and checked;
+    /// `None` when the file has no such variant (made by an app without them, or an image this device couldn't
+    /// decode).
+    #[cfg(feature = "files")]
+    pub async fn fetch_variant(&self, value: &Value, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.fetch_variant(b, name).await
+    }
+
+    /// Writes a file's variant `name` to `dest` like [`Client::fetch_to_path`]; `false` (and nothing written) when the
+    /// file has no such variant.
+    #[cfg(feature = "files")]
+    pub async fn fetch_variant_to_path(
+        &self,
+        value: &Value,
+        name: &str,
+        dest: &std::path::Path,
+    ) -> Result<bool, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.fetch_variant_to_path(b, name, dest).await
+    }
+
     /// Says that `space` no longer needs a file (a `blob` field's value): call it when a record holding the file is
     /// deleted, or the field gets another file, and no other record of the space refers to it. The server stops
     /// counting the file for quotas at once and deletes it after its grace period (30 days by default) unless the
@@ -2110,13 +2185,28 @@ impl Client {
         self.files()?.report(task, error).await
     }
 
-    /// Where this device's upload of a file stands (`None`: not uploaded from here).
+    /// Where this device's upload of a file stands (`None`: not uploaded from here), its variants' uploads included:
+    /// done once all are, failed when any failed for good, else queued (with the original's attempts and error).
     #[cfg(feature = "files")]
     pub fn upload_state(&self, value: &Value) -> Result<Option<UploadState>, Error> {
         let Value::Blob(b) = value else { return Ok(None) };
         let blob =
             teisync_blobs::BlobRef::from_bytes(b).map_err(|e| Error::Store(StoreError::Invalid(e.to_string())))?;
-        self.read(|s| s.upload_state(*blob.blob_id.as_bytes()))
+        let variants: Vec<[u8; 16]> = blob.variants.values().map(|v| *v.blob_id.as_bytes()).collect();
+        self.read(|s| {
+            let Some(own) = s.upload_state(*blob.blob_id.as_bytes())? else { return Ok(None) };
+            let mut state = own;
+            for v in &variants {
+                match (s.upload_state(*v)?, &state) {
+                    (Some(f @ UploadState::Failed(_)), _) => return Ok(Some(f)),
+                    (Some(UploadState::Queued { .. }), UploadState::Done) => {
+                        state = UploadState::Queued { attempts: 0, error: None };
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(state))
+        })
     }
 
     #[cfg(feature = "files")]

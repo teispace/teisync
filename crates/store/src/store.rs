@@ -546,14 +546,16 @@ impl Store {
         let mut counted = CountedIn::new();
         // Its history entry is redone from what the server made of it.
         let mut before = crate::history::Before::confirmed(true);
+        let claims = crate::claims::Watch::before(&tx, &self.schema, space, &cs.ops)?;
         for op in &cs.ops {
             if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)? {
                 continue;
             }
             before.note(&tx, &self.schema, space, op)?;
-            apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
+            apply_base(&tx, &self.schema, space, op, (seq, stamp), cs.change_id, &mut counted)?;
         }
         before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
+        claims.after(&tx, space, &cs, (true, false), self.wall.now_ms(), &mut tags)?;
         let again = crate::applied::again(&self.schema, cs.ops.iter().chain(&touched));
         mark_applied(&tx, space, change, seq, false, again)?;
         touched.extend(cs.ops);
@@ -805,6 +807,8 @@ pub(crate) fn apply_one(
         for op in &cs.ops {
             recent::seen_again(conn, schema, space, op, seq)?;
         }
+        // Its `first_wins` claims rank by the seq the log gives it now (design §4.2).
+        tags.merge(crate::claims::resequence(conn, schema, space, cs, seq, now_ms)?);
         // Met again at a higher seq (a log read again after a server restore): its row stays until the log is past it.
         conn.exec(
             "UPDATE _ts_applied SET seq = max(seq, ?2) WHERE change_id = ?1",
@@ -853,18 +857,27 @@ pub(crate) fn apply_one(
     // History follows the confirmed state, in the server's order: what a pending change of ours hides or a refused
     // one shows never gets in. Our own change's entry, written with it, is redone from it.
     let mut before = crate::history::Before::confirmed(ours);
+    // The `first_wins` fields it claims (design §4.2), as the server's order decided them so far.
+    let claims = crate::claims::Watch::before(conn, schema, space, cs.ops.iter().chain(&hidden))?;
     for op in cs.ops.iter().chain(&hidden) {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
         if recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
         }
         before.note(conn, schema, space, op)?;
-        apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
+        apply_base(conn, schema, space, op, (seq, stamp), cs.change_id, &mut base)?;
         if !own {
-            apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
+            apply_visible(conn, schema, space, op, (Some(seq), stamp), cs.change_id, &mut tags, &mut visible)?;
         }
     }
     before.record(conn, schema, space, cs.change_id, stamp, now_ms)?;
+    // Our own change's claims now have their seq: what the device shows of them is redone from the base (they ranked
+    // as pending there), and a claim it lost is noted.
+    let recs = claims.records();
+    claims.after(conn, space, cs, (ours, false), now_ms, &mut tags)?;
+    if own && !recs.is_empty() {
+        tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, recs)?);
+    }
     let again = crate::applied::again(schema, cs.ops.iter().chain(&hidden));
     mark_applied(conn, space, cs.change_id, seq, advance, again)?;
     Ok(tags)
@@ -875,12 +888,13 @@ pub(crate) fn apply_one(
 pub(crate) type CountedIn = BTreeMap<(CollectionId, RecordId), Counted>;
 
 /// Every device skips an op that can't apply in the same way, so a refused op isn't an error here.
+/// `at`: the seq the server gave the change, and its stamp.
 pub(crate) fn apply_base(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     op: &Op,
-    stamp: Stamp,
+    (seq, stamp): (Seq, Stamp),
     change: ChangeId,
     counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
@@ -896,21 +910,26 @@ pub(crate) fn apply_base(
         _ => {
             let Some(id) = op.record() else { return Ok(()) };
             let coll = op.collection();
+            if !fits(schema, op) {
+                return Ok(());
+            }
             let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
             let (kind_of, policy) = kinds(schema, coll);
-            let _ = rec.apply_op(op, stamp, change, &kind_of, policy, counted.entry((coll, id)).or_default());
+            let counted = counted.entry((coll, id)).or_default();
+            let _ = rec.apply_op(op, stamp, change, Some(seq), &kind_of, policy, counted);
             save_base(conn, space, &rec)
         }
     }
 }
 
+/// `at`: the seq the server gave the change (`None` for one still pending here), and its stamp.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_visible(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     op: &Op,
-    stamp: Stamp,
+    (seq, stamp): (Option<Seq>, Stamp),
     change: ChangeId,
     tags: &mut ChangeTags,
     counted: &mut CountedIn,
@@ -930,14 +949,26 @@ pub(crate) fn apply_visible(
         _ => {
             let Some(id) = op.record() else { return Ok(()) };
             let coll = op.collection();
+            if !fits(schema, op) {
+                return Ok(());
+            }
             let mut rec = load_visible(conn, schema, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
             let (kind_of, policy) = kinds(schema, coll);
-            let _ = rec.apply_op(op, stamp, change, &kind_of, policy, counted.entry((coll, id)).or_default());
+            let counted = counted.entry((coll, id)).or_default();
+            let _ = rec.apply_op(op, stamp, change, seq, &kind_of, policy, counted);
             flush_visible(conn, schema, space, &rec)?;
             tags.record(space, coll, id);
         }
     }
     Ok(())
+}
+
+/// Whether an op fits what the schema says of its field beyond the merge kind: a `Reset` writes a resettable field
+/// only (design §4.2), so one aimed at a plain `max` or `min` (which the server refuses) is skipped on every device
+/// alike, in private spaces too.
+fn fits(schema: &Schema, op: &Op) -> bool {
+    let Op::Reset { coll, tag, .. } = op else { return true };
+    schema.by_id(*coll).and_then(|c| c.field_by_tag(*tag)).is_none_or(|f| f.resettable)
 }
 
 pub(crate) fn kinds(

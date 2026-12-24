@@ -25,6 +25,9 @@ import com.teispace.teisync.proto.client.v1.EphemeralItem
 import com.teispace.teisync.proto.client.v1.EvictedRecord
 import com.teispace.teisync.proto.client.v1.EvictedReply
 import com.teispace.teisync.proto.client.v1.FetchReply
+import com.teispace.teisync.proto.client.v1.FetchVariantReply
+import com.teispace.teisync.proto.client.v1.FetchVariantToPathReply
+import com.teispace.teisync.proto.client.v1.FileInfoReply
 import com.teispace.teisync.proto.client.v1.FileUsageReply
 import com.teispace.teisync.proto.client.v1.FrankingCommitmentReply
 import com.teispace.teisync.proto.client.v1.FrankingOpeningKeyReply
@@ -37,6 +40,7 @@ import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
 import com.teispace.teisync.proto.client.v1.LeaveWithReply
 import com.teispace.teisync.proto.client.v1.LeftSpacesReply
+import com.teispace.teisync.proto.client.v1.LostClaimsReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
 import com.teispace.teisync.proto.client.v1.LinkCodeReply
 import com.teispace.teisync.proto.client.v1.LinkFinishReply
@@ -61,6 +65,7 @@ import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.SearchReply
 import com.teispace.teisync.proto.client.v1.HistoryReply
+import com.teispace.teisync.proto.client.v1.Touched
 import com.teispace.teisync.proto.client.v1.TrashReply
 import com.teispace.teisync.proto.client.v1.UndoReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
@@ -102,11 +107,15 @@ import com.teispace.teisync.proto.client.v1.detachSpaceRequest
 import com.teispace.teisync.proto.client.v1.deriveIdRequest
 import com.teispace.teisync.proto.client.v1.devicesRequest
 import com.teispace.teisync.proto.client.v1.dismissLeftSpacesRequest
+import com.teispace.teisync.proto.client.v1.dismissLostClaimsRequest
 import com.teispace.teisync.proto.client.v1.dropLiveShareRequest
 import com.teispace.teisync.proto.client.v1.ephemeralRequest
 import com.teispace.teisync.proto.client.v1.evictedRequest
 import com.teispace.teisync.proto.client.v1.fetchRequest
 import com.teispace.teisync.proto.client.v1.fetchToPathRequest
+import com.teispace.teisync.proto.client.v1.fetchVariantRequest
+import com.teispace.teisync.proto.client.v1.fetchVariantToPathRequest
+import com.teispace.teisync.proto.client.v1.fileInfoRequest
 import com.teispace.teisync.proto.client.v1.fileUsageRequest
 import com.teispace.teisync.proto.client.v1.filesConfig
 import com.teispace.teisync.proto.client.v1.frankingCommitmentRequest
@@ -122,6 +131,7 @@ import com.teispace.teisync.proto.client.v1.kvGetRequest
 import com.teispace.teisync.proto.client.v1.leaveRequest
 import com.teispace.teisync.proto.client.v1.leaveWithRequest
 import com.teispace.teisync.proto.client.v1.leftSpacesRequest
+import com.teispace.teisync.proto.client.v1.lostClaimsRequest
 import com.teispace.teisync.proto.client.v1.linkApproveRequest
 import com.teispace.teisync.proto.client.v1.linkBeginRequest
 import com.teispace.teisync.proto.client.v1.linkCancelRequest
@@ -225,9 +235,13 @@ import kotlin.concurrent.write
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import com.teispace.teisync.proto.client.v1.ContactRecoveryAskReply
 import com.teispace.teisync.proto.client.v1.ContactRecoveryCodeReply
@@ -382,6 +396,7 @@ public typealias CouldntSync = com.teispace.teisync.proto.client.v1.CouldntSync
 public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 /** A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`. */
 public typealias LeftSpace = com.teispace.teisync.proto.client.v1.LeftSpace
+public typealias LostClaim = com.teispace.teisync.proto.client.v1.LostClaim
 
 /** A record a search found ([TeisyncClient.search]): `space`, `id`, `score` (BM25, higher is better), `snippet`. */
 public typealias SearchHit = com.teispace.teisync.proto.client.v1.SearchHit
@@ -661,6 +676,9 @@ public class TeisyncClient(
 
     private fun cancel(id: Long) = ifOpen { NativeBridge.cancel(it, id) }
 
+    /** Whether [close] has run. */
+    private val closed: Boolean get() = lock.read { handle == 0L }
+
     /** Runs one unary method and returns the encoded reply. */
     internal suspend fun call(method: Method, request: MessageLite): ByteArray {
         val body = request.toByteArray()
@@ -774,13 +792,102 @@ public class TeisyncClient(
         return QueryReply.parseFrom(call(Method.METHOD_QUERY, request)).rowsList.map { it.valuesList }
     }
 
-    /** The sync status: the current one first, then each change (coalesced while the collector is busy). */
+    /**
+     * The sync status: the current one first, then each change (coalesced while the collector is busy).
+     * `SYNC_STATUS_REVOKED`: this device was removed from its account. Sync stays off for good and the data stays:
+     * tell the person, and when the app chooses, close the client, delete its database files and remove the account
+     * root key from the Keystore.
+     */
     public fun status(): Flow<SyncStatus> =
         stream(Method.METHOD_STATUS, statusRequest {}) { StatusItem.parseFrom(it).status }
 
     /** What changed, after every local write and every applied server batch. */
     public fun changes(): Flow<ChangesItem> =
         stream(Method.METHOD_CHANGES, changesRequest {}) { ChangesItem.parseFrom(it) }
+
+    // Live reads
+
+    /**
+     * A live list for a screen: a collection's records in a space ([list]) now, then again each time a change touches
+     * that collection there and the list is different. A collector that falls behind gets the newest list, not every
+     * one in between. Cancelling the collector stops it; closing the client ends it with a [CancellationException],
+     * as [changes] does.
+     */
+    public fun observeList(space: ByteString, collection: String, trash: Boolean = false): Flow<List<Row>> =
+        observing({ item -> item.recordsList.any { it.space == space && it.collection == collection } }) {
+            list(space, collection, trash)
+        }
+
+    /**
+     * A live record for a detail screen: [get] now, then again each time a change touches that record and it is
+     * different (null once it is gone; a deleted record is still returned, see `hasDeleted()`). Ends as [observeList]
+     * does.
+     */
+    public fun observeRecord(space: ByteString, collection: String, id: ByteString): Flow<Row?> =
+        observing({ item ->
+            item.recordsList.any { it.space == space && it.collection == collection && it.idsList.contains(id) }
+        }) {
+            get(space, collection, id)
+        }
+
+    /**
+     * A live query: [query] now, then again each time a change touches one of [collections] (table or kv, by name, in
+     * any space) and the rows are different. Name every collection the SQL reads: the SQL itself is not parsed. Ends
+     * as [observeList] does.
+     */
+    public fun observeQuery(
+        sql: String,
+        args: List<Value> = emptyList(),
+        collections: Set<String>,
+    ): Flow<List<List<Value>>> = observe(collections) { query(sql, args) }
+
+    /**
+     * Any read made live: [read] now, then again each time a change touches one of [collections] (table or kv, by
+     * name; only in [space] when given) and its result is different. For reads the other `observe` methods don't
+     * cover, such as several reads combined into one UI state. Ends as [observeList] does.
+     */
+    public fun <T> observe(collections: Set<String>, space: ByteString? = null, read: suspend () -> T): Flow<T> {
+        val named = { t: Touched -> t.collection in collections && (space == null || t.space == space) }
+        return observing({ item -> item.recordsList.any(named) || item.kvList.any(named) }, read)
+    }
+
+    /**
+     * Reads now, then after each change [touches] matches (or after the change stream lagged), emitting only new
+     * results. The change stream opens before the first read, so a write between the two is not missed, and the
+     * changes that arrive during a read are coalesced into one more read.
+     */
+    private fun <T> observing(touches: (ChangesItem) -> Boolean, read: suspend () -> T): Flow<T> = channelFlow {
+        // Holds at most one pending "read again", however many changes arrive meanwhile.
+        val dirty = Channel<Unit>(Channel.CONFLATED)
+        // Undispatched, the engine stream is open (and has asked for its first item) before the first read.
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                changes().collect { if (it.lagged || touches(it)) dirty.trySend(Unit) }
+                dirty.close()
+            } catch (e: Throwable) {
+                // The client closed (a CancellationException) or the stream failed: the reads end with it.
+                dirty.close(e)
+                throw e
+            }
+        }
+        // A read that fails because the client closed (with a re-read still pending, or mid-read) ends the flow the
+        // way the changes stream does, not with the read's error.
+        suspend fun readOrEnd(): T =
+            try {
+                read()
+            } catch (e: TeisyncException) {
+                if (closed) throw engineCancelled() else throw e
+            }
+        var last = readOrEnd()
+        send(last)
+        for (signal in dirty) {
+            val now = readOrEnd()
+            if (now != last) {
+                last = now
+                send(now)
+            }
+        }
+    }.conflate()
 
     /**
      * Other devices' ephemeral messages as they arrive (a message without a value: that device left). An item with
@@ -1233,6 +1340,19 @@ public class TeisyncClient(
     }
 
     /**
+     * This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
+     * can tell the person ("that name was taken"). [changes] names the changes in `lostClaimsList` as it happens;
+     * this list keeps them until [dismissLostClaims]. A write still pending shows as written, tentatively. Local.
+     */
+    public suspend fun lostClaims(): List<LostClaim> =
+        LostClaimsReply.parseFrom(call(Method.METHOD_LOST_CLAIMS, lostClaimsRequest {})).claimsList
+
+    /** Takes the claims of [changes] off [lostClaims] once the app has told the person. Local. */
+    public suspend fun dismissLostClaims(changes: List<ByteString>) {
+        call(Method.METHOD_DISMISS_LOST_CLAIMS, dismissLostClaimsRequest { this.changes.addAll(changes) })
+    }
+
+    /**
      * Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
      * synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected) and
      * kept up while the client runs.
@@ -1467,6 +1587,39 @@ public class TeisyncClient(
             if (name != null) this.name = name
         }
         return AttachReply.parseFrom(call(Method.METHOD_ATTACH_PATH, request)).value
+    }
+
+    /**
+     * What a file reference (a `blob` field's value) says about its file: size, media type, name, pixel size, length,
+     * the names of its variants and how it is stored. Local; needs no `files`.
+     */
+    public suspend fun fileInfo(value: Value): FileInfoReply =
+        FileInfoReply.parseFrom(call(Method.METHOD_FILE_INFO, fileInfoRequest { this.value = value }))
+
+    /**
+     * The bytes of a file's variant [name] (a thumbnail, a preview), fetched without the original: a list shows
+     * thumbnails without downloading originals. Null when the file has no such variant. Needs `files` at open.
+     */
+    public suspend fun fetchVariant(value: Value, name: String): ByteString? {
+        val request = fetchVariantRequest {
+            this.value = value
+            this.name = name
+        }
+        val reply = FetchVariantReply.parseFrom(call(Method.METHOD_FETCH_VARIANT, request))
+        return if (reply.hasData()) reply.data else null
+    }
+
+    /**
+     * Writes a file's variant [name] to [path] like [fetchToPath]; false (and nothing written) when the file has no
+     * such variant. Needs `files` at open.
+     */
+    public suspend fun fetchVariantToPath(value: Value, name: String, path: String): Boolean {
+        val request = fetchVariantToPathRequest {
+            this.value = value
+            this.name = name
+            this.path = path
+        }
+        return FetchVariantToPathReply.parseFrom(call(Method.METHOD_FETCH_VARIANT_TO_PATH, request)).found
     }
 
     /** A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked. */

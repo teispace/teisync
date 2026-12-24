@@ -58,6 +58,7 @@ fn parts() -> Vec<Spec> {
     parts.push(crate::admin_events::Doc::openapi());
     parts.push(crate::admin_feed::Doc::openapi());
     parts.push(crate::admin_inspect::Doc::openapi());
+    parts.push(crate::admin_intents::Doc::openapi());
     parts.push(crate::admin_limits::Doc::openapi());
     parts.push(crate::admin_records::Doc::openapi());
     parts.push(crate::admin_shares::Doc::openapi());

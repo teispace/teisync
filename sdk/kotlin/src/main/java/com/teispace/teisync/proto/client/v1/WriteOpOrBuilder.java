@@ -276,5 +276,26 @@ public interface WriteOpOrBuilder extends
    */
   com.teispace.teisync.proto.client.v1.WriteOp.Ensure getEnsure();
 
+  /**
+   * <pre>
+   * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+   * it, larger or not. A set of such a field writes at the generation this device shows.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+   * @return Whether the reset field is set.
+   */
+  boolean hasReset();
+  /**
+   * <pre>
+   * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+   * it, larger or not. A set of such a field writes at the generation this device shows.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+   * @return The reset.
+   */
+  com.teispace.teisync.proto.client.v1.WriteOp.Set getReset();
+
   public com.teispace.teisync.proto.client.v1.WriteOp.OpCase getOpCase();
 }

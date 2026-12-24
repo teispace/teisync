@@ -8,7 +8,8 @@ version = 1
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, \
   tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" }, \
-  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] } }
+  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"], \
+  variants = { thumb = { max = 64 } } }, best = { tag = 7, type = "i64", merge = "max", resettable = true } }
 fts = ["body", "tags"]
 history_days = 90
 [collections.prefs]
@@ -263,6 +264,45 @@ final class TeisyncTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testLiveReads() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let note = try await client.write(space: space, [.create("note", ["body": .text("one")])]).created[0]
+        var lists = client.observeList(space: space, collection: "note").makeAsyncIterator()
+        var records = client.observeRecord(space: space, collection: "note", id: note).makeAsyncIterator()
+        var counts = client.observeQuery("SELECT count(*) FROM c_note", collections: ["note"]).makeAsyncIterator()
+        // Each starts with what is there now; its change stream is open by then, so no later write is missed.
+        let first = try await lists.next()
+        XCTAssertEqual(first?.count, 1)
+        let record = try await records.next()
+        XCTAssertEqual(record??.fields["body"]?.textValue, "one")
+        let count = try await counts.next()
+        XCTAssertEqual(count?.first?.first?.i64Value, 1)
+
+        // Writes elsewhere (another space, a kv collection) don't make a new list.
+        try await client.write(space: newSpace(), [.create("note", ["body": .text("elsewhere")])])
+        try await client.write(space: space, [.kvPut("prefs", key: Data("k".utf8), .text("v"))])
+        try await client.write(space: space, [.create("note", ["body": .text("two")])])
+        let second = try await lists.next()
+        XCTAssertEqual(second?.map { $0.fields["body"]?.textValue }, ["one", "two"])
+        // The query reads every space, so the other space's note counts too (a count in between may be skipped).
+        var n: Int64 = 0
+        while n != 3 { n = try await counts.next()?.first?.first?.i64Value ?? 3 }
+
+        // The record changes only with its own writes.
+        try await client.write(space: space, [.set("note", id: note, "body", .text("edited"))])
+        let edited = try await records.next()
+        XCTAssertEqual(edited??.fields["body"]?.textValue, "edited")
+
+        let third = try await lists.next()
+        XCTAssertEqual(third?.first?.fields["body"]?.textValue, "edited")
+
+        // Closing the client ends them.
+        client.close()
+        let end = try await lists.next()
+        XCTAssertNil(end)
+    }
+
     func testCloseWhileCallsAreInFlight() async throws {
         // close() on one thread while others call in: every call either completes, sees the client closed, or is
         // cancelled by the close; none touches a freed handle.
@@ -327,6 +367,19 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(restored?.deleted, false)
         let left = try await client.kvEntries(space: space, collection: "prefs")
         XCTAssertEqual(left.count, 1)
+
+        // A resettable max: a reset beats the larger value before it; sets after it merge as max again.
+        let best = { try await client.get(space: space, collection: "note", id: id)?.fields["best"]?.i64Value }
+        for (op, want) in [
+            (WriteOp.set("note", id: id, "best", .int(90)), 90),
+            (.reset("note", id: id, "best", .int(5)), 5),
+            (.set("note", id: id, "best", .int(3)), 5),
+            (.set("note", id: id, "best", .int(7)), 7),
+        ] as [(WriteOp, Int64)] {
+            try await client.write(space: space, [op])
+            let got = try await best()
+            XCTAssertEqual(got, want)
+        }
         client.close()
     }
 
@@ -432,6 +485,16 @@ final class TeisyncTests: XCTestCase {
             space: space, Data("png".utf8), collection: "note", field: "avatar", mediaType: "image/png")
         let back = try await client.fetch(value)
         XCTAssertEqual(back, Data("png".utf8))
+        // Not an image this build decodes: no variants, and asking for one says so.
+        let info = try await client.fileInfo(value)
+        XCTAssertEqual(info.size, 3)
+        XCTAssertEqual(info.mediaType, "image/png")
+        XCTAssertEqual(info.mode, .direct)
+        XCTAssertEqual(info.variants, [])
+        let thumb = try await client.fetchVariant(value, name: "thumb")
+        XCTAssertNil(thumb)
+        let found = try await client.fetchVariant(value, name: "thumb", to: dir.appendingPathComponent("t.jpg").path)
+        XCTAssertFalse(found)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("big.png")
         try Data(count: 11).write(to: file)
@@ -903,6 +966,15 @@ final class TeisyncTests: XCTestCase {
         let left = try await client.leftSpaces()
         XCTAssertTrue(left.isEmpty, "no handshake yet: nothing dropped")
         try await client.dismissLeftSpaces([space])
+        let lost = try await client.lostClaims()
+        XCTAssertTrue(lost.isEmpty, "offline: no claim decided")
+        try await client.dismissLostClaims([Data(repeating: 1, count: 16)])
+        do {
+            try await client.dismissLostClaims([Data([1, 2, 3])])
+            XCTFail("a change id has 16 bytes")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
         do {
             try await client.dismissLeftSpaces([Data([1, 2, 3])])
             XCTFail("a space id has 16 bytes")

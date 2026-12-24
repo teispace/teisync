@@ -841,6 +841,18 @@ impl Checker<'_> {
                 &format!("Devices on either schema would merge concurrent writes differently and diverge. {NEW_FIELD}"),
             );
         }
+        if of.resettable != nf.resettable {
+            self.care(
+                Verdict::Breaking,
+                "field_resettable_changed",
+                at,
+                format!("resettable {} -> {}", of.resettable, nf.resettable),
+                &format!(
+                    "A plain set ranks below every reset, so writes from devices on the schema without it would lose \
+                     to the field's last reset, and the two write different ops. {NEW_FIELD}"
+                ),
+            );
+        }
         if of.local != nf.local {
             self.care(
                 Verdict::Breaking,
@@ -918,12 +930,18 @@ impl Checker<'_> {
                  until they update.",
             );
         }
-        if of.variants != nf.variants {
-            self.push(
+        if of.variants != nf.variants || of.variant_specs != nf.variant_specs {
+            self.care(
                 Verdict::Compatible,
                 "field_variants_changed",
                 at,
-                format!("variants [{}] -> [{}]", of.variants.join(", "), nf.variants.join(", ")),
+                format!("variants [{}] -> [{}]", variants_text(of), variants_text(nf)),
+                if of.variant_specs == nf.variant_specs {
+                    ""
+                } else {
+                    "Files already attached keep the variants they were made with; devices make the new ones for files \
+                     attached once they run this schema."
+                },
             );
         }
         self.file_policy(at, of, nf);
@@ -1231,12 +1249,14 @@ fn visibility_why(o: &Collection, n: &Collection) -> String {
     }
 }
 
-/// What an added field declares beyond its type that matters to the rollout: visibility, encryption, merge group.
+/// What an added field declares beyond its type that matters to the rollout: visibility, encryption, merge group,
+/// resettable.
 fn traits(f: &Field) -> String {
     let visibility = f.visibility.is_restricted().then(|| format!(", visibility {}", f.visibility));
     let encrypt = f.server_encrypt.map(|k| format!(", server_encrypt {}", name_of(k)));
     let group = f.merge_group.as_ref().map(|g| format!(", merge_group {g}"));
-    visibility.unwrap_or_default() + &encrypt.unwrap_or_default() + &group.unwrap_or_default()
+    let reset = if f.resettable { ", resettable" } else { "" };
+    visibility.unwrap_or_default() + &encrypt.unwrap_or_default() + &group.unwrap_or_default() + reset
 }
 
 /// The parameters a stream's keys take from the device.
@@ -1307,6 +1327,15 @@ fn load_name(c: &Collection) -> String {
 }
 
 /// An optional value, or `none`.
+/// A field's variants: names, each with its spec when the device makes it (`thumb 256px webp`).
+fn variants_text(f: &Field) -> String {
+    let one = |n: &String| match f.variant_specs.get(n) {
+        Some(s) => format!("{n} {}px {}", s.max, s.format.name()),
+        None => n.clone(),
+    };
+    f.variants.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
 fn opt(v: Option<&str>) -> &str {
     v.unwrap_or("none")
 }

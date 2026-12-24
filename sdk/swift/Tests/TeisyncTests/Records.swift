@@ -42,6 +42,8 @@ public struct Todo: Sendable, Equatable {
     public var grid: [[Int64]]?
     /// `read_up_to`: map<i64>, merged map<max>.
     public var readUpTo: [String: Int64]?
+    /// `best_streak`: i64, merged max, resettable.
+    public var bestStreak: Int64?
     /// `estimate`, the old name of `estimate_hours`.
     @available(*, deprecated, renamed: "estimateHours")
     public var estimate: Double? {
@@ -68,6 +70,7 @@ public struct Todo: Sendable, Equatable {
         extra = try Teisync.RecordValue.field(row, "extra", Teisync.RecordValue.any)
         grid = try Teisync.RecordValue.field(row, "grid", { try Teisync.RecordValue.list($0, { try Teisync.RecordValue.list($0, Teisync.RecordValue.int) }) })
         readUpTo = try Teisync.RecordValue.field(row, "read_up_to", { try Teisync.RecordValue.map($0, Teisync.RecordValue.int) })
+        bestStreak = try Teisync.RecordValue.field(row, "best_streak", Teisync.RecordValue.int)
     }
 
     /// Creates a `todo` record (a new id unless `id` is given; it comes back in `WriteReply.created`).
@@ -87,7 +90,8 @@ public struct Todo: Sendable, Equatable {
         notes: [String: String]? = nil,
         extra: Teisync.Value? = nil,
         grid: [[Int64]]? = nil,
-        readUpTo: [String: Int64]? = nil
+        readUpTo: [String: Int64]? = nil,
+        bestStreak: Int64? = nil
     ) -> Teisync.WriteOp {
         var _fields: [String: Teisync.Value] = [:]
         if let title { _fields["title"] = Teisync.Value.text(title) }
@@ -104,6 +108,7 @@ public struct Todo: Sendable, Equatable {
         if let extra { _fields["extra"] = extra }
         if let grid { _fields["grid"] = Teisync.Value.list(grid.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.int(e1) }) }) }
         if let readUpTo { _fields["read_up_to"] = Teisync.Value.map(readUpTo.mapValues { e0 in Teisync.Value.int(e0) }) }
+        if let bestStreak { _fields["best_streak"] = Teisync.Value.int(bestStreak) }
         return Teisync.WriteOp.create(Self.collection, id: id, _fields)
     }
 
@@ -197,6 +202,16 @@ public struct Todo: Sendable, Equatable {
     /// Puts `key` in `read_up_to`.
     public static func putReadUpTo(_ id: Foundation.Data, key: String, _ value: Int64) -> Teisync.WriteOp {
         Teisync.WriteOp.put(Self.collection, id: id, "read_up_to", key: key, Teisync.Value.int(value))
+    }
+
+    /// Writes `best_streak` (nil clears it).
+    public static func setBestStreak(_ id: Foundation.Data, _ value: Int64?) -> Teisync.WriteOp {
+        Teisync.WriteOp.set(Self.collection, id: id, "best_streak", value.map { e0 in Teisync.Value.int(e0) } ?? Teisync.Value.null)
+    }
+
+    /// Resets `best_streak` to `value`: it beats every value written before it, larger or not.
+    public static func resetBestStreak(_ id: Foundation.Data, _ value: Int64?) -> Teisync.WriteOp {
+        Teisync.WriteOp.reset(Self.collection, id: id, "best_streak", value.map { e0 in Teisync.Value.int(e0) } ?? Teisync.Value.null)
     }
 
     /// Moves a record to Trash.

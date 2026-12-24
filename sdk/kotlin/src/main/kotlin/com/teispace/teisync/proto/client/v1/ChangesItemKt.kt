@@ -362,6 +362,106 @@ public object ChangesItemKt {
 @kotlin.jvm.JvmName("clearLeftSpaces")
     public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LeftSpacesProxy>.clear() {
       _builder.clearLeftSpaces()
+    }
+    /**
+     * An uninstantiable, behaviorless type to represent the field in
+     * generics.
+     */
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    public class LostClaimsProxy private constructor() : com.google.protobuf.kotlin.DslProxy()
+    /**
+     * ```
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes lost_claims = 5;`
+     */
+     public val lostClaims: com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>
+      @kotlin.jvm.JvmSynthetic
+  get() = com.google.protobuf.kotlin.DslList(
+        _builder.lostClaimsList
+      )
+    /**
+     * ```
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes lost_claims = 5;`
+     * @param value The lostClaims to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("addLostClaims")
+    public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>.add(value: com.google.protobuf.ByteString) {
+      _builder.addLostClaims(value)
+    }/**
+     * ```
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes lost_claims = 5;`
+     * @param value The lostClaims to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("plusAssignLostClaims")
+    @Suppress("NOTHING_TO_INLINE")
+    public inline operator fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>.plusAssign(value: com.google.protobuf.ByteString) {
+      add(value)
+    }/**
+     * ```
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes lost_claims = 5;`
+     * @param values The lostClaims to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("addAllLostClaims")
+    public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>.addAll(values: kotlin.collections.Iterable<com.google.protobuf.ByteString>) {
+      _builder.addAllLostClaims(values)
+    }/**
+     * ```
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes lost_claims = 5;`
+     * @param values The lostClaims to add.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("plusAssignAllLostClaims")
+    @Suppress("NOTHING_TO_INLINE")
+    public inline operator fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>.plusAssign(values: kotlin.collections.Iterable<com.google.protobuf.ByteString>) {
+      addAll(values)
+    }/**
+     * ```
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes lost_claims = 5;`
+     * @param index The index to set the value at.
+     * @param value The lostClaims to set.
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("setLostClaims")
+    public operator fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>.set(index: kotlin.Int, value: com.google.protobuf.ByteString) {
+      _builder.setLostClaims(index, value)
+    }/**
+     * ```
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * ```
+     *
+     * `repeated bytes lost_claims = 5;`
+     */
+    @kotlin.jvm.JvmSynthetic
+@kotlin.jvm.JvmName("clearLostClaims")
+    public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>.clear() {
+      _builder.clearLostClaims()
     }}
 }
 public inline fun com.teispace.teisync.proto.client.v1.ChangesItem.copy(block: `com.teispace.teisync.proto.client.v1`.ChangesItemKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.ChangesItem =

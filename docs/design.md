@@ -89,7 +89,7 @@ tenant (an app or organisation using one server)
 | `ChangeId` | 16 bytes, random (UUIDv4). It is the idempotency key, and random so private headers don't leak creation time |
 | `CollectionId`, `FieldTag` | `u32`, declared in the schema. Never reused or renumbered; a field is retired, never recycled |
 | `Hlc` | `u64`: 48-bit Unix milliseconds and a 16-bit logical counter. A stamp is `(hlc, device_id)`, and the device id breaks ties |
-| `Seq` | `u64` per space, gap-free and commit-ordered, assigned by the server. It is the delivery order: the cursor, acknowledgement, checksum basis and compaction floor. It **never** decides a field value |
+| `Seq` | `u64` per space, gap-free and commit-ordered, assigned by the server. It is the delivery order: the cursor, acknowledgement, checksum basis and compaction floor. It **never** decides a field value, except in `first_wins` fields (§4.2) |
 | `Cursor` | Opaque bytes `{version, backend_epoch, seq}` per space or bucket. Devices store it without interpreting it |
 | `DeviceSeq` | `u64` per (space, device): 1, 2, 3… The server rejects gaps and answers duplicates from its dedupe record |
 
@@ -119,7 +119,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | Kind | Op | Rule |
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
-| `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp. `resettable = true` adds `reset(v)`: see below |
 | `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
@@ -127,6 +127,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged. `strict = true`: in readable and server spaces the server refuses a write pointing it at no live record (`missing_ref`) |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
+| `first_wins` | `set(v)` | The first non-null write in the server's order (the lowest seq) wins: a username, a seat. A write still pending ranks after every sequenced one: see below |
 | `text` (feature `text`) | Loro update | Loro merge, for collaborative text |
 | `review` (modifier on `lww`) | `set(v)` | Keeps the concurrent values until a person picks one; a pick settles every value written before it, in any arrival order |
 | kv entry | `put(key, v)`, `del(key)` | LWW per key, with an optional `expires_at` |
@@ -153,6 +154,32 @@ server's order decides which is refused. The server can't read private spaces, s
 strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving records to another space (leaving with
 one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
 are unchanged.
+
+**Resettable `max` and `min`** (`resettable = true` on a `max` or `min` field, #158) add an op and a field state.
+Every write is a `Reset` op carrying a generation and a value, and once one has written the field its state is
+ranked: the value, its stamp and its generation, ordered by (generation, value, stamp), values compared as `max`
+(`min`) compares them. A `set` writes at the generation the device shows and `reset(v)` at one more, so a reset beats
+every value written before it, larger or not (a season's best starting over), and a set that hadn't seen it loses.
+A plain `Set` or a create's value ranks at generation 0, as does the register the field held before its first reset,
+so the order writes arrive in doesn't matter. A device writes such a field only on a record it holds (it writes at
+the generation it can see). In readable and server spaces the server refuses a reset more than 65,536 generations
+past the field's (`invalid`, `generation_skip`), so no write puts the field out of reach of later resets, and it fills in
+the generation of the backend's writes (a `set` at the field's, a `reset` one past it). Devices and servers released
+before this skip or refuse the op (§4.3), and the flag isn't turned on or off for an existing field. Existing kinds
+and their bytes are unchanged.
+
+**`first_wins`** (`merge = "first_wins"`, #158) is decided by the server's order, the one kind where a seq decides a
+value (§3). The field state is a claim: the value, its stamp, the seq of its change and the change id
+(`FieldStateMsg.claim`, field 7); the lowest seq wins, then the stamp, whatever order changes are applied in
+(quarantine and redelivery included), and a null claims nothing. A write still pending on the device that made it
+has no seq yet and ranks after every sequenced one, so it shows there tentatively. It travels as an ordinary `Set`
+(or a create's value); every apply that knows the change's seq passes it (the server's fold, a device's confirmed
+state), and a device's own change takes its seq when the server acknowledges it or the stream brings it. When a
+device's own claim comes back sequenced and the field holds another change's value, or a change ordered before it
+arrives later, the store notes a lost claim for the app (`Store::lost_claims`, `ChangeTags::lost_claims`). The server
+orders private spaces without reading them, so it works there too. After a server restore (§6.5) claims go pending
+and take their seqs again from the log read again. Devices and servers released before this can't load a schema
+with the kind. Existing kinds and their bytes are unchanged.
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
@@ -183,6 +210,7 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
    | SetRemove{rec, tag, e, observed} | Put{rec, tag, k, v} | Del{rec, tag, k} | Append{coll, chunk}
    | Text{rec, tag, update} | Delete{rec} | Restore{rec} | Move{rec, to_space}
    | KvPut{coll, key, v, expires_at} | KvDel{coll, key} | DeleteSeries{coll, parent}
+   | Reset{rec, tag, generation, v}                          // resettable max/min (§4.2): proto field 17
 Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}   // series: proto fields 4–6
 ```
 
@@ -291,13 +319,15 @@ tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
-file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"], max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # upload policy and retention (§9)
+file     = { tag = 7, type = "blob", upload = "sealed", variants = { thumb = { max = 256, format = "webp" } }, max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # variants, upload policy and retention (§9)
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 # with `signed = true` on the collection: sig = { tag = 14, type = "bytes", signature = true }  # its creator's signature (§7.8)
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 lat      = { tag = 12, type = "f64", merge_group = "place" }  # fields that change together merge as one write (§4.2)
 lon      = { tag = 13, type = "f64", merge_group = "place" }
+best     = { tag = 14, type = "i64", merge = "max", resettable = true }  # reset(v) starts it over (§4.2)
+handle   = { tag = 15, type = "text", merge = "first_wins" }  # the server's order decides (§4.2)
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 # fts = ["title", "tags"] at the collection's top level: text fields devices index for full-text search (§14.2 B6)
@@ -574,7 +604,7 @@ since the server opens old values by it.
 | S→C | `Poke` | "space S has reached seq N" (also the silent-push payload) |
 | both | `Ping` / `Pong` | keepalive (30 s; dropped at 75 s), token expiry countdown |
 | C→S | `Refresh` | new token on the open socket |
-| S→C | `Error` | stable code: `forbidden`, `invalid`, `too_large`, `clock_ahead`, `must_resync`, `upgrade_required`, `retry_after`, … |
+| S→C | `Error` | stable code: `forbidden`, `invalid`, `too_large`, `clock_ahead`, `must_resync`, `upgrade_required`, `retry_after`, …; a removed device's `unauthorized` is marked `device_revoked` (§8b) |
 | both | `Blob*` | negotiate, presign, commit (§9) |
 
 ### 6.3 Streams (partial sync)
@@ -848,6 +878,40 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   double-count, because writes are idempotent by `change_id`.
 - **The app's backend** writes through teisync's server API as a "server device" with its own key, and receives
   intents through webhooks or an outbox feed. It can be written in any language (§11.3).
+- **Three tiers of server mutations** (G11, #167). A call is a named mutation on a change (`order.place@1`, §4.3);
+  the server decides by its name and version:
+  - **Generic schema ops:** a call without a handler in a readable space keeps the device's ops, checked like any
+    member's write.
+  - **Handlers** re-run the call at once (`teisync_server_core::IntentMap::on`, in process): the server logs the
+    handler's ops under the call's change id and answers `rewritten{seq, ops}`. Shared WASM handlers, the same code
+    on devices, are not built (#167).
+  - **Async intents** (`IntentMap::queue`; the binary's `[[intents.queued]]`) need the backend's I/O (a payment,
+    stock, an SMS). The server accepts the call at once (`accepted{seq}`: the device's guess, such as the order in
+    state `queued`, stays) and writes an `intent.queued` event (§8.5) with `intent` (the call's change id, which the
+    device holds as its write's id), `name`, `version` and `args` (as JSON; `args_omitted` past the events' values
+    limit; `args_withheld` when the call's ops touch what events never carry in clear: a private, restricted or
+    encrypted collection, a c3 or c4 field; never in private spaces, whose calls the server can't read). In a server
+    space a queued call may only create new records of the collections its intent names (`creates`), setting only
+    the fields it lists (`fields`, `collection.field`; none listed: any). Nothing else is taken from the device
+    there, and anyone not banned may call (§7.3), so the device's values are claims: the backend never trusts a
+    listed field, and a status or price is the backend's to write. The backend does the work
+    and finishes the intent, `POST /v1/admin/spaces/{space}/intents/{intent}` `{"tenant", "ops", "failed"?}`
+    (`Server::finish_intent`): its ops are written as the server device with an `intent.done` event, or
+    `intent.failed` with `reason`, and reach devices like any change. The finish is logged under a change id derived
+    from the intent's (`SHA-256("teisync/v1/intent-finish" ‖ intent)`, first 16 bytes as a UUIDv8), so a retried
+    finish writes nothing and answers the first one's seq (`again: true`) while the space's dedupe record of it is
+    kept. Only a call to a queued mutation can be finished (else `not_found`), so a mutation stays queued while its
+    calls wait (a kill switch stops new ones). The wire is unchanged: there is no `queued` push outcome (see #167
+    for that option).
+- **A kill switch per mutation** (#167): the operator turns a mutation off for a tenant or every tenant, a version
+  or every version, in the configuration (`[[intents.off]]`) or through the admin API (`PUT`/`DELETE
+  /v1/admin/mutations/{name}`, `GET /v1/admin/mutations`; stored in `mutation_switches` on every backend; each node
+  reads them again every `intents.reload_ms`, 2 s by default). The most specific switch wins (this tenant before
+  every tenant, this version before every version). A call to a mutation that is off is refused before any handler
+  runs: **for now** (`retryable`: `retry`, message `mutation_paused: <name>@<version>: <message>`; the device keeps it
+  and pushes again after its growing pause, holding the space's later changes) or **for good** (`unsupported`,
+  `mutation_disabled: …`, into the device's "Couldn't sync" list, where the app shows the message). Private
+  spaces' calls are sealed, so no switch applies there.
 
 ### 6.5 Bootstrap, checkpoints, compaction
 
@@ -882,7 +946,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
       each sync-rule subscription reads its buckets again with a reset (what it held shows again as its pages come). From the log, what it holds stays and
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
-      each add once and a delete it saw stays. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
+      each add once and a delete it saw stays. `first_wins` claims go pending first and take the seq the new log
+      gives their change, applied before or not. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
       and changes nothing: it has no counter in it. Below the restored server's floor the space comes as a snapshot,
       which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
       other devices push again applies once more on top, and its own queued changes show on top of the snapshot
@@ -2245,7 +2310,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
-  `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only), `notify.sent` and `notify.failed` (§14.2 B6: per recipient and platform once its pushes are final; `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, and for a failure `reason`: `gone`, `refused`, `gave_up`, `no_sender`, or `no_targets` with no platform; `source` `device`, `admin`, or `server` for a scheduled one firing; never the payload, the disclosed fields or a token). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
+  `account.erased` (`account`, `subject`; §8.1), `intent.queued`, `intent.done` and `intent.failed` (§6.4: `intent`,
+  `name`, `version`; `args` when queued, `reason` when failed), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only), `notify.sent` and `notify.failed` (§14.2 B6: per recipient and platform once its pushes are final; `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, and for a failure `reason`: `gone`, `refused`, `gave_up`, `no_sender`, or `no_targets` with no platform; `source` `device`, `admin`, or `server` for a scheduled one firing; never the payload, the disclosed fields or a token). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). Fields of class `c3` or `c4` and fields the server encrypts are left out and named
   in `fields_withheld`, since the outbox keeps events in clear (§5.1). **Private spaces emit metadata only** (`change.accepted`: who, where, which
@@ -2398,6 +2464,7 @@ export class TeisyncEvents {
   | `_ts_outbox` | change sets waiting for upload |
   | `_ts_cursor` | sync position per space |
   | `_ts_applied` | ids of changes already applied, with their seq. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
+  | `_ts_lost_claim` | this device's `first_wins` writes that lost to an earlier one in the server's order (§4.2): change, record, field, the claimed value and the winner's, until the app dismisses them |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
   | `_ts_left` | spaces the account lost access to, whose data the device dropped |
   | `_ts_blob` | file transfer state |
@@ -2550,6 +2617,20 @@ export class TeisyncEvents {
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
   store. "Keep a copy" is `copy_to_local` into a local space.
+- **A removed device stops for good** (`DeviceRevoked`, #182). When another of the account's devices or the app's
+  backend removes a device (§7.3), the server ends its session with an `unauthorized` `Error` marked
+  `device_revoked` (sync.proto field 6): at once on an open connection, else at its next handshake, which the
+  server refuses whatever token it holds. A device that knows the mark stops syncing for good (its key and file
+  tasks too; `start` does nothing) and turns its status to `Revoked` (`SYNC_STATUS_REVOKED`). It keeps its data: the
+  device never erases itself on the server's word. The app tells the person and erases when it chooses (`wipe()`,
+  or closing the client and deleting its database files), then removes the account root key and the sign-in from
+  its key store (a client opened again with them would register as a new device). Opened again before that, the
+  device is refused again and reports `Revoked` again, still with its data. A device that predates the mark reads a
+  plain `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never
+  stops a device for good.
+  `SpaceRevoked` needs nothing new: a space the account lost access to leaves the handshake's or an open
+  connection's list of spaces, and the device drops it (above). Clients skip a frame kind newer than they are
+  (its body decodes as none) instead of dropping the connection, so later server frames are additive.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite
@@ -2657,8 +2738,27 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   fetch checks first); files written to a path the app chose are the app's. A field without `retain` keeps files
   until released; an upload that names no field (or a sealed upload of a field without a policy, which names none)
   gets no retention, so retention is as honest as the device that names the field.
-- **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
-  local decrypting source.
+- **Variants** (thumbnails, previews): a blob field names them, `variants = { thumb = { max = 256, format = "webp" } }`
+  (longest side 16–4096 pixels, never scaled up; `jpeg` (the default, quality 80), `png` or lossless `webp`); the
+  older `variants = ["thumb_256"]` names variants something else makes. When a file is attached for the field
+  (`attach_field`), the device decodes it if it is an image (at most 64 MiB, sides up to 16384 pixels, 256 MiB per
+  decode; 24 MiB and 160 MiB on iOS and Android; anything else gets no variants and attaches as it is), turns it
+  upright by its EXIF orientation, makes each variant and attaches it as its own file in the original's mode (a
+  sealed original gets sealed variants, a direct one direct variants), under the field's upload policy, and records
+  them in the reference's `variants` map (with `dims`), so they sync with the record. The work is done in the attach
+  call, as sealing is. `file_info` reads a reference (size, type, name, pixel size, variant names, mode) without the
+  network, and `fetch_variant` / `fetch_variant_to_path` fetch one variant without the original: a list shows
+  thumbnails without downloading originals; a variant the server doesn't hold (its upload refused) reads as absent.
+  `upload_state` is done once the original and its variants are. Releasing a file releases its variants. Devices
+  make variants for direct files too: the sync server never decodes images, which keeps a large parser of untrusted
+  input and its CPU off the nodes. Each variant is a file of its own to the files API, so `file.added` fires for it
+  as for its original (events don't yet say which file a variant belongs to). Making
+  variants needs the SDK's `variants` feature (the pure-Rust `image` crate, JPEG, PNG and WebP); it adds about
+  0.34 MiB compressed to the Android library, past the 4 MB budget, so the mobile libraries build without it and an
+  app turns it on (`teisync-capi`'s or `teisync-jni`'s `variants`) when it needs thumbnails made on the device;
+  without it the field's other files attach and read the same, with no variants. Video posters wait: decoding video
+  needs the platform's codecs (AVFoundation, MediaCodec), so they need a host API to hand the poster in. Sealed
+  video plays through a local decrypting source.
 - **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
   account that committed a file pays; the app's backend sets an account its own quota from its plan). A released
   file stops counting at once. Past a quota, an upload or commit gets `507` with kind `quota`; files already stored
@@ -2876,6 +2976,12 @@ lines each.
   | Live data | `AsyncSequence` | `Flow` | `AsyncIterable` | `Stream` | async iterator | `IAsyncEnumerable` |
 
   Errors map to one stable kind enum plus append-only codes (`ErrorKind`, §10).
+- **Live reads:** `observeList`, `observeRecord`, `observeQuery` and `observe` (any read, named by the collections
+  it reads) turn a read into live data, in the runtime on top of the changes stream, with no method of their own.
+  Each opens the changes stream before its first read, so no write between the two is missed; reads again after a
+  change that touches what it reads (or after the stream lagged), with the changes that arrive during a read
+  coalesced into one more read; and emits only results that differ from the last. A slow reader gets the newest
+  result, not every one in between. Swift returns an `AsyncThrowingStream`, Kotlin a `Flow`.
 - **Versioning:** one version for every package, released together with trusted publishing and attestations.
 
 ### 11.4 Server and backend SDKs
@@ -2976,11 +3082,12 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - Server spaces are ordered **per bucket**, not by one lock (G8). Social uses one profile space per author, and comments are bucketed per post.
   - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22; built, §6.3).
   - The outbox feed, with webhooks as one consumer.
-  - Three tiers of server mutations (G11):
-    - generic schema ops;
-    - shared Rust compiled to WASM (wasmtime) and run on both sides;
-    - async intents that answer `queued` and are finished by the app's backend.
-  - A kill switch per mutation.
+  - Three tiers of server mutations (G11; §6.4):
+    - generic schema ops (built);
+    - shared Rust compiled to WASM (wasmtime) and run on both sides (not built; scoped on #167);
+    - async intents that answer `queued` and are finished by the app's backend (built, #167: accepted at once with
+      an `intent.queued` event, finished through the admin API).
+  - A kill switch per mutation (built, #167).
   - Visibility classes split into buckets for per-reader visibility (G7, §6.3.2); narrowing rides on bucket
     removals and `StreamStatus`, so no `Evict` frame was needed.
 - **B4 (E2EE):**

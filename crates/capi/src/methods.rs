@@ -33,6 +33,8 @@ macro_rules! remote_methods {
     () => {
         Method::Fetch
             | Method::FetchToPath
+            | Method::FetchVariant
+            | Method::FetchVariantToPath
             | Method::AccountCard
             | Method::CreatePrivateSpace
             | Method::StartPrivateSpace
@@ -199,6 +201,21 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         Method::Fetch => {
             let value = convert::value(decode::<pb::FetchRequest>(req)?.value)?;
             pb::FetchReply { data: client.fetch(&value).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::FetchVariant => {
+            let r: pb::FetchVariantRequest = decode(req)?;
+            let value = convert::value(r.value)?;
+            pb::FetchVariantReply { data: client.fetch_variant(&value, &r.name).await.map_err(sdk)? }.encode_to_vec()
+        }
+        Method::FetchVariantToPath => {
+            let r: pb::FetchVariantToPathRequest = decode(req)?;
+            if r.path.is_empty() {
+                return Err(invalid("fetch_variant_to_path needs a path"));
+            }
+            let value = convert::value(r.value)?;
+            let found =
+                client.fetch_variant_to_path(&value, &r.name, std::path::Path::new(&r.path)).await.map_err(sdk)?;
+            pb::FetchVariantToPathReply { found }.encode_to_vec()
         }
         Method::FetchToPath => {
             let r: pb::FetchToPathRequest = decode(req)?;
@@ -1025,13 +1042,34 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.unsubscribe(decode::<pb::UnsubscribeRequest>(req)?.id).map_err(sdk)?;
             pb::UnsubscribeReply {}.encode_to_vec()
         }
+        Ok(Method::FileInfo) => {
+            let value = convert::value(decode::<pb::FileInfoRequest>(req)?.value)?;
+            let i = client.file_info(&value).map_err(sdk)?;
+            let mode = match i.mode {
+                Some(FileMode::Inline) => pb::FileMode::Inline,
+                Some(FileMode::Direct) => pb::FileMode::Direct,
+                Some(_) => pb::FileMode::Sealed,
+                None => pb::FileMode::External,
+            };
+            pb::FileInfoReply {
+                size: i.size,
+                media_type: i.media_type,
+                name: i.name,
+                width: i.dims.map(|d| d.0),
+                height: i.dims.map(|d| d.1),
+                duration_ms: i.duration_ms,
+                variants: i.variants,
+                mode: mode.into(),
+            }
+            .encode_to_vec()
+        }
         Ok(Method::Window) => {
             let window = client.window(decode::<pb::WindowRequest>(req)?.id).map_err(sdk)?;
             pb::WindowReply { window: window.map(convert::window) }.encode_to_vec()
         }
         Ok(Method::Attach) => {
             let r: pb::AttachRequest = decode(req)?;
-            let (space, mode) = (convert::space(&r.space)?, file_mode(r.mode()));
+            let (space, mode) = (convert::space(&r.space)?, file_mode(r.mode())?);
             let value = if r.collection.is_empty() && r.field.is_empty() {
                 client.attach(space, &r.data, mode, &r.media_type, r.name)
             } else {
@@ -1044,7 +1082,7 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             if r.path.is_empty() {
                 return Err(invalid("attach_path needs a path"));
             }
-            let (space, mode, path) = (convert::space(&r.space)?, file_mode(r.mode()), std::path::Path::new(&r.path));
+            let (space, mode, path) = (convert::space(&r.space)?, file_mode(r.mode())?, std::path::Path::new(&r.path));
             let value = if r.collection.is_empty() && r.field.is_empty() {
                 client.attach_path(space, path, mode, &r.media_type, r.name)
             } else {
@@ -1307,6 +1345,24 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 .map(convert::record_signature);
             pb::VerifyRecordReply { signature }.encode_to_vec()
         }
+        Ok(Method::LostClaims) => {
+            decode::<pb::LostClaimsRequest>(req)?;
+            let lost = client.lost_claims().map_err(sdk)?;
+            pb::LostClaimsReply { claims: lost.into_iter().map(convert::lost_claim).collect() }.encode_to_vec()
+        }
+        Ok(Method::DismissLostClaims) => {
+            let r: pb::DismissLostClaimsRequest = decode(req)?;
+            let changes = r
+                .changes
+                .iter()
+                .map(|c| {
+                    teisync::ChangeId::from_slice(c)
+                        .ok_or_else(|| invalid(format!("change id has {} bytes, expected 16", c.len())))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            client.dismiss_lost_claims(&changes).map_err(sdk)?;
+            pb::DismissLostClaimsReply {}.encode_to_vec()
+        }
         Ok(Method::History) => {
             let r: pb::HistoryRequest = decode(req)?;
             let entries = client
@@ -1430,11 +1486,13 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
 }
 
 /// How to store a file; unspecified is sealed.
-fn file_mode(mode: pb::FileMode) -> FileMode {
+fn file_mode(mode: pb::FileMode) -> Result<FileMode, Fail> {
     match mode {
-        pb::FileMode::Inline => FileMode::Inline,
-        pb::FileMode::Direct => FileMode::Direct,
-        pb::FileMode::Unspecified | pb::FileMode::Sealed => FileMode::Sealed,
+        pb::FileMode::Inline => Ok(FileMode::Inline),
+        pb::FileMode::Direct => Ok(FileMode::Direct),
+        pb::FileMode::Unspecified | pb::FileMode::Sealed => Ok(FileMode::Sealed),
+        // The app's own files: teisync only syncs a reference the app writes.
+        pb::FileMode::External => Err(invalid("external files aren't attached through teisync")),
     }
 }
 
@@ -1539,6 +1597,7 @@ fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail>
                     }
                     Op::Set { coll, id, field, value } => w.set(&coll, id, &field, value)?,
                     Op::Resolve { coll, id, field, value } => w.resolve(&coll, id, &field, value)?,
+                    Op::Reset { coll, id, field, value } => w.reset(&coll, id, &field, value)?,
                     Op::Add { coll, id, field, delta } => w.add(&coll, id, &field, delta)?,
                     Op::SetAdd { coll, id, field, elem } => w.set_add(&coll, id, &field, elem)?,
                     Op::SetRemove { coll, id, field, elem } => w.set_remove(&coll, id, &field, elem)?,

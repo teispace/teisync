@@ -1129,6 +1129,33 @@ public enum Method
   METHOD_LEAVE_WITH(330),
   /**
    * <pre>
+   * FileInfoRequest -&gt; FileInfoReply. What a file reference says about its file: size, media type, name, pixel size,
+   * length, its variants' names and how it is stored. Local; needs no files config.
+   * </pre>
+   *
+   * <code>METHOD_FILE_INFO = 340;</code>
+   */
+  METHOD_FILE_INFO(340),
+  /**
+   * <pre>
+   * FetchVariantRequest -&gt; FetchVariantReply. The bytes of one variant of a file (a thumbnail), fetched without the
+   * original: staged or cached on this device, or downloaded and checked. Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT = 341;</code>
+   */
+  METHOD_FETCH_VARIANT(341),
+  /**
+   * <pre>
+   * FetchVariantToPathRequest -&gt; FetchVariantToPathReply. Writes one variant of a file to a path like FETCH_TO_PATH.
+   * Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT_TO_PATH = 342;</code>
+   */
+  METHOD_FETCH_VARIANT_TO_PATH(342),
+  /**
+   * <pre>
    * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
    * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
    * </pre>
@@ -1261,6 +1288,23 @@ public enum Method
    * <code>METHOD_VERIFY_RECORD = 420;</code>
    */
   METHOD_VERIFY_RECORD(420),
+  /**
+   * <pre>
+   * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
+   * server's order, oldest first, so the app can tell the person. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOST_CLAIMS = 430;</code>
+   */
+  METHOD_LOST_CLAIMS(430),
+  /**
+   * <pre>
+   * DismissLostClaimsRequest -&gt; DismissLostClaimsReply. Takes changes off METHOD_LOST_CLAIMS. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LOST_CLAIMS = 431;</code>
+   */
+  METHOD_DISMISS_LOST_CLAIMS(431),
   UNRECOGNIZED(-1),
   ;
 
@@ -2377,6 +2421,33 @@ public enum Method
   public static final int METHOD_LEAVE_WITH_VALUE = 330;
   /**
    * <pre>
+   * FileInfoRequest -&gt; FileInfoReply. What a file reference says about its file: size, media type, name, pixel size,
+   * length, its variants' names and how it is stored. Local; needs no files config.
+   * </pre>
+   *
+   * <code>METHOD_FILE_INFO = 340;</code>
+   */
+  public static final int METHOD_FILE_INFO_VALUE = 340;
+  /**
+   * <pre>
+   * FetchVariantRequest -&gt; FetchVariantReply. The bytes of one variant of a file (a thumbnail), fetched without the
+   * original: staged or cached on this device, or downloaded and checked. Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT = 341;</code>
+   */
+  public static final int METHOD_FETCH_VARIANT_VALUE = 341;
+  /**
+   * <pre>
+   * FetchVariantToPathRequest -&gt; FetchVariantToPathReply. Writes one variant of a file to a path like FETCH_TO_PATH.
+   * Needs OpenRequest.files.
+   * </pre>
+   *
+   * <code>METHOD_FETCH_VARIANT_TO_PATH = 342;</code>
+   */
+  public static final int METHOD_FETCH_VARIANT_TO_PATH_VALUE = 342;
+  /**
+   * <pre>
    * SearchRequest -&gt; SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
    * Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
    * </pre>
@@ -2509,6 +2580,23 @@ public enum Method
    * <code>METHOD_VERIFY_RECORD = 420;</code>
    */
   public static final int METHOD_VERIFY_RECORD_VALUE = 420;
+  /**
+   * <pre>
+   * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
+   * server's order, oldest first, so the app can tell the person. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOST_CLAIMS = 430;</code>
+   */
+  public static final int METHOD_LOST_CLAIMS_VALUE = 430;
+  /**
+   * <pre>
+   * DismissLostClaimsRequest -&gt; DismissLostClaimsReply. Takes changes off METHOD_LOST_CLAIMS. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LOST_CLAIMS = 431;</code>
+   */
+  public static final int METHOD_DISMISS_LOST_CLAIMS_VALUE = 431;
 
 
   @java.lang.Override
@@ -2666,6 +2754,9 @@ public enum Method
       case 322: return METHOD_DENY_SUPPORT;
       case 323: return METHOD_REVOKE_SUPPORT;
       case 330: return METHOD_LEAVE_WITH;
+      case 340: return METHOD_FILE_INFO;
+      case 341: return METHOD_FETCH_VARIANT;
+      case 342: return METHOD_FETCH_VARIANT_TO_PATH;
       case 350: return METHOD_SEARCH;
       case 370: return METHOD_PLAN_UPLOADS;
       case 371: return METHOD_PLAN_DOWNLOAD;
@@ -2681,6 +2772,8 @@ public enum Method
       case 414: return METHOD_OPEN_RECORD;
       case 415: return METHOD_EVICTED;
       case 420: return METHOD_VERIFY_RECORD;
+      case 430: return METHOD_LOST_CLAIMS;
+      case 431: return METHOD_DISMISS_LOST_CLAIMS;
       default: return null;
     }
   }

@@ -313,6 +313,12 @@ fn outcome_from_pb(o: pb::PushOutcome) -> Result<(ChangeId, PushOutcome), ProtoE
     Ok((change, out))
 }
 
+/// Whether an error says this device was removed (design §8b). Only for the session as a whole, and only as
+/// unauthorized: nothing else may stop a device for good.
+fn revokes(e: &pb::Error) -> bool {
+    e.device_revoked && e.request_id == 0 && error_kind(e.code) == ErrorKind::Unauthorized
+}
+
 fn error_kind(code: i32) -> ErrorKind {
     pb::ErrorCode::try_from(code).ok().and_then(|c| ErrorKind::try_from(c).ok()).unwrap_or(ErrorKind::Internal)
 }
@@ -520,9 +526,11 @@ impl ClientCodec {
         }))
     }
 
-    /// The message in a frame the client received; `None` for frames this client doesn't handle yet.
+    /// The message in a frame the client received; `None` for frames this client doesn't handle yet, including a
+    /// frame kind newer than this build (its body decodes as none): it is skipped, so a server may add frames.
     pub fn decode(&mut self, f: pb::Frame) -> Result<Option<Incoming>, ProtoError> {
-        Ok(Some(match f.body.ok_or(ProtoError::Missing("frame.body"))? {
+        let Some(body) = f.body else { return Ok(None) };
+        Ok(Some(match body {
             Body::Welcome(w) => {
                 // All zeros from a server that sends none.
                 let backend_epoch =
@@ -573,6 +581,7 @@ impl ClientCodec {
                 ttl_ms: e.ttl_ms,
                 seq: e.seq,
             },
+            Body::Error(e) if revokes(&e) => Incoming::DeviceRevoked { message: e.message },
             Body::Error(e) => Incoming::Error {
                 kind: error_kind(e.code),
                 message: e.message,
@@ -791,6 +800,15 @@ impl ServerCodec {
                 retryable: kind.is_retryable(),
                 request_id: about.and_then(|a| self.requests.remove(&a)).unwrap_or(0),
                 retry_after_ms,
+                device_revoked: false,
+            }),
+            Incoming::DeviceRevoked { message } => Body::Error(pb::Error {
+                code: pb::ErrorCode::from(ErrorKind::Unauthorized) as i32,
+                message,
+                retryable: false,
+                request_id: 0,
+                retry_after_ms: 0,
+                device_revoked: true,
             }),
             Incoming::StreamError { id, kind, message } => Body::StreamStatus(pb::StreamStatus {
                 subscription_id: id,
@@ -801,6 +819,7 @@ impl ServerCodec {
                     retryable: kind.is_retryable(),
                     request_id: id,
                     retry_after_ms: 0,
+                    device_revoked: false,
                 }),
                 since_field: 0,
                 since_window_ms: 0,

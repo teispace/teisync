@@ -172,6 +172,9 @@ impl TryFrom<Op> for OpMsg {
             Op::DeleteSeries { coll, parent } => {
                 P::DeleteSeries(op_msg::DeleteSeries { coll: coll.0, parent: r(parent) })
             }
+            Op::Reset { coll, rec, tag, generation, value } => {
+                P::Reset(op_msg::Reset { coll: coll.0, rec: r(rec), tag: tag.0, generation, value: Some(value.into()) })
+            }
             // Passed on as it came; bytes that don't read back as an unknown op would change what it is.
             Op::Unknown { bytes } => {
                 let back =
@@ -279,6 +282,13 @@ impl TryFrom<OpMsg> for Op {
             P::DeleteSeries(o) => {
                 Self::DeleteSeries { coll: c(o.coll), parent: record_id("DeleteSeries.parent", &o.parent)? }
             }
+            P::Reset(o) => Self::Reset {
+                coll: c(o.coll),
+                rec: record_id("Reset.rec", &o.rec)?,
+                tag: t(o.tag),
+                generation: o.generation,
+                value: value("Reset.value", o.value)?,
+            },
         })
     }
 }
@@ -427,6 +437,15 @@ impl From<FieldState> for FieldStateMsg {
                     .collect(),
             }),
             FieldState::Unknown(bytes) => return Self { state: None, unknown: bytes },
+            FieldState::Ranked { value, stamp, generation } => {
+                State::Ranked(fs::Ranked { value: Some(value.into()), stamp: Some(stamp.into()), generation })
+            }
+            FieldState::Claim { value, stamp, seq, change } => State::Claim(fs::Claim {
+                value: Some(value.into()),
+                stamp: Some(stamp.into()),
+                seq: seq.map_or(0, |s| s.0),
+                change_id: change.as_bytes().to_vec(),
+            }),
             FieldState::Map(entries) => State::Map(fs::Map {
                 entries: entries
                     .into_iter()
@@ -499,6 +518,17 @@ impl TryFrom<FieldStateMsg> for FieldState {
                     })
                     .collect::<Result<_, ProtoError>>()?,
             ),
+            State::Ranked(r) => Self::Ranked {
+                value: value("Ranked.value", r.value)?,
+                stamp: stamp("Ranked.stamp", r.stamp)?,
+                generation: r.generation,
+            },
+            State::Claim(c) => Self::Claim {
+                value: value("Claim.value", c.value)?,
+                stamp: stamp("Claim.stamp", c.stamp)?,
+                seq: (c.seq != 0).then_some(Seq(c.seq)),
+                change: change_id("Claim.change_id", &c.change_id)?,
+            },
         })
     }
 }

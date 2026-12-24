@@ -85,6 +85,11 @@ class RecordsTest {
                     assertEquals("The plan", after.title)
                     assertNull(after.done)
 
+                    // A resettable max: a reset beats the larger value before it.
+                    client.write(space, listOf(Todo.setBestStreak(id, 9)))
+                    client.write(space, listOf(Todo.resetBestStreak(id, 1), Todo.setBestStreak(id, 0)))
+                    assertEquals(1L, Todo.get(client, space, id)!!.bestStreak)
+
                     client.write(space, listOf(Todo.delete(id)))
                     assertTrue(Todo.list(client, space).isEmpty())
                     assertEquals(listOf(id), Todo.list(client, space, trash = true).map { it.id })

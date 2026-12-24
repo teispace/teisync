@@ -106,4 +106,36 @@ public interface ChangesItemOrBuilder extends
    * @return The leftSpaces at the given index.
    */
   com.google.protobuf.ByteString getLeftSpaces(int index);
+
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @return A list containing the lostClaims.
+   */
+  java.util.List<com.google.protobuf.ByteString> getLostClaimsList();
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @return The count of lostClaims.
+   */
+  int getLostClaimsCount();
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @param index The index of the element to return.
+   * @return The lostClaims at the given index.
+   */
+  com.google.protobuf.ByteString getLostClaims(int index);
 }

@@ -27,7 +27,7 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, best = { tag = 3, type = "i64", merge = "max", resettable = true } }
 fts = ["body"]
 history_days = 90
 [collections.prefs]
@@ -279,6 +279,54 @@ fn write_then_read_locally() {
     };
     let _: pb::WriteReply = e.call(Method::Write, &del).unwrap();
     assert!(e.get(space, &id).unwrap().deleted);
+}
+
+/// A resettable `max` (design §4.2): `reset` beats the larger value before it, and sets after it merge as `max`.
+#[test]
+fn reset_starts_a_max_over() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "hi");
+    let field = |op: fn(write_op::Set) -> write_op::Op, name: &str, v: i64| pb::WriteRequest {
+        space: space.as_bytes().to_vec(),
+        ops: vec![pb::WriteOp {
+            op: Some(op(write_op::Set {
+                collection: "note".into(),
+                id: id.clone(),
+                field: name.into(),
+                value: Some(Value::I64(v).into()),
+            })),
+        }],
+        mutation: None,
+    };
+    let best = |e: &Engine| text(&e.get(space, &id).unwrap(), "best");
+    for (op, v, want) in [
+        (write_op::Op::Set as fn(_) -> _, 90, 90),
+        (write_op::Op::Reset, 5, 5),
+        (write_op::Op::Set, 3, 5),
+        (write_op::Op::Set, 7, 7),
+    ] {
+        let _: pb::WriteReply = e.call(Method::Write, &field(op, "best", v)).unwrap();
+        assert_eq!(best(&e), Value::I64(want));
+    }
+    let wrong = e.call::<pb::WriteReply>(Method::Write, &field(write_op::Op::Reset, "likes", 1));
+    assert_eq!(wrong.unwrap_err().code(), ErrorCode::Invalid);
+}
+
+/// Lost `first_wins` claims (design §4.2): none offline (no claim is decided before the server orders it); dismissing
+/// takes 16-byte change ids.
+#[test]
+fn lost_claims_locally() {
+    let e = Engine::local();
+    let lost: pb::LostClaimsReply = e.call(Method::LostClaims, &pb::LostClaimsRequest {}).unwrap();
+    assert_eq!(lost.claims, vec![]);
+    let ok = pb::DismissLostClaimsRequest { changes: vec![vec![1; 16]] };
+    let _: pb::DismissLostClaimsReply = e.call(Method::DismissLostClaims, &ok).unwrap();
+    let bad = pb::DismissLostClaimsRequest { changes: vec![vec![1, 2, 3]] };
+    assert_eq!(
+        e.call::<pb::DismissLostClaimsReply>(Method::DismissLostClaims, &bad).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
 }
 
 #[test]
@@ -1425,6 +1473,60 @@ fields = { photo = { tag = 1, type = "blob", upload = "direct", max_bytes = 10, 
     assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &path).unwrap_err().code(), ErrorCode::TooLarge);
     std::fs::write(&file, [0u8; 10]).unwrap();
     assert!(e.call::<pb::AttachReply>(Method::AttachPath, &path).is_ok());
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn file_info_and_variants() {
+    const MEDIA: &str = r#"
+version = 1
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", variants = { thumb = { max = 32, format = "png" } } } }
+"#;
+    let dir = std::env::temp_dir().join(format!("teisync-capi-variants-{}", uuid::Uuid::new_v4()));
+    // Local: needs no files config, nor the network.
+    let e = Engine::local();
+    let not_a_file = pb::FileInfoRequest { value: Some(Value::from("text").into()) };
+    assert_eq!(e.call::<pb::FileInfoReply>(Method::FileInfo, &not_a_file).unwrap_err().code(), ErrorCode::Invalid);
+    drop(e);
+
+    let files =
+        Some(pb::FilesConfig { url: "http://127.0.0.1:9".into(), dir: dir.join("files").display().to_string() });
+    let e = Engine::open(&pb::OpenRequest { schema: MEDIA.into(), files, ..Default::default() }).unwrap().0;
+    let img = image::RgbaImage::from_fn(128, 64, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let req = pb::AttachRequest {
+        space: SpaceId::new_v7(1).as_bytes().to_vec(),
+        data: png.into_inner(),
+        media_type: "image/png".into(),
+        collection: "post".into(),
+        field: "photo".into(),
+        ..Default::default()
+    };
+    let value = e.call::<pb::AttachReply>(Method::Attach, &req).unwrap().value;
+    let info = e.call::<pb::FileInfoReply>(Method::FileInfo, &pb::FileInfoRequest { value: value.clone() }).unwrap();
+    assert_eq!((info.media_type.as_str(), info.mode()), ("image/png", pb::FileMode::Sealed));
+    let thumb = pb::FetchVariantRequest { value: value.clone(), name: "thumb".into() };
+    let got = e.call::<pb::FetchVariantReply>(Method::FetchVariant, &thumb).unwrap().data;
+    let missing = pb::FetchVariantRequest { value: value.clone(), name: "preview".into() };
+    assert_eq!(e.call::<pb::FetchVariantReply>(Method::FetchVariant, &missing).unwrap().data, None);
+    let nowhere = pb::FetchVariantToPathRequest { value: value.clone(), name: "thumb".into(), path: String::new() };
+    let err = e.call::<pb::FetchVariantToPathReply>(Method::FetchVariantToPath, &nowhere).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let to = pb::FetchVariantToPathRequest { value, name: "preview".into(), path: dir.join("p").display().to_string() };
+    assert!(!e.call::<pb::FetchVariantToPathReply>(Method::FetchVariantToPath, &to).unwrap().found);
+    if cfg!(feature = "variants") {
+        // Made on this device and staged, so it reads back without the network.
+        assert_eq!(info.variants, vec!["thumb".to_owned()]);
+        assert_eq!((info.width, info.height), (Some(128), Some(64)));
+        let back = image::load_from_memory(&got.unwrap()).unwrap();
+        assert_eq!((back.width(), back.height()), (32, 16));
+    } else {
+        assert!(info.variants.is_empty() && got.is_none());
+    }
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
 }

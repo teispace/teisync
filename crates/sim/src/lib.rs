@@ -94,6 +94,8 @@ born  = { tag = 6, type = "i64", merge = "immutable" }
 lat   = { tag = 7, type = "f64", merge_group = "position" }
 lon   = { tag = 8, type = "f64", merge_group = "position" }
 seen  = { tag = 9, type = "map<i64>", merge = "map<max>" }
+best  = { tag = 10, type = "i64", merge = "max", resettable = true }
+claim = { tag = 11, type = "text", merge = "first_wins" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -1367,6 +1369,9 @@ impl Sim {
                             rec,
                             [("title", word.as_str().into()), ("born", Value::I64(v as i64)), ("stars", Value::I64(1))],
                         )?,
+                        // A first_wins claim now and then (a null claims nothing).
+                        1 if v % 5 == 0 => w.set("note", rec, "claim", format!("c{}", v % 7))?,
+                        1 if v % 5 == 1 => w.set("note", rec, "claim", Value::Null)?,
                         1 => w.set("note", rec, "title", word.as_str())?,
                         // Half of a merge group on a note the device holds (the store writes the other half with
                         // it), or the whole group.
@@ -1376,6 +1381,10 @@ impl Sim {
                                 w.set("note", rec, if v % 2 == 0 { "lon" } else { "lat" }, -(v as f64))?;
                             }
                         }
+                        // A resettable max on a note the device holds: a set at the generation it shows, or a
+                        // reset past it.
+                        3 if *held && v % 4 == 0 => w.reset("note", rec, "best", (v % 10) as i64)?,
+                        3 if *held && v % 4 == 1 => w.set("note", rec, "best", (v % 100) as i64)?,
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,
@@ -1663,6 +1672,7 @@ impl Sim {
         }
         self.crash_server()?;
         self.report.restores += 1;
+        self.history.server_restored();
         // A new file: the old database's connections may still be closing.
         let db = self.dir.join(format!("server-restored-{}.db", self.report.restores));
         std::fs::copy(&b.path, &db).map_err(err("restore copy"))?;
@@ -2103,9 +2113,9 @@ impl Sim {
     /// kv entries are what the merge rules give for its accepted changes.
     fn check_history(&self, spaces: &[SpaceId]) -> R<()> {
         for &s in spaces {
-            let log: Vec<ChangeId> = self.server_log(s)?.into_iter().map(|c| c.change_id).collect();
-            self.history.no_phantom_writes(s, &log)?;
-            let logged: BTreeSet<ChangeId> = log.into_iter().collect();
+            let log: Vec<(ChangeId, Seq)> = self.server_log(s)?.into_iter().map(|c| (c.change_id, c.seq)).collect();
+            self.history.no_phantom_writes(s, &log.iter().map(|(c, _)| *c).collect::<Vec<_>>())?;
+            let logged: BTreeMap<ChangeId, Seq> = log.into_iter().collect();
             let by_id = |m: BTreeMap<Vec<u8>, Record>| -> BTreeMap<(CollectionId, RecordId), Record> {
                 m.into_values().map(|r| ((r.coll, r.id), r)).collect()
             };

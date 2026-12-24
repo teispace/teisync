@@ -20,6 +20,8 @@ views    = { tag = 3, type = "i64", merge = "counter" }
 tags     = { tag = 4, type = "set<text>" }
 lat      = { tag = 5, type = "f64", merge_group = "position" }
 lon      = { tag = 6, type = "f64", merge_group = "position" }
+best     = { tag = 7, type = "i64", merge = "max", resettable = true }
+handle   = { tag = 8, type = "text", merge = "first_wins" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -79,6 +81,132 @@ fn snapshot(s: &Store, space: SpaceId) -> Snapshot {
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows
+}
+
+/// A resettable `max` (design §4.2): a reset beats every value written before it, larger or not, on both devices,
+/// whichever order they hear of the writes in; a set that had seen it merges as `max` again.
+#[test]
+fn a_reset_beats_the_values_before_it() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(1_000);
+    let (task, _) = a.write(space, |w| w.create("task", [("best", 40.into())])).unwrap();
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    let best = |s: &Store| s.get(space, "task", task).unwrap().unwrap().get("best");
+
+    // Offline: `a` starts a new season at 5, `b` (which hadn't seen it) records 90.
+    a.write(space, |w| w.reset("task", task, "best", 5)).unwrap();
+    assert!(matches!(&a.pending(space, 10).unwrap()[0].ops[..], [Op::Reset { generation: 1, .. }]));
+    b.write(space, |w| w.set("task", task, "best", 90)).unwrap();
+    assert!(matches!(&b.pending(space, 10).unwrap()[0].ops[..], [Op::Reset { generation: 0, .. }]));
+    assert_eq!(best(&b), Value::I64(90));
+    for _ in 0..2 {
+        server.sync(&mut b, space);
+        server.sync(&mut a, space);
+    }
+    assert_eq!((best(&a), best(&b)), (Value::I64(5), Value::I64(5)), "the reset wins over the larger old value");
+
+    // In the new season the field is a `max` again; a smaller set loses.
+    b.write(space, |w| w.set("task", task, "best", 12)).unwrap();
+    a.write(space, |w| w.set("task", task, "best", 7)).unwrap();
+    for _ in 0..2 {
+        server.sync(&mut a, space);
+        server.sync(&mut b, space);
+    }
+    assert_eq!((best(&a), best(&b)), (Value::I64(12), Value::I64(12)));
+    assert_eq!(snapshot(&a, space), snapshot(&b, space));
+
+    // Only a resettable field resets, and only on a record the device holds (it can't see the generation of
+    // one it doesn't).
+    assert!(a.write(space, |w| w.reset("task", task, "score", 1)).is_err());
+    let mut c = device(1_000);
+    assert!(c.write(space, |w| w.reset("task", task, "best", 1)).is_err());
+    assert!(c.write(space, |w| w.set("task", task, "best", 1)).is_err());
+
+    // A reset aimed at a plain `max` (which the server refuses) is skipped on every device alike.
+    a.write(space, |w| w.set("task", task, "score", 3)).unwrap();
+    server.sync(&mut a, space);
+    let score = teisync_foundation::FieldTag(2);
+    let rogue = ChangeSet {
+        change_id: teisync_foundation::ChangeId::new_random(),
+        device_id: teisync_foundation::DeviceId::new_random(),
+        ops: vec![Op::Reset {
+            coll: teisync_foundation::CollectionId(1),
+            rec: task,
+            tag: score,
+            generation: 9,
+            value: 1.into(),
+        }],
+        ..server.log[0].1.clone()
+    };
+    let seq = Seq(server.log.len() as u64 + 1);
+    server.log.push((seq, rogue));
+    server.pull(&mut a, space);
+    assert_eq!(a.get(space, "task", task).unwrap().unwrap().get("score"), Value::I64(3));
+}
+
+/// `first_wins` (design §4.2): the server's order decides, whatever order devices hear of the claims in. Each device
+/// shows its own claim while it is pending; the loser finds out when its change comes back with its seq, even when its
+/// ack runs ahead of the earlier change in the stream.
+#[test]
+fn the_first_claim_in_the_servers_order_wins() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(5_000);
+    let (task, _) = a.write(space, |w| w.create("task", [("name", "t".into())])).unwrap();
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    let handle = |s: &Store| s.get(space, "task", task).unwrap().unwrap().get("handle");
+
+    // Offline, both claim; `b`'s stamp is later but `a` reaches the server first. Each shows its own, tentatively.
+    let ((), mine) = b.write(space, |w| w.set("task", task, "handle", "bee")).unwrap();
+    a.write(space, |w| w.set("task", task, "handle", "ann")).unwrap();
+    assert_eq!((handle(&a), handle(&b)), ("ann".into(), "bee".into()));
+    server.push(&mut a, space);
+    assert_eq!(handle(&a), "ann".into(), "acked: still a's");
+    // `b`'s ack (seq 3) runs ahead of `a`'s change (seq 2) in its stream: it holds the field for now.
+    server.push(&mut b, space);
+    assert_eq!(handle(&b), "bee".into());
+    assert_eq!(b.lost_claims().unwrap(), vec![]);
+    server.pull(&mut b, space);
+    server.pull(&mut a, space);
+    assert_eq!((handle(&a), handle(&b)), ("ann".into(), "ann".into()), "the lowest seq wins on both");
+    let lost = b.lost_claims().unwrap();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(
+        (lost[0].change, lost[0].field.as_str(), &lost[0].value, &lost[0].winner),
+        (mine.unwrap(), "handle", &Value::from("bee"), &Value::from("ann"))
+    );
+    assert_eq!(a.lost_claims().unwrap(), vec![]);
+
+    // A later claim, with the field held, loses as soon as its change comes back; a null claims nothing.
+    let ((), late) = b.write(space, |w| w.set("task", task, "handle", "bob")).unwrap();
+    b.write(space, |w| w.set("task", task, "handle", Value::Null)).unwrap();
+    assert_eq!(handle(&b), "ann".into(), "a pending claim ranks after every sequenced one");
+    server.sync(&mut b, space);
+    let lost: Vec<_> = b.lost_claims().unwrap().into_iter().map(|l| l.change).collect();
+    assert_eq!(lost, vec![mine.unwrap(), late.unwrap()]);
+    b.dismiss_lost_claims(&lost).unwrap();
+    assert_eq!(b.lost_claims().unwrap(), vec![]);
+
+    // A loss is told once: dismissed, it doesn't come back when the stream brings the change after its ack.
+    b.write(space, |w| w.set("task", task, "handle", "zed")).unwrap();
+    server.push(&mut b, space);
+    let lost: Vec<_> = b.lost_claims().unwrap().into_iter().map(|l| l.change).collect();
+    assert_eq!(lost.len(), 1);
+    b.dismiss_lost_claims(&lost).unwrap();
+    server.pull(&mut b, space);
+    assert_eq!(b.lost_claims().unwrap(), vec![]);
+
+    // Claiming the value the field already holds again (a form saved twice) loses nothing.
+    a.write(space, |w| w.set("task", task, "handle", "ann")).unwrap();
+    server.sync(&mut a, space);
+    assert_eq!(a.lost_claims().unwrap(), vec![]);
+    server.pull(&mut b, space);
+    assert_eq!(snapshot(&a, space), snapshot(&b, space));
 }
 
 /// A merge group (design §4.2): each device writes one half of the position offline, and the halves never mix.

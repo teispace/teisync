@@ -11,7 +11,7 @@ use teisync_foundation::Value;
 use crate::cel::Program;
 use crate::model::{
     Channel, Collection, CollectionKind, Field, FieldType, KvLog, Load, OnDelete, Privacy, Schema, SeriesParent,
-    UploadMode,
+    UploadMode, VariantFormat, VariantSpec,
 };
 use crate::permits::{BUILT_IN_ROLES, FIRST_APP_ROLE, FieldGroup, Permits, Rule};
 use crate::protect::{self, FieldClass, ServerEncrypt};
@@ -190,7 +190,7 @@ struct RawField {
     #[serde(default)]
     upload: Option<String>,
     #[serde(default)]
-    variants: Vec<String>,
+    variants: RawVariants,
     #[serde(default)]
     max_bytes: Option<u64>,
     #[serde(default)]
@@ -219,6 +219,65 @@ struct RawField {
     strict: bool,
     #[serde(default)]
     signature: bool,
+    #[serde(default)]
+    resettable: bool,
+}
+
+/// A blob field's `variants`: names only (`["thumb_256"]`, made by something else), or how the device makes each
+/// (`{ thumb = { max = 256, format = "webp" } }`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawVariants {
+    Names(Vec<String>),
+    Specs(BTreeMap<String, RawVariantSpec>),
+}
+
+impl Default for RawVariants {
+    fn default() -> Self {
+        Self::Names(Vec::new())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVariantSpec {
+    max: u32,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// A variant's name, as object keys take it: 1–64 of `a-z 0-9 - _ .`, not starting with `.`.
+fn variant_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+}
+
+/// The names and specs of a field's `variants`.
+fn variants_of(at: &str, rv: &RawVariants) -> Result<(Vec<String>, BTreeMap<String, VariantSpec>), SchemaError> {
+    match rv {
+        RawVariants::Names(names) => Ok((names.clone(), BTreeMap::new())),
+        RawVariants::Specs(specs) => {
+            let mut out = BTreeMap::new();
+            for (name, s) in specs {
+                if !variant_name(name) {
+                    return Err(bad(format!("field `{at}`: variant `{name}` must be 1–64 of a-z, 0-9, -, _ and .")));
+                }
+                if !(16..=4096).contains(&s.max) {
+                    return Err(bad(format!("field `{at}`: variant `{name}`: max must be 16–4096 pixels")));
+                }
+                let format = match s.format.as_deref() {
+                    None | Some("jpeg") => VariantFormat::Jpeg,
+                    Some("png") => VariantFormat::Png,
+                    Some("webp") => VariantFormat::Webp,
+                    Some(f) => return Err(bad(format!("field `{at}`: variant `{name}`: unknown format `{f}`"))),
+                };
+                out.insert(name.clone(), VariantSpec { max: s.max, format });
+            }
+            Ok((out.keys().cloned().collect(), out))
+        }
+    }
 }
 
 /// `deprecated = true`, or the reason.
@@ -997,6 +1056,22 @@ fn json_value(v: &serde_json::Value, ty: &FieldType) -> Option<Value> {
     }
 }
 
+/// A field's `upload`: a blob field's mode (`sealed` when it names none); other fields have none.
+fn upload_of(at: &str, ty: &FieldType, upload: Option<&str>) -> Result<Option<UploadMode>, SchemaError> {
+    Ok(match (ty, upload) {
+        (FieldType::Blob, u) => Some(match u {
+            None | Some("sealed") => UploadMode::Sealed,
+            Some("inline") => UploadMode::Inline,
+            Some("direct") => UploadMode::Direct,
+            Some("sealed_cdc") => UploadMode::SealedCdc,
+            Some("external") => UploadMode::External,
+            Some(u) => return Err(bad(format!("field `{at}`: unknown upload `{u}`"))),
+        }),
+        (_, None) => None,
+        (_, Some(_)) => return Err(bad(format!("field `{at}`: only blob fields have `upload`"))),
+    })
+}
+
 fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>) -> Result<Field, SchemaError> {
     let at = format!("{coll}.{name}");
     if !is_ident(name) {
@@ -1012,18 +1087,11 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
     if !merge_fits(merge, &ty) {
         return Err(bad(format!("field `{at}`: merge `{merge:?}` doesn't fit type `{}`", rf.ty)));
     }
-    let upload = match (&ty, rf.upload.as_deref()) {
-        (FieldType::Blob, u) => Some(match u {
-            None | Some("sealed") => UploadMode::Sealed,
-            Some("inline") => UploadMode::Inline,
-            Some("direct") => UploadMode::Direct,
-            Some("sealed_cdc") => UploadMode::SealedCdc,
-            Some("external") => UploadMode::External,
-            Some(u) => return Err(bad(format!("field `{at}`: unknown upload `{u}`"))),
-        }),
-        (_, None) => None,
-        (_, Some(_)) => return Err(bad(format!("field `{at}`: only blob fields have `upload`"))),
-    };
+    let upload = upload_of(&at, &ty, rf.upload.as_deref())?;
+    let (variants, variant_specs) = variants_of(&at, &rf.variants)?;
+    if !variant_specs.is_empty() && ty != FieldType::Blob {
+        return Err(bad(format!("field `{at}`: only blob fields have variants")));
+    }
     if (rf.max_bytes.is_some() || !rf.types.is_empty() || rf.retain.is_some()) && ty != FieldType::Blob {
         return Err(bad(format!("field `{at}`: only blob fields have `max_bytes`, `types` and `retain`")));
     }
@@ -1065,10 +1133,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         }
     }
     check_signature_field(&at, rf, &ty, merge)?;
-    // The server checks a strict ref's target in clear: not a value it seals.
-    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
-        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
-    }
+    merge_flags(&at, rf, &ty, merge)?;
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -1077,7 +1142,8 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         max: rf.max,
         exposed: rf.exposed.clone(),
         upload,
-        variants: rf.variants.clone(),
+        variants,
+        variant_specs,
         max_bytes: rf.max_bytes,
         types: rf.types.clone(),
         retain_ms,
@@ -1091,6 +1157,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         merge_group: rf.merge_group.clone(),
         strict: rf.strict,
         signature: rf.signature,
+        resettable: rf.resettable,
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
@@ -1127,6 +1194,24 @@ fn check_signature_field(at: &str, rf: &RawField, ty: &FieldType, merge: MergeKi
              and read by everyone who reads the record (no local, franking, merge_group, server_encrypt, exposed or \
              visibility)"
         )));
+    }
+    Ok(())
+}
+
+/// The flags that change how a field's writes are checked or merged (design §4.2): `strict` and `resettable`, and
+/// `first_wins`, which needs the server's order.
+fn merge_flags(at: &str, rf: &RawField, ty: &FieldType, merge: MergeKind) -> Result<(), SchemaError> {
+    // The server checks a strict ref's target in clear: not a value it seals.
+    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
+        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
+    }
+    // A reset travels as its own op with a generation; a local field never travels.
+    if rf.resettable && (!matches!(merge, MergeKind::Max | MergeKind::Min) || rf.local) {
+        return Err(bad(format!("field `{at}`: only synced `max` and `min` fields are `resettable`")));
+    }
+    // The server's order decides: a field that never reaches it has none.
+    if merge == MergeKind::FirstWins && rf.local {
+        return Err(bad(format!("field `{at}`: a `first_wins` field is decided by the server's order: not `local`")));
     }
     Ok(())
 }
@@ -1321,6 +1406,7 @@ fn parse_merge(s: &str) -> Option<MergeKind> {
         "review" => MergeKind::Review,
         "map<max>" => MergeKind::MapMax,
         "map<min>" => MergeKind::MapMin,
+        "first_wins" => MergeKind::FirstWins,
         _ => return None,
     })
 }
@@ -1384,6 +1470,39 @@ by_notebook = ["notebook", "created"]
 id = 13
 kind = "kv"
 "#;
+
+    #[test]
+    fn variants_are_names_or_specs() {
+        let s = Schema::from_toml(
+            r#"
+version = 1
+[collections.post]
+id = 1
+[collections.post.fields]
+old = { tag = 1, type = "blob", variants = ["thumb_256"] }
+photo = { tag = 2, type = "blob", variants = { thumb = { max = 256, format = "webp" }, preview = { max = 1024 } } }
+"#,
+        )
+        .unwrap();
+        let c = s.collection("post").unwrap();
+        assert_eq!(c.fields["old"].variants, vec!["thumb_256".to_owned()]);
+        assert!(c.fields["old"].variant_specs.is_empty());
+        let p = &c.fields["photo"];
+        assert_eq!(p.variants, vec!["preview".to_owned(), "thumb".to_owned()]);
+        assert_eq!(p.variant_specs["thumb"], VariantSpec { max: 256, format: VariantFormat::Webp });
+        assert_eq!(p.variant_specs["preview"].format, VariantFormat::Jpeg, "jpeg by default");
+        for bad in [
+            r#"{ tag = 1, type = "blob", variants = { thumb = { max = 8 } } }"#,
+            r#"{ tag = 1, type = "blob", variants = { thumb = { max = 5000 } } }"#,
+            r#"{ tag = 1, type = "blob", variants = { thumb = { max = 256, format = "gif" } } }"#,
+            r#"{ tag = 1, type = "blob", variants = { Thumb = { max = 256 } } }"#,
+            r#"{ tag = 1, type = "blob", variants = { thumb = { max = 256, size = 1 } } }"#,
+            r#"{ tag = 1, type = "bytes", variants = { thumb = { max = 256 } } }"#,
+        ] {
+            let toml = format!("version = 1\n[collections.post]\nid = 1\nfields = {{ f = {bad} }}\n");
+            assert!(Schema::from_toml(&toml).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn append_collections_name_a_parent() {
@@ -1531,6 +1650,39 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
         for bad in [r#"type = "map<bool>", merge = "map<max>""#, r#"type = "i64", merge = "map<max>""#] {
             assert!(field(bad).unwrap_err().to_string().contains("doesn't fit"), "{bad}");
         }
+    }
+
+    #[test]
+    fn resettable_max_and_min() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "i64", merge = "max", resettable = true"#).unwrap();
+        let f = s.collection("p").unwrap().field_by_tag(FieldTag(1)).unwrap();
+        assert!(f.resettable && f.merge == MergeKind::Max);
+        field(r#"type = "f64", merge = "min", resettable = true"#).unwrap();
+        assert!(!field(r#"type = "i64", merge = "max""#).unwrap().collection("p").unwrap().fields["x"].resettable);
+        for bad in [
+            r#"type = "i64", resettable = true"#,
+            r#"type = "i64", merge = "counter", resettable = true"#,
+            r#"type = "i64", merge = "max", local = true, resettable = true"#,
+        ] {
+            assert!(field(bad).unwrap_err().to_string().contains("resettable"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn first_wins() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "text", merge = "first_wins""#).unwrap();
+        assert_eq!(s.collection("p").unwrap().merge_kind(FieldTag(1)), Some(MergeKind::FirstWins));
+        assert_eq!(crate::merge_name(MergeKind::FirstWins), "first_wins");
+        field(r#"type = "uuid", merge = "first_wins""#).unwrap();
+        assert!(field(r#"type = "set<text>", merge = "first_wins""#).unwrap_err().to_string().contains("doesn't fit"));
+        let local = field(r#"type = "text", merge = "first_wins", local = true"#).unwrap_err();
+        assert!(local.to_string().contains("first_wins"), "{local}");
     }
 
     #[test]

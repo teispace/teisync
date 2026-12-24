@@ -47,6 +47,14 @@ public enum FileMode
    * <code>FILE_MODE_SEALED = 3;</code>
    */
   FILE_MODE_SEALED(3),
+  /**
+   * <pre>
+   * A URL the app manages; teisync only syncs the reference (FILE_INFO only: never attached through teisync).
+   * </pre>
+   *
+   * <code>FILE_MODE_EXTERNAL = 4;</code>
+   */
+  FILE_MODE_EXTERNAL(4),
   UNRECOGNIZED(-1),
   ;
 
@@ -82,6 +90,14 @@ public enum FileMode
    * <code>FILE_MODE_SEALED = 3;</code>
    */
   public static final int FILE_MODE_SEALED_VALUE = 3;
+  /**
+   * <pre>
+   * A URL the app manages; teisync only syncs the reference (FILE_INFO only: never attached through teisync).
+   * </pre>
+   *
+   * <code>FILE_MODE_EXTERNAL = 4;</code>
+   */
+  public static final int FILE_MODE_EXTERNAL_VALUE = 4;
 
 
   @java.lang.Override
@@ -108,6 +124,7 @@ public enum FileMode
       case 1: return FILE_MODE_INLINE;
       case 2: return FILE_MODE_DIRECT;
       case 3: return FILE_MODE_SEALED;
+      case 4: return FILE_MODE_EXTERNAL;
       default: return null;
     }
   }

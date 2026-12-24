@@ -15,6 +15,7 @@ public typealias ChangesItem = Teisync_Client_V1_ChangesItem
 public typealias Value = Teisync_Sync_V1_ValueMsg
 public typealias MutationCall = Teisync_Client_V1_MutationCall
 public typealias Window = Teisync_Client_V1_Window
+public typealias FileInfo = Teisync_Client_V1_FileInfoReply
 public typealias KvEntry = Teisync_Client_V1_KvEntry
 public typealias PinnedRecord = Teisync_Client_V1_PinnedRecord
 /// A record this device let go of for its age (`id`, and `by`, its `by` field's value in Unix milliseconds).
@@ -110,6 +111,7 @@ public typealias CouldntSync = Teisync_Client_V1_CouldntSync
 public typealias Quarantined = Teisync_Client_V1_Quarantined
 /// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
 public typealias LeftSpace = Teisync_Client_V1_LeftSpace
+public typealias LostClaim = Teisync_Client_V1_LostClaim
 /// A record a search found: `space`, `id`, `score` (BM25, higher is better) and `snippet` when one was asked for
 /// (`hasSnippet`).
 public typealias SearchHit = Teisync_Client_V1_SearchHit
@@ -528,6 +530,9 @@ public final class TeisyncClient: @unchecked Sendable {
         }
     }
 
+    /// Whether `close()` has run.
+    private var isClosed: Bool { lock.read { handle == nil } }
+
     /// Runs `body` with the live handle; does nothing when the client is closed.
     private func ifOpen(_ body: (OpaquePointer) -> Void) {
         lock.read {
@@ -835,6 +840,35 @@ public final class TeisyncClient: @unchecked Sendable {
         if let name { req.name = name }
         let reply: Teisync_Client_V1_AttachReply = try await call(.attach, req)
         return reply.value
+    }
+
+    /// What a file reference (a `blob` field's value) says about its file: size, media type, name, pixel size
+    /// (`hasWidth`), length, the names of its variants and how it is stored. Local; needs no `files`.
+    public func fileInfo(_ value: Value) async throws -> FileInfo {
+        var req = Teisync_Client_V1_FileInfoRequest()
+        req.value = value
+        return try await call(.fileInfo, req)
+    }
+
+    /// The bytes of a file's variant `name` (a thumbnail, a preview), fetched without the original: a list shows
+    /// thumbnails without downloading originals. nil when the file has no such variant. Needs `files` at open.
+    public func fetchVariant(_ value: Value, name: String) async throws -> Data? {
+        var req = Teisync_Client_V1_FetchVariantRequest()
+        req.value = value
+        req.name = name
+        let reply: Teisync_Client_V1_FetchVariantReply = try await call(.fetchVariant, req)
+        return reply.hasData ? reply.data : nil
+    }
+
+    /// Writes a file's variant `name` to `path` like `fetch(_:to:)`; false (and nothing written) when the file has
+    /// no such variant. Needs `files` at open.
+    public func fetchVariant(_ value: Value, name: String, to path: String) async throws -> Bool {
+        var req = Teisync_Client_V1_FetchVariantToPathRequest()
+        req.value = value
+        req.name = name
+        req.path = path
+        let reply: Teisync_Client_V1_FetchVariantToPathReply = try await call(.fetchVariantToPath, req)
+        return reply.found
     }
 
     /// A file's bytes (a `blob` field's value): inline, staged or cached on this device, or downloaded and checked.
@@ -2224,6 +2258,22 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
+    /// This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
+    /// can tell the person ("that name was taken"). `changes()` names the changes in `lostClaims` as it happens; this
+    /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. Local.
+    public func lostClaims() async throws -> [LostClaim] {
+        let reply: Teisync_Client_V1_LostClaimsReply =
+            try await call(.lostClaims, Teisync_Client_V1_LostClaimsRequest())
+        return reply.claims
+    }
+
+    /// Takes the claims of `changes` off `lostClaims()` once the app has told the person. Local.
+    public func dismissLostClaims(_ changes: [Data]) async throws {
+        var req = Teisync_Client_V1_DismissLostClaimsRequest()
+        req.changes = changes
+        let _: Teisync_Client_V1_DismissLostClaimsReply = try await call(.dismissLostClaims, req)
+    }
+
     /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
     /// synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected)
     /// and kept up while the client runs.
@@ -2289,7 +2339,10 @@ public final class TeisyncClient: @unchecked Sendable {
 
     // MARK: Streams
 
-    /// The sync status: the current one first, then each change (coalesced while the reader is busy).
+    /// The sync status: the current one first, then each change (coalesced while the reader is busy). `.revoked`:
+    /// this device was removed from its account. Sync stays off for good and the data stays: tell the person, and
+    /// when the app chooses, close the client, delete its database files and remove the account root key from the
+    /// Keychain.
     public func status() throws -> TeisyncStream<SyncStatus> {
         try stream(.status, Teisync_Client_V1_StatusRequest()) { (item: Teisync_Client_V1_StatusItem) in item.status }
     }
@@ -2297,6 +2350,110 @@ public final class TeisyncClient: @unchecked Sendable {
     /// What changed, after every local write and every applied server batch.
     public func changes() throws -> TeisyncStream<ChangesItem> {
         try stream(.changes, Teisync_Client_V1_ChangesRequest()) { (item: ChangesItem) in item }
+    }
+
+    // MARK: Live reads
+
+    /// A live list for a screen: a collection's records in a space (`list(space:collection:trash:)`) now, then again
+    /// each time a change touches that collection there and the list is different. A reader that falls behind gets
+    /// the newest list, not every one in between. Ending the iteration (or cancelling its task) stops it; closing the
+    /// client ends it.
+    public func observeList(
+        space: Data, collection: String, trash: Bool = false
+    ) -> AsyncThrowingStream<[Row], Error> {
+        observing({ item in item.records.contains { $0.space == space && $0.collection == collection } }) {
+            try await self.list(space: space, collection: collection, trash: trash)
+        }
+    }
+
+    /// A live record for a detail screen: `get(space:collection:id:)` now, then again each time a change touches
+    /// that record and it is different (nil once it is gone; a deleted record is still returned, see `hasDeleted`).
+    /// Ends as `observeList(space:collection:trash:)` does.
+    public func observeRecord(space: Data, collection: String, id: Data) -> AsyncThrowingStream<Row?, Error> {
+        observing({ item in
+            item.records.contains { $0.space == space && $0.collection == collection && $0.ids.contains(id) }
+        }) {
+            try await self.get(space: space, collection: collection, id: id)
+        }
+    }
+
+    /// A live query: `query(_:_:)` now, then again each time a change touches one of `collections` (table or kv,
+    /// by name, in any space) and the rows are different. Name every collection the SQL reads: the SQL itself is not
+    /// parsed. Ends as `observeList(space:collection:trash:)` does.
+    public func observeQuery(
+        _ sql: String, _ args: [Value] = [], collections: Set<String>
+    ) -> AsyncThrowingStream<[[Value]], Error> {
+        observe(collections: collections) { try await self.query(sql, args) }
+    }
+
+    /// Any read made live: `read` now, then again each time a change touches one of `collections` (table or kv, by
+    /// name; only in `space` when given) and its result is different. For reads the other `observe` methods don't
+    /// cover, such as several reads combined into one view model. Ends as `observeList(space:collection:trash:)` does.
+    public func observe<T: Equatable & Sendable>(
+        collections: Set<String>, space: Data? = nil, _ read: @escaping @Sendable () async throws -> T
+    ) -> AsyncThrowingStream<T, Error> {
+        observing({ item in
+            let named = { (t: Teisync_Client_V1_Touched) in
+                collections.contains(t.collection) && (space == nil || t.space == space)
+            }
+            return item.records.contains(where: named) || item.kv.contains(where: named)
+        }, read)
+    }
+
+    /// Reads now, then after each change `touches` matches (or after the change stream lagged), yielding only new
+    /// results. The change stream opens before the first read, so a write between the two is not missed, and the
+    /// changes that arrive during a read are coalesced into one more read.
+    private func observing<T: Equatable & Sendable>(
+        _ touches: @escaping @Sendable (ChangesItem) -> Bool, _ read: @escaping @Sendable () async throws -> T
+    ) -> AsyncThrowingStream<T, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let changes: TeisyncStream<ChangesItem>
+            do {
+                changes = try self.changes()
+            } catch {
+                continuation.finish(throwing: error)
+                return
+            }
+            // Holds at most one pending "read again", however many changes arrive meanwhile.
+            let (dirty, mark) = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let watcher = Task {
+                do {
+                    for try await item in changes where item.lagged || touches(item) {
+                        mark.yield()
+                    }
+                    mark.finish()
+                } catch {
+                    mark.finish(throwing: error)
+                }
+            }
+            let reader = Task {
+                do {
+                    var last = try await read()
+                    continuation.yield(last)
+                    for try await _ in dirty {
+                        let now = try await read()
+                        if now != last {
+                            last = now
+                            continuation.yield(now)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    // The reader stopped iterating, or the client closed (also when a read was pending or under way
+                    // then, which fails as closed): that ends it, as it ends the changes stream.
+                    if error is CancellationError || self.isClosed {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                watcher.cancel()
+            }
+            continuation.onTermination = { _ in
+                reader.cancel()
+                watcher.cancel()
+            }
+        }
     }
 
     /// Other devices' ephemeral messages as they arrive (a message without a value: that device left).
@@ -2385,6 +2542,12 @@ extension Teisync_Client_V1_WriteOp {
     /// Picks the value of a review field.
     public static func resolve(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
         make { $0.resolve = setMessage(collection, id, field, value) }
+    }
+
+    /// Resets a resettable `max` or `min` field (`resettable = true`) to `value`: it beats every value written
+    /// before it, larger or not (a season's best starting over). Sets after it merge as `max` (`min`) again.
+    public static func reset(_ collection: String, id: Data, _ field: String, _ value: Value) -> Self {
+        make { $0.reset = setMessage(collection, id, field, value) }
     }
 
     private static func setMessage(_ collection: String, _ id: Data, _ field: String, _ value: Value) -> Set {
