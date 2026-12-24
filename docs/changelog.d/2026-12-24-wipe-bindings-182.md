@@ -1,0 +1,2 @@
+change: §8b: a wipe can keep the local spaces (`wipe_keeping_local`: the account's data, keys and files go; the local spaces and their files stay in the vacuumed database file under a new device id), and apps on the bindings wipe through C ABI `METHOD_WIPE` (450, `keep_local`, additive), which spends the engine as it starts (later calls fail with `INVALID`); Swift and Kotlin `wipe(keepLocal:)` close the client
+why: a removed device keeps its data until the app erases it (owner decision on #413), and only the Rust SDK could; signing out can keep guest data (#169, #223)

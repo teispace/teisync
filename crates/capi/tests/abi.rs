@@ -1262,6 +1262,70 @@ fn export_a_space_and_import_it_into_a_local_one() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `METHOD_WIPE` (design §8b, sign-out and a removed device): keeping the local spaces leaves them in the file for
+/// the next engine, under a new device id; a full wipe removes the file. Either way the engine is spent.
+#[test]
+fn wipe_keeping_local_spaces_then_everything() {
+    let dir = std::env::temp_dir().join(format!("teisync-capi-wipe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("device.db");
+    let open = || {
+        let req = pb::OpenRequest { schema: SCHEMA.into(), path: db.display().to_string(), ..Default::default() };
+        Engine::open(&req).unwrap()
+    };
+    let (e, first) = open();
+    let account = SpaceId::new_v7(1);
+    let id = e.create(account, "kept words");
+    let path = dir.join("space.zip").display().to_string();
+    let req = pb::ExportSpaceRequest { space: account.as_bytes().to_vec(), path: path.clone() };
+    let _: pb::ExportSpaceReply = e.call(Method::ExportSpace, &req).unwrap();
+    let back: pb::ImportSpaceReply = e.call(Method::ImportSpace, &pb::ImportSpaceRequest { path }).unwrap();
+    let local = SpaceId::from_slice(&back.space).unwrap();
+    let gone = e.create(account, "account words");
+    let bad = pb::WipeRequest { keep_local: true }.encode_to_vec().into_iter().chain([0xff]).collect::<Vec<_>>();
+    let ctx = Ctx::new();
+    let call = unsafe { tsync_v1_call(e.0, Method::Wipe as u32, bad.as_ptr(), bad.len(), Some(on_event), ctx.raw()) };
+    assert_ne!(call, 0);
+    assert_eq!(ctx.next().0, TsyncStatus::Error, "a request that doesn't decode wipes nothing");
+    assert!(e.get(account, &id).is_some());
+
+    let _: pb::WipeReply = e.call(Method::Wipe, &pb::WipeRequest { keep_local: true }).unwrap();
+    // Spent: every later call and stream is refused.
+    let refused = e.call::<pb::GetReply>(
+        Method::Get,
+        &pb::GetRequest { space: local.as_bytes().to_vec(), collection: "note".into(), id: id.clone() },
+    );
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Invalid);
+    let again = e.call::<pb::WipeReply>(Method::Wipe, &pb::WipeRequest::default());
+    assert_eq!(again.unwrap_err().code(), ErrorCode::Invalid);
+    let ctx = Ctx::new();
+    let s = e.stream(Method::Status, &ctx);
+    e.credit(s, 1);
+    let (status, bytes) = ctx.next();
+    assert_eq!(status, TsyncStatus::Error);
+    assert_eq!(pb::Error::decode(bytes.as_slice()).unwrap().code(), ErrorCode::Invalid);
+    drop(e);
+    assert!(db.exists(), "the file stays for the local spaces");
+
+    // The next engine on the same path finds the local space, its search index built again, and nothing else.
+    let (e, second) = open();
+    assert_ne!(second.device_id, first.device_id, "a new device id");
+    assert_eq!(text(&e.get(local, &id).unwrap(), "body"), Value::from("kept words"));
+    assert!(e.get(account, &id).is_none() && e.get(account, &gone).is_none());
+    let search = |text: &str| {
+        let req = pb::SearchRequest { collection: "note".into(), text: text.into(), ..Default::default() };
+        e.call::<pb::SearchReply>(Method::Search, &req).unwrap().hits
+    };
+    assert_eq!(search("kept").len(), 1);
+    assert_eq!(search("account"), vec![]);
+
+    // A full wipe removes the database files.
+    let _: pb::WipeReply = e.call(Method::Wipe, &pb::WipeRequest::default()).unwrap();
+    assert!(!db.exists());
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn series_append_read_by_range_and_delete() {
     let eng = Engine::local();

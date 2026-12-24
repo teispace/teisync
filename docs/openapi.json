@@ -13024,6 +13024,13 @@
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
           },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none."
+          },
           "commitment": {
             "type": "string",
             "description": "The commitment to the new device's nonce: 32 bytes of hex."
@@ -13122,6 +13129,13 @@
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
           },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), for a hybrid answer (#129); absent from a\ndevice made before, which gets a classic one."
+          },
           "commitment": {
             "type": "string",
             "description": "The commitment to the new device's nonce: 32 bytes of hex."
@@ -13161,6 +13175,13 @@
           "public": {
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
+          },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none."
           },
           "created_ms": {
             "type": "integer",
@@ -14246,6 +14267,13 @@
             "type": "string",
             "description": "The owner's new device's public key: 32 bytes of hex."
           },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner's new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none."
+          },
           "commitment": {
             "type": "string",
             "description": "The commitment to the owner's nonce: 32 bytes of hex."
@@ -14355,6 +14383,13 @@
           "public": {
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
+          },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), for a hybrid answer (#129); absent from a\ndevice made before, which gets a classic one."
           },
           "commitment": {
             "type": "string",

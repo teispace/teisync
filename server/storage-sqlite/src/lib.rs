@@ -80,7 +80,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0041_account_feed.sql"),
     include_str!("0043_restore_marks.sql"),
     include_str!("0044_mutation_switches.sql"),
-    include_str!("0045_record_redirects.sql"),
+    include_str!("0047_link_pq_keys.sql"),
+    include_str!("0048_record_redirects.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -2404,8 +2405,8 @@ impl SyncStore for SqliteStore {
                 return Ok(false);
             }
             tx.execute(
-                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms, pq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     t.as_bytes(),
                     a.as_bytes(),
@@ -2413,7 +2414,8 @@ impl SyncStore for SqliteStore {
                     link.public,
                     link.commitment,
                     link.created_ms,
-                    link.expires_ms
+                    link.expires_ms,
+                    link.pq
                 ],
             )
             .db()?;
@@ -2511,8 +2513,8 @@ impl SyncStore for SqliteStore {
             let n = tx
                 .execute(
                     "INSERT OR IGNORE INTO contact_asks
-                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms, pq)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         t.as_bytes(),
                         l.id,
@@ -2521,7 +2523,8 @@ impl SyncStore for SqliteStore {
                         l.public,
                         l.commitment,
                         l.created_ms,
-                        l.expires_ms
+                        l.expires_ms,
+                        l.pq
                     ],
                 )
                 .db()?;

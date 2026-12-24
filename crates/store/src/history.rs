@@ -397,6 +397,27 @@ impl Store {
             .ok_or_else(|| StoreError::Unknown { what: "collection", name: coll.into() })
     }
 
+    /// Calls `each` with every file reference the history of `space` holds (each change's values before and after),
+    /// so a file an undo or restore can put back is kept with the space.
+    pub fn history_file_refs(
+        &self,
+        space: SpaceId,
+        each: &mut dyn FnMut(&teisync_foundation::BlobRefBytes),
+    ) -> Result<(), StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT diff FROM _ts_history WHERE space = ?1")?;
+        for diff in st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))? {
+            let diff: Diff = dec(&diff?)?;
+            for (_, before, after) in &diff.fields {
+                for v in [before, after] {
+                    if let Value::Blob(b) = v {
+                        each(b);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A record's history, newest first: each change that altered it within its collection's `history_days`, this
     /// device's and others', with who wrote it and each field from what to what, as this device saw it. Empty when
     /// the collection keeps none. [`StoreError::Unknown`] for a name that isn't a table collection.

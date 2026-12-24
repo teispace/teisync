@@ -266,6 +266,32 @@ impl Files {
         Ok(())
     }
 
+    /// Removes the staged uploads and cached downloads this device holds except those of the files `keep` (by id):
+    /// a wipe that keeps the local spaces and their files. Other files in the directory stay.
+    pub(crate) fn wipe_except(&self, keep: &BTreeSet<[u8; 16]>) -> std::io::Result<()> {
+        let kept: BTreeSet<String> = keep.iter().map(|id| hex(id.as_slice())).collect();
+        for sub in ["up", "cache", "down"] {
+            let entries = match std::fs::read_dir(self.dir.join(sub)) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name().to_str().is_some_and(|n| kept.contains(n)) {
+                    continue;
+                }
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(path)?;
+                } else {
+                    std::fs::remove_file(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Wakes the worker to try what is due now.
     pub(crate) fn nudge(&self) {
         self.wake.notify_one();
@@ -1194,6 +1220,16 @@ pub(crate) fn blob_ids(store: &Store, space: SpaceId) -> Result<BTreeSet<[u8; 16
         }
     })?;
     Ok(ids)
+}
+
+/// The ids of the files teisync stores for the file reference `value` (none when it doesn't decode).
+pub(crate) fn stored_ids_of(value: &BlobRefBytes) -> Vec<[u8; 16]> {
+    let mut ids = Vec::new();
+    if let Ok(r) = BlobRef::from_bytes(value) {
+        ids.push(*r.blob_id.as_bytes());
+        stored_ids(&r, &mut ids);
+    }
+    ids
 }
 
 /// The ids of the files teisync stores for `blob`: its own (unless inline or external) and its variants', at any

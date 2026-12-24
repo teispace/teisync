@@ -2286,6 +2286,25 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DismissLostClaimsReply = try await call(.dismissLostClaims, req)
     }
 
+    /// Erases what this device holds for the account, at sign-out or once `status()` says `.revoked`. Nothing is
+    /// uploaded first. Sync stops; the database (records, the outbox, "Couldn't sync", cursors, sealed keys, the
+    /// device id) is scrubbed and its files deleted; the keys in memory are zeroed; staged uploads and cached
+    /// downloads are deleted.
+    ///
+    /// `keepLocal`: the local spaces (a space `importSpace(from:)` read in, guest data) and the files their records
+    /// refer to stay. The database file stays, scrubbed, with a new device id, and a client opened on the same path
+    /// (and store key) finds them.
+    ///
+    /// The client is closed afterwards. Then remove the account root key and the sign-in from the Keychain, and open a
+    /// new client for the next account. When it throws the client is closed too: open the path again and wipe again
+    /// (`.retry`: another connection was still reading the database). Local.
+    public func wipe(keepLocal: Bool = false) async throws {
+        defer { close() }
+        var req = Teisync_Client_V1_WipeRequest()
+        req.keepLocal = keepLocal
+        let _: Teisync_Client_V1_WipeReply = try await call(.wipe, req)
+    }
+
     /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
     /// synced it has none of its records. Call it when the person opens one; it is pulled now (or once connected)
     /// and kept up while the client runs.
@@ -2353,8 +2372,7 @@ public final class TeisyncClient: @unchecked Sendable {
 
     /// The sync status: the current one first, then each change (coalesced while the reader is busy). `.revoked`:
     /// this device was removed from its account. Sync stays off for good and the data stays: tell the person, and
-    /// when the app chooses, close the client, delete its database files and remove the account root key from the
-    /// Keychain.
+    /// when the app chooses, `wipe()` and remove the account root key and the sign-in from the Keychain.
     public func status() throws -> TeisyncStream<SyncStatus> {
         try stream(.status, Teisync_Client_V1_StatusRequest()) { (item: Teisync_Client_V1_StatusItem) in item.status }
     }

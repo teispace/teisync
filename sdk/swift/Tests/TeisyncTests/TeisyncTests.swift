@@ -242,6 +242,41 @@ final class TeisyncTests: XCTestCase {
         XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path))
     }
 
+    func testWipeKeepingLocalSpacesThenEverything() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("store.db").path
+        let key = Data(repeating: 3, count: 32)
+        let space = newSpace()
+        let client = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        let device = client.deviceID
+        let id = try await client.write(space: space, [.create("note", ["body": .text("kept")])]).created[0]
+        let zip = dir.appendingPathComponent("space.zip").path
+        _ = try await client.exportSpace(space, to: zip)
+        let local = try await client.importSpace(from: zip).space
+
+        // Keeping the local spaces: the account's data goes, the client closes, the file stays for the next one.
+        try await client.wipe(keepLocal: true)
+        do {
+            _ = try await client.get(space: local, collection: "note", id: id)
+            XCTFail("the client is closed")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        let next = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        XCTAssertNotEqual(next.deviceID, device)
+        let kept = try await next.get(space: local, collection: "note", id: id)
+        XCTAssertEqual(kept?.fields["body"]?.textValue, "kept")
+        let gone = try await next.get(space: space, collection: "note", id: id)
+        XCTAssertNil(gone)
+
+        // A full wipe deletes the database files.
+        try await next.wipe()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    }
+
     func testStreams() async throws {
         let client = try TeisyncClient(schema: schema)
         var status = try client.status().makeAsyncIterator()

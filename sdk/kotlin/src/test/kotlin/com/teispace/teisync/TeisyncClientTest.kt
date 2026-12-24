@@ -632,6 +632,42 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun wipeKeepingLocalSpacesThenEverything() = test {
+        val dir = createTempDirectory("teisync-wipe").toFile()
+        try {
+            val path = File(dir, "store.db").path
+            val key = ByteString.copyFrom(ByteArray(32) { 3 })
+            val space = newSpace()
+            val client = TeisyncClient(schema, path = path, storeKey = key)
+            val device = client.deviceId
+            val id = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("kept"))))).getCreated(0)
+            val zip = File(dir, "space.zip").path
+            client.exportSpace(space, zip)
+            val local = client.importSpace(zip).space
+
+            // Keeping the local spaces: the account's data goes, the client closes, the file stays for the next one.
+            client.wipe(keepLocal = true)
+            try {
+                client.get(local, "note", id)
+                fail("the client is closed")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            assertTrue(File(path).exists())
+            val next = TeisyncClient(schema, path = path, storeKey = key)
+            assertNotEquals(device, next.deviceId)
+            assertEquals("kept", next.get(local, "note", id)?.fieldsMap?.get("body")?.textValue)
+            assertNull(next.get(space, "note", id))
+
+            // A full wipe deletes the database files.
+            next.wipe()
+            assertFalse(File(path).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun accountsAndDerivedIds() = test {
         TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
             val card = client.accountCard()

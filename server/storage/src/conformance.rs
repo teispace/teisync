@@ -842,6 +842,7 @@ pub async fn contact_asks_step_once_and_lapse<S: SyncStore>(store: &S) {
         link: DeviceLink {
             id: [n; 16],
             public: [n; 32],
+            pq: (n == 1).then(|| vec![n; 1184]),
             commitment: [n.wrapping_add(1); 32],
             created_ms: now + i64::from(n),
             expires_ms,
@@ -860,6 +861,8 @@ pub async fn contact_asks_step_once_and_lapse<S: SyncStore>(store: &S) {
     assert_eq!(ids(store.asks(TenantId::new_random(), owner, now).await.unwrap()), Vec::<u8>::new());
     let got = store.ask(t, [1; 16], now).await.unwrap().unwrap();
     assert_eq!((got.owner, got.contact), (owner, contact));
+    assert_eq!(got.link.pq, Some(vec![1; 1184]), "the new device's ML-KEM key");
+    assert_eq!(store.asks(t, other, now).await.unwrap()[0].link.pq, None, "none from an older device");
 
     // Steps: once each, in order.
     assert!(!store.ask_step(t, [1; 16], LinkStep::Reveal, vec![5; 32], now).await.unwrap(), "not before the challenge");
@@ -888,6 +891,7 @@ pub async fn device_links_step_once_and_lapse<S: SyncStore>(store: &S) {
     let link = |n: u8, expires_ms: i64| DeviceLink {
         id: [n; 16],
         public: [n; 32],
+        pq: (n == 1).then(|| vec![n; 1184]),
         commitment: [n.wrapping_add(1); 32],
         created_ms: now + i64::from(n),
         expires_ms,
@@ -922,6 +926,8 @@ pub async fn device_links_step_once_and_lapse<S: SyncStore>(store: &S) {
     assert!(!step(LinkStep::Answer, b"another").await.unwrap());
     let got = store.link(t, a, id, now).await.unwrap().unwrap();
     assert_eq!((got.public, got.commitment, got.created_ms), ([1; 32], [2; 32], now + 1));
+    assert_eq!(got.pq, Some(vec![1; 1184]), "the new device's ML-KEM key");
+    assert_eq!(store.links(t, a, now).await.unwrap()[1].pq, None, "none from an older device");
     assert_eq!((got.challenge, got.reveal, got.answer), (Some([5; 32]), Some([7; 32]), Some(b"answer".to_vec())));
     assert!(!store.link_step(t, a, [3; 16], LinkStep::Challenge, vec![1; 32], now + 2000).await.unwrap(), "lapsed");
 
@@ -3724,6 +3730,7 @@ pub async fn account_erase_removes_the_account<S: SyncStore>(store: &S) {
     let link = DeviceLink {
         id: [1; 16],
         public: [1; 32],
+        pq: None,
         commitment: [2; 32],
         created_ms: NOW_MS,
         expires_ms: NOW_MS + 60_000,

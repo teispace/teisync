@@ -1314,6 +1314,16 @@ public enum Method
    * <code>METHOD_RESOLVE = 440;</code>
    */
   METHOD_RESOLVE(440),
+  /**
+   * <pre>
+   * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
+   * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
+   * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE = 450;</code>
+   */
+  METHOD_WIPE(450),
   UNRECOGNIZED(-1),
   ;
 
@@ -2615,6 +2625,16 @@ public enum Method
    * <code>METHOD_RESOLVE = 440;</code>
    */
   public static final int METHOD_RESOLVE_VALUE = 440;
+  /**
+   * <pre>
+   * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
+   * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
+   * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE = 450;</code>
+   */
+  public static final int METHOD_WIPE_VALUE = 450;
 
 
   @java.lang.Override
@@ -2793,6 +2813,7 @@ public enum Method
       case 430: return METHOD_LOST_CLAIMS;
       case 431: return METHOD_DISMISS_LOST_CLAIMS;
       case 440: return METHOD_RESOLVE;
+      case 450: return METHOD_WIPE;
       default: return null;
     }
   }

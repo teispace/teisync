@@ -657,11 +657,7 @@ impl Store {
         tx.commit()?;
         // Copies the scrubbed pages back and empties the log, so neither file keeps old content.
         self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        let mut fresh = Self::with_connection(Connection::open_in_memory()?, self.schema.clone(), self.wall.clone())?;
-        fresh.listeners = std::mem::take(&mut self.listeners);
-        fresh.window_ttl_ms = self.window_ttl_ms;
-        let old = std::mem::replace(self, fresh);
-        old.conn.close().map_err(|(_, e)| e)?;
+        self.retire()?;
         if let Some(p) = path {
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let mut f = p.clone().into_os_string();
@@ -672,6 +668,17 @@ impl Store {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Closes the database and goes on with a fresh in-memory one with a new device id (after a wipe), so a late
+    /// call writes nothing to the file.
+    pub(crate) fn retire(&mut self) -> Result<(), StoreError> {
+        let mut fresh = Self::with_connection(Connection::open_in_memory()?, self.schema.clone(), self.wall.clone())?;
+        fresh.listeners = std::mem::take(&mut self.listeners);
+        fresh.window_ttl_ms = self.window_ttl_ms;
+        let old = std::mem::replace(self, fresh);
+        old.conn.close().map_err(|(_, e)| e)?;
         Ok(())
     }
 }

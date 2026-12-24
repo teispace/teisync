@@ -1,0 +1,29 @@
+name: Offline edits to different fields and a counter merge when both come back
+schema: |
+  version = 1
+  [collections.task]
+  id = 1
+  fields = { title = { tag = 1, type = "text" }, done = { tag = 2, type = "bool" }, votes = { tag = 3, type = "i64", merge = "counter" } }
+spaces:
+  team: { members: [alice, bob] }
+devices: { a: alice, b: bob }
+steps:
+  - online: [a, b]
+  - write: { device: a, space: team, ops: [{ create: { collection: task, id: t1, fields: { title: draft, votes: 0 } } }] }
+  - expect: { device: b, space: team, collection: task, id: t1, fields: { title: draft } }
+  - offline: [a, b]
+  - write:
+      device: a
+      space: team
+      ops:
+        - { set: { collection: task, id: t1, field: title, value: "ship it" } }
+        - { add: { collection: task, id: t1, field: votes, delta: 2 } }
+  - write:
+      device: b
+      space: team
+      ops:
+        - { set: { collection: task, id: t1, field: done, value: true } }
+        - { add: { collection: task, id: t1, field: votes, delta: 3 } }
+  - expect: { device: a, space: team, collection: task, id: t1, fields: { title: "ship it", votes: 2 } }
+  - online: [a, b]
+  - expect: { devices: [a, b], space: team, collection: task, id: t1, fields: { title: "ship it", done: true, votes: 5 } }

@@ -1369,6 +1369,15 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.dismiss_lost_claims(&changes).map_err(sdk)?;
             pb::DismissLostClaimsReply {}.encode_to_vec()
         }
+        Ok(Method::Wipe) => {
+            // The engine refuses every later call and stream once this starts (`Engine::call`).
+            if decode::<pb::WipeRequest>(req)?.keep_local {
+                client.wipe_keeping_local().map_err(sdk)?;
+            } else {
+                client.wipe().map_err(sdk)?;
+            }
+            pb::WipeReply {}.encode_to_vec()
+        }
         Ok(Method::History) => {
             let r: pb::HistoryRequest = decode(req)?;
             let entries = client

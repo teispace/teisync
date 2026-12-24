@@ -32,6 +32,9 @@ fields = { name = { tag = 1, type = "text" } }
 id = 6
 kind = "append"
 parent = "ride"
+[collections.place]
+id = 7
+fields = { space = { tag = 1, type = "text" } }
 "#;
 
 struct TestClock(AtomicU64);
@@ -186,4 +189,76 @@ fn a_local_field_is_never_uploaded_and_survives_rebuilds() {
     s.apply_remote(space, &[(Seq(2), cs)]).unwrap();
     let row = s.get(space, "note", note).unwrap().unwrap();
     assert_eq!((row.get("body"), row.get("cursor")), (Value::from("edited elsewhere"), Value::I64(12)));
+}
+
+#[test]
+fn a_wipe_can_keep_the_local_spaces() {
+    let dir = std::env::temp_dir().join(format!("teisync-keep-local-{}", SpaceId::new_v7(0)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.db");
+    let open = || {
+        let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+        Store::open(&path, schema, Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap()
+    };
+    let mut s = open();
+    let account = SpaceId::new_v7(1);
+    let (mine, _) =
+        s.write(account, |w| w.create("note", [("body", "copied".into()), ("cursor", 3i64.into())])).unwrap();
+    s.write(account, |w| w.kv_put("prefs", b"units", "km", None)).unwrap();
+    let kept = s.create_local_space("kept").unwrap();
+    assert_eq!(s.copy_to_local(kept, &CopyFilter::Pending).unwrap(), 2, "keep a copy of what didn't sync");
+    let (other, _) = s.write(account, |w| w.create("note", [("body", "account-only-words".into())])).unwrap();
+    s.write(account, |w| w.create("capture", [("peripheral", "account-capture".into())])).unwrap();
+    s.set_keyring_secret("device", b"sealed key material").unwrap();
+    let (draft, _) = s.write(kept, |w| w.create("note", [("body", "draft".into())])).unwrap();
+    s.write(kept, |w| w.set("note", draft, "cursor", 7i64)).unwrap();
+    let ride = s.write(kept, |w| w.create("ride", [("name", "Hills".into())])).unwrap().0;
+    let pts = teisync_foundation::Points::new(2, vec![1, 2]).unwrap();
+    s.write(kept, |w| w.append_series("track", ride, &pts)).unwrap();
+    // A field named `space` doesn't confuse which space a record is in.
+    let (place, _) = s.write(kept, |w| w.create("place", [("space", "home".into())])).unwrap();
+    let device = s.device_id();
+    let on_disk = || {
+        let mut raw = std::fs::read(&path).unwrap();
+        raw.extend(std::fs::read(dir.join("app.db-wal")).unwrap_or_default());
+        raw
+    };
+    let holds = |raw: &[u8], what: &[u8]| raw.windows(what.len()).any(|w| w == what);
+    assert!(holds(&on_disk(), b"account-only-words"), "the check below can see the file's text");
+
+    s.wipe_keeping_local().unwrap();
+    // This store goes on in memory, empty: a late call writes nothing to the file.
+    assert_eq!(s.local_spaces().unwrap(), vec![]);
+    assert!(s.get(kept, "note", draft).unwrap().is_none());
+    assert_ne!(s.device_id(), device);
+    drop(s);
+    for suffix in ["-wal", "-journal"] {
+        let f = dir.join(format!("app.db{suffix}"));
+        assert!(!f.exists() || std::fs::metadata(&f).unwrap().len() == 0, "app.db{suffix} holds nothing");
+    }
+    let raw = on_disk();
+    for gone in [&b"account-only-words"[..], b"account-capture", b"sealed key material"] {
+        assert!(!holds(&raw, gone), "the file no longer holds {gone:?}");
+    }
+
+    // Opened again, the file holds the local spaces and nothing of the account, under a new device id.
+    let s = open();
+    assert_ne!(s.device_id(), device, "a new device id");
+    assert_eq!(s.local_spaces().unwrap().iter().map(|l| l.space).collect::<Vec<_>>(), vec![kept]);
+    let row = s.get(kept, "note", draft).unwrap().unwrap();
+    assert_eq!((row.get("body"), row.get("cursor")), (Value::from("draft"), Value::I64(7)));
+    let copy = s.get(kept, "note", mine).unwrap().unwrap();
+    assert_eq!((copy.get("body"), copy.get("cursor")), (Value::from("copied"), Value::I64(3)), "the copy");
+    assert_eq!(s.kv_get(kept, "prefs", b"units").unwrap(), Some(Value::from("km")));
+    let track = s.read_series(kept, "track", ride, teisync_store::SeriesRange::default()).unwrap();
+    assert_eq!(track.parts.len(), 1);
+    assert_eq!(s.get(kept, "place", place).unwrap().unwrap().get("space"), Value::from("home"));
+    assert!(s.get(account, "note", mine).unwrap().is_none());
+    assert!(s.get(account, "note", other).unwrap().is_none());
+    assert_eq!(s.kv_get(account, "prefs", b"units").unwrap(), None);
+    assert_eq!(s.pending_count().unwrap(), 0);
+    assert_eq!(s.pending_spaces().unwrap(), vec![]);
+    assert_eq!(s.keyring_secret("device").unwrap(), None);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

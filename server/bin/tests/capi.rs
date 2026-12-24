@@ -627,7 +627,7 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
         }
     });
     let asked = asked.unwrap();
-    assert!(asked.payload.starts_with("teisync-link:1:") && asked.expires_ms > 0);
+    assert!(asked.payload.starts_with("teisync-link:2:") && asked.expires_ms > 0);
     let listed = c1.ok::<pb::LinkRequestsReply>(Method::LinkRequests, &pb::LinkRequestsRequest {}).links;
     assert_eq!(listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec![asked.id.as_str()]);
     let shown = new.begin(Method::LinkCode, &pb::LinkCodeRequest { id: asked.id.clone() });
@@ -663,6 +663,26 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
     let revoked: Vec<_> = devices.iter().filter(|d| d.revoked_ms.is_some()).map(|d| d.device.clone()).collect();
     assert_eq!(revoked, vec![c2.1.clone()]);
     assert!(devices.iter().all(|d| d.created_ms > 0));
+
+    // The removed device hears it at once and stops, keeping its data until the app wipes it (design §8b, #182).
+    let status = c2.stream(Method::Status, 1_000);
+    loop {
+        let (s, item) = status.recv_timeout(Duration::from_secs(10)).expect("the device hears it was removed");
+        assert_eq!(s, TsyncStatus::Item);
+        if pb::StatusItem::decode(item.as_slice()).unwrap().status() == pb::SyncStatus::Revoked {
+            break;
+        }
+    }
+    let path = server.dir.join("carol-2.db");
+    assert!(path.exists(), "nothing is erased on the server's word");
+    // The app wipes it through the C ABI: the database files go, and the engine is spent.
+    let _: pb::WipeReply = c2.ok(Method::Wipe, &pb::WipeRequest::default());
+    assert!(!path.exists(), "the database file is gone");
+    let after = c2.call::<pb::DevicesReply>(Method::Devices, &pb::DevicesRequest {});
+    assert_eq!(after.unwrap_err().code(), ErrorCode::Invalid, "a wiped engine takes no more calls");
+    // The device that removed it goes on.
+    let listed = c1.ok::<pb::DevicesReply>(Method::Devices, &pb::DevicesRequest {}).devices;
+    assert!(listed.iter().any(|d| d.device == c2.1 && d.revoked_ms.is_some()));
 }
 
 #[test]

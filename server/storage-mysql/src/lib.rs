@@ -82,7 +82,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_account_feed.sql"),
     include_str!("migrations/0039_restore_marks.sql"),
     include_str!("migrations/0040_mutation_switches.sql"),
-    include_str!("migrations/0041_record_redirects.sql"),
+    include_str!("migrations/0043_link_pq_keys.sql"),
+    include_str!("migrations/0044_record_redirects.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -2609,9 +2610,18 @@ impl SyncStore for MyStore {
                 return Ok(false);
             }
             tx.exec_drop(
-                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (tb, ab, b(&link.id), b(&link.public), b(&link.commitment), int(link.created_ms), int(link.expires_ms)),
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms, pq)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tb,
+                    ab,
+                    b(&link.id),
+                    b(&link.public),
+                    b(&link.commitment),
+                    int(link.created_ms),
+                    int(link.expires_ms),
+                    link.pq.as_deref().map(b),
+                ),
             )
             .await
             .my()?;
@@ -2729,8 +2739,8 @@ impl SyncStore for MyStore {
             let l = &ask.link;
             tx.exec_drop(
                 "INSERT IGNORE INTO contact_asks
-                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms, pq)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tb,
                     b(&l.id),
@@ -2740,6 +2750,7 @@ impl SyncStore for MyStore {
                     b(&l.commitment),
                     int(l.created_ms),
                     int(l.expires_ms),
+                    l.pq.as_deref().map(b),
                 ),
             )
             .await
