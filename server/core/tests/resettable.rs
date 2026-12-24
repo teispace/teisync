@@ -87,8 +87,8 @@ async fn the_server_folds_resets_and_refuses_them_elsewhere() {
         other => panic!("{other:?}"),
     }
 
-    // A reset goes at most one generation past the field's, from a device or the backend, so no write puts the
-    // field out of reach of later resets.
+    // A reset goes at most MAX_GENERATION_SKIP past the field's (as its earlier ops leave it), from a device or the
+    // backend, so no write puts the field out of reach of later resets.
     let far = |generation| Op::Reset { coll: PLAYER, rec: player, tag: BEST, generation, value: Value::I64(1) };
     match server.write_as_server(tenant, space, vec![far(u64::MAX - 1)]).await {
         Err(CoreError::Refused(ErrorKind::Invalid, why)) => assert!(why.starts_with("generation_skip"), "{why}"),
@@ -98,7 +98,7 @@ async fn the_server_folds_resets_and_refuses_them_elsewhere() {
         dev.write(space, |w| w.set("player", player, "top", 1)).unwrap();
         dev.pending(space, 1).unwrap().remove(0)
     });
-    cs.ops = vec![far(3), far(2)];
+    cs.ops = vec![far(2), far(3 + teisync_server_core::MAX_GENERATION_SKIP)];
     let pushed = server.push(&session, space, vec![Envelope::Plain(cs)]).await.unwrap();
     let got = outcomes(&pushed);
     assert!(
@@ -115,6 +115,13 @@ async fn the_server_folds_resets_and_refuses_them_elsewhere() {
     let page = server.read_records(tenant, space, Reader::Backend, query).await.unwrap();
     let state = page.records[0].record.fields.get(&BEST).cloned();
     assert!(matches!(state, Some(FieldState::Ranked { value: Value::I64(1), generation: 2, .. })), "{state:?}");
+    // A set after a reset the backend names a generation for goes at that generation.
+    let named = Op::Reset { coll: PLAYER, rec: player, tag: BEST, generation: 3, value: Value::I64(0) };
+    let after = Op::Set { coll: PLAYER, rec: player, tag: BEST, value: Value::I64(40) };
+    server.write_as_server(tenant, space, vec![named, after]).await.unwrap();
+    let page = server.read_records(tenant, space, Reader::Backend, query).await.unwrap();
+    let state3 = page.records[0].record.fields.get(&BEST).cloned();
+    assert!(matches!(state3, Some(FieldState::Ranked { value: Value::I64(40), generation: 3, .. })), "{state3:?}");
 
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();

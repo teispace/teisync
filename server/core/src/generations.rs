@@ -1,7 +1,8 @@
 //! Resettable `max` and `min` (design §4.2) in readable and server spaces. A reset writes one generation past the
-//! one its writer showed, so the server refuses a `Reset` that goes further than one past the field's generation
-//! (`invalid`, `generation_skip`): otherwise one write at a huge generation would put the field out of reach of every
-//! later reset. It also fills in the generation of the backend's writes, which can't read it: a `set` of a
+//! one its writer showed, so the server refuses a `Reset` more than [`MAX_GENERATION_SKIP`] past the field's
+//! generation (`invalid`, `generation_skip`): otherwise one write near `u64::MAX` would put the field out of reach of
+//! every later reset. The margin lets a device's offline resets through after one of them was refused (each counted
+//! from the one before). It also fills in the generation of the backend's writes, which can't read it: a `set` of a
 //! resettable field writes at the field's generation, and a `reset` at [`RESET_NEXT`] one past it. Private spaces
 //! aren't read by the server; there members are trusted with the generations they write.
 
@@ -18,6 +19,10 @@ use crate::materialise::load;
 /// The generation a backend's `Reset` names to go one past the field's (a reset that starts it over). No real
 /// generation gets there: the server refuses one more than one past the field's.
 pub const RESET_NEXT: u64 = u64::MAX;
+
+/// How far past a field's generation a reset may go: a device's resets of one field made offline, counted on from
+/// one the server may have refused.
+pub const MAX_GENERATION_SKIP: u64 = 1 << 16;
 
 /// A resettable field of a record.
 type Key = (RecordKey, FieldTag);
@@ -75,13 +80,13 @@ impl Generations {
             let Op::Reset { coll, rec, tag, generation, .. } = op else { continue };
             let key = (RecordKey { coll: *coll, rec: *rec }, *tag);
             let Some(&at) = now.get(&key).or_else(|| self.0.get(&key)) else { continue };
-            if *generation > at.saturating_add(1) {
+            if *generation > at.saturating_add(MAX_GENERATION_SKIP) {
                 let c = schema.by_id(*coll);
                 let name = c.and_then(|c| c.field_by_tag(*tag)).map_or_else(|| tag.0.to_string(), |f| f.name.clone());
                 return Err(format!(
                     "generation_skip: {}.{name} is at generation {at}; a reset writes at most {}",
                     c.map_or("?", |c| c.name.as_str()),
-                    at.saturating_add(1)
+                    at.saturating_add(MAX_GENERATION_SKIP)
                 ));
             }
             now.insert(key, at.max(*generation));
@@ -110,6 +115,13 @@ pub(crate) async fn fill<W: SpaceWrite + Send>(w: &mut W, schema: &Schema, ops: 
             let (coll, rec, tag, value, next) = match op {
                 Op::Set { coll, rec, tag, value } => (coll, rec, tag, value, false),
                 Op::Reset { coll, rec, tag, generation: RESET_NEXT, value } => (coll, rec, tag, value, true),
+                // A reset at a generation the backend names: the ops after it see it.
+                op @ Op::Reset { coll, rec, tag, generation, .. } => {
+                    if let Some(g) = at.get_mut(&(RecordKey { coll, rec }, tag)) {
+                        *g = (*g).max(generation);
+                    }
+                    return op;
+                }
                 op => return op,
             };
             let Some(g) = at.get_mut(&(RecordKey { coll, rec }, tag)) else {
