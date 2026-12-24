@@ -420,9 +420,9 @@ struct Device {
     committed: BTreeSet<ChangeId>,
     /// Changes the server told this device it holds.
     acked: BTreeSet<ChangeId>,
-    /// Changes this device made before the last restore that it hasn't seen the restored server hold yet: what it
-    /// kept to push again, and what waits in its outbox, which the old server may have taken (and other devices read)
-    /// without its answer reaching the device.
+    /// Changes this device pushes again after the last restore that it hasn't seen the restored server hold yet: what
+    /// it kept to push again, and what waits in its outbox, which the old server may have taken (and other devices
+    /// read) without its answer reaching the device.
     owed: BTreeSet<ChangeId>,
     /// The device id (kept across restarts by the database).
     id: teisync_foundation::DeviceId,
@@ -1720,9 +1720,8 @@ impl Sim {
         };
         self.db = db;
         self.resyncing = (0..self.devs.len()).filter(|i| Some(*i) != self.revocation.device).collect();
-        for &i in &self.resyncing {
-            let d = &mut self.devs[i];
-            d.owed = d.committed.clone();
+        for i in self.resyncing.clone() {
+            self.devs[i].owed = self.will_push_again(i)?;
         }
         self.log(format!("server restored from its backup ({how})"));
         Ok(())
@@ -1760,6 +1759,30 @@ impl Sim {
             self.resyncing.remove(&i);
         }
         Ok(())
+    }
+
+    /// What device `i` pushes once it sees a restore's new epoch: its outbox, and the accepted changes it kept for
+    /// [`teisync_store::ACKED_RETAIN_MS`] (`_ts_acked`, within its byte budget) or still has queued from a restore
+    /// before. One accepted longer ago is past what a restore takes back (design §6.5), so nothing waits on it.
+    fn will_push_again(&self, i: usize) -> R<BTreeSet<ChangeId>> {
+        let d = &self.devs[i];
+        let since = d.store_now(&self.clock).saturating_sub(teisync_store::ACKED_RETAIN_MS);
+        let since = Value::I64(i64::try_from(since).unwrap_or(i64::MAX));
+        let mut out = BTreeSet::new();
+        for (sql, args) in [
+            ("SELECT change_id FROM _ts_outbox", vec![]),
+            ("SELECT change_id FROM _ts_acked WHERE acked_ms >= ?1", vec![since]),
+            ("SELECT change_id FROM _ts_repush", vec![]),
+        ] {
+            for row in d.store.query(sql, &args).map_err(err("kept changes"))? {
+                if let Some(Value::Bytes(b)) = row.first() {
+                    out.extend(ChangeId::from_slice(b));
+                }
+            }
+        }
+        // As the history knows its changes.
+        out.retain(|c| d.committed.contains(c));
+        Ok(out)
     }
 
     /// Every change in the server's logs.
@@ -1897,7 +1920,10 @@ impl Sim {
             if d.conn.is_none() || d.engine.status() != teisync_client::SyncStatus::Live {
                 return Ok(false);
             }
-            if !d.ring.unannounced().is_empty() || d.ring.settling() {
+            // A certificate this device posted may still be on its way to it: `unannounced` doesn't ask for it again
+            // meanwhile, so the hold counts here.
+            if !d.ring.unannounced().is_empty() || d.ring.settling() || self.private.is_some_and(|p| d.ring.holding(p))
+            {
                 return Ok(false);
             }
             for s in self.spaces_of(i) {
