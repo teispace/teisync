@@ -276,6 +276,29 @@ listen = "0.0.0.0:9464"
 # max_changes_per_space = 10000   # per space and pass (and records expired per collection), so no pass holds a
 #                                 # long transaction
 
+# [intents]
+# Server mutations without app code (design §6.4). An async intent is accepted as queued: the server answers the
+# device at once and writes an intent.queued event (the call's name, version and args, and its change id as intent)
+# to the event feeds that take it; the app's backend does the work and finishes it with
+# POST /v1/admin/spaces/{space}/intents/{intent}. A kill switch turns a mutation off: devices' calls are refused for
+# now (retryable, the device tries again later) or for good, with the message. The admin API adds switches at
+# /v1/admin/mutations; every node reads them again every reload_ms.
+# reload_ms = 2000
+#
+# [[intents.queued]]
+# name = "order.place"
+# version = 1
+# creates = ["order"]             # in server spaces, the call's own ops may create new records of these collections
+# fields = ["order.item"]        # and set only these fields (empty: any); the values are the caller's claims, so
+#                                 # never list a status or a price the backend trusts
+#
+# [[intents.off]]
+# name = "sms.send"
+# version = 1                     # leave out for every version
+# tenant = "0193a1b2-0000-7000-8000-000000000001"   # leave out for every tenant
+# retryable = true                # refused for now; false: for good
+# message = "Texts are paused for maintenance"
+
 [admin]
 # Bearer token for /v1/admin (spaces, members, export, delete, Trash, account erasure, audit log); at least 32
 # characters.
