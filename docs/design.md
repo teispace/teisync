@@ -1665,7 +1665,9 @@ client C (`/v1/recovery/asks`, each with its own bearer token):
    `transcript ‖ owner AIK`, signed by C's AIK over the transcript under `recovery-share-answer-v2` (format 2). The
    server takes it only when that signature is the contact's pinned identity's and the wrap is hybrid. An ask from
    a device without an ML-KEM key gets a format-1 answer (HPKE, signed under `recovery-share-answer`), as a link
-   does; N refuses a classic answer.
+   does; N refuses a classic answer. As with a trusted device, a contact whose client predates #129 can't answer
+   a new device's ask (it reports a commitment mismatch): the owner asks the contact to update first, or asks
+   another contact.
 6. N opens each answer, checks it came from the contact it asked, and with `t` shares rebuilds the ARK. It keeps the
    ARK only if the AIK it derives is the set's owner.
 
