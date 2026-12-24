@@ -172,6 +172,9 @@ impl TryFrom<Op> for OpMsg {
             Op::DeleteSeries { coll, parent } => {
                 P::DeleteSeries(op_msg::DeleteSeries { coll: coll.0, parent: r(parent) })
             }
+            Op::Reset { coll, rec, tag, generation, value } => {
+                P::Reset(op_msg::Reset { coll: coll.0, rec: r(rec), tag: tag.0, generation, value: Some(value.into()) })
+            }
             Op::Redirect { coll, rec, to } => P::Redirect(op_msg::Redirect { coll: coll.0, rec: r(rec), to: r(to) }),
             // Passed on as it came; bytes that don't read back as an unknown op would change what it is.
             Op::Unknown { bytes } => {
@@ -280,6 +283,13 @@ impl TryFrom<OpMsg> for Op {
             P::DeleteSeries(o) => {
                 Self::DeleteSeries { coll: c(o.coll), parent: record_id("DeleteSeries.parent", &o.parent)? }
             }
+            P::Reset(o) => Self::Reset {
+                coll: c(o.coll),
+                rec: record_id("Reset.rec", &o.rec)?,
+                tag: t(o.tag),
+                generation: o.generation,
+                value: value("Reset.value", o.value)?,
+            },
             P::Redirect(o) => Self::Redirect {
                 coll: c(o.coll),
                 rec: record_id("Redirect.rec", &o.rec)?,
@@ -433,6 +443,9 @@ impl From<FieldState> for FieldStateMsg {
                     .collect(),
             }),
             FieldState::Unknown(bytes) => return Self { state: None, unknown: bytes },
+            FieldState::Ranked { value, stamp, generation } => {
+                State::Ranked(fs::Ranked { value: Some(value.into()), stamp: Some(stamp.into()), generation })
+            }
             FieldState::Map(entries) => State::Map(fs::Map {
                 entries: entries
                     .into_iter()
@@ -505,6 +518,11 @@ impl TryFrom<FieldStateMsg> for FieldState {
                     })
                     .collect::<Result<_, ProtoError>>()?,
             ),
+            State::Ranked(r) => Self::Ranked {
+                value: value("Ranked.value", r.value)?,
+                stamp: stamp("Ranked.stamp", r.stamp)?,
+                generation: r.generation,
+            },
         })
     }
 }

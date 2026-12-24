@@ -27,6 +27,8 @@ pub(crate) enum Writes {
     Register,
     /// A review field: `set` and `resolve`.
     Review,
+    /// A resettable `max` or `min` (`resettable = true`): `set`, and `reset` to start over.
+    Resettable,
     /// A counter: `add` a delta.
     Counter,
     /// A set: `add` and `remove` an element.
@@ -192,8 +194,11 @@ pub(crate) fn type_doc(t: &FieldType) -> String {
     }
 }
 
-fn writes(kind: MergeKind) -> Writes {
-    match kind {
+fn writes(f: &teisync_schema::Field) -> Writes {
+    if f.resettable {
+        return Writes::Resettable;
+    }
+    match f.merge {
         MergeKind::Counter => Writes::Counter,
         MergeKind::Set => Writes::Set,
         MergeKind::Map => Writes::Map { del: true },
@@ -248,9 +253,9 @@ pub(crate) fn records(schema: &Schema, reserved: &[&str]) -> Result<Vec<Record>,
                 name: f.name.clone(),
                 prop,
                 upper: upper_camel(&f.name),
-                doc: format!("{}, merged {merge}", type_doc(&f.ty)),
+                doc: format!("{}, merged {merge}{}", type_doc(&f.ty), if f.resettable { ", resettable" } else { "" }),
                 ty: f.ty.clone(),
-                writes: writes(f.merge),
+                writes: writes(f),
                 aliases,
                 deprecated: f.deprecated.clone(),
             });

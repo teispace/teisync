@@ -119,7 +119,7 @@ apply changes in, which is what lets a server that can't read the data still ord
 | Kind | Op | Rule |
 |---|---|---|
 | `lww` (default) | `set(v)` | Highest stamp `(hlc, device_id)` wins |
-| `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp |
+| `max` / `min` | `set(v)` | Keep the larger or smaller value (high scores, last seen). A total order: numbers exactly (integers and floats together), a null never wins, mixed kinds by kind, equal values to the newer stamp. `resettable = true` adds `reset(v)`: see below |
 | `counter` | `add(delta)` | Sum of deltas, each change counted once (by change id) as the sum of everything it gave the field (a create's value, adds). The latest 64 changes keep their own delta, older ones fold into a total |
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
@@ -154,6 +154,19 @@ strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving r
 one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
 are unchanged.
 
+**Resettable `max` and `min`** (`resettable = true` on a `max` or `min` field, #158) add an op and a field state.
+Every write is a `Reset` op carrying a generation and a value, and once one has written the field its state is
+ranked: the value, its stamp and its generation, ordered by (generation, value, stamp), values compared as `max`
+(`min`) compares them. A `set` writes at the generation the device shows and `reset(v)` at one more, so a reset beats
+every value written before it, larger or not (a season's best starting over), and a set that hadn't seen it loses.
+A plain `Set` or a create's value ranks at generation 0, as does the register the field held before its first reset,
+so the order writes arrive in doesn't matter. A device writes such a field only on a record it holds (it writes at
+the generation it can see). In readable and server spaces the server refuses a reset more than 65,536 generations
+past the field's (`invalid`, `generation_skip`), so no write puts the field out of reach of later resets, and it fills in
+the generation of the backend's writes (a `set` at the field's, a `reset` one past it). Devices and servers released
+before this skip or refuse the op (§4.3), and the flag isn't turned on or off for an existing field. Existing kinds
+and their bytes are unchanged.
+
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`
 instead. Restore is an explicit op with a newer stamp. Tombstones live at least as long as the history window (§6.5),
@@ -183,6 +196,7 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
    | SetRemove{rec, tag, e, observed} | Put{rec, tag, k, v} | Del{rec, tag, k} | Append{coll, chunk}
    | Text{rec, tag, update} | Delete{rec} | Restore{rec} | Move{rec, to_space}
    | KvPut{coll, key, v, expires_at} | KvDel{coll, key} | DeleteSeries{coll, parent}
+   | Reset{rec, tag, generation, v}                          // resettable max/min (§4.2): proto field 17
    | Redirect{coll, rec, to}   // a duplicate points to the record that stands for it (below): proto field 18
 Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}   // series: proto fields 4–6
 ```
@@ -310,6 +324,7 @@ pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the 
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 lat      = { tag = 12, type = "f64", merge_group = "place" }  # fields that change together merge as one write (§4.2)
 lon      = { tag = 13, type = "f64", merge_group = "place" }
+best     = { tag = 14, type = "i64", merge = "max", resettable = true }  # reset(v) starts it over (§4.2)
 [collections.note.indexes]
 by_notebook = ["notebook", "created"]
 # fts = ["title", "tags"] at the collection's top level: text fields devices index for full-text search (§14.2 B6)
@@ -861,6 +876,40 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   double-count, because writes are idempotent by `change_id`.
 - **The app's backend** writes through teisync's server API as a "server device" with its own key, and receives
   intents through webhooks or an outbox feed. It can be written in any language (§11.3).
+- **Three tiers of server mutations** (G11, #167). A call is a named mutation on a change (`order.place@1`, §4.3);
+  the server decides by its name and version:
+  - **Generic schema ops:** a call without a handler in a readable space keeps the device's ops, checked like any
+    member's write.
+  - **Handlers** re-run the call at once (`teisync_server_core::IntentMap::on`, in process): the server logs the
+    handler's ops under the call's change id and answers `rewritten{seq, ops}`. Shared WASM handlers, the same code
+    on devices, are not built (#167).
+  - **Async intents** (`IntentMap::queue`; the binary's `[[intents.queued]]`) need the backend's I/O (a payment,
+    stock, an SMS). The server accepts the call at once (`accepted{seq}`: the device's guess, such as the order in
+    state `queued`, stays) and writes an `intent.queued` event (§8.5) with `intent` (the call's change id, which the
+    device holds as its write's id), `name`, `version` and `args` (as JSON; `args_omitted` past the events' values
+    limit; `args_withheld` when the call's ops touch what events never carry in clear: a private, restricted or
+    encrypted collection, a c3 or c4 field; never in private spaces, whose calls the server can't read). In a server
+    space a queued call may only create new records of the collections its intent names (`creates`), setting only
+    the fields it lists (`fields`, `collection.field`; none listed: any). Nothing else is taken from the device
+    there, and anyone not banned may call (§7.3), so the device's values are claims: the backend never trusts a
+    listed field, and a status or price is the backend's to write. The backend does the work
+    and finishes the intent, `POST /v1/admin/spaces/{space}/intents/{intent}` `{"tenant", "ops", "failed"?}`
+    (`Server::finish_intent`): its ops are written as the server device with an `intent.done` event, or
+    `intent.failed` with `reason`, and reach devices like any change. The finish is logged under a change id derived
+    from the intent's (`SHA-256("teisync/v1/intent-finish" ‖ intent)`, first 16 bytes as a UUIDv8), so a retried
+    finish writes nothing and answers the first one's seq (`again: true`) while the space's dedupe record of it is
+    kept. Only a call to a queued mutation can be finished (else `not_found`), so a mutation stays queued while its
+    calls wait (a kill switch stops new ones). The wire is unchanged: there is no `queued` push outcome (see #167
+    for that option).
+- **A kill switch per mutation** (#167): the operator turns a mutation off for a tenant or every tenant, a version
+  or every version, in the configuration (`[[intents.off]]`) or through the admin API (`PUT`/`DELETE
+  /v1/admin/mutations/{name}`, `GET /v1/admin/mutations`; stored in `mutation_switches` on every backend; each node
+  reads them again every `intents.reload_ms`, 2 s by default). The most specific switch wins (this tenant before
+  every tenant, this version before every version). A call to a mutation that is off is refused before any handler
+  runs: **for now** (`retryable`: `retry`, message `mutation_paused: <name>@<version>: <message>`; the device keeps it
+  and pushes again after its growing pause, holding the space's later changes) or **for good** (`unsupported`,
+  `mutation_disabled: …`, into the device's "Couldn't sync" list, where the app shows the message). Private
+  spaces' calls are sealed, so no switch applies there.
 
 ### 6.5 Bootstrap, checkpoints, compaction
 
@@ -2196,7 +2245,8 @@ from **events**, so it can notify, index, moderate, count and audit.
   (`cause`: `admin`, `member` (an admin of a private space, on its signed word) or `account.erased` (the only
   account in it was erased); `by` for the last two), `device.registered`, `device.revoked` (the
   device's `account` and `device`; `source: "admin"` when the app's backend removed it),
-  `account.erased` (`account`, `subject`; §8.1), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only), `notify.sent` and `notify.failed` (§14.2 B6: per recipient and platform once its pushes are final; `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, and for a failure `reason`: `gone`, `refused`, `gave_up`, `no_sender`, or `no_targets` with no platform; `source` `device`, `admin`, or `server` for a scheduled one firing; never the payload, the disclosed fields or a token). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
+  `account.erased` (`account`, `subject`; §8.1), `intent.queued`, `intent.done` and `intent.failed` (§6.4: `intent`,
+  `name`, `version`; `args` when queued, `reason` when failed), `file.added`, `file.released`, `file.removed` (§9; `blob` and `size` only), `notify.sent` and `notify.failed` (§14.2 B6: per recipient and platform once its pushes are final; `notice`, `recipient`, `platform`, `class`, `targets`, `tries`, and for a failure `reason`: `gone`, `refused`, `gave_up`, `no_sender`, or `no_targets` with no platform; `source` `device`, `admin`, or `server` for a scheduled one firing; never the payload, the disclosed fields or a token). Field values (`fields`: the record as of the commit) are included only in readable and server spaces, only for
   collections the feed lists in `values`, never for a collection marked `privacy = "private"`, and not over the size
   limit (`fields_omitted` says so). Fields of class `c3` or `c4` and fields the server encrypts are left out and named
   in `fields_withheld`, since the outbox keeps events in clear (§5.1). **Private spaces emit metadata only** (`change.accepted`: who, where, which
@@ -2946,11 +2996,12 @@ Frozen items are settled now. Additive ones land in the phase shown.
   - Server spaces are ordered **per bucket**, not by one lock (G8). Social uses one profile space per author, and comments are bucketed per post.
   - A per-account feed, so the handshake doesn't carry hundreds of cursors (G22; built, §6.3).
   - The outbox feed, with webhooks as one consumer.
-  - Three tiers of server mutations (G11):
-    - generic schema ops;
-    - shared Rust compiled to WASM (wasmtime) and run on both sides;
-    - async intents that answer `queued` and are finished by the app's backend.
-  - A kill switch per mutation.
+  - Three tiers of server mutations (G11; §6.4):
+    - generic schema ops (built);
+    - shared Rust compiled to WASM (wasmtime) and run on both sides (not built; scoped on #167);
+    - async intents that answer `queued` and are finished by the app's backend (built, #167: accepted at once with
+      an `intent.queued` event, finished through the admin API).
+  - A kill switch per mutation (built, #167).
   - Visibility classes split into buckets for per-reader visibility (G7, §6.3.2); narrowing rides on bucket
     removals and `StreamStatus`, so no `Evict` frame was needed.
 - **B4 (E2EE):**

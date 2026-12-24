@@ -152,14 +152,14 @@ mod tests {
     #[test]
     fn unknown_fields_are_kept_and_written_back() {
         let mut wire = Vec::new();
-        encode_key(99, WireType::LengthDelimited, &mut wire);
+        encode_key(97, WireType::LengthDelimited, &mut wire);
         encode_varint(3, &mut wire);
         wire.extend_from_slice(&[0x08, 0x96, 0x01]);
-        encode_key(100, WireType::Varint, &mut wire);
+        encode_key(98, WireType::Varint, &mut wire);
         encode_varint(300, &mut wire);
-        encode_key(101, WireType::SixtyFourBit, &mut wire);
+        encode_key(99, WireType::SixtyFourBit, &mut wire);
         wire.put_u64_le(7);
-        encode_key(102, WireType::ThirtyTwoBit, &mut wire);
+        encode_key(100, WireType::ThirtyTwoBit, &mut wire);
         wire.put_u32_le(9);
         let m = OpMsg::decode(wire.as_slice()).unwrap();
         assert_eq!((m.op.is_none(), m.unknown.as_slice()), (true, wire.as_slice()));
@@ -181,16 +181,16 @@ mod tests {
     #[test]
     fn groups_and_truncated_fields_are_refused() {
         let mut group = Vec::new();
-        encode_key(99, WireType::StartGroup, &mut group);
-        encode_key(99, WireType::EndGroup, &mut group);
+        encode_key(97, WireType::StartGroup, &mut group);
+        encode_key(97, WireType::EndGroup, &mut group);
         assert!(OpMsg::decode(group.as_slice()).is_err());
         let mut short = Vec::new();
-        encode_key(99, WireType::LengthDelimited, &mut short);
+        encode_key(97, WireType::LengthDelimited, &mut short);
         encode_varint(5, &mut short);
         short.push(1);
         assert!(OpMsg::decode(short.as_slice()).is_err());
         let mut fixed = Vec::new();
-        encode_key(99, WireType::SixtyFourBit, &mut fixed);
+        encode_key(97, WireType::SixtyFourBit, &mut fixed);
         fixed.push(1);
         assert!(FieldStateMsg::decode(fixed.as_slice()).is_err());
     }

@@ -29,6 +29,7 @@ mod export;
 mod feed;
 pub mod fields;
 mod franking;
+mod generations;
 mod group;
 mod heard;
 mod intents;
@@ -44,6 +45,7 @@ mod policy;
 mod provider;
 mod read;
 mod record_limits;
+use generations::Generations;
 use policy::Policies;
 use record_limits::RecordLimits;
 use strict_refs::StrictRefs;
@@ -54,6 +56,7 @@ mod series;
 mod shares;
 mod snapshot;
 mod strict_refs;
+mod switches;
 mod trash;
 use trash::TrashGate;
 
@@ -72,8 +75,9 @@ pub use export::{ExportCounts, ExportLines};
 pub use feed::{FEED_MARGIN_MS, FEED_MAX_AGE_MS};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
+pub use generations::{MAX_GENERATION_SKIP, RESET_NEXT};
 pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
-pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
+pub use intents::{IntentCtx, IntentMap, IntentResult, Intents, Queued};
 pub use invites::{
     InviteClaimed, MAX_INVITE_PART_BYTES, MAX_INVITE_TTL_MS, MAX_OPEN_INVITES, MIN_INVITE_TTL_MS, NewInvite,
 };
@@ -102,6 +106,7 @@ pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
 pub use shares::{
     MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
 };
+pub use switches::{DISABLED as MUTATION_DISABLED, PAUSED as MUTATION_PAUSED, Switches};
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::sealed::SealedChange;
@@ -232,6 +237,41 @@ pub struct Pushed {
     pub group: usize,
 }
 
+/// An async intent the app's backend finished ([`Server::finish_intent`]).
+#[derive(Debug)]
+pub struct IntentFinished {
+    /// Where the finish is in the space's log.
+    pub seq: Seq,
+    /// It was finished before: nothing new was written.
+    pub again: bool,
+    /// What to publish to connected devices.
+    pub pushed: Box<Pushed>,
+}
+
+/// The async intent a server write finishes.
+struct Ending<'a> {
+    /// The finish's own change id ([`finish_id`]).
+    change: ChangeId,
+    /// The intent: the call's change id.
+    intent: ChangeId,
+    /// The call.
+    call: &'a teisync_merge::MutationCall,
+    /// Why it failed, when it did.
+    failure: Option<&'a str>,
+}
+
+/// The change id an intent's finish is logged under: derived from the intent's, so a second finish is a duplicate.
+fn finish_id(intent: ChangeId) -> ChangeId {
+    use sha2::Digest;
+    let d = sha2::Sha256::new().chain_update(b"teisync/v1/intent-finish").chain_update(intent.as_bytes()).finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&d[..16]);
+    // A UUIDv8 (custom), RFC 9562 variant.
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    ChangeId::from_bytes(id)
+}
+
 /// A limit the app's backend set (design §8.3) that held something back, for metrics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlanLimit {
@@ -248,6 +288,8 @@ pub struct Server<S> {
     clock: Arc<dyn Clock>,
     access: Arc<dyn Access>,
     intents: Arc<dyn Intents>,
+    /// Mutations the operator turned off (design §6.4).
+    switches: Arc<Switches>,
     config: Config,
     limiter: Arc<Limiter>,
     events: Arc<Events>,
@@ -333,6 +375,7 @@ impl<S: SyncStore> Server<S> {
             clock,
             access: Arc::new(MemberAccess),
             intents: Arc::new(IntentMap::new()),
+            switches: Arc::default(),
             config: Config::default(),
             events: Arc::new(Events::default()),
             field_keys: None,
@@ -373,6 +416,11 @@ impl<S: SyncStore> Server<S> {
     pub fn with_intents(mut self, intents: Arc<dyn Intents>) -> Self {
         self.intents = intents;
         self
+    }
+
+    /// The kill switches this node applies (design §6.4); set them as the configuration and storage change.
+    pub fn switches(&self) -> &Switches {
+        &self.switches
     }
 
     /// Replaces the access rules.
@@ -1328,7 +1376,31 @@ impl<S: SyncStore> Server<S> {
         let actor = Actor::device(session.account, session.device);
         let now = self.clock.now_ms();
         let space_ref = events::SpaceRef::from(info);
-        self.events.changes(self.schema.as_deref(), session.tenant, &space_ref, actor, &emitted, records, now)
+        let mut out =
+            self.events.changes(self.schema.as_deref(), session.tenant, &space_ref, actor, &emitted, records, now)?;
+        // Async intents (design §6.4): the backend learns of each accepted call, with its arguments.
+        for (entry, e) in emitted {
+            if let Envelope::Plain(cs) = e
+                && let Some(call) = &cs.mutation
+                && self.intents.queued(call).is_some()
+            {
+                let (tenant, id) = (session.tenant, cs.change_id);
+                // Arguments may repeat values events never carry in clear: then they stay out.
+                let call = if events::sensitive(self.schema.as_deref(), &cs.ops) { Err(call) } else { Ok(call) };
+                out.extend(self.events.intent(
+                    "intent.queued",
+                    tenant,
+                    &space_ref,
+                    actor,
+                    id,
+                    call,
+                    None,
+                    entry,
+                    now,
+                )?);
+            }
+        }
+        Ok(out)
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
@@ -1350,7 +1422,7 @@ impl<S: SyncStore> Server<S> {
         let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| ops.clone());
-            match self.write_once(tenant, space, (ops, at_ms), &fetched).await? {
+            match self.write_once(tenant, space, (ops, at_ms), &fetched, None).await? {
                 Pass::Done(pushed) => return Ok(*pushed),
                 Pass::Needs(scopes) => self.fetch_keys(tenant, scopes, &mut fetched).await?,
             }
@@ -1359,13 +1431,72 @@ impl<S: SyncStore> Server<S> {
         Err(CoreError::Refused(ErrorKind::Retry, "the keys for encrypted fields changed meanwhile; try again".into()))
     }
 
-    /// One pass over a server write, its space locked.
+    /// Finishes the async intent `intent` (design §6.4: the call's change id, as its `intent.queued` event names
+    /// it) in `space`: writes `ops` as the server device, with an `intent.done` event, or `intent.failed` with
+    /// `failure` (the reason the app may show). Publish the result like a device's push.
+    ///
+    /// Finishing is idempotent: the finish is logged under a change id derived from the intent's, so finishing again
+    /// writes nothing and answers the first finish's seq ([`IntentFinished::again`]). Refused `not_found` when the
+    /// space logs no call to a queued mutation under that id (or its log was compacted past it): keep a mutation
+    /// queued while its calls wait, and turn it off with a kill switch instead of removing it.
+    pub async fn finish_intent(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        intent: ChangeId,
+        mut ops: Vec<Op>,
+        failure: Option<String>,
+    ) -> Result<IntentFinished, CoreError> {
+        let not_found =
+            || CoreError::Refused(ErrorKind::NotFound, "no queued intent with this id in this space".into());
+        let known = self.store.known_changes(tenant, space, &[intent]).await?;
+        let Some(KnownOutcome::Accepted(at)) = known.into_iter().next().map(|k| k.outcome) else {
+            return Err(not_found());
+        };
+        let limit = Limit { rows: 1, bytes: u32::MAX };
+        let page = match self.store.changes_after(tenant, space, Seq(at.0.saturating_sub(1)), limit).await {
+            Err(teisync_storage::StoreError::Pruned { .. }) => return Err(not_found()),
+            page => page?,
+        };
+        let call = page
+            .changes
+            .into_iter()
+            .find(|c| c.seq == at && c.change_id == intent)
+            .and_then(|c| match decode_body(SpaceMode::Readable, &c.body) {
+                Some(Envelope::Plain(cs)) => cs.mutation,
+                _ => None,
+            })
+            .filter(|call| self.intents.queued(call).is_some())
+            .ok_or_else(not_found)?;
+        let ending = Ending { change: finish_id(intent), intent, call: &call, failure: failure.as_deref() };
+        let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
+        for _ in 0..KEY_ROUNDS {
+            let again = self.field_keys.is_some().then(|| ops.clone());
+            match self.write_once(tenant, space, (ops, None), &fetched, Some(&ending)).await? {
+                Pass::Done(pushed) => {
+                    let Incoming::PushResult { results, .. } = &pushed.reply else { return Err(CoreError::Encode) };
+                    return match results.first().map(|r| &r.1) {
+                        Some(PushOutcome::Accepted(seq)) => Ok(IntentFinished { seq: *seq, again: false, pushed }),
+                        Some(PushOutcome::Duplicate(seq)) => Ok(IntentFinished { seq: *seq, again: true, pushed }),
+                        _ => Err(CoreError::Encode),
+                    };
+                }
+                Pass::Needs(scopes) => self.fetch_keys(tenant, scopes, &mut fetched).await?,
+            }
+            ops = again.ok_or(CoreError::Encode)?;
+        }
+        Err(CoreError::Refused(ErrorKind::Retry, "the keys for encrypted fields changed meanwhile; try again".into()))
+    }
+
+    /// One pass over a server write, its space locked. `ending`: the async intent the write finishes.
+    #[allow(clippy::too_many_lines)] // one pass, in order: #411's reset generations and #414's switches meet here
     async fn write_once(
         &self,
         tenant: TenantId,
         space: SpaceId,
         (ops, at_ms): (Vec<Op>, Option<u64>),
         fetched: &fields::Fetched,
+        ending: Option<&Ending<'_>>,
     ) -> Result<Pass, CoreError> {
         let device = server_device(tenant);
         let mut w = self.store.begin_write(tenant, space).await?;
@@ -1373,11 +1504,27 @@ impl<S: SyncStore> Server<S> {
         if info.mode == SpaceMode::Private {
             return Err(CoreError::Refused(ErrorKind::Invalid, "the server can't write into a private space".into()));
         }
+        if let Some(end) = ending
+            && let Some(k) = w.known_changes(&[end.change]).await?.into_iter().next()
+        {
+            // Finished before: the first finish stands.
+            let KnownOutcome::Accepted(seq) = k.outcome else { return Err(CoreError::Encode) };
+            let reply = Incoming::PushResult { space, results: vec![(end.change, PushOutcome::Duplicate(seq))] };
+            let (accepted, buckets, limited) = (Vec::new(), Vec::new(), Vec::new());
+            let rules = self.syncs_by_rules(&info);
+            let pushed = Pushed { reply, space, accepted, head: info.seq, buckets, rules, limited, group: 1 };
+            return Ok(Pass::Done(Box::new(pushed)));
+        }
         let last = w.device_seqs(&[device]).await?.into_iter().next().map_or(DeviceSeq::default(), |(_, s)| s);
         let next = last.next();
         let now = at_ms.unwrap_or_else(|| self.clock.now_ms());
+        // The backend can't read a resettable field's generation: the server fills it in.
+        let ops = match &self.schema {
+            Some(schema) => generations::fill(&mut w, schema, ops).await?,
+            None => ops,
+        };
         let cs = ChangeSet {
-            change_id: ChangeId::new_random(),
+            change_id: ending.map_or_else(ChangeId::new_random, |end| end.change),
             space_id: space,
             device_id: device,
             device_seq: next,
@@ -1419,6 +1566,9 @@ impl<S: SyncStore> Server<S> {
             if let Some(refs) = StrictRefs::load(&mut w, schema, [cs]).await? {
                 refs.check(cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
             }
+            if let Some(g) = Generations::load(&mut w, schema, [cs]).await? {
+                g.check(schema, cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
+            }
             let streams = self.streams_for(&info);
             let folded = materialise::fold(&mut w, schema, &[cs], &streams).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
@@ -1442,6 +1592,13 @@ impl<S: SyncStore> Server<S> {
             &batch.records,
             self.clock.now_ms(),
         )?;
+        if let Some(end) = ending {
+            let kind = if end.failure.is_some() { "intent.failed" } else { "intent.done" };
+            let (space_ref, now) = (events::SpaceRef::from(&info), self.clock.now_ms());
+            let (actor, call) = (Actor::server(device), end.call);
+            let ev = self.events.intent(kind, tenant, &space_ref, actor, end.intent, Ok(call), end.failure, 0, now)?;
+            batch.outbox.extend(ev);
+        }
         let out = w.commit(batch).await?;
         let seq = out.seqs.first().copied().flatten().ok_or(CoreError::Encode)?;
         let reply = Incoming::PushResult { space, results: vec![(e.change_id(), PushOutcome::Accepted(seq))] };
@@ -1693,6 +1850,13 @@ impl<S: SyncStore> Server<S> {
                     // Sealed under a key a removed member holds (an offline device that hadn't heard of the
                     // removal, #188): refused for now, so the device seals it again under the new epoch's key.
                     Verdict::Later(ErrorKind::Conflict, why)
+                } else if let Envelope::Plain(cs) = e
+                    && let Some(call) = &cs.mutation
+                    && let Some((kind, why, for_now)) = self.switches.refusal(session.tenant, call)
+                {
+                    // Turned off by the operator (design §6.4): for now the call waits on the device, holding the
+                    // space's later changes; for good it goes to "Couldn't sync" with the operator's message.
+                    if for_now { Verdict::Later(kind, why) } else { Verdict::Refuse(kind, why) }
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
                         Ok(ops) => match e {
@@ -1751,7 +1915,8 @@ impl<S: SyncStore> Server<S> {
         let records = RecordLimits::load(w, schema, limits, account, accepted()).await?;
         let trash = TrashGate::load(w, schema, accepted()).await?;
         let refs = StrictRefs::load(w, schema, accepted()).await?;
-        Ok(Gates { records, trash, refs })
+        let generations = Generations::load(w, schema, accepted()).await?;
+        Ok(Gates { records, trash, refs, generations })
     }
 
     /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
@@ -1796,7 +1961,7 @@ impl<S: SyncStore> Server<S> {
                 *v = Verdict::Refuse(ErrorKind::NotFound, SERIES_DELETED.into());
             }
             if matches!(v, Verdict::Accept(_)) {
-                let mut admitted = None;
+                let (mut admitted, mut reset) = (None, None);
                 let body = encode_body(e)?;
                 let size = body.len() as u64;
                 // Read from what the device sent, in clear in readable and server spaces.
@@ -1823,6 +1988,11 @@ impl<S: SyncStore> Server<S> {
                     && let Err(why) = refs.check(cs).map(|a| admitted = Some(a))
                 {
                     *v = Verdict::Refuse(ErrorKind::Invalid, why);
+                } else if let (Some(g), Some(schema), Envelope::Plain(cs)) =
+                    (&gates.generations, self.schema.as_deref(), e)
+                    && let Err(why) = g.check(schema, cs).map(|a| reset = Some(a))
+                {
+                    *v = Verdict::Refuse(ErrorKind::Invalid, why);
                 } else if let (Some(limits), Envelope::Plain(cs)) = (gates.records.as_mut(), e)
                     && let Err((limit, why)) = limits.admit(cs)
                 {
@@ -1832,6 +2002,9 @@ impl<S: SyncStore> Server<S> {
                     // Strict refs' targets as this change leaves them, for the changes after it.
                     if let (Some(refs), Some(a)) = (gates.refs.as_mut(), admitted) {
                         refs.admit(a);
+                    }
+                    if let (Some(g), Some(a)) = (gates.generations.as_mut(), reset) {
+                        g.admit(a);
                     }
                     room.take(size);
                     batch.entries.push(BatchEntry::Accept(NewChange {
@@ -1905,7 +2078,11 @@ impl<S: SyncStore> Server<S> {
                     return Ok(Some(rewritten.ops));
                 }
                 None if info.mode == SpaceMode::Server => {
-                    return Err((ErrorKind::Invalid, format!("no handler for {}@{}", call.name, call.version)));
+                    let Some(q) = self.intents.queued(call) else {
+                        return Err((ErrorKind::Invalid, format!("no handler for {}@{}", call.name, call.version)));
+                    };
+                    self.access.can_call(info, member, call)?;
+                    return self.queued_creates(q, cs, existing).map(|()| None);
                 }
                 None => {}
             }
@@ -1955,6 +2132,39 @@ impl<S: SyncStore> Server<S> {
                 self.schema.as_ref().map_or(Ok(()), |schema| materialise::validate(schema, cs)).map(|()| None)
             }
         }
+    }
+
+    /// What a queued call may write into a server space (design §6.4): only new records of the collections its
+    /// intent names, the device's guess (an order in state `queued`); the app's backend writes the rest.
+    fn queued_creates(
+        &self,
+        q: &Queued,
+        cs: &ChangeSet,
+        existing: &HashSet<RecordKey>,
+    ) -> Result<(), (ErrorKind, String)> {
+        let schema = self.schema.as_deref();
+        for op in &cs.ops {
+            let Op::Create { coll, rec, fields } = op else {
+                return Err((ErrorKind::Forbidden, "a queued call may only create records here".into()));
+            };
+            let Some(c) = schema.and_then(|s| s.by_id(*coll)).filter(|c| q.creates.contains(&c.name)) else {
+                return Err((ErrorKind::Forbidden, "a queued call may not create records of this collection".into()));
+            };
+            let listed = |tag| {
+                c.field_by_tag(tag).is_some_and(|f| {
+                    q.fields
+                        .iter()
+                        .any(|n| n.split_once('.').is_some_and(|(cn, fname)| cn == c.name && fname == f.name))
+                })
+            };
+            if !q.fields.is_empty() && !fields.iter().all(|(tag, _)| listed(*tag)) {
+                return Err((ErrorKind::Forbidden, "a queued call may not set this field".into()));
+            }
+            if existing.contains(&RecordKey { coll: *coll, rec: *rec }) {
+                return Err((ErrorKind::Forbidden, "a queued call may only create new records".into()));
+            }
+        }
+        schema.map_or(Ok(()), |schema| materialise::validate(schema, cs))
     }
 
     /// The changes as the log keeps them, before sealing. Rewritten calls carry the handler's ops; a call that writes
@@ -2173,6 +2383,8 @@ struct Gates<'s> {
     trash: Option<TrashGate>,
     /// The records strict refs point at (design §4.2), when the changes write any.
     refs: Option<StrictRefs<'s>>,
+    /// The generations of the resettable fields the changes reset (design §4.2), when they reset any.
+    generations: Option<Generations>,
 }
 
 /// Why a chunk of a deleted series is refused.

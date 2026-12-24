@@ -46,6 +46,7 @@ private val schema = """
     meta = { tag = 4, type = "map<text>" }
     photo = { tag = 5, type = "blob" }
     avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"], variants = { thumb = { max = 64 } } }
+    best = { tag = 7, type = "i64", merge = "max", resettable = true }
     [collections.points]
     id = 4
     kind = "append"
@@ -422,6 +423,17 @@ class TeisyncClientTest {
             client.write(space, listOf(Ops.restore("card", id)))
             assertFalse(client.get(space, "card", id)!!.deleted)
             assertEquals(1, client.kvEntries(space, "prefs").size)
+
+            // A resettable max: a reset beats the larger value before it; sets after it merge as max again.
+            for ((op, want) in listOf(
+                Ops.set("card", id, "best", Values.int(90)) to 90L,
+                Ops.reset("card", id, "best", Values.int(5)) to 5L,
+                Ops.set("card", id, "best", Values.int(3)) to 5L,
+                Ops.set("card", id, "best", Values.int(7)) to 7L,
+            )) {
+                client.write(space, listOf(op))
+                assertEquals(want, client.get(space, "card", id)!!.fieldsMap["best"]?.i64Value)
+            }
         }
     }
 

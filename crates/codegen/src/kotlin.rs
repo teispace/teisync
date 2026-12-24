@@ -97,7 +97,7 @@ fn field_ops(f: &Field, upper: &str, attr: &str, out: &mut String) {
     };
     let elem = f.element();
     match f.writes {
-        Writes::Register | Writes::Review => {
+        Writes::Register | Writes::Review | Writes::Resettable => {
             let t = ty(&f.ty);
             op(format!("Writes `{name}` (null clears it)."), format!("set{upper}({id}, value: {t}?)"), optional("set"));
             if f.writes == Writes::Review {
@@ -105,6 +105,13 @@ fn field_ops(f: &Field, upper: &str, attr: &str, out: &mut String) {
                     format!("Picks the value of `{name}`, clearing the conflicts shown to the person."),
                     format!("resolve{upper}({id}, value: {t}?)"),
                     optional("resolve"),
+                );
+            }
+            if f.writes == Writes::Resettable {
+                op(
+                    format!("Resets `{name}` to [value]: it beats every value written before it, larger or not."),
+                    format!("reset{upper}({id}, value: {t}?)"),
+                    optional("reset"),
                 );
             }
         }

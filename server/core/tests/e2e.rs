@@ -1602,13 +1602,13 @@ async fn a_device_id_stays_with_its_account() {
     assert_eq!(w.server.read_authors(w.tenant, one, bob, None, 10).await.unwrap(), vec![]);
 }
 
-/// An op from a newer build (design §14.1 G2/G3): `OpMsg` field 17, which this build doesn't declare, holding a
+/// An op from a newer build (design §14.1 G2/G3): `OpMsg` field 99, which this build doesn't declare, holding a
 /// message of its own (a collection, a record and a value), as raw protobuf.
 fn future_op(rec: teisync_foundation::RecordId) -> Vec<u8> {
     let mut inner = vec![0x08, 0x01, 0x12, 0x10];
     inner.extend_from_slice(rec.as_bytes());
     inner.extend_from_slice(&[0x18, 0xac, 0x02]);
-    let mut op = vec![0x8a, 0x01, u8::try_from(inner.len()).unwrap()];
+    let mut op = vec![0x9a, 0x06, u8::try_from(inner.len()).unwrap()];
     op.extend(inner);
     op
 }
@@ -1790,8 +1790,8 @@ async fn an_unknown_field_state_passes_through_a_snapshot_page() {
     let (note, _) = w.devs[0].store.write(space, |x| x.create("note", [("body", "hi".into())])).unwrap();
     w.act(0, Event::LocalWrite(space)).await;
 
-    // FieldStateMsg field 6, which this build doesn't declare, on a field this schema doesn't have either.
-    let state = vec![0x32, 0x04, 0x08, 0x07, 0x10, 0x01];
+    // FieldStateMsg field 99, which this build doesn't declare, on a field this schema doesn't have either.
+    let state = vec![0x9a, 0x06, 0x04, 0x08, 0x07, 0x10, 0x01];
     let stored = |w: &World| {
         let (store, tenant) = (w.server.store().clone(), w.tenant);
         async move {

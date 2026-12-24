@@ -38,6 +38,9 @@ struct Want {
     registers: BTreeMap<FieldTag, (Stamp, Value)>,
     /// `max` and `min` over integers: the winning value.
     extremes: BTreeMap<FieldTag, i64>,
+    /// Resettable `max` and `min` over integers: the winning generation and value (a set writes at generation 0 or
+    /// the one its device showed, a reset at one more).
+    ranked: BTreeMap<FieldTag, (u64, i64)>,
     /// `counter`: the sum of every change's contributions.
     counters: BTreeMap<FieldTag, i64>,
     /// `set`: per element (canonical bytes), the changes that added it and the adds removes observed.
@@ -90,6 +93,25 @@ impl History {
 
     fn kind(&self, coll: CollectionId, tag: FieldTag) -> MergeKind {
         self.schema.by_id(coll).and_then(|c| c.merge_kind(tag)).unwrap_or(MergeKind::Lww)
+    }
+
+    /// Whether a field is a resettable `max` or `min` (`resettable = true`).
+    fn resettable(&self, coll: CollectionId, tag: FieldTag) -> bool {
+        self.schema.by_id(coll).and_then(|c| c.field_by_tag(tag)).is_some_and(|f| f.resettable)
+    }
+
+    /// A resettable field's write at `generation`: the higher generation wins, then the larger (smaller) value.
+    fn rank(&self, w: &mut Want, coll: CollectionId, tag: FieldTag, generation: u64, value: &Value) {
+        let Some(v) = int(value) else { return };
+        let max = self.kind(coll, tag) == MergeKind::Max;
+        let cur = w.ranked.entry(tag).or_insert((generation, v));
+        let better = match generation.cmp(&cur.0) {
+            std::cmp::Ordering::Equal => (max && v > cur.1) || (!max && v < cur.1),
+            o => o.is_gt(),
+        };
+        if better {
+            *cur = (generation, v);
+        }
     }
 
     fn policy(&self, coll: CollectionId) -> DeletePolicy {
@@ -157,6 +179,7 @@ impl History {
             };
             let kind = self.kind(old.coll, *tag);
             match (kind, o, n) {
+                (_, o, n) if self.resettable(old.coll, *tag) => ranked_forward(kind == MergeKind::Max, o, n, *tag)?,
                 (
                     MergeKind::Immutable,
                     FieldState::Register { stamp: a, .. },
@@ -361,6 +384,10 @@ impl History {
                 *w.counters.entry(*tag).or_default() += delta;
                 edit(w);
             }
+            Op::Reset { tag, generation, value, .. } => {
+                self.rank(w, coll, *tag, *generation, value);
+                edit(w);
+            }
             Op::SetAdd { tag, elem, .. } => {
                 let e = w.sets.entry(*tag).or_default().entry(elem.canonical()).or_default();
                 e.0.insert(change);
@@ -394,6 +421,7 @@ impl History {
     fn write(&self, w: &mut Want, coll: CollectionId, tag: FieldTag, value: &Value, stamp: Stamp, change: ChangeId) {
         match self.kind(coll, tag) {
             MergeKind::Counter => *w.counters.entry(tag).or_default() += int(value).unwrap_or(0),
+            MergeKind::Max | MergeKind::Min if self.resettable(coll, tag) => self.rank(w, coll, tag, 0, value),
             MergeKind::Max | MergeKind::Min => {
                 let max = self.kind(coll, tag) == MergeKind::Max;
                 if let Some(v) = int(value) {
@@ -491,7 +519,7 @@ impl History {
             return Err(format!("redirected to {:?}, but the history says {:?}", r.redirect, w.redirect));
         }
         let mut tags: BTreeSet<FieldTag> = r.fields.keys().copied().collect();
-        tags.extend(w.registers.keys().chain(w.extremes.keys()).chain(w.counters.keys()));
+        tags.extend(w.registers.keys().chain(w.extremes.keys()).chain(w.ranked.keys()).chain(w.counters.keys()));
         tags.extend(w.sets.keys().chain(w.maps.keys()));
         for tag in tags {
             let have = r.fields.get(&tag);
@@ -502,6 +530,14 @@ impl History {
                     }
                     None => w.counters.get(&tag).is_none_or(|v| *v == 0),
                     Some(_) => false,
+                },
+                MergeKind::Max | MergeKind::Min if self.resettable(r.coll, tag) => match (have, w.ranked.get(&tag)) {
+                    (
+                        Some(st @ (FieldState::Register { .. } | FieldState::Ranked { .. })),
+                        Some((generation, value)),
+                    ) => (st.generation(), int(&st.value())) == (*generation, Some(*value)),
+                    (None, None) => true,
+                    _ => false,
                 },
                 MergeKind::Max | MergeKind::Min => match (have, w.extremes.get(&tag)) {
                     (Some(FieldState::Register { value, .. }), Some(v)) => int(value) == Some(*v),
@@ -571,12 +607,30 @@ impl History {
     fn describe(&self, w: &Want, coll: CollectionId, tag: FieldTag) -> String {
         match self.kind(coll, tag) {
             MergeKind::Counter => format!("a sum of {:?}", w.counters.get(&tag)),
+            MergeKind::Max | MergeKind::Min if self.resettable(coll, tag) => {
+                format!("(generation, value) {:?}", w.ranked.get(&tag))
+            }
             MergeKind::Max | MergeKind::Min => format!("{:?}", w.extremes.get(&tag)),
             MergeKind::Set => format!("{:?}", w.sets.get(&tag)),
             MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin => format!("{:?}", w.maps.get(&tag)),
             _ => format!("{:?}", w.registers.get(&tag)),
         }
     }
+}
+
+/// A resettable field's (generation, value) only moves forward: to a higher generation, or within one to a larger
+/// (smaller, for `min`) value.
+fn ranked_forward(max: bool, old: &FieldState, new: &FieldState, tag: FieldTag) -> R<()> {
+    let (was, now) = ((old.generation(), int(&old.value())), (new.generation(), int(&new.value())));
+    let worse = match (was.1, now.1) {
+        (Some(before), Some(after)) => (max && after < before) || (!max && after > before),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if now.0 < was.0 || (now.0 == was.0 && worse) {
+        return Err(format!("resettable field {} went from {was:?} to {now:?}", tag.0));
+    }
+    Ok(())
 }
 
 fn int(v: &Value) -> Option<i64> {
@@ -723,6 +777,30 @@ mod tests {
             h.committed(usize::from(c.device_id.as_bytes()[15] - 1), c.clone()).unwrap();
         }
         h
+    }
+
+    /// A resettable `max`: the history says a reset beats the larger value before it; a state that kept the larger
+    /// value (a reset lost) is found, and so is a read going back a generation.
+    #[test]
+    fn a_lost_reset_is_found() {
+        const BEST: FieldTag = FieldTag(10);
+        let (coll, rec) = (NOTE, rec());
+        let all = vec![
+            change(1, 1, 10, vec![Op::Create { coll, rec, fields: vec![(BEST, 90i64.into())] }]),
+            change(2, 2, 20, vec![Op::Reset { coll, rec, tag: BEST, generation: 1, value: 5i64.into() }]),
+            change(3, 1, 30, vec![Op::Reset { coll, rec, tag: BEST, generation: 0, value: 70i64.into() }]),
+        ];
+        let mut h = committed(&all);
+        let good = merged(&h, &all);
+        assert_eq!(good[&(NOTE, rec)].get(BEST), Some(Value::I64(5)));
+        h.check_space(space(), &logged(&all), &[NOTE], &good, None).unwrap();
+        let mut lost = good.clone();
+        if let Some(r) = lost.get_mut(&(NOTE, rec)) {
+            r.fields.insert(BEST, FieldState::Register { value: 90i64.into(), stamp: Stamp::default() });
+        }
+        assert!(h.check_space(space(), &logged(&all), &[NOTE], &lost, None).is_err());
+        h.read(0, space(), &good.values().cloned().collect::<Vec<_>>(), &[], &[NOTE]).unwrap();
+        assert!(h.read(0, space(), &lost.values().cloned().collect::<Vec<_>>(), &[], &[NOTE]).is_err());
     }
 
     #[test]

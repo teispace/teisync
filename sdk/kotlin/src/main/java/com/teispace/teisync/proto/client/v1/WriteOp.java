@@ -8236,6 +8236,7 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
     RESOLVE(12),
     APPEND(13),
     ENSURE(14),
+    RESET(15),
     REDIRECT(16),
     OP_NOT_SET(0);
     private final int value;
@@ -8266,6 +8267,7 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
         case 12: return RESOLVE;
         case 13: return APPEND;
         case 14: return ENSURE;
+        case 15: return RESET;
         case 16: return REDIRECT;
         case 0: return OP_NOT_SET;
         default: return null;
@@ -9263,6 +9265,81 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
    */
   private void clearEnsure() {
     if (opCase_ == 14) {
+      opCase_ = 0;
+      op_ = null;
+    }
+  }
+
+  public static final int RESET_FIELD_NUMBER = 15;
+  /**
+   * <pre>
+   * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+   * it, larger or not. A set of such a field writes at the generation this device shows.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+   */
+  @java.lang.Override
+  public boolean hasReset() {
+    return opCase_ == 15;
+  }
+  /**
+   * <pre>
+   * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+   * it, larger or not. A set of such a field writes at the generation this device shows.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.WriteOp.Set getReset() {
+    if (opCase_ == 15) {
+       return (com.teispace.teisync.proto.client.v1.WriteOp.Set) op_;
+    }
+    return com.teispace.teisync.proto.client.v1.WriteOp.Set.getDefaultInstance();
+  }
+  /**
+   * <pre>
+   * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+   * it, larger or not. A set of such a field writes at the generation this device shows.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+   */
+  private void setReset(com.teispace.teisync.proto.client.v1.WriteOp.Set value) {
+    java.util.Objects.requireNonNull(value);
+    op_ = value;
+    opCase_ = 15;
+  }
+  /**
+   * <pre>
+   * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+   * it, larger or not. A set of such a field writes at the generation this device shows.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+   */
+  private void mergeReset(com.teispace.teisync.proto.client.v1.WriteOp.Set value) {
+    java.util.Objects.requireNonNull(value);
+    if (opCase_ == 15 &&
+        op_ != com.teispace.teisync.proto.client.v1.WriteOp.Set.getDefaultInstance()) {
+      op_ = com.teispace.teisync.proto.client.v1.WriteOp.Set.newBuilder((com.teispace.teisync.proto.client.v1.WriteOp.Set) op_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      op_ = value;
+    }
+    opCase_ = 15;
+  }
+  /**
+   * <pre>
+   * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+   * it, larger or not. A set of such a field writes at the generation this device shows.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+   */
+  private void clearReset() {
+    if (opCase_ == 15) {
       opCase_ = 0;
       op_ = null;
     }
@@ -10461,6 +10538,84 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
 
     /**
      * <pre>
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+     */
+    @java.lang.Override
+    public boolean hasReset() {
+      return instance.hasReset();
+    }
+    /**
+     * <pre>
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.WriteOp.Set getReset() {
+      return instance.getReset();
+    }
+    /**
+     * <pre>
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+     */
+    public Builder setReset(com.teispace.teisync.proto.client.v1.WriteOp.Set value) {
+      copyOnWrite();
+      instance.setReset(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+     */
+    public Builder setReset(
+        com.teispace.teisync.proto.client.v1.WriteOp.Set.Builder builderForValue) {
+      copyOnWrite();
+      instance.setReset(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+     */
+    public Builder mergeReset(com.teispace.teisync.proto.client.v1.WriteOp.Set value) {
+      copyOnWrite();
+      instance.mergeReset(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
+     * it, larger or not. A set of such a field writes at the generation this device shows.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.Set reset = 15;</code>
+     */
+    public Builder clearReset() {
+      copyOnWrite();
+      instance.clearReset();
+      return this;
+    }
+
+    /**
+     * <pre>
      * Marks a record a duplicate of a record with a smaller id (design §4.3).
      * </pre>
      *
@@ -10563,12 +10718,14 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             com.teispace.teisync.proto.client.v1.WriteOp.Set.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Append.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Ensure.class,
+            com.teispace.teisync.proto.client.v1.WriteOp.Set.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Redirect.class,
           };
           java.lang.String info =
-              "\u0000\u000f\u0001\u0000\u0001\u0010\u000f\u0000\u0000\u0000\u0001<\u0000\u0002<" +
+              "\u0000\u0010\u0001\u0000\u0001\u0010\u0010\u0000\u0000\u0000\u0001<\u0000\u0002<" +
               "\u0000\u0003<\u0000\u0004<\u0000\u0005<\u0000\u0006<\u0000\u0007<\u0000\b<\u0000" +
-              "\t<\u0000\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000\u000e<\u0000\u0010<\u0000";
+              "\t<\u0000\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000\u000e<\u0000\u000f<\u0000\u0010" +
+              "<\u0000";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

@@ -12,7 +12,8 @@ use crate::CoreError;
 /// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
 /// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
 /// series and nothing more, and their points must read back. A change that writes a kv collection keeping only its
-/// latest entries writes one key of it and nothing else. An op this build doesn't know is left to the caller.
+/// latest entries writes one key of it and nothing else. A `Reset` writes a resettable field. An op this build doesn't
+/// know is left to the caller.
 pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind, String)> {
     let invalid = |why: String| Err((ErrorKind::Invalid, why));
     let mut chunks = false;
@@ -67,6 +68,12 @@ pub(crate) fn validate(schema: &Schema, cs: &ChangeSet) -> Result<(), (ErrorKind
         }
         if let Some(t) = tags.into_iter().find(|t| coll.field_by_tag(*t).is_none()) {
             return invalid(format!("unknown field {} in {}", t.0, coll.name));
+        }
+        // A write at a generation goes to a resettable `max` or `min` field (design §4.2).
+        if let Op::Reset { tag, .. } = op
+            && let Some(f) = coll.field_by_tag(*tag).filter(|f| !f.resettable)
+        {
+            return invalid(format!("field {}.{} isn't resettable", coll.name, f.name));
         }
     }
     if chunks && cs.series_index().chunk.is_none() {

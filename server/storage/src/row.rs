@@ -16,9 +16,9 @@ use teisync_foundation::{
 
 use crate::{
     ApiKeyRow, ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState,
-    NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify, ShareLink,
-    SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent, SupportRequest,
-    SupportState,
+    MutationSwitch, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify,
+    ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent,
+    SupportRequest, SupportState,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -338,6 +338,29 @@ pub fn field_key_name<B>(r: &impl Columns<B>) -> Result<FieldKeyName, StoreError
             .ok_or_else(|| corrupt("field key scope"))?,
         generation: r.int_as(3, "field key generation")?,
     })
+}
+
+/// The columns [`mutation_switch`] reads. A switch for every tenant stores the nil tenant, and one for every
+/// version stores version -1, so both can be part of the primary key.
+pub const SWITCH_COLUMNS: &str = "tenant_id, name, version, retryable, message, updated_ms";
+
+/// A mutation switch from a row of [`SWITCH_COLUMNS`].
+pub fn mutation_switch<B>(r: &impl Columns<B>) -> Result<MutationSwitch, StoreError> {
+    let tenant: TenantId = r.id(0, TenantId::from_slice, "tenant id")?;
+    let version = r.int(2)?;
+    Ok(MutationSwitch {
+        tenant: (tenant != TenantId::nil()).then_some(tenant),
+        name: r.text(1)?,
+        version: if version < 0 { None } else { Some(r.int_as(2, "mutation version")?) },
+        retryable: r.bool(3)?,
+        message: r.text(4)?,
+        updated_ms: r.int(5)?,
+    })
+}
+
+/// How a switch's tenant and version are stored (see [`SWITCH_COLUMNS`]).
+pub fn switch_key(tenant: Option<TenantId>, version: Option<u32>) -> ([u8; 16], i64) {
+    (*tenant.unwrap_or_else(TenantId::nil).as_bytes(), version.map_or(-1, i64::from))
 }
 
 /// The columns [`field_key`] reads.

@@ -221,10 +221,23 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
             };
             return vec![Op::Append { coll, rec, items, series: None }];
         }
-        // A state this build doesn't know has no op to write it with: it stays behind.
-        let fields =
-            mine.fields.iter().filter(|(_, s)| !matches!(s, FieldState::Unknown(_))).map(|(t, s)| (*t, s.value()));
-        return std::iter::once(Op::Create { coll, rec, fields: fields.collect() }).chain(redirect).collect();
+        // A state this build doesn't know has no op to write it with: it stays behind. A field a reset wrote goes
+        // at its generation, after the create.
+        let fields = mine
+            .fields
+            .iter()
+            .filter(|(_, s)| !matches!(s, FieldState::Unknown(_) | FieldState::Ranked { .. }))
+            .map(|(t, s)| (*t, s.value()));
+        let resets = mine.fields.iter().filter_map(|(t, s)| match s {
+            FieldState::Ranked { value, generation, .. } => {
+                Some(Op::Reset { coll, rec, tag: *t, generation: *generation, value: value.clone() })
+            }
+            _ => None,
+        });
+        return std::iter::once(Op::Create { coll, rec, fields: fields.collect() })
+            .chain(resets)
+            .chain(redirect)
+            .collect();
     };
     if theirs.is_deleted() || c.kind != CollectionKind::Table {
         return Vec::new();
@@ -240,6 +253,14 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
                 };
                 if newer {
                     ops.push(Op::Set { coll, rec, tag, value: value.clone() });
+                }
+            }
+            // A resettable `max` or `min` a reset wrote: its write at its generation, and the merge decides.
+            FieldState::Ranked { value, generation, .. } => {
+                let same = matches!(have, Some(FieldState::Ranked { value: v, generation: g, .. })
+                    if g == generation && v == value);
+                if !same {
+                    ops.push(Op::Reset { coll, rec, tag, generation: *generation, value: value.clone() });
                 }
             }
             FieldState::Counter(t) if have.is_none() => {
@@ -326,5 +347,27 @@ mod tests {
             matches!(&ops[..], [Op::Put { tag: FieldTag(1), value: Value::I64(9), .. }]),
             "only the max map's larger, older value goes over: {ops:?}"
         );
+    }
+
+    /// A field a reset wrote goes over at its generation, after a create or on its own.
+    #[test]
+    fn an_import_keeps_a_resets_generation() {
+        let schema = Schema::from_toml(
+            "version = 1\n[collections.c]\nid = 1\nfields = { best = { tag = 1, type = \"i64\", merge = \"max\", \
+             resettable = true } }",
+        )
+        .unwrap();
+        let c = schema.collection("c").unwrap();
+        let mut mine = Record::new(c.id, RecordId::from_bytes([2; 16]));
+        let ranked = FieldState::Ranked { value: Value::I64(5), stamp: Stamp::default(), generation: 2 };
+        mine.fields.insert(FieldTag(1), ranked);
+        let reset = |ops: &[Op]| ops.iter().any(|o| matches!(o, Op::Reset { generation: 2, value: Value::I64(5), .. }));
+        let created = merge_ops(c, &mine, None);
+        assert!(
+            matches!(&created[0], Op::Create { fields, .. } if fields.is_empty()) && reset(&created),
+            "{created:?}"
+        );
+        let theirs = Record::new(c.id, mine.id);
+        assert!(reset(&merge_ops(c, &mine, Some(&theirs))));
     }
 }
