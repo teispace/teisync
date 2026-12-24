@@ -1703,5 +1703,17 @@ async fn a_signed_record_verifies_after_a_move_and_compaction() {
     other.id = teisync_foundation::RecordId::new_v7(1);
     let copied = teisync_client::signed::check(&service, &other);
     assert_eq!((copied.status, copied.problem), (SignatureStatus::Invalid, Some("signed for another record")));
-    assert!(with(bundle).verifies());
+    assert!(with(bundle.clone()).verifies());
+    // Only the create writes the signature: a write stamped before it (a modified client winning the `immutable`
+    // merge) that takes the signature away, or puts the same one back, fails too.
+    let early = teisync_foundation::Stamp::new(teisync_foundation::Hlc::new(1, 0), stamp.device);
+    for value in [Value::Null, Value::Bytes(bundle)] {
+        let mut r = rec.clone();
+        r.fields.insert(FieldTag(9), FieldState::Register { value, stamp: early });
+        let removed = teisync_client::signed::check(&service, &r);
+        assert_eq!(
+            (removed.status, removed.problem),
+            (SignatureStatus::Invalid, Some("the signature wasn't written by the record's create"))
+        );
+    }
 }

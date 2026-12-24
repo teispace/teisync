@@ -1718,10 +1718,16 @@ another space, an export and a local copy. A workshop's service entry still show
   it names, the signature under the certified device key, and the bundle must name this record and collection. Then:
   `intact` when every signed field still holds its signed value, `edited` (with the changed fields) when one changed,
   `invalid` when any step fails, and `unsigned` when the collection isn't signed or the record has no bundle (created
-  before the collection was signed, by an app on an older schema, or by the app's backend). Only `intact` verifies.
+  before the collection was signed, by an app on an older schema, or by the app's backend). Turning signing off
+  retires the signature field (a live one needs `signed = true`). Only `intact` verifies.
   The result names the device and the account identity that certified it, the time and the signed values. Whether that
   identity is the workshop is the app's check, against an account card it trusts. A tenant attestation key for verified
   businesses is #168 part 2.
+- **Only the create writes it.** The signature field must hold the stamp of the record's create; otherwise the check
+  says `invalid`. A writer of the space can't forge another's signature, but a modified client can write the field
+  with an earlier stamp (it merges `immutable`) to take a signature away or put one back: readers then see `invalid`,
+  never `unsigned` or `intact`. One that creates the record again, with an earlier stamp and a bundle of its own over the
+  same values, does read `intact`, but under its own identity: apps trust a signature by whose it is.
 - **Limits.** The server checks nothing: it can't read private spaces, and in readable ones a bundle is a `bytes`
   value. A bundle is about 1.5 KB plus the signed values, since a certificate carries its ML-KEM key. Revoking the device
   or moving the account to a new root key later doesn't touch past signatures: a signature says what the device signed

@@ -50,8 +50,8 @@ public enum SignatureStatus
   SIGNATURE_STATUS_EDITED(3),
   /**
    * <pre>
-   * The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, or it was made for
-   * another record (`problem`).
+   * The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, it was made for
+   * another record, or a write other than the record's create put it there or took it away (`problem`).
    * </pre>
    *
    * <code>SIGNATURE_STATUS_INVALID = 4;</code>
@@ -95,8 +95,8 @@ public enum SignatureStatus
   public static final int SIGNATURE_STATUS_EDITED_VALUE = 3;
   /**
    * <pre>
-   * The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, or it was made for
-   * another record (`problem`).
+   * The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, it was made for
+   * another record, or a write other than the record's create put it there or took it away (`problem`).
    * </pre>
    *
    * <code>SIGNATURE_STATUS_INVALID = 4;</code>

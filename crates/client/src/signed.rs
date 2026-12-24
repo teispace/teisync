@@ -10,7 +10,7 @@ use prost::Message;
 use teisync_crypto::keys::{DeviceCert, DeviceKeys};
 use teisync_crypto::signed::{RecordSignature, Signer};
 use teisync_foundation::{CollectionId, FieldTag, RecordId, Value};
-use teisync_merge::Record;
+use teisync_merge::{FieldState, Record};
 use teisync_proto::pb::ValueMsg;
 use teisync_schema::Collection;
 use teisync_store::RecordSigner;
@@ -65,8 +65,9 @@ pub enum SignatureStatus {
     Intact,
     /// The signature and certificate verify, but fields changed since: [`SignatureCheck::edited`].
     Edited,
-    /// The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, or it was made
-    /// for another record ([`SignatureCheck::problem`]).
+    /// The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, it was made for
+    /// another record, or a write other than the record's create put it there or took it away
+    /// ([`SignatureCheck::problem`]).
     Invalid,
 }
 
@@ -113,12 +114,17 @@ impl SignatureCheck {
 /// Checks the signature of `rec`, a record of `c`, against its values now.
 pub fn check(c: &Collection, rec: &Record) -> SignatureCheck {
     let Some(field) = c.signature_field() else { return SignatureCheck::unsigned() };
-    let bundle = match rec.get(field.tag) {
-        None | Some(Value::Null) => return SignatureCheck::unsigned(),
-        Some(Value::Bytes(b)) => b,
+    // Only the record's create writes its signature. A write with any other stamp (a modified client's, which may
+    // stamp it earlier to win the `immutable` merge) removed or replaced it.
+    let bundle = match rec.fields.get(&field.tag) {
+        Some(FieldState::Register { stamp, .. }) if Some(*stamp) != rec.created => {
+            return SignatureCheck::invalid("the signature wasn't written by the record's create");
+        }
+        None | Some(FieldState::Register { value: Value::Null, .. }) => return SignatureCheck::unsigned(),
+        Some(FieldState::Register { value: Value::Bytes(b), .. }) => b,
         Some(_) => return SignatureCheck::invalid("the signature field holds no signature"),
     };
-    let Ok(sig) = RecordSignature::from_bytes(&bundle) else {
+    let Ok(sig) = RecordSignature::from_bytes(bundle) else {
         return SignatureCheck::invalid("the signature doesn't read");
     };
     let Ok(who) = sig.verify() else {

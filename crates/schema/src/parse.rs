@@ -279,7 +279,7 @@ fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Fi
 }
 
 /// A `signed = true` collection (design §7.8) is a table with one live signature field, read by whoever reads the
-/// record; a signature field is only in one.
+/// record; a live signature field is only in one.
 fn check_signed(
     name: &str,
     signed: bool,
@@ -288,8 +288,9 @@ fn check_signed(
 ) -> Result<(), SchemaError> {
     let live: Vec<&Field> = fields.values().filter(|f| f.signature && !f.retired).collect();
     if !signed {
-        if fields.values().any(|f| f.signature) {
-            return Err(bad(format!("collection `{name}`: a signature field is for `signed = true` collections")));
+        // A collection that stopped signing keeps its retired signature field (tags are never reused).
+        if !live.is_empty() {
+            return Err(bad(format!("collection `{name}`: a live signature field is for `signed = true` collections")));
         }
         return Ok(());
     }
@@ -1726,6 +1727,8 @@ colour="red""#,
         assert_eq!((f.tag, f.merge), (FieldTag(9), MergeKind::Immutable));
         let signable: Vec<&str> = c.fields.values().filter(|f| f.signable()).map(|f| f.name.as_str()).collect();
         assert_eq!(signable, ["work"], "not the signature, a hidden, local or sensitive field");
+        let retired = ", sig = { tag = 9, type = \"bytes\", signature = true, retired = true }";
+        assert!(!Schema::from_toml(&entry("", retired)).unwrap().collections["service"].signed, "signing turned off");
         let plain = Schema::from_toml(&entry("", "")).unwrap();
         assert!(!plain.collections["service"].signed && plain.collections["service"].signature_field().is_none());
         for (extra, sig, why) in [

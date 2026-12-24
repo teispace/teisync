@@ -1896,8 +1896,8 @@ public nonisolated enum Teisync_Client_V1_SignatureStatus: SwiftProtobuf.Enum, S
   /// The signature and certificate verify, but the fields in `edited` changed since.
   case edited // = 3
 
-  /// The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, or it was made for
-  /// another record (`problem`).
+  /// The signature can't be trusted: it doesn't read, the certificate or signature doesn't verify, it was made for
+  /// another record, or a write other than the record's create put it there or took it away (`problem`).
   case invalid // = 4
   case UNRECOGNIZED(Int)
 
