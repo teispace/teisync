@@ -13,7 +13,7 @@
 //! unless the outbox still writes them.
 
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId};
+use teisync_foundation::{CollectionId, FieldTag, RecordId, Seq, SpaceId};
 use teisync_merge::{ChangeSet, Op, Record};
 
 use crate::rules::{Key, drop_unless_pending};
@@ -106,7 +106,8 @@ impl Store {
                 if let Some(by) = recent::too_old(&tx, &self.schema, space, now, r)?
                     && !waiting.contains(&r.id)
                 {
-                    recent::mark(&tx, space, r.coll, r.id, by, r.is_deleted())?;
+                    let stamps = recent::stamps_of(r, FieldTag(by.0));
+                    recent::mark(&tx, space, r.coll, r.id, by, r.is_deleted(), stamps)?;
                     continue;
                 }
                 save_base(&tx, space, r)?;

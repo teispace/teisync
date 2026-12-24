@@ -195,7 +195,7 @@ pub(crate) fn repush_taken(
     let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
     for op in &apply {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
-        if crate::recent::skip(conn, schema, space, op, seq, &mut tags)? {
+        if crate::recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
         }
         if let Some(b) = before.as_mut() {

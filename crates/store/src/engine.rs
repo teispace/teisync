@@ -157,6 +157,10 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // 1: the applied change has no counter in it, so applying it again changes nothing and its row can go once the
     // log is past it (#385). NULL (rows from before) stays.
     ("_ts_applied", "again", "INTEGER"),
+    // The stamps that set an evicted record's `by` value and its Trash state: a change applied again after a server
+    // restore doesn't undo a newer one (#385). NULL: any write counts.
+    ("_ts_evicted", "by_stamp", "BLOB"),
+    ("_ts_evicted", "deleted_stamp", "BLOB"),
 ];
 
 /// The columns `table` has.

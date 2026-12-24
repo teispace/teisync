@@ -536,7 +536,7 @@ impl Store {
         // Its history entry is redone from what the server made of it.
         let mut before = crate::history::Before::confirmed(true);
         for op in &cs.ops {
-            if recent::skip(&tx, &self.schema, space, op, seq, &mut tags)? {
+            if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)? {
                 continue;
             }
             before.note(&tx, &self.schema, space, op)?;
@@ -754,7 +754,11 @@ pub(crate) fn mark_applied(
     again: bool,
 ) -> Result<(), StoreError> {
     conn.exec(
-        "INSERT OR IGNORE INTO _ts_applied (change_id, space, seq, again) VALUES (?1, ?2, ?3, ?4)",
+        // Applied once more (a change going again after a server restore, at its new seq, perhaps with ops the server
+        // re-ran): the row takes the new seq, and stays if either time had a counter.
+        "INSERT INTO _ts_applied (change_id, space, seq, again) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (change_id) DO UPDATE SET seq = max(seq, excluded.seq), \
+         again = min(coalesce(again, 0), excluded.again)",
         params![change.as_bytes(), space.as_bytes(), seq.0 as i64, i64::from(again)],
     )?;
     if advance {
@@ -790,6 +794,11 @@ pub(crate) fn apply_one(
         for op in &cs.ops {
             recent::seen_again(conn, schema, space, op, seq)?;
         }
+        // Met again at a higher seq (a log read again after a server restore): its row stays until the log is past it.
+        conn.exec(
+            "UPDATE _ts_applied SET seq = max(seq, ?2) WHERE change_id = ?1",
+            params![cs.change_id.as_bytes(), seq.0 as i64],
+        )?;
         if advance {
             advance_seq(conn, space, seq)?;
         }
@@ -835,7 +844,7 @@ pub(crate) fn apply_one(
     let mut before = crate::history::Before::confirmed(ours);
     for op in cs.ops.iter().chain(&hidden) {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
-        if recent::skip(conn, schema, space, op, seq, &mut tags)? {
+        if recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
         }
         before.note(conn, schema, space, op)?;

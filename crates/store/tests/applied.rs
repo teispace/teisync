@@ -206,3 +206,58 @@ fn a_restore_reads_pruned_changes_again_and_nothing_changes() {
     drop(s);
     remove_db(&path);
 }
+
+/// A change going again after a server restore that the server takes at a new, higher seq with other ops (a
+/// mutation it re-ran, now adding to a counter): its row takes the new seq and keeps the counter, so it stays while
+/// the log can bring it, after its kept copy expires too.
+#[test]
+fn a_change_taken_again_at_a_new_seq_keeps_its_row_until_the_log_passes() {
+    let path = temp_path();
+    let t = Arc::new(AtomicU64::new(DAY_MS));
+    let mut s = Store::open(&path, schema(), Arc::new(Wall(t.clone()))).unwrap();
+    let mut other = Store::open_in_memory(schema(), Arc::new(Wall(t.clone()))).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "start".into())])).unwrap();
+    deliver(&mut s, &mut [], space, 1);
+    s.write(space, |w| w.set("note", note, "body", "mine")).unwrap();
+    let mine = deliver(&mut s, &mut [], space, 2);
+
+    // Restored: it goes again, and the server re-runs it with a counter in it, at seq 5.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    let ops = vec![
+        teisync_merge::Op::Set {
+            coll: teisync_foundation::CollectionId(1),
+            rec: note,
+            tag: teisync_foundation::FieldTag(1),
+            value: "mine".into(),
+        },
+        teisync_merge::Op::Add {
+            coll: teisync_foundation::CollectionId(1),
+            rec: note,
+            tag: teisync_foundation::FieldTag(2),
+            delta: 1,
+        },
+    ];
+    s.rewritten(mine.change_id, Seq(5), ops.clone()).unwrap();
+    let mut rerun = mine.clone();
+    rerun.ops = ops;
+
+    // Weeks on its kept copy expires; the log, read again, moves past its old seq an hour at a time.
+    t.fetch_add(15 * DAY_MS, Ordering::Relaxed);
+    s.write(space, |w| w.set("note", note, "body", "later")).unwrap();
+    let later = s.pending(space, 1).unwrap().remove(0);
+    s.ack(later.change_id, Seq(6)).unwrap();
+    for seq in 1..=4 {
+        other.write(space, |w| w.create("note", [("body", format!("theirs {seq}").into())]).map(|_| ())).unwrap();
+        let cs = other.pending(space, 1).unwrap().remove(0);
+        other.ack(cs.change_id, Seq(seq)).unwrap();
+        s.apply_remote(space, &[(Seq(seq), cs)]).unwrap();
+        t.fetch_add(2 * HOUR_MS, Ordering::Relaxed);
+    }
+    assert!(has_row(&path, mine.change_id), "the log hasn't brought it at its new seq");
+    assert!(s.apply_remote(space, &[(Seq(5), rerun)]).unwrap().is_empty(), "applied once");
+    assert_eq!(stars(&s, space, note), Value::I64(1));
+    drop(s);
+    remove_db(&path);
+}

@@ -598,7 +598,8 @@ since the server opens old values by it.
     a server restore (§6.5) the seqs skipped are of the old log and are forgotten: those of the new log count, a
     skipped change met again at a new seq among them, and an answer the old server sent is not taken. A change of its
     own the device pushes again leaves an evicted record evicted, and a whole snapshot drops the markers of records it
-    doesn't name.
+    doesn't name. The marker keeps the stamps that set its `by` value and its Trash state: a skipped write of `by`, a
+    delete or a restore changes them only when newer, so a change read again after a restore (#385) undoes nothing.
     A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
     arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
