@@ -110,9 +110,10 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, Franked, Imported, LeftSpace, LocalSpace, PendingChange,
-    PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit,
-    SeriesPart, SeriesRange, SeriesRead, Snippet, Store, StoreError, UploadState, Window, Writer,
+    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported, LeftSpace,
+    LocalSpace, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT,
+    SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store, StoreError,
+    TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -469,6 +470,31 @@ impl teisync_client::Keyring for Ring {
         self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
     }
+    fn restore(&self, store: &mut Store) -> Result<(), StoreError> {
+        self.inner.restore(store)?;
+        self.changed.notify_one();
+        Ok(())
+    }
+    fn resyncing(&self) -> Vec<SpaceId> {
+        self.inner.resyncing()
+    }
+    fn key_refused(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.inner.key_refused(store, space)
+    }
+    fn settling_spaces(&self) -> Vec<SpaceId> {
+        self.inner.settling_spaces()
+    }
+    fn resync_dropped(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.inner.resync_dropped(store, space)
+    }
+    /// Wakes the keys task when a space read again after a restore settles: it has entries to post again.
+    fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<teisync_client::CaughtUp, StoreError> {
+        let step = self.inner.caught_up(store, space)?;
+        if step == teisync_client::CaughtUp::Changed {
+            self.changed.notify_one();
+        }
+        Ok(step)
+    }
     /// Wakes the keys task when it learns a private space's kind: an admin's device may owe it a rules policy.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
         let learns = grants
@@ -808,6 +834,30 @@ impl Client {
         snippet: &Snippet,
     ) -> Result<Vec<SearchHit>, Error> {
         self.read(|s| s.search(space, collection, text, limit, Some(snippet)))
+    }
+
+    /// A record's history, newest first (#172): each change that altered it within its collection's `history_days`,
+    /// this device's and others', with who wrote it and each field from what to what. Local: it works offline and in
+    /// private spaces. See [`Store::history`].
+    pub fn history(&self, space: SpaceId, coll: &str, rec: RecordId) -> Result<Vec<HistoryEntry>, Error> {
+        self.read(|s| s.history(space, coll, rec))
+    }
+
+    /// Undoes a change in a record's history with a new change that syncs like any write: fields back to their
+    /// earlier values, a create to Trash, a delete restored. What changed again since is left alone and listed. See
+    /// [`Store::undo`].
+    pub fn undo(&self, change: ChangeId) -> Result<Undone, Error> {
+        let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).undo(change)?;
+        if let (Some(_), Some(space)) = (out.change, out.space) {
+            self.mailbox.wrote(space);
+        }
+        Ok(out)
+    }
+
+    /// What is in Trash in `space` and can still be restored, most recently deleted first (records past their
+    /// collection's `retention_days` left it for good). Restore one with [`Writer::restore`]. See [`Store::trash`].
+    pub fn trash(&self, space: SpaceId) -> Result<Vec<TrashItem>, Error> {
+        self.read(|s| s.trash(space))
     }
 
     /// Takes spaces off [`Client::left_spaces`] once the app has told the person.

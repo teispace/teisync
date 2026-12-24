@@ -98,6 +98,7 @@ impl Store {
             Some(b) => dec::<(u64, i64)>(&b).map(|(h, o)| HlcClock::resume(teisync_foundation::Hlc::from_u64(h), o))?,
             None => HlcClock::new(),
         };
+        crate::history::prune(&conn, &schema, wall.now_ms())?;
         let mut store = Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS };
         store.follow_visibility()?;
         Ok(store)
@@ -276,13 +277,14 @@ impl Store {
         space: SpaceId,
         f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
     ) -> Result<(R, Option<ChangeId>), StoreError> {
-        let hlc = self.clock.now(self.wall.now_ms());
+        let wall = self.wall.now_ms();
+        let hlc = self.clock.now(wall);
         let stamp = Stamp::new(hlc, self.device);
         let change = ChangeId::new_random();
         let tx = self.conn.transaction()?;
-        let mut w = Writer::new(&tx, &self.schema, space, stamp, change);
+        let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall);
         let out = f(&mut w)?;
-        let (mut ops, mut mutation, tags) = w.finish()?;
+        let (mut ops, mut mutation, tags, before) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
@@ -293,6 +295,7 @@ impl Store {
                 "series chunks are written alone: one series per write, no other ops".into(),
             ));
         }
+        before.record(&tx, &self.schema, space, change, stamp, wall)?;
         // Local-only data is applied above and never enters the outbox: a local space keeps everything, a
         // `sync = false` collection its ops, and a `local = true` field its values (kept aside for rebuilds).
         local::save_local_fields(&tx, &self.schema, space, &ops)?;
@@ -449,7 +452,7 @@ impl Store {
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
         let Some((space, cs)) = outbox_get(&self.conn, change)? else {
             let tx = self.conn.transaction()?;
-            let tags = crate::restore::repush_taken(&tx, &self.schema, change, seq, None)?;
+            let tags = crate::restore::repush_taken(&tx, &self.schema, change, seq, None, self.wall.now_ms())?;
             tx.commit()?;
             self.notify(&tags);
             return Ok(());
@@ -509,7 +512,7 @@ impl Store {
     pub fn rewritten(&mut self, change: ChangeId, seq: Seq, ops: Vec<Op>) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
         let Some((space, mut cs)) = outbox_get(&tx, change)? else {
-            let tags = crate::restore::repush_taken(&tx, &self.schema, change, seq, Some(ops))?;
+            let tags = crate::restore::repush_taken(&tx, &self.schema, change, seq, Some(ops), self.wall.now_ms())?;
             tx.commit()?;
             self.notify(&tags);
             return Ok(tags);
@@ -524,9 +527,13 @@ impl Store {
         series::unwrite(&tx, space, &touched, &mut tags)?;
         let stamp = Stamp::new(cs.hlc, cs.device_id);
         let mut counted = CountedIn::new();
+        // Its history entry is redone from what the server made of it.
+        let mut before = crate::history::Before::confirmed(true);
         for op in &cs.ops {
+            before.note(&tx, &self.schema, space, op)?;
             apply_base(&tx, &self.schema, space, op, stamp, cs.change_id, &mut counted)?;
         }
+        before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
         mark_applied(&tx, space, change, seq, false)?;
         touched.extend(cs.ops);
         tags.merge(rebuild(&tx, &self.schema, space, &touched)?);
@@ -701,6 +708,8 @@ pub(crate) fn unpend(
     }
     let mut tags = rebuild(conn, schema, space, &cs.ops)?;
     series::unwrite(conn, space, &cs.ops, &mut tags)?;
+    // It never happened, so it leaves the records' history too.
+    crate::history::forget_change(conn, change)?;
     Ok(Some((cs, tags)))
 }
 
@@ -779,6 +788,8 @@ pub(crate) fn apply_one(
         Some(m) => Some(m),
         None => crate::restore::queued(conn, cs.change_id)?,
     };
+    // This device wrote it: its history entry, written with it, is redone (also for one going again).
+    let ours = mine.is_some();
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
     if let Some((_, sent)) = &mine {
         // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).
@@ -804,12 +815,17 @@ pub(crate) fn apply_one(
     }
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
+    // History follows the confirmed state, in the server's order: what a pending change of ours hides or a refused
+    // one shows never gets in. Our own change's entry, written with it, is redone from it.
+    let mut before = crate::history::Before::confirmed(ours);
     for op in cs.ops.iter().chain(&hidden) {
+        before.note(conn, schema, space, op)?;
         apply_base(conn, schema, space, op, stamp, cs.change_id, &mut base)?;
         if !own {
             apply_visible(conn, schema, space, op, stamp, cs.change_id, &mut tags, &mut visible)?;
         }
     }
+    before.record(conn, schema, space, cs.change_id, stamp, now_ms)?;
     mark_applied(conn, space, cs.change_id, seq, advance)?;
     Ok(tags)
 }

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
 
 use crate::change::{ChangeSet, Op};
-use crate::field::{FieldState, MergeKind, SetElement, Tally};
+use crate::field::{FieldState, MergeKind, SetElement, Tally, extreme_wins};
 
 /// What happens when an edit and a delete are concurrent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -203,7 +203,9 @@ impl Record {
                 self.touch(stamp, policy);
             }
             Op::Put { tag, key, .. } | Op::Del { tag, key, .. } => {
-                if kind(*tag) != MergeKind::Map {
+                let k = kind(*tag);
+                let deletes = matches!(op, Op::Del { .. });
+                if !(k == MergeKind::Map || (matches!(k, MergeKind::MapMax | MergeKind::MapMin) && !deletes)) {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 }
                 let FieldState::Map(m) = self.fields.entry(*tag).or_insert_with(|| FieldState::Map(BTreeMap::new()))
@@ -211,14 +213,7 @@ impl Record {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 };
                 let value = if let Op::Put { value, .. } = op { Some(value.clone()) } else { None };
-                // A newer write wins. An equal stamp is the same change: its later op wins, so a put then a del
-                // of one key in one write removes it (and applying the change again ends the same way).
-                match m.get(key) {
-                    Some((s, _)) if *s > stamp => {}
-                    _ => {
-                        m.insert(key.clone(), (stamp, value));
-                    }
-                }
+                map_write(m, k, key, stamp, value);
                 self.touch(stamp, policy);
             }
             Op::Text { .. } => return Err(ApplyError::Unsupported),
@@ -252,7 +247,7 @@ impl Record {
                     counted.count(t, tag, change, delta);
                 }
             }
-            MergeKind::Set | MergeKind::Map => {
+            MergeKind::Set | MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin => {
                 // Initial values on create: each element or key is written as if added by this change.
                 match (kind, value) {
                     (MergeKind::Set, Value::List(items)) => {
@@ -263,16 +258,11 @@ impl Record {
                             }
                         }
                     }
-                    (MergeKind::Map, Value::Map(kv)) => {
+                    (MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin, Value::Map(kv)) => {
                         let st = self.fields.entry(tag).or_insert_with(|| FieldState::Map(BTreeMap::new()));
                         if let FieldState::Map(m) = st {
                             for (k, v) in kv {
-                                match m.get(&k) {
-                                    Some((s, _)) if *s > stamp => {}
-                                    _ => {
-                                        m.insert(k, (stamp, Some(v)));
-                                    }
-                                }
+                                map_write(m, kind, &k, stamp, Some(v));
                             }
                         }
                     }
@@ -301,6 +291,28 @@ impl Record {
         if policy == DeletePolicy::EditRestores {
             self.set_deleted(false, stamp, None);
         }
+    }
+}
+
+/// Writes one key of a map field. `map`: the newer write wins; an equal stamp is the same change, whose later op
+/// wins, so a put then a del of one key in one write removes it (and applying the change again ends the same way).
+/// `map<max>` and `map<min>`: the larger (smaller) value wins, as in a `max` (`min`) field.
+fn map_write(
+    m: &mut BTreeMap<String, (Stamp, Option<Value>)>,
+    kind: MergeKind,
+    key: &str,
+    stamp: Stamp,
+    value: Option<Value>,
+) {
+    let wins = match (kind, m.get(key), &value) {
+        (_, None, _) => true,
+        (MergeKind::MapMax | MergeKind::MapMin, Some((s, Some(cur))), Some(new)) => {
+            extreme_wins(kind == MergeKind::MapMax, new, stamp, cur, *s)
+        }
+        (_, Some((s, _)), _) => *s <= stamp,
+    };
+    if wins {
+        m.insert(key.to_owned(), (stamp, value));
     }
 }
 
@@ -585,6 +597,45 @@ mod tests {
         let first = run(&[&twice, &newer]);
         assert_eq!(run(&[&newer, &twice]), first);
         assert_eq!(run(&[&twice, &newer, &twice]), first);
+    }
+
+    /// `map<max>` (read receipts): each key keeps its largest value in any order, and a del doesn't fit it.
+    #[test]
+    fn a_max_map_keeps_each_keys_largest_value() {
+        let rec = RecordId::new_v7(1);
+        let seen = FieldTag(7);
+        let kinds = |t: FieldTag| if t == seen { Some(MergeKind::MapMax) } else { kinds(t) };
+        let put = |dev, ms, key: &str, v: i64| {
+            change(dev, ms, vec![Op::Put { coll: C, rec, tag: seen, key: key.into(), value: v.into() }])
+        };
+        let create = change(
+            1,
+            5,
+            vec![Op::Create {
+                coll: C,
+                rec,
+                fields: vec![(
+                    seen,
+                    Value::Map(BTreeMap::from([("ana".into(), 4i64.into()), ("bo".into(), 9i64.into())])),
+                )],
+            }],
+        );
+        let (a, b, c) = (put(1, 10, "ana", 7), put(2, 20, "ana", 3), put(3, 15, "bo", 2));
+        let all = [&create, &a, &b, &c];
+        let want = Value::Map(BTreeMap::from([("ana".into(), 7i64.into()), ("bo".into(), 9i64.into())]));
+        for p in permutations(&all) {
+            let mut r = Record::new(C, rec);
+            for cs in &p {
+                r.apply_change(cs, &kinds, DeletePolicy::DeleteWins);
+            }
+            assert_eq!(r.get(seen), Some(want.clone()), "a newer, smaller value never wins");
+        }
+        let mut r = Record::new(C, rec);
+        let del = Op::Del { coll: C, rec, tag: seen, key: "ana".into() };
+        assert_eq!(
+            r.apply(&del, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
+            Err(ApplyError::KindMismatch { tag: seen })
+        );
     }
 
     #[test]

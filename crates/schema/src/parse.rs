@@ -99,6 +99,8 @@ struct RawCollection {
     #[serde(default)]
     retention_days: u32,
     #[serde(default)]
+    history_days: u32,
+    #[serde(default)]
     edit_restores: bool,
     #[serde(default)]
     fields: BTreeMap<String, RawField>,
@@ -172,6 +174,7 @@ enum RoleRef {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // each is its own schema key
 struct RawField {
     tag: u32,
     #[serde(rename = "type")]
@@ -210,6 +213,8 @@ struct RawField {
     deprecated: Option<RawDeprecated>,
     #[serde(default)]
     merge_group: Option<String>,
+    #[serde(default)]
+    strict: bool,
 }
 
 /// `deprecated = true`, or the reason.
@@ -242,6 +247,23 @@ fn is_ident(s: &str) -> bool {
 }
 
 /// At most one live franking field, and only in a table collection.
+/// The longest a device keeps a record's history: 10 years.
+pub const MAX_HISTORY_DAYS: u32 = 3650;
+
+/// The most history entries a device keeps for one record; older ones go first.
+pub const HISTORY_PER_RECORD: u32 = 100;
+
+/// History is for table collections, and at most [`MAX_HISTORY_DAYS`].
+fn check_history(name: &str, kind: CollectionKind, days: u32) -> Result<(), SchemaError> {
+    if days > 0 && kind != CollectionKind::Table {
+        return Err(bad(format!("collection `{name}`: history_days is for table collections")));
+    }
+    if days > MAX_HISTORY_DAYS {
+        return Err(bad(format!("collection `{name}`: history_days is at most {MAX_HISTORY_DAYS}")));
+    }
+    Ok(())
+}
+
 fn check_franking(name: &str, kind: CollectionKind, fields: &BTreeMap<String, Field>) -> Result<(), SchemaError> {
     if fields.values().filter(|f| f.franking && !f.retired).count() > 1 {
         return Err(bad(format!("collection `{name}`: at most one live franking field")));
@@ -428,6 +450,7 @@ impl Schema {
             }
             let subject = subject_of(name, rc, &fields)?;
             let fts = fts_of(name, rc, kind, &fields)?;
+            check_history(name, kind, rc.history_days)?;
             let collection = Collection {
                 name: name.clone(),
                 id: CollectionId(rc.id),
@@ -446,6 +469,7 @@ impl Schema {
                 log: kv_log(name, rc, kind)?,
                 sync: rc.sync,
                 subject,
+                history_days: rc.history_days,
             };
             protect::check(&collection)?;
             collections.insert(name.clone(), collection);
@@ -953,6 +977,10 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
             )));
         }
     }
+    // The server checks a strict ref's target in clear: not a value it seals.
+    if rf.strict && (!matches!(ty, FieldType::Ref(_)) || rf.local || rf.server_encrypt.is_some()) {
+        return Err(bad(format!("field `{at}`: only synced ref fields the server keeps in clear are `strict`")));
+    }
     Ok(Field {
         name: name.to_owned(),
         tag: FieldTag(rf.tag),
@@ -973,6 +1001,7 @@ fn validate_field(coll: &str, name: &str, rf: &RawField, colls: &BTreeSet<&str>)
         local: rf.local,
         aliases: rf.aliases.clone(),
         merge_group: rf.merge_group.clone(),
+        strict: rf.strict,
         deprecated: match &rf.deprecated {
             None | Some(RawDeprecated::Flag(false)) => None,
             Some(RawDeprecated::Flag(true)) => Some(String::new()),
@@ -1169,6 +1198,8 @@ fn parse_merge(s: &str) -> Option<MergeKind> {
         "ref" => MergeKind::Ref,
         "immutable" => MergeKind::Immutable,
         "review" => MergeKind::Review,
+        "map<max>" => MergeKind::MapMax,
+        "map<min>" => MergeKind::MapMin,
         _ => return None,
     })
 }
@@ -1187,6 +1218,11 @@ fn merge_fits(m: MergeKind, ty: &FieldType) -> bool {
         MergeKind::Counter => *ty == FieldType::I64,
         MergeKind::Set => matches!(ty, FieldType::Set(_)),
         MergeKind::Map => matches!(ty, FieldType::Map(_)),
+        // Each key keeps its largest (smallest) value, compared as `max` and `min` compare.
+        MergeKind::MapMax | MergeKind::MapMin => matches!(
+            ty,
+            FieldType::Map(v) if matches!(**v, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
+        ),
         MergeKind::Ref => matches!(ty, FieldType::Ref(_)),
         MergeKind::Max | MergeKind::Min | MergeKind::Order => {
             matches!(ty, FieldType::I64 | FieldType::F64 | FieldType::Text | FieldType::Bytes)
@@ -1347,6 +1383,36 @@ old = { tag = 4, type = "f64", merge_group = "position", retired = true }"#,
     }
 
     #[test]
+    fn strict_refs() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "ref<p>", strict = true"#).unwrap();
+        assert!(s.collection("p").unwrap().fields["x"].strict);
+        for bad in [
+            r#"type = "uuid", strict = true"#,
+            r#"type = "ref<p>", strict = true, local = true"#,
+            r#"type = "ref<p>", strict = true, server_encrypt = "space_key""#,
+        ] {
+            assert!(field(bad).unwrap_err().to_string().contains("strict"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn typed_maps() {
+        let field = |f: &str| {
+            Schema::from_toml(&format!("version = 1\n[collections.p]\nid = 1\nfields = {{ x = {{ tag = 1, {f} }} }}"))
+        };
+        let s = field(r#"type = "map<i64>", merge = "map<max>""#).unwrap();
+        assert_eq!(s.collection("p").unwrap().merge_kind(FieldTag(1)), Some(MergeKind::MapMax));
+        assert_eq!(crate::merge_name(MergeKind::MapMin), "map<min>");
+        field(r#"type = "map<text>", merge = "map<min>""#).unwrap();
+        for bad in [r#"type = "map<bool>", merge = "map<max>""#, r#"type = "i64", merge = "map<max>""#] {
+            assert!(field(bad).unwrap_err().to_string().contains("doesn't fit"), "{bad}");
+        }
+    }
+
+    #[test]
     fn refuses_broken_rules() {
         let cases = [
             (
@@ -1483,6 +1549,22 @@ colour="red""#,
             "c = { tag = 1, type = \"blob\", local = true }",
         ] {
             assert!(Schema::from_toml(&format!("version = 1\n[collections.m]\nid = 1\nfields = {{ {bad} }}")).is_err());
+        }
+    }
+
+    #[test]
+    fn history_days_is_for_tables_and_bounded() {
+        let table = |days: u32| format!("version = 1\n[collections.note]\nid = 1\nhistory_days = {days}");
+        assert_eq!(Schema::from_toml(&table(90)).unwrap().collections["note"].history_days, 90);
+        assert_eq!(Schema::from_toml(&table(MAX_HISTORY_DAYS)).unwrap().collections["note"].history_days, 3650);
+        assert_eq!(
+            Schema::from_toml("version = 1\n[collections.note]\nid = 1").unwrap().collections["note"].history_days,
+            0
+        );
+        assert!(Schema::from_toml(&table(MAX_HISTORY_DAYS + 1)).is_err());
+        for kind in ["kv", "append"] {
+            let toml = format!("version = 1\n[collections.p]\nid = 1\nkind = \"{kind}\"\nhistory_days = 30");
+            assert!(Schema::from_toml(&toml).is_err(), "{kind}");
         }
     }
 

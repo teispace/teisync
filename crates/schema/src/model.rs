@@ -199,8 +199,27 @@ impl FieldType {
     }
 }
 
+/// A merge kind as the schema writes it (`lww`, `map<max>`…).
+pub fn merge_name(m: MergeKind) -> &'static str {
+    match m {
+        MergeKind::Max => "max",
+        MergeKind::Min => "min",
+        MergeKind::Counter => "counter",
+        MergeKind::Set => "set",
+        MergeKind::Map => "map",
+        MergeKind::Order => "order",
+        MergeKind::Ref => "ref",
+        MergeKind::Immutable => "immutable",
+        MergeKind::Review => "review",
+        MergeKind::MapMax => "map<max>",
+        MergeKind::MapMin => "map<min>",
+        _ => "lww",
+    }
+}
+
 /// One field.
 #[derive(Clone, PartialEq, Debug)]
+#[allow(clippy::struct_excessive_bools)] // each is its own schema key
 pub struct Field {
     /// Its name.
     pub name: String,
@@ -250,6 +269,10 @@ pub struct Field {
     /// write of one of them writes them all with one stamp, so concurrent edits never mix halves of two writes. Not
     /// the `access` table's groups, which share permissions.
     pub merge_group: Option<String>,
+    /// Ref fields: strict (`strict = true`, design §4.2). In readable and server spaces the server refuses a write
+    /// that points it at no live record of the target collection (`missing_ref`); a record it points at may still be
+    /// deleted, which leaves the reference dangling as any `ref`.
+    pub strict: bool,
 }
 
 /// One collection.
@@ -294,6 +317,11 @@ pub struct Collection {
     /// The field that says whose data a record is (an account, or any id the app gives a person): the key of
     /// `server_encrypt = "subject_key"` fields. Immutable.
     pub subject: Option<FieldTag>,
+    /// Table collections only: how many days each device keeps a record's history (`history_days`; 0, the
+    /// default, keeps none): which change altered which fields from what to what, for `history` and `undo`
+    /// (design §8b). Entries go after that many days, and past [`HISTORY_PER_RECORD`](crate::HISTORY_PER_RECORD)
+    /// for one record.
+    pub history_days: u32,
 }
 
 /// What a kv collection's log keeps of its writes (design §5).

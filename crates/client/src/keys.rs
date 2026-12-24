@@ -52,6 +52,7 @@ use teisync_store::{KeyringUpdate, Store, StoreError};
 use zeroize::Zeroizing;
 
 use crate::policy::{MAX_POLICY_BATCH, SpacePolicy};
+use crate::resync::{CaughtUp, Phase, Resync};
 use crate::seal::{Keyring, Writers};
 
 /// Why a keyring operation failed.
@@ -139,6 +140,18 @@ struct State {
     policies: BTreeMap<SpaceId, SpacePolicy>,
     /// Each private space's kind, from the handshakes: an admin's device makes the space's rules policy from it.
     kinds: BTreeMap<SpaceId, String>,
+    /// Private spaces bringing their key log back in step with a restored server ([`crate::resync`]): nothing is
+    /// sealed there meanwhile.
+    resync: BTreeMap<SpaceId, Resync>,
+    /// Spaces where this device's certificate goes to the server again after a restore.
+    recert: BTreeSet<SpaceId>,
+    /// The wraps to this account as they came, to post back to a restored server that lost them.
+    received: Vec<(SpaceId, Vec<u8>)>,
+    /// Wraps to post back to a restored server that has the entries again.
+    wraps_due: Vec<(SpaceId, Vec<u8>)>,
+    /// Epoch keys of a lineage a forked space left when this device took the server's branch: kept (sealed at rest,
+    /// the epoch first), never sealed with.
+    set_aside: Vec<(SpaceId, Vec<u8>)>,
 }
 
 /// A member's move to a new identity in a private space ([`StoreKeyring::identity_changes`]): the same account,
@@ -220,6 +233,16 @@ const REMOVALS: &str = "removal-requests";
 const STARTS: &str = "starts";
 const CHILDREN: &str = "parked-children";
 const POLICIES: &str = "rules-policies";
+const RESYNC: &str = "restore-resync";
+const RECERT: &str = "restore-recert";
+const RECEIVED: &str = "received-wraps";
+const WRAPS_DUE: &str = "restore-wraps";
+const SET_ASIDE: &str = "restore-set-aside";
+/// The most wraps to this account and member certificates kept to post back after a restore (the oldest go first).
+const MAX_RECEIVED: usize = 4096;
+/// The most membership entries posted back to a restored server at a time (each at most 3 KB; the server takes up to
+/// 1000 events and a bounded body per post).
+const MAX_RELAY: usize = 100;
 /// The most wraps kept waiting for a box key.
 const MAX_PARKED: usize = 4096;
 /// The most wraps of spaces with a parent kept waiting for the parent's key; the oldest go first.
@@ -358,6 +381,13 @@ impl StoreKeyring {
             st.chain = chain_from_bytes(&b)?;
         }
         Self::load_policies(store, &mut st)?;
+        if let Some(b) = store.keyring_secret(RESYNC)? {
+            st.resync = crate::resync::from_bytes(&b).ok_or(KeysError::Crypto(CryptoError::Malformed("resync")))?;
+        }
+        if let Some(b) = store.keyring_secret(RECERT)? {
+            st.recert = spaces_from(&b)?;
+        }
+        (st.received, st.wraps_due, st.set_aside) = (kept(RECEIVED)?, kept(WRAPS_DUE)?, kept(SET_ASIDE)?);
         st.top_up = !st.boxes.is_empty();
         Ok(Self {
             account,
@@ -1184,7 +1214,12 @@ impl StoreKeyring {
     }
 
     fn admin_log(&self, space: SpaceId) -> Result<Log, KeysError> {
-        let log = self.log(space).ok_or(KeysError::Membership("this device has no membership log for the space"))?;
+        // A space whose restored server forked from this device's log: changes are built on the server's branch
+        // (an admin removing again whom it saw removed), which this device takes once that is done.
+        let log = match self.branch_of(space) {
+            Some(branch) => branch,
+            None => self.log(space).ok_or(KeysError::Membership("this device has no membership log for the space"))?,
+        };
         match log.member(&self.account.identity_public()) {
             Some(m) if m.role == ROLE_ADMIN => Ok(log),
             _ => Err(KeysError::Membership("only an admin of the space can change its members")),
@@ -1412,7 +1447,7 @@ impl StoreKeyring {
     /// The accounts the app's backend removed that the log of a space this account administers still names, with
     /// the space: post [`Self::remove_events`] for each. Until then nothing new is sealed in those spaces (#188).
     pub fn removal_requests(&self) -> Vec<(SpaceId, SignPublic)> {
-        let pending: Vec<(SpaceId, SignPublic)> = self
+        let mut pending: Vec<(SpaceId, SignPublic)> = self
             .read(|s| {
                 s.removals
                     .iter()
@@ -1420,7 +1455,699 @@ impl StoreKeyring {
                     .collect()
             })
             .unwrap_or_default();
+        // A restored server forked from this device's log: whoever this device saw go after the fork goes again on
+        // the server's branch, by any admin.
+        let forked: Vec<SpaceId> = self
+            .read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Forked).map(|(sp, _)| *sp).collect())
+            .unwrap_or_default();
+        for space in forked {
+            pending.extend(self.fork_removals(space).into_iter().map(|who| (space, who)));
+        }
         pending.into_iter().filter(|(space, _)| self.admin_log(*space).is_ok()).collect()
+    }
+
+    fn save_resync(&self, store: &mut Store) -> Result<(), StoreError> {
+        let (resync, recert, due) = self
+            .read(|s| (crate::resync::to_bytes(&s.resync), spaces_bytes(&s.recert), parked_bytes(&s.wraps_due)))
+            .unwrap_or_default();
+        store.set_keyring_secret(RESYNC, &resync)?;
+        store.set_keyring_secret(RECERT, &recert)?;
+        store.set_keyring_secret(WRAPS_DUE, &due)
+    }
+
+    /// After a server restore (design §6.5, [`crate::resync`]): every private space the account is in reads its key
+    /// log again from the start, and this device's certificate goes to each again. Nothing this device verified is
+    /// dropped; nothing is sealed in those spaces until the server's log extends this device's again.
+    pub fn restore(&self, store: &mut Store) -> Result<Vec<SpaceId>, StoreError> {
+        // The spaces the account is in, by the last handshake or by the log as this device has it: one it left long
+        // ago keeps its log here, and is left out.
+        let granted: BTreeSet<SpaceId> = store.grants()?.into_iter().map(|g| g.space).collect();
+        let me = self.account.identity_public();
+        let spaces: Vec<SpaceId> = self
+            .read(|s| {
+                let mut all: BTreeSet<SpaceId> = s.logs.keys().copied().collect();
+                all.extend(s.private.iter().copied().filter(|sp| s.cursors.contains_key(sp)));
+                let named = |sp: &SpaceId| {
+                    s.logs.get(sp).is_some_and(|l| l.member(&me).is_some() || l.invitation(&me).is_some())
+                };
+                all.into_iter().filter(|sp| granted.contains(sp) || named(sp)).collect()
+            })
+            .unwrap_or_default();
+        for &space in &spaces {
+            store.keyring_rewind(space, Seq::ZERO, None)?;
+        }
+        self.write(|s| {
+            for &space in &spaces {
+                s.cursors.insert(space, Seq::ZERO);
+                s.holds.remove(&space);
+                s.resync.insert(space, Resync::reading());
+                s.recert.insert(space);
+            }
+        });
+        self.save_resync(store)?;
+        Ok(spaces)
+    }
+
+    /// Whether a private space is still waiting for a restored server's log to extend this device's, or something
+    /// is still to go back to it ([`Self::restore`]).
+    pub fn settling(&self) -> bool {
+        self.read(|s| !s.resync.is_empty() || !s.recert.is_empty() || !s.wraps_due.is_empty()).unwrap_or(false)
+    }
+
+    /// The private spaces reading their key log again after a restore.
+    pub fn resyncing(&self) -> Vec<SpaceId> {
+        self.read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Reading).map(|(sp, _)| *sp).collect())
+            .unwrap_or_default()
+    }
+
+    /// A pull of `space`'s key log reached the server's head. A space read again after a restore: the server has
+    /// every entry this device has (nothing lost: sealing resumes), is behind (its members post back what it lacks,
+    /// [`Self::relay_events`]), or forks from it (this device keeps its log and waits for the server's branch to
+    /// remove whom it saw removed, with a newer epoch; an admin's device removes them again there).
+    pub fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<CaughtUp, StoreError> {
+        let Some(mut r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Ok(CaughtUp::Nothing) };
+        if r.phase != Phase::Reading {
+            return Ok(CaughtUp::Nothing);
+        }
+        let entries: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
+        let done = r.fork.is_none() && usize::try_from(r.matched).unwrap_or(usize::MAX) >= entries.len();
+        if done {
+            // Another member's device may have posted the entries back first: an admin's or the current epoch's
+            // rotator's device wraps its key to every member again, so none whose wrap was lost goes without it.
+            let mut due = self.due_back(space);
+            due.extend(self.wrap_current(space).unwrap_or_default());
+            self.write(|s| {
+                s.resync.remove(&space);
+                s.wraps_due.extend(due);
+            });
+            self.save_resync(store)?;
+            return Ok(CaughtUp::Changed);
+        }
+        if r.fork.is_some() {
+            r.phase = Phase::Forked;
+        } else {
+            let k = usize::try_from(r.matched).unwrap_or(usize::MAX).min(entries.len());
+            r.phase = Phase::Relaying;
+            r.lacked_from = k as u64;
+            r.server_epoch = Log::replay(space, entries[..k].iter().cloned()).map_err(|_| corrupt_log())?.epoch();
+        }
+        self.write(|s| {
+            s.resync.insert(space, r);
+        });
+        self.save_resync(store)?;
+        if self.adopt_if_safe(store, space)? {
+            return Ok(CaughtUp::Reread);
+        }
+        Ok(CaughtUp::Changed)
+    }
+
+    /// What a key event does to `space`'s getting back in step with a restored server, if anything.
+    fn resync_step(&self, space: SpaceId, payload: &[u8], applied: Option<&Applied>) -> Option<Step> {
+        let e = entry_of(payload)?;
+        let idx = e.index();
+        self.read(|s| {
+            let mut r = s.resync.get(&space)?.clone();
+            let local = s.logs.get(&space).map(|l| l.entries().to_vec()).unwrap_or_default();
+            let len = local.len() as u64;
+            if let Some(fork) = r.fork {
+                // The server's branch, entry by entry, each checked against the branch before it.
+                if idx != fork + r.branch.len() as u64 || branch_log(space, &local, fork, &r.branch, Some(&e)).is_none()
+                {
+                    return None;
+                }
+                r.branch.push(payload.to_vec());
+                return Some(Step::Branch(r));
+            }
+            if idx < len {
+                let i = usize::try_from(idx).ok()?;
+                if local.get(i) == Some(&e) {
+                    if idx != r.matched {
+                        return None;
+                    }
+                    r.matched += 1;
+                    if r.phase == Phase::Relaying && r.matched >= len {
+                        return Some(Step::Done(r.server_epoch, r.lacked_from));
+                    }
+                    return Some(Step::Set(r));
+                }
+                // Another entry at an index this device has: the server's log forks from it here. Only one that the
+                // log before it takes counts.
+                branch_log(space, &local, idx, &[], Some(&e))?;
+                r.fork = Some(idx);
+                r.branch = vec![payload.to_vec()];
+                if r.phase == Phase::Relaying {
+                    r.phase = Phase::Forked;
+                }
+                return Some(Step::Branch(r));
+            }
+            // Past this device's log: it took the entry (the server is ahead of it).
+            if matches!(applied, Some(Applied::Member(..))) && r.phase == Phase::Reading {
+                r.matched = idx + 1;
+                return Some(Step::Set(r));
+            }
+            None
+        })
+        .flatten()
+    }
+
+    /// A forked space whose server branch is now safe to take: it has every account this device saw removed (or
+    /// leave) after the fork out of the space, or added again on the branch, and an epoch newer than any key this
+    /// device holds. Then the branch becomes this device's log (its keys all stay), and the space reads the key log
+    /// again from the start for the new epoch's key. Returns whether it took it.
+    fn adopt_if_safe(&self, store: &mut Store, space: SpaceId) -> Result<bool, StoreError> {
+        let Some(r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Ok(false) };
+        let (Phase::Forked, Some(fork)) = (r.phase, r.fork) else { return Ok(false) };
+        let local: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
+        let Some(branch) = branch_log(space, &local, fork, &r.branch, None) else { return Ok(false) };
+        if !self.fork_settled(space, &local, fork, &branch) {
+            return Ok(false);
+        }
+        let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
+        // The keys of the epochs this device's own branch started after the fork are of a lineage the space left:
+        // they are set aside (kept, never sealed with), so the branch's keys of those numbers count.
+        let lineage: BTreeSet<u32> = local[from..]
+            .iter()
+            .filter_map(|e| match e.action() {
+                Action::Rotate { epoch } | Action::Follow { epoch, .. } => Some(*epoch),
+                _ => None,
+            })
+            .collect();
+        let aside: Vec<u32> = self
+            .read(|s| {
+                s.epochs
+                    .range((space, 0)..=(space, u32::MAX))
+                    .map(|((_, e), _)| *e)
+                    .filter(|e| lineage.contains(e))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sealed = store.keyring_set_aside(space, &aside)?;
+        // Their wraps aren't posted back either: the branch has its own keys of those numbers.
+        let received: Vec<(SpaceId, Vec<u8>)> = self
+            .read(|s| {
+                s.received
+                    .iter()
+                    .filter(|(sp, w)| {
+                        *sp != space
+                            || !matches!(KeyPayload::from_bytes(w), Ok(KeyPayload::Epoch(w)) if lineage.contains(&w.epoch()))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        store.set_keyring_secret(RECEIVED, &parked_bytes(&received))?;
+        let mut kept = self.read(|s| s.set_aside.clone()).unwrap_or_default();
+        kept.extend(sealed.into_iter().map(|(e, b)| (space, [&e.to_be_bytes()[..], &b].concat())));
+        store.set_keyring_secret(SET_ASIDE, &parked_bytes(&kept))?;
+        store.keyring_rewind(space, Seq::ZERO, Some(fork))?;
+        for e in &branch.entries()[from..] {
+            let bytes = KeyPayload::Member(e.clone()).to_bytes().map_err(|_| corrupt_log())?;
+            store.keyring_update(
+                space,
+                &KeyringUpdate { member: Some((e.index(), bytes)), ..KeyringUpdate::default() },
+            )?;
+        }
+        self.write(|s| {
+            for e in &aside {
+                s.epochs.remove(&(space, *e));
+            }
+            s.set_aside = kept;
+            s.received = received;
+            s.logs.insert(space, branch);
+            s.cursors.insert(space, Seq::ZERO);
+            s.resync.insert(space, Resync::reading());
+        });
+        self.save_resync(store)?;
+        Ok(true)
+    }
+
+    /// Whether the server's `branch` (forking from this device's `local` log at `fork`) is safe to take
+    /// ([`Self::branch_standing`]): every entry on it after the fork was signed with standing this device's own log
+    /// grants, and it gives no account another standing than that. Then, if this device saw anyone go, lose a role
+    /// with a new epoch, or move its box key or identity (a device revoked) after the fork, the branch has those
+    /// moves again (a `SetBox` or `Repin` by each such account) and an epoch started after the last of them: its key
+    /// is one none of them, and no revoked device, holds.
+    fn fork_settled(&self, space: SpaceId, local: &[Entry], fork: u64, branch: &Log) -> bool {
+        let Some(v) = self.branch_standing(space, local, fork, branch) else { return false };
+        if !v.over.is_empty() {
+            return false;
+        }
+        let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
+        let after = &branch.entries()[from.min(branch.len())..];
+        let mine = &local[from..];
+        let gone = crate::resync::gone(mine);
+        // A role change this device saw start an epoch (a right taken away).
+        let narrowed: Vec<SignPublic> = mine
+            .windows(2)
+            .filter_map(|w| match (w[0].action(), w[1].action()) {
+                (Action::SetRole { account, .. }, Action::Rotate { .. } | Action::Follow { .. }) => Some(*account),
+                _ => None,
+            })
+            .collect();
+        // An account that moved its box key or identity (a device revoked, or an identity replaced).
+        let moves = |e: &Entry| matches!(e.action(), Action::SetBox { .. } | Action::Repin { .. });
+        let boxes: Vec<SignPublic> = mine.iter().filter(|e| moves(e)).map(Entry::author).collect();
+        let moved_again = |who: &SignPublic| after.iter().any(|e| e.author() == *who && moves(e));
+        if !boxes.iter().all(moved_again) {
+            return false;
+        }
+        if gone.is_empty() && narrowed.is_empty() && boxes.is_empty() {
+            // Nothing this device saw that a key must move past.
+            return true;
+        }
+        let fix = |e: &Entry| match e.action() {
+            Action::SetRole { account, .. } => narrowed.contains(account),
+            Action::SetBox { .. } | Action::Repin { .. } => boxes.contains(&e.author()),
+            _ => crate::resync::gone(std::slice::from_ref(e)).iter().any(|who| gone.contains(who)),
+        };
+        let last = after.iter().rposition(fix).map_or(0, |i| i + 1);
+        after[last..].iter().any(|e| matches!(e.action(), Action::Rotate { .. } | Action::Follow { .. }))
+    }
+
+    /// How the server's `branch` stands by this device's own verified log (`local`, at its head). Standing on the
+    /// branch is followed entry by entry from what `local` grants: an account a trusted entry adds, invites, promotes
+    /// or moves to a new identity (`Repin`) gets that standing, and none other; an identity this device saw move after
+    /// the fork stands as the one it moved to. An entry after the fork counts only if its author's standing by that is
+    /// enough for it: an entry that only touches its author's own keys or membership (`SetBox`, binding its own
+    /// ML-KEM key, `Rotate`, `Leave`, `Decline`) needs none (an honest member that never saw its removal may post
+    /// one), a `Follow` may come from whom this device's log of the parent space says held its epoch, and anything
+    /// that changes who is in the space or with which role needs the author to be an admin by it. So an admin this
+    /// device saw removed, leave or lose the role after the fork can't sign a branch that brings it, or an account it
+    /// controls, back. `None` when an entry doesn't count (the space stays locked on that branch); otherwise the
+    /// accounts the branch gives another standing than that (to remove, or give their role back, there).
+    fn branch_standing(&self, space: SpaceId, local: &[Entry], fork: u64, branch: &Log) -> Option<BranchStanding> {
+        type Trust = BTreeMap<[u8; 32], (u16, bool)>;
+        let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
+        let head = Log::replay(space, local.iter().cloned()).ok()?;
+        let parent = head.parent().and_then(|p| self.read(|s| s.logs.get(&p).cloned()).flatten());
+        // What this device's log grants now: (role, whether a member rather than an invitee).
+        let mut trust: Trust = head.members().map(|(a, m)| (a.0, (m.role, true))).collect();
+        trust.extend(head.invited().map(|(a, m)| (a.0, (m.role, false))));
+        // Identities this device saw move after the fork, to the identity they moved to.
+        let mut moved: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
+        for e in &local[from..] {
+            if let Action::Repin { chain, .. } = e.action() {
+                for link in chain {
+                    moved.insert(link.old().0, e.author().0);
+                }
+            }
+        }
+        // The key `who` stands under: itself, or the identity this device saw it move to.
+        let id = |t: &Trust, who: &SignPublic| {
+            let mut k = who.0;
+            for _ in 0..=moved.len() {
+                if t.contains_key(&k) {
+                    break;
+                }
+                match moved.get(&k) {
+                    Some(n) => k = *n,
+                    None => break,
+                }
+            }
+            k
+        };
+        let mut on_branch = Log::replay(space, local[..from].iter().cloned()).ok()?;
+        for e in branch.entries().get(from..).unwrap_or_default() {
+            let author = e.author();
+            let mine = trust.get(&id(&trust, &author)).copied();
+            let counts = match e.action() {
+                Action::SetBox { .. } | Action::Rotate { .. } | Action::Leave | Action::Decline => true,
+                Action::BindPq { account, .. } if *account == author => true,
+                Action::Accept => mine.is_some(),
+                Action::Follow { parent_epoch, .. } => {
+                    mine.is_some_and(|(_, member)| member)
+                        || parent.as_ref().is_some_and(|p| {
+                            p.epoch() >= *parent_epoch && p.held_since(&author, *parent_epoch, |_| true)
+                        })
+                }
+                Action::Repin { chain, .. } => {
+                    mine.is_some() || chain.first().is_some_and(|l| trust.contains_key(&id(&trust, &l.old())))
+                }
+                _ => mine.is_some_and(|(role, member)| member && role == ROLE_ADMIN),
+            };
+            if !counts {
+                return None;
+            }
+            on_branch.apply(e.clone()).ok()?;
+            match e.action() {
+                Action::Add { account, role, .. } => {
+                    trust.insert(id(&trust, account), (*role, true));
+                }
+                Action::Invite { account, role, .. } => {
+                    trust.insert(id(&trust, account), (*role, false));
+                }
+                Action::SetRole { account, role } => {
+                    if let Some(t) = trust.get_mut(&id(&trust, account)) {
+                        t.0 = *role;
+                    }
+                }
+                Action::Remove { account } => {
+                    trust.remove(&id(&trust, account));
+                }
+                Action::Leave | Action::Decline => {
+                    trust.remove(&id(&trust, &author));
+                }
+                Action::Accept => {
+                    if let Some(t) = trust.get_mut(&id(&trust, &author)) {
+                        t.1 = true;
+                    }
+                }
+                Action::Repin { chain, .. } if !trust.contains_key(&author.0) => {
+                    if let Some(t) = chain.first().and_then(|l| trust.remove(&id(&trust, &l.old()))) {
+                        trust.insert(author.0, t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Who the branch gives another standing than this device's log: out there, only invited there, or with
+        // another role.
+        let mut over = Vec::new();
+        for (who, (role, member)) in on_branch
+            .members()
+            .map(|(a, m)| (a, (m.role, true)))
+            .chain(on_branch.invited().map(|(a, m)| (a, (m.role, false))))
+        {
+            match trust.get(&id(&trust, &who)) {
+                None => over.push((who, None)),
+                Some(&(_, false)) if member => over.push((who, None)),
+                Some(&(mine, true)) if member && mine != role => over.push((who, Some(mine))),
+                Some(&(mine, false)) if mine != role && (mine == ROLE_ADMIN || role == ROLE_ADMIN) => {
+                    over.push((who, None));
+                }
+                Some(_) => {}
+            }
+        }
+        Some(BranchStanding { over })
+    }
+
+    /// The accounts a forked space's server branch puts higher than this device's log lets it: whom an admin's device
+    /// removes there again ([`Self::removal_requests`]) and whom it gives back its lower role ([`Self::fork_demotions`]).
+    fn fork_over(&self, space: SpaceId) -> Vec<(SignPublic, Option<u16>)> {
+        let Some(r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Vec::new() };
+        let (Phase::Forked, Some(fork)) = (r.phase, r.fork) else { return Vec::new() };
+        let local: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
+        let Some(branch) = branch_log(space, &local, fork, &r.branch, None) else { return Vec::new() };
+        self.branch_standing(space, &local, fork, &branch).map(|v| v.over).unwrap_or_default()
+    }
+
+    /// The accounts this device saw go after a fork that the server's branch still has in the space: an admin's
+    /// device removes them there again ([`Self::removal_requests`]).
+    fn fork_removals(&self, space: SpaceId) -> Vec<SignPublic> {
+        self.fork_over(space).into_iter().filter_map(|(who, role)| role.is_none().then_some(who)).collect()
+    }
+
+    /// The accounts a forked space's server branch gives another role than this device's log does (a role change the
+    /// restore lost, such as a demotion), with the role to give back: an admin's device posts
+    /// [`Self::set_role_events`] for each.
+    pub fn fork_demotions(&self) -> Vec<(SpaceId, SignPublic, u16)> {
+        let forked: Vec<SpaceId> = self
+            .read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Forked).map(|(sp, _)| *sp).collect())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for space in forked {
+            if self.admin_log(space).is_err() {
+                continue;
+            }
+            for (who, role) in self.fork_over(space) {
+                if let Some(role) = role {
+                    out.push((space, who, role));
+                }
+            }
+        }
+        out
+    }
+
+    /// The server's branch of a forked space, as a log: where this device builds changes there (an admin removing
+    /// again whom it saw removed).
+    fn branch_of(&self, space: SpaceId) -> Option<Log> {
+        let r = self.read(|s| s.resync.get(&space).cloned()).flatten()?;
+        let (Phase::Forked, Some(fork)) = (r.phase, r.fork) else { return None };
+        let local: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
+        branch_log(space, &local, fork, &r.branch, None)
+    }
+
+    /// The server refused a pull of `space`'s key log for good: the account isn't a member there, maybe not yet (the
+    /// restore lost its membership, which a member's device may post back). The space keeps waiting, and a
+    /// handshake's list that leaves it out drops it.
+    pub fn key_refused(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        let mut changed = false;
+        self.write(|s| {
+            if let Some(r) = s.resync.get_mut(&space).filter(|r| r.phase == Phase::Reading && !r.refused) {
+                r.refused = true;
+                changed = true;
+            }
+        });
+        if changed {
+            self.save_resync(store)?;
+        }
+        Ok(())
+    }
+
+    /// A handshake's list dropped `space`: the account is out of it, so it isn't brought back in step any more.
+    pub fn resync_dropped(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        let mut had = false;
+        self.write(|s| {
+            had = s.resync.remove(&space).is_some() | s.recert.remove(&space);
+            s.wraps_due.retain(|(sp, _)| *sp != space);
+        });
+        if had {
+            self.save_resync(store)?;
+        }
+        Ok(())
+    }
+
+    /// The spaces reading their key log again whose pull the server hasn't refused.
+    pub fn settling_spaces(&self) -> Vec<SpaceId> {
+        self.read(|s| {
+            s.resync.iter().filter(|(_, r)| r.phase == Phase::Reading && !r.refused).map(|(sp, _)| *sp).collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The spaces whose restored server is behind this device's log: post [`Self::relay_events`] to each.
+    pub fn relay_spaces(&self) -> Vec<SpaceId> {
+        self.read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Relaying).map(|(sp, _)| *sp).collect())
+            .unwrap_or_default()
+    }
+
+    /// The membership entries this device verified that the restored server lacks, in order, whoever signed them: the
+    /// server checks each as it did the first time. `None` when nothing is due.
+    pub fn relay_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        let Some(r) = self.read(|s| s.resync.get(&space).cloned()).flatten() else { return Ok(None) };
+        if r.phase != Phase::Relaying {
+            return Ok(None);
+        }
+        let entries: Vec<Entry> = self.log(space).map(|l| l.entries().to_vec()).unwrap_or_default();
+        let from = usize::try_from(r.matched).unwrap_or(usize::MAX).min(entries.len());
+        // At most [`MAX_RELAY`] at a time (the server takes a bounded post): the next batch goes once these are back.
+        let out: Vec<Vec<u8>> = entries[from..]
+            .iter()
+            .take(MAX_RELAY)
+            .map(|e| KeyPayload::Member(e.clone()).to_bytes())
+            .collect::<Result<_, _>>()?;
+        Ok((!out.is_empty()).then_some(out))
+    }
+
+    /// The spaces where this device's certificate goes to the server again after a restore, once the space is back
+    /// in step: post [`Self::device_event`] to each, then [`Self::recert_done`].
+    pub fn recert_spaces(&self) -> Vec<SpaceId> {
+        self.read(|s| s.recert.iter().copied().filter(|sp| !s.resync.contains_key(sp)).collect()).unwrap_or_default()
+    }
+
+    /// The certificate went to `space` (or the server refused it for good).
+    pub fn recert_done(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.write(|s| {
+            s.recert.remove(&space);
+        });
+        self.save_resync(store)
+    }
+
+    /// The spaces where epoch keys this account was given go back to a restored server that lost them: post
+    /// [`Self::wrap_events`] to each, then [`Self::wraps_done`].
+    pub fn wrap_spaces(&self) -> Vec<SpaceId> {
+        self.read(|s| {
+            let all: BTreeSet<SpaceId> =
+                s.wraps_due.iter().map(|(sp, _)| *sp).filter(|sp| !s.resync.contains_key(sp)).collect();
+            all.into_iter().collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The epoch keys wrapped to this account that `space`'s restored server lost, as they were given (signed by
+    /// their admin or rotator): the server takes each from its recipient.
+    pub fn wrap_events(&self, space: SpaceId) -> Vec<Vec<u8>> {
+        self.read(|s| s.wraps_due.iter().filter(|(sp, _)| *sp == space).map(|(_, w)| w.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The epoch keys went back to `space` (or the server refused them for good).
+    pub fn wraps_done(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        self.write(|s| s.wraps_due.retain(|(sp, _)| *sp != space));
+        self.save_resync(store)
+    }
+
+    /// What goes back to `space`'s restored server once its log has this device's again: every member device's
+    /// certificate this device verified (one whose own device is gone would be lost) and the epoch key of each
+    /// epoch as wrapped to this account. Which of them the server lost isn't known (another member may have posted
+    /// the entries back first), so all go; the server keeps one key per epoch, as devices do.
+    fn due_back(&self, space: SpaceId) -> Vec<(SpaceId, Vec<u8>)> {
+        let log = self.log(space).unwrap_or_default();
+        let mut epochs = BTreeSet::new();
+        let mut out: Vec<(SpaceId, Vec<u8>)> = self
+            .read(|s| {
+                s.received
+                    .iter()
+                    .rev()
+                    .filter(|(sp, b)| {
+                        *sp == space
+                            && match KeyPayload::from_bytes(b) {
+                                // Of accounts the log still names: the server takes no other.
+                                Ok(KeyPayload::Device(c)) => {
+                                    log.member(&c.account).is_some() || log.invitation(&c.account).is_some()
+                                }
+                                Ok(KeyPayload::Epoch(w)) => w.epoch() <= log.epoch() && epochs.insert(w.epoch()),
+                                _ => false,
+                            }
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.reverse();
+        out
+    }
+
+    /// The keys this account may hand out (as an admin, or an epoch's rotator) for what a restored server lost from
+    /// index `from` (its log epoch was `epoch` there): each epoch started since, wrapped to every member, and for
+    /// the accounts those entries added with history, every key this device holds. A member whose device kept its
+    /// own wrap posts that back too; this covers the members none of whose devices did.
+    fn wrap_again(&self, space: SpaceId, epoch: u32, from: u64) -> Result<Vec<(SpaceId, Vec<u8>)>, KeysError> {
+        let Some(log) = self.log(space) else { return Ok(Vec::new()) };
+        let me = self.account.identity_public();
+        if log.member(&me).is_none() {
+            return Ok(Vec::new());
+        }
+        let lost = &log.entries()[usize::try_from(from).unwrap_or(usize::MAX).min(log.len())..];
+        let mut history = Vec::new();
+        for (i, e) in lost.iter().enumerate() {
+            match e.action() {
+                Action::Add { account, .. } => history.push(*account),
+                // An invitation without history started an epoch right after it (its binding aside).
+                Action::Invite { account, .. } => {
+                    let fresh = lost[i + 1..]
+                        .iter()
+                        .find(|n| !matches!(n.action(), Action::BindPq { .. }))
+                        .is_some_and(|n| matches!(n.action(), Action::Rotate { .. } | Action::Follow { .. }));
+                    if !fresh {
+                        history.push(*account);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let held: Vec<EpochKey> = self
+            .read(|s| s.epochs.range((space, 0)..=(space, log.epoch())).map(|(_, k)| k.clone()).collect())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for k in held.iter().filter(|k| log.may_wrap(&me, k.epoch)) {
+            if k.epoch > epoch {
+                out.extend(self.wrap_to_all(&log, k)?);
+                continue;
+            }
+            for who in &history {
+                if let Some(to) = log.recipient(who) {
+                    out.push(KeyPayload::Epoch(SignedWrap::new(&self.account, k, *who, &to)?).to_bytes()?);
+                }
+            }
+        }
+        Ok(out.into_iter().map(|w| (space, w)).collect())
+    }
+
+    /// The current epoch's key wrapped to every member again, by an admin or the epoch's rotator.
+    fn wrap_current(&self, space: SpaceId) -> Result<Vec<(SpaceId, Vec<u8>)>, KeysError> {
+        let Some(log) = self.log(space) else { return Ok(Vec::new()) };
+        let me = self.account.identity_public();
+        let Some(key) = self.read(|s| s.epochs.get(&(space, log.epoch())).cloned()).flatten() else {
+            return Ok(Vec::new());
+        };
+        if log.member(&me).is_none() || !log.may_wrap(&me, key.epoch) {
+            return Ok(Vec::new());
+        }
+        Ok(self.wrap_to_all(&log, &key)?.into_iter().map(|w| (space, w)).collect())
+    }
+
+    /// Keeps a wrap to this account or a member device's certificate as it came, to post it back to a restored
+    /// server that lost it: the newest [`MAX_RECEIVED`] of them.
+    fn keep_received(&self, store: &mut Store, space: SpaceId, payload: &[u8]) -> Result<(), StoreError> {
+        // One per epoch (an epoch has one key), so the list stays about as long as the space's devices and epochs.
+        let epoch_of = |b: &[u8]| match KeyPayload::from_bytes(b) {
+            Ok(KeyPayload::Epoch(w)) => Some(w.epoch()),
+            _ => None,
+        };
+        let mut all = self.read(|s| s.received.clone()).unwrap_or_default();
+        if all.iter().any(|(sp, w)| *sp == space && w == payload) {
+            return Ok(());
+        }
+        if let Some(e) = epoch_of(payload) {
+            all.retain(|(sp, w)| *sp != space || epoch_of(w) != Some(e));
+        }
+        all.push((space, payload.to_vec()));
+        all.drain(..all.len().saturating_sub(MAX_RECEIVED));
+        store.set_keyring_secret(RECEIVED, &parked_bytes(&all))?;
+        self.write(|s| s.received = all);
+        Ok(())
+    }
+
+    /// The key `current` seals with, before the pin.
+    fn current_key(&self, space: SpaceId) -> Option<EpochKey> {
+        self.read(|s| {
+            // Back in step with a restored server first: an epoch it lost may not seal anything before it has it again.
+            if s.resync.contains_key(&space) {
+                return None;
+            }
+            let cursor = s.cursors.get(&space).copied().unwrap_or(Seq::ZERO);
+            if s.holds.get(&space).is_some_and(|&upto| cursor < upto) {
+                return None;
+            }
+            // Someone left and the next epoch hasn't started: they hold the current key. Writes wait for it.
+            if s.logs.get(&space).is_some_and(|l| l.pending_rotation() || l.deleted()) {
+                return None;
+            }
+            // The backend removed an account the log still names: an admin's device removes it, and writes wait for
+            // the epoch that starts then (#188).
+            if !waiting_removals(s, space).is_empty() {
+                return None;
+            }
+            // The space hasn't heard this account moved to a new root key: the old one holds the current key.
+            if s.logs.get(&space).is_some_and(|l| self.repin_chain(s, l).is_some()) {
+                return None;
+            }
+            if let Some(log) = s.logs.get(&space).filter(|l| l.parents_since(0).next().is_some()) {
+                // The parent moved on, or is about to: someone who left it holds the space's current key.
+                if let Some(p) = self.parent_log(s, log)
+                    && (p.pending_rotation()
+                        || p.deleted()
+                        || self.repin_chain(s, p).is_some()
+                        || log.parent_epoch().is_none_or(|e| e < p.epoch()))
+                {
+                    return None;
+                }
+                // The newest key this device holds may be of an earlier epoch (the space left the parent this account is
+                // in, say): the log says which one counts.
+                return s.epochs.get(&(space, log.epoch())).cloned();
+            }
+            let newest = s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone());
+            // The log started an epoch whose key hasn't reached this device yet (a removal's rotation came, its wrap
+            // not yet): the newest key held is one a removed member may hold too. Writes wait for the new key.
+            if let (Some(k), Some(log)) = (&newest, s.logs.get(&space))
+                && k.epoch < log.epoch()
+            {
+                return None;
+            }
+            newest
+        })
+        .flatten()
     }
 
     /// The claims of invite codes this device holds and hasn't acted on, oldest first.
@@ -1812,6 +2539,22 @@ enum Child {
     Refused,
 }
 
+/// How a forked space's server branch stands by this device's own log ([`StoreKeyring::branch_standing`]).
+struct BranchStanding {
+    /// The accounts the branch puts higher than that log lets it: with the role to give back, or `None` to remove.
+    over: Vec<(SignPublic, Option<u16>)>,
+}
+
+/// What a key event does to a space getting back in step with a restored server ([`StoreKeyring::resync_step`]).
+enum Step {
+    /// Its state moves on.
+    Set(Resync),
+    /// The server's log forks from this device's: its branch grew (it may be safe to take now).
+    Branch(Resync),
+    /// The server has this device's log again; it lacked it from this epoch and index on.
+    Done(u32, u64),
+}
+
 enum Applied {
     Member(u64, Vec<u8>, Log),
     Device(DeviceId, SignPublic, SignPublic),
@@ -1826,6 +2569,29 @@ enum Applied {
     /// A removal request with the log's length when it came.
     Removal(Vec<u8>),
     Policy(Policy),
+}
+
+/// The server's branch of a log that forks from this device's `local` at `fork`: `local` up to it, then `branch` (and
+/// `next`), each entry checked by the log before it. `None` when one doesn't check.
+fn branch_log(space: SpaceId, local: &[Entry], fork: u64, branch: &[Vec<u8>], next: Option<&Entry>) -> Option<Log> {
+    let from = usize::try_from(fork).ok()?.min(local.len());
+    let mut log = Log::replay(space, local[..from].iter().cloned()).ok()?;
+    for e in branch.iter().filter_map(|b| entry_of(b)).chain(next.cloned()) {
+        log.apply(e).ok()?;
+    }
+    Some(log)
+}
+
+fn corrupt_log() -> StoreError {
+    StoreError::Corrupt("membership log".into())
+}
+
+/// A membership entry from its key event bytes.
+fn entry_of(b: &[u8]) -> Option<Entry> {
+    match KeyPayload::from_bytes(b) {
+        Ok(KeyPayload::Member(e)) => Some(e),
+        _ => None,
+    }
 }
 
 /// `who`, then each identity it moved to in `log` (`Repin`), in order.
@@ -1873,49 +2639,17 @@ impl Keyring for StoreKeyring {
     }
 
     fn current(&self, space: SpaceId) -> Option<EpochKey> {
-        self.read(|s| {
-            let cursor = s.cursors.get(&space).copied().unwrap_or(Seq::ZERO);
-            if s.holds.get(&space).is_some_and(|&upto| cursor < upto) {
-                return None;
-            }
-            // Someone left and the next epoch hasn't started: they hold the current key. Writes wait for it.
-            if s.logs.get(&space).is_some_and(|l| l.pending_rotation() || l.deleted()) {
-                return None;
-            }
-            // The backend removed an account the log still names: an admin's device removes it, and writes wait for
-            // the epoch that starts then (#188).
-            if !waiting_removals(s, space).is_empty() {
-                return None;
-            }
-            // The space hasn't heard this account moved to a new root key: the old one holds the current key.
-            if s.logs.get(&space).is_some_and(|l| self.repin_chain(s, l).is_some()) {
-                return None;
-            }
-            if let Some(log) = s.logs.get(&space).filter(|l| l.parents_since(0).next().is_some()) {
-                // The parent moved on, or is about to: someone who left it holds the space's current key.
-                if let Some(p) = self.parent_log(s, log)
-                    && (p.pending_rotation()
-                        || p.deleted()
-                        || self.repin_chain(s, p).is_some()
-                        || log.parent_epoch().is_none_or(|e| e < p.epoch()))
-                {
-                    return None;
-                }
-                // The newest key this device holds may be of an earlier epoch (the space left the parent this account is
-                // in, say): the log says which one counts.
-                return s.epochs.get(&(space, log.epoch())).cloned();
-            }
-            let newest = s.epochs.range((space, 0)..=(space, u32::MAX)).next_back().map(|(_, k)| k.clone());
-            // The log started an epoch whose key hasn't reached this device yet (a removal's rotation came, its wrap
-            // not yet): the newest key held is one a removed member may hold too. Writes wait for the new key.
-            if let (Some(k), Some(log)) = (&newest, s.logs.get(&space))
-                && k.epoch < log.epoch()
-            {
-                return None;
-            }
-            newest
-        })
-        .flatten()
+        let key = self.current_key(space)?;
+        // Never below the newest epoch this device verified a key of (design §6.5): a log that went back (a server
+        // that faked a restore, say) can't make it seal under a key a removed member holds. Under a parent the log
+        // says which epoch counts (the newest key held may be of another lineage), and its own checks hold.
+        let (newest, under) = self
+            .read(|s| {
+                let under = s.logs.get(&space).is_some_and(|l| l.parents_since(0).next().is_some());
+                (current_epoch(s, space), under)
+            })
+            .unwrap_or_default();
+        (under || newest.is_none_or(|n| key.epoch >= n)).then_some(key)
     }
 
     fn epoch(&self, space: SpaceId, epoch: u32) -> Option<EpochKey> {
@@ -1975,6 +2709,30 @@ impl Keyring for StoreKeyring {
 
     fn key_cursor(&self, space: SpaceId) -> Option<Seq> {
         Some(self.read(|s| s.cursors.get(&space).copied()).flatten().unwrap_or(Seq::ZERO))
+    }
+
+    fn restore(&self, store: &mut Store) -> Result<(), StoreError> {
+        StoreKeyring::restore(self, store).map(drop)
+    }
+
+    fn resyncing(&self) -> Vec<SpaceId> {
+        StoreKeyring::resyncing(self)
+    }
+
+    fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<CaughtUp, StoreError> {
+        StoreKeyring::caught_up(self, store, space)
+    }
+
+    fn key_refused(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        StoreKeyring::key_refused(self, store, space)
+    }
+
+    fn settling_spaces(&self) -> Vec<SpaceId> {
+        StoreKeyring::settling_spaces(self)
+    }
+
+    fn resync_dropped(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        StoreKeyring::resync_dropped(self, store, space)
     }
 
     /// A space opened private ahead of time ([`Self::open_private`]) that the server keeps readable (or server mode),
@@ -2049,6 +2807,15 @@ impl Keyring for StoreKeyring {
                 Ok(p) => self.read(|s| self.check(s, space, p)).flatten(),
                 Err(_) => None,
             }
+        };
+        // A space settling with a restored server: how its log compares with this device's ([`crate::resync`]).
+        let step = self.resync_step(space, payload, applied.as_ref());
+        // A wrap to this account, or a member device's certificate, kept as it came: a restored server that loses it
+        // gets it back from here.
+        let given = match (&applied, KeyPayload::from_bytes(payload)) {
+            (Some(Applied::Epoch(..)), Ok(KeyPayload::Epoch(w))) => w.to() == self.account.identity_public(),
+            (Some(Applied::Device(..)), Ok(KeyPayload::Device(_))) => true,
+            _ => false,
         };
         let mut u = KeyringUpdate { cursor: Some(seq), ..KeyringUpdate::default() };
         match &applied {
@@ -2142,6 +2909,40 @@ impl Keyring for StoreKeyring {
                 Some(Applied::Child(_)) | None => {}
             }
         });
+        match step {
+            None => {}
+            Some(Step::Set(r)) => {
+                // Relaying: the next batch may be due.
+                changed |= r.phase == Phase::Relaying;
+                self.write(|s| {
+                    s.resync.insert(space, r);
+                });
+                self.save_resync(store)?;
+            }
+            Some(Step::Branch(r)) => {
+                self.write(|s| {
+                    s.resync.insert(space, r);
+                });
+                self.save_resync(store)?;
+                // The engine reads the log again when the space is back to reading (`resyncing`).
+                changed |= self.adopt_if_safe(store, space)?;
+            }
+            Some(Step::Done(epoch, from)) => {
+                // What it lacked goes back: certificates, the epoch keys given to this account, and an admin's or
+                // rotator's keys for the members its lost entries added.
+                let mut due = self.due_back(space);
+                due.extend(self.wrap_again(space, epoch, from).unwrap_or_default());
+                self.write(|s| {
+                    s.resync.remove(&space);
+                    s.wraps_due.extend(due);
+                });
+                self.save_resync(store)?;
+                changed = true;
+            }
+        }
+        if given {
+            self.keep_received(store, space, payload)?;
+        }
         // The key or the log of a parent: what waited for it may open now.
         if opens && self.read(|s| !s.children.is_empty()).unwrap_or(false) {
             changed |= self.open_children(store)?;
@@ -2181,6 +2982,437 @@ mod tests {
             k.receive(store, space, Seq(seq), e).unwrap();
         }
         seq
+    }
+
+    /// The last handshake listed `space` (private) to the device of `st`.
+    fn grant_private(st: &mut Store, space: SpaceId) {
+        let g = SpaceGrant {
+            space,
+            kind: "notes".into(),
+            mode: SpaceMode::Private,
+            status: teisync_foundation::SpaceStatus::Active,
+            role: 1,
+            parent: None,
+        };
+        st.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[g]).unwrap();
+    }
+
+    /// Alice (admin) and Bob and Carol in a space; then Alice removes Bob, which starts epoch 1. Returns the log as
+    /// the server had it before the removal, then the removal's events.
+    fn with_removal(
+        alice: &StoreKeyring,
+        sa: &mut Store,
+        bob: &StoreKeyring,
+        carol: &StoreKeyring,
+        space: SpaceId,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut log: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        feed(alice, sa, space, &log, 0);
+        for card in [bob.card().unwrap(), carol.card().unwrap()] {
+            let add = alice.add_events(space, &card, 2).unwrap();
+            feed(alice, sa, space, &add, log.len() as u64);
+            log.extend(add);
+        }
+        let remove = alice.remove_events(space, bob.account.identity_public()).unwrap();
+        feed(alice, sa, space, &remove, log.len() as u64);
+        (log, remove)
+    }
+
+    /// A server that fakes a restore (a new backend epoch) and serves the log from before a removal can't make a
+    /// device seal under a key the removed member holds: the device keeps what it verified and seals nothing there
+    /// until the server's log has it again.
+    #[test]
+    fn a_faked_restore_seals_nothing_the_removed_member_holds() {
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let (before, remove) = with_removal(&alice, &mut sa, &bob, &carol, space);
+        let mut after = before.clone();
+        after.extend(remove);
+        catch_up(&carol, &mut sc, space, &after);
+        assert_eq!(carol.current(space).unwrap().epoch, 1);
+
+        // The fake: a new epoch, and the log before the removal, again and again.
+        for _ in 0..2 {
+            grant_private(&mut sc, space);
+            carol.restore(&mut sc).unwrap();
+            feed(&carol, &mut sc, space, &before, 0);
+            assert_eq!(carol.caught_up(&mut sc, space).unwrap(), CaughtUp::Changed);
+            assert_eq!(carol.relay_spaces(), vec![space], "it posts back what the server lacks");
+            assert!(carol.current(space).is_none(), "nothing sealed, under epoch 0 least of all");
+            assert!(carol.epoch(space, 1).is_some(), "the key it verified stays");
+            assert!(carol.log(space).unwrap().member(&bob.account.identity_public()).is_none(), "Bob stays out");
+        }
+        // Even if the server took the relay and then lost the epoch's wraps: the pin holds.
+        let relayed = carol.relay_events(space).unwrap().unwrap();
+        assert_eq!(relayed.len(), 2, "the removal and the rotation, as Alice signed them");
+    }
+
+    /// A real restore lost Alice's removal of Bob and the new epoch. Carol's device (which didn't sign them) posts
+    /// them back, then the key it was given; sealing resumes under epoch 1, and a new device of Carol's gets that key
+    /// from the server alone. Bob gets nothing of it.
+    #[test]
+    fn a_lost_removal_heals_by_relay() {
+        let (mut sa, mut sb, mut sc, mut sc2) = (store(), store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol_keys = Arc::new(AccountKeys::generate().unwrap());
+        let carol = StoreKeyring::open(&mut sc, carol_keys.clone()).unwrap();
+        let space = SpaceId::new_v7(2);
+        let (before, remove) = with_removal(&alice, &mut sa, &bob, &carol, space);
+        let mut after = before.clone();
+        after.extend(remove);
+        catch_up(&carol, &mut sc, space, &after);
+
+        grant_private(&mut sc, space);
+        carol.restore(&mut sc).unwrap();
+        feed(&carol, &mut sc, space, &before, 0);
+        assert_eq!(carol.caught_up(&mut sc, space).unwrap(), CaughtUp::Changed);
+        let relayed = carol.relay_events(space).unwrap().unwrap();
+        let mut server = before.clone();
+        server.extend(relayed);
+        catch_up(&carol, &mut sc, space, &server);
+        assert_eq!(carol.relay_spaces(), vec![]);
+        assert_eq!(carol.wrap_spaces(), vec![space], "its key for epoch 1 goes back");
+        let wraps = carol.wrap_events(space);
+        let kinds: Vec<_> = wraps
+            .iter()
+            .map(|w| match KeyPayload::from_bytes(w).unwrap() {
+                KeyPayload::Epoch(w) => format!("key {}", w.epoch()),
+                KeyPayload::Device(_) => "certificate".into(),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["certificate", "key 0", "key 1"],
+            "Alice's device certificate it verified, and its key of each epoch"
+        );
+        server.extend(wraps);
+        carol.wraps_done(&mut sc, space).unwrap();
+        catch_up(&carol, &mut sc, space, &server);
+        assert_eq!(carol.current(space).unwrap().epoch, 1, "sealing again, under the epoch Bob doesn't hold");
+
+        // A new device of Carol's, and Bob's, read the server's log alone.
+        let carol2 = StoreKeyring::open(&mut sc2, carol_keys).unwrap();
+        catch_up(&carol2, &mut sc2, space, &server);
+        assert_eq!(carol2.current(space).unwrap().epoch, 1);
+        catch_up(&bob, &mut sb, space, &server);
+        assert!(
+            bob.epoch(space, 1).is_none() && bob.log(space).unwrap().member(&bob.account.identity_public()).is_none()
+        );
+    }
+
+    /// After a restore the server's log forks from the device's where Alice had removed Bob: Dan got there first
+    /// (adding Erin). The device keeps its log and seals nothing until the branch has Bob out, with an epoch started
+    /// after; Alice's device (an admin) removes him there again, and then both take the branch.
+    #[test]
+    fn a_fork_seals_nothing_until_the_branch_removes_again() {
+        let (mut sa, mut sb, mut sc, mut sd) = (store(), store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let dan = StoreKeyring::open(&mut sd, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(3);
+        // Bob, Carol and Dan (an admin) are in before the backup.
+        let mut before: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        feed(&alice, &mut sa, space, &before, 0);
+        for (card, role) in [(bob.card().unwrap(), 2), (carol.card().unwrap(), 2), (dan.card().unwrap(), ROLE_ADMIN)] {
+            let add = alice.add_events(space, &card, role).unwrap();
+            feed(&alice, &mut sa, space, &add, before.len() as u64);
+            before.extend(add);
+        }
+        let remove = alice.remove_events(space, bob.account.identity_public()).unwrap();
+        feed(&alice, &mut sa, space, &remove, before.len() as u64);
+        let mut after = before.clone();
+        after.extend(remove);
+        for (k, st) in [(&carol, &mut sc), (&dan, &mut sd)] {
+            catch_up(k, st, space, &after);
+        }
+        assert_eq!(carol.current(space).unwrap().epoch, 1);
+
+        // The restored server: the backup, then Dan's rotation at the removal's place (Dan's device never saw it).
+        let (mut sd2, dan_keys) = (store(), dan.account.clone());
+        let dan2 = StoreKeyring::open(&mut sd2, dan_keys).unwrap();
+        catch_up(&dan2, &mut sd2, space, &before);
+        let erin = AccountKeys::generate().unwrap();
+        let rotate = dan2.add_events(space, &AccountCard::new(&erin).unwrap(), 2).unwrap();
+        let mut server = before.clone();
+        server.extend(rotate);
+        for (k, st) in [(&alice, &mut sa), (&carol, &mut sc)] {
+            grant_private(st, space);
+            k.restore(st).unwrap();
+            feed(k, st, space, &server, 0);
+            assert_eq!(k.caught_up(st, space).unwrap(), CaughtUp::Changed, "forked: it waits");
+            assert!(k.current(space).is_none(), "nothing sealed");
+            assert!(k.log(space).unwrap().member(&bob.account.identity_public()).is_none(), "its log stays");
+        }
+        assert_eq!(carol.removal_requests(), vec![], "Carol isn't an admin");
+        assert_eq!(alice.removal_requests(), vec![(space, bob.account.identity_public())], "Alice removes him again");
+
+        // Alice's removal on the branch, with an epoch newer than any key the devices hold: both take the branch, and
+        // read the log again for the new key.
+        let again = alice.remove_events(space, bob.account.identity_public()).unwrap();
+        let from = server.len() as u64;
+        server.extend(again.clone());
+        for (k, st) in [(&alice, &mut sa), (&carol, &mut sc)] {
+            feed(k, st, space, &again, from);
+            assert_eq!(k.resyncing(), vec![space], "took the branch: reading it again");
+            feed(k, st, space, &server, 0);
+            assert_eq!(k.caught_up(st, space).unwrap(), CaughtUp::Changed);
+            let epoch = k.current(space).unwrap().epoch;
+            assert_eq!(epoch, 2, "the epoch the branch started after removing Bob again");
+            assert!(k.epoch(space, 1).is_none(), "the left lineage's key is set aside, never sealed with");
+            assert!(k.epoch(space, 0).is_some());
+            assert!(k.log(space).unwrap().member(&bob.account.identity_public()).is_none());
+        }
+    }
+
+    /// Signs `action` by `who` on top of `log`, applies it, and returns it as a key event.
+    fn signed(log: &mut Log, who: &AccountKeys, action: Action) -> Vec<u8> {
+        let e = log.sign(who, action).unwrap();
+        log.apply(e.clone()).unwrap();
+        KeyPayload::Member(e).to_bytes().unwrap()
+    }
+
+    /// A removed or demoted admin, working with the server, signs a branch from before its removal: it adds an
+    /// account it controls as an admin, leaves, and that account starts an epoch. Carol's device never takes it and
+    /// never seals under its epochs; the same shape signed by Alice, still an admin by Carol's log, is taken.
+    #[test]
+    fn a_fork_signed_by_whom_the_device_saw_lose_rights_is_never_taken() {
+        for demote in [false, true] {
+            let (mut sa, mut sc) = (store(), store());
+            let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let bob = AccountKeys::generate().unwrap();
+            let puppet = AccountKeys::generate().unwrap();
+            let space = SpaceId::new_v7(4);
+            // Bob (an admin) and Carol are in before the backup.
+            let mut before: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+            feed(&alice, &mut sa, space, &before, 0);
+            for (card, role) in [(AccountCard::new(&bob).unwrap(), ROLE_ADMIN), (carol.card().unwrap(), 2)] {
+                let add = alice.add_events(space, &card, role).unwrap();
+                feed(&alice, &mut sa, space, &add, before.len() as u64);
+                before.extend(add);
+            }
+            // After it, lost by the restore: Alice removes Bob (with a new epoch), or demotes him to a writer.
+            let lost = if demote {
+                alice.set_role_events(space, bob.identity_public(), 2, &[1, 2]).unwrap()
+            } else {
+                alice.remove_events(space, bob.identity_public()).unwrap()
+            };
+            let mut after = before.clone();
+            after.extend(lost);
+            catch_up(&carol, &mut sc, space, &after);
+
+            // The server's branch, by Bob: his puppet as an admin, his leave, the puppet's new epoch.
+            let mut branch =
+                Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+            let mut server = before.clone();
+            server.push(signed(
+                &mut branch,
+                &bob,
+                Action::Add { account: puppet.identity_public(), boxk: puppet.box_public(), role: ROLE_ADMIN },
+            ));
+            server.push(signed(&mut branch, &bob, Action::Leave));
+            let next = branch.epoch() + 5;
+            server.push(signed(&mut branch, &puppet, Action::Rotate { epoch: next }));
+            grant_private(&mut sc, space);
+            carol.restore(&mut sc).unwrap();
+            feed(&carol, &mut sc, space, &server, 0);
+            assert_eq!(carol.caught_up(&mut sc, space).unwrap(), CaughtUp::Changed, "forked, and it stays so");
+            assert!(carol.current(space).is_none(), "nothing sealed (demoted: {demote})");
+            assert!(carol.resyncing().is_empty(), "the branch isn't taken");
+            assert_eq!(carol.relay_spaces(), vec![], "a fork, not a server behind");
+            assert!(carol.settling());
+            assert_eq!(carol.log(space).unwrap().len(), before_len(&after), "its own log stays");
+
+            // The same shape by Alice, an admin by Carol's log, removing Bob again: taken.
+            let mut branch =
+                Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+            let mut server = before.clone();
+            server.push(signed(
+                &mut branch,
+                &alice.account,
+                Action::Add { account: puppet.identity_public(), boxk: puppet.box_public(), role: ROLE_ADMIN },
+            ));
+            server.push(signed(&mut branch, &alice.account, Action::Remove { account: bob.identity_public() }));
+            let next = branch.epoch() + 5;
+            server.push(signed(&mut branch, &alice.account, Action::Rotate { epoch: next }));
+            let (mut sc2, carol2_keys) = (store(), carol.account.clone());
+            let carol2 = StoreKeyring::open(&mut sc2, carol2_keys).unwrap();
+            catch_up(&carol2, &mut sc2, space, &after);
+            grant_private(&mut sc2, space);
+            carol2.restore(&mut sc2).unwrap();
+            feed(&carol2, &mut sc2, space, &server, 0);
+            assert_eq!(carol2.caught_up(&mut sc2, space).unwrap(), CaughtUp::Reread, "taken (demoted: {demote})");
+            assert!(carol2.log(space).unwrap().member(&bob.identity_public()).is_none());
+        }
+    }
+
+    /// A branch that keeps an admin this device saw demoted (who signs nothing on it) stays locked until an admin
+    /// demotes it there again; an honest entry by a removed admin that never saw its removal (its own rotation) doesn't
+    /// lock the space for good once an admin removes it again with a newer epoch.
+    #[test]
+    fn a_fork_keeps_a_lost_demotion_and_takes_honest_entries_of_the_removed() {
+        for demote in [true, false] {
+            let (mut sa, mut sc) = (store(), store());
+            let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let (bob, dan) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+            let space = SpaceId::new_v7(5);
+            let mut before: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+            feed(&alice, &mut sa, space, &before, 0);
+            for (card, role) in [(AccountCard::new(&bob).unwrap(), ROLE_ADMIN), (carol.card().unwrap(), 2)] {
+                let add = alice.add_events(space, &card, role).unwrap();
+                feed(&alice, &mut sa, space, &add, before.len() as u64);
+                before.extend(add);
+            }
+            let lost = if demote {
+                alice.set_role_events(space, bob.identity_public(), 2, &[1, 2]).unwrap()
+            } else {
+                alice.remove_events(space, bob.identity_public()).unwrap()
+            };
+            let mut after = before.clone();
+            after.extend(lost);
+            catch_up(&carol, &mut sc, space, &after);
+            let mut branch =
+                Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+            let mut server = before.clone();
+            if demote {
+                // Alice adds Dan; Bob, still an admin there, signs nothing.
+                server.push(signed(
+                    &mut branch,
+                    &alice.account,
+                    Action::Add { account: dan.identity_public(), boxk: dan.box_public(), role: 2 },
+                ));
+            } else {
+                // Bob, who never saw his removal, starts an epoch.
+                let next = branch.epoch() + 1;
+                server.push(signed(&mut branch, &bob, Action::Rotate { epoch: next }));
+            }
+            let open = |server: &[Vec<u8>]| {
+                let mut st = store();
+                let k = StoreKeyring::open(&mut st, carol.account.clone()).unwrap();
+                catch_up(&k, &mut st, space, &after);
+                grant_private(&mut st, space);
+                k.restore(&mut st).unwrap();
+                feed(&k, &mut st, space, server, 0);
+                let caught = k.caught_up(&mut st, space).unwrap();
+                (k, caught)
+            };
+            let (k, caught) = open(&server);
+            assert_eq!(caught, CaughtUp::Changed, "locked (demoted: {demote})");
+            assert!(k.current(space).is_none());
+            let want =
+                if demote { vec![(bob.identity_public(), Some(2))] } else { vec![(bob.identity_public(), None)] };
+            assert_eq!(k.fork_over(space), want, "what an admin puts right there");
+
+            // Alice puts it right on the branch: demotes Bob again, or removes him with a newer epoch.
+            if demote {
+                server.push(signed(
+                    &mut branch,
+                    &alice.account,
+                    Action::SetRole { account: bob.identity_public(), role: 2 },
+                ));
+            } else {
+                server.push(signed(&mut branch, &alice.account, Action::Remove { account: bob.identity_public() }));
+                let next = branch.epoch() + 1;
+                server.push(signed(&mut branch, &alice.account, Action::Rotate { epoch: next }));
+            }
+            let (k, caught) = open(&server);
+            assert_eq!(caught, CaughtUp::Reread, "taken (demoted: {demote})");
+            assert!(k.log(space).unwrap().member(&bob.identity_public()).is_none_or(|m| m.role == 2));
+        }
+    }
+
+    /// A lost demotion of a writer to a reader, with the epoch it started: the branch is taken only once an admin
+    /// gives the role back there and an epoch starts after it.
+    #[test]
+    fn a_fork_waits_for_a_lost_narrowing_and_its_epoch() {
+        let (mut sa, mut sc) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let (dan, erin) = (AccountKeys::generate().unwrap(), AccountKeys::generate().unwrap());
+        let space = SpaceId::new_v7(6);
+        let mut before: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        feed(&alice, &mut sa, space, &before, 0);
+        for (card, role) in [(AccountCard::new(&dan).unwrap(), 2), (carol.card().unwrap(), 2)] {
+            let add = alice.add_events(space, &card, role).unwrap();
+            feed(&alice, &mut sa, space, &add, before.len() as u64);
+            before.extend(add);
+        }
+        // Dan goes from writer to reader (role 3 doesn't write): a new epoch, lost by the restore.
+        let lost = alice.set_role_events(space, dan.identity_public(), 3, &[1, 2]).unwrap();
+        assert_eq!(before_len(&lost), 2, "the role change and its epoch");
+        let mut after = before.clone();
+        after.extend(lost);
+        catch_up(&carol, &mut sc, space, &after);
+        let mut branch =
+            Log::replay(space, carol.log(space).unwrap().entries()[..before_len(&before)].to_vec()).unwrap();
+        let mut server = before.clone();
+        server.push(signed(
+            &mut branch,
+            &alice.account,
+            Action::Add { account: erin.identity_public(), boxk: erin.box_public(), role: 2 },
+        ));
+        let open = |server: &[Vec<u8>]| {
+            let mut st = store();
+            let k = StoreKeyring::open(&mut st, carol.account.clone()).unwrap();
+            catch_up(&k, &mut st, space, &after);
+            grant_private(&mut st, space);
+            k.restore(&mut st).unwrap();
+            feed(&k, &mut st, space, server, 0);
+            let caught = k.caught_up(&mut st, space).unwrap();
+            (k, caught)
+        };
+        let (k, caught) = open(&server);
+        assert_eq!(caught, CaughtUp::Changed, "locked");
+        assert_eq!(k.fork_over(space), vec![(dan.identity_public(), Some(3))]);
+        server.push(signed(&mut branch, &alice.account, Action::SetRole { account: dan.identity_public(), role: 3 }));
+        let (k, caught) = open(&server);
+        assert_eq!(caught, CaughtUp::Changed, "the role is back, but no epoch after it yet");
+        assert_eq!(k.fork_over(space), vec![]);
+        let next = branch.epoch() + 1;
+        server.push(signed(&mut branch, &alice.account, Action::Rotate { epoch: next }));
+        let (k, caught) = open(&server);
+        assert_eq!(caught, CaughtUp::Reread, "taken");
+        assert_eq!(k.log(space).unwrap().member(&dan.identity_public()).unwrap().role, 3);
+    }
+
+    /// The number of membership entries in a list of key events.
+    fn before_len(events: &[Vec<u8>]) -> usize {
+        events.iter().filter(|e| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_)))).count()
+    }
+
+    /// Only spaces the last handshake listed read again; one whose key log the server refuses (the account isn't in
+    /// it there) keeps reading for when it is let back in, but no longer keeps its place in the grants.
+    #[test]
+    fn a_restore_reads_listed_spaces_and_a_refusal_lets_go_of_the_grant() {
+        let (mut sa, mut sb) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let (space, gone) = (SpaceId::new_v7(3), SpaceId::new_v7(4));
+        let events = alice.create_events(space, 1).unwrap();
+        feed(&alice, &mut sa, space, &events, 0);
+        // Bob's space, which Alice was in and was removed from.
+        let mut log = bob.create_events(gone, 1).unwrap();
+        feed(&bob, &mut sb, gone, &log, 0);
+        let add = bob.add_events(gone, &alice.card().unwrap(), 2).unwrap();
+        feed(&bob, &mut sb, gone, &add, log.len() as u64);
+        log.extend(add);
+        let out = bob.remove_events(gone, alice.account.identity_public()).unwrap();
+        feed(&bob, &mut sb, gone, &out, log.len() as u64);
+        log.extend(out);
+        catch_up(&alice, &mut sa, gone, &log);
+        assert!(alice.log(gone).is_some());
+        assert_eq!(alice.restore(&mut sa).unwrap(), vec![space], "a space it left keeps its log, and isn't read");
+        assert_eq!(alice.settling_spaces(), vec![space]);
+        alice.key_refused(&mut sa, space).unwrap();
+        assert_eq!((alice.settling_spaces(), alice.resyncing()), (vec![], vec![space]));
+        assert!(alice.current(space).is_none());
     }
 
     #[test]

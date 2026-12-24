@@ -136,6 +136,45 @@ impl Store {
         Ok(())
     }
 
+    /// Rewinds `space`'s key cursor to `cursor` (back too) after a server restore (design §6.5), to read its key log
+    /// again; with `members_from`, the membership entries from that index on go (the device takes another branch of
+    /// the log in their place). Epoch keys always stay. One transaction.
+    pub fn keyring_rewind(&mut self, space: SpaceId, cursor: Seq, members_from: Option<u64>) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let s = space.as_bytes();
+        tx.exec("INSERT INTO _ts_key_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [s])?;
+        tx.exec("UPDATE _ts_key_space SET cursor = ?2 WHERE space = ?1", params![s, cursor.0 as i64])?;
+        if let Some(from) = members_from {
+            tx.exec("DELETE FROM _ts_key_member WHERE space = ?1 AND idx >= ?2", params![s, from as i64])?;
+        }
+        tx.exec("DELETE FROM _ts_meta WHERE k = ?1", [format!("{HOLD}{space}")])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes `epochs`' keys of `space` out of the keyring and returns them as stored (sealed), for the caller to keep
+    /// apart (design §6.5: a forked space's lineage it left). One transaction.
+    pub fn keyring_set_aside(&mut self, space: SpaceId, epochs: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, StoreError> {
+        let tx = self.conn.transaction()?;
+        let s = space.as_bytes();
+        let mut out = Vec::new();
+        for e in epochs {
+            let sealed: Option<Vec<u8>> = tx
+                .row(
+                    "SELECT sealed FROM _ts_key_epoch WHERE space = ?1 AND epoch = ?2",
+                    params![s, i64::from(*e)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(b) = sealed {
+                out.push((*e, b));
+                tx.exec("DELETE FROM _ts_key_epoch WHERE space = ?1 AND epoch = ?2", params![s, i64::from(*e)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Holds `space`'s sealing until its key cursor reaches `upto` (a removal this device posted but hasn't
     /// applied yet). Survives a restart.
     pub fn set_key_hold(&mut self, space: SpaceId, upto: Seq) -> Result<(), StoreError> {

@@ -336,6 +336,7 @@ pub(crate) fn drop_unless_pending(
             conn.exec(&format!("DELETE FROM {} WHERE _space = ?1 AND id = ?2", sqlite::table_name(c)), params![s, i])?;
         }
         conn.exec("DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3", params![s, coll.0, i])?;
+        crate::history::forget_record(conn, space, coll, id)?;
         tags.record(space, coll, id);
     }
     Ok(tags)

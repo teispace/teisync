@@ -24,6 +24,9 @@ pub const ACKED_RETAIN_BYTES: u64 = 32 << 20;
 /// The meta key of the last server database id this device synced with.
 const EPOCH: &str = "backend_epoch";
 
+/// The meta key set while the keyring has yet to read private spaces' key logs again after a restore.
+const KEYS_DUE: &str = "keys_restore_due";
+
 /// The meta key of when the kept change sets were last trimmed to [`ACKED_RETAIN_BYTES`].
 const TRIMMED: &str = "acked_trimmed_ms";
 
@@ -53,6 +56,8 @@ impl Store {
         let restored = known.is_some();
         if restored {
             tx.exec("UPDATE _ts_space SET applied_seq = 0", [])?;
+            // The keyring reads private spaces' key logs again ([`Store::key_restore_due`]), even after a crash now.
+            set_meta(&tx, KEYS_DUE, &[1])?;
             // Spaces read from their log, which may come as a snapshot (not those that sync by rules: they read
             // buckets).
             let spaces: Vec<Vec<u8>> = {
@@ -80,6 +85,18 @@ impl Store {
         }
         tx.commit()?;
         Ok(restored)
+    }
+
+    /// Whether the keyring still has to read private spaces' key logs again after a server restore (set with the
+    /// new epoch, so a crash in between doesn't skip it; [`Store::key_restore_done`] clears it).
+    pub fn key_restore_due(&self) -> Result<bool, StoreError> {
+        Ok(meta(&self.conn, KEYS_DUE)?.is_some())
+    }
+
+    /// The keyring read private spaces' key logs again after the restore.
+    pub fn key_restore_done(&mut self) -> Result<(), StoreError> {
+        self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [KEYS_DUE])?;
+        Ok(())
     }
 
     /// Change sets queued to go again after a server restore, in all spaces.
@@ -147,12 +164,16 @@ fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSe
 /// During a snapshot read the answer to a push comes before any page the server read after taking it (one
 /// connection, in order): a page read before it lacks the change and this adds it; one read after overwrites the
 /// record with the server's state, which has it.
+///
+/// When its effects go into the confirmed state here, its history entry is redone from that state (one entry per
+/// change, as for any change the server confirms); when they were there already, the entry stays as it is.
 pub(crate) fn repush_taken(
     conn: &Connection,
     schema: &Schema,
     change: ChangeId,
     seq: Seq,
     ops: Option<Vec<Op>>,
+    now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
     let mut touched = cs.ops.clone();
@@ -162,8 +183,15 @@ pub(crate) fn repush_taken(
         None => cs.ops,
     };
     let (stamp, mut counted) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new());
+    let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
     for op in &apply {
+        if let Some(b) = before.as_mut() {
+            b.note(conn, schema, space, op)?;
+        }
         apply_base(conn, schema, space, op, stamp, change, &mut counted)?;
+    }
+    if let Some(b) = before {
+        b.record(conn, schema, space, change, stamp, now_ms)?;
     }
     mark_applied(conn, space, change, seq, false)?;
     touched.extend(apply);
@@ -178,8 +206,9 @@ pub(crate) fn repush_held(conn: &Connection, schema: &Schema, change: ChangeId) 
 }
 
 /// The server refused a change queued to go again: it is listed in "Couldn't sync" with the code. When a snapshot
-/// replaced the confirmed state since, its effects leave with it (the device shows what the server has); otherwise
-/// they stay in the confirmed state, where the server accepted them once.
+/// replaced the confirmed state since, its effects leave with it (the device shows what the server has), and so does
+/// its history entry; otherwise they stay in the confirmed state, where the server accepted them once, with the
+/// entry.
 pub(crate) fn repush_refused(
     conn: &Connection,
     schema: &Schema,
@@ -192,5 +221,9 @@ pub(crate) fn repush_refused(
         "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
     )?;
-    if applied { Ok(ChangeTags::default()) } else { rebuild(conn, schema, space, &cs.ops) }
+    if applied {
+        return Ok(ChangeTags::default());
+    }
+    crate::history::forget_change(conn, change)?;
+    rebuild(conn, schema, space, &cs.ops)
 }

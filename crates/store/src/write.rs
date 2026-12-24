@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, Points, RecordId, SeriesKey, SpaceId, Stamp, Value};
-use teisync_merge::{FieldState, MutationCall, Op, SeriesChunk};
+use teisync_merge::{FieldState, MergeKind, MutationCall, Op, SeriesChunk};
 use teisync_schema::{Collection, CollectionKind, Schema};
 
 use crate::store::{CountedIn, apply_visible, load_visible};
@@ -22,6 +22,9 @@ pub struct Writer<'a> {
     mutation: Option<MutationCall>,
     tags: ChangeTags,
     counted: CountedIn,
+    /// The wall clock when the write started (ms): Trash expiry is counted by it, as `Store::trash` counts.
+    now_ms: u64,
+    before: crate::history::Before,
     /// Records this transaction wrote merge group fields of, and whether the device held them before it.
     held: BTreeMap<(CollectionId, RecordId), bool>,
 }
@@ -39,6 +42,7 @@ impl<'a> Writer<'a> {
         space: SpaceId,
         stamp: Stamp,
         change: ChangeId,
+        now_ms: u64,
     ) -> Self {
         Self {
             conn,
@@ -50,13 +54,27 @@ impl<'a> Writer<'a> {
             mutation: None,
             tags: ChangeTags::default(),
             counted: CountedIn::new(),
+            now_ms,
+            before: crate::history::Before::default(),
             held: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn finish(mut self) -> Result<(Vec<Op>, Option<MutationCall>, ChangeTags), StoreError> {
+    /// Notes that this write undoes `change` (record history, #172).
+    pub(crate) fn undoes(&self, change: ChangeId) -> Result<(), StoreError> {
+        crate::sql::Cached::exec(
+            self.conn,
+            "INSERT OR REPLACE INTO _ts_undone (change_id, undo) VALUES (?1, ?2)",
+            [change.as_bytes(), self.change.as_bytes()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        mut self,
+    ) -> Result<(Vec<Op>, Option<MutationCall>, ChangeTags, crate::history::Before), StoreError> {
         self.complete_merge_groups()?;
-        Ok((self.ops, self.mutation, self.tags))
+        Ok((self.ops, self.mutation, self.tags, self.before))
     }
 
     /// Writes the rest of every merge group (design §4.2) this transaction wrote part of, with the values this device
@@ -158,7 +176,9 @@ impl<'a> Writer<'a> {
     fn apply(&mut self, op: &Op) -> Result<(), StoreError> {
         // A counter counts each change once, as the sum of what the change gave the field (a create's value, adds):
         // `counted` carries that across this transaction's ops, as every other device applies them. Adds to one
-        // field are summed into one when the change set is made.
+        // field are summed into one when the change set is made. Records whose collection keeps history are noted
+        // as they were first.
+        self.before.note(self.conn, self.schema, self.space, op)?;
         apply_visible(
             self.conn,
             self.schema,
@@ -281,10 +301,16 @@ impl<'a> Writer<'a> {
         self.push(Op::Put { coll: cid, rec, tag, key: key.into(), value: value.into() })
     }
 
-    /// Deletes a key from a `map` field.
+    /// Deletes a key from a `map` field (not `map<max>` or `map<min>`, whose keys are only put).
     pub fn del_key(&mut self, coll: &str, rec: RecordId, field: &str, key: &str) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
         let tag = Self::tag(c, field)?;
+        if matches!(c.merge_kind(tag), Some(MergeKind::MapMax | MergeKind::MapMin)) {
+            return Err(StoreError::Invalid(format!(
+                "field `{}.{field}` keeps each key's extreme: keys aren't deleted",
+                c.name
+            )));
+        }
         self.push(Op::Del { coll: cid, rec, tag, key: key.into() })
     }
 
@@ -300,9 +326,15 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Brings a deleted record back.
+    /// Brings a deleted record back. [`StoreError::Expired`] when it is past its collection's `retention_days` in
+    /// Trash (design §6.5): it left Trash for good, and the server would refuse the restore.
     pub fn restore(&mut self, coll: &str, rec: RecordId) -> Result<(), StoreError> {
-        let (_, cid) = self.table(coll)?;
+        let (c, cid) = self.table(coll)?;
+        if let Some(r) = load_visible(self.conn, self.schema, self.space, cid, rec)?
+            && crate::history::expired(c, &r, self.now_ms)
+        {
+            return Err(StoreError::Expired { collection: c.name.clone(), id: rec });
+        }
         self.push(Op::Restore { coll: cid, rec })
     }
 
