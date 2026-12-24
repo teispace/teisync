@@ -105,14 +105,17 @@ impl Watch {
     }
 
     /// Notes the claims of this device that `cs` (sequenced, now in the base) lost: its own, if `ours` and a field
-    /// holds another change's value; otherwise one of this device's that held a field before `cs` took it.
+    /// holds another value; otherwise one of this device's that held a field before `cs` took it with another
+    /// value. A field holding the value claimed (this device's earlier claim of it, say) is no loss. `again`: `cs`
+    /// was applied before and is met again (the stream after its ack, a log read again), so only a winner that
+    /// changes now is news: a loss the app was told of (and may have dismissed) isn't told again.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn after(
         self,
         conn: &Connection,
         space: SpaceId,
         cs: &ChangeSet,
-        ours: bool,
+        (ours, again): (bool, bool),
         now_ms: u64,
         tags: &mut ChangeTags,
     ) -> Result<(), StoreError> {
@@ -123,11 +126,15 @@ impl Watch {
         for ((coll, rec, tag), value) in &self.claims {
             let now = winner(load_base(conn, space, *coll, *rec)?.as_ref().and_then(|r| r.fields.get(tag)));
             let Some((holder, _, held)) = now else { continue };
+            let before = self.before.get(&(*coll, *rec, *tag)).and_then(Option::as_ref);
+            if again && before.is_some_and(|(was, _, _)| *was == holder) {
+                continue;
+            }
             let lost = if ours {
-                (holder != cs.change_id).then(|| (cs.change_id, value.clone()))
+                (holder != cs.change_id && held != *value).then(|| (cs.change_id, value.clone()))
             } else {
-                match self.before.get(&(*coll, *rec, *tag)) {
-                    Some(Some((was, by, v))) if Some(*by) == me && *was != holder => Some((*was, v.clone())),
+                match before {
+                    Some((was, by, v)) if Some(*by) == me && *was != holder && held != *v => Some((*was, v.clone())),
                     _ => None,
                 }
             };
@@ -179,7 +186,7 @@ pub(crate) fn resequence(
         save_base(conn, space, &rec)?;
     }
     let ours = meta(conn, "device_id")?.and_then(|b| DeviceId::from_slice(&b)) == Some(cs.device_id);
-    watch.after(conn, space, cs, ours, now_ms, &mut tags)?;
+    watch.after(conn, space, cs, (ours, true), now_ms, &mut tags)?;
     tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, recs)?);
     Ok(tags)
 }

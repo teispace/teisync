@@ -535,6 +535,7 @@ impl Store {
         let mut counted = CountedIn::new();
         // Its history entry is redone from what the server made of it.
         let mut before = crate::history::Before::confirmed(true);
+        let claims = crate::claims::Watch::before(&tx, &self.schema, space, &cs.ops)?;
         for op in &cs.ops {
             if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)? {
                 continue;
@@ -543,6 +544,7 @@ impl Store {
             apply_base(&tx, &self.schema, space, op, (seq, stamp), cs.change_id, &mut counted)?;
         }
         before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
+        claims.after(&tx, space, &cs, (true, false), self.wall.now_ms(), &mut tags)?;
         let again = crate::applied::again(&self.schema, cs.ops.iter().chain(&touched));
         mark_applied(&tx, space, change, seq, false, again)?;
         touched.extend(cs.ops);
@@ -861,7 +863,7 @@ pub(crate) fn apply_one(
     // Our own change's claims now have their seq: what the device shows of them is redone from the base (they ranked
     // as pending there), and a claim it lost is noted.
     let recs = claims.records();
-    claims.after(conn, space, cs, ours, now_ms, &mut tags)?;
+    claims.after(conn, space, cs, (ours, false), now_ms, &mut tags)?;
     if own && !recs.is_empty() {
         tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, recs)?);
     }

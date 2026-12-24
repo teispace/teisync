@@ -195,6 +195,7 @@ pub(crate) fn repush_taken(
     };
     let (stamp, mut counted, mut tags) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new(), ChangeTags::default());
     let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
+    let claims = crate::claims::Watch::before(conn, schema, space, &apply)?;
     for op in &apply {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
         if crate::recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
@@ -208,6 +209,8 @@ pub(crate) fn repush_taken(
     if let Some(b) = before {
         b.record(conn, schema, space, change, stamp, now_ms)?;
     }
+    let cs = ChangeSet { ops: apply.clone(), ..cs };
+    claims.after(conn, space, &cs, (true, false), now_ms, &mut tags)?;
     let again = crate::applied::again(schema, touched.iter().chain(&apply));
     mark_applied(conn, space, change, seq, false, again)?;
     touched.extend(apply);

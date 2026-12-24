@@ -191,6 +191,21 @@ fn the_first_claim_in_the_servers_order_wins() {
     assert_eq!(lost, vec![mine.unwrap(), late.unwrap()]);
     b.dismiss_lost_claims(&lost).unwrap();
     assert_eq!(b.lost_claims().unwrap(), vec![]);
+
+    // A loss is told once: dismissed, it doesn't come back when the stream brings the change after its ack.
+    b.write(space, |w| w.set("task", task, "handle", "zed")).unwrap();
+    server.push(&mut b, space);
+    let lost: Vec<_> = b.lost_claims().unwrap().into_iter().map(|l| l.change).collect();
+    assert_eq!(lost.len(), 1);
+    b.dismiss_lost_claims(&lost).unwrap();
+    server.pull(&mut b, space);
+    assert_eq!(b.lost_claims().unwrap(), vec![]);
+
+    // Claiming the value the field already holds again (a form saved twice) loses nothing.
+    a.write(space, |w| w.set("task", task, "handle", "ann")).unwrap();
+    server.sync(&mut a, space);
+    assert_eq!(a.lost_claims().unwrap(), vec![]);
+    server.pull(&mut b, space);
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
 }
 
