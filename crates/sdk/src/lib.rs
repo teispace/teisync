@@ -636,8 +636,7 @@ impl Client {
         let http = open_http(config.server.as_deref(), &config.token, &rt, &store, &changes)?;
         let seqs = ephemeral::Seqs::new(store.lock().unwrap_or_else(PoisonError::into_inner).ephemeral_floor()?);
         let mailbox = Arc::new(mailbox::Mailbox::default());
-        rt.spawn(d.run(rx, mailbox.clone()));
-        Ok(Self {
+        let client = Self {
             #[cfg(feature = "share")]
             live: share_live::LiveLinks::open(&store)?,
             store,
@@ -657,7 +656,11 @@ impl Client {
             keys,
             #[cfg(feature = "http")]
             http,
-        })
+        };
+        // A removed device erases what it holds, as `Client::wipe` does, before the status says so.
+        let erase = client.erase();
+        rt.spawn(d.on_revoked(move || _ = erase.run()).run(rx, client.mailbox.clone()));
+        Ok(client)
     }
 
     /// Starts syncing.
@@ -1004,7 +1007,9 @@ impl Client {
         self.read(|s| s.window(id))
     }
 
-    /// The sync status, live.
+    /// The sync status, live. [`SyncStatus::Revoked`]: the server said this device was removed from its account, and
+    /// the device erased what it held for it, as [`Client::wipe`] does; remove the account root key from the
+    /// platform key store and tell the person.
     pub fn status(&self) -> watch::Receiver<SyncStatus> {
         self.status.clone()
     }

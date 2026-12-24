@@ -1,0 +1,2 @@
+change: §8b: a removed device erases itself (`DeviceRevoked`): the server marks the `unauthorized` error that ends its session `device_revoked` (sync.proto `Error` field 6, additive), and the device wipes its data and keys, then turns its status to `Revoked` (client.v1 `SYNC_STATUS_REVOKED = 5`); `SpaceRevoked` is the existing list of spaces; clients skip unknown frame kinds
+why: Teiride needs a lost or removed phone to erase what it holds when it next connects (#182)

@@ -51,6 +51,15 @@ public enum SyncStatus
    * <code>SYNC_STATUS_LIVE = 4;</code>
    */
   SYNC_STATUS_LIVE(4),
+  /**
+   * <pre>
+   * This device was removed from its account: it erased what it held for the account, and sync stays off. Remove
+   * the account root key from the platform key store and open a new client after the next sign-in.
+   * </pre>
+   *
+   * <code>SYNC_STATUS_REVOKED = 5;</code>
+   */
+  SYNC_STATUS_REVOKED(5),
   UNRECOGNIZED(-1),
   ;
 
@@ -90,6 +99,15 @@ public enum SyncStatus
    * <code>SYNC_STATUS_LIVE = 4;</code>
    */
   public static final int SYNC_STATUS_LIVE_VALUE = 4;
+  /**
+   * <pre>
+   * This device was removed from its account: it erased what it held for the account, and sync stays off. Remove
+   * the account root key from the platform key store and open a new client after the next sign-in.
+   * </pre>
+   *
+   * <code>SYNC_STATUS_REVOKED = 5;</code>
+   */
+  public static final int SYNC_STATUS_REVOKED_VALUE = 5;
 
 
   @java.lang.Override
@@ -117,6 +135,7 @@ public enum SyncStatus
       case 2: return SYNC_STATUS_OFFLINE;
       case 3: return SYNC_STATUS_CONNECTING;
       case 4: return SYNC_STATUS_LIVE;
+      case 5: return SYNC_STATUS_REVOKED;
       default: return null;
     }
   }

@@ -573,7 +573,7 @@ since the server opens old values by it.
 | S→C | `Poke` | "space S has reached seq N" (also the silent-push payload) |
 | both | `Ping` / `Pong` | keepalive (30 s; dropped at 75 s), token expiry countdown |
 | C→S | `Refresh` | new token on the open socket |
-| S→C | `Error` | stable code: `forbidden`, `invalid`, `too_large`, `clock_ahead`, `must_resync`, `upgrade_required`, `retry_after`, … |
+| S→C | `Error` | stable code: `forbidden`, `invalid`, `too_large`, `clock_ahead`, `must_resync`, `upgrade_required`, `retry_after`, …; a removed device's `unauthorized` is marked `device_revoked` (§8b) |
 | both | `Blob*` | negotiate, presign, commit (§9) |
 
 ### 6.3 Streams (partial sync)
@@ -2487,6 +2487,19 @@ export class TeisyncEvents {
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
   store. "Keep a copy" is `copy_to_local` into a local space.
+- **A removed device erases itself** (`DeviceRevoked`, #182). When another of the account's devices or the app's
+  backend removes a device (§7.3), the server ends its session with an `unauthorized` `Error` marked
+  `device_revoked` (sync.proto field 6): at once on an open connection, else at its next handshake, which the
+  server refuses whatever token it holds. A device that knows the mark erases what it holds for the account as
+  `wipe()` does (nothing is flushed: the server takes nothing from it any more), stops for good, and only then turns
+  its status to `Revoked` (`SYNC_STATUS_REVOKED`), so an app that sees it knows the data is gone; it removes the
+  account root key from its key store and tells the person. A device that predates the mark reads a plain
+  `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never makes
+  a device erase itself. The server's word is enough, as it is for refusing the device: a removal by the backend
+  is signed by nothing the device could check, and the device can't sync again either way.
+  `SpaceRevoked` needs nothing new: a space the account lost access to leaves the handshake's or an open
+  connection's list of spaces, and the device drops it (above). Clients skip a frame kind newer than they are
+  (its body decodes as none) instead of dropping the connection, so later server frames are additive.
 - **Client sync** is a state machine with no I/O of its own. It is fed events (connected, frame, timer, app
   foreground) and returns actions, so the simulator and every platform drive the same code.
 - **Ports** the host provides: `Transport` (native networking on phones for size and background sessions; tungstenite

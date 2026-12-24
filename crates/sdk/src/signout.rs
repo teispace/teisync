@@ -5,13 +5,58 @@
 //! synced" from [`Client::pending_summary`] and let the person sync (flush again), discard
 //! ([`Client::discard_pending`]) or stay signed in; then [`Client::wipe`] and remove the account root key from the
 //! platform key store.
+//!
+//! A device removed from its account (by another of its devices or the app's backend) erases itself the same way
+//! when the server says so, and [`Client::status`] turns [`SyncStatus::Revoked`](crate::SyncStatus::Revoked)
+//! once it is done (design §8b).
 
-use std::sync::PoisonError;
+#[cfg(any(feature = "files", feature = "private"))]
+use std::sync::Weak;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use teisync_store::PendingChange;
 
 use crate::{ChangeId, Client, Error, Store};
+
+/// What a wipe erases, held apart from the client so the background task can erase it too: the server said this
+/// device was removed. The tasks are held weakly, so this keeps none of them alive.
+pub(crate) struct Erase {
+    store: Arc<Mutex<Store>>,
+    ring: Option<Arc<teisync_client::StoreKeyring>>,
+    #[cfg(feature = "files")]
+    files: Option<Weak<crate::files::Files>>,
+    #[cfg(feature = "private")]
+    keys: Option<Weak<crate::private::Keys>>,
+}
+
+impl Erase {
+    /// Stops the key and file tasks, scrubs the database, zeroes the keys in memory and deletes staged uploads and
+    /// cached downloads. Everything is tried, the first failure returned.
+    pub(crate) fn run(&self) -> Result<(), Error> {
+        #[cfg(feature = "private")]
+        if let Some(k) = self.keys.as_ref().and_then(Weak::upgrade) {
+            k.set_on(false);
+        }
+        #[cfg(feature = "files")]
+        let files = self.files.as_ref().and_then(Weak::upgrade);
+        #[cfg(feature = "files")]
+        if let Some(f) = &files {
+            f.set_on(false);
+        }
+        let wiped = self.store.lock().unwrap_or_else(PoisonError::into_inner).wipe();
+        // The keys go even when the database couldn't be scrubbed.
+        if let Some(r) = &self.ring {
+            r.forget();
+        }
+        #[cfg(feature = "files")]
+        if let Some(f) = &files {
+            f.wipe().map_err(crate::StoreError::File)?;
+        }
+        wiped?;
+        Ok(())
+    }
+}
 
 /// How often [`Client::flush`] looks at the outbox while it waits.
 const FLUSH_POLL: Duration = Duration::from_millis(50);
@@ -84,14 +129,19 @@ impl Client {
     /// account root key from the platform key store, and open a new client for the next account.
     pub fn wipe(&self) -> Result<(), Error> {
         self.stop();
-        self.store.lock().unwrap_or_else(PoisonError::into_inner).wipe()?;
-        if let Some(r) = &self.ring {
-            r.forget();
+        self.erase().run()
+    }
+
+    /// What [`Client::wipe`] erases; the background task erases it too when the server says this device was
+    /// removed.
+    pub(crate) fn erase(&self) -> Erase {
+        Erase {
+            store: self.store.clone(),
+            ring: self.ring.clone(),
+            #[cfg(feature = "files")]
+            files: self.files.as_ref().map(Arc::downgrade),
+            #[cfg(feature = "private")]
+            keys: self.keys.as_ref().map(Arc::downgrade),
         }
-        #[cfg(feature = "files")]
-        if let Some(f) = &self.files {
-            f.wipe().map_err(crate::StoreError::File)?;
-        }
-        Ok(())
     }
 }

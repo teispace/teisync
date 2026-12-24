@@ -766,6 +766,9 @@ enum SyncStatus {
   SYNC_STATUS_CONNECTING = 3;
   // Live: changes flow both ways.
   SYNC_STATUS_LIVE = 4;
+  // This device was removed from its account: it erased what it held for the account, and sync stays off. Remove
+  // the account root key from the platform key store and open a new client after the next sign-in.
+  SYNC_STATUS_REVOKED = 5;
 }
 
 // One status update (the first item is the current status).

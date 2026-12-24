@@ -1174,6 +1174,10 @@ public nonisolated enum Teisync_Client_V1_SyncStatus: SwiftProtobuf.Enum, Swift.
 
   /// Live: changes flow both ways.
   case live // = 4
+
+  /// This device was removed from its account: it erased what it held for the account, and sync stays off. Remove
+  /// the account root key from the platform key store and open a new client after the next sign-in.
+  case revoked // = 5
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -1187,6 +1191,7 @@ public nonisolated enum Teisync_Client_V1_SyncStatus: SwiftProtobuf.Enum, Swift.
     case 2: self = .offline
     case 3: self = .connecting
     case 4: self = .live
+    case 5: self = .revoked
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -1198,6 +1203,7 @@ public nonisolated enum Teisync_Client_V1_SyncStatus: SwiftProtobuf.Enum, Swift.
     case .offline: return 2
     case .connecting: return 3
     case .live: return 4
+    case .revoked: return 5
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -1209,6 +1215,7 @@ public nonisolated enum Teisync_Client_V1_SyncStatus: SwiftProtobuf.Enum, Swift.
     .offline,
     .connecting,
     .live,
+    .revoked,
   ]
 
 }
@@ -8823,7 +8830,7 @@ nonisolated extension Teisync_Client_V1_SchemaFormat: SwiftProtobuf._ProtoNamePr
 }
 
 nonisolated extension Teisync_Client_V1_SyncStatus: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SYNC_STATUS_UNSPECIFIED\0\u{1}SYNC_STATUS_STOPPED\0\u{1}SYNC_STATUS_OFFLINE\0\u{1}SYNC_STATUS_CONNECTING\0\u{1}SYNC_STATUS_LIVE\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SYNC_STATUS_UNSPECIFIED\0\u{1}SYNC_STATUS_STOPPED\0\u{1}SYNC_STATUS_OFFLINE\0\u{1}SYNC_STATUS_CONNECTING\0\u{1}SYNC_STATUS_LIVE\0\u{1}SYNC_STATUS_REVOKED\0")
 }
 
 nonisolated extension Teisync_Client_V1_FileMode: SwiftProtobuf._ProtoNameProviding {

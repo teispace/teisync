@@ -422,7 +422,7 @@ impl<S: SyncStore> Server<S> {
         // A removed device stays out, whatever token it holds.
         let registered = self.store.device(tenant, account, *device).await?;
         if registered.is_some_and(|d| d.revoked_ms.is_some()) {
-            return Err(CoreError::Refused(ErrorKind::Unauthorized, "this device was removed".into()));
+            return Err(CoreError::DeviceRevoked);
         }
         let sign_key = registered.map(|d| SignPublic(d.sign_key));
         let mut listed: Vec<(SpaceInfo, u16)> =

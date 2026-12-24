@@ -27,6 +27,10 @@ pub enum CoreError {
     /// A change couldn't be encoded.
     #[error("couldn't encode a change")]
     Encode,
+    /// The device was removed from its account: it stays out, whatever token it holds, and is told to erase what
+    /// it holds for the account (design §8b).
+    #[error("unauthorized: this device was removed")]
+    DeviceRevoked,
 }
 
 impl CoreError {
@@ -39,6 +43,7 @@ impl CoreError {
             Self::Corrupt(_) => ErrorKind::Corrupt,
             Self::FieldKey(_) => ErrorKind::Retry,
             Self::Encode => ErrorKind::Internal,
+            Self::DeviceRevoked => ErrorKind::Unauthorized,
         }
     }
 }

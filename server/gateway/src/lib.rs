@@ -487,6 +487,26 @@ impl Conn {
     }
 
     /// Sends a last error and ends the connection for `reason`; always `false`.
+    /// Ends the session of a device removed from its account, telling it to erase what it holds (design §8b): an
+    /// `unauthorized` error marked `device_revoked`, which a device that predates the mark takes as a plain one.
+    /// Returns `false` (the connection ends).
+    async fn revoked(&mut self) -> bool {
+        self.reason = "removed";
+        self.quiet = false;
+        let message = "this device was removed";
+        metrics().error(ErrorKind::Unauthorized);
+        self.happened(&inspect::Happened {
+            what: "error",
+            op: self.op,
+            kind: Some(ErrorKind::Unauthorized),
+            space: None,
+            message: Some(message.into()),
+            retry_after_ms: 0,
+        });
+        self.send(vec![Incoming::DeviceRevoked { message: message.into() }]).await;
+        false
+    }
+
     async fn close(&mut self, reason: &'static str, kind: ErrorKind, message: impl Into<String>) -> bool {
         self.reason = reason;
         // A routine end is no refusal: the inspector keeps it only as the close reason.
@@ -737,6 +757,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         conn.op = "hello";
         let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
+            Err(CoreError::DeviceRevoked) => {
+                metrics().request("hello", false, start.elapsed());
+                conn.revoked().await;
+                return;
+            }
             Err(e) => {
                 metrics().request("hello", false, start.elapsed());
                 log_failure("hello", &e);
@@ -1044,9 +1069,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Some(signal::Signal::Reauthenticate(device)) if device == session.device => {
                         conn.close("reauth", ErrorKind::Retry, "the credential changed: connect again").await
                     }
-                    Some(signal::Signal::DeviceRemoved(device)) if device == session.device => {
-                        conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await
-                    }
+                    Some(signal::Signal::DeviceRemoved(device)) if device == session.device => conn.revoked().await,
                     Some(signal::Signal::AccountErased(account)) if account == session.account => {
                         conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
                     }
@@ -1212,7 +1235,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         };
         let mine = devices.iter().find(|d| d.device == session.device);
         if mine.is_some_and(|d| d.revoked_ms.is_some()) {
-            return conn.close("removed", ErrorKind::Unauthorized, "this device was removed").await;
+            return conn.revoked().await;
         }
         if mine.is_none() && session.sign_key.is_some() {
             // Registered at the handshake and gone now: erasing the account removes its devices.

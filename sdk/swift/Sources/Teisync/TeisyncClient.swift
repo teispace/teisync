@@ -2300,7 +2300,9 @@ public final class TeisyncClient: @unchecked Sendable {
 
     // MARK: Streams
 
-    /// The sync status: the current one first, then each change (coalesced while the reader is busy).
+    /// The sync status: the current one first, then each change (coalesced while the reader is busy). `.revoked`:
+    /// this device was removed from its account and erased what it held; remove the account root key from the
+    /// Keychain and tell the person.
     public func status() throws -> TeisyncStream<SyncStatus> {
         try stream(.status, Teisync_Client_V1_StatusRequest()) { (item: Teisync_Client_V1_StatusItem) in item.status }
     }

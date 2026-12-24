@@ -1,6 +1,7 @@
 package com.teispace.teisync
 
 import com.google.protobuf.ByteString
+import com.teispace.teisync.proto.client.v1.StatusItem
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -306,6 +307,14 @@ class TeisyncClientTest {
         }
         client.close()
         assertEquals("cancelled", pending.await())
+    }
+
+    @Test
+    fun aRevokedStatusDecodes() {
+        // status = SYNC_STATUS_REVOKED (5): the device was removed and erased what it held (design §8b).
+        val item = StatusItem.parseFrom(byteArrayOf(0x08, 0x05))
+        assertEquals(SyncStatus.SYNC_STATUS_REVOKED, item.status)
+        assertEquals(5, SyncStatus.SYNC_STATUS_REVOKED.number)
     }
 
     @Test

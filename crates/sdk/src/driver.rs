@@ -46,6 +46,8 @@ pub(crate) struct Driver {
     seen_ms: u64,
     /// How many times the task woke (for the tests that prove an idle client sleeps).
     wakes: Arc<AtomicU64>,
+    /// Erases what the device holds for the account, when the server says the device was removed.
+    on_revoked: Option<Box<dyn Fn() + Send>>,
 }
 
 async fn recv(link: &mut Option<Link>) -> Option<Vec<u8>> {
@@ -86,7 +88,15 @@ impl Driver {
             presence,
             seen_ms: 0,
             wakes: Arc::default(),
+            on_revoked: None,
         }
+    }
+
+    /// Runs `erase` when the server says this device was removed, before the status turns
+    /// [`SyncStatus::Revoked`]. Without it the store alone is wiped.
+    pub(crate) fn on_revoked(mut self, erase: impl Fn() + Send + 'static) -> Self {
+        self.on_revoked = Some(Box::new(erase));
+        self
     }
 
     /// When the engine next needs a tick, as a timer deadline: its own deadline, capped by [`SAFETY_NET`] while
@@ -221,6 +231,16 @@ impl Driver {
                         }
                     }
                     Action::Watchers { space, channel, watchers } => self.presence.told(space, channel, watchers),
+                    // Erased before the status says so (the engine's `Status(Revoked)` comes after this action).
+                    Action::Revoked => {
+                        self.drop_link();
+                        match &self.on_revoked {
+                            Some(erase) => erase(),
+                            None => {
+                                let _ = self.store.lock().unwrap_or_else(PoisonError::into_inner).wipe();
+                            }
+                        }
+                    }
                     // `ConnectAfter`: the engine's next deadline carries the reconnect (see `next_wake`).
                     _ => {}
                 }
