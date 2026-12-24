@@ -2587,7 +2587,8 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   client standing in for the platform.
 - **Offload.** `offload(value)` drops this device's cached copy of a file and keeps the ref, and returns the bytes
   freed; `fetch` downloads it again when it is opened. A file still waiting to upload, or one of a local space, is
-  refused, since its staged copy is the only one. A file past its field's `retain` can't come back once offloaded.
+  refused, since its staged copy is the only one. Its variants' cached copies go too (each comes down again when
+  shown), except one this device must keep. A file past its field's `retain` can't come back once offloaded.
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.
