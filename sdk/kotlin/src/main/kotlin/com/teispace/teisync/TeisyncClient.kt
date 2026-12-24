@@ -65,6 +65,7 @@ import com.teispace.teisync.proto.client.v1.QuarantinedReply
 import com.teispace.teisync.proto.client.v1.QueryReply
 import com.teispace.teisync.proto.client.v1.SearchReply
 import com.teispace.teisync.proto.client.v1.HistoryReply
+import com.teispace.teisync.proto.client.v1.Touched
 import com.teispace.teisync.proto.client.v1.TrashReply
 import com.teispace.teisync.proto.client.v1.UndoReply
 import com.teispace.teisync.proto.client.v1.ReadSeriesReply
@@ -76,6 +77,7 @@ import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
+import com.teispace.teisync.proto.client.v1.VerifyRecordReply
 import com.teispace.teisync.proto.client.v1.ReportTransferReply
 import com.teispace.teisync.proto.client.v1.TransferPlanReply
 import com.teispace.teisync.proto.client.v1.planDownloadRequest
@@ -223,6 +225,7 @@ import com.teispace.teisync.proto.client.v1.subscribeRequest
 import com.teispace.teisync.proto.client.v1.unpinRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
+import com.teispace.teisync.proto.client.v1.verifyRecordRequest
 import com.teispace.teisync.proto.client.v1.wakeSpaceRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
 import com.teispace.teisync.proto.client.v1.wipeRequest
@@ -233,9 +236,13 @@ import kotlin.concurrent.write
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import com.teispace.teisync.proto.client.v1.ContactRecoveryAskReply
 import com.teispace.teisync.proto.client.v1.ContactRecoveryCodeReply
@@ -427,6 +434,16 @@ public typealias UndoSkip = com.teispace.teisync.proto.client.v1.UndoSkip
  * (`hasExpiresMs()` false when its collection keeps Trash until emptied).
  */
 public typealias TrashItem = com.teispace.teisync.proto.client.v1.TrashItem
+
+/**
+ * A record's signature, checked ([TeisyncClient.verifyRecord]): `status` (only `SIGNATURE_STATUS_INTACT` verifies),
+ * `device` and `identity` (the account identity that certified the device; empty unless the signature verifies),
+ * `signedMs`, the `signedMap` values by field name, the fields `editedList` since, and the `problem` when invalid.
+ */
+public typealias RecordSignature = com.teispace.teisync.proto.client.v1.RecordSignature
+
+/** What a record's signature says of it now ([RecordSignature.getStatus]). */
+public typealias SignatureStatus = com.teispace.teisync.proto.client.v1.SignatureStatus
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** An ask to this account as another account's recovery contact. */
@@ -660,6 +677,9 @@ public class TeisyncClient(
 
     private fun cancel(id: Long) = ifOpen { NativeBridge.cancel(it, id) }
 
+    /** Whether [close] has run. */
+    private val closed: Boolean get() = lock.read { handle == 0L }
+
     /** Runs one unary method and returns the encoded reply. */
     internal suspend fun call(method: Method, request: MessageLite): ByteArray {
         val body = request.toByteArray()
@@ -785,6 +805,90 @@ public class TeisyncClient(
     /** What changed, after every local write and every applied server batch. */
     public fun changes(): Flow<ChangesItem> =
         stream(Method.METHOD_CHANGES, changesRequest {}) { ChangesItem.parseFrom(it) }
+
+    // Live reads
+
+    /**
+     * A live list for a screen: a collection's records in a space ([list]) now, then again each time a change touches
+     * that collection there and the list is different. A collector that falls behind gets the newest list, not every
+     * one in between. Cancelling the collector stops it; closing the client ends it with a [CancellationException],
+     * as [changes] does.
+     */
+    public fun observeList(space: ByteString, collection: String, trash: Boolean = false): Flow<List<Row>> =
+        observing({ item -> item.recordsList.any { it.space == space && it.collection == collection } }) {
+            list(space, collection, trash)
+        }
+
+    /**
+     * A live record for a detail screen: [get] now, then again each time a change touches that record and it is
+     * different (null once it is gone; a deleted record is still returned, see `hasDeleted()`). Ends as [observeList]
+     * does.
+     */
+    public fun observeRecord(space: ByteString, collection: String, id: ByteString): Flow<Row?> =
+        observing({ item ->
+            item.recordsList.any { it.space == space && it.collection == collection && it.idsList.contains(id) }
+        }) {
+            get(space, collection, id)
+        }
+
+    /**
+     * A live query: [query] now, then again each time a change touches one of [collections] (table or kv, by name, in
+     * any space) and the rows are different. Name every collection the SQL reads: the SQL itself is not parsed. Ends
+     * as [observeList] does.
+     */
+    public fun observeQuery(
+        sql: String,
+        args: List<Value> = emptyList(),
+        collections: Set<String>,
+    ): Flow<List<List<Value>>> = observe(collections) { query(sql, args) }
+
+    /**
+     * Any read made live: [read] now, then again each time a change touches one of [collections] (table or kv, by
+     * name; only in [space] when given) and its result is different. For reads the other `observe` methods don't
+     * cover, such as several reads combined into one UI state. Ends as [observeList] does.
+     */
+    public fun <T> observe(collections: Set<String>, space: ByteString? = null, read: suspend () -> T): Flow<T> {
+        val named = { t: Touched -> t.collection in collections && (space == null || t.space == space) }
+        return observing({ item -> item.recordsList.any(named) || item.kvList.any(named) }, read)
+    }
+
+    /**
+     * Reads now, then after each change [touches] matches (or after the change stream lagged), emitting only new
+     * results. The change stream opens before the first read, so a write between the two is not missed, and the
+     * changes that arrive during a read are coalesced into one more read.
+     */
+    private fun <T> observing(touches: (ChangesItem) -> Boolean, read: suspend () -> T): Flow<T> = channelFlow {
+        // Holds at most one pending "read again", however many changes arrive meanwhile.
+        val dirty = Channel<Unit>(Channel.CONFLATED)
+        // Undispatched, the engine stream is open (and has asked for its first item) before the first read.
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                changes().collect { if (it.lagged || touches(it)) dirty.trySend(Unit) }
+                dirty.close()
+            } catch (e: Throwable) {
+                // The client closed (a CancellationException) or the stream failed: the reads end with it.
+                dirty.close(e)
+                throw e
+            }
+        }
+        // A read that fails because the client closed (with a re-read still pending, or mid-read) ends the flow the
+        // way the changes stream does, not with the read's error.
+        suspend fun readOrEnd(): T =
+            try {
+                read()
+            } catch (e: TeisyncException) {
+                if (closed) throw engineCancelled() else throw e
+            }
+        var last = readOrEnd()
+        send(last)
+        for (signal in dirty) {
+            val now = readOrEnd()
+            if (now != last) {
+                last = now
+                send(now)
+            }
+        }
+    }.conflate()
 
     /**
      * Other devices' ephemeral messages as they arrive (a message without a value: that device left). An item with
@@ -1320,6 +1424,23 @@ public class TeisyncClient(
             this.id = id
         }
         return HistoryReply.parseFrom(call(Method.METHOD_HISTORY, request)).entriesList
+    }
+
+    /**
+     * Checks the signature of a record of a `signed = true` collection (design §7.8): who signed it (device and account
+     * identity), when, the signed values, and whether it still verifies (`SIGNATURE_STATUS_INTACT`; an edit since leaves
+     * it `SIGNATURE_STATUS_EDITED`). A client opened with an account signs each record it creates in such a collection;
+     * without one the create fails with `ERROR_CODE_INVALID`. Null when this device doesn't hold the record. Local: no
+     * keys, no network.
+     */
+    public suspend fun verifyRecord(space: ByteString, collection: String, id: ByteString): RecordSignature? {
+        val request = verifyRecordRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        val reply = VerifyRecordReply.parseFrom(call(Method.METHOD_VERIFY_RECORD, request))
+        return if (reply.hasSignature()) reply.signature else null
     }
 
     /**

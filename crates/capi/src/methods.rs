@@ -1337,6 +1337,14 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.dismiss_left_spaces(&spaces).map_err(sdk)?;
             pb::DismissLeftSpacesReply {}.encode_to_vec()
         }
+        Ok(Method::VerifyRecord) => {
+            let r: pb::VerifyRecordRequest = decode(req)?;
+            let signature = client
+                .verify_record(convert::space(&r.space)?, &r.collection, convert::record(&r.id)?)
+                .map_err(sdk)?
+                .map(convert::record_signature);
+            pb::VerifyRecordReply { signature }.encode_to_vec()
+        }
         Ok(Method::LostClaims) => {
             decode::<pb::LostClaimsRequest>(req)?;
             let lost = client.lost_claims().map_err(sdk)?;

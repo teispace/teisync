@@ -299,6 +299,45 @@ final class TeisyncTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testLiveReads() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let note = try await client.write(space: space, [.create("note", ["body": .text("one")])]).created[0]
+        var lists = client.observeList(space: space, collection: "note").makeAsyncIterator()
+        var records = client.observeRecord(space: space, collection: "note", id: note).makeAsyncIterator()
+        var counts = client.observeQuery("SELECT count(*) FROM c_note", collections: ["note"]).makeAsyncIterator()
+        // Each starts with what is there now; its change stream is open by then, so no later write is missed.
+        let first = try await lists.next()
+        XCTAssertEqual(first?.count, 1)
+        let record = try await records.next()
+        XCTAssertEqual(record??.fields["body"]?.textValue, "one")
+        let count = try await counts.next()
+        XCTAssertEqual(count?.first?.first?.i64Value, 1)
+
+        // Writes elsewhere (another space, a kv collection) don't make a new list.
+        try await client.write(space: newSpace(), [.create("note", ["body": .text("elsewhere")])])
+        try await client.write(space: space, [.kvPut("prefs", key: Data("k".utf8), .text("v"))])
+        try await client.write(space: space, [.create("note", ["body": .text("two")])])
+        let second = try await lists.next()
+        XCTAssertEqual(second?.map { $0.fields["body"]?.textValue }, ["one", "two"])
+        // The query reads every space, so the other space's note counts too (a count in between may be skipped).
+        var n: Int64 = 0
+        while n != 3 { n = try await counts.next()?.first?.first?.i64Value ?? 3 }
+
+        // The record changes only with its own writes.
+        try await client.write(space: space, [.set("note", id: note, "body", .text("edited"))])
+        let edited = try await records.next()
+        XCTAssertEqual(edited??.fields["body"]?.textValue, "edited")
+
+        let third = try await lists.next()
+        XCTAssertEqual(third?.first?.fields["body"]?.textValue, "edited")
+
+        // Closing the client ends them.
+        client.close()
+        let end = try await lists.next()
+        XCTAssertNil(end)
+    }
+
     func testCloseWhileCallsAreInFlight() async throws {
         // close() on one thread while others call in: every call either completes, sees the client closed, or is
         // cancelled by the close; none touches a freed handle.
@@ -861,6 +900,42 @@ final class TeisyncTests: XCTestCase {
             _ = try await it.next()
             XCTFail("a closed client ends its streams")
         } catch is CancellationError {}
+    }
+
+    func testSignedRecordsVerify() async throws {
+        let signed = """
+        version = 1
+        [collections.service]
+        id = 1
+        signed = true
+        fields = { work = { tag = 1, type = "text" }, sig = { tag = 9, type = "bytes", signature = true } }
+        """
+        let space = newSpace()
+        let plain = try TeisyncClient(schema: signed)
+        do {
+            _ = try await plain.write(space: space, [.create("service", ["work": .text("new chain")])])
+            XCTFail("signing needs an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        plain.close()
+
+        let client = try TeisyncClient(schema: signed, accountRoot: Data(repeating: 9, count: 32))
+        let id = try await client.write(space: space, [.create("service", ["work": .text("new chain")])]).created[0]
+        var sig = try await client.verifyRecord(space: space, collection: "service", id: id)
+        XCTAssertEqual(sig?.status, .intact)
+        XCTAssertEqual(sig?.device, client.deviceID)
+        let card = try await client.accountCard()
+        XCTAssertEqual(sig?.identity, card.identity)
+        XCTAssertEqual(sig?.signed["work"]?.textValue, "new chain")
+
+        _ = try await client.write(space: space, [.set("service", id: id, "work", .text("new chain and tyre"))])
+        sig = try await client.verifyRecord(space: space, collection: "service", id: id)
+        XCTAssertEqual(sig?.status, .edited)
+        XCTAssertEqual(sig?.edited, ["work"])
+        let none = try await client.verifyRecord(space: space, collection: "service", id: newSpace())
+        XCTAssertNil(none)
+        client.close()
     }
 
     func testInvitationsNeedAnAccountAndAServer() async throws {

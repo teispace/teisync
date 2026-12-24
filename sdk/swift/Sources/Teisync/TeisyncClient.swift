@@ -132,6 +132,12 @@ public typealias UndoSkip = Teisync_Client_V1_UndoSkip
 /// A deleted record that can still be restored: `collection`, `row`, `deletedMs` and `expiresMs` (`hasExpiresMs`
 /// false when its collection keeps Trash until emptied).
 public typealias TrashItem = Teisync_Client_V1_TrashItem
+/// A record's signature, checked (`verifyRecord`): `status` (only `.intact` verifies), `device` and `identity` (the
+/// account identity that certified the device; empty unless the signature verifies), `signedMs`, the `signed` values
+/// by field name, the fields `edited` since, and the `problem` when `.invalid`.
+public typealias RecordSignature = Teisync_Client_V1_RecordSignature
+/// What a record's signature says of it now (`RecordSignature.status`).
+public typealias SignatureStatus = Teisync_Client_V1_SignatureStatus
 /// An open request to link a new device to this account.
 public typealias PendingLink = Teisync_Client_V1_PendingLink
 /// An ask to this account as another account's recovery contact.
@@ -524,6 +530,9 @@ public final class TeisyncClient: @unchecked Sendable {
         }
     }
 
+    /// Whether `close()` has run.
+    private var isClosed: Bool { lock.read { handle == nil } }
+
     /// Runs `body` with the live handle; does nothing when the client is closed.
     private func ifOpen(_ body: (OpaquePointer) -> Void) {
         lock.read {
@@ -703,6 +712,19 @@ public final class TeisyncClient: @unchecked Sendable {
         req.id = id
         let reply: Teisync_Client_V1_HistoryReply = try await call(.history, req)
         return reply.entries
+    }
+
+    /// Checks the signature of a record of a `signed = true` collection (design §7.8): who signed it (device and
+    /// account identity), when, the signed values, and whether it still verifies (`.intact`; an edit since leaves it
+    /// `.edited`). A client opened with an account signs each record it creates in such a collection; without one the
+    /// create throws `.invalid`. nil when this device doesn't hold the record. Local: no keys, no network.
+    public func verifyRecord(space: Data, collection: String, id: Data) async throws -> RecordSignature? {
+        var req = Teisync_Client_V1_VerifyRecordRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_VerifyRecordReply = try await call(.verifyRecord, req)
+        return reply.hasSignature ? reply.signature : nil
     }
 
     /// Undoes a change from `history(space:collection:id:)` with a new change that syncs like any write: fields back
@@ -2346,6 +2368,110 @@ public final class TeisyncClient: @unchecked Sendable {
     /// What changed, after every local write and every applied server batch.
     public func changes() throws -> TeisyncStream<ChangesItem> {
         try stream(.changes, Teisync_Client_V1_ChangesRequest()) { (item: ChangesItem) in item }
+    }
+
+    // MARK: Live reads
+
+    /// A live list for a screen: a collection's records in a space (`list(space:collection:trash:)`) now, then again
+    /// each time a change touches that collection there and the list is different. A reader that falls behind gets
+    /// the newest list, not every one in between. Ending the iteration (or cancelling its task) stops it; closing the
+    /// client ends it.
+    public func observeList(
+        space: Data, collection: String, trash: Bool = false
+    ) -> AsyncThrowingStream<[Row], Error> {
+        observing({ item in item.records.contains { $0.space == space && $0.collection == collection } }) {
+            try await self.list(space: space, collection: collection, trash: trash)
+        }
+    }
+
+    /// A live record for a detail screen: `get(space:collection:id:)` now, then again each time a change touches
+    /// that record and it is different (nil once it is gone; a deleted record is still returned, see `hasDeleted`).
+    /// Ends as `observeList(space:collection:trash:)` does.
+    public func observeRecord(space: Data, collection: String, id: Data) -> AsyncThrowingStream<Row?, Error> {
+        observing({ item in
+            item.records.contains { $0.space == space && $0.collection == collection && $0.ids.contains(id) }
+        }) {
+            try await self.get(space: space, collection: collection, id: id)
+        }
+    }
+
+    /// A live query: `query(_:_:)` now, then again each time a change touches one of `collections` (table or kv,
+    /// by name, in any space) and the rows are different. Name every collection the SQL reads: the SQL itself is not
+    /// parsed. Ends as `observeList(space:collection:trash:)` does.
+    public func observeQuery(
+        _ sql: String, _ args: [Value] = [], collections: Set<String>
+    ) -> AsyncThrowingStream<[[Value]], Error> {
+        observe(collections: collections) { try await self.query(sql, args) }
+    }
+
+    /// Any read made live: `read` now, then again each time a change touches one of `collections` (table or kv, by
+    /// name; only in `space` when given) and its result is different. For reads the other `observe` methods don't
+    /// cover, such as several reads combined into one view model. Ends as `observeList(space:collection:trash:)` does.
+    public func observe<T: Equatable & Sendable>(
+        collections: Set<String>, space: Data? = nil, _ read: @escaping @Sendable () async throws -> T
+    ) -> AsyncThrowingStream<T, Error> {
+        observing({ item in
+            let named = { (t: Teisync_Client_V1_Touched) in
+                collections.contains(t.collection) && (space == nil || t.space == space)
+            }
+            return item.records.contains(where: named) || item.kv.contains(where: named)
+        }, read)
+    }
+
+    /// Reads now, then after each change `touches` matches (or after the change stream lagged), yielding only new
+    /// results. The change stream opens before the first read, so a write between the two is not missed, and the
+    /// changes that arrive during a read are coalesced into one more read.
+    private func observing<T: Equatable & Sendable>(
+        _ touches: @escaping @Sendable (ChangesItem) -> Bool, _ read: @escaping @Sendable () async throws -> T
+    ) -> AsyncThrowingStream<T, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let changes: TeisyncStream<ChangesItem>
+            do {
+                changes = try self.changes()
+            } catch {
+                continuation.finish(throwing: error)
+                return
+            }
+            // Holds at most one pending "read again", however many changes arrive meanwhile.
+            let (dirty, mark) = AsyncThrowingStream<Void, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            let watcher = Task {
+                do {
+                    for try await item in changes where item.lagged || touches(item) {
+                        mark.yield()
+                    }
+                    mark.finish()
+                } catch {
+                    mark.finish(throwing: error)
+                }
+            }
+            let reader = Task {
+                do {
+                    var last = try await read()
+                    continuation.yield(last)
+                    for try await _ in dirty {
+                        let now = try await read()
+                        if now != last {
+                            last = now
+                            continuation.yield(now)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    // The reader stopped iterating, or the client closed (also when a read was pending or under way
+                    // then, which fails as closed): that ends it, as it ends the changes stream.
+                    if error is CancellationError || self.isClosed {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                watcher.cancel()
+            }
+            continuation.onTermination = { _ in
+                reader.cancel()
+                watcher.cancel()
+            }
+        }
     }
 
     /// Other devices' ephemeral messages as they arrive (a message without a value: that device left).

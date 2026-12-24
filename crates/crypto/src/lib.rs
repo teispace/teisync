@@ -18,6 +18,7 @@
 //! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment, and
 //!   the copies of live messages sealed for a link's holders.
 //! - [`share_proof`]: the proof a link's holder gives that it opened the link, to follow its live part.
+//! - [`signed`]: signed records: a device's signature over what a record's create wrote, kept in the record.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
 //! hybrid format uses). Secrets are zeroised on drop and never printed.
@@ -44,6 +45,7 @@ pub mod sealed;
 #[cfg(feature = "share")]
 pub mod share;
 pub mod share_proof;
+pub mod signed;
 pub mod wrap;
 
 pub use error::CryptoError;
