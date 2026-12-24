@@ -22,6 +22,7 @@ id = 1
 [collections.task.fields]
 name     = { tag = 1, type = "text" }
 best     = { tag = 7, type = "i64", merge = "max", resettable = true }
+handle   = { tag = 8, type = "text", merge = "first_wins" }
 "#;
 
 const BEST: FieldTag = FieldTag(7);
@@ -210,5 +211,66 @@ fn a_write_an_unknown_state_held_off_applies_after_an_upgrade() {
     assert_eq!(rows(&upgraded, space), rows(&knew, space));
     drop(upgraded);
     assert_eq!(noted(&path), 1, "the op this build doesn't know either stays");
+    remove_db(&path);
+}
+
+/// A claim this device made on a `first_wins` field whose state its build didn't know is held off; once upgraded it
+/// applies, loses to the claim the server ordered first, and the device notes the loss as it would have when the
+/// change came.
+#[test]
+fn a_claim_held_off_by_an_unknown_state_is_noted_lost_after_an_upgrade() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task, handle) = (CollectionId(1), RecordId::new_v7(5), FieldTag(8));
+    let other = DeviceId::new_random();
+    let kind_of = |t: FieldTag| (t == handle).then_some(MergeKind::FirstWins);
+    let mut rec = Record::new(coll, task);
+    let create = Op::Create { coll, rec: task, fields: vec![(handle, "taken".into())] };
+    rec.apply_sequenced(
+        &ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: space,
+            device_id: other,
+            device_seq: teisync_foundation::DeviceSeq(1),
+            base_seq: Seq::ZERO,
+            hlc: Hlc::new(10, 0),
+            schema: 1,
+            mutation: None,
+            ops: vec![create],
+        },
+        Seq(1),
+        &kind_of,
+        DeletePolicy::default(),
+    );
+    assert!(matches!(rec.fields.get(&handle), Some(FieldState::Claim { .. })));
+    let mut unknown_to_it = rec.clone();
+    let encoded = FieldStateMsg::from(rec.fields[&handle].clone()).encode_to_vec();
+    unknown_to_it.fields.insert(handle, FieldState::Unknown(encoded));
+
+    let path = temp_path();
+    let mut older = open(&path);
+    let mine = ChangeSet {
+        change_id: ChangeId::new_random(),
+        space_id: space,
+        device_id: older.device_id(),
+        device_seq: teisync_foundation::DeviceSeq(1),
+        base_seq: Seq(1),
+        hlc: Hlc::new(20, 0),
+        schema: 1,
+        mutation: None,
+        ops: vec![Op::Set { coll, rec: task, tag: handle, value: "mine".into() }],
+    };
+    older.apply_snapshot_page(space, Seq(1), true, &[], &[], &[unknown_to_it], &[], &[], false).unwrap();
+    older.apply_remote(space, &[(Seq(2), mine.clone())]).unwrap();
+    assert_eq!(older.lost_claims().unwrap(), vec![], "nothing to compare yet");
+    drop(older);
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    assert_eq!(upgraded.get(space, "task", task).unwrap().unwrap().get("handle"), Value::from("taken"));
+    let lost = upgraded.lost_claims().unwrap();
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!((lost[0].change, lost[0].value.clone()), (mine.change_id, Value::from("mine")));
+    assert_eq!(lost[0].winner, Value::from("taken"));
+    drop(upgraded);
     remove_db(&path);
 }

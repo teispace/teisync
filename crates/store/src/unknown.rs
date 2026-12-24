@@ -8,20 +8,20 @@
 //! The store keeps what this build knows ([`teisync_proto::known_members`]) in `_ts_meta`. When it opens with a
 //! build that knows something else (an upgrade), it reads the noted records and ops again: states it now knows
 //! take their place, and ops it can now apply apply to the confirmed state at their seq, then the visible state is
-//! rebuilt. Merges don't depend on the order writes arrive in, so the device ends where a device that knew them
+//! rebuilt. A `first_wins` claim of this device's that loses now is noted (`_ts_lost_claim`), as when it came. Merges don't depend on the order writes arrive in, so the device ends where a device that knew them
 //! from the start is. What it still can't apply stays noted. Nothing is read when the build is the same.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, params};
-use teisync_foundation::{ChangeId, CollectionId, DeviceId, Hlc, RecordId, Seq, SpaceId, Stamp};
-use teisync_merge::{Op, Record};
+use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceId, Stamp};
+use teisync_merge::{ChangeSet, Op, Record};
 use teisync_schema::Schema;
 
-use crate::StoreError;
 use crate::codec::{dec, enc};
 use crate::sql::Cached;
 use crate::store::{CountedIn, apply_base, load_base, meta, pending_of, rebuild, rebuild_records, save_base, set_meta};
+use crate::{ChangeTags, StoreError};
 
 /// The `_ts_meta` key of what the build that last opened the store knew.
 const KNOWN: &str = "known_members";
@@ -81,7 +81,7 @@ struct Noted {
 
 /// Reads what earlier builds couldn't apply again, when this build knows something else (see the module docs).
 /// Runs as the store opens, in one transaction.
-pub(crate) fn replay(conn: &mut Connection, schema: &Schema) -> Result<(), StoreError> {
+pub(crate) fn replay(conn: &mut Connection, schema: &Schema, now_ms: u64) -> Result<(), StoreError> {
     let known = teisync_proto::known_members();
     if meta(conn, KNOWN)?.as_deref() == Some(known.as_slice()) {
         return Ok(());
@@ -137,6 +137,7 @@ pub(crate) fn replay(conn: &mut Connection, schema: &Schema) -> Result<(), Store
     // Applying notes again what still can't apply, in the same order.
     tx.exec("DELETE FROM _ts_unknown", [])?;
     let mut counted: BTreeMap<ChangeId, CountedIn> = BTreeMap::new();
+    let me = meta(&tx, "device_id")?.and_then(|b| DeviceId::from_slice(&b));
     for n in noted {
         let op = teisync_proto::reread_op(&n.op).unwrap_or(n.op);
         // A record no longer here (let go of for its age or by rules): the server sends it whole, with this op's
@@ -147,7 +148,21 @@ pub(crate) fn replay(conn: &mut Connection, schema: &Schema) -> Result<(), Store
         {
             continue;
         }
+        // A `first_wins` write: a claim of this device's that it loses now is noted, as when it came.
+        let claims = crate::claims::Watch::before(&tx, schema, n.space, [&op])?;
         apply_base(&tx, schema, n.space, &op, (n.seq, n.stamp), n.change, counted.entry(n.change).or_default())?;
+        let came = ChangeSet {
+            change_id: n.change,
+            space_id: n.space,
+            device_id: n.stamp.device,
+            device_seq: DeviceSeq(0),
+            base_seq: Seq::ZERO,
+            hlc: n.stamp.hlc,
+            schema: 0,
+            mutation: None,
+            ops: Vec::new(),
+        };
+        claims.after(&tx, n.space, &came, (Some(n.stamp.device) == me, false), now_ms, &mut ChangeTags::default())?;
         touched.entry(n.space).or_default().1.push(op);
     }
 

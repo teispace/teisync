@@ -16,6 +16,15 @@ Device links and recovery contacts' answers are now sealed to the new device's M
 seal to a new device: it must update before it can approve a link or answer a recovery request. Ship the app
 update before asking users to link new devices; devices already linked keep working.
 
+### New ops: upgrade every server node before apps write them (#158)
+
+A server build that adds an op or field state (resettable `max` and `min`, `first_wins`, and later ones) must be on
+every node before an app build that writes the new op ships. A node on the older build reports the changes and
+records a newer node stored with it as corrupt, and refuses pushes that carry it (retryable), so roll all nodes
+first, as [Running in production § Upgrades and migrations](operations.md#upgrades-and-migrations) says. Devices on
+older app builds are fine: from this build on they keep the ops they can't read and apply them after their own
+update (#424).
+
 ## From `c9a1225a` to `f314dee3`
 
 `c9a1225a` (#363, 22 December 2026) is the commit apps pinned before the first tag; `f314dee3` (#373) is the

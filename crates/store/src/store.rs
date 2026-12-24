@@ -90,7 +90,7 @@ impl Store {
         crate::fts::register(&conn)?;
         engine::prepare(&conn, &schema)?;
         // What an earlier build stored as unknown and this one knows applies now (design §4.3).
-        crate::unknown::replay(&mut conn, &schema)?;
+        crate::unknown::replay(&mut conn, &schema, wall.now_ms())?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
             DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?
         } else {

@@ -2136,6 +2136,13 @@ account either: they are the record that a key is gone. A restored backup may sa
 service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
 the one that was restored.
 
+Change bodies and records are stored as postcard of the engine types, so an op or field state that a newer server
+build stored as what it is doesn't decode on an older build: that node reports the row as corrupt. §4.3's "a
+change already in the log with one … is sent on as it is" therefore holds between devices and one server build,
+not across a deployment's nodes: every node of a deployment runs a build that knows an op before devices write it
+([operations](operations.md#upgrades-and-migrations)). A build reads what an earlier build stored as unknown
+(`Op::Unknown`, `FieldState::Unknown`) as the op or state it now knows, as it loads changes and records.
+
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
 
@@ -2495,7 +2502,7 @@ export class TeisyncEvents {
   | `_ts_history` | per-record diffs of each change, for `history_days` collections |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
-  | `_ts_unknown` | ops the confirmed state couldn't take (§4.3): an op of a newer kind, or a write a field state of a newer kind held off, with its change, seq and stamp, in the order they came. When the store opens with a build whose known ops and states (`_ts_meta`) differ from the last one's, those it can now apply apply at their seq and the visible state is rebuilt, so it ends as a device that knew them from the start; the rest stay. A snapshot of a readable or server space drops those up to its seq (the server folded them in) |
+  | `_ts_unknown` | ops the confirmed state couldn't take (§4.3): an op of a newer kind, or a write a field state of a newer kind held off, with its change, seq and stamp, in the order they came. When the store opens with a build whose known ops and states (`_ts_meta`) differ from the last one's, those it can now apply apply at their seq and the visible state is rebuilt, so it ends as a device that knew them from the start, and a `first_wins` claim of its own that loses now is noted in `_ts_lost_claim`; the rest stay. A snapshot of a readable or server space drops those up to its seq (the server folded them in) |
   | `_ts_unknown_state` | records whose confirmed state holds a field state of a newer kind: read again, on that same open, before the ops |
 
 - **Reads:**
