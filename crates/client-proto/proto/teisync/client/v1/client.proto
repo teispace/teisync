@@ -318,6 +318,15 @@ enum Method {
   // LeaveWithRequest -> LeaveWithReply. Moves the records this account created in a space to another space, then
   // leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
   METHOD_LEAVE_WITH = 330;
+  // FileInfoRequest -> FileInfoReply. What a file reference says about its file: size, media type, name, pixel size,
+  // length, its variants' names and how it is stored. Local; needs no files config.
+  METHOD_FILE_INFO = 340;
+  // FetchVariantRequest -> FetchVariantReply. The bytes of one variant of a file (a thumbnail), fetched without the
+  // original: staged or cached on this device, or downloaded and checked. Needs OpenRequest.files.
+  METHOD_FETCH_VARIANT = 341;
+  // FetchVariantToPathRequest -> FetchVariantToPathReply. Writes one variant of a file to a path like FETCH_TO_PATH.
+  // Needs OpenRequest.files.
+  METHOD_FETCH_VARIANT_TO_PATH = 342;
   // SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
   // Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
   METHOD_SEARCH = 350;
@@ -879,6 +888,8 @@ enum FileMode {
   FILE_MODE_DIRECT = 2;
   // End-to-end encrypted in 4 MiB chunks (the default for private data).
   FILE_MODE_SEALED = 3;
+  // A URL the app manages; teisync only syncs the reference (FILE_INFO only: never attached through teisync).
+  FILE_MODE_EXTERNAL = 4;
 }
 
 // Attaches a file: stages the bytes on this device and uploads them in the background.
@@ -3273,6 +3284,62 @@ message EvictedRecord {
 // Newest `by` first, records in Trash left out.
 message EvictedReply {
   repeated EvictedRecord records = 1;
+}
+
+// What a file reference says about its file.
+message FileInfoRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+}
+
+// A file's description, read on this device.
+message FileInfoReply {
+  // Its size in bytes.
+  uint64 size = 1;
+  // Its media type.
+  string media_type = 2;
+  // Its name, if it has one.
+  optional string name = 3;
+  // Its width in pixels, when known.
+  optional uint32 width = 4;
+  // Its height in pixels, when known.
+  optional uint32 height = 5;
+  // Its length in milliseconds (audio, video), when known.
+  optional uint64 duration_ms = 6;
+  // The names of its variants (`thumb`...), each fetched on its own with FETCH_VARIANT.
+  repeated string variants = 7;
+  // How it is stored.
+  FileMode mode = 8;
+}
+
+// Fetches one variant of a file (a thumbnail) without the original.
+message FetchVariantRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+  // The variant's name, as the schema's `variants` names it.
+  string name = 2;
+}
+
+// The variant's bytes.
+message FetchVariantReply {
+  // Absent when the file has no such variant.
+  optional bytes data = 1;
+}
+
+// Writes one variant of a file to a path like FETCH_TO_PATH.
+message FetchVariantToPathRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+  // The variant's name.
+  string name = 2;
+  // Where to write it.
+  string path = 3;
+}
+
+// Whether the variant was written.
+message FetchVariantToPathReply {
+  // False (and nothing written) when the file has no such variant.
+  bool found = 1;
 }
 
 // A record's history (#172).

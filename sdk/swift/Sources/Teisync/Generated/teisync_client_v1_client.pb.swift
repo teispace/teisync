@@ -476,6 +476,18 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
   /// leaves the space when it is private (#156). Waits for the server; needs OpenRequest.api_url for private spaces.
   case leaveWith // = 330
 
+  /// FileInfoRequest -> FileInfoReply. What a file reference says about its file: size, media type, name, pixel size,
+  /// length, its variants' names and how it is stored. Local; needs no files config.
+  case fileInfo // = 340
+
+  /// FetchVariantRequest -> FetchVariantReply. The bytes of one variant of a file (a thumbnail), fetched without the
+  /// original: staged or cached on this device, or downloaded and checked. Needs OpenRequest.files.
+  case fetchVariant // = 341
+
+  /// FetchVariantToPathRequest -> FetchVariantToPathReply. Writes one variant of a file to a path like FETCH_TO_PATH.
+  /// Needs OpenRequest.files.
+  case fetchVariantToPath // = 342
+
   /// SearchRequest -> SearchReply. Full-text search of a collection's `fts` fields on this device (design §14.2 B6).
   /// Local: it never asks the server, so it works offline and in private spaces. 350 to 359 are search's.
   case search // = 350
@@ -672,6 +684,9 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     case 322: self = .denySupport
     case 323: self = .revokeSupport
     case 330: self = .leaveWith
+    case 340: self = .fileInfo
+    case 341: self = .fetchVariant
+    case 342: self = .fetchVariantToPath
     case 350: self = .search
     case 370: self = .planUploads
     case 371: self = .planDownload
@@ -827,6 +842,9 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     case .denySupport: return 322
     case .revokeSupport: return 323
     case .leaveWith: return 330
+    case .fileInfo: return 340
+    case .fetchVariant: return 341
+    case .fetchVariantToPath: return 342
     case .search: return 350
     case .planUploads: return 370
     case .planDownload: return 371
@@ -982,6 +1000,9 @@ public nonisolated enum Teisync_Client_V1_Method: SwiftProtobuf.Enum, Swift.Case
     .denySupport,
     .revokeSupport,
     .leaveWith,
+    .fileInfo,
+    .fetchVariant,
+    .fetchVariantToPath,
     .search,
     .planUploads,
     .planDownload,
@@ -1207,6 +1228,9 @@ public nonisolated enum Teisync_Client_V1_FileMode: SwiftProtobuf.Enum, Swift.Ca
 
   /// End-to-end encrypted in 4 MiB chunks (the default for private data).
   case sealed // = 3
+
+  /// A URL the app manages; teisync only syncs the reference (FILE_INFO only: never attached through teisync).
+  case external // = 4
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -1219,6 +1243,7 @@ public nonisolated enum Teisync_Client_V1_FileMode: SwiftProtobuf.Enum, Swift.Ca
     case 1: self = .inline
     case 2: self = .direct
     case 3: self = .sealed
+    case 4: self = .external
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -1229,6 +1254,7 @@ public nonisolated enum Teisync_Client_V1_FileMode: SwiftProtobuf.Enum, Swift.Ca
     case .inline: return 1
     case .direct: return 2
     case .sealed: return 3
+    case .external: return 4
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -1239,6 +1265,7 @@ public nonisolated enum Teisync_Client_V1_FileMode: SwiftProtobuf.Enum, Swift.Ca
     .inline,
     .direct,
     .sealed,
+    .external,
   ]
 
 }
@@ -8353,6 +8380,189 @@ public nonisolated struct Teisync_Client_V1_EvictedReply: Sendable {
   public init() {}
 }
 
+/// What a file reference says about its file.
+public nonisolated struct Teisync_Client_V1_FileInfoRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// A `blob` field's value.
+  public var value: Teisync_Sync_V1_ValueMsg {
+    get {_value ?? Teisync_Sync_V1_ValueMsg()}
+    set {_value = newValue}
+  }
+  /// Returns true if `value` has been explicitly set.
+  public var hasValue: Bool {self._value != nil}
+  /// Clears the value of `value`. Subsequent reads from it will return its default value.
+  public mutating func clearValue() {self._value = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _value: Teisync_Sync_V1_ValueMsg? = nil
+}
+
+/// A file's description, read on this device.
+public nonisolated struct Teisync_Client_V1_FileInfoReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Its size in bytes.
+  public var size: UInt64 = 0
+
+  /// Its media type.
+  public var mediaType: String = String()
+
+  /// Its name, if it has one.
+  public var name: String {
+    get {_name ?? String()}
+    set {_name = newValue}
+  }
+  /// Returns true if `name` has been explicitly set.
+  public var hasName: Bool {self._name != nil}
+  /// Clears the value of `name`. Subsequent reads from it will return its default value.
+  public mutating func clearName() {self._name = nil}
+
+  /// Its width in pixels, when known.
+  public var width: UInt32 {
+    get {_width ?? 0}
+    set {_width = newValue}
+  }
+  /// Returns true if `width` has been explicitly set.
+  public var hasWidth: Bool {self._width != nil}
+  /// Clears the value of `width`. Subsequent reads from it will return its default value.
+  public mutating func clearWidth() {self._width = nil}
+
+  /// Its height in pixels, when known.
+  public var height: UInt32 {
+    get {_height ?? 0}
+    set {_height = newValue}
+  }
+  /// Returns true if `height` has been explicitly set.
+  public var hasHeight: Bool {self._height != nil}
+  /// Clears the value of `height`. Subsequent reads from it will return its default value.
+  public mutating func clearHeight() {self._height = nil}
+
+  /// Its length in milliseconds (audio, video), when known.
+  public var durationMs: UInt64 {
+    get {_durationMs ?? 0}
+    set {_durationMs = newValue}
+  }
+  /// Returns true if `durationMs` has been explicitly set.
+  public var hasDurationMs: Bool {self._durationMs != nil}
+  /// Clears the value of `durationMs`. Subsequent reads from it will return its default value.
+  public mutating func clearDurationMs() {self._durationMs = nil}
+
+  /// The names of its variants (`thumb`...), each fetched on its own with FETCH_VARIANT.
+  public var variants: [String] = []
+
+  /// How it is stored.
+  public var mode: Teisync_Client_V1_FileMode = .unspecified
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _name: String? = nil
+  fileprivate var _width: UInt32? = nil
+  fileprivate var _height: UInt32? = nil
+  fileprivate var _durationMs: UInt64? = nil
+}
+
+/// Fetches one variant of a file (a thumbnail) without the original.
+public nonisolated struct Teisync_Client_V1_FetchVariantRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// A `blob` field's value.
+  public var value: Teisync_Sync_V1_ValueMsg {
+    get {_value ?? Teisync_Sync_V1_ValueMsg()}
+    set {_value = newValue}
+  }
+  /// Returns true if `value` has been explicitly set.
+  public var hasValue: Bool {self._value != nil}
+  /// Clears the value of `value`. Subsequent reads from it will return its default value.
+  public mutating func clearValue() {self._value = nil}
+
+  /// The variant's name, as the schema's `variants` names it.
+  public var name: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _value: Teisync_Sync_V1_ValueMsg? = nil
+}
+
+/// The variant's bytes.
+public nonisolated struct Teisync_Client_V1_FetchVariantReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Absent when the file has no such variant.
+  public var data: Data {
+    get {_data ?? Data()}
+    set {_data = newValue}
+  }
+  /// Returns true if `data` has been explicitly set.
+  public var hasData: Bool {self._data != nil}
+  /// Clears the value of `data`. Subsequent reads from it will return its default value.
+  public mutating func clearData() {self._data = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _data: Data? = nil
+}
+
+/// Writes one variant of a file to a path like FETCH_TO_PATH.
+public nonisolated struct Teisync_Client_V1_FetchVariantToPathRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// A `blob` field's value.
+  public var value: Teisync_Sync_V1_ValueMsg {
+    get {_value ?? Teisync_Sync_V1_ValueMsg()}
+    set {_value = newValue}
+  }
+  /// Returns true if `value` has been explicitly set.
+  public var hasValue: Bool {self._value != nil}
+  /// Clears the value of `value`. Subsequent reads from it will return its default value.
+  public mutating func clearValue() {self._value = nil}
+
+  /// The variant's name.
+  public var name: String = String()
+
+  /// Where to write it.
+  public var path: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _value: Teisync_Sync_V1_ValueMsg? = nil
+}
+
+/// Whether the variant was written.
+public nonisolated struct Teisync_Client_V1_FetchVariantToPathReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// False (and nothing written) when the file has no such variant.
+  public var found: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// A record's history (#172).
 public nonisolated struct Teisync_Client_V1_HistoryRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -8614,7 +8824,7 @@ public nonisolated struct Teisync_Client_V1_TrashItem: Sendable {
 fileprivate nonisolated let _protobuf_package = "teisync.client.v1"
 
 nonisolated extension Teisync_Client_V1_Method: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0METHOD_UNSPECIFIED\0\u{1}METHOD_OPEN\0\u{1}METHOD_START\0\u{1}METHOD_STOP\0\u{1}METHOD_SET_TOKEN\0\u{1}METHOD_WRITE\0\u{1}METHOD_GET\0\u{1}METHOD_LIST\0\u{1}METHOD_KV_GET\0\u{1}METHOD_QUERY\0\u{1}METHOD_STATUS\0\u{1}METHOD_CHANGES\0\u{1}METHOD_CLOSE\0\u{1}METHOD_SUBSCRIBE\0\u{1}METHOD_REFRESH\0\u{1}METHOD_UNSUBSCRIBE\0\u{1}METHOD_WINDOW\0\u{1}METHOD_ATTACH\0\u{1}METHOD_FETCH\0\u{1}METHOD_UPLOAD_STATE\0\u{1}METHOD_ACCOUNT_CARD\0\u{1}METHOD_MEMBERS\0\u{1}METHOD_HAS_KEY\0\u{1}METHOD_CREATE_PRIVATE_SPACE\0\u{1}METHOD_START_PRIVATE_SPACE\0\u{1}METHOD_ADD_MEMBER\0\u{1}METHOD_REMOVE_MEMBER\0\u{1}METHOD_DERIVE_ID\0\u{1}METHOD_KV_ENTRIES\0\u{1}METHOD_SEND\0\u{1}METHOD_EPHEMERAL\0\u{1}METHOD_PRESENCE\0\u{1}METHOD_SPACES\0\u{1}METHOD_ACCOUNT\0\u{1}METHOD_NEW_RECOVERY_CODE\0\u{1}METHOD_PARSE_RECOVERY_CODE\0\u{1}METHOD_SAVE_RECOVERY\0\u{1}METHOD_RECOVER\0\u{1}METHOD_INVITE\0\u{1}METHOD_INVITATIONS\0\u{1}METHOD_ACCEPT\0\u{1}METHOD_DECLINE\0\u{1}METHOD_COULDNT_SYNC\0\u{1}METHOD_QUARANTINED\0\u{1}METHOD_PENDING\0\u{1}METHOD_ATTACH_PATH\0\u{1}METHOD_FETCH_TO_PATH\0\u{1}METHOD_LINK_REQUEST\0\u{1}METHOD_LINK_CODE\0\u{1}METHOD_LINK_FINISH\0\u{1}METHOD_LINK_CANCEL\0\u{1}METHOD_LINK_REQUESTS\0\u{1}METHOD_LINK_BEGIN\0\u{1}METHOD_LINK_APPROVE\0\u{1}METHOD_LINK_DENY\0\u{1}METHOD_DEVICES\0\u{1}METHOD_REVOKE_DEVICE\0\u{1}METHOD_RELEASE_FILE\0\u{1}METHOD_FILE_USAGE\0\u{1}METHOD_SET_TRANSFER_CONDITIONS\0\u{1}METHOD_SET_TRANSFER_POLICY\0\u{1}METHOD_APPEND_SERIES\0\u{1}METHOD_READ_SERIES\0\u{1}METHOD_DELETE_SERIES\0\u{1}METHOD_SEAL_FOR_SPACE\0\u{1}METHOD_OPEN_SEALED\0\u{1}METHOD_LEAVE\0\u{1}METHOD_SET_ROLE\0\u{1}METHOD_DELETE_PRIVATE_SPACE\0\u{1}METHOD_CREATE_INVITE\0\u{1}METHOD_INVITES\0\u{1}METHOD_REVOKE_INVITE\0\u{1}METHOD_REDEEM_INVITE\0\u{1}METHOD_ACCOUNT_HAS_KEYS\0\u{1}METHOD_FRANKING\0\u{1}METHOD_FRANKING_OPENING_KEY\0\u{1}METHOD_FRANKING_COMMITMENT\0\u{1}METHOD_SAVE_PASSKEY_WRAP\0\u{1}METHOD_PASSKEY_WRAPS\0\u{1}METHOD_DELETE_PASSKEY_WRAP\0\u{1}METHOD_RECOVER_WITH_PASSKEY\0\u{1}METHOD_PASSKEY_PRF_INPUT\0\u{1}METHOD_PASSKEY_REF\0\u{1}METHOD_ROTATE_ACCOUNT\0\u{1}METHOD_ADOPT_ACCOUNT_CHANGE\0\u{1}METHOD_IDENTITY_CHANGES\0\u{1}METHOD_RESET_ACCOUNT\0\u{1}METHOD_SAVE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_CONTACTS\0\u{1}METHOD_DELETE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_ASKS\0\u{1}METHOD_RECOVERY_ASK_BEGIN\0\u{1}METHOD_RECOVERY_ASK_APPROVE\0\u{1}METHOD_RECOVERY_ASK_DENY\0\u{1}METHOD_CONTACT_RECOVERY_START\0\u{1}METHOD_CONTACT_RECOVERY_ASK\0\u{1}METHOD_CONTACT_RECOVERY_CODE\0\u{1}METHOD_CONTACT_RECOVERY_COLLECT\0\u{1}METHOD_CONTACT_RECOVERY_FINISH\0\u{1}METHOD_CONTACT_RECOVERY_CANCEL\0\u{2}=METHOD_OPEN_PRIVATE_SPACE\0\u{1}METHOD_PRIVATE_STATE\0\u{2}\u{1d}METHOD_EXPORT_SPACE\0\u{1}METHOD_IMPORT_SPACE\0\u{2}\u{9}METHOD_CREATE_SHARE\0\u{1}METHOD_SHARES\0\u{1}METHOD_REVOKE_SHARE\0\u{1}METHOD_READ_SHARE\0\u{2}\u{11}METHOD_SEND_EPHEMERAL_HTTP\0\u{1}METHOD_WATCH\0\u{1}METHOD_UNWATCH\0\u{1}METHOD_WATCHERS\0\u{2}\u{7}METHOD_ATTACH_SPACE\0\u{1}METHOD_DETACH_SPACE\0\u{1}METHOD_ASK_TO_JOIN\0\u{2}\u{1c}METHOD_SCHEDULE_NOTIFY\0\u{1}METHOD_EXTEND_SCHEDULED\0\u{1}METHOD_CANCEL_SCHEDULED\0\u{1}METHOD_SCHEDULED\0\u{2}\u{11}METHOD_LEFT_SPACES\0\u{1}METHOD_DISMISS_LEFT_SPACES\0\u{2}\u{9}METHOD_SET_PUSH_TARGET\0\u{1}METHOD_REMOVE_PUSH_TARGET\0\u{1}METHOD_PUSH_TARGETS\0\u{1}METHOD_NOTIFY\0\u{1}METHOD_NOTICE_BUNDLE\0\u{1}METHOD_OPEN_PUSH\0\u{2}\u{5}METHOD_ADD_LIVE_SHARE\0\u{1}METHOD_LIVE_SHARES\0\u{1}METHOD_DROP_LIVE_SHARE\0\u{2}\u{12}METHOD_SUPPORT_REQUESTS\0\u{1}METHOD_APPROVE_SUPPORT\0\u{1}METHOD_DENY_SUPPORT\0\u{1}METHOD_REVOKE_SUPPORT\0\u{2}\u{7}METHOD_LEAVE_WITH\0\u{2}\u{14}METHOD_SEARCH\0\u{2}\u{14}METHOD_PLAN_UPLOADS\0\u{1}METHOD_PLAN_DOWNLOAD\0\u{1}METHOD_REPORT_TRANSFER\0\u{2}\u{8}METHOD_HISTORY\0\u{1}METHOD_UNDO\0\u{1}METHOD_TRASH\0\u{2}\u{12}METHOD_WAKE_SPACE\0\u{2}\u{a}METHOD_PIN\0\u{1}METHOD_UNPIN\0\u{1}METHOD_PINNED\0\u{1}METHOD_OFFLOAD\0\u{1}METHOD_OPEN_RECORD\0\u{1}METHOD_EVICTED\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0METHOD_UNSPECIFIED\0\u{1}METHOD_OPEN\0\u{1}METHOD_START\0\u{1}METHOD_STOP\0\u{1}METHOD_SET_TOKEN\0\u{1}METHOD_WRITE\0\u{1}METHOD_GET\0\u{1}METHOD_LIST\0\u{1}METHOD_KV_GET\0\u{1}METHOD_QUERY\0\u{1}METHOD_STATUS\0\u{1}METHOD_CHANGES\0\u{1}METHOD_CLOSE\0\u{1}METHOD_SUBSCRIBE\0\u{1}METHOD_REFRESH\0\u{1}METHOD_UNSUBSCRIBE\0\u{1}METHOD_WINDOW\0\u{1}METHOD_ATTACH\0\u{1}METHOD_FETCH\0\u{1}METHOD_UPLOAD_STATE\0\u{1}METHOD_ACCOUNT_CARD\0\u{1}METHOD_MEMBERS\0\u{1}METHOD_HAS_KEY\0\u{1}METHOD_CREATE_PRIVATE_SPACE\0\u{1}METHOD_START_PRIVATE_SPACE\0\u{1}METHOD_ADD_MEMBER\0\u{1}METHOD_REMOVE_MEMBER\0\u{1}METHOD_DERIVE_ID\0\u{1}METHOD_KV_ENTRIES\0\u{1}METHOD_SEND\0\u{1}METHOD_EPHEMERAL\0\u{1}METHOD_PRESENCE\0\u{1}METHOD_SPACES\0\u{1}METHOD_ACCOUNT\0\u{1}METHOD_NEW_RECOVERY_CODE\0\u{1}METHOD_PARSE_RECOVERY_CODE\0\u{1}METHOD_SAVE_RECOVERY\0\u{1}METHOD_RECOVER\0\u{1}METHOD_INVITE\0\u{1}METHOD_INVITATIONS\0\u{1}METHOD_ACCEPT\0\u{1}METHOD_DECLINE\0\u{1}METHOD_COULDNT_SYNC\0\u{1}METHOD_QUARANTINED\0\u{1}METHOD_PENDING\0\u{1}METHOD_ATTACH_PATH\0\u{1}METHOD_FETCH_TO_PATH\0\u{1}METHOD_LINK_REQUEST\0\u{1}METHOD_LINK_CODE\0\u{1}METHOD_LINK_FINISH\0\u{1}METHOD_LINK_CANCEL\0\u{1}METHOD_LINK_REQUESTS\0\u{1}METHOD_LINK_BEGIN\0\u{1}METHOD_LINK_APPROVE\0\u{1}METHOD_LINK_DENY\0\u{1}METHOD_DEVICES\0\u{1}METHOD_REVOKE_DEVICE\0\u{1}METHOD_RELEASE_FILE\0\u{1}METHOD_FILE_USAGE\0\u{1}METHOD_SET_TRANSFER_CONDITIONS\0\u{1}METHOD_SET_TRANSFER_POLICY\0\u{1}METHOD_APPEND_SERIES\0\u{1}METHOD_READ_SERIES\0\u{1}METHOD_DELETE_SERIES\0\u{1}METHOD_SEAL_FOR_SPACE\0\u{1}METHOD_OPEN_SEALED\0\u{1}METHOD_LEAVE\0\u{1}METHOD_SET_ROLE\0\u{1}METHOD_DELETE_PRIVATE_SPACE\0\u{1}METHOD_CREATE_INVITE\0\u{1}METHOD_INVITES\0\u{1}METHOD_REVOKE_INVITE\0\u{1}METHOD_REDEEM_INVITE\0\u{1}METHOD_ACCOUNT_HAS_KEYS\0\u{1}METHOD_FRANKING\0\u{1}METHOD_FRANKING_OPENING_KEY\0\u{1}METHOD_FRANKING_COMMITMENT\0\u{1}METHOD_SAVE_PASSKEY_WRAP\0\u{1}METHOD_PASSKEY_WRAPS\0\u{1}METHOD_DELETE_PASSKEY_WRAP\0\u{1}METHOD_RECOVER_WITH_PASSKEY\0\u{1}METHOD_PASSKEY_PRF_INPUT\0\u{1}METHOD_PASSKEY_REF\0\u{1}METHOD_ROTATE_ACCOUNT\0\u{1}METHOD_ADOPT_ACCOUNT_CHANGE\0\u{1}METHOD_IDENTITY_CHANGES\0\u{1}METHOD_RESET_ACCOUNT\0\u{1}METHOD_SAVE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_CONTACTS\0\u{1}METHOD_DELETE_RECOVERY_CONTACTS\0\u{1}METHOD_RECOVERY_ASKS\0\u{1}METHOD_RECOVERY_ASK_BEGIN\0\u{1}METHOD_RECOVERY_ASK_APPROVE\0\u{1}METHOD_RECOVERY_ASK_DENY\0\u{1}METHOD_CONTACT_RECOVERY_START\0\u{1}METHOD_CONTACT_RECOVERY_ASK\0\u{1}METHOD_CONTACT_RECOVERY_CODE\0\u{1}METHOD_CONTACT_RECOVERY_COLLECT\0\u{1}METHOD_CONTACT_RECOVERY_FINISH\0\u{1}METHOD_CONTACT_RECOVERY_CANCEL\0\u{2}=METHOD_OPEN_PRIVATE_SPACE\0\u{1}METHOD_PRIVATE_STATE\0\u{2}\u{1d}METHOD_EXPORT_SPACE\0\u{1}METHOD_IMPORT_SPACE\0\u{2}\u{9}METHOD_CREATE_SHARE\0\u{1}METHOD_SHARES\0\u{1}METHOD_REVOKE_SHARE\0\u{1}METHOD_READ_SHARE\0\u{2}\u{11}METHOD_SEND_EPHEMERAL_HTTP\0\u{1}METHOD_WATCH\0\u{1}METHOD_UNWATCH\0\u{1}METHOD_WATCHERS\0\u{2}\u{7}METHOD_ATTACH_SPACE\0\u{1}METHOD_DETACH_SPACE\0\u{1}METHOD_ASK_TO_JOIN\0\u{2}\u{1c}METHOD_SCHEDULE_NOTIFY\0\u{1}METHOD_EXTEND_SCHEDULED\0\u{1}METHOD_CANCEL_SCHEDULED\0\u{1}METHOD_SCHEDULED\0\u{2}\u{11}METHOD_LEFT_SPACES\0\u{1}METHOD_DISMISS_LEFT_SPACES\0\u{2}\u{9}METHOD_SET_PUSH_TARGET\0\u{1}METHOD_REMOVE_PUSH_TARGET\0\u{1}METHOD_PUSH_TARGETS\0\u{1}METHOD_NOTIFY\0\u{1}METHOD_NOTICE_BUNDLE\0\u{1}METHOD_OPEN_PUSH\0\u{2}\u{5}METHOD_ADD_LIVE_SHARE\0\u{1}METHOD_LIVE_SHARES\0\u{1}METHOD_DROP_LIVE_SHARE\0\u{2}\u{12}METHOD_SUPPORT_REQUESTS\0\u{1}METHOD_APPROVE_SUPPORT\0\u{1}METHOD_DENY_SUPPORT\0\u{1}METHOD_REVOKE_SUPPORT\0\u{2}\u{7}METHOD_LEAVE_WITH\0\u{2}\u{a}METHOD_FILE_INFO\0\u{1}METHOD_FETCH_VARIANT\0\u{1}METHOD_FETCH_VARIANT_TO_PATH\0\u{2}\u{8}METHOD_SEARCH\0\u{2}\u{14}METHOD_PLAN_UPLOADS\0\u{1}METHOD_PLAN_DOWNLOAD\0\u{1}METHOD_REPORT_TRANSFER\0\u{2}\u{8}METHOD_HISTORY\0\u{1}METHOD_UNDO\0\u{1}METHOD_TRASH\0\u{2}\u{12}METHOD_WAKE_SPACE\0\u{2}\u{a}METHOD_PIN\0\u{1}METHOD_UNPIN\0\u{1}METHOD_PINNED\0\u{1}METHOD_OFFLOAD\0\u{1}METHOD_OPEN_RECORD\0\u{1}METHOD_EVICTED\0")
 }
 
 nonisolated extension Teisync_Client_V1_ErrorCode: SwiftProtobuf._ProtoNameProviding {
@@ -8630,7 +8840,7 @@ nonisolated extension Teisync_Client_V1_SyncStatus: SwiftProtobuf._ProtoNameProv
 }
 
 nonisolated extension Teisync_Client_V1_FileMode: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0FILE_MODE_UNSPECIFIED\0\u{1}FILE_MODE_INLINE\0\u{1}FILE_MODE_DIRECT\0\u{1}FILE_MODE_SEALED\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0FILE_MODE_UNSPECIFIED\0\u{1}FILE_MODE_INLINE\0\u{1}FILE_MODE_DIRECT\0\u{1}FILE_MODE_SEALED\0\u{1}FILE_MODE_EXTERNAL\0")
 }
 
 nonisolated extension Teisync_Client_V1_UploadPhase: SwiftProtobuf._ProtoNameProviding {
@@ -20387,6 +20597,256 @@ nonisolated extension Teisync_Client_V1_EvictedReply: SwiftProtobuf.Message, Swi
 
   public static func ==(lhs: Teisync_Client_V1_EvictedReply, rhs: Teisync_Client_V1_EvictedReply) -> Bool {
     if lhs.records != rhs.records {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FileInfoRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FileInfoRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}value\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._value) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._value {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FileInfoRequest, rhs: Teisync_Client_V1_FileInfoRequest) -> Bool {
+    if lhs._value != rhs._value {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FileInfoReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FileInfoReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}size\0\u{3}media_type\0\u{1}name\0\u{1}width\0\u{1}height\0\u{3}duration_ms\0\u{1}variants\0\u{1}mode\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.size) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.mediaType) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self._name) }()
+      case 4: try { try decoder.decodeSingularUInt32Field(value: &self._width) }()
+      case 5: try { try decoder.decodeSingularUInt32Field(value: &self._height) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self._durationMs) }()
+      case 7: try { try decoder.decodeRepeatedStringField(value: &self.variants) }()
+      case 8: try { try decoder.decodeSingularEnumField(value: &self.mode) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if self.size != 0 {
+      try visitor.visitSingularUInt64Field(value: self.size, fieldNumber: 1)
+    }
+    if !self.mediaType.isEmpty {
+      try visitor.visitSingularStringField(value: self.mediaType, fieldNumber: 2)
+    }
+    try { if let v = self._name {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 3)
+    } }()
+    try { if let v = self._width {
+      try visitor.visitSingularUInt32Field(value: v, fieldNumber: 4)
+    } }()
+    try { if let v = self._height {
+      try visitor.visitSingularUInt32Field(value: v, fieldNumber: 5)
+    } }()
+    try { if let v = self._durationMs {
+      try visitor.visitSingularUInt64Field(value: v, fieldNumber: 6)
+    } }()
+    if !self.variants.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.variants, fieldNumber: 7)
+    }
+    if self.mode != .unspecified {
+      try visitor.visitSingularEnumField(value: self.mode, fieldNumber: 8)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FileInfoReply, rhs: Teisync_Client_V1_FileInfoReply) -> Bool {
+    if lhs.size != rhs.size {return false}
+    if lhs.mediaType != rhs.mediaType {return false}
+    if lhs._name != rhs._name {return false}
+    if lhs._width != rhs._width {return false}
+    if lhs._height != rhs._height {return false}
+    if lhs._durationMs != rhs._durationMs {return false}
+    if lhs.variants != rhs.variants {return false}
+    if lhs.mode != rhs.mode {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FetchVariantRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FetchVariantRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}value\0\u{1}name\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._value) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._value {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FetchVariantRequest, rhs: Teisync_Client_V1_FetchVariantRequest) -> Bool {
+    if lhs._value != rhs._value {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FetchVariantReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FetchVariantReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}data\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBytesField(value: &self._data) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._data {
+      try visitor.visitSingularBytesField(value: v, fieldNumber: 1)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FetchVariantReply, rhs: Teisync_Client_V1_FetchVariantReply) -> Bool {
+    if lhs._data != rhs._data {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FetchVariantToPathRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FetchVariantToPathRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}value\0\u{1}name\0\u{1}path\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._value) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.path) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._value {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 2)
+    }
+    if !self.path.isEmpty {
+      try visitor.visitSingularStringField(value: self.path, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FetchVariantToPathRequest, rhs: Teisync_Client_V1_FetchVariantToPathRequest) -> Bool {
+    if lhs._value != rhs._value {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.path != rhs.path {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Teisync_Client_V1_FetchVariantToPathReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".FetchVariantToPathReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}found\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.found) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.found != false {
+      try visitor.visitSingularBoolField(value: self.found, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Teisync_Client_V1_FetchVariantToPathReply, rhs: Teisync_Client_V1_FetchVariantToPathReply) -> Bool {
+    if lhs.found != rhs.found {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

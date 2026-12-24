@@ -1404,3 +1404,57 @@ fields = { photo = { tag = 1, type = "blob", upload = "direct", max_bytes = 10, 
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn file_info_and_variants() {
+    const MEDIA: &str = r#"
+version = 1
+[collections.post]
+id = 1
+fields = { photo = { tag = 1, type = "blob", variants = { thumb = { max = 32, format = "png" } } } }
+"#;
+    let dir = std::env::temp_dir().join(format!("teisync-capi-variants-{}", uuid::Uuid::new_v4()));
+    // Local: needs no files config, nor the network.
+    let e = Engine::local();
+    let not_a_file = pb::FileInfoRequest { value: Some(Value::from("text").into()) };
+    assert_eq!(e.call::<pb::FileInfoReply>(Method::FileInfo, &not_a_file).unwrap_err().code(), ErrorCode::Invalid);
+    drop(e);
+
+    let files =
+        Some(pb::FilesConfig { url: "http://127.0.0.1:9".into(), dir: dir.join("files").display().to_string() });
+    let e = Engine::open(&pb::OpenRequest { schema: MEDIA.into(), files, ..Default::default() }).unwrap().0;
+    let img = image::RgbaImage::from_fn(128, 64, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let req = pb::AttachRequest {
+        space: SpaceId::new_v7(1).as_bytes().to_vec(),
+        data: png.into_inner(),
+        media_type: "image/png".into(),
+        collection: "post".into(),
+        field: "photo".into(),
+        ..Default::default()
+    };
+    let value = e.call::<pb::AttachReply>(Method::Attach, &req).unwrap().value;
+    let info = e.call::<pb::FileInfoReply>(Method::FileInfo, &pb::FileInfoRequest { value: value.clone() }).unwrap();
+    assert_eq!((info.media_type.as_str(), info.mode()), ("image/png", pb::FileMode::Sealed));
+    let thumb = pb::FetchVariantRequest { value: value.clone(), name: "thumb".into() };
+    let got = e.call::<pb::FetchVariantReply>(Method::FetchVariant, &thumb).unwrap().data;
+    let missing = pb::FetchVariantRequest { value: value.clone(), name: "preview".into() };
+    assert_eq!(e.call::<pb::FetchVariantReply>(Method::FetchVariant, &missing).unwrap().data, None);
+    let nowhere = pb::FetchVariantToPathRequest { value: value.clone(), name: "thumb".into(), path: String::new() };
+    let err = e.call::<pb::FetchVariantToPathReply>(Method::FetchVariantToPath, &nowhere).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+    let to = pb::FetchVariantToPathRequest { value, name: "preview".into(), path: dir.join("p").display().to_string() };
+    assert!(!e.call::<pb::FetchVariantToPathReply>(Method::FetchVariantToPath, &to).unwrap().found);
+    if cfg!(feature = "variants") {
+        // Made on this device and staged, so it reads back without the network.
+        assert_eq!(info.variants, vec!["thumb".to_owned()]);
+        assert_eq!((info.width, info.height), (Some(128), Some(64)));
+        let back = image::load_from_memory(&got.unwrap()).unwrap();
+        assert_eq!((back.width(), back.height()), (32, 16));
+    } else {
+        assert!(info.variants.is_empty() && got.is_none());
+    }
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}

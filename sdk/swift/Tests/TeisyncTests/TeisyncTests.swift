@@ -8,8 +8,8 @@ version = 1
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, \
   tags = { tag = 3, type = "set<text>" }, meta = { tag = 4, type = "map<text>" }, photo = { tag = 5, type = "blob" }, \
-  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"] }, \
-  best = { tag = 7, type = "i64", merge = "max", resettable = true } }
+  avatar = { tag = 6, type = "blob", upload = "direct", max_bytes = 10, types = ["image/*"], \
+  variants = { thumb = { max = 64 } } }, best = { tag = 7, type = "i64", merge = "max", resettable = true } }
 fts = ["body", "tags"]
 history_days = 90
 [collections.prefs]
@@ -446,6 +446,16 @@ final class TeisyncTests: XCTestCase {
             space: space, Data("png".utf8), collection: "note", field: "avatar", mediaType: "image/png")
         let back = try await client.fetch(value)
         XCTAssertEqual(back, Data("png".utf8))
+        // Not an image this build decodes: no variants, and asking for one says so.
+        let info = try await client.fileInfo(value)
+        XCTAssertEqual(info.size, 3)
+        XCTAssertEqual(info.mediaType, "image/png")
+        XCTAssertEqual(info.mode, .direct)
+        XCTAssertEqual(info.variants, [])
+        let thumb = try await client.fetchVariant(value, name: "thumb")
+        XCTAssertNil(thumb)
+        let found = try await client.fetchVariant(value, name: "thumb", to: dir.appendingPathComponent("t.jpg").path)
+        XCTAssertFalse(found)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("big.png")
         try Data(count: 11).write(to: file)

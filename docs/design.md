@@ -305,7 +305,7 @@ tags     = { tag = 4, type = "set<text>", merge = "set" }
 notebook = { tag = 5, type = "ref<notebook>", merge = "ref" }
 created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" }  # exposed metadata, opt-in
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
-file     = { tag = 7, type = "blob", upload = "sealed", variants = ["thumb_256"], max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # upload policy and retention (§9)
+file     = { tag = 7, type = "blob", upload = "sealed", variants = { thumb = { max = 256, format = "webp" } }, max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # variants, upload policy and retention (§9)
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
@@ -2609,8 +2609,27 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   fetch checks first); files written to a path the app chose are the app's. A field without `retain` keeps files
   until released; an upload that names no field (or a sealed upload of a field without a policy, which names none)
   gets no retention, so retention is as honest as the device that names the field.
-- **Thumbnails** of sealed files are made on the device as their own sealed blobs. Sealed video plays through a
-  local decrypting source.
+- **Variants** (thumbnails, previews): a blob field names them, `variants = { thumb = { max = 256, format = "webp" } }`
+  (longest side 16–4096 pixels, never scaled up; `jpeg` (the default, quality 80), `png` or lossless `webp`); the
+  older `variants = ["thumb_256"]` names variants something else makes. When a file is attached for the field
+  (`attach_field`), the device decodes it if it is an image (at most 64 MiB, sides up to 16384 pixels, 256 MiB per
+  decode; 24 MiB and 160 MiB on iOS and Android; anything else gets no variants and attaches as it is), turns it
+  upright by its EXIF orientation, makes each variant and attaches it as its own file in the original's mode (a
+  sealed original gets sealed variants, a direct one direct variants), under the field's upload policy, and records
+  them in the reference's `variants` map (with `dims`), so they sync with the record. The work is done in the attach
+  call, as sealing is. `file_info` reads a reference (size, type, name, pixel size, variant names, mode) without the
+  network, and `fetch_variant` / `fetch_variant_to_path` fetch one variant without the original: a list shows
+  thumbnails without downloading originals; a variant the server doesn't hold (its upload refused) reads as absent.
+  `upload_state` is done once the original and its variants are. Releasing a file releases its variants. Devices
+  make variants for direct files too: the sync server never decodes images, which keeps a large parser of untrusted
+  input and its CPU off the nodes. Each variant is a file of its own to the files API, so `file.added` fires for it
+  as for its original (events don't yet say which file a variant belongs to). Making
+  variants needs the SDK's `variants` feature (the pure-Rust `image` crate, JPEG, PNG and WebP); it adds about
+  0.34 MiB compressed to the Android library, past the 4 MB budget, so the mobile libraries build without it and an
+  app turns it on (`teisync-capi`'s or `teisync-jni`'s `variants`) when it needs thumbnails made on the device;
+  without it the field's other files attach and read the same, with no variants. Video posters wait: decoding video
+  needs the platform's codecs (AVFoundation, MediaCodec), so they need a host API to hand the poster in. Sealed
+  video plays through a local decrypting source.
 - **Quotas** count stored bytes, never contents: per tenant (each file once), per space, and per account (the
   account that committed a file pays; the app's backend sets an account its own quota from its plan). A released
   file stops counting at once. Past a quota, an upload or commit gets `507` with kind `quota`; files already stored

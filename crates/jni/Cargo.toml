@@ -14,6 +14,11 @@ publish = false
 # core link the shim and export the Java_* symbols from its own library, as it does with teisync-capi.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+## Variants of images (thumbnails) made on the device, as the schema's `variants` say: teisync's `variants`
+## feature, off by default for the mobile library's size budget (docs/benchmarks.md).
+variants = ["teisync-capi/variants"]
+
 [dependencies]
 jni.workspace = true
 teisync-capi.workspace = true
