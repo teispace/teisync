@@ -159,6 +159,9 @@ async fn a_device_schedules_a_sealed_alert_and_a_member_opens_it() {
     }
     added.unwrap();
     until("bo holds the ride's key", || b.has_key(ride).unwrap()).await;
+    // Ann's device seals nothing until it applied the key events it posted to add Bo (a hold, when another event
+    // reached the log first): they come back on her sync connection, maybe after Bo already has his key.
+    until("ann can seal in the ride again", || a.has_key(ride).unwrap()).await;
     let bo_device = b.read(|s| Ok(s.device_id())).unwrap();
     let target = json!({ "device": bo_device.to_string(), "platform": "fcm", "token": "bo-phone" });
     assert_eq!(http(&addr, "PUT", "/v1/push/targets/app", &token(&bo), &target.to_string()).await.0, 204);
