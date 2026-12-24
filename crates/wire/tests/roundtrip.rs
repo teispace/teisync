@@ -429,6 +429,104 @@ fn sealed_latest_kv_changes_show_a_blinded_key_and_must_not_lie() {
 }
 
 #[test]
+fn sealed_changes_of_recent_records_show_their_months_and_must_not_lie() {
+    use prost::Message as _;
+    use std::collections::BTreeSet;
+    use teisync_crypto::sealed::{SealInput, SealedChange};
+    use teisync_foundation::Value;
+    use teisync_merge::SeriesChunk;
+
+    let schema = Schema::from_toml(
+        "version = 1\n[collections.ride]\nid = 1\nload = { instant_within = \"90d\", by = \"at\" }\n\
+         fields = { at = { tag = 1, type = \"i64\" } }\n\
+         [collections.track]\nid = 2\nkind = \"append\"\nparent = \"ride\"\n\
+         [collections.note]\nid = 3\nfields = { t = { tag = 1, type = \"text\" } }\n",
+    )
+    .unwrap();
+    let space = SpaceId::new_v7(1);
+    // 2024-03-01 and 2024-05-01; a derived id has no month.
+    let (march, may) = (RecordId::new_v7(1_709_251_200_000), RecordId::new_v7(1_714_521_600_000));
+    // One in 64 derived ids happens to read as a UUIDv7: take one that doesn't.
+    let derived = (0u8..=255)
+        .map(|k| RecordId::derived(space, CollectionId(1), &[k]))
+        .find(|id| id.created_month().is_none())
+        .unwrap();
+    let at = |rec| Op::Set { coll: CollectionId(1), rec, tag: teisync_foundation::FieldTag(1), value: Value::I64(1) };
+    let mut cs = change(space);
+    cs.ops = vec![at(march), at(may), at(derived)];
+    let keys = keyring(space, cs.device_id);
+    let sealed = seal(cs.clone(), &keys, &schema).unwrap();
+    // The server sees the months the records were made in, blinded for the epoch: never the months themselves.
+    let epoch = keys.current(space).unwrap();
+    let blind = |ms: &[u32]| ms.iter().map(|m| epoch.blind_month(*m)).collect::<BTreeSet<[u8; 16]>>();
+    let months = blind(&[54 * 12 + 2, 54 * 12 + 4]);
+    assert_eq!(sealed.months_index().unwrap(), Some(months.clone()));
+    let Envelope::Sealed(inner) = &sealed else { panic!("sealed") };
+    let ext = &inner.header.ext[&teisync_proto::EXT_MONTHS];
+    // Each entry is a 16-byte keyed hash, and none holds a month as a 4-byte integer.
+    let index = teisync_proto::pb::MonthsIndexMsg::decode(ext.as_slice()).unwrap();
+    assert!(index.buckets.iter().all(|b| b.len() == 16));
+    for m in [54 * 12 + 2u32, 54 * 12 + 4] {
+        assert!(!ext.windows(4).any(|w| w == m.to_be_bytes() || w == m.to_le_bytes()), "no plain month in the header");
+    }
+    // Another epoch blinds the same months anew.
+    assert_ne!(EpochKey::generate(space, 2).unwrap().blind_month(54 * 12 + 2), epoch.blind_month(54 * 12 + 2));
+    assert_eq!(open(space, &sealed, &keys, &[1, 2]).unwrap(), cs);
+    // A chunk of a ride's track says the ride's month.
+    let mut chunk = change(space);
+    let points = SeriesChunk { parent: march, seq: 1, points: vec![1, 1, 1, 0, 2] };
+    chunk.ops =
+        vec![Op::Append { coll: CollectionId(2), rec: RecordId::new_v7(9), items: vec![], series: Some(points) }];
+    assert_eq!(seal(chunk, &keys, &schema).unwrap().months_index().unwrap(), Some(blind(&[54 * 12 + 2])));
+    // A collection that doesn't load by recency says nothing; neither does a plain change.
+    let mut note = change(space);
+    note.ops = vec![Op::Set {
+        coll: CollectionId(3),
+        rec: march,
+        tag: teisync_foundation::FieldTag(1),
+        value: Value::from("x"),
+    }];
+    assert_eq!(seal(note.clone(), &keys, &schema).unwrap().months_index().unwrap(), None);
+    // In a change that touches both, only the ride's month shows.
+    note.ops.push(at(may));
+    assert_eq!(seal(note, &keys, &schema).unwrap().months_index().unwrap(), Some(blind(&[54 * 12 + 4])));
+    assert_eq!(Envelope::Plain(cs.clone()).months_index().unwrap(), None);
+
+    // A writer whose header names a month no record of its body was made in is caught by every member that opens
+    // it; one that leaves a month out only keeps that record whole on devices.
+    let forge = |ext: Vec<u8>| {
+        let input = SealInput {
+            change_id: cs.change_id,
+            device: cs.device_id,
+            device_seq: cs.device_seq.0,
+            hlc: cs.hlc,
+            collection: "ride",
+            prev_hash: [0; 32],
+            exposed: std::collections::BTreeMap::new(),
+            ext: std::collections::BTreeMap::from([(teisync_proto::EXT_MONTHS, ext)]),
+            body: &teisync_proto::pb::ChangeSetMsg::try_from(cs.clone()).unwrap().encode_to_vec(),
+        };
+        let key = keys.current(space).unwrap();
+        Envelope::Sealed(SealedChange::seal(&key, &keys.device_keys().unwrap(), &input).unwrap())
+    };
+    let more = forge(teisync_proto::months_ext(&blind(&[54 * 12 + 2, 54 * 12 + 4, 54 * 12 + 9])).unwrap());
+    assert!(matches!(open(space, &more, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+    let fewer = forge(teisync_proto::months_ext(&blind(&[54 * 12 + 2])).unwrap());
+    assert!(open(space, &fewer, &keys, &[1, 2]).is_ok());
+    // A plain month in a bucket's place is refused like any other foreign bucket.
+    let mut plain = [0u8; 16];
+    plain[12..].copy_from_slice(&(54 * 12 + 2u32).to_be_bytes());
+    let plain = forge(teisync_proto::months_ext(&BTreeSet::from([plain])).unwrap());
+    assert!(matches!(open(space, &plain, &keys, &[1, 2]), Err(SealError::Mismatch(_))));
+    // An index that doesn't read, lists buckets out of order or twice, or a bucket that isn't 16 bytes, is an error
+    // for the server as well.
+    let msg = |buckets: Vec<Vec<u8>>| teisync_proto::pb::MonthsIndexMsg { buckets }.encode_to_vec();
+    for bad in [vec![0xff], msg(vec![vec![5; 16], vec![3; 16]]), msg(vec![vec![1; 15]])] {
+        assert!(forge(bad).months_index().is_err());
+    }
+}
+
+#[test]
 fn franked_changes_show_their_commitment_carry_the_tag_and_must_not_lie() {
     use prost::Message as _;
     use teisync_crypto::franking::Franking;

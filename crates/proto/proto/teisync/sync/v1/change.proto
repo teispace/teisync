@@ -265,6 +265,18 @@ message KvIndexMsg {
   bytes key = 2;
 }
 
+// The months the records a change touches were made in, blinded (design §6.3, §7.2): a sealed change that touches a
+// record of a collection loading by recency carries it in its header's ext slot (key 4), so the server can hand back
+// the changes of an old record's month without reading them or learning the month. Members check it against the body
+// when they open the change.
+message MonthsIndexMsg {
+  // For each calendar month (months since January 1970, UTC) of the UUIDv7 ids of the records of collections loading
+  // by recency it touches (a chunk's or a series delete's: its parent): HMAC(the epoch's blind subkey,
+  // "teisync/v1/month" || month (4, BE)), the first 16 bytes. Ascending, each once. Ids that aren't UUIDv7 add
+  // none. Members refuse a bucket that is no month of a record of the body.
+  repeated bytes buckets = 1;
+}
+
 // A change sealed for a private space: header, nonce, ciphertext of the padded, compressed change set, signature.
 message SealedChange {
   // The cleartext header (also the AEAD associated data).

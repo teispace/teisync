@@ -77,6 +77,11 @@ impl Store {
             // The seqs of changes skipped for records evicted by age (load by recency) are of the old log, which
             // may run past the restored one: a fetch is judged against what the device skips from the new log on.
             tx.exec("UPDATE _ts_evicted SET seq = 0", [])?;
+            // Private spaces: the counts of evicted records' changes are of the old log, which the restored one may
+            // fall short of (a count of 0 checks nothing). What was kept for them stays: this device applied it, as
+            // it keeps what it applied to the records it holds.
+            tx.exec("UPDATE _ts_evicted SET n = 0 WHERE n IS NOT NULL", [])?;
+            tx.exec("UPDATE _ts_bucketed SET n = 0", [])?;
             for t in ["_ts_boot", "_ts_boot_seen"] {
                 tx.exec(&format!("DELETE FROM {t}"), [])?;
             }

@@ -1,6 +1,7 @@
 //! Load by recency through the real binary (design §6.3, #175): a device keeps only the rides of the last 90 days,
 //! opening an older one fetches it (with its track) from `POST /v1/spaces/{space}/fetch`, a change made while it
-//! was gone merges, and one that makes a ride recent brings it back unasked.
+//! was gone merges, and one that makes a ride recent brings it back unasked. In a private space the fetch is of the
+//! sealed changes of the month the ride was made in, which the device opens.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
@@ -154,4 +155,127 @@ async fn old_rides_leave_the_device_and_come_back_when_opened() {
     assert_eq!(post(common::token(&common::subject("stranger")), ask(vec![key(new)])).await.0, 403);
     assert_eq!(post(common::token(&name), b"\xff\xff".to_vec()).await.0, 400);
     assert_eq!(post(common::token(&name), ask(vec![key(new); 101])).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one story: share, evict, open, then the endpoint and what the server stores
+async fn old_rides_of_a_private_space_come_back_from_their_month() {
+    use teisync::keys::{AccountKeys, ROLE_WRITER};
+    // On its own SQLite file: the test reads what the server stores.
+    let server = common::start_with(SCHEMA, &common::Options { sqlite: true, ..common::Options::default() }).await;
+    let addr = server.addr.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let (ana, bo) = (common::subject("ana"), common::subject("bo"));
+    let open = |sub: &str| {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(server.dir.join(format!("{sub}.db")))
+                .token(common::token(sub))
+                .account(Arc::new(AccountKeys::generate().unwrap()))
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let (a, b) = (open(&ana), open(&bo));
+    live(&a).await;
+    live(&b).await;
+    let space = a.create_private_space("rides").await.unwrap();
+    eventually("ana holds the space's key", || a.has_key(space).unwrap()).await;
+    let bo_account = teisync_auth::account_id(common::TENANT.parse().unwrap(), "https://auth.test", &bo);
+    let mut added = Err(teisync::Error::NotConfigured("not yet"));
+    for _ in 0..100 {
+        added = a.add_account(space, bo_account, ROLE_WRITER).await;
+        if added.as_ref().is_err_and(|e| e.kind() == teisync::ErrorKind::NotFound) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        } else {
+            break;
+        }
+    }
+    added.unwrap();
+
+    // Ana records a ride from half a year ago with its track and a like, and one from today.
+    let now = now_ms();
+    let ride = |title: &str, started: i64| {
+        a.write(space, |w| w.create("ride", [("title", title.into()), ("started", Value::I64(started))])).unwrap().0
+    };
+    let (old, new) = (ride("lakeside", now - 180 * DAY), ride("today", now));
+    let track = Points::new(2, (0..50).flat_map(|i| [i * 1000, 277_000_000 + i]).collect()).unwrap();
+    a.append_series(space, "track", old, &track).unwrap();
+    a.write(space, |w| w.add("ride", old, "likes", 2)).unwrap();
+    eventually("ana's writes upload", || a.read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
+
+    // Bo's device opens the sealed changes, keeps today's ride and lets the old one go.
+    eventually("today's ride arrives", || field(&b, space, new, "title").is_some()).await;
+    eventually("the old one is let go of", || b.evicted(space, "ride", 0).unwrap().len() == 1).await;
+    assert_eq!((field(&b, space, old, "title"), points(&b, space, old)), (None, 0));
+
+    // A like from Ana while Bo doesn't hold the ride; Bo opens it: the server hands back the sealed changes of its
+    // month, and the ride comes back with its track and both likes.
+    a.write(space, |w| w.add("ride", old, "likes", 1)).unwrap();
+    eventually("the like uploads", || a.read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let row = b.open_record(space, "ride", old).await.unwrap().unwrap();
+    assert_eq!((row.get("title"), row.get("likes")), (Value::from("lakeside"), Value::I64(3)));
+    assert_eq!(points(&b, space, old), 50);
+    assert_eq!(b.evicted(space, "ride", 0).unwrap(), vec![]);
+
+    // The endpoint: months of a private space for a member only, never records; a readable space's by records.
+    let url = format!("http://{addr}/v1/spaces/{space}/fetch");
+    let post = |token: String, body: Vec<u8>| {
+        let url = url.clone();
+        async move {
+            let r = reqwest::Client::new()
+                .post(url)
+                .bearer_auth(token)
+                .header("content-type", "application/x-protobuf")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.bytes().await.unwrap())
+        }
+    };
+    let ask = |month_buckets: Vec<Vec<u8>>, limit: u32, page_token: Vec<u8>| {
+        pb::Fetch { month_buckets, limit, page_token, ..pb::Fetch::default() }.encode_to_vec()
+    };
+    // The server holds each change under opaque 16-byte buckets, never the month: here, one bucket for this month's
+    // changes (all sealed in the space's first epoch).
+    let db = rusqlite::Connection::open(server.dir.join("data.db")).unwrap();
+    let mut st = db.prepare("SELECT DISTINCT month, typeof(month) FROM change_months WHERE space_id = ?1").unwrap();
+    let stored: Vec<(Vec<u8>, String)> = st
+        .query_map([space.as_bytes().as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let month = old.created_month().unwrap();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let (bucket, kind) = stored[0].clone();
+    assert_eq!((kind.as_str(), bucket.len()), ("blob", 16));
+    assert!(!bucket.windows(4).any(|w| w == month.to_be_bytes() || w == month.to_le_bytes()), "no plain month");
+    let (status, bytes) = post(common::token(&bo), ask(vec![bucket.clone()], 0, vec![])).await;
+    assert_eq!(status, 200);
+    let page = pb::SnapshotPage::decode(bytes).unwrap();
+    // Both rides, the track and two likes, all made this month; sealed.
+    assert_eq!(page.changes.len(), 5);
+    assert!(!page.has_more && page.snapshot_seq >= page.changes.last().unwrap().seq);
+    let (status, bytes) = post(common::token(&bo), ask(vec![bucket.clone()], 2, vec![])).await;
+    let first = pb::SnapshotPage::decode(bytes).unwrap();
+    assert_eq!((status, first.changes.len(), first.has_more), (200, 2, true));
+    let (_, bytes) = post(common::token(&bo), ask(vec![bucket.clone()], 0, first.next_page_token.clone())).await;
+    assert_eq!(pb::SnapshotPage::decode(bytes).unwrap().changes.len(), 3);
+    // The month in the clear names no bucket.
+    let mut plain = vec![0; 12];
+    plain.extend(month.to_be_bytes());
+    let (_, bytes) = post(common::token(&bo), ask(vec![plain], 0, vec![])).await;
+    assert_eq!(pb::SnapshotPage::decode(bytes).unwrap().changes.len(), 0);
+    assert_eq!(post(common::token(&common::subject("stranger")), ask(vec![bucket.clone()], 0, vec![])).await.0, 403);
+    assert_eq!(post(common::token(&bo), ask(vec![bucket.clone(); 101], 0, vec![])).await.0, 400);
+    assert_eq!(post(common::token(&bo), ask(vec![vec![1; 15]], 0, vec![])).await.0, 400, "a bucket is 16 bytes");
+    assert_eq!(post(common::token(&bo), ask(vec![bucket], 0, vec![1, 2])).await.0, 400, "a bad page token");
+    let records =
+        pb::Fetch { records: vec![pb::RecordKey { coll: 1, id: old.as_bytes().to_vec() }], ..pb::Fetch::default() };
+    assert_eq!(post(common::token(&bo), records.encode_to_vec()).await.0, 409, "its records are sealed");
 }

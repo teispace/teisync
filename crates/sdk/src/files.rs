@@ -315,28 +315,41 @@ impl Files {
         Ok(())
     }
 
-    /// Drops this device's cached copy of a file to free space; [`Client::fetch`](crate::Client::fetch) downloads
-    /// it again when it is opened. Returns the bytes freed. A file still waiting to upload is refused: its staged
-    /// copy is the only one.
+    /// Drops this device's cached copy of a file to free space, and those of its variants (each a file of its own,
+    /// cached when fetched); [`Client::fetch`](crate::Client::fetch) downloads it again when it is opened. Returns the
+    /// bytes freed. A file still waiting to upload is refused: its staged copy is the only one. A variant this device
+    /// must keep so stays, and the rest go.
     pub(crate) fn offload(&self, value: &BlobRefBytes) -> Result<u64, Error> {
         let blob = BlobRef::from_bytes(value).map_err(invalid)?;
+        let mut freed = self.offload_one(&blob)?.map_err(invalid)?;
+        let mut variants: Vec<&BlobRef> = blob.variants.values().collect();
+        while let Some(v) = variants.pop() {
+            freed += self.offload_one(v)?.unwrap_or(0);
+            variants.extend(v.variants.values());
+        }
+        Ok(freed)
+    }
+
+    /// Drops the cached copy of `blob` alone: the bytes freed, or why this device must keep it (its only copy).
+    fn offload_one(&self, blob: &BlobRef) -> Result<Result<u64, &'static str>, Error> {
         if !matches!(blob.body, Body::Direct { .. } | Body::Sealed(_) | Body::SealedCdc(_)) {
-            return Ok(0); // inline files live in the record; external ones were never kept here
+            return Ok(Ok(0)); // inline files live in the record; external ones were never kept here
         }
         let id = *blob.blob_id.as_bytes();
+        let unsent = "the file hasn't uploaded yet, so this device holds its only copy";
         if self.staging(&id).exists() {
-            return Err(invalid("the file hasn't uploaded yet, so this device holds its only copy"));
+            return Ok(Err(unsent));
         }
         {
             // A local space's file (copied in from a synced space, so cached rather than staged) has no other copy
             // once that space lets go of it.
             let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             if store.upload_state(id)?.is_some() {
-                return Err(invalid("the file hasn't uploaded yet, so this device holds its only copy"));
+                return Ok(Err(unsent));
             }
             for l in store.local_spaces()? {
                 if blob_ids(&store, l.space)?.contains(&id) {
-                    return Err(invalid("a local space holds the file: this device keeps its only copy"));
+                    return Ok(Err("a local space holds the file: this device keeps its only copy"));
                 }
             }
         }
@@ -344,9 +357,9 @@ impl Files {
         match std::fs::metadata(&cached) {
             Ok(m) => {
                 std::fs::remove_file(&cached).map_err(invalid)?;
-                Ok(m.len())
+                Ok(Ok(m.len()))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(0)),
             Err(e) => Err(invalid(e)),
         }
     }

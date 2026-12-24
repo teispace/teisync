@@ -42,7 +42,7 @@ use axum::routing::get;
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{DeviceId, ErrorKind, RecordId, SpaceId};
+use teisync_foundation::{DeviceId, ErrorKind, RecordId, Seq, SpaceId};
 use teisync_server_core::{
     CoreError, DEFAULT_READ_PAGE, DEFAULT_SEARCH_LIMIT, MAX_READ_PAGE, Reader, RecordsQuery, SearchQuery,
 };
@@ -170,11 +170,15 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// Fetches records by id, with their merge state.
 ///
-/// `POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a
-/// protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the
-/// server doesn't have or won't show the caller, `snapshot_seq` the space's head before they were read, and in
-/// `kv_changes` the changes holding the chunks of the series they own. A device takes back with it what it let go
-/// of for its age (load by recency). Refused as a records read is: sync-rule spaces, private spaces.
+/// `POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a protobuf
+/// `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the server doesn't
+/// have or won't show the caller, `snapshot_seq` the space's head before they were read, and in `kv_changes` the
+/// changes holding the chunks of the series they own. A device takes back with it what it let go of for its age (load
+/// by recency). Refused as a records read is: sync-rule spaces, private spaces. In a private space it takes
+/// `month_buckets` instead (at most 100, each 16 bytes: a month blinded with an epoch's key, as in a sealed header's
+/// months index) and answers with one page of the sealed changes whose months index names one of them, in `changes` in
+/// log order, after the seq in `page_token` (8 bytes, big-endian; empty: from the start), at most `limit` (500), with
+/// `has_more`, `next_page_token` and `snapshot_seq` (the head read first). Only a member who may read the space.
 #[utoipa::path(
     post,
     path = "/v1/spaces/{space}/fetch",
@@ -184,10 +188,10 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
     request_body(content = Vec<u8>, content_type = "application/x-protobuf", description = "A `teisync.sync.v1.Fetch`"),
     responses(
         (status = 200, description = "A `teisync.sync.v1.SnapshotPage`", content_type = "application/x-protobuf", body = Vec<u8>),
-        (status = 400, description = "Not a `Fetch`, or more than 100 records", body = crate::openapi::Error),
+        (status = 400, description = "Not a `Fetch`, more than 100 records or month buckets, both together, a bucket that isn't 16 bytes, a bad page token, or buckets of a space that isn't private", body = crate::openapi::Error),
         (status = 403, description = "Not allowed to read the space, or it syncs by rules", body = crate::openapi::Error),
         (status = 404, description = "No such space, or the server has no schema", body = crate::openapi::Error),
-        (status = 409, description = "A private space: its records are sealed", body = crate::openapi::Error),
+        (status = 409, description = "Records of a private space: they are sealed (ask for month buckets)", body = crate::openapi::Error),
         (status = 500, description = "A stored record is damaged", body = crate::openapi::Error),
     ),
     security(("device" = [])),
@@ -207,6 +211,9 @@ async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
     };
     let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
     let Ok(asked) = pb::Fetch::decode(body) else { return fail(StatusCode::BAD_REQUEST, "not a Fetch") };
+    if !asked.month_buckets.is_empty() {
+        return fetch_months(&gw, &p, space, &asked).await;
+    }
     let mut keys = Vec::with_capacity(asked.records.len());
     for k in &asked.records {
         let Some(id) = RecordId::from_slice(&k.id) else { return fail(StatusCode::BAD_REQUEST, "bad record id") };
@@ -233,6 +240,58 @@ async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
             .collect(),
         removed: got.removed.into_iter().map(|(c, i)| pb::RecordKey { coll: c.0, id: i.as_bytes().to_vec() }).collect(),
         kv_changes: series,
+        ..pb::SnapshotPage::default()
+    };
+    ([(axum::http::header::CONTENT_TYPE, "application/x-protobuf")], page.encode_to_vec()).into_response()
+}
+
+/// `POST /v1/spaces/{space}/fetch` with `month_buckets` (a private space, load by recency): one page of the sealed
+/// changes indexed under those blinded months, in `changes`, after the seq in `page_token` (8 bytes, big-endian;
+/// empty: from the start).
+async fn fetch_months<S: SyncStore, A: Authenticator, B: Bus>(
+    gw: &Gateway<S, A, B>,
+    p: &teisync_auth::Principal,
+    space: SpaceId,
+    asked: &teisync_proto::pb::Fetch,
+) -> Response {
+    use prost::Message;
+    use teisync_proto::pb;
+    if !asked.records.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "a fetch names records or month buckets, not both");
+    }
+    let mut months = Vec::with_capacity(asked.month_buckets.len());
+    for m in &asked.month_buckets {
+        let Ok(m) = <[u8; 16]>::try_from(m.as_slice()) else {
+            return fail(StatusCode::BAD_REQUEST, "a month bucket is 16 bytes");
+        };
+        months.push(m);
+    }
+    let after = match asked.page_token.as_slice() {
+        [] => 0,
+        t => match <[u8; 8]>::try_from(t) {
+            Ok(b) => u64::from_be_bytes(b),
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "bad page token"),
+        },
+    };
+    let got = match gw.server.fetch_months(p.tenant, space, p.account, &months, Seq(after), asked.limit).await {
+        Ok(got) => got,
+        Err(e) => return read_refusal(&e),
+    };
+    let mut changes = Vec::with_capacity(got.changes.len());
+    for (seq, env) in got.changes {
+        match pb::ChangeEnvelope::try_from(env) {
+            Ok(change) => changes.push(pb::SequencedChange { seq: seq.0, change: Some(change) }),
+            Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "a stored change is damaged"),
+        }
+    }
+    let last = changes.last().map_or(after, |c| c.seq);
+    let page = pb::SnapshotPage {
+        scope: Some(pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }),
+        snapshot_seq: got.as_of.0,
+        page_token: asked.page_token.clone(),
+        has_more: got.more,
+        next_page_token: if got.more { last.to_be_bytes().to_vec() } else { Vec::new() },
+        changes,
         ..pb::SnapshotPage::default()
     };
     ([(axum::http::header::CONTENT_TYPE, "application/x-protobuf")], page.encode_to_vec()).into_response()

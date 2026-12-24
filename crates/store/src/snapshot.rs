@@ -186,7 +186,9 @@ fn drop_unseen(
         .collect::<Result<Vec<Key>, StoreError>>()?
     };
     // A record evicted for its age (load by recency) that the snapshot didn't name is gone from the server too
-    // (after a restore to an earlier time, say): its marker goes, unless a change to it waits here.
+    // (after a restore to an earlier time, say): its marker goes, unless a change to it waits here. A private
+    // space's snapshot names no records (they are sealed in its log), so its markers stay.
+    let private = crate::recent::is_private(conn, space)?;
     let waiting = crate::recent::waiting(conn, space)?;
     let evicted: Vec<(u32, Vec<u8>)> = {
         let mut st = conn.prepare_cached(
@@ -198,7 +200,7 @@ fn drop_unseen(
     };
     for (coll, id) in evicted {
         let id = RecordId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("evicted record id".into()))?;
-        if !waiting.contains(&id) {
+        if !private && !waiting.contains(&id) {
             crate::recent::unmark(conn, space, teisync_foundation::CollectionId(coll), id)?;
         }
     }

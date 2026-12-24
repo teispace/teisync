@@ -1584,6 +1584,7 @@ async fn a_device_id_stays_with_its_account() {
         body: postcard::to_stdvec(&cs).unwrap(),
         series: None,
         kv: None,
+        months: Vec::new(),
     };
     let wr = w.server.store().begin_write(w.tenant, two).await.unwrap();
     wr.commit(CommitBatch { entries: vec![BatchEntry::Accept(first)], ..CommitBatch::default() }).await.unwrap();
@@ -1688,6 +1689,7 @@ async fn an_unknown_op_in_the_log_passes_through(mode: SpaceMode) {
         body: postcard::to_stdvec(&cs).unwrap(),
         series: None,
         kv: None,
+        months: Vec::new(),
     };
     let wr = w.server.store().begin_write(w.tenant, space).await.unwrap();
     wr.commit(CommitBatch { entries: vec![BatchEntry::Accept(logged)], ..CommitBatch::default() }).await.unwrap();

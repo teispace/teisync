@@ -343,6 +343,9 @@ message SnapshotPage {
   // private spaces), with its seq. The device merges them like pulled changes, and after the last page drops the
   // entries of those collections that no page named.
   repeated SequencedChange kv_changes = 11;
+  // For a Fetch of month buckets (a private space): the sealed changes whose months index names one of them, in log
+  // order, as far as snapshot_seq at least.
+  repeated SequencedChange changes = 12;
 }
 
 // S to C: a scope is consistent up to seq.
@@ -408,6 +411,10 @@ message Fetch {
   bytes page_token = 4;
   // The most records to return.
   uint32 limit = 5;
+  // In a private space, instead of records: the month buckets whose changes to send (design §6.3, load by recency),
+  // each 16 bytes as in a sealed header's months index. page_token is then the seq to continue after (8 bytes,
+  // big-endian), and limit the most changes to return.
+  repeated bytes month_buckets = 6;
 }
 
 // Both ways: membership and key epochs. Opaque to the server in private spaces.

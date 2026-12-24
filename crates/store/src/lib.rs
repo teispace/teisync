@@ -62,7 +62,7 @@ pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};
 pub use pending::{PendingChange, PendingTarget, PendingTouch};
 pub use read::Row;
-pub use recent::EVICT_EVERY_MS;
+pub use recent::{EVICT_EVERY_MS, recent_months, touches_recent};
 pub use restore::{ACKED_RETAIN_BYTES, ACKED_RETAIN_MS};
 pub use series::{SeriesPart, SeriesRange, SeriesRead};
 pub use snapshot::SnapshotTook;

@@ -85,6 +85,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0041_account_feed.sql"),
     include_str!("migrations/0043_restore_marks.sql"),
     include_str!("migrations/0044_mutation_switches.sql"),
+    include_str!("migrations/0046_change_months.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -1115,6 +1116,75 @@ impl SyncStore for PgStore {
         }
         let last = changes.last().map_or(after, |c| c.seq);
         Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
+    }
+
+    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let client = self.client().await?;
+        let months: Vec<&[u8]> = rows.iter().map(|r| r.1.as_slice()).collect();
+        let changes: Vec<i64> = rows.iter().map(|r| r.0.0 as i64).collect();
+        let stmt = client
+            .prepare_cached(
+                "INSERT INTO change_months (tenant_id, space_id, month, change_seq)
+                 SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[]) ON CONFLICT DO NOTHING",
+            )
+            .await
+            .pg()?;
+        let n = client.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &months, &changes]).await.pg()?;
+        Ok(n)
+    }
+
+    async fn month_changes(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        months: &[[u8; 16]],
+        after: Seq,
+        limit: Limit,
+    ) -> Result<ChangePage, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await
+            .pg()?;
+        let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        let months: Vec<&[u8]> = months.iter().map(<[u8; 16]>::as_slice).collect();
+        let stmt = tx
+            .prepare_cached(
+                "SELECT c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body FROM changes c
+                 WHERE c.tenant_id = $1 AND c.space_id = $2 AND c.seq IN (SELECT m.change_seq FROM change_months m
+                 WHERE m.tenant_id = $1 AND m.space_id = $2 AND m.change_seq > $3 AND m.month = ANY($4::bytea[]))
+                 ORDER BY c.seq LIMIT $5",
+            )
+            .await
+            .pg()?;
+        let rows = i64::from(limit.rows.max(1)) + 1;
+        let rows =
+            tx.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(after.0 as i64), &months, &rows]).await.pg()?;
+        tx.commit().await.pg()?;
+        let (mut changes, mut bytes, mut has_more) = (Vec::with_capacity(rows.len()), 0usize, false);
+        for r in &rows {
+            let body: Vec<u8> = get(r, 5)?;
+            bytes += body.len();
+            if changes.len() >= limit.rows.max(1) as usize || (!changes.is_empty() && bytes > limit.bytes as usize) {
+                has_more = true;
+                break;
+            }
+            changes.push(StoredChange {
+                seq: r.seq(0)?,
+                change_id: r.id(1, ChangeId::from_slice, "change id")?,
+                device_id: r.id(2, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
+                hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
+                body,
+            });
+        }
+        Ok(ChangePage { changes, head: info.seq, has_more })
     }
 
     async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError> {
@@ -4811,6 +4881,9 @@ impl SyncStore for PgStore {
             tx.execute("DELETE FROM series WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
                 .await
                 .pg()?;
+            tx.execute("DELETE FROM change_months WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
+                .await
+                .pg()?;
             tx.execute("DELETE FROM kv_stale WHERE tenant_id = $1 AND space_id = $2 AND change_seq < $3", &key)
                 .await
                 .pg()?;
@@ -5161,6 +5234,7 @@ impl PgWrite {
         let (mut col_seq, mut col_device, mut col_device_seq, mut col_hlc, mut col_body, mut col_change) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut indexed = Vec::new();
+        let mut month_rows: Vec<(&[u8], i64)> = Vec::new();
         for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
             match (e, seq) {
                 (BatchEntry::Accept(ch), Some(seq)) => {
@@ -5175,6 +5249,7 @@ impl PgWrite {
                     if let Some((key, first)) = ch.series {
                         indexed.push((key, first, *seq, ch.body.len()));
                     }
+                    month_rows.extend(ch.months.iter().map(|m| (m.as_slice(), seq.0 as i64)));
                 }
                 (BatchEntry::Reject(r), _) => rejected.push(Some(r.code.as_str())),
                 (BatchEntry::Accept(_), None) => {
@@ -5260,6 +5335,7 @@ impl PgWrite {
         upsert_members(c, t, s, &batch.members).await?;
         insert_events(c, t, s, &batch.outbox, |ev| plan.event_seq(ev)).await?;
         index_series(c, t, s, &indexed).await?;
+        index_months(c, t, s, &month_rows).await?;
         delete_series(c, t, s, &batch.series_deleted, plan.head).await?;
         write_kv(c, t, s, &kv).await?;
         follow_account(c, t, &self.info, &live).await?;
@@ -5359,6 +5435,24 @@ async fn write_kv<C: GenericClient>(c: &C, t: TenantId, s: SpaceId, kv: &KvPlan)
     Ok(())
 }
 
+/// Indexes sealed changes by the months of their months index: `(month, change seq)`.
+async fn index_months(c: &Object, t: TenantId, s: SpaceId, rows: &[(&[u8], i64)]) -> Result<(), StoreError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let months: Vec<&[u8]> = rows.iter().map(|r| r.0).collect();
+    let changes: Vec<i64> = rows.iter().map(|r| r.1).collect();
+    let stmt = c
+        .prepare_cached(
+            "INSERT INTO change_months (tenant_id, space_id, month, change_seq)
+             SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[]) ON CONFLICT DO NOTHING",
+        )
+        .await
+        .pg()?;
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &months, &changes]).await.pg()?;
+    Ok(())
+}
+
 /// Indexes the changes that hold only chunks of one series: `(series, first chunk number, change seq, bytes)`.
 async fn index_series(
     c: &Object,
@@ -5404,6 +5498,9 @@ async fn delete_series(c: &Object, t: TenantId, s: SpaceId, series: &[SeriesKey]
                 RETURNING change_seq, bytes
              ), dropped AS (
                 DELETE FROM changes WHERE tenant_id = $1 AND space_id = $2 AND seq IN (SELECT change_seq FROM gone)
+             ), unindexed AS (
+                DELETE FROM change_months WHERE tenant_id = $1 AND space_id = $2
+                  AND change_seq IN (SELECT change_seq FROM gone)
              ), remembered AS (
                 INSERT INTO series_deleted (tenant_id, space_id, coll, parent, seq)
                 SELECT $1, $2, u.*, $5 FROM UNNEST($3::bigint[], $4::bytea[]) AS u

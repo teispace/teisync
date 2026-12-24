@@ -116,6 +116,31 @@ impl RecordId {
     pub fn derived(space: SpaceId, coll: CollectionId, key: &[u8]) -> Self {
         Self(derive16(&[b"teisync/v1/rid", space.as_bytes(), &coll.0.to_be_bytes(), key]))
     }
+
+    /// The month the id was made in, when it reads as a UUIDv7 (version 7, RFC 9562 variant): the calendar month
+    /// (UTC) of its 48-bit Unix milliseconds, counted from January 1970 (0). `None` for any other id (random,
+    /// [`RecordId::derived`], imported). Private spaces index changes by it for load by recency (design §6.3, §7.2).
+    pub fn created_month(&self) -> Option<u32> {
+        let b = &self.0;
+        if b[6] >> 4 != 7 || b[8] >> 6 != 0b10 {
+            return None;
+        }
+        let ms = u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]);
+        let (year, month) = civil_month(ms / 86_400_000);
+        u32::try_from((year - 1970) * 12 + month - 1).ok()
+    }
+}
+
+/// The year and month (1 to 12) of the day `days` after 1970-01-01 (H. Hinnant's `civil_from_days`).
+fn civil_month(days: u64) -> (u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + u64::from(month <= 2), month)
 }
 
 impl AccountId {
@@ -193,6 +218,24 @@ mod tests {
         assert_eq!(parsed, a);
         assert_eq!(RecordId::from_slice(a.as_bytes()), Some(a));
         assert_eq!(RecordId::from_slice(&[1, 2]), None);
+    }
+
+    #[test]
+    fn created_month_reads_a_v7_id_only() {
+        // 1970-01-01, 2024-02-29 23:59:59.999 (a leap day), 2024-03-01, 2026-12-24.
+        for (ms, month) in [
+            (0, 0),
+            (1_709_251_199_999, 54 * 12 + 1),
+            (1_709_251_200_000, 54 * 12 + 2),
+            (1_798_070_400_000, 56 * 12 + 11),
+        ] {
+            assert_eq!(RecordId::new_v7(ms).created_month(), Some(month), "{ms}");
+        }
+        assert_eq!(RecordId::from_bytes(uuid::Uuid::new_v4().into_bytes()).created_month(), None);
+        assert_eq!(RecordId::nil().created_month(), None);
+        let mut b = *RecordId::new_v7(1_709_251_200_000).as_bytes();
+        b[8] &= 0x3f; // not the RFC 9562 variant
+        assert_eq!(RecordId::from_bytes(b).created_month(), None);
     }
 
     #[test]

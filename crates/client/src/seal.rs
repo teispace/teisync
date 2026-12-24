@@ -89,6 +89,24 @@ impl Envelope {
         }
     }
 
+    /// The blinded months of a sealed change's records, from its header's months index (load by recency, design
+    /// §6.3, §7.2), as the server indexes it. `None` for plain changes and when the header carries none.
+    pub fn months_index(&self) -> Result<Option<BTreeSet<[u8; 16]>>, ProtoError> {
+        match self {
+            Self::Plain(_) => Ok(None),
+            Self::Sealed(s) => teisync_proto::months_from_ext(&s.header.ext),
+        }
+    }
+
+    /// The epoch a sealed change's months index is blinded under, with its buckets; `None` for plain changes and
+    /// when the header carries none (or one that doesn't read).
+    pub fn months_named(&self) -> Option<(u32, BTreeSet<[u8; 16]>)> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Sealed(s) => Some((s.header.epoch, self.months_index().ok().flatten()?)),
+        }
+    }
+
     /// The protobuf bytes (what the quarantine keeps).
     pub fn to_bytes(&self) -> Result<Vec<u8>, ProtoError> {
         Ok(pb::ChangeEnvelope::try_from(self.clone())?.encode_to_vec())
@@ -363,6 +381,14 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
                     .filter(|(coll, _)| schema.by_id(*coll).is_some_and(teisync_schema::Collection::latest))
                     .map(|(coll, k)| (teisync_proto::EXT_KV, teisync_proto::kv_ext(coll, key.blind_kv(coll.0, k)))),
             )
+            // The server hands an old record's changes back by the month it was made in (load by recency, §6.3),
+            // blinded for this epoch: it groups them without learning the month.
+            .chain(
+                teisync_proto::months_ext(
+                    &teisync_store::recent_months(schema, &cs.ops).into_iter().map(|m| key.blind_month(m)).collect(),
+                )
+                .map(|b| (teisync_proto::EXT_MONTHS, b)),
+            )
             .collect(),
         body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
     };
@@ -545,6 +571,14 @@ pub fn open(
     {
         return Err(SealError::Mismatch("the sealed body disagrees with its kv index"));
     }
+    // The server hands changes back by their months index: it may name only months of records the body touches (an
+    // op this build doesn't know may touch others). A month it leaves out keeps that record whole on each device.
+    if let Some(buckets) = teisync_proto::months_from_ext(&h.ext)?
+        && !cs.ops.iter().any(Op::is_unknown)
+        && !buckets.is_subset(&cs.created_months().into_iter().map(|m| key.blind_month(m)).collect())
+    {
+        return Err(SealError::Mismatch("the sealed body disagrees with its months index"));
+    }
     // The server tags the franking in the clear: the body must write that commitment to that record.
     if let Some(b) = h.ext.get(&teisync_proto::EXT_FRANKING) {
         let f = Franking::from_bytes(b).ok_or(SealError::Mismatch("a franking slot that doesn't read"))?;
@@ -558,6 +592,19 @@ pub fn open(
     }
     writers.opened(&cs);
     Ok(cs)
+}
+
+/// The months of `cs`'s records its months index named (`named`: [`Envelope::months_named`]), unblinded with the
+/// epoch's key this device holds: the records the server hands back with the change (design §6.3). Empty without the
+/// key.
+pub fn named_months(
+    keys: &dyn Keyring,
+    space: SpaceId,
+    named: &(u32, BTreeSet<[u8; 16]>),
+    cs: &ChangeSet,
+) -> BTreeSet<u32> {
+    let Some(key) = keys.epoch(space, named.0) else { return BTreeSet::new() };
+    cs.created_months().into_iter().filter(|m| named.1.contains(&key.blind_month(*m))).collect()
 }
 
 /// The franked record and commitment a change set writes: its first write of a collection's franking field

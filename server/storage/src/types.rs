@@ -435,6 +435,10 @@ pub struct NewChange {
     /// When the change writes one key of a kv collection that keeps only its latest entries (design §5): the key and
     /// when its entry lapses. The store keeps the change with the highest stamp per key and drops the others.
     pub kv: Option<KvLatest>,
+    /// The blinded months its records were made in, from a sealed change's months index (design §6.3, §7.2), 16
+    /// bytes each: the store indexes the change under each, so a member's device can take back an old record's
+    /// changes ([`SyncStore::month_changes`](crate::SyncStore::month_changes)). Empty for any other change.
+    pub months: Vec<[u8; 16]>,
 }
 
 /// A key of a kv collection that keeps only its latest entries, as stores index it (design §5): the collection and a

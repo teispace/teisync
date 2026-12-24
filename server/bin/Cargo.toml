@@ -77,6 +77,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", 
 # answers streamed through the HTTP bridge.
 reqwest = { workspace = true, features = ["stream"] }
 rustls.workspace = true
+# Reads the server's SQLite file to check what it stores (tests/load_recency.rs).
+rusqlite.workspace = true
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 uuid.workspace = true
 

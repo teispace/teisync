@@ -97,7 +97,8 @@ pub use provider::{
     MAX_PROVIDER_CURSOR, MAX_PROVIDER_IDS, PROVIDED_VERSION, Provided, ProvidedWindow, WindowAsk, WindowProvider,
 };
 pub use read::{
-    DEFAULT_READ_PAGE, FetchedRecords, MAX_FETCH, MAX_READ_PAGE, ReadRecord, Reader, RecordsPage, RecordsQuery,
+    DEFAULT_READ_PAGE, FetchedMonths, FetchedRecords, MAX_FETCH, MAX_FETCH_MONTHS, MAX_MONTH_PAGE, MAX_READ_PAGE,
+    ReadRecord, Reader, RecordsPage, RecordsQuery,
 };
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
@@ -1588,6 +1589,7 @@ impl<S: SyncStore> Server<S> {
             body: encode_body(stored)?,
             series: index.chunk,
             kv: kv_latest(self.schema.as_deref(), &e),
+            months: Vec::new(),
         }));
         batch.outbox = self.events.changes(
             self.schema.as_deref(),
@@ -2021,6 +2023,8 @@ impl<S: SyncStore> Server<S> {
                         body,
                         series: index.chunk,
                         kv,
+                        // Load by recency in a private space (§6.3): read above, so it reads.
+                        months: e.months_index().ok().flatten().map_or_else(Vec::new, |m| m.into_iter().collect()),
                     }));
                     for key in &index.deleted {
                         if deleted.insert(*key) {
@@ -2397,7 +2401,7 @@ struct Gates<'s> {
 const SERIES_DELETED: &str = "the series was deleted";
 
 /// What each change says about series (design §7.2): from the ops of a plain change, from the authenticated
-/// header of a sealed one. A sealed change whose series or kv index (§5) doesn't read is refused.
+/// header of a sealed one. A sealed change whose series, kv (§5) or months (§6.3) index doesn't read is refused.
 fn series_indexes(changes: &[Envelope], verdicts: &mut [Verdict]) -> Vec<SeriesIndex> {
     changes
         .iter()
@@ -2405,6 +2409,9 @@ fn series_indexes(changes: &[Envelope], verdicts: &mut [Verdict]) -> Vec<SeriesI
         .map(|(e, v)| {
             if e.kv_index().is_err() && matches!(v, Verdict::Accept(_)) {
                 *v = Verdict::Refuse(ErrorKind::Invalid, "the change's kv index doesn't read".into());
+            }
+            if e.months_index().is_err() && matches!(v, Verdict::Accept(_)) {
+                *v = Verdict::Refuse(ErrorKind::Invalid, "the change's months index doesn't read".into());
             }
             e.series_index().unwrap_or_else(|_| {
                 if matches!(v, Verdict::Accept(_)) {
