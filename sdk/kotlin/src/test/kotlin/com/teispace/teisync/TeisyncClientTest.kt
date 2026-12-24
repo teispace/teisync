@@ -1,6 +1,7 @@
 package com.teispace.teisync
 
 import com.google.protobuf.ByteString
+import com.teispace.teisync.proto.client.v1.StatusItem
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -10,6 +11,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -68,6 +70,43 @@ private fun test(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) =
     runBlocking(Dispatchers.Default) { withTimeout(20_000) { block() } }
 
 class TeisyncClientTest {
+    @Test
+    fun liveReads() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            val note = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("one"))))).getCreated(0)
+            val lists = Channel<List<Row>>(Channel.UNLIMITED)
+            val records = Channel<Row?>(Channel.UNLIMITED)
+            val counts = Channel<Long>(Channel.UNLIMITED)
+            val jobs = listOf(
+                launch { client.observeList(space, "note").collect { lists.send(it) } },
+                launch { client.observeRecord(space, "note", note).collect { records.send(it) } },
+                launch {
+                    client.observeQuery("SELECT count(*) FROM c_note", collections = setOf("note"))
+                        .collect { counts.send(it[0][0].i64Value) }
+                },
+            )
+            // Each starts with what is there now; its change stream is open by then, so no later write is missed.
+            assertEquals(1, lists.receive().size)
+            assertEquals("one", records.receive()?.fieldsMap?.get("body")?.textValue)
+            assertEquals(1L, counts.receive())
+
+            // Writes elsewhere (another space, a kv collection) don't make a new list.
+            client.write(newSpace(), listOf(Ops.create("note", mapOf("body" to Values.text("elsewhere")))))
+            client.write(space, listOf(Ops.kvPut("prefs", ByteString.copyFromUtf8("k"), Values.text("v"))))
+            client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("two")))))
+            assertEquals(listOf("one", "two"), lists.receive().map { it.fieldsMap["body"]?.textValue })
+            // The query reads every space, so the other space's note counts too (a count in between may be skipped).
+            while (counts.receive() != 3L) continue
+
+            // The record changes only with its own writes.
+            client.write(space, listOf(Ops.set("note", note, "body", Values.text("edited"))))
+            assertEquals("edited", records.receive()?.fieldsMap?.get("body")?.textValue)
+            assertTrue(records.tryReceive().isFailure)
+            jobs.forEach { it.cancelAndJoin() }
+        }
+    }
+
     @Test
     fun search() = test {
         TeisyncClient(schema).use { client ->
@@ -307,6 +346,14 @@ class TeisyncClientTest {
         }
         client.close()
         assertEquals("cancelled", pending.await())
+    }
+
+    @Test
+    fun aRevokedStatusDecodes() {
+        // status = SYNC_STATUS_REVOKED (5): the device was removed; sync stays off (design §8b).
+        val item = StatusItem.parseFrom(byteArrayOf(0x08, 0x05))
+        assertEquals(SyncStatus.SYNC_STATUS_REVOKED, item.status)
+        assertEquals(5, SyncStatus.SYNC_STATUS_REVOKED.number)
     }
 
     @Test
@@ -917,6 +964,9 @@ class TeisyncClientTest {
                 assertTrue(client.quarantined().isEmpty())
                 assertTrue("no handshake yet: nothing dropped", client.leftSpaces().isEmpty())
                 client.dismissLeftSpaces(listOf(space))
+                assertTrue("offline: no claim decided", client.lostClaims().isEmpty())
+                client.dismissLostClaims(listOf(reply.changeId))
+                assertInvalid { client.dismissLostClaims(listOf(ByteString.copyFrom(byteArrayOf(1, 2, 3)))) }
                 assertInvalid { client.dismissLeftSpaces(listOf(ByteString.copyFrom(byteArrayOf(1, 2, 3)))) }
                 // Waking a space is a request to pull it, offline too.
                 client.wakeSpace(space)

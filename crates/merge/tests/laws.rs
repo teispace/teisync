@@ -51,6 +51,8 @@ const MAP_MIN: FieldTag = FieldTag(12);
 /// Resettable `max` and `min` (`resettable = true`): the kinds are `max` and `min`, written by `set` and `reset`.
 const MAX_RESET: FieldTag = FieldTag(13);
 const MIN_RESET: FieldTag = FieldTag(14);
+/// `first_wins`: the server's order (each change's seq) decides.
+const FIRST: FieldTag = FieldTag(15);
 
 /// The change id of writes a state join makes up (registers, maps, removes and the delete register don't read it).
 const JOIN: ChangeId = ChangeId::from_bytes([0xee; 16]);
@@ -61,6 +63,7 @@ fn kinds(t: FieldTag) -> Option<MergeKind> {
         APPEND | IMMUTABLE => MergeKind::Immutable,
         MAX | MAX_RESET => MergeKind::Max,
         MIN | MIN_RESET => MergeKind::Min,
+        FIRST => MergeKind::FirstWins,
         ORDER => MergeKind::Order,
         REF => MergeKind::Ref,
         REVIEW => MergeKind::Review,
@@ -705,5 +708,119 @@ proptest! {
             prop_assert_eq!(lww, Some(r.updated));
             prop_assert_eq!(r.updated.device, cs.device_id);
         }
+    }
+}
+
+/// `first_wins` histories: creates and sets of the field (nulls among them, which claim nothing), each change at
+/// the seq of its place in the server's order.
+fn claims(max: usize) -> impl Strategy<Value = Vec<ChangeSet>> {
+    let op = prop_oneof![
+        1 => value().prop_map(|v| Gen::Create(vec![(FIRST, v)])),
+        3 => value().prop_map(|v| Gen::Set(FIRST, v)),
+        1 => Just(Gen::Set(FIRST, Value::Null)),
+        1 => value().prop_map(Gen::Elsewhere),
+    ];
+    prop::collection::vec((0u8..3, 0u64..4, prop::collection::vec(op, 1..3)), 1..max).prop_map(build)
+}
+
+/// The first non-null value change `cs` writes to the `first_wins` field: what it claims.
+fn claimed(cs: &ChangeSet) -> Option<&Value> {
+    cs.ops.iter().filter(|o| on_record(o)).find_map(|o| match o {
+        Op::Set { tag: FIRST, value, .. } if !value.is_null() => Some(value),
+        Op::Create { fields, .. } => fields.iter().find(|(t, v)| *t == FIRST && !v.is_null()).map(|(_, v)| v),
+        _ => None,
+    })
+}
+
+/// The seq of a change of a `first_wins` history: its place in the server's order (from 1).
+fn seq_of(h: &[ChangeSet], cs: &ChangeSet) -> Seq {
+    Seq(h.iter().position(|c| c.change_id == cs.change_id).map_or(0, |i| i as u64 + 1))
+}
+
+fn sequenced<'a>(h: &[ChangeSet], order: impl IntoIterator<Item = &'a ChangeSet>) -> Record {
+    let mut r = Record::new(C, rec());
+    for cs in order {
+        r.apply_sequenced(cs, seq_of(h, cs), &kinds, DeletePolicy::DeleteWins);
+    }
+    r
+}
+
+/// Replica `x` after taking replica `y`'s claim: its winning write, at its seq, under its change.
+fn join_claim(x: &Record, y: &Record) -> Record {
+    let mut r = x.clone();
+    if let Some(FieldState::Claim { value, stamp, seq, change: id }) = y.fields.get(&FIRST) {
+        let cs = change(*id, *stamp, vec![Op::Set { coll: C, rec: rec(), tag: FIRST, value: value.clone() }]);
+        match seq {
+            Some(s) => r.apply_sequenced(&cs, *s, &kinds, DeletePolicy::DeleteWins),
+            None => r.apply_change(&cs, &kinds, DeletePolicy::DeleteWins),
+        }
+    }
+    r
+}
+
+/// Three replicas of a `first_wins` history, each holding some of its changes in some order.
+fn claim_replicas() -> impl Strategy<Value = (Vec<ChangeSet>, [Vec<usize>; 3])> {
+    claims(8)
+        .prop_flat_map(|h| {
+            let n = h.len();
+            let one =
+                move || (Just((0..n).collect::<Vec<_>>()).prop_shuffle(), prop::collection::vec(any::<bool>(), n));
+            (Just(h), one(), one(), one())
+        })
+        .prop_map(|(h, a, b, c)| {
+            let pick = |(order, mask): (Vec<usize>, Vec<bool>)| order.into_iter().filter(|i| mask[*i]).collect();
+            (h, [pick(a), pick(b), pick(c)])
+        })
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// The first non-null claim in the server's order wins, whatever order (and how often) a device applies the
+    /// changes in, with their seqs.
+    #[test]
+    fn first_wins_is_the_lowest_seq_in_any_order((h, order) in delivered_from(claims(10))) {
+        let r = sequenced(&h, at(&h, &order));
+        prop_assert_eq!(canon(&r.fields.get(&FIRST)), canon(&sequenced(&h, &h).fields.get(&FIRST)));
+        let first = h.iter().find_map(|cs| claimed(cs).map(|v| (cs, v)));
+        match (r.fields.get(&FIRST), first) {
+            (Some(FieldState::Claim { value, seq, change, .. }), Some((cs, v))) => {
+                prop_assert_eq!(canon(value), canon(v));
+                prop_assert_eq!((*seq, *change), (Some(seq_of(&h, cs)), cs.change_id));
+            }
+            (None, None) => {}
+            other => prop_assert!(false, "{:?}", other),
+        }
+    }
+
+    /// A device's own pending claims (no seq yet) rank after every sequenced one, and once their changes come
+    /// back sequenced the state is the one the log gives.
+    #[test]
+    fn pending_claims_are_tentative((h, order) in delivered_from(claims(10)), mine in prop::collection::vec(any::<bool>(), 10)) {
+        let mut r = Record::new(C, rec());
+        for (cs, _) in h.iter().zip(&mine).filter(|(_, m)| **m) {
+            r.apply_change(cs, &kinds, DeletePolicy::DeleteWins);
+        }
+        let mut sequenced_claim = false;
+        for cs in at(&h, &order) {
+            r.apply_sequenced(cs, seq_of(&h, cs), &kinds, DeletePolicy::DeleteWins);
+            sequenced_claim |= claimed(cs).is_some();
+            if sequenced_claim {
+                let pending = matches!(r.fields.get(&FIRST), Some(FieldState::Claim { seq: None, .. }));
+                prop_assert!(!pending, "a pending claim beat a sequenced one");
+            }
+        }
+        prop_assert_eq!(canon(&r.fields.get(&FIRST)), canon(&sequenced(&h, &h).fields.get(&FIRST)));
+    }
+
+    /// Joining two replicas' claims is commutative, associative and idempotent, and agrees with delivering both.
+    #[test]
+    fn claim_joins_are_a_semilattice((h, [x, y, z]) in claim_replicas()) {
+        let part = |r: &Record| canon(&r.fields.get(&FIRST));
+        let (rx, ry, rz) = (sequenced(&h, at(&h, &x)), sequenced(&h, at(&h, &y)), sequenced(&h, at(&h, &z)));
+        prop_assert_eq!(part(&join_claim(&rx, &ry)), part(&sequenced(&h, at(&h, &x).chain(at(&h, &y)))));
+        prop_assert_eq!(part(&join_claim(&rx, &ry)), part(&join_claim(&ry, &rx)));
+        prop_assert_eq!(part(&join_claim(&join_claim(&rx, &ry), &rz)), part(&join_claim(&rx, &join_claim(&ry, &rz))));
+        prop_assert_eq!(part(&join_claim(&rx, &rx)), part(&rx));
     }
 }

@@ -313,6 +313,22 @@ fn reset_starts_a_max_over() {
     assert_eq!(wrong.unwrap_err().code(), ErrorCode::Invalid);
 }
 
+/// Lost `first_wins` claims (design §4.2): none offline (no claim is decided before the server orders it); dismissing
+/// takes 16-byte change ids.
+#[test]
+fn lost_claims_locally() {
+    let e = Engine::local();
+    let lost: pb::LostClaimsReply = e.call(Method::LostClaims, &pb::LostClaimsRequest {}).unwrap();
+    assert_eq!(lost.claims, vec![]);
+    let ok = pb::DismissLostClaimsRequest { changes: vec![vec![1; 16]] };
+    let _: pb::DismissLostClaimsReply = e.call(Method::DismissLostClaims, &ok).unwrap();
+    let bad = pb::DismissLostClaimsRequest { changes: vec![vec![1, 2, 3]] };
+    assert_eq!(
+        e.call::<pb::DismissLostClaimsReply>(Method::DismissLostClaims, &bad).unwrap_err().code(),
+        ErrorCode::Invalid
+    );
+}
+
 #[test]
 fn history_undo_and_trash_locally() {
     let e = Engine::local();

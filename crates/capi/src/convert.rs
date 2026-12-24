@@ -289,6 +289,7 @@ pub(crate) fn status(s: SyncStatus) -> pb::SyncStatus {
         SyncStatus::Offline => pb::SyncStatus::Offline,
         SyncStatus::Connecting => pb::SyncStatus::Connecting,
         SyncStatus::Live => pb::SyncStatus::Live,
+        SyncStatus::Revoked => pb::SyncStatus::Revoked,
     }
 }
 
@@ -312,6 +313,21 @@ pub(crate) fn changes(schema: &Schema, tags: &ChangeTags) -> pb::ChangesItem {
             .collect(),
         lagged: false,
         left_spaces: tags.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        lost_claims: tags.lost_claims.iter().map(|c| c.as_bytes().to_vec()).collect(),
+    }
+}
+
+/// A lost `first_wins` claim for the wire.
+pub(crate) fn lost_claim(l: teisync::LostClaim) -> pb::LostClaim {
+    pb::LostClaim {
+        change_id: l.change.as_bytes().to_vec(),
+        space: l.space.as_bytes().to_vec(),
+        collection: l.collection,
+        id: l.id.as_bytes().to_vec(),
+        field: l.field,
+        value: Some(l.value.into()),
+        winner: Some(l.winner.into()),
+        at_ms: l.at_ms,
     }
 }
 

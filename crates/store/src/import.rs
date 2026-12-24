@@ -263,6 +263,12 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
                     ops.push(Op::Reset { coll, rec, tag, generation: *generation, value: value.clone() });
                 }
             }
+            // A `first_wins` claim: claimed again here, in this space's order (it may lose to a claim already there).
+            FieldState::Claim { value, .. } => {
+                if have.is_none_or(|h| h.value() != *value) {
+                    ops.push(Op::Set { coll, rec, tag, value: value.clone() });
+                }
+            }
             FieldState::Counter(t) if have.is_none() => {
                 ops.push(Op::Add { coll, rec, tag, delta: t.value() });
             }

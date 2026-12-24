@@ -62,7 +62,7 @@ impl<'s> StrictRefs<'s> {
             .filter_map(record_op)
             .filter_map(|k| self.records.get(&k).map(|r| (k, r.clone().unwrap_or_else(|| Record::new(k.coll, k.rec)))))
             .collect();
-        apply(self.schema, &mut next, cs);
+        apply(self.schema, &mut next, cs, None);
         let record = |key: &RecordKey| next.get(key).or_else(|| self.records.get(key).and_then(Option::as_ref));
         for op in &cs.ops {
             for (field, key) in targets(self.schema, op) {

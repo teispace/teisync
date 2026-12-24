@@ -1280,6 +1280,23 @@ public enum Method
   METHOD_EVICTED(415),
   /**
    * <pre>
+   * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
+   * server's order, oldest first, so the app can tell the person. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOST_CLAIMS = 430;</code>
+   */
+  METHOD_LOST_CLAIMS(430),
+  /**
+   * <pre>
+   * DismissLostClaimsRequest -&gt; DismissLostClaimsReply. Takes changes off METHOD_LOST_CLAIMS. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LOST_CLAIMS = 431;</code>
+   */
+  METHOD_DISMISS_LOST_CLAIMS(431),
+  /**
+   * <pre>
    * ResolveRequest -&gt; ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
    * records this device holds, or the id itself. Local.
    * </pre>
@@ -2554,6 +2571,23 @@ public enum Method
   public static final int METHOD_EVICTED_VALUE = 415;
   /**
    * <pre>
+   * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
+   * server's order, oldest first, so the app can tell the person. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOST_CLAIMS = 430;</code>
+   */
+  public static final int METHOD_LOST_CLAIMS_VALUE = 430;
+  /**
+   * <pre>
+   * DismissLostClaimsRequest -&gt; DismissLostClaimsReply. Takes changes off METHOD_LOST_CLAIMS. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISMISS_LOST_CLAIMS = 431;</code>
+   */
+  public static final int METHOD_DISMISS_LOST_CLAIMS_VALUE = 431;
+  /**
+   * <pre>
    * ResolveRequest -&gt; ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
    * records this device holds, or the id itself. Local.
    * </pre>
@@ -2735,6 +2769,8 @@ public enum Method
       case 413: return METHOD_OFFLOAD;
       case 414: return METHOD_OPEN_RECORD;
       case 415: return METHOD_EVICTED;
+      case 430: return METHOD_LOST_CLAIMS;
+      case 431: return METHOD_DISMISS_LOST_CLAIMS;
       case 440: return METHOD_RESOLVE;
       default: return null;
     }

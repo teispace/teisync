@@ -169,6 +169,9 @@ fn record_state_round_trips() {
         FieldState::Map(BTreeMap::from([("a".into(), (st(3, 1), Some(Value::Null))), ("b".into(), (st(4, 1), None))])),
     );
     fields.insert(FieldTag(6), FieldState::Ranked { value: Value::I64(4), stamp: st(4, 2), generation: 2 });
+    fields
+        .insert(FieldTag(7), FieldState::Claim { value: "bob".into(), stamp: st(5, 1), seq: Some(Seq(9)), change: c1 });
+    fields.insert(FieldTag(8), FieldState::Claim { value: "ana".into(), stamp: st(6, 1), seq: None, change: c2 });
     let rec = Record {
         coll: CollectionId(7),
         id: RecordId::from_bytes([8; 16]),

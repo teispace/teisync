@@ -1343,6 +1343,24 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             client.dismiss_left_spaces(&spaces).map_err(sdk)?;
             pb::DismissLeftSpacesReply {}.encode_to_vec()
         }
+        Ok(Method::LostClaims) => {
+            decode::<pb::LostClaimsRequest>(req)?;
+            let lost = client.lost_claims().map_err(sdk)?;
+            pb::LostClaimsReply { claims: lost.into_iter().map(convert::lost_claim).collect() }.encode_to_vec()
+        }
+        Ok(Method::DismissLostClaims) => {
+            let r: pb::DismissLostClaimsRequest = decode(req)?;
+            let changes = r
+                .changes
+                .iter()
+                .map(|c| {
+                    teisync::ChangeId::from_slice(c)
+                        .ok_or_else(|| invalid(format!("change id has {} bytes, expected 16", c.len())))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            client.dismiss_lost_claims(&changes).map_err(sdk)?;
+            pb::DismissLostClaimsReply {}.encode_to_vec()
+        }
         Ok(Method::History) => {
             let r: pb::HistoryRequest = decode(req)?;
             let entries = client

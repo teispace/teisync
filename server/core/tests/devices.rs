@@ -60,7 +60,8 @@ async fn devices_register_once_per_identity_and_can_be_removed() {
     // A removed device can't connect or register again.
     assert!(server.revoke_device(tenant, account, d1).await.unwrap());
     let r = server.hello(tenant, account, &hello(d1)).await.map(|_| ());
-    assert_eq!(refused(r), ErrorKind::Unauthorized);
+    assert!(matches!(r, Err(CoreError::DeviceRevoked)), "told it was removed: {r:?}");
+    assert_eq!(CoreError::DeviceRevoked.kind(), ErrorKind::Unauthorized);
     assert_eq!(
         refused(server.register_device(tenant, account, Some(d1), &cert(&me, d1, &k1)).await),
         ErrorKind::Forbidden
