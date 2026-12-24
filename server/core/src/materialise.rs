@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use teisync_foundation::{ErrorKind, FieldTag, Points, Stamp, Value};
+use teisync_foundation::{ErrorKind, FieldTag, Points, Seq, Stamp, Value};
 use teisync_merge::{ChangeSet, Counted, Op, Record};
 use teisync_schema::{CollectionKind, Schema, Stream, search};
 use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SearchUpsert, SpaceWrite};
@@ -104,10 +104,10 @@ pub(crate) struct Folded {
 pub(crate) async fn fold<W: SpaceWrite + Send>(
     w: &mut W,
     schema: &Schema,
-    accepted: &[&ChangeSet],
+    accepted: &[(Seq, &ChangeSet)],
     streams: &[&Stream],
 ) -> Result<Folded, CoreError> {
-    let keys: Vec<RecordKey> = accepted.iter().flat_map(|c| &c.ops).filter_map(record_op).collect();
+    let keys: Vec<RecordKey> = accepted.iter().flat_map(|(_, c)| &c.ops).filter_map(record_op).collect();
     let stored = load(w, keys).await?;
     if stored.is_empty() {
         return Ok(Folded::default());
@@ -126,8 +126,8 @@ pub(crate) async fn fold<W: SpaceWrite + Send>(
         };
         records.insert(key, rec);
     }
-    for cs in accepted {
-        apply(schema, &mut records, cs);
+    for (seq, cs) in accepted {
+        apply(schema, &mut records, cs, Some(*seq));
     }
     let mut buckets = Vec::new();
     for (key, rec) in &records {
@@ -196,8 +196,9 @@ pub(crate) async fn load<W: SpaceWrite + Send>(
 }
 
 /// Applies one change's record ops to the records in `records`, the way every device does; ops on records not in
-/// it are left out.
-pub(crate) fn apply(schema: &Schema, records: &mut BTreeMap<RecordKey, Record>, cs: &ChangeSet) {
+/// it are left out. `seq`: where the commit puts the change in the log (`first_wins` fields read it); `None` to see
+/// what it would do before it has one.
+pub(crate) fn apply(schema: &Schema, records: &mut BTreeMap<RecordKey, Record>, cs: &ChangeSet, seq: Option<Seq>) {
     let stamp = Stamp::new(cs.hlc, cs.device_id);
     // A change counts once per counter field of a record, as the sum of its contributions.
     let mut counted: BTreeMap<RecordKey, Counted> = BTreeMap::new();
@@ -208,7 +209,7 @@ pub(crate) fn apply(schema: &Schema, records: &mut BTreeMap<RecordKey, Record>, 
         let policy = coll.map(|c| c.delete).unwrap_or_default();
         if let Some(r) = records.get_mut(&key) {
             // An op that can't apply is skipped the same way on every device.
-            let _ = r.apply_op(op, stamp, cs.change_id, &kind_of, policy, counted.entry(key).or_default());
+            let _ = r.apply_op(op, stamp, cs.change_id, seq, &kind_of, policy, counted.entry(key).or_default());
         }
     }
 }

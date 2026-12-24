@@ -130,6 +130,11 @@ const ENGINE_DDL: &[&str] = &[
     // Changes already applied (dedupe), with their server seq.
     "CREATE TABLE IF NOT EXISTS _ts_applied (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      seq INTEGER NOT NULL) WITHOUT ROWID",
+    // `first_wins` claims of this device's changes that lost to earlier ones (design §4.2), until the app dismisses
+    // them: the claimed value and the winner's, encoded.
+    "CREATE TABLE IF NOT EXISTS _ts_lost_claim (change_id BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     tag INTEGER NOT NULL, space BLOB NOT NULL, claimed BLOB NOT NULL, winner BLOB NOT NULL, at_ms INTEGER NOT NULL, \
+     PRIMARY KEY (change_id, coll, id, tag)) WITHOUT ROWID",
     // Changes the server refused, with the reason, shown to the user.
     "CREATE TABLE IF NOT EXISTS _ts_couldnt_sync (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      code TEXT NOT NULL, message TEXT NOT NULL, body BLOB NOT NULL) WITHOUT ROWID",

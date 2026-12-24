@@ -22,6 +22,7 @@ public  final class ChangesItem extends
     records_ = emptyProtobufList();
     kv_ = emptyProtobufList();
     leftSpaces_ = emptyProtobufList();
+    lostClaims_ = emptyProtobufList();
   }
   public static final int RECORDS_FIELD_NUMBER = 1;
   private com.google.protobuf.Internal.ProtobufList<com.teispace.teisync.proto.client.v1.Touched> records_;
@@ -449,6 +450,113 @@ public  final class ChangesItem extends
    */
   private void clearLeftSpaces() {
     leftSpaces_ = emptyProtobufList();
+  }
+
+  public static final int LOST_CLAIMS_FIELD_NUMBER = 5;
+  private com.google.protobuf.Internal.ProtobufList<com.google.protobuf.ByteString> lostClaims_;
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @return A list containing the lostClaims.
+   */
+  @java.lang.Override
+  public java.util.List<com.google.protobuf.ByteString>
+      getLostClaimsList() {
+    return lostClaims_;
+  }
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @return The count of lostClaims.
+   */
+  @java.lang.Override
+  public int getLostClaimsCount() {
+    return lostClaims_.size();
+  }
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @param index The index of the element to return.
+   * @return The lostClaims at the given index.
+   */
+  @java.lang.Override
+  public com.google.protobuf.ByteString getLostClaims(int index) {
+    return lostClaims_.get(index);
+  }
+  private void ensureLostClaimsIsMutable() {
+    com.google.protobuf.Internal.ProtobufList<com.google.protobuf.ByteString> tmp = lostClaims_;
+    if (!tmp.isModifiable()) {
+      lostClaims_ =
+          com.google.protobuf.GeneratedMessageLite.mutableCopy(tmp);
+     }
+  }
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @param index The index to set the value at.
+   * @param value The lostClaims to set.
+   */
+  private void setLostClaims(
+      int index, com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  ensureLostClaimsIsMutable();
+    lostClaims_.set(index, value);
+  }
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @param value The lostClaims to add.
+   */
+  private void addLostClaims(com.google.protobuf.ByteString value) {
+    java.util.Objects.requireNonNull(value);
+  ensureLostClaimsIsMutable();
+    lostClaims_.add(value);
+  }
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   * @param values The lostClaims to add.
+   */
+  private void addAllLostClaims(
+      java.lang.Iterable<? extends com.google.protobuf.ByteString> values) {
+    ensureLostClaimsIsMutable();
+    com.google.protobuf.AbstractMessageLite.addAll(
+        values, lostClaims_);
+  }
+  /**
+   * <pre>
+   * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+   * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+   * </pre>
+   *
+   * <code>repeated bytes lost_claims = 5;</code>
+   */
+  private void clearLostClaims() {
+    lostClaims_ = emptyProtobufList();
   }
 
   public static com.teispace.teisync.proto.client.v1.ChangesItem parseFrom(
@@ -1003,6 +1111,110 @@ public  final class ChangesItem extends
       return this;
     }
 
+    /**
+     * <pre>
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes lost_claims = 5;</code>
+     * @return A list containing the lostClaims.
+     */
+    @java.lang.Override
+    public java.util.List<com.google.protobuf.ByteString>
+        getLostClaimsList() {
+      return java.util.Collections.unmodifiableList(
+          instance.getLostClaimsList());
+    }
+    /**
+     * <pre>
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes lost_claims = 5;</code>
+     * @return The count of lostClaims.
+     */
+    @java.lang.Override
+    public int getLostClaimsCount() {
+      return instance.getLostClaimsCount();
+    }
+    /**
+     * <pre>
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes lost_claims = 5;</code>
+     * @param index The index of the element to return.
+     * @return The lostClaims at the given index.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getLostClaims(int index) {
+      return instance.getLostClaims(index);
+    }
+    /**
+     * <pre>
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes lost_claims = 5;</code>
+     * @param value The lostClaims to set.
+     * @return This builder for chaining.
+     */
+    public Builder setLostClaims(
+        int index, com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.setLostClaims(index, value);
+      return this;
+    }
+    /**
+     * <pre>
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes lost_claims = 5;</code>
+     * @param value The lostClaims to add.
+     * @return This builder for chaining.
+     */
+    public Builder addLostClaims(com.google.protobuf.ByteString value) {
+      copyOnWrite();
+      instance.addLostClaims(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes lost_claims = 5;</code>
+     * @param values The lostClaims to add.
+     * @return This builder for chaining.
+     */
+    public Builder addAllLostClaims(
+        java.lang.Iterable<? extends com.google.protobuf.ByteString> values) {
+      copyOnWrite();
+      instance.addAllLostClaims(values);
+      return this;
+    }
+    /**
+     * <pre>
+     * This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
+     * METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
+     * </pre>
+     *
+     * <code>repeated bytes lost_claims = 5;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearLostClaims() {
+      copyOnWrite();
+      instance.clearLostClaims();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.ChangesItem)
   }
   @java.lang.Override
@@ -1025,10 +1237,11 @@ public  final class ChangesItem extends
             com.teispace.teisync.proto.client.v1.Touched.class,
             "lagged_",
             "leftSpaces_",
+            "lostClaims_",
           };
           java.lang.String info =
-              "\u0000\u0004\u0000\u0000\u0001\u0004\u0004\u0000\u0003\u0000\u0001\u001b\u0002\u001b" +
-              "\u0003\u0007\u0004\u001c";
+              "\u0000\u0005\u0000\u0000\u0001\u0005\u0005\u0000\u0004\u0000\u0001\u001b\u0002\u001b" +
+              "\u0003\u0007\u0004\u001c\u0005\u001c";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

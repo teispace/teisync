@@ -83,7 +83,7 @@ impl<'s> RecordLimits<'s> {
         if next.is_empty() {
             return Ok(());
         }
-        apply(self.schema, &mut next, cs);
+        apply(self.schema, &mut next, cs, None);
         let mut delta: BTreeMap<CollectionId, i64> = BTreeMap::new();
         for (key, after) in &next {
             let was = self.records.get(key).and_then(Option::as_ref).is_some_and(|r| !r.is_deleted());

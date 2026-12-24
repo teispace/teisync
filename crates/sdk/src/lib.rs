@@ -116,9 +116,9 @@ pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
     Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported, LeftSpace,
-    LocalSpace, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT,
-    SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store, StoreError,
-    TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
+    LocalSpace, LostClaim, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT,
+    SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store,
+    StoreError, TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -956,6 +956,19 @@ impl Client {
     /// Takes spaces off [`Client::left_spaces`] once the app has told the person.
     pub fn dismiss_left_spaces(&self, spaces: &[SpaceId]) -> Result<(), Error> {
         Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_left_spaces(spaces)?)
+    }
+
+    /// This device's `first_wins` writes that lost to an earlier one in the server's order (design §4.2), oldest
+    /// first, so the app can tell the person ("that name was taken"). [`Client::changes`] names the changes in
+    /// [`ChangeTags::lost_claims`] as it happens; this list keeps them until [`Client::dismiss_lost_claims`]. A write
+    /// still pending shows as written, tentatively, until the server orders it. See [`Store::lost_claims`].
+    pub fn lost_claims(&self) -> Result<Vec<LostClaim>, Error> {
+        self.read(Store::lost_claims)
+    }
+
+    /// Takes the claims of `changes` off [`Client::lost_claims`] once the app has told the person.
+    pub fn dismiss_lost_claims(&self, changes: &[ChangeId]) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).dismiss_lost_claims(changes)?)
     }
 
     /// Opens a space that sleeps (design §6.3): an archived space isn't pulled until it moves, so a device that

@@ -471,6 +471,12 @@ impl From<FieldState> for FieldStateMsg {
             FieldState::Ranked { value, stamp, generation } => {
                 State::Ranked(fs::Ranked { value: Some(value.into()), stamp: Some(stamp.into()), generation })
             }
+            FieldState::Claim { value, stamp, seq, change } => State::Claim(fs::Claim {
+                value: Some(value.into()),
+                stamp: Some(stamp.into()),
+                seq: seq.map_or(0, |s| s.0),
+                change_id: change.as_bytes().to_vec(),
+            }),
             FieldState::Map(entries) => State::Map(fs::Map {
                 entries: entries
                     .into_iter()
@@ -547,6 +553,12 @@ impl TryFrom<FieldStateMsg> for FieldState {
                 value: value("Ranked.value", r.value)?,
                 stamp: stamp("Ranked.stamp", r.stamp)?,
                 generation: r.generation,
+            },
+            State::Claim(c) => Self::Claim {
+                value: value("Claim.value", c.value)?,
+                stamp: stamp("Claim.stamp", c.stamp)?,
+                seq: (c.seq != 0).then_some(Seq(c.seq)),
+                change: change_id("Claim.change_id", &c.change_id)?,
             },
         })
     }

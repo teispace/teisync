@@ -360,6 +360,15 @@ message FieldStateMsg {
     StampMsg stamp = 2;
     uint64 generation = 3;
   }
+  // first_wins: the winning claim, ranked by the server's seq (lowest first) and then the stamp.
+  message Claim {
+    ValueMsg value = 1;
+    StampMsg stamp = 2;
+    // The seq the server gave the claiming change; 0 while it is pending on the device.
+    uint64 seq = 3;
+    // The claiming change (16 bytes).
+    bytes change_id = 4;
+  }
 
   oneof state {
     Register register = 1;
@@ -368,6 +377,7 @@ message FieldStateMsg {
     Set set = 4;
     Map map = 5;
     Ranked ranked = 6;
+    Claim claim = 7;
   }
 }
 

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, SpaceId, Stamp, Value};
+use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, Seq, SpaceId, Stamp, Value};
 
 use crate::change::{ChangeSet, Op};
 use crate::field::{FieldState, MergeKind, SetElement, Tally, extreme_wins};
@@ -103,10 +103,10 @@ impl Record {
         self.fields.get(&tag).map(FieldState::value)
     }
 
-    /// Applies one op written at `stamp` by change `change`, a change with no other op on this record. `kind_of`
-    /// gives each field's merge kind from the schema; a tag it doesn't know is merged last-writer-wins and kept.
-    /// A change with several ops here goes through [`Record::apply_change`] or [`Record::apply_op`], so a counter
-    /// counts it once.
+    /// Applies one op written at `stamp` by change `change`, a change with no other op on this record and no seq
+    /// yet (pending). `kind_of` gives each field's merge kind from the schema; a tag it doesn't know is merged
+    /// last-writer-wins and kept. A change with several ops here goes through [`Record::apply_change`] or
+    /// [`Record::apply_op`], so a counter counts it once.
     pub fn apply(
         &mut self,
         op: &Op,
@@ -115,14 +115,36 @@ impl Record {
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
     ) -> Result<(), ApplyError> {
-        self.apply_op(op, stamp, change, kind_of, policy, &mut Counted::default())
+        self.apply_op(op, stamp, change, None, kind_of, policy, &mut Counted::default())
     }
 
-    /// Applies every op of `cs` that is for this record, in order. An op that can't apply is skipped, the same way
-    /// on every device.
+    /// Applies every op of `cs` that is for this record, in order, as a change still pending (no seq yet; see
+    /// [`Record::apply_sequenced`]). An op that can't apply is skipped, the same way on every device.
     pub fn apply_change(
         &mut self,
         cs: &ChangeSet,
+        kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
+        policy: DeletePolicy,
+    ) {
+        self.apply_change_at(cs, None, kind_of, policy);
+    }
+
+    /// Applies every op of `cs` that is for this record, in order, as the server sequenced it at `seq`: only
+    /// `first_wins` fields read the seq (the lowest wins).
+    pub fn apply_sequenced(
+        &mut self,
+        cs: &ChangeSet,
+        seq: Seq,
+        kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
+        policy: DeletePolicy,
+    ) {
+        self.apply_change_at(cs, Some(seq), kind_of, policy);
+    }
+
+    fn apply_change_at(
+        &mut self,
+        cs: &ChangeSet,
+        seq: Option<Seq>,
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
     ) {
@@ -130,17 +152,54 @@ impl Record {
         let mut counted = Counted::default();
         let (coll, id) = (self.coll, self.id);
         for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
-            let _ = self.apply_op(op, stamp, cs.change_id, kind_of, policy, &mut counted);
+            let _ = self.apply_op(op, stamp, cs.change_id, seq, kind_of, policy, &mut counted);
         }
     }
 
+    /// Gives the `first_wins` claims `cs` makes on this record the seq `seq`, and nothing else: a change applied
+    /// before and met again at another seq (a server restored from a backup orders what it lost again). Claims
+    /// rank by their latest seq that way, as a device that only read the new log ranks them.
+    pub fn sequence_claims(&mut self, cs: &ChangeSet, seq: Seq, kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>) {
+        let stamp = Stamp::new(cs.hlc, cs.device_id);
+        for op in cs.ops.iter().filter(|o| o.collection() == self.coll && o.record() == Some(self.id)) {
+            let written: Vec<(FieldTag, &Value)> = match op {
+                Op::Create { fields, .. } => fields.iter().map(|(t, v)| (*t, v)).collect(),
+                Op::Set { tag, value, .. } => vec![(*tag, value)],
+                _ => continue,
+            };
+            for (tag, value) in written.into_iter().filter(|(t, _)| kind_of(*t) == Some(MergeKind::FirstWins)) {
+                let claim = FieldState::claim(self.fields.get_mut(&tag), value.clone(), stamp, Some(seq), cs.change_id);
+                if let Some(new) = claim {
+                    self.fields.insert(tag, new);
+                }
+            }
+        }
+    }
+
+    /// Makes every `first_wins` claim on this record pending again (no seq): the server's order they came from is
+    /// gone (it was restored from a backup), and the log read again gives them their seqs anew
+    /// ([`Record::sequence_claims`]). Returns whether there was one.
+    pub fn unsequence_claims(&mut self) -> bool {
+        let mut any = false;
+        for state in self.fields.values_mut() {
+            if let FieldState::Claim { seq, .. } = state {
+                *seq = None;
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Applies one op of a change whose ops on this record apply one at a time; `counted` is the same for all of
-    /// them, from the first to the last ([`Counted`]).
+    /// them, from the first to the last ([`Counted`]). `seq`: where the server put the change in its order, `None`
+    /// while it is pending on this device (only `first_wins` fields read it).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_op(
         &mut self,
         op: &Op,
         stamp: Stamp,
         change: ChangeId,
+        seq: Option<Seq>,
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
         counted: &mut Counted,
@@ -154,23 +213,24 @@ impl Record {
             Op::Create { fields, .. } => {
                 self.created = Some(self.created.map_or(stamp, |c| c.min(stamp)));
                 for (tag, value) in fields {
-                    self.write(*tag, kind(*tag), value.clone(), stamp, change, counted)?;
+                    self.write(*tag, kind(*tag), value.clone(), (stamp, seq), change, counted)?;
                 }
                 self.touch(stamp, policy);
             }
             Op::Append { items, .. } => {
                 self.created = Some(self.created.map_or(stamp, |c| c.min(stamp)));
-                self.write(FieldTag(0), MergeKind::Immutable, Value::List(items.clone()), stamp, change, counted)?;
+                let items = Value::List(items.clone());
+                self.write(FieldTag(0), MergeKind::Immutable, items, (stamp, seq), change, counted)?;
             }
             Op::Set { tag, value, .. } => {
-                self.write(*tag, kind(*tag), value.clone(), stamp, change, counted)?;
+                self.write(*tag, kind(*tag), value.clone(), (stamp, seq), change, counted)?;
                 self.touch(stamp, policy);
             }
             Op::Resolve { tag, value, .. } => {
                 if kind(*tag) != MergeKind::Review {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 }
-                self.write(*tag, MergeKind::Review, value.clone(), stamp, change, counted)?;
+                self.write(*tag, MergeKind::Review, value.clone(), (stamp, seq), change, counted)?;
                 if let Some(f) = self.fields.get_mut(tag) {
                     f.resolve(stamp);
                 }
@@ -244,11 +304,16 @@ impl Record {
         tag: FieldTag,
         kind: MergeKind,
         value: Value,
-        stamp: Stamp,
+        (stamp, seq): (Stamp, Option<Seq>),
         change: ChangeId,
         counted: &mut Counted,
     ) -> Result<(), ApplyError> {
         match kind {
+            MergeKind::FirstWins => {
+                if let Some(new) = FieldState::claim(self.fields.get_mut(&tag), value, stamp, seq, change) {
+                    self.fields.insert(tag, new);
+                }
+            }
             MergeKind::Counter => {
                 let delta = match value {
                     Value::I64(d) => d,
@@ -559,6 +624,7 @@ mod tests {
                     op,
                     Stamp::new(multi.hlc, multi.device_id),
                     multi.change_id,
+                    None,
                     &kinds,
                     DeletePolicy::DeleteWins,
                     &mut counted,

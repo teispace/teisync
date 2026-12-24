@@ -1,0 +1,26 @@
+# first_wins (design §4.2): the server's order decides, so turning a field into one is breaking; a new one is
+# compatible.
+=== old
+version = 1
+[collections.account]
+id = 1
+[collections.account.fields]
+handle = { tag = 1, type = "text" }
+=== new
+version = 2
+[collections.account]
+id = 1
+[collections.account.fields]
+handle = { tag = 1, type = "text", merge = "first_wins" }
+seat = { tag = 2, type = "i64", merge = "first_wins" }
+=== report
+schema 1 -> 2: 1 breaking, 0 needing care, 1 compatible
+
+breaking [field_merge_changed] account.handle: merge lww -> first_wins
+  Devices on either schema would merge concurrent writes differently and diverge. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+compatible [field_added] account.seat: added (tag 2, i64)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.
