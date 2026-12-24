@@ -352,6 +352,21 @@ enum Method {
   // WakeSpaceRequest -> WakeSpaceReply. Pulls a space that sleeps (an archived one, design §6.3) now or once
   // connected, and keeps it up while the client runs. 400 to 409 are the account feed's.
   METHOD_WAKE_SPACE = 400;
+  // PinRequest -> PinReply. Keeps a record on this device: time never evicts it (load by recency, a feed window's
+  // TTL, a stream's `since` window). Local. 410 to 419 are load by recency's (#175).
+  METHOD_PIN = 410;
+  // UnpinRequest -> UnpinReply. Local.
+  METHOD_UNPIN = 411;
+  // PinnedRequest -> PinnedReply. The records pinned in a space. Local.
+  METHOD_PINNED = 412;
+  // OffloadRequest -> OffloadReply. Drops this device's cached copy of a file; FETCH downloads it again. Local.
+  METHOD_OFFLOAD = 413;
+  // GetRequest -> GetReply. A record, fetched from the server by id when this device let it go for its age (a
+  // collection's `load = { instant_within, by }`). Needs the network only for such a record.
+  METHOD_OPEN_RECORD = 414;
+  // EvictedRequest -> EvictedReply. The records of a collection this device let go of for their age, newest first,
+  // to list them; OPEN_RECORD brings one back. Local.
+  METHOD_EVICTED = 415;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -513,6 +528,8 @@ message WriteOp {
     Set resolve = 12;
     // Writes one chunk of an append collection.
     Append append = 13;
+    // The one record for a key: created under its derived id unless this device holds it already.
+    Ensure ensure = 14;
   }
 
   // Creates a record.
@@ -522,6 +539,19 @@ message WriteOp {
     // The record id (16 bytes); empty for a new time-ordered id, returned in WriteReply.created.
     bytes id = 2;
     // Initial field values by name.
+    map<string, teisync.sync.v1.ValueMsg> fields = 3;
+  }
+
+  // The one record for `key` in a table collection (a settings row, one metric per day): created with `fields`
+  // under its derived id (design §14.1) unless this device holds its create already (live, in Trash, or let go of
+  // for its age), in which case it stays as it is. Its id comes back in WriteReply.created either way. A device that
+  // hasn't caught up with the space doesn't hold a record made elsewhere: ensure such records once it has synced.
+  message Ensure {
+    // The collection.
+    string collection = 1;
+    // The key the id is derived from.
+    bytes key = 2;
+    // Field values by name, written only when the record is created.
     map<string, teisync.sync.v1.ValueMsg> fields = 3;
   }
 
@@ -626,7 +656,8 @@ message WriteOp {
 
 // The write committed locally.
 message WriteReply {
-  // The ids of the records made by Create and Append ops, in op order.
+  // The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
+  // there already).
   repeated bytes created = 1;
   // The change id (16 bytes); empty when the write changed nothing.
   bytes change_id = 2;
@@ -3170,6 +3201,87 @@ message RevokeSupportRequest {
 }
 
 message RevokeSupportReply {}
+
+// Pins a record: time never evicts it from this device (load by recency, a feed window's TTL, a stream's `since`
+// window). Losing access to its space still takes it away.
+message PinRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // A table collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// Pinned. A record this device had let go of for its age comes back with the next sync.
+message PinReply {}
+
+// Unpins a record; if time would have evicted it already, it goes now.
+message UnpinRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // A table collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// Unpinned.
+message UnpinReply {}
+
+// Lists the records pinned in a space.
+message PinnedRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+}
+
+// A pinned record.
+message PinnedRecord {
+  // Its collection.
+  string collection = 1;
+  // Its id (16 bytes).
+  bytes id = 2;
+}
+
+// The pinned records, by collection then id.
+message PinnedReply {
+  repeated PinnedRecord records = 1;
+}
+
+// Frees the space a file takes on this device. Refused (INVALID) while the file waits to upload, or lives only on
+// this device (a local space): this device holds its only copy.
+message OffloadRequest {
+  // A `blob` field's value.
+  teisync.sync.v1.ValueMsg value = 1;
+}
+
+// The bytes freed (0 for a file kept inside its record, or not cached).
+message OffloadReply {
+  uint64 freed = 1;
+}
+
+// Lists the records of a collection this device let go of for their age.
+message EvictedRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // A table collection with `load = { instant_within, by }`.
+  string collection = 2;
+  // The most to list (0: all).
+  uint32 limit = 3;
+}
+
+// A record this device let go of.
+message EvictedRecord {
+  // Its id (16 bytes).
+  bytes id = 1;
+  // Its `by` field's value when it went (Unix milliseconds).
+  int64 by = 2;
+}
+
+// Newest `by` first, records in Trash left out.
+message EvictedReply {
+  repeated EvictedRecord records = 1;
+}
 
 // What a file reference says about its file.
 message FileInfoRequest {

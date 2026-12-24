@@ -43,6 +43,15 @@ const ENGINE_DDL: &[&str] = &[
     // holds them (a bucket that lets go of one drops it at once).
     "CREATE TABLE IF NOT EXISTS _ts_own (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      at_ms INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Records a person pinned: time never evicts them (design §6.3).
+    "CREATE TABLE IF NOT EXISTS _ts_pin (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Records let go of for their age (load by recency, design §6.3): their `by` field and value, whether in Trash,
+    // the highest seq of a change skipped for them since, and whether they are due to come back unasked.
+    "CREATE TABLE IF NOT EXISTS _ts_evicted (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     by_tag INTEGER NOT NULL, by_ms INTEGER NOT NULL, deleted INTEGER NOT NULL, seq INTEGER NOT NULL, due INTEGER NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_evicted_due ON _ts_evicted (due) WHERE due = 1",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
     // behind them is pulled, after a restart too.
@@ -145,6 +154,13 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_blob", "media_type", "TEXT"),
     // A query stream's next page (design §6.4).
     ("_ts_sub", "next_cursor", "BLOB"),
+    // 1: the applied change has no counter in it, so applying it again changes nothing and its row can go once the
+    // log is past it (#385). NULL (rows from before) stays.
+    ("_ts_applied", "again", "INTEGER"),
+    // The stamps that set an evicted record's `by` value and its Trash state: a change applied again after a server
+    // restore doesn't undo a newer one (#385). NULL: any write counts.
+    ("_ts_evicted", "by_stamp", "BLOB"),
+    ("_ts_evicted", "deleted_stamp", "BLOB"),
 ];
 
 /// The columns `table` has.

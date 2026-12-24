@@ -17,6 +17,9 @@ public typealias MutationCall = Teisync_Client_V1_MutationCall
 public typealias Window = Teisync_Client_V1_Window
 public typealias FileInfo = Teisync_Client_V1_FileInfoReply
 public typealias KvEntry = Teisync_Client_V1_KvEntry
+public typealias PinnedRecord = Teisync_Client_V1_PinnedRecord
+/// A record this device let go of for its age (`id`, and `by`, its `by` field's value in Unix milliseconds).
+public typealias EvictedRecord = Teisync_Client_V1_EvictedRecord
 public typealias FileMode = Teisync_Client_V1_FileMode
 public typealias UploadState = Teisync_Client_V1_UploadState
 public typealias UploadPhase = Teisync_Client_V1_UploadPhase
@@ -919,6 +922,67 @@ public final class TeisyncClient: @unchecked Sendable {
         req.value = value
         let reply: Teisync_Client_V1_UploadStateReply = try await call(.uploadState, req)
         return reply.hasState ? reply.state : nil
+    }
+
+    /// Frees the space a file (a `blob` field's value) takes on this device: its cached copy goes, and `fetch`
+    /// downloads it again. Returns the bytes freed (0 for a file kept inside its record, or not cached). Throws
+    /// `.invalid` for a file that hasn't uploaded yet: this device holds its only copy.
+    public func offload(_ value: Value) async throws -> UInt64 {
+        var req = Teisync_Client_V1_OffloadRequest()
+        req.value = value
+        let reply: Teisync_Client_V1_OffloadReply = try await call(.offload, req)
+        return reply.freed
+    }
+
+    /// Pins a record for offline use: time never evicts it from this device (load by recency, a feed window's TTL, a
+    /// stream's `since` window). Losing access to its space still takes it away. One this device let go of for its
+    /// age comes back with the next change, or when opened (`openRecord`).
+    public func pin(space: Data, collection: String, id: Data) async throws {
+        var req = Teisync_Client_V1_PinRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let _: Teisync_Client_V1_PinReply = try await call(.pin, req)
+    }
+
+    /// Unpins a record; if time would have evicted it already, it goes now.
+    public func unpin(space: Data, collection: String, id: Data) async throws {
+        var req = Teisync_Client_V1_UnpinRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let _: Teisync_Client_V1_UnpinReply = try await call(.unpin, req)
+    }
+
+    /// The records pinned in `space`, by collection then id.
+    public func pinned(space: Data) async throws -> [PinnedRecord] {
+        var req = Teisync_Client_V1_PinnedRequest()
+        req.space = space
+        let reply: Teisync_Client_V1_PinnedReply = try await call(.pinned, req)
+        return reply.records
+    }
+
+    /// A record as `get` reads it, fetched from the server first when this device let it go of for its age (a
+    /// collection's `load = { instant_within, by }`); it then stays for the window TTL, offline too. Needs the network
+    /// only for such a record; nil when there is no such record.
+    public func openRecord(space: Data, collection: String, id: Data) async throws -> Row? {
+        var req = Teisync_Client_V1_GetRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_GetReply = try await call(.openRecord, req)
+        return reply.hasRow ? reply.row : nil
+    }
+
+    /// The records of `collection` this device let go of for their age, newest first, records in Trash left out; at
+    /// most `limit` (0: all). `openRecord` brings one back.
+    public func evicted(space: Data, collection: String, limit: Int = 0) async throws -> [EvictedRecord] {
+        var req = Teisync_Client_V1_EvictedRequest()
+        req.space = space
+        req.collection = collection
+        req.limit = UInt32(clamping: limit)
+        let reply: Teisync_Client_V1_EvictedReply = try await call(.evicted, req)
+        return reply.records
     }
 
     /// Says that `space` no longer needs a file (a `blob` field's value): call it when the record holding it is
@@ -2311,6 +2375,17 @@ extension Teisync_Client_V1_WriteOp {
         c.id = id
         c.fields = fields
         return make { $0.create = c }
+    }
+
+    /// The one record for `key` (a settings row, one metric per day): created with `fields` under its derived id
+    /// (`recordID(space:collection:key:)`) unless this device holds it already, in which case it stays as it is.
+    /// Its id comes back in `WriteReply.created` either way.
+    public static func ensure(_ collection: String, key: Data, _ fields: [String: Value] = [:]) -> Self {
+        var e = Ensure()
+        e.collection = collection
+        e.key = key
+        e.fields = fields
+        return make { $0.ensure = e }
     }
 
     /// Writes a field.

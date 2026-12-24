@@ -111,6 +111,12 @@ async fn uploads_follow_the_network_releases_free_quota_and_downloads_resume() {
     b.fetch_to_path(&value, &dest2).await.unwrap();
     assert_eq!(std::fs::read(&dest2).unwrap(), photo);
 
+    // Offloading frees the cached copy; opening the file again downloads it.
+    assert_eq!(b.fetch(&value).await.unwrap(), photo);
+    assert_eq!(b.offload(&value).unwrap(), photo.len() as u64);
+    assert_eq!(b.offload(&value).unwrap(), 0, "nothing left to free");
+    assert_eq!(b.fetch(&value).await.unwrap(), photo);
+
     // Deleting the paper releases its photo: the account's bytes drop at once, once is enough.
     a.write(space, |w| w.delete("paper", rec)).unwrap();
     a.release_file(space, &p).unwrap();
@@ -132,6 +138,7 @@ async fn uploads_follow_the_network_releases_free_quota_and_downloads_resume() {
     a.set_transfer_conditions(TransferConditions { online: false, metered: false, low_power: false });
     let q = a.attach(space, b"a draft scan", FileMode::Sealed, "image/jpeg", None).unwrap();
     assert!(matches!(a.upload_state(&q).unwrap(), Some(UploadState::Queued { .. })));
+    assert!(a.offload(&q).is_err(), "this device holds the only copy");
     a.release_file(space, &q).unwrap();
     assert_eq!(a.upload_state(&q).unwrap(), None);
     assert_eq!(std::fs::read_dir(dir.join("a-files").join("up")).unwrap().count(), 0, "staging is empty");

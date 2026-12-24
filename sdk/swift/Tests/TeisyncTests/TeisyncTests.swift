@@ -597,6 +597,15 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(dm, reversed)
         let settings = try await client.recordID(space: space, collection: "note", key: Data("settings".utf8))
         XCTAssertEqual(settings.count, 16)
+        // Ensure creates the one record under that id; once the device holds it, it leaves the record's edits.
+        let key = Data("settings".utf8)
+        let made = try await client.write(space: space, [.ensure("note", key: key, ["body": .text("first")])])
+        XCTAssertEqual(made.created, [settings])
+        _ = try await client.write(space: space, [.set("note", id: settings, "body", .text("edited"))])
+        let again = try await client.write(space: space, [.ensure("note", key: key, ["body": .text("second")])])
+        XCTAssertEqual(again.created, [settings])
+        let row = try await client.get(space: space, collection: "note", id: settings)
+        XCTAssertEqual(row?.fields["body"]?.textValue, "edited")
         client.close()
     }
 
@@ -896,6 +905,31 @@ final class TeisyncTests: XCTestCase {
         do {
             _ = try await client.attach(space: space, path: dir.appendingPathComponent("nope").path, mediaType: "x/y")
             XCTFail("no such file")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        client.close()
+    }
+
+    func testPinUnpinAndOffload() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        let note = try await client.write(space: space, [.create("note", ["body": .text("keep")])]).created[0]
+        try await client.pin(space: space, collection: "note", id: note)
+        let pinned = try await client.pinned(space: space)
+        XCTAssertEqual(pinned.map(\.collection), ["note"])
+        XCTAssertEqual(pinned.map(\.id), [note])
+        try await client.unpin(space: space, collection: "note", id: note)
+        let none = try await client.pinned(space: space)
+        XCTAssertTrue(none.isEmpty)
+        // A record this device holds opens without a server; nothing was let go of for its age.
+        let opened = try await client.openRecord(space: space, collection: "note", id: note)
+        XCTAssertEqual(opened?.id, note)
+        let evicted = try await client.evicted(space: space, collection: "note")
+        XCTAssertTrue(evicted.isEmpty)
+        do {
+            _ = try await client.offload(.text("not a file"))
+            XCTFail("expected invalid")
         } catch let e as TeisyncError {
             XCTAssertEqual(e.code, .invalid)
         }

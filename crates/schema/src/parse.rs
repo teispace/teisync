@@ -91,7 +91,7 @@ struct RawCollection {
     #[serde(default = "default_kind")]
     kind: String,
     #[serde(default)]
-    load: Option<String>,
+    load: Option<RawLoad>,
     #[serde(default)]
     privacy: Option<String>,
     #[serde(default = "default_write")]
@@ -469,14 +469,6 @@ impl Schema {
             if kind != CollectionKind::Table && (!rc.fields.is_empty() || !rc.indexes.is_empty()) {
                 return Err(bad(format!("collection `{name}`: kv and append collections have no fields or indexes")));
             }
-            let load = match rc.load.as_deref() {
-                None | Some("instant") => Load::Instant,
-                Some("lazy") => Load::Lazy,
-                Some("on_demand") => Load::OnDemand,
-                Some("pinned") => Load::Pinned,
-                Some("cache") => Load::Cache,
-                Some(l) => return Err(bad(format!("collection `{name}`: unknown load `{l}`"))),
-            };
             let privacy = match rc.privacy.as_deref() {
                 None | Some("inherit") => Privacy::Inherit,
                 Some("private") => Privacy::Private,
@@ -507,6 +499,7 @@ impl Schema {
             }
             let subject = subject_of(name, rc, &fields)?;
             let fts = fts_of(name, rc, kind, &fields)?;
+            let load = load_of(name, rc, kind, &fields)?;
             check_history(name, kind, rc.history_days)?;
             let collection = Collection {
                 name: name.clone(),
@@ -595,6 +588,66 @@ struct RawStream {
 struct RawSince {
     field: String,
     days: u32,
+}
+
+/// A collection's `load`: a name, or a table that loads by recency.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawLoad {
+    Name(String),
+    Recent(RawRecent),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecent {
+    instant_within: String,
+    by: String,
+    #[serde(default, rename = "else")]
+    otherwise: Option<String>,
+}
+
+/// A collection's `load` (design §5, §6.3).
+fn load_of(
+    name: &str,
+    rc: &RawCollection,
+    kind: CollectionKind,
+    fields: &BTreeMap<String, Field>,
+) -> Result<Load, SchemaError> {
+    let r = match &rc.load {
+        None => return Ok(Load::Instant),
+        Some(RawLoad::Name(l)) => {
+            return match l.as_str() {
+                "instant" => Ok(Load::Instant),
+                "lazy" => Ok(Load::Lazy),
+                "on_demand" => Ok(Load::OnDemand),
+                "pinned" => Ok(Load::Pinned),
+                "cache" => Ok(Load::Cache),
+                l => Err(bad(format!("collection `{name}`: unknown load `{l}`"))),
+            };
+        }
+        Some(RawLoad::Recent(r)) => r,
+    };
+    let at = |why: String| bad(format!("collection `{name}`: load: {why}"));
+    if kind != CollectionKind::Table {
+        return Err(at("only table collections load by recency".into()));
+    }
+    if !rc.sync {
+        return Err(at("a collection that stays on devices (sync = false) has nothing to fetch again".into()));
+    }
+    if let Some(o) = r.otherwise.as_deref().filter(|o| *o != "lazy") {
+        return Err(at(format!("else = `{o}`: older records are fetched when opened (`lazy`)")));
+    }
+    let within_ms = crate::files::parse_retain(&r.instant_within).filter(|ms| *ms >= 86_400_000).ok_or_else(|| {
+        at(format!("instant_within is a whole number of hours or days, from 1 day (`30d`), not `{}`", r.instant_within))
+    })?;
+    let by = match fields.get(&r.by) {
+        Some(f) if f.retired || f.local => return Err(at(format!("by: `{}` is retired or local", r.by))),
+        Some(f) if f.ty == FieldType::I64 => f.tag,
+        Some(_) => return Err(at(format!("by: `{}` must be i64 (Unix milliseconds)", r.by))),
+        None => return Err(at(format!("by: no field `{}`", r.by))),
+    };
+    Ok(Load::Recent { within_ms, by })
 }
 
 /// The most filters and keys a stream may have.
@@ -1741,5 +1794,46 @@ colour="red""#,
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn load_by_recency() {
+        let ok = |load: &str| {
+            Schema::from_toml(&format!(
+                "version = 1\n[collections.chat]\nid = 1\nload = {load}\nfields = {{ title = {{ tag = 1, type = \"text\" \
+                 }}, last_at = {{ tag = 2, type = \"i64\" }} }}"
+            ))
+            .map(|s| s.collections["chat"].load)
+        };
+        let day = 86_400_000;
+        assert_eq!(ok("\"lazy\"").unwrap(), Load::Lazy);
+        assert_eq!(
+            ok("{ instant_within = \"30d\", by = \"last_at\", else = \"lazy\" }").unwrap(),
+            Load::Recent { within_ms: 30 * day, by: FieldTag(2) }
+        );
+        assert_eq!(
+            ok("{ instant_within = \"36h\", by = \"last_at\" }").unwrap().recent(),
+            Some((36 * 3_600_000, FieldTag(2)))
+        );
+        for bad in [
+            "{ instant_within = \"30d\", by = \"title\" }",
+            "{ instant_within = \"30d\", by = \"nope\" }",
+            "{ instant_within = \"2h\", by = \"last_at\" }",
+            "{ instant_within = \"30\", by = \"last_at\" }",
+            "{ instant_within = \"30d\", by = \"last_at\", else = \"on_demand\" }",
+            "{ instant_within = \"30d\", by = \"last_at\", keep = 1 }",
+            "\"soon\"",
+        ] {
+            assert!(ok(bad).is_err(), "{bad}");
+        }
+        let kv =
+            "version = 1\n[collections.prefs]\nid = 1\nkind = \"kv\"\nload = { instant_within = \"30d\", by = \"x\" }";
+        assert!(Schema::from_toml(kv).is_err());
+        let local = "version = 1\n[collections.c]\nid = 1\nsync = false\nload = { instant_within = \"30d\", by = \"at\" }\n\
+                     fields = { at = { tag = 1, type = \"i64\" } }";
+        assert!(Schema::from_toml(local).is_err());
+        let json = r#"{"version": 1, "collections": {"chat": {"id": 1, "load": {"instant_within": "30d", "by": "at"},
+            "fields": {"at": {"tag": 1, "type": "i64"}}}}}"#;
+        assert_eq!(Schema::from_json(json).unwrap().collections["chat"].load.recent(), Some((30 * day, FieldTag(1))));
     }
 }

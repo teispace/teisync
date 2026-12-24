@@ -315,6 +315,42 @@ impl Files {
         Ok(())
     }
 
+    /// Drops this device's cached copy of a file to free space; [`Client::fetch`](crate::Client::fetch) downloads
+    /// it again when it is opened. Returns the bytes freed. A file still waiting to upload is refused: its staged
+    /// copy is the only one.
+    pub(crate) fn offload(&self, value: &BlobRefBytes) -> Result<u64, Error> {
+        let blob = BlobRef::from_bytes(value).map_err(invalid)?;
+        if !matches!(blob.body, Body::Direct { .. } | Body::Sealed(_) | Body::SealedCdc(_)) {
+            return Ok(0); // inline files live in the record; external ones were never kept here
+        }
+        let id = *blob.blob_id.as_bytes();
+        if self.staging(&id).exists() {
+            return Err(invalid("the file hasn't uploaded yet, so this device holds its only copy"));
+        }
+        {
+            // A local space's file (copied in from a synced space, so cached rather than staged) has no other copy
+            // once that space lets go of it.
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store.upload_state(id)?.is_some() {
+                return Err(invalid("the file hasn't uploaded yet, so this device holds its only copy"));
+            }
+            for l in store.local_spaces()? {
+                if blob_ids(&store, l.space)?.contains(&id) {
+                    return Err(invalid("a local space holds the file: this device keeps its only copy"));
+                }
+            }
+        }
+        let cached = self.cached(&id);
+        match std::fs::metadata(&cached) {
+            Ok(m) => {
+                std::fs::remove_file(&cached).map_err(invalid)?;
+                Ok(m.len())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(invalid(e)),
+        }
+    }
+
     /// Drops this device's copies (staged and cached) of files local space `space` no longer holds, except those
     /// still needed: an upload waiting for them (a synced space's file copied here), or another local space
     /// holding them.

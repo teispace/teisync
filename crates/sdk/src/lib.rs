@@ -59,6 +59,8 @@ mod private;
 #[cfg(feature = "http")]
 mod push;
 #[cfg(feature = "http")]
+mod recent;
+#[cfg(feature = "http")]
 mod scheduled;
 #[cfg(feature = "share")]
 mod share;
@@ -536,7 +538,8 @@ pub struct Client {
     live: Arc<share_live::LiveLinks>,
 }
 
-/// The server's HTTP API, when the config names a server, and the task that names authors through it.
+/// The server's HTTP API, when the config names a server, and the tasks that name authors and take back records due
+/// through it.
 #[cfg(feature = "http")]
 fn open_http(
     server: Option<&str>,
@@ -548,6 +551,7 @@ fn open_http(
     let Some(url) = server else { return Ok(None) };
     let http = Arc::new(ephemeral::Http::new(url, token)?);
     authors::spawn(rt, http.clone(), store, changes.subscribe());
+    recent::spawn(rt, http.clone(), store, changes.subscribe());
     Ok(Some(http))
 }
 
@@ -565,6 +569,7 @@ impl Client {
             None => Store::open_in_memory(config.schema.clone(), config.clock.clone())?,
         };
         store.set_window_ttl(u64::try_from(config.window_ttl.as_millis()).unwrap_or(u64::MAX));
+        store.evict_old_if_due()?;
         let (changes, _) = broadcast::channel(EVENT_BUFFER);
         let tx = changes.clone();
         store.on_change(move |tags| {
@@ -715,9 +720,69 @@ impl Client {
         Ok(out)
     }
 
+    /// The id of the one record for `key` in collection `coll` of `space` (settings rows, one metric per day):
+    /// [`RecordId::derived`], which every device and the server derive the same way (design §14.1). Inside a write,
+    /// [`Writer::ensure`] creates the record under it unless the device already holds it.
+    pub fn record_id(&self, space: SpaceId, coll: &str, key: &[u8]) -> Result<RecordId, Error> {
+        self.read(|s| {
+            let c = s
+                .schema()
+                .collection(coll)
+                .ok_or_else(|| StoreError::Unknown { what: "collection", name: coll.into() })?;
+            Ok(RecordId::derived(space, c.id, key))
+        })
+    }
+
     /// Reads from the local database.
     pub fn read<R>(&self, f: impl FnOnce(&Store) -> Result<R, StoreError>) -> Result<R, Error> {
         Ok(f(&self.store.lock().unwrap_or_else(PoisonError::into_inner))?)
+    }
+
+    /// Pins a record for offline use: time never evicts it from this device (load by recency, a feed window's TTL,
+    /// a stream's `since` window). Losing access to its space still takes it away. One this device let go of for its
+    /// age comes back with the next change that arrives, or when opened ([`Client::open_record`]).
+    pub fn pin(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<(), Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).pin(space, coll, id)?)
+    }
+
+    /// Unpins a record; if time would have evicted it already, it goes now.
+    pub fn unpin(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<(), Error> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner).unpin(space, coll, id)?;
+        Ok(())
+    }
+
+    /// The records pinned in `space`, as `(collection, id)`.
+    pub fn pinned(&self, space: SpaceId) -> Result<Vec<(String, RecordId)>, Error> {
+        Ok(self.store.lock().unwrap_or_else(PoisonError::into_inner).pinned(space)?)
+    }
+
+    /// A record, as [`Store::get`] reads it, fetched from the server first when this device let it go of for its
+    /// age (a collection's `load = { instant_within, by }`, design §6.3): it then stays for the window TTL, offline
+    /// too. Needs the network only for such a record; `None` when there is no such record, or the server no longer
+    /// has it.
+    #[cfg(feature = "http")]
+    pub async fn open_record(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<Option<Row>, Error> {
+        let c = self.store.lock().unwrap_or_else(PoisonError::into_inner).schema().collection(coll).map(|c| c.id);
+        let Some(c) = c else { return self.read(|s| s.get(space, coll, id)) };
+        // A change the server took while the fetch was on its way can make its answer too old to take: ask again.
+        for _ in 0..3 {
+            if !self.read(|s| s.is_evicted(space, coll, id))? {
+                break;
+            }
+            let http =
+                self.http.clone().ok_or(Error::NotConfigured("opening an evicted record needs Config::server"))?;
+            recent::fetch(&http, &Arc::downgrade(&self.store), space, &[(c, id)], true).await?;
+        }
+        if self.read(|s| s.is_evicted(space, coll, id))? {
+            return Err(Error::Network("the record kept changing while it was fetched; try again".into()));
+        }
+        self.read(|s| s.get(space, coll, id))
+    }
+
+    /// The records of `coll` this device let go of for their age, newest first, with their `by` value (Unix
+    /// milliseconds), records in Trash left out; at most `limit` (0: all). [`Client::open_record`] brings one back.
+    pub fn evicted(&self, space: SpaceId, coll: &str, limit: usize) -> Result<Vec<(RecordId, i64)>, Error> {
+        self.read(|s| s.evicted(space, coll, limit))
     }
 
     /// Writes one chunk of `parent`'s series in append collection `coll` (a ride's track points, say; design §9b),
@@ -1950,6 +2015,16 @@ impl Client {
     pub async fn fetch(&self, value: &Value) -> Result<Vec<u8>, Error> {
         let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
         self.files()?.fetch(b).await
+    }
+
+    /// Frees the space a file (a `blob` field's value) takes on this device: its cached copy goes, and opening it
+    /// later with [`Client::fetch`] downloads it again. Returns the bytes freed (0 for a file kept inside its
+    /// record, or not cached). A file that hasn't uploaded yet is refused (`Invalid`): this device holds its only
+    /// copy.
+    #[cfg(feature = "files")]
+    pub fn offload(&self, value: &Value) -> Result<u64, Error> {
+        let Value::Blob(b) = value else { return Err(Error::Store(StoreError::Invalid("not a file".into()))) };
+        self.files()?.offload(b)
     }
 
     /// Writes a file's bytes (a `blob` field's value) to `dest` without holding the file in memory: downloaded

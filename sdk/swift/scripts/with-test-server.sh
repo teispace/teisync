@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Runs a command (`swift test` by default) with a local teisync-server up, so SyncTests (two devices syncing records
-# and a series) run too. The server's address and sign-in secret are in TEISYNC_TEST_* and, for tests on a
-# simulator through xcodebuild, TEST_RUNNER_TEISYNC_TEST_*. Build the XCFramework first
+# Runs a command (`swift test` by default) with a local teisync-server up, so SyncTests (two devices syncing records,
+# a series, and files through a URLSession) run too. The server's address and sign-in secret are in TEISYNC_TEST_*
+# and, for tests on a simulator through xcodebuild, TEST_RUNNER_TEISYNC_TEST_*. Build the XCFramework first
 # (scripts/build-xcframework.sh; PLATFORMS="macos" is enough for `swift test`).
 #
 #   scripts/with-test-server.sh                                  # builds teisync-server (dev profile), swift test
@@ -37,6 +37,11 @@ schema = "$here/Tests/TeisyncTests/sync.toml"
 url = "sqlite:$dir/data.db"
 [personal_space]
 mode = "readable"
+[files]
+store = "fs"
+dir = "$dir/objects"
+public_url = "http://127.0.0.1:$port"
+secret = "7777777777777777777777777777777777777777777777777777777777777777"
 [[tenants]]
 id = "$tenant"
 issuer = "$issuer"

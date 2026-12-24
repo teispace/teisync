@@ -4054,6 +4054,7 @@ dependencies = [
  "getrandom 0.4.3",
  "jsonwebtoken",
  "postcard",
+ "prost",
  "rustls",
  "serde",
  "serde_json",

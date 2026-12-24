@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use teisync::{
-    AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, RecordId, Schema,
+    AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, Schema,
     SeriesRange, SpaceId, Store, TenantId, TransferConditions, TransferPlan, TransferPolicy, TransferReport, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
@@ -109,6 +109,7 @@ macro_rules! remote_methods {
             | Method::DenySupport
             | Method::RevokeSupport
             | Method::LeaveWith
+            | Method::OpenRecord
             | Method::PlanUploads
             | Method::PlanDownload
             | Method::ReportTransfer
@@ -191,6 +192,12 @@ pub(crate) fn remote(method: u32) -> Option<Method> {
 pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method, req: &[u8]) -> Result<Vec<u8>, Fail> {
     let api_url = remote.api_url.as_str();
     Ok(match method {
+        Method::OpenRecord => {
+            let r: pb::GetRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            let row = client.open_record(space, &r.collection, id).await.map_err(sdk)?;
+            pb::GetReply { row: row.map(convert::row) }.encode_to_vec()
+        }
         Method::Fetch => {
             let value = convert::value(decode::<pb::FetchRequest>(req)?.value)?;
             pb::FetchReply { data: client.fetch(&value).await.map_err(sdk)? }.encode_to_vec()
@@ -1083,6 +1090,44 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             };
             pb::AttachReply { value: Some(value.map_err(sdk)?.into()) }.encode_to_vec()
         }
+        Ok(Method::Pin) => {
+            let r: pb::PinRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            client.pin(space, &r.collection, id).map_err(sdk)?;
+            pb::PinReply {}.encode_to_vec()
+        }
+        Ok(Method::Unpin) => {
+            let r: pb::UnpinRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            client.unpin(space, &r.collection, id).map_err(sdk)?;
+            pb::UnpinReply {}.encode_to_vec()
+        }
+        Ok(Method::Pinned) => {
+            let r: pb::PinnedRequest = decode(req)?;
+            let records = client
+                .pinned(convert::space(&r.space)?)
+                .map_err(sdk)?
+                .into_iter()
+                .map(|(collection, id)| pb::PinnedRecord { collection, id: id.as_bytes().to_vec() })
+                .collect();
+            pb::PinnedReply { records }.encode_to_vec()
+        }
+        Ok(Method::Evicted) => {
+            let r: pb::EvictedRequest = decode(req)?;
+            let space = convert::space(&r.space)?;
+            let records = client
+                .evicted(space, &r.collection, r.limit as usize)
+                .map_err(sdk)?
+                .into_iter()
+                .map(|(id, by)| pb::EvictedRecord { id: id.as_bytes().to_vec(), by })
+                .collect();
+            pb::EvictedReply { records }.encode_to_vec()
+        }
+        Ok(Method::Offload) => {
+            let r: pb::OffloadRequest = decode(req)?;
+            let freed = client.offload(&convert::value(r.value)?).map_err(sdk)?;
+            pb::OffloadReply { freed }.encode_to_vec()
+        }
         Ok(Method::ReleaseFile) => {
             let r: pb::ReleaseFileRequest = decode(req)?;
             let (space, value) = (convert::space(&r.space)?, convert::value(r.value)?);
@@ -1536,6 +1581,9 @@ fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail>
                     Op::KvPut { coll, key, value, expires_at } => w.kv_put(&coll, &key, value, expires_at)?,
                     Op::KvDel { coll, key } => w.kv_del(&coll, &key)?,
                     Op::Append { coll, items } => created.push(w.append(&coll, items)?),
+                    Op::Ensure { coll, key, fields } => {
+                        created.push(w.ensure(&coll, &key, fields.iter().map(|(n, v)| (n.as_str(), v.clone())))?);
+                    }
                 }
             }
             if let Some((name, version, args)) = mutation {
@@ -1562,14 +1610,7 @@ fn derive_id(client: &Client, req: pb::DeriveIdRequest) -> Result<Vec<u8>, Fail>
             let (a, b) = (convert::account(&d.a)?, convert::account(&d.b)?);
             *SpaceId::direct(tenant(&d.tenant)?, &d.kind, a, b).as_bytes()
         }
-        Kind::Record(r) => {
-            let space = convert::space(&r.space)?;
-            let coll = client
-                .read(|s| Ok(s.schema().collection(&r.collection).map(|c| c.id)))
-                .map_err(sdk)?
-                .ok_or_else(|| pb::Error::new(ErrorKind::NotFound, format!("no collection {}", r.collection)))?;
-            *RecordId::derived(space, coll, &r.key).as_bytes()
-        }
+        Kind::Record(r) => *client.record_id(convert::space(&r.space)?, &r.collection, &r.key).map_err(sdk)?.as_bytes(),
     };
     Ok(id.to_vec())
 }
