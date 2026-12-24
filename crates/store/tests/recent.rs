@@ -743,3 +743,50 @@ fn not_v7(id: RecordId) -> RecordId {
     b[6] &= 0x0f;
     RecordId::from_bytes(b)
 }
+
+#[test]
+fn a_private_record_fetched_ahead_of_the_log_and_a_held_change_opening_late_count_right() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let ride_id = RecordId::new_v7(start);
+    let made = vec![server.change(space, start, vec![ride(ride_id, "ride", start)])];
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    // Opened while the log here is behind: the answer holds a like the log hasn't brought yet.
+    let like =
+        vec![server.change(space, start, vec![Op::Add { coll: RIDE, rec: ride_id, tag: FieldTag(3), delta: 1 }])];
+    let answer: Vec<(Seq, ChangeSet)> = made.iter().chain(&like).cloned().collect();
+    s.fetched_changes(space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", ride_id).unwrap());
+    // The log brings it now: counted once, so the next answer with both comes back.
+    take_private(&mut s, space, &like);
+    wall.0.store(start + 200 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+    s.fetched_changes(space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "two changes asked for, two held");
+
+    // A change held in quarantine (no key yet) that names no month opens after the log moved past it: the ride
+    // stays whole from then on.
+    let rename = vec![server.change(
+        space,
+        start + 1,
+        vec![Op::Set { coll: RIDE, rec: ride_id, tag: FieldTag(1), value: Value::from("renamed") }],
+    )];
+    let (seq, cs) = rename[0].clone();
+    let held = teisync_store::Quarantined {
+        space,
+        seq,
+        change_id: cs.change_id,
+        reason: "no key yet".into(),
+        body: Vec::new(),
+    };
+    s.apply_remote_quarantining(space, &[], &[held]).unwrap();
+    s.apply_remote_months(space, &rename, &[], &BTreeMap::new()).unwrap();
+    assert_eq!(title(&s, space, ride_id), Some(Value::from("renamed")));
+    wall.0.store(start + 400 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "a change of it named no month");
+}

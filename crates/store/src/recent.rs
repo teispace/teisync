@@ -205,8 +205,12 @@ impl Store {
                 .filter(|(_, c)| !stashed_ids.contains(&c.change_id))
                 .filter(|(_, c)| c.ops.iter().any(|op| recent_target(&self.schema, op).is_some_and(|t| t.1 == id)))
                 .collect();
-            // Its own changes, as counted when applied: the server keeps all of them, unlike a series' chunks.
-            let own = answer.iter().filter(|(_, c)| writes_record(&self.schema, c, id)).count() as i64;
+            // Its own changes, as counted when applied: the server keeps all of them, unlike a series' chunks. Those
+            // past where this device is in the log are counted when the log brings them.
+            let past = applied_seq(&tx, space)?;
+            let own =
+                answer.iter().filter(|(seq, c)| seq.0 as i64 <= past && writes_record(&self.schema, c, id)).count()
+                    as i64;
             let mut all: Vec<&(Seq, ChangeSet)> = answer.iter().copied().chain(&kept).collect();
             all.sort_by_key(|(seq, _)| *seq);
             let (kind_of, policy) = kinds(&self.schema, coll);
@@ -478,11 +482,13 @@ pub(crate) fn note(
         .row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(()))
         .optional()?
         .is_some();
-    let past: i64 = conn
-        .row("SELECT applied_seq FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+    let past = applied_seq(conn, space)?;
+    // A change held in quarantine and opening now is new here, though the log moved past its seq.
+    let held = conn
+        .row("SELECT 1 FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(()))
         .optional()?
-        .unwrap_or(0);
-    if applied || (seq.0 > 0 && seq.0 as i64 <= past) {
+        .is_some();
+    if applied || (seq.0 > 0 && seq.0 as i64 <= past && !held) {
         return Ok(());
     }
     let s = space.as_bytes().as_slice();
@@ -561,6 +567,14 @@ fn stash_of(
         Ok((Seq(u64::try_from(seq).unwrap_or(0)), dec(&b)?))
     })
     .collect()
+}
+
+/// The highest seq of `space`'s log this device applied.
+fn applied_seq(conn: &Connection, space: SpaceId) -> Result<i64, StoreError> {
+    Ok(conn
+        .row("SELECT applied_seq FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
 }
 
 /// Whether `cs` has an op of record `id` itself (not only its series' chunks): the changes a record's count holds.
