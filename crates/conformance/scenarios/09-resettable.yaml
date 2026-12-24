@@ -1,0 +1,27 @@
+name: A reset of a resettable max field beats every value written before it, and the field is a max again after
+schema: |
+  version = 1
+  [collections.game]
+  id = 1
+  fields = { best = { tag = 1, type = "i64", merge = "max", resettable = true }, top = { tag = 2, type = "i64", merge = "max" } }
+spaces:
+  team: { members: [alice, bob] }
+devices: { a: alice, b: bob }
+steps:
+  - online: [a, b]
+  - write: { device: a, space: team, ops: [{ create: { collection: game, id: g1, fields: { best: 10, top: 10 } } }] }
+  - write: { device: a, space: team, ops: [{ set: { collection: game, id: g1, field: best, value: 4 } }] }
+  - expect: { devices: [a, b], space: team, collection: game, id: g1, fields: { best: 10 } }
+  # Offline, a sets a larger value while b resets: the reset wins, as a hadn't seen it.
+  - offline: [a, b]
+  - write: { device: a, space: team, ops: [{ set: { collection: game, id: g1, field: best, value: 50 } }] }
+  - write: { device: b, space: team, ops: [{ reset: { collection: game, id: g1, field: best, value: 5 } }] }
+  - online: [a, b]
+  - expect: { devices: [a, b], space: team, collection: game, id: g1, fields: { best: 5 } }
+  - write: { device: a, space: team, ops: [{ set: { collection: game, id: g1, field: best, value: 7 } }] }
+  - expect: { device: b, space: team, collection: game, id: g1, fields: { best: 7 } }
+  - write: { device: b, space: team, ops: [{ set: { collection: game, id: g1, field: best, value: 6 } }] }
+  - expect: { devices: [a, b], space: team, collection: game, id: g1, fields: { best: 7 } }
+  # Only a resettable field resets.
+  - write: { device: a, space: team, ops: [{ reset: { collection: game, id: g1, field: top, value: 1 } }], error: invalid }
+  - expect: { devices: [a, b], space: team, collection: game, id: g1, fields: { best: 7, top: 10 } }

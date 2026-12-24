@@ -136,6 +136,8 @@ jobs:
 
   # The C ABI: its tests (open, write, read, streams, two engines syncing through the gateway) and a check that the
   # committed include/teisync.h matches cbindgen's output. The Swift package (sdk/swift) runs in swift.yml on macOS.
+  # Also the conformance suite (crates/conformance, design §11.5): every scenario through the Rust SDK and the C ABI
+  # against a local server, on the build this job makes anyway.
   capi:
     runs-on: ubuntu-latest
     env:
@@ -146,7 +148,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cbindgen@0.29.4
-      - run: cargo test -p teisync-capi -p teisync-client-proto
+      - run: cargo test -p teisync-capi -p teisync-client-proto -p teisync-conformance
 
   # The Kotlin SDK (sdk/kotlin): the JNI shim's Rust tests, the JVM unit tests against a host build of the shim
   # (./gradlew test loads target/debug/libteisync_jni.so through JNI), a check that the committed protobuf-kotlin-lite
