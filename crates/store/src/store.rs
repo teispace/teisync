@@ -14,6 +14,7 @@ use teisync_schema::{CollectionKind, Schema, sqlite};
 use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
+use crate::unknown::Place;
 use crate::write::Writer;
 use crate::{StoreError, StoreKey, cipher, engine, local, recent, series};
 
@@ -549,12 +550,13 @@ impl Store {
         // Its history entry is redone from what the server made of it.
         let mut before = crate::history::Before::confirmed(true);
         let claims = crate::claims::Watch::before(&tx, &self.schema, space, &cs.ops)?;
+        let all: Vec<&Op> = cs.ops.iter().collect();
         for (idx, op) in cs.ops.iter().enumerate() {
             if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)? {
                 continue;
             }
             before.note(&tx, &self.schema, space, op)?;
-            apply_base(&tx, &self.schema, space, op, (seq, stamp), (cs.change_id, idx), &mut counted)?;
+            apply_base(&tx, &self.schema, space, op, (seq, stamp), (cs.change_id, Place::In(&all, idx)), &mut counted)?;
         }
         before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
         claims.after(&tx, space, &cs, (true, false), self.wall.now_ms(), &mut tags)?;
@@ -861,13 +863,14 @@ pub(crate) fn apply_one(
     let mut before = crate::history::Before::confirmed(ours);
     // The `first_wins` fields it claims (design §4.2), as the server's order decided them so far.
     let claims = crate::claims::Watch::before(conn, schema, space, cs.ops.iter().chain(&hidden))?;
-    for (idx, op) in cs.ops.iter().chain(&hidden).enumerate() {
+    let all: Vec<&Op> = cs.ops.iter().chain(&hidden).collect();
+    for (idx, op) in all.iter().copied().enumerate() {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
         if recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
         }
         before.note(conn, schema, space, op)?;
-        apply_base(conn, schema, space, op, (seq, stamp), (cs.change_id, idx), &mut base)?;
+        apply_base(conn, schema, space, op, (seq, stamp), (cs.change_id, Place::In(&all, idx)), &mut base)?;
         if !own {
             apply_visible(conn, schema, space, op, (Some(seq), stamp), cs.change_id, &mut tags, &mut visible)?;
         }
@@ -890,19 +893,19 @@ pub(crate) fn apply_one(
 pub(crate) type CountedIn = BTreeMap<(CollectionId, RecordId), Counted>;
 
 /// Every device skips an op that can't apply in the same way, so a refused op isn't an error here.
-/// `at`: the seq the server gave the change, and its stamp. `(change, idx)`: the change and the op's place in it.
+/// `at`: the seq the server gave the change, and its stamp. `(change, place)`: the change and where the op is in it.
 pub(crate) fn apply_base(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     op: &Op,
     (seq, stamp): (Seq, Stamp),
-    (change, idx): (ChangeId, usize),
+    (change, place): (ChangeId, crate::unknown::Place<'_>),
     counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
     // An op of a newer kind: skipped, and kept for a build that knows it (design §4.3).
     if op.is_unknown() {
-        return crate::unknown::note_op(conn, space, (change, idx), (seq, stamp), op);
+        return crate::unknown::note_op(conn, space, (change, place.k()), (seq, stamp), op);
     }
     // Series chunks have one copy, visible from the start (see `series`); the tags go with the visible apply.
     if series::apply(conn, schema, space, op, &mut ChangeTags::default())? {
@@ -922,7 +925,7 @@ pub(crate) fn apply_base(
             let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
             // A write a field state of a newer kind holds off, kept like an unknown op.
             if let Some(held) = rec.blocked(op) {
-                crate::unknown::note_op(conn, space, (change, idx), (seq, stamp), &held)?;
+                crate::unknown::note_op(conn, space, (change, place.k()), (seq, stamp), &held)?;
             }
             let (kind_of, policy) = kinds(schema, coll);
             let counted = counted.entry((coll, id)).or_default();

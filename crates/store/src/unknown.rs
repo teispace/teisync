@@ -30,25 +30,46 @@ use crate::{ChangeTags, StoreError};
 /// The `_ts_meta` key of what the build that last opened the store knew.
 const KNOWN: &str = "known_members";
 
-/// Notes op `idx` of change `change` (at `seq`, stamped `stamp`), which the confirmed state couldn't take: an unknown
-/// op, or the part of a known one that an unknown field state holds off. Noted again (a change met again after a
-/// server restore), it keeps the higher seq.
+/// Where an op is in its change, for noting it: `k`, how many equal ops come before it there. The same in every
+/// copy of a change this device meets (the stream's with the hidden ops after it, the one it pushed, the server's
+/// re-run), so a change met again notes nothing twice, and equal ops stay two.
+#[derive(Clone, Copy)]
+pub(crate) enum Place<'a> {
+    /// Op `i` of these.
+    In(&'a [&'a Op], usize),
+    /// Noted before, with this `k`.
+    Noted(usize),
+}
+
+impl Place<'_> {
+    /// How many equal ops come before it (counted only when an op is noted, which is rare).
+    pub(crate) fn k(self) -> usize {
+        match self {
+            Self::In(ops, i) => ops.get(i).map_or(0, |op| ops[..i].iter().filter(|o| *o == op).count()),
+            Self::Noted(k) => k,
+        }
+    }
+}
+
+/// Notes op `op` of change `change` (the `k`th equal one there; at `seq`, stamped `stamp`), which the confirmed
+/// state couldn't take: an unknown op, or the part of a known one that an unknown field state holds off. Noted
+/// again (a change met again after a server restore), it keeps the higher seq.
 pub(crate) fn note_op(
     conn: &Connection,
     space: SpaceId,
-    (change, idx): (ChangeId, usize),
+    (change, k): (ChangeId, usize),
     (seq, stamp): (Seq, Stamp),
     op: &Op,
 ) -> Result<(), StoreError> {
     let rec = op.record().filter(|_| op.series_chunk().is_none());
     conn.exec(
-        "INSERT INTO _ts_unknown (space, change_id, idx, seq, hlc, device, coll, id, op) \
+        "INSERT INTO _ts_unknown (space, change_id, k, seq, hlc, device, coll, id, op) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-         ON CONFLICT (change_id, idx) DO UPDATE SET seq = max(seq, excluded.seq)",
+         ON CONFLICT (change_id, op, k) DO UPDATE SET seq = max(seq, excluded.seq)",
         params![
             space.as_bytes(),
             change.as_bytes(),
-            i64::try_from(idx).unwrap_or(i64::MAX),
+            i64::try_from(k).unwrap_or(i64::MAX),
             seq.0 as i64,
             stamp.hlc.as_u64() as i64,
             stamp.device.as_bytes(),
@@ -69,9 +90,10 @@ pub(crate) fn note_record(conn: &Connection, space: SpaceId, rec: &Record) -> Re
     Ok(())
 }
 
-/// What a snapshot page read up to `upto` settles of the noted ops. In a readable or server space the server
-/// folded every op it took into the records it sent (it takes none it doesn't know): a record the page replaced
-/// holds the effect of the ops noted for it up to there. Records it didn't replace (restricted, let go of for their
+/// What a page of records from the server (a snapshot page, a rule bucket's page, a fetch of records let go of for
+/// their age) settles of the noted ops, when it reflects the log up to `upto`. In a readable or server space the
+/// server folded every op it took into the records it sent (it takes none it doesn't know): a record the page
+/// replaced holds the effect of the ops noted for it up to there. Records it didn't replace (restricted, let go of for their
 /// age) keep theirs. A private space's records the server can't fold.
 pub(crate) struct SnapshotCover {
     /// A readable or server space.
@@ -125,9 +147,11 @@ struct Noted {
     n: i64,
     space: SpaceId,
     change: ChangeId,
-    idx: usize,
+    k: usize,
     seq: Seq,
     stamp: Stamp,
+    /// Noted with its record (a write a state held off), so the record was here then.
+    held: bool,
     op: Vec<u8>,
 }
 
@@ -135,90 +159,29 @@ struct Noted {
 type Touched = (BTreeSet<(CollectionId, RecordId)>, Vec<Op>);
 
 /// Reads what earlier builds couldn't apply again, when this build reads something else (see the module docs).
-/// Runs as the store opens, in one transaction; a row that doesn't read here is kept and skipped.
+/// Runs as the store opens, in one transaction, a space at a time: a space whose visible state can't be rebuilt is
+/// left as it was and read again at the next open. A row that doesn't read here is kept and skipped.
 pub(crate) fn replay(conn: &mut Connection, schema: &Schema, now_ms: u64) -> Result<(), StoreError> {
     let known = teisync_proto::known_members();
     if meta(conn, KNOWN)?.as_deref() == Some(known.as_slice()) {
         return Ok(());
     }
     let mut tx = conn.transaction()?;
-    let mut touched: BTreeMap<SpaceId, Touched> = BTreeMap::new();
-
-    // States first, so ops that waited on them apply to what they now are.
-    let records: Vec<(Vec<u8>, u32, Vec<u8>)> = {
-        let mut st = tx.prepare_cached("SELECT space, coll, id FROM _ts_unknown_state")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
-    };
-    for (s, coll, id) in records {
-        let sp = tx.savepoint()?;
-        if reread_record(&sp, &s, CollectionId(coll), &id, &mut touched).is_ok() {
-            sp.commit()?;
-        }
-    }
-
-    let noted: Vec<Noted> = {
-        let mut st =
-            tx.prepare_cached("SELECT n, space, change_id, idx, seq, hlc, device, op FROM _ts_unknown ORDER BY n")?;
-        let rows = st.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, Vec<u8>>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Vec<u8>>(6)?,
-                r.get::<_, Vec<u8>>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (n, s, c, idx, seq, hlc, d, op) = row?;
-            // An id that doesn't read: the row stays as it is.
-            let (Some(space), Some(change), Some(device)) =
-                (SpaceId::from_slice(&s), ChangeId::from_slice(&c), DeviceId::from_slice(&d))
-            else {
-                continue;
-            };
-            let stamp = Stamp::new(Hlc::from_u64(hlc as u64), device);
-            out.push(Noted {
-                n,
-                space,
-                change,
-                idx: usize::try_from(idx).unwrap_or(0),
-                seq: Seq(seq as u64),
-                stamp,
-                op,
-            });
-        }
-        out
+    let spaces: Vec<Vec<u8>> = {
+        let mut st = tx.prepare_cached("SELECT space FROM _ts_unknown_state UNION SELECT space FROM _ts_unknown")?;
+        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
     let me = meta(&tx, "device_id")?.and_then(|b| DeviceId::from_slice(&b));
-    let mut counted: BTreeMap<ChangeId, CountedIn> = BTreeMap::new();
-    // One change's ops in a row share its history entry.
-    let mut history: Option<(SpaceId, ChangeId, Stamp, crate::history::Before)> = None;
-    for n in noted {
-        if history.as_ref().is_some_and(|(s, c, ..)| (*s, *c) != (n.space, n.change))
-            && let Some((space, change, stamp, before)) = history.take()
-        {
-            before.record(&tx, schema, space, change, stamp, now_ms)?;
+    let mut done = true;
+    for s in spaces {
+        let Some(space) = SpaceId::from_slice(&s) else { continue };
+        let mut sp = tx.savepoint()?;
+        if replay_space(&mut sp, schema, space, (me, now_ms)).is_ok() {
+            sp.commit()?;
+        } else {
+            drop(sp);
+            done = false;
         }
-        let before =
-            &mut history.get_or_insert_with(|| (n.space, n.change, n.stamp, crate::history::Before::replayed())).3;
-        let counted = counted.entry(n.change).or_default();
-        let sp = tx.savepoint()?;
-        match apply_noted(&sp, schema, &n, (me, now_ms), before, counted) {
-            Ok(Some(op)) => {
-                sp.commit()?;
-                touched.entry(n.space).or_default().1.push(op);
-            }
-            Ok(None) => sp.commit()?,
-            // Not readable here (a newer build's, after a downgrade): it stays as it is.
-            Err(_) => drop(sp),
-        }
-    }
-    if let Some((space, change, stamp, before)) = history.take() {
-        before.record(&tx, schema, space, change, stamp, now_ms)?;
     }
     // A snapshot's cover matters only while an op of a newer kind it could be about waits.
     tx.exec(
@@ -226,17 +189,108 @@ pub(crate) fn replay(conn: &mut Connection, schema: &Schema, now_ms: u64) -> Res
          (SELECT 1 FROM _ts_unknown u WHERE u.space = _ts_unknown_snap.space AND u.coll IS NULL)",
         [],
     )?;
+    if done {
+        set_meta(&tx, KNOWN, &known)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
-    for (space, (records, ops)) in touched {
-        let sp = tx.savepoint()?;
-        let rebuilt = rebuild(&sp, schema, space, &ops)
-            .and_then(|_| rebuild_records(&sp, schema, space, &pending_of(&sp, space)?, records));
-        if rebuilt.is_ok() {
-            sp.commit()?;
+/// [`replay`] for one space. An error leaves the space as it was (the caller rolls it back).
+fn replay_space(
+    sp: &mut rusqlite::Savepoint<'_>,
+    schema: &Schema,
+    space: SpaceId,
+    (me, now_ms): (Option<DeviceId>, u64),
+) -> Result<(), StoreError> {
+    let space_b = space.as_bytes().to_vec();
+    let mut touched = Touched::default();
+
+    // States first, so ops that waited on them apply to what they now are.
+    let records: Vec<(u32, Vec<u8>)> = {
+        let mut st = sp.prepare_cached("SELECT coll, id FROM _ts_unknown_state WHERE space = ?1")?;
+        st.query_map([&space_b], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    for (coll, id) in records {
+        let row = sp.savepoint()?;
+        if reread_record(&row, space, CollectionId(coll), &id, &mut touched.0).is_ok() {
+            row.commit()?;
         }
     }
-    set_meta(&tx, KNOWN, &known)?;
-    tx.commit()?;
+
+    let noted: Vec<Noted> = {
+        let mut st = sp.prepare_cached(
+            "SELECT n, change_id, k, seq, hlc, device, coll IS NOT NULL, op FROM _ts_unknown WHERE space = ?1 \
+             ORDER BY n",
+        )?;
+        let rows = st.query_map([&space_b], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Vec<u8>>(5)?,
+                r.get::<_, bool>(6)?,
+                r.get::<_, Vec<u8>>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (n, change, k, seq, hlc, device, held, op) = row?;
+            // An id that doesn't read: the row stays as it is.
+            let (Some(change), Some(device)) = (ChangeId::from_slice(&change), DeviceId::from_slice(&device)) else {
+                continue;
+            };
+            let stamp = Stamp::new(Hlc::from_u64(hlc as u64), device);
+            let k = usize::try_from(k).unwrap_or(0);
+            out.push(Noted { n, space, change, k, seq: Seq(seq as u64), stamp, held, op });
+        }
+        out
+    };
+    let mut counted: BTreeMap<ChangeId, CountedIn> = BTreeMap::new();
+    // One change's ops in a row share its history entry.
+    let mut history: Option<(ChangeId, Stamp, crate::history::Before)> = None;
+    for n in noted {
+        if history.as_ref().is_some_and(|(c, ..)| *c != n.change)
+            && let Some((change, stamp, before)) = history.take()
+        {
+            record_history(sp, schema, space, (change, stamp, before), now_ms)?;
+        }
+        let before = &mut history.get_or_insert_with(|| (n.change, n.stamp, crate::history::Before::replayed())).2;
+        let counted = counted.entry(n.change).or_default();
+        let row = sp.savepoint()?;
+        match apply_noted(&row, schema, &n, (me, now_ms), before, counted) {
+            Ok(op) => {
+                row.commit()?;
+                touched.1.extend(op);
+            }
+            // Not readable here (a newer build's, after a downgrade): it stays as it is.
+            Err(_) => drop(row),
+        }
+    }
+    if let Some(entry) = history.take() {
+        record_history(sp, schema, space, entry, now_ms)?;
+    }
+
+    let (records, ops) = touched;
+    rebuild(sp, schema, space, &ops)?;
+    rebuild_records(sp, schema, space, &pending_of(sp, space)?, records)?;
+    Ok(())
+}
+
+/// Writes a replayed change's history entry; one that can't be written is left out, as history is a view.
+fn record_history(
+    sp: &mut rusqlite::Savepoint<'_>,
+    schema: &Schema,
+    space: SpaceId,
+    (change, stamp, before): (ChangeId, Stamp, crate::history::Before),
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    let row = sp.savepoint()?;
+    if before.record(&row, schema, space, change, stamp, now_ms).is_ok() {
+        row.commit()?;
+    }
     Ok(())
 }
 
@@ -244,18 +298,18 @@ pub(crate) fn replay(conn: &mut Connection, schema: &Schema, now_ms: u64) -> Res
 /// unknown).
 fn reread_record(
     conn: &Connection,
-    s: &[u8],
+    space: SpaceId,
     coll: CollectionId,
     id: &[u8],
-    touched: &mut BTreeMap<SpaceId, Touched>,
+    touched: &mut BTreeSet<(CollectionId, RecordId)>,
 ) -> Result<(), StoreError> {
+    let s = space.as_bytes().as_slice();
     conn.exec("DELETE FROM _ts_unknown_state WHERE space = ?1 AND coll = ?2 AND id = ?3", params![s, coll.0, id])?;
-    let space = SpaceId::from_slice(s).ok_or_else(|| StoreError::Corrupt("space id".into()))?;
     let id = RecordId::from_slice(id).ok_or_else(|| StoreError::Corrupt("record id".into()))?;
     // Gone since (let go of, or dropped with its space): nothing to read.
     let Some(mut rec) = load_base(conn, space, coll, id)? else { return Ok(()) };
     if teisync_proto::reread_record(&mut rec) {
-        touched.entry(space).or_default().0.insert((rec.coll, rec.id));
+        touched.insert((rec.coll, rec.id));
     }
     save_base(conn, space, &rec)
 }
@@ -288,15 +342,16 @@ fn apply_noted(
         if crate::recent::skip(conn, schema, n.space, &op, at, &mut ChangeTags::default())? {
             return Ok(None);
         }
-        // A record no longer here otherwise (let go of by rules): the server sends it whole when it comes back.
-        if load_base(conn, n.space, op.collection(), id)?.is_none() {
+        // A write a state held off whose record is no longer here (let go of by rules): the server sends it whole
+        // when it comes back. (An op that was of a newer kind may be the one that makes the record.)
+        if n.held && load_base(conn, n.space, op.collection(), id)?.is_none() {
             return Ok(None);
         }
     }
     before.note(conn, schema, n.space, &op)?;
     // A `first_wins` write: a claim of this device's that it loses now is noted, as when it came.
     let claims = crate::claims::Watch::before(conn, schema, n.space, [&op])?;
-    apply_base(conn, schema, n.space, &op, at, (n.change, n.idx), counted)?;
+    apply_base(conn, schema, n.space, &op, at, (n.change, Place::Noted(n.k)), counted)?;
     let came = ChangeSet {
         change_id: n.change,
         space_id: n.space,
@@ -310,4 +365,29 @@ fn apply_noted(
     };
     claims.after(conn, n.space, &came, (Some(n.stamp.device) == me, false), now_ms, &mut ChangeTags::default())?;
     Ok(Some(op))
+}
+
+#[cfg(test)]
+mod tests {
+    use teisync_foundation::{CollectionId, FieldTag, RecordId};
+    use teisync_merge::Op;
+
+    use super::Place;
+
+    /// An op's key counts equal ops before it, so it's the same in any copy of the change that keeps their order
+    /// (the stream's with hidden ops after it, the pushed one), and equal ops stay apart.
+    #[test]
+    fn a_place_counts_equal_ops_before_it() {
+        let (coll, rec) = (CollectionId(1), RecordId::new_v7(1));
+        let add = Op::Add { coll, rec, tag: FieldTag(2), delta: 1 };
+        let hidden = Op::Set { coll: CollectionId(2), rec, tag: FieldTag(1), value: 1i64.into() };
+        let set = Op::Set { coll, rec, tag: FieldTag(1), value: 2i64.into() };
+        let pushed = [&add, &hidden, &add, &set];
+        let streamed = [&add, &add, &set, &hidden];
+        let k = |ops: &[&Op], i| Place::In(ops, i).k();
+        assert_eq!((k(&pushed, 0), k(&pushed, 2)), (0, 1));
+        assert_eq!((k(&streamed, 0), k(&streamed, 1)), (0, 1));
+        assert_eq!((k(&pushed, 1), k(&streamed, 3)), (0, 0), "the hidden op, wherever it is");
+        assert_eq!(Place::Noted(3).k(), 3);
+    }
 }

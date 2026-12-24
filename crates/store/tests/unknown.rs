@@ -389,7 +389,7 @@ fn a_snapshot_settles_only_the_records_it_replaced_and_unreadable_rows_stay() {
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute(
-            "INSERT INTO _ts_unknown (space, change_id, idx, seq, hlc, device, op) VALUES (?1, ?2, 0, 4, 50, ?3, x'ffff')",
+            "INSERT INTO _ts_unknown (space, change_id, k, seq, hlc, device, op) VALUES (?1, ?2, 0, 4, 50, ?3, x'ffff')",
             rusqlite::params![space.as_bytes(), ChangeId::new_random().as_bytes(), writer.as_bytes()],
         )
         .unwrap();
@@ -402,5 +402,66 @@ fn a_snapshot_settles_only_the_records_it_replaced_and_unreadable_rows_stay() {
     assert_eq!(best(b), Value::I64(60), "the held-off set applies");
     drop(upgraded);
     assert_eq!(noted(&path), 1, "the row this build can't read stays");
+    remove_db(&path);
+}
+
+/// An op of a newer kind may be the one that makes its record: once known it applies although the record isn't
+/// here yet, as on a device that knew it.
+#[test]
+fn an_op_stored_unknown_that_makes_its_record_applies() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task) = (CollectionId(1), RecordId::new_v7(5));
+    let create = Op::Create { coll, rec: task, fields: vec![(FieldTag(1), "t".into())] };
+    let made = change(space, DeviceId::new_random(), 10, vec![create.clone()]);
+    let mut knew = device();
+    knew.apply_remote(space, &[(Seq(1), made.clone())]).unwrap();
+
+    let path = temp_path();
+    let mut older = open(&path);
+    older.apply_remote(space, &[(Seq(1), ChangeSet { ops: vec![unknown(create)], ..made })]).unwrap();
+    assert!(older.get(space, "task", task).unwrap().is_none());
+    drop(older);
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    assert_eq!(rows(&upgraded, space), rows(&knew, space));
+    assert_eq!(rows(&knew, space).len(), 1);
+    drop(upgraded);
+    remove_db(&path);
+}
+
+/// A space whose visible state can't be rebuilt (here, an outbox entry that doesn't read) is left as it was, and
+/// the next open reads it again: the noted ops aren't lost.
+#[test]
+fn a_space_that_cant_be_rebuilt_is_read_again_at_the_next_open() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task) = (CollectionId(1), RecordId::new_v7(5));
+    let writer = DeviceId::new_random();
+    let create =
+        change(space, writer, 10, vec![Op::Create { coll, rec: task, fields: vec![(FieldTag(1), "t".into())] }]);
+    let reset = Op::Reset { coll, rec: task, tag: BEST, generation: 1, value: Value::I64(5) };
+    let later = change(space, writer, 20, vec![unknown(reset)]);
+
+    let path = temp_path();
+    let mut older = open(&path);
+    older.apply_remote(space, &[(Seq(1), create), (Seq(2), later)]).unwrap();
+    drop(older);
+    let outbox = |sql: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(sql, rusqlite::params![ChangeId::new_random().as_bytes(), space.as_bytes()]).unwrap();
+    };
+    outbox("INSERT INTO _ts_outbox (change_id, space, body) VALUES (?1, ?2, x'ffff')");
+
+    as_an_older_build_left_it(&path);
+    drop(open(&path));
+    assert_eq!(noted(&path), 1, "left as it was");
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM _ts_outbox", []).unwrap();
+    drop(conn);
+    let upgraded = open(&path);
+    assert_eq!(upgraded.get(space, "task", task).unwrap().unwrap().get("best"), Value::I64(5));
+    drop(upgraded);
+    assert_eq!(noted(&path), 0);
     remove_db(&path);
 }
