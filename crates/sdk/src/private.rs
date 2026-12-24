@@ -514,19 +514,32 @@ impl Keys {
             self.publish_or_adopt(&ab).await?;
         }
         let mut first = None;
+        // A revoke the app asked for catches up when the log moved on first (another member's change, or another
+        // device of this account rekeying for the same removal), within one CATCH_UP for all the spaces. The
+        // background task posts once; a conflict is tried again once its keys synced.
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
         for space in self.ring.stale_spaces() {
-            // Built again on the new head when the log moved on first: another member's change, or another device
-            // of this account rekeying for the same removal. One that didn't catch up in time is tried again by the
-            // background task.
-            let posted = self
-                .caught_up(|| async {
-                    self.settled(space).await;
-                    let Some(rekey) = self.ring.rekey_events(space)? else { return Ok(()) };
-                    let mut events = self.ring.missing_certs(space, &certs)?;
-                    events.extend(rekey);
-                    self.post(space, events).await
+            let build = || -> Result<Option<Vec<Vec<u8>>>, Error> {
+                let Some(rekey) = self.ring.rekey_events(space)? else { return Ok(None) };
+                let mut events = self.ring.missing_certs(space, &certs)?;
+                events.extend(rekey);
+                Ok(Some(events))
+            };
+            let posted = if rotate {
+                self.caught_up_by(deadline, || async {
+                    self.settled_by(space, deadline).await;
+                    match build()? {
+                        Some(events) => self.post(space, events).await,
+                        None => Ok(()),
+                    }
                 })
-                .await;
+                .await
+            } else {
+                match build()? {
+                    Some(events) => self.post(space, events).await,
+                    None => continue,
+                }
+            };
             if let Err(e) = posted {
                 first.get_or_insert(e);
             }
@@ -848,11 +861,18 @@ impl Keys {
     /// head, up to [`CATCH_UP_TRIES`] times within [`CATCH_UP`]. A change that is no longer valid at the new head
     /// fails as building it does (the last admin leaving, say); the conflict comes back only when this device
     /// didn't catch up in time (offline, say).
-    pub(crate) async fn caught_up<F>(&self, mut attempt: impl FnMut() -> F) -> Result<(), Error>
+    pub(crate) async fn caught_up<F>(&self, attempt: impl FnMut() -> F) -> Result<(), Error>
     where
         F: Future<Output = Result<(), Error>>,
     {
-        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        self.caught_up_by(tokio::time::Instant::now() + CATCH_UP, attempt).await
+    }
+
+    /// [`Keys::caught_up`] until `deadline`: past it, one attempt and no more waiting.
+    async fn caught_up_by<F>(&self, deadline: tokio::time::Instant, mut attempt: impl FnMut() -> F) -> Result<(), Error>
+    where
+        F: Future<Output = Result<(), Error>>,
+    {
         let mut tries = 1;
         loop {
             // Watch from before the attempt, so events that land while it runs count.
@@ -886,7 +906,11 @@ impl Keys {
     /// built before then would miss them: an add after a remove would wrap the epochs before the remove's
     /// rotation, and the new member couldn't read what is sealed with the new one.
     async fn settled(&self, space: SpaceId) {
-        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        self.settled_by(space, tokio::time::Instant::now() + CATCH_UP).await;
+    }
+
+    /// [`Keys::settled`] until `deadline`.
+    async fn settled_by(&self, space: SpaceId, deadline: tokio::time::Instant) {
         loop {
             let mut moved = self.received.subscribe();
             if !self.ring.holding(space) {
