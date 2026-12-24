@@ -54,9 +54,8 @@ try await client.write(space: space, [.set("note", id: note, "done", .bool(true)
 let row = try await client.get(space: space, collection: "note", id: note)
 print(row?.fields["body"]?.textValue ?? "")
 
-// Redraw when something changes: a local write, or changes from the server.
-for try await _ in try client.changes() {
-    let notes = try await client.list(space: space, collection: "note")
+// A live list: the notes now, then again whenever a local write or a change from the server alters them.
+for try await notes in client.observeList(space: space, collection: "note") {
     print(notes.count, "notes")
 }
 ```
