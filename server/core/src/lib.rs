@@ -858,10 +858,11 @@ impl<S: SyncStore> Server<S> {
             };
             let cut = restricted(key);
             let (fp, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
-                // Sent as it is stored.
+                // Sent as it is stored. A state an earlier build stored as unknown is read again as it goes, and goes
+                // on the wire as the same bytes, so the stored body still names this version.
                 (teisync_foundation::fingerprint(&row.body), None)
             } else {
-                let mut rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                let mut rec = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
                 self.open_records(session.tenant, space, std::slice::from_mut(&mut rec)).await?;
                 let seen = match cut {
                     Some(c) => reader.and_then(|r| c.view(r, rec)),
@@ -877,7 +878,7 @@ impl<S: SyncStore> Server<S> {
             if !have.holds(fp) {
                 records.push(match rec {
                     Some(r) => r,
-                    None => postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?,
+                    None => crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?,
                 });
             }
         }
@@ -2554,9 +2555,7 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
         Some(Envelope::Sealed(s))
     } else {
         // Ops an earlier build stored as unknown and this one knows read as what they are (design §4.3).
-        let mut cs: ChangeSet = postcard::from_bytes(body).ok()?;
-        teisync_proto::reread_change(&mut cs);
-        Some(Envelope::Plain(cs))
+        crate::materialise::stored_change(body).map(Envelope::Plain)
     }
 }
 

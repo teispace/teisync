@@ -19,10 +19,12 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.task]
 id = 1
+history_days = 30
 [collections.task.fields]
 name     = { tag = 1, type = "text" }
 best     = { tag = 7, type = "i64", merge = "max", resettable = true }
 handle   = { tag = 8, type = "text", merge = "first_wins" }
+views    = { tag = 9, type = "i64", merge = "counter" }
 "#;
 
 const BEST: FieldTag = FieldTag(7);
@@ -272,5 +274,133 @@ fn a_claim_held_off_by_an_unknown_state_is_noted_lost_after_an_upgrade() {
     assert_eq!((lost[0].change, lost[0].value.clone()), (mine.change_id, Value::from("mine")));
     assert_eq!(lost[0].winner, Value::from("taken"));
     drop(upgraded);
+    remove_db(&path);
+}
+
+fn change(space: SpaceId, device: DeviceId, ms: u64, ops: Vec<Op>) -> ChangeSet {
+    ChangeSet {
+        change_id: ChangeId::new_random(),
+        space_id: space,
+        device_id: device,
+        device_seq: teisync_foundation::DeviceSeq(ms),
+        base_seq: Seq::ZERO,
+        hlc: Hlc::new(ms, 0),
+        schema: 1,
+        mutation: None,
+        ops,
+    }
+}
+
+fn unknown(op: Op) -> Op {
+    Op::Unknown { bytes: OpMsg::try_from(op).unwrap().encode_to_vec() }
+}
+
+/// Two equal ops of one change are two ops: both apply after the upgrade (a counter counts both). The change's
+/// history entry keeps what it did when it came and gains what applies now.
+#[test]
+fn equal_ops_of_one_change_both_apply_and_join_its_history() {
+    let space = SpaceId::new_v7(1);
+    let (coll, task, views) = (CollectionId(1), RecordId::new_v7(5), FieldTag(9));
+    let writer = DeviceId::new_random();
+    let create =
+        change(space, writer, 10, vec![Op::Create { coll, rec: task, fields: vec![(FieldTag(1), "t".into())] }]);
+    let add = Op::Add { coll, rec: task, tag: views, delta: 1 };
+    let set = Op::Set { coll, rec: task, tag: FieldTag(1), value: "u".into() };
+    let both = change(space, writer, 20, vec![add.clone(), add.clone(), set.clone()]);
+    let log = vec![(Seq(1), create.clone()), (Seq(2), both.clone())];
+
+    let mut knew = device();
+    knew.apply_remote(space, &log).unwrap();
+    assert_eq!(knew.get(space, "task", task).unwrap().unwrap().get("views"), Value::I64(2));
+
+    let path = temp_path();
+    let mut older = open(&path);
+    let heard = ChangeSet { ops: vec![unknown(add.clone()), unknown(add), set], ..both.clone() };
+    older.apply_remote(space, &[(Seq(1), create), (Seq(2), heard)]).unwrap();
+    drop(older);
+    assert_eq!(noted(&path), 2, "one row per op");
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    assert_eq!(rows(&upgraded, space), rows(&knew, space));
+    let entry = |s: &Store| {
+        let h = s.history(space, "task", task).unwrap();
+        let e = h.into_iter().find(|e| e.change_id == both.change_id).unwrap();
+        e.fields.into_iter().map(|f| (f.field, f.before, f.after)).collect::<Vec<_>>()
+    };
+    assert_eq!(entry(&upgraded), entry(&knew));
+    assert_eq!(entry(&knew).len(), 2, "name and views");
+    drop(upgraded);
+    remove_db(&path);
+}
+
+/// A snapshot page settles the ops noted for the records it replaced, and only those: another record's held-off
+/// write still applies after the upgrade, and an op of a newer kind about a replaced record isn't applied over the
+/// server's state again. A row this build can't read (a newer build's, after a downgrade) stays, and the store
+/// still opens.
+#[test]
+fn a_snapshot_settles_only_the_records_it_replaced_and_unreadable_rows_stay() {
+    let space = SpaceId::new_v7(1);
+    let (coll, a, b) = (CollectionId(1), RecordId::new_v7(5), RecordId::new_v7(6));
+    let writer = DeviceId::new_random();
+    let kind_of = |t: FieldTag| (t == BEST).then_some(MergeKind::Max);
+    let ranked = |id, value: i64, ms| {
+        let mut rec = Record::new(coll, id);
+        let create = Op::Create { coll, rec: id, fields: vec![(FieldTag(1), "t".into())] };
+        let at = Stamp::new(Hlc::new(ms, 0), writer);
+        rec.apply(&create, at, ChangeId::new_random(), &kind_of, DeletePolicy::default()).unwrap();
+        let reset = Op::Reset { coll, rec: id, tag: BEST, generation: 0, value: Value::I64(value) };
+        rec.apply(&reset, at, ChangeId::new_random(), &kind_of, DeletePolicy::default()).unwrap();
+        let encoded = FieldStateMsg::from(rec.fields[&BEST].clone()).encode_to_vec();
+        rec.fields.insert(BEST, FieldState::Unknown(encoded));
+        rec
+    };
+
+    let path = temp_path();
+    let mut older = open(&path);
+    let account = teisync_foundation::AccountId::new_random();
+    let grant = teisync_foundation::SpaceGrant {
+        space,
+        kind: "k".into(),
+        mode: teisync_foundation::SpaceMode::Readable,
+        status: teisync_foundation::SpaceStatus::Active,
+        role: 1,
+        parent: None,
+    };
+    older.set_grants(account, &[grant]).unwrap();
+    older
+        .apply_snapshot_page(space, Seq(1), true, &[], &[], &[ranked(a, 5, 10), ranked(b, 5, 10)], &[], &[], false)
+        .unwrap();
+    let set = |id| Op::Set { coll, rec: id, tag: BEST, value: Value::I64(60) };
+    let far = Op::Reset { coll, rec: a, tag: BEST, generation: 9, value: Value::I64(500) };
+    older
+        .apply_remote(
+            space,
+            &[
+                (Seq(2), change(space, writer, 20, vec![set(a), set(b)])),
+                (Seq(3), change(space, writer, 30, vec![unknown(far)])),
+            ],
+        )
+        .unwrap();
+    // A later snapshot page brings `a` as the server folded it (its state, stored unknown again); `b` isn't on it.
+    older.apply_snapshot_page(space, Seq(3), true, &[], &[7], &[ranked(a, 77, 40)], &[], &[], true).unwrap();
+    drop(older);
+    assert_eq!(noted(&path), 2, "b's held-off set, and the op nobody here could place");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO _ts_unknown (space, change_id, idx, seq, hlc, device, op) VALUES (?1, ?2, 0, 4, 50, ?3, x'ffff')",
+            rusqlite::params![space.as_bytes(), ChangeId::new_random().as_bytes(), writer.as_bytes()],
+        )
+        .unwrap();
+    }
+
+    as_an_older_build_left_it(&path);
+    let upgraded = open(&path);
+    let best = |id| upgraded.get(space, "task", id).unwrap().unwrap().get("best");
+    assert_eq!(best(a), Value::I64(77), "the server's state stands");
+    assert_eq!(best(b), Value::I64(60), "the held-off set applies");
+    drop(upgraded);
+    assert_eq!(noted(&path), 1, "the row this build can't read stays");
     remove_db(&path);
 }

@@ -95,6 +95,7 @@ impl Store {
         let mut keys: Vec<Key> = Vec::with_capacity(records.len());
         let pending = pending_of(&tx, space)?;
         let waiting = recent::waiting(&tx, space)?;
+        let cover = crate::unknown::SnapshotCover::of(&tx, space, upto)?;
         {
             let now = self.wall.now_ms();
             let mut seen =
@@ -111,6 +112,7 @@ impl Store {
                     continue;
                 }
                 save_base(&tx, space, r)?;
+                cover.saved(&tx, space, (r.coll, r.id), upto)?;
                 keys.push((space, r.coll, r.id));
             }
         }
@@ -156,10 +158,6 @@ impl Store {
             // Whichever snapshot it was, the space has every record now.
             tx.exec("DELETE FROM _ts_resnap WHERE space = ?1", [s])?;
             tx.exec("DELETE FROM _ts_restored WHERE space = ?1", [s])?;
-            // The server folded what it took into the records it sent; a private space's records it can't read.
-            if crate::store::grant_mode(&tx, space)?.is_some_and(|m| m != teisync_foundation::SpaceMode::Private) {
-                crate::unknown::snapshot_took(&tx, space, upto)?;
-            }
             advance_seq(&tx, space, upto)?;
             SnapshotTook::Done
         };

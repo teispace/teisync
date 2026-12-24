@@ -181,6 +181,14 @@ pub(crate) fn stored_record(body: &[u8]) -> Option<Record> {
     Some(rec)
 }
 
+/// A stored plain change set, decoded; ops an earlier build stored as unknown and this one knows read as what they
+/// are (design §4.3).
+pub(crate) fn stored_change(body: &[u8]) -> Option<ChangeSet> {
+    let mut cs = postcard::from_bytes::<ChangeSet>(body).ok()?;
+    teisync_proto::reread_change(&mut cs);
+    Some(cs)
+}
+
 /// The stored records under `keys` (any order, repeats allowed), decoded; `None` for a key with no record yet.
 pub(crate) async fn load<W: SpaceWrite + Send>(
     w: &mut W,

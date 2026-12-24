@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, CollectionId, DeviceId, FieldTag, Hlc, RecordId, SpaceId, Stamp, Value};
 use teisync_merge::{FieldState, MergeKind, Op, Record};
 use teisync_schema::{Collection, CollectionKind, HISTORY_PER_RECORD, Schema};
@@ -175,13 +175,21 @@ pub(crate) struct Before {
     confirmed: bool,
     /// Replaces the entries written with the change on this device.
     replaces: bool,
+    /// Adds to the change's entries already here: ops of it applied later (an earlier build couldn't).
+    adds: bool,
     recs: BTreeMap<(CollectionId, RecordId), Option<Record>>,
 }
 
 impl Before {
     /// For a change the server delivered or confirmed; `own` when this device wrote it.
     pub(crate) fn confirmed(own: bool) -> Self {
-        Self { confirmed: true, replaces: own, recs: BTreeMap::new() }
+        Self { confirmed: true, replaces: own, adds: false, recs: BTreeMap::new() }
+    }
+
+    /// For ops of a confirmed change that apply later than the rest of it (design §4.3: an earlier build couldn't):
+    /// what they change goes into the change's entries, which keep what the change did before.
+    pub(crate) fn replayed() -> Self {
+        Self { confirmed: true, replaces: false, adds: true, recs: BTreeMap::new() }
     }
 
     fn load(
@@ -269,6 +277,28 @@ impl Before {
                 let have: Vec<FieldTag> = diff.fields.iter().map(|(t, ..)| *t).collect();
                 diff.fields.extend(k.fields.into_iter().filter(|(t, ..)| !have.contains(t)));
                 diff.fields.sort_by_key(|(t, ..)| *t);
+            }
+            if self.adds && !(diff.fields.is_empty() && !diff.created && diff.deleted.is_none()) {
+                let had: Option<Vec<u8>> = conn
+                    .row(
+                        "SELECT diff FROM _ts_history WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change_id = ?4",
+                        params![s, coll.0, id.as_bytes(), change.as_bytes()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(had) = had {
+                    let had: Diff = dec(&had)?;
+                    diff.created |= had.created;
+                    diff.deleted = diff.deleted.or(had.deleted);
+                    for (tag, was, now) in had.fields {
+                        match diff.fields.iter_mut().find(|(t, ..)| *t == tag) {
+                            // Before both: the value before the change.
+                            Some(f) => f.1 = was,
+                            None => diff.fields.push((tag, was, now)),
+                        }
+                    }
+                    diff.fields.sort_by_key(|(t, ..)| *t);
+                }
             }
             if !diff.created && diff.deleted.is_none() && diff.fields.is_empty() {
                 continue;

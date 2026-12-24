@@ -8,14 +8,17 @@ use teisync_merge::{ChangeSet, FieldState, Op, Record};
 use crate::passthrough::tags;
 use crate::pb::{FieldStateMsg, OpMsg};
 
-/// What this build knows of `OpMsg` and `FieldStateMsg`: their field numbers, encoded. Stores keep it and read
-/// their unknowns again when it changes (an upgrade, or a downgrade).
+/// What this build reads: the field numbers of `OpMsg` and `FieldStateMsg`, a digest of the protocol files it was
+/// made from (so a new value kind or a new field of an op counts too) and this crate's version, encoded. Stores
+/// keep it and read their unknowns again when it changes (an upgrade, or a downgrade).
 pub fn known_members() -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 * (tags::OPMSG.len() + tags::FIELDSTATEMSG.len()) + 2);
+    let mut out = Vec::with_capacity(4 * (tags::OPMSG.len() + tags::FIELDSTATEMSG.len()) + 32);
     for list in [tags::OPMSG, tags::FIELDSTATEMSG] {
         out.extend(list.iter().flat_map(|t| t.to_le_bytes()));
         out.push(0xff);
     }
+    out.extend(tags::PROTO_DIGEST.to_le_bytes());
+    out.extend(env!("CARGO_PKG_VERSION").as_bytes());
     out
 }
 
