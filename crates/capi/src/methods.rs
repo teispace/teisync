@@ -1618,6 +1618,11 @@ fn write(client: &Client, req: pb::WriteRequest) -> Result<pb::WriteReply, Fail>
                     Op::SetRemove { coll, id, field, elem } => w.set_remove(&coll, id, &field, elem)?,
                     Op::Put { coll, id, field, key, value } => w.put(&coll, id, &field, &key, value)?,
                     Op::Del { coll, id, field, key } => w.del_key(&coll, id, &field, &key)?,
+                    Op::MapAdd { coll, id, field, key, delta } => w.map_add(&coll, id, &field, &key, delta)?,
+                    Op::MapSetAdd { coll, id, field, key, elem } => w.map_set_add(&coll, id, &field, &key, elem)?,
+                    Op::MapSetRemove { coll, id, field, key, elem } => {
+                        w.map_set_remove(&coll, id, &field, &key, elem)?;
+                    }
                     Op::Delete { coll, id } => w.delete(&coll, id)?,
                     Op::Restore { coll, id } => w.restore(&coll, id)?,
                     Op::KvPut { coll, key, value, expires_at } => w.kv_put(&coll, &key, value, expires_at)?,

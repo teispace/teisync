@@ -2651,6 +2651,41 @@ extension Teisync_Client_V1_WriteOp {
         return make { $0.del = d }
     }
 
+    /// Adds `delta` (may be negative) to `key` of a `map<counter>` field: each key is a counter.
+    public static func mapAdd(_ collection: String, id: Data, _ field: String, key: String, _ delta: Int64) -> Self {
+        var a = MapAdd()
+        a.collection = collection
+        a.id = id
+        a.field = field
+        a.key = key
+        a.delta = delta
+        return make { $0.mapAdd = a }
+    }
+
+    /// Adds an element to `key` of a `map<set>` field: each key is a set.
+    public static func mapSetAdd(_ collection: String, id: Data, _ field: String, key: String, _ elem: Value) -> Self {
+        make { $0.mapSetAdd = mapSetElem(collection, id, field, key, elem) }
+    }
+
+    /// Removes an element from `key` of a `map<set>` field (the adds this device has seen).
+    public static func mapSetRemove(
+        _ collection: String, id: Data, _ field: String, key: String, _ elem: Value
+    ) -> Self {
+        make { $0.mapSetRemove = mapSetElem(collection, id, field, key, elem) }
+    }
+
+    private static func mapSetElem(
+        _ collection: String, _ id: Data, _ field: String, _ key: String, _ elem: Value
+    ) -> MapSetElem {
+        var e = MapSetElem()
+        e.collection = collection
+        e.id = id
+        e.field = field
+        e.key = key
+        e.elem = elem
+        return e
+    }
+
     /// Moves a record to Trash.
     public static func delete(_ collection: String, id: Data) -> Self {
         make { $0.delete = recordRef(collection, id) }

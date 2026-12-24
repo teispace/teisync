@@ -611,6 +611,114 @@ public object WriteOpKt {
     public fun hasRedirect(): kotlin.Boolean {
       return _builder.hasRedirect()
     }
+
+    /**
+     * ```
+     * Adds to one key of a map<counter> field: each key is a counter.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapAdd map_add = 17;`
+     */
+    public var mapAdd: com.teispace.teisync.proto.client.v1.WriteOp.MapAdd
+      @kotlin.jvm.JvmName("getMapAdd")
+        get() = _builder.mapAdd
+      @kotlin.jvm.JvmName("setMapAdd")
+        set(value) {
+        _builder.mapAdd = value
+      }
+    /**
+     * ```
+     * Adds to one key of a map<counter> field: each key is a counter.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapAdd map_add = 17;`
+     */
+    public fun clearMapAdd() {
+      _builder.clearMapAdd()
+    }
+    /**
+     * ```
+     * Adds to one key of a map<counter> field: each key is a counter.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapAdd map_add = 17;`
+     * @return Whether the mapAdd field is set.
+     */
+    public fun hasMapAdd(): kotlin.Boolean {
+      return _builder.hasMapAdd()
+    }
+
+    /**
+     * ```
+     * Adds an element to one key of a map<set> field: each key is a set.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;`
+     */
+    public var mapSetAdd: com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem
+      @kotlin.jvm.JvmName("getMapSetAdd")
+        get() = _builder.mapSetAdd
+      @kotlin.jvm.JvmName("setMapSetAdd")
+        set(value) {
+        _builder.mapSetAdd = value
+      }
+    /**
+     * ```
+     * Adds an element to one key of a map<set> field: each key is a set.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;`
+     */
+    public fun clearMapSetAdd() {
+      _builder.clearMapSetAdd()
+    }
+    /**
+     * ```
+     * Adds an element to one key of a map<set> field: each key is a set.
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;`
+     * @return Whether the mapSetAdd field is set.
+     */
+    public fun hasMapSetAdd(): kotlin.Boolean {
+      return _builder.hasMapSetAdd()
+    }
+
+    /**
+     * ```
+     * Removes an element from one key of a map<set> field (the adds this device has seen).
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;`
+     */
+    public var mapSetRemove: com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem
+      @kotlin.jvm.JvmName("getMapSetRemove")
+        get() = _builder.mapSetRemove
+      @kotlin.jvm.JvmName("setMapSetRemove")
+        set(value) {
+        _builder.mapSetRemove = value
+      }
+    /**
+     * ```
+     * Removes an element from one key of a map<set> field (the adds this device has seen).
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;`
+     */
+    public fun clearMapSetRemove() {
+      _builder.clearMapSetRemove()
+    }
+    /**
+     * ```
+     * Removes an element from one key of a map<set> field (the adds this device has seen).
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;`
+     * @return Whether the mapSetRemove field is set.
+     */
+    public fun hasMapSetRemove(): kotlin.Boolean {
+      return _builder.hasMapSetRemove()
+    }
     public val opCase: com.teispace.teisync.proto.client.v1.WriteOp.OpCase
     @kotlin.jvm.JvmName("getOpCase")
       get() = _builder.opCase
@@ -1754,6 +1862,324 @@ public object WriteOpKt {
       }
     }
   }
+  @kotlin.jvm.JvmName("-initializemapAdd")
+  public inline fun mapAdd(block: com.teispace.teisync.proto.client.v1.WriteOpKt.MapAddKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.MapAdd =
+    com.teispace.teisync.proto.client.v1.WriteOpKt.MapAddKt.Dsl._create(com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.newBuilder()).apply { block() }._build()
+  /**
+   * ```
+   * Adds to one key of a map<counter> field.
+   * ```
+   *
+   * Protobuf type `teisync.client.v1.WriteOp.MapAdd`
+   */
+  public object MapAddKt {
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    @com.google.protobuf.kotlin.ProtoDslMarker
+    public class Dsl private constructor(
+      private val _builder: com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.Builder
+    ) {
+      public companion object {
+        @kotlin.jvm.JvmSynthetic
+    @kotlin.PublishedApi
+        internal fun _create(builder: com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.Builder): Dsl = Dsl(builder)
+      }
+
+      @kotlin.jvm.JvmSynthetic
+  @kotlin.PublishedApi
+      internal fun _build(): com.teispace.teisync.proto.client.v1.WriteOp.MapAdd = _builder.build()
+
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public var collection: kotlin.String
+        @kotlin.jvm.JvmName("getCollection")
+          get() = _builder.collection
+        @kotlin.jvm.JvmName("setCollection")
+          set(value) {
+          _builder.collection = value
+        }
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public fun clearCollection() {
+        _builder.clearCollection()
+      }
+
+      /**
+       * ```
+       * The record (16 bytes).
+       * ```
+       *
+       * `bytes id = 2;`
+       */
+      public var id: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getId")
+          get() = _builder.id
+        @kotlin.jvm.JvmName("setId")
+          set(value) {
+          _builder.id = value
+        }
+      /**
+       * ```
+       * The record (16 bytes).
+       * ```
+       *
+       * `bytes id = 2;`
+       */
+      public fun clearId() {
+        _builder.clearId()
+      }
+
+      /**
+       * ```
+       * The field.
+       * ```
+       *
+       * `string field = 3;`
+       */
+      public var field: kotlin.String
+        @kotlin.jvm.JvmName("getField")
+          get() = _builder.field
+        @kotlin.jvm.JvmName("setField")
+          set(value) {
+          _builder.field = value
+        }
+      /**
+       * ```
+       * The field.
+       * ```
+       *
+       * `string field = 3;`
+       */
+      public fun clearField() {
+        _builder.clearField()
+      }
+
+      /**
+       * ```
+       * The key.
+       * ```
+       *
+       * `string key = 4;`
+       */
+      public var key: kotlin.String
+        @kotlin.jvm.JvmName("getKey")
+          get() = _builder.key
+        @kotlin.jvm.JvmName("setKey")
+          set(value) {
+          _builder.key = value
+        }
+      /**
+       * ```
+       * The key.
+       * ```
+       *
+       * `string key = 4;`
+       */
+      public fun clearKey() {
+        _builder.clearKey()
+      }
+
+      /**
+       * ```
+       * The amount (may be negative).
+       * ```
+       *
+       * `sint64 delta = 5;`
+       */
+      public var delta: kotlin.Long
+        @kotlin.jvm.JvmName("getDelta")
+          get() = _builder.delta
+        @kotlin.jvm.JvmName("setDelta")
+          set(value) {
+          _builder.delta = value
+        }
+      /**
+       * ```
+       * The amount (may be negative).
+       * ```
+       *
+       * `sint64 delta = 5;`
+       */
+      public fun clearDelta() {
+        _builder.clearDelta()
+      }
+    }
+  }
+  @kotlin.jvm.JvmName("-initializemapSetElem")
+  public inline fun mapSetElem(block: com.teispace.teisync.proto.client.v1.WriteOpKt.MapSetElemKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem =
+    com.teispace.teisync.proto.client.v1.WriteOpKt.MapSetElemKt.Dsl._create(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.newBuilder()).apply { block() }._build()
+  /**
+   * ```
+   * An element of one key of a map<set> field.
+   * ```
+   *
+   * Protobuf type `teisync.client.v1.WriteOp.MapSetElem`
+   */
+  public object MapSetElemKt {
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    @com.google.protobuf.kotlin.ProtoDslMarker
+    public class Dsl private constructor(
+      private val _builder: com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.Builder
+    ) {
+      public companion object {
+        @kotlin.jvm.JvmSynthetic
+    @kotlin.PublishedApi
+        internal fun _create(builder: com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.Builder): Dsl = Dsl(builder)
+      }
+
+      @kotlin.jvm.JvmSynthetic
+  @kotlin.PublishedApi
+      internal fun _build(): com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem = _builder.build()
+
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public var collection: kotlin.String
+        @kotlin.jvm.JvmName("getCollection")
+          get() = _builder.collection
+        @kotlin.jvm.JvmName("setCollection")
+          set(value) {
+          _builder.collection = value
+        }
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public fun clearCollection() {
+        _builder.clearCollection()
+      }
+
+      /**
+       * ```
+       * The record (16 bytes).
+       * ```
+       *
+       * `bytes id = 2;`
+       */
+      public var id: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getId")
+          get() = _builder.id
+        @kotlin.jvm.JvmName("setId")
+          set(value) {
+          _builder.id = value
+        }
+      /**
+       * ```
+       * The record (16 bytes).
+       * ```
+       *
+       * `bytes id = 2;`
+       */
+      public fun clearId() {
+        _builder.clearId()
+      }
+
+      /**
+       * ```
+       * The field.
+       * ```
+       *
+       * `string field = 3;`
+       */
+      public var field: kotlin.String
+        @kotlin.jvm.JvmName("getField")
+          get() = _builder.field
+        @kotlin.jvm.JvmName("setField")
+          set(value) {
+          _builder.field = value
+        }
+      /**
+       * ```
+       * The field.
+       * ```
+       *
+       * `string field = 3;`
+       */
+      public fun clearField() {
+        _builder.clearField()
+      }
+
+      /**
+       * ```
+       * The key.
+       * ```
+       *
+       * `string key = 4;`
+       */
+      public var key: kotlin.String
+        @kotlin.jvm.JvmName("getKey")
+          get() = _builder.key
+        @kotlin.jvm.JvmName("setKey")
+          set(value) {
+          _builder.key = value
+        }
+      /**
+       * ```
+       * The key.
+       * ```
+       *
+       * `string key = 4;`
+       */
+      public fun clearKey() {
+        _builder.clearKey()
+      }
+
+      /**
+       * ```
+       * The element.
+       * ```
+       *
+       * `.teisync.sync.v1.ValueMsg elem = 5;`
+       */
+      public var elem: com.teispace.teisync.proto.sync.v1.ValueMsg
+        @kotlin.jvm.JvmName("getElem")
+          get() = _builder.elem
+        @kotlin.jvm.JvmName("setElem")
+          set(value) {
+          _builder.elem = value
+        }
+      /**
+       * ```
+       * The element.
+       * ```
+       *
+       * `.teisync.sync.v1.ValueMsg elem = 5;`
+       */
+      public fun clearElem() {
+        _builder.clearElem()
+      }
+      /**
+       * ```
+       * The element.
+       * ```
+       *
+       * `.teisync.sync.v1.ValueMsg elem = 5;`
+       * @return Whether the elem field is set.
+       */
+      public fun hasElem(): kotlin.Boolean {
+        return _builder.hasElem()
+      }
+
+      public val MapSetElemKt.Dsl.elemOrNull: com.teispace.teisync.proto.sync.v1.ValueMsg?
+        get() = _builder.elemOrNull
+    }
+  }
   @kotlin.jvm.JvmName("-initializerecordRef")
   public inline fun recordRef(block: com.teispace.teisync.proto.client.v1.WriteOpKt.RecordRefKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.RecordRef =
     com.teispace.teisync.proto.client.v1.WriteOpKt.RecordRefKt.Dsl._create(com.teispace.teisync.proto.client.v1.WriteOp.RecordRef.newBuilder()).apply { block() }._build()
@@ -2248,6 +2674,15 @@ public val com.teispace.teisync.proto.client.v1.WriteOp.PutOrBuilder.valueOrNull
 public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Del.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.DelKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Del =
   `com.teispace.teisync.proto.client.v1`.WriteOpKt.DelKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
+public inline fun com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.MapAddKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.MapAdd =
+  `com.teispace.teisync.proto.client.v1`.WriteOpKt.MapAddKt.Dsl._create(this.toBuilder()).apply { block() }._build()
+
+public inline fun com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.MapSetElemKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem =
+  `com.teispace.teisync.proto.client.v1`.WriteOpKt.MapSetElemKt.Dsl._create(this.toBuilder()).apply { block() }._build()
+
+public val com.teispace.teisync.proto.client.v1.WriteOp.MapSetElemOrBuilder.elemOrNull: com.teispace.teisync.proto.sync.v1.ValueMsg?
+  get() = if (hasElem()) getElem() else null
+
 public inline fun com.teispace.teisync.proto.client.v1.WriteOp.RecordRef.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.RecordRefKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.RecordRef =
   `com.teispace.teisync.proto.client.v1`.WriteOpKt.RecordRefKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
@@ -2310,4 +2745,13 @@ public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.resetOrNull: co
 
 public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.redirectOrNull: com.teispace.teisync.proto.client.v1.WriteOp.Redirect?
   get() = if (hasRedirect()) getRedirect() else null
+
+public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.mapAddOrNull: com.teispace.teisync.proto.client.v1.WriteOp.MapAdd?
+  get() = if (hasMapAdd()) getMapAdd() else null
+
+public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.mapSetAddOrNull: com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem?
+  get() = if (hasMapSetAdd()) getMapSetAdd() else null
+
+public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.mapSetRemoveOrNull: com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem?
+  get() = if (hasMapSetRemove()) getMapSetRemove() else null
 

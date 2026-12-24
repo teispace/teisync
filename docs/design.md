@@ -124,6 +124,8 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `map<max>` / `map<min>` | `put(k, v)` | Per key, the larger or smaller value, compared as `max` and `min` compare (read receipts, each member's best). Keys are put, never deleted. Same op and state encoding as `map` |
+| `map<counter>` | `add(k, delta)` | Per key a `counter` (votes per option): each change counted once per key as the sum of everything it gave the key (a create's value, adds); the latest 64 changes per key keep their own delta, older ones fold into the key's total, so the state grows with keys × 64. Keys are never removed: see below |
+| `map<set>` | `add(k, e)`, `remove(k, e, observed)` | Per key an OR-set, as `set` merges (reactions: the accounts per emoji). A key whose set is empty doesn't show. Keys are never removed: see below |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged. `strict = true`: in readable and server spaces the server refuses a write pointing it at no live record (`missing_ref`) |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
@@ -144,6 +146,14 @@ servers on older schemas converge with newer ones, and every existing kind's beh
 **Typed maps** (#158) add kinds without changing any: `map<max>` and `map<min>` reuse the `put` op and the `map`
 field state on the wire and in storage, and every existing kind's behaviour and bytes are unchanged. A device whose
 schema doesn't have the field keeps its state as it does any unknown tag's.
+
+`map<counter>` (a `map<i64>`) and `map<set>` (a `map<set<…>>`) add an op each (`MapAdd`; `MapSetAdd` and
+`MapSetRemove`: `OpMsg` fields 20–22) and a field state each (`MapCounter` and `MapSet`: `FieldStateMsg` fields 8
+and 9), which hold the existing `Counter` and `Set` states keyed by map key. As with `map<max>`, keys are never
+deleted. A create's value is a map of i64 (each key's delta) or a map of lists (each element added by the create). A
+key never written reads as absent: 0 for a counter, an empty set. Devices and servers released before this skip the
+ops and pass both ops and states through (§4.3), and a field's kind can't be switched to or from these (breaking in
+`teisync schema check`). Existing kinds and their bytes are unchanged.
 
 **Strict refs** (`strict = true` on a ref field, #158) merge exactly as `ref`; only acceptance changes. In a readable
 or server space the server refuses a create or set (from a device or the backend) that points a strict ref at no live
@@ -212,6 +222,8 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
    | KvPut{coll, key, v, expires_at} | KvDel{coll, key} | DeleteSeries{coll, parent}
    | Reset{rec, tag, generation, v}                          // resettable max/min (§4.2): proto field 17
    | Redirect{coll, rec, to}   // a duplicate points to the record that stands for it (below): proto field 18
+   | MapAdd{rec, tag, k, delta} | MapSetAdd{rec, tag, k, e}
+   | MapSetRemove{rec, tag, k, e, observed}                  // map<counter>, map<set> (§4.2): proto fields 20–22
 Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}   // series: proto fields 4–6
 ```
 

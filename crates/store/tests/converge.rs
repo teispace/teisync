@@ -22,6 +22,8 @@ lat      = { tag = 5, type = "f64", merge_group = "position" }
 lon      = { tag = 6, type = "f64", merge_group = "position" }
 best     = { tag = 7, type = "i64", merge = "max", resettable = true }
 handle   = { tag = 8, type = "text", merge = "first_wins" }
+votes    = { tag = 9, type = "map<i64>", merge = "map<counter>" }
+reacts   = { tag = 10, type = "map<set<text>>", merge = "map<set>" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -145,6 +147,62 @@ fn a_reset_beats_the_values_before_it() {
     server.log.push((seq, rogue));
     server.pull(&mut a, space);
     assert_eq!(a.get(space, "task", task).unwrap().unwrap().get("score"), Value::I64(3));
+}
+
+/// `map<counter>` and `map<set>` (design §4.2): each key is a counter or a set. Offline adds to one key all count,
+/// a create's keys count once, an add wins over a remove that hadn't seen it, and undo takes a change back key by key.
+#[test]
+fn counter_and_set_maps_converge_key_by_key() {
+    let space = SpaceId::new_v7(1);
+    let mut server = FakeServer::default();
+    let mut a = device(1_000);
+    let mut b = device(1_000);
+    let votes0 = Value::Map([("yes".to_owned(), Value::I64(1))].into());
+    let reacts0 = Value::Map([("up".to_owned(), Value::List(vec!["ana".into()]))].into());
+    let (task, _) = a.write(space, |w| w.create("task", [("votes", votes0), ("reacts", reacts0)])).unwrap();
+    server.sync(&mut a, space);
+    server.sync(&mut b, space);
+    let get = |s: &Store, f: &str| s.get(space, "task", task).unwrap().unwrap().get(f);
+
+    // Offline: both vote yes (one twice in one change), `b` votes no; `a` takes back Ana's 👍 while `b` adds Bo's
+    // and then Ana's again (an add `a` hadn't seen).
+    a.write(space, |w| {
+        w.map_add("task", task, "votes", "yes", 1)?;
+        w.map_add("task", task, "votes", "yes", 2)?;
+        w.map_set_remove("task", task, "reacts", "up", "ana")
+    })
+    .unwrap();
+    assert!(matches!(
+        &a.pending(space, 10).unwrap()[0].ops[..],
+        [Op::MapAdd { delta: 3, .. }, Op::MapSetRemove { .. }]
+    ));
+    b.write(space, |w| {
+        w.map_add("task", task, "votes", "yes", 1)?;
+        w.map_add("task", task, "votes", "no", -1)?;
+        w.map_set_add("task", task, "reacts", "up", "bo")?;
+        w.map_set_add("task", task, "reacts", "heart", "ana")
+    })
+    .unwrap();
+    for _ in 0..2 {
+        server.sync(&mut a, space);
+        server.sync(&mut b, space);
+    }
+    let votes = Value::Map([("no".to_owned(), Value::I64(-1)), ("yes".to_owned(), Value::I64(5))].into());
+    assert_eq!((get(&a, "votes"), get(&b, "votes")), (votes.clone(), votes));
+    let reacts = Value::Map(
+        [("heart".to_owned(), Value::List(vec!["ana".into()])), ("up".to_owned(), Value::List(vec!["bo".into()]))]
+            .into(),
+    );
+    assert_eq!((get(&a, "reacts"), get(&b, "reacts")), (reacts.clone(), reacts));
+    assert_eq!(snapshot(&a, space), snapshot(&b, space));
+
+    // Only their own ops write them: no plain add, put or delete of a key.
+    assert!(a.write(space, |w| w.add("task", task, "votes", 1)).is_err());
+    assert!(a.write(space, |w| w.put("task", task, "votes", "yes", 1)).is_err());
+    assert!(a.write(space, |w| w.del_key("task", task, "reacts", "up")).is_err());
+    assert!(a.write(space, |w| w.set_add("task", task, "reacts", "x")).is_err());
+    assert!(a.write(space, |w| w.map_add("task", task, "reacts", "up", 1)).is_err());
+    assert!(a.write(space, |w| w.map_set_add("task", task, "votes", "yes", "x")).is_err());
 }
 
 /// `first_wins` (design §4.2): the server's order decides, whatever order devices hear of the claims in. Each device

@@ -50,16 +50,20 @@ pub enum ApplyError {
 /// create, `add`s. The first contribution counts the change ([`Tally::add`]); later ones join it ([`Tally::bump`]),
 /// so the state is the same whether the change is still recent or already folded (issue #99). If the first finds the
 /// change already counted (applied again), the later ones are skipped too.
+///
+/// Each key of a `map<counter>` field is a counter of its own, counted the same way.
 #[derive(Clone, Debug, Default)]
-pub struct Counted(BTreeMap<FieldTag, bool>);
+pub struct Counted(BTreeMap<(FieldTag, Option<String>), bool>);
 
 impl Counted {
-    /// Counts `delta` from `change` in `t`, the first contribution of the change or a later one.
-    fn count(&mut self, t: &mut Tally, tag: FieldTag, change: ChangeId, delta: i64) {
-        match self.0.get(&tag) {
+    /// Counts `delta` from `change` in `t` (the counter field `tag`, or its key `key` in a `map<counter>`), the
+    /// first contribution of the change or a later one.
+    fn count(&mut self, t: &mut Tally, (tag, key): (FieldTag, Option<&str>), change: ChangeId, delta: i64) {
+        let at = (tag, key.map(str::to_owned));
+        match self.0.get(&at) {
             None => {
                 let counted = t.add(change, delta);
-                self.0.insert(tag, counted);
+                self.0.insert(at, counted);
             }
             Some(true) => t.bump(change, delta),
             Some(false) => {}
@@ -218,6 +222,7 @@ impl Record {
     /// them, from the first to the last ([`Counted`]). `seq`: where the server put the change in its order, `None`
     /// while it is pending on this device (only `first_wins` fields read it).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)] // one arm per op
     pub fn apply_op(
         &mut self,
         op: &Op,
@@ -270,7 +275,7 @@ impl Record {
                     return Err(ApplyError::KindMismatch { tag: *tag });
                 }
                 match self.fields.entry(*tag).or_insert_with(|| FieldState::Counter(Tally::default())) {
-                    FieldState::Counter(t) => counted.count(t, *tag, change, *delta),
+                    FieldState::Counter(t) => counted.count(t, (*tag, None), change, *delta),
                     _ => return Err(ApplyError::KindMismatch { tag: *tag }),
                 }
                 self.touch(stamp, policy);
@@ -317,6 +322,10 @@ impl Record {
                 }
                 self.touch(stamp, policy);
             }
+            Op::MapAdd { .. } | Op::MapSetAdd { .. } | Op::MapSetRemove { .. } => {
+                self.apply_keyed(op, &kind, change, counted)?;
+                self.touch(stamp, policy);
+            }
             Op::Text { .. } => return Err(ApplyError::Unsupported),
             Op::Delete { .. } => self.set_deleted(true, stamp, None),
             Op::Restore { .. } => self.set_deleted(false, stamp, None),
@@ -325,6 +334,48 @@ impl Record {
             Op::KvPut { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } | Op::Unknown { .. } => {
                 return Err(ApplyError::WrongRecord);
             }
+        }
+        Ok(())
+    }
+
+    /// Applies an op on one key of a `map<counter>` (`MapAdd`) or a `map<set>` (`MapSetAdd`, `MapSetRemove`): the
+    /// key is a counter or a set of its own.
+    fn apply_keyed(
+        &mut self,
+        op: &Op,
+        kind: &dyn Fn(FieldTag) -> MergeKind,
+        change: ChangeId,
+        counted: &mut Counted,
+    ) -> Result<(), ApplyError> {
+        match op {
+            Op::MapAdd { tag, key, delta, .. } => {
+                if kind(*tag) != MergeKind::MapCounter {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                }
+                let FieldState::MapCounter(m) =
+                    self.fields.entry(*tag).or_insert_with(|| FieldState::MapCounter(BTreeMap::new()))
+                else {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                };
+                counted.count(m.entry(key.clone()).or_default(), (*tag, Some(key)), change, *delta);
+            }
+            Op::MapSetAdd { tag, key, elem, .. } | Op::MapSetRemove { tag, key, elem, .. } => {
+                if kind(*tag) != MergeKind::MapSet {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                }
+                let FieldState::MapSet(m) =
+                    self.fields.entry(*tag).or_insert_with(|| FieldState::MapSet(BTreeMap::new()))
+                else {
+                    return Err(ApplyError::KindMismatch { tag: *tag });
+                };
+                let elems = m.entry(key.clone()).or_default();
+                let entry = elems.entry(elem.canonical()).or_insert_with(|| SetElement::new(elem));
+                match op {
+                    Op::MapSetRemove { observed, .. } => entry.remove(observed),
+                    _ => entry.add(change),
+                }
+            }
+            _ => return Err(ApplyError::WrongRecord),
         }
         Ok(())
     }
@@ -353,7 +404,53 @@ impl Record {
                 if let FieldState::Counter(t) =
                     self.fields.entry(tag).or_insert_with(|| FieldState::Counter(Tally::default()))
                 {
-                    counted.count(t, tag, change, delta);
+                    counted.count(t, (tag, None), change, delta);
+                }
+            }
+            // Initial values on create: each key counts the change's delta to it once.
+            MergeKind::MapCounter => {
+                let kv = match value {
+                    Value::Map(kv) => kv,
+                    Value::Null => return Ok(()),
+                    _ => return Err(ApplyError::KindMismatch { tag }),
+                };
+                let mut deltas = Vec::with_capacity(kv.len());
+                for (k, v) in kv {
+                    match v {
+                        Value::I64(d) => deltas.push((k, d)),
+                        Value::Null => deltas.push((k, 0)),
+                        _ => return Err(ApplyError::KindMismatch { tag }),
+                    }
+                }
+                if let FieldState::MapCounter(m) =
+                    self.fields.entry(tag).or_insert_with(|| FieldState::MapCounter(BTreeMap::new()))
+                {
+                    for (k, d) in deltas {
+                        let t = m.entry(k.clone()).or_default();
+                        counted.count(t, (tag, Some(&k)), change, d);
+                    }
+                }
+            }
+            // Each key's elements, as if added by this change.
+            MergeKind::MapSet => {
+                let kv = match value {
+                    Value::Map(kv) => kv,
+                    Value::Null => return Ok(()),
+                    _ => return Err(ApplyError::KindMismatch { tag }),
+                };
+                if kv.values().any(|v| !matches!(v, Value::List(_) | Value::Null)) {
+                    return Err(ApplyError::KindMismatch { tag });
+                }
+                if let FieldState::MapSet(m) =
+                    self.fields.entry(tag).or_insert_with(|| FieldState::MapSet(BTreeMap::new()))
+                {
+                    for (k, v) in kv {
+                        let Value::List(items) = v else { continue };
+                        let elems = m.entry(k).or_default();
+                        for e in items {
+                            elems.entry(e.canonical()).or_insert_with(|| SetElement::new(&e)).add(change);
+                        }
+                    }
                 }
             }
             MergeKind::Set | MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin => {
@@ -745,6 +842,123 @@ mod tests {
         assert_eq!(
             r.apply(&del, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
             Err(ApplyError::KindMismatch { tag: seen })
+        );
+    }
+
+    /// `map<counter>` (votes per option): each key sums its deltas, each change counted once per key, in any order;
+    /// a create's value and a later add of the same change make one contribution.
+    #[test]
+    fn a_counter_map_sums_each_key() {
+        let rec = RecordId::new_v7(1);
+        let votes = FieldTag(7);
+        let kinds = |t: FieldTag| if t == votes { Some(MergeKind::MapCounter) } else { kinds(t) };
+        let add = |key: &str, delta| Op::MapAdd { coll: C, rec, tag: votes, key: key.into(), delta };
+        let create = change(
+            1,
+            5,
+            vec![
+                Op::Create {
+                    coll: C,
+                    rec,
+                    fields: vec![(
+                        votes,
+                        Value::Map(BTreeMap::from([("yes".into(), 2i64.into()), ("no".into(), Value::Null)])),
+                    )],
+                },
+                add("yes", 1),
+            ],
+        );
+        let (a, b) = (change(2, 10, vec![add("yes", 3), add("no", -1)]), change(3, 7, vec![add("maybe", 4)]));
+        let all = [&create, &a, &b, &a];
+        let want = Value::Map(BTreeMap::from([
+            ("maybe".into(), 4i64.into()),
+            ("no".into(), (-1i64).into()),
+            ("yes".into(), 6i64.into()),
+        ]));
+        for p in permutations(&all) {
+            let mut r = Record::new(C, rec);
+            for cs in &p {
+                r.apply_change(cs, &kinds, DeletePolicy::DeleteWins);
+            }
+            assert_eq!(r.get(votes), Some(want.clone()));
+        }
+        // A plain counter's add, a set's add and a text value don't fit it.
+        let mut r = Record::new(C, rec);
+        for op in [
+            Op::Add { coll: C, rec, tag: votes, delta: 1 },
+            Op::MapSetAdd { coll: C, rec, tag: votes, key: "k".into(), elem: 1i64.into() },
+            Op::Create { coll: C, rec, fields: vec![(votes, Value::Map(BTreeMap::from([("k".into(), "x".into())])))] },
+        ] {
+            assert_eq!(
+                r.apply(&op, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
+                Err(ApplyError::KindMismatch { tag: votes })
+            );
+        }
+        assert_eq!(r.get(votes), None, "a refused create writes no key");
+    }
+
+    /// `map<set>` (reactions): each key is an observed-remove set, so an add wins over a concurrent remove, a removed
+    /// add stays removed in any order, and a key whose set is empty doesn't show.
+    #[test]
+    fn a_set_map_is_a_set_per_key() {
+        let rec = RecordId::new_v7(1);
+        let reacts = FieldTag(7);
+        let kinds = |t: FieldTag| if t == reacts { Some(MergeKind::MapSet) } else { kinds(t) };
+        let create = change(
+            1,
+            5,
+            vec![Op::Create {
+                coll: C,
+                rec,
+                fields: vec![(
+                    reacts,
+                    Value::Map(BTreeMap::from([("👍".into(), Value::List(vec!["ana".into(), "bo".into()]))])),
+                )],
+            }],
+        );
+        // Bo takes back the 👍 they saw; concurrently Cy adds one, and Ana adds a ❤️ and takes it back.
+        let unthumb = change(
+            2,
+            10,
+            vec![Op::MapSetRemove {
+                coll: C,
+                rec,
+                tag: reacts,
+                key: "👍".into(),
+                elem: "bo".into(),
+                observed: vec![create.change_id],
+            }],
+        );
+        let cy = change(3, 9, vec![Op::MapSetAdd { coll: C, rec, tag: reacts, key: "👍".into(), elem: "cy".into() }]);
+        let heart =
+            change(4, 8, vec![Op::MapSetAdd { coll: C, rec, tag: reacts, key: "❤️".into(), elem: "ana".into() }]);
+        let unheart = change(
+            4,
+            11,
+            vec![Op::MapSetRemove {
+                coll: C,
+                rec,
+                tag: reacts,
+                key: "❤️".into(),
+                elem: "ana".into(),
+                observed: vec![heart.change_id],
+            }],
+        );
+        let all = [&create, &unthumb, &cy, &heart, &unheart];
+        // Elements read in the order of their canonical encoding.
+        let want = Value::Map(BTreeMap::from([("👍".into(), Value::List(vec!["cy".into(), "ana".into()]))]));
+        for p in permutations(&all) {
+            let mut r = Record::new(C, rec);
+            for cs in &p {
+                r.apply_change(cs, &kinds, DeletePolicy::DeleteWins);
+            }
+            assert_eq!(r.get(reacts), Some(want.clone()), "{p:?}");
+        }
+        let mut r = Record::new(C, rec);
+        let op = Op::SetAdd { coll: C, rec, tag: reacts, elem: "x".into() };
+        assert_eq!(
+            r.apply(&op, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
+            Err(ApplyError::KindMismatch { tag: reacts })
         );
     }
 

@@ -90,7 +90,10 @@ impl Act {
             | Op::Put { tag, .. }
             | Op::Del { tag, .. }
             | Op::Text { tag, .. }
-            | Op::Reset { tag, .. } => (Self::Update, Some(*tag)),
+            | Op::Reset { tag, .. }
+            | Op::MapAdd { tag, .. }
+            | Op::MapSetAdd { tag, .. }
+            | Op::MapSetRemove { tag, .. } => (Self::Update, Some(*tag)),
             Op::Delete { .. } | Op::Restore { .. } | Op::Move { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } => {
                 (Self::Delete, None)
             }
@@ -272,7 +275,8 @@ impl<'a> KindRules<'a> {
 
     /// What an expression sees of `op` (design §14.1 Rules, [`crate::cel`]): the values it writes, by field name. A
     /// `Create` gives its fields; `Set`, `Resolve`, `Reset` (the value), `Add` (the delta), `SetAdd` and `SetRemove` (the element), `Put`
-    /// (`{key: value}`), `Del` (`{key: null}`) and `Text` (the update's bytes) the one field they write; `Append`
+    /// (`{key: value}`), `Del` (`{key: null}`), `MapAdd` (`{key: delta}`), `MapSetAdd` and `MapSetRemove`
+    /// (`{key: element}`) and `Text` (the update's bytes) the one field they write; `Append`
     /// `items`; `KvPut` `key` (bytes) and `value`; `KvDel` `key`; the rest nothing. Ids read as text, files as null.
     fn input(coll: &Collection, op: &Op, role: u16) -> Input {
         let name = |tag: FieldTag| coll.field_by_tag(tag).map_or_else(|| tag.0.to_string(), |f| f.name.clone());
@@ -292,6 +296,12 @@ impl<'a> KindRules<'a> {
             }
             Op::Put { tag, key, value, .. } => {
                 new.insert(name(*tag), Val::Map(BTreeMap::from([(key.clone(), val(value))])));
+            }
+            Op::MapAdd { tag, key, delta, .. } => {
+                new.insert(name(*tag), Val::Map(BTreeMap::from([(key.clone(), Val::Int(*delta))])));
+            }
+            Op::MapSetAdd { tag, key, elem, .. } | Op::MapSetRemove { tag, key, elem, .. } => {
+                new.insert(name(*tag), Val::Map(BTreeMap::from([(key.clone(), val(elem))])));
             }
             Op::Del { tag, key, .. } => {
                 new.insert(name(*tag), Val::Map(BTreeMap::from([(key.clone(), Val::Null)])));

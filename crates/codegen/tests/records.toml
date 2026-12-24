@@ -20,6 +20,8 @@ extra = { tag = 12, type = "any" }
 grid = { tag = 13, type = "list<list<i64>>" }
 read_up_to = { tag = 14, type = "map<i64>", merge = "map<max>" }
 best_streak = { tag = 15, type = "i64", merge = "max", resettable = true }
+tallies = { tag = 16, type = "map<i64>", merge = "map<counter>" }
+reactions = { tag = 17, type = "map<set<uuid>>", merge = "map<set>" }
 
 [collections.user_profile]
 id = 2

@@ -70,9 +70,17 @@ pub enum Op {
     /// writes at the generation its writer showed, a reset at one more. (After `Unknown` so the device store's
     /// encoding of earlier ops doesn't move.)
     Reset { coll: CollectionId, rec: RecordId, tag: FieldTag, generation: u64, value: Value },
+    /// Adds to one key of a `map<counter>` field (design §4.2): each key is a `counter`. (After `Reset` so the
+    /// device store's encoding of earlier ops doesn't move.)
+    MapAdd { coll: CollectionId, rec: RecordId, tag: FieldTag, key: String, delta: i64 },
+    /// Adds an element to one key of a `map<set>` field: each key is an observed-remove `set`.
+    MapSetAdd { coll: CollectionId, rec: RecordId, tag: FieldTag, key: String, elem: Value },
+    /// Removes an element from one key of a `map<set>` field: only the adds its writer had seen.
+    MapSetRemove { coll: CollectionId, rec: RecordId, tag: FieldTag, key: String, elem: Value, observed: Vec<ChangeId> },
     /// Points a duplicate record (`rec`) at the record that stands for it (`to`) in the same space and collection
     /// (design §4.3). `to` must be the smaller id: a redirect to a larger one is refused (server) and skipped
-    /// (devices). Readers resolve the loser to its target; its fields stay as they were and aren't merged.
+    /// (devices). Readers resolve the loser to its target; its fields stay as they were and aren't merged. (After
+    /// `MapSetRemove` so the device store's encoding of earlier ops doesn't move.)
     Redirect { coll: CollectionId, rec: RecordId, to: RecordId },
 }
 
@@ -127,6 +135,9 @@ impl Op {
             | Self::KvDel { coll, .. }
             | Self::DeleteSeries { coll, .. }
             | Self::Reset { coll, .. }
+            | Self::MapAdd { coll, .. }
+            | Self::MapSetAdd { coll, .. }
+            | Self::MapSetRemove { coll, .. }
             | Self::Redirect { coll, .. } => *coll,
             Self::Unknown { .. } => CollectionId(0),
         }
@@ -148,7 +159,10 @@ impl Op {
             | Self::Put { tag, .. }
             | Self::Del { tag, .. }
             | Self::Text { tag, .. }
-            | Self::Reset { tag, .. } => Some(*tag),
+            | Self::Reset { tag, .. }
+            | Self::MapAdd { tag, .. }
+            | Self::MapSetAdd { tag, .. }
+            | Self::MapSetRemove { tag, .. } => Some(*tag),
             _ => None,
         }
     }
@@ -178,6 +192,9 @@ impl Op {
             | Self::Restore { rec, .. }
             | Self::Move { rec, .. }
             | Self::Reset { rec, .. }
+            | Self::MapAdd { rec, .. }
+            | Self::MapSetAdd { rec, .. }
+            | Self::MapSetRemove { rec, .. }
             | Self::Redirect { rec, .. } => Some(*rec),
             Self::KvPut { .. } | Self::KvDel { .. } | Self::DeleteSeries { .. } | Self::Unknown { .. } => None,
         }
@@ -218,20 +235,32 @@ impl ChangeSet {
         kv_key(&self.ops)
     }
 
-    /// Sums `Add` ops to the same field, keeping the first one's position, so a change holds one `Add` per field.
+    /// Sums `Add` ops to the same field (and `MapAdd` ops to the same key of one), keeping the first one's position,
+    /// so a change holds one `Add` per field and one `MapAdd` per key.
     pub fn squash_adds(&mut self) {
         let mut out: Vec<Op> = Vec::with_capacity(self.ops.len());
         for op in self.ops.drain(..) {
-            if let Op::Add { coll, rec, tag, delta } = op {
-                if let Some(Op::Add { delta: d, .. }) = out.iter_mut().find(
-                    |o| matches!(o, Op::Add { coll: c, rec: r, tag: t, .. } if *c == coll && *r == rec && *t == tag),
-                ) {
-                    *d = d.saturating_add(delta);
-                    continue;
+            match op {
+                Op::Add { coll, rec, tag, delta } => {
+                    if let Some(Op::Add { delta: d, .. }) = out.iter_mut().find(
+                        |o| matches!(o, Op::Add { coll: c, rec: r, tag: t, .. } if *c == coll && *r == rec && *t == tag),
+                    ) {
+                        *d = d.saturating_add(delta);
+                        continue;
+                    }
+                    out.push(Op::Add { coll, rec, tag, delta });
                 }
-                out.push(Op::Add { coll, rec, tag, delta });
-            } else {
-                out.push(op);
+                Op::MapAdd { coll, rec, tag, key, delta } => {
+                    if let Some(Op::MapAdd { delta: d, .. }) = out.iter_mut().find(|o| {
+                        matches!(o, Op::MapAdd { coll: c, rec: r, tag: t, key: k, .. }
+                            if *c == coll && *r == rec && *t == tag && *k == key)
+                    }) {
+                        *d = d.saturating_add(delta);
+                        continue;
+                    }
+                    out.push(Op::MapAdd { coll, rec, tag, key, delta });
+                }
+                op => out.push(op),
             }
         }
         self.ops = out;

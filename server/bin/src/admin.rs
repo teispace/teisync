@@ -286,8 +286,9 @@ pub(crate) struct ChangesIn {
 #[derive(Debug, utoipa::ToSchema)]
 #[allow(dead_code)] // a description: `ops_from_json` reads it
 struct ServerOp {
-    /// `create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `delete`, `restore` or
-    /// `redirect` (marks the record a duplicate of `to`, a smaller id in the same collection: reads answer with `to`).
+    /// `create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `map_add` (a key of a
+    /// `map<counter>`), `map_set_add` (an element to a key of a `map<set>`), `delete`, `restore` or `redirect` (marks
+    /// the record a duplicate of `to`, a smaller id in the same collection: reads answer with `to`).
     op: String,
     /// The collection's name.
     collection: String,
@@ -296,11 +297,13 @@ struct ServerOp {
     /// With `create`: the record's first fields, by name.
     #[schema(value_type = Option<Object>)]
     fields: Option<serde_json::Value>,
-    /// With `set`, `add`, `set_add` and `reset`: the field's name.
+    /// With `set`, `add`, `set_add`, `reset`, `map_add` and `map_set_add`: the field's name.
     field: Option<String>,
-    /// With `set` and `reset`: the new value; with `set_add`: the element to add.
+    /// With `map_add` and `map_set_add`: the map's key.
+    key: Option<String>,
+    /// With `set` and `reset`: the new value; with `set_add` and `map_set_add`: the element to add.
     value: Option<serde_json::Value>,
-    /// With `add`: how much to add to the counter.
+    /// With `add` and `map_add`: how much to add to the counter (or the key's).
     delta: Option<i64>,
     /// With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a
     /// resettable field writes at the field's generation.

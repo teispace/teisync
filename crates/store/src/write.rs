@@ -436,6 +436,52 @@ impl<'a> Writer<'a> {
         self.push(Op::SetRemove { coll: cid, rec, tag, elem, observed })
     }
 
+    /// Adds to one key of a `map<counter>` field (design §4.2): each key is a counter.
+    pub fn map_add(&mut self, coll: &str, rec: RecordId, field: &str, key: &str, delta: i64) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
+        let tag = Self::tag_of(c, field, "map_add", &[MergeKind::MapCounter])?;
+        self.push(Op::MapAdd { coll: cid, rec, tag, key: key.into(), delta })
+    }
+
+    /// Adds an element to one key of a `map<set>` field (design §4.2): each key is a set.
+    pub fn map_set_add(
+        &mut self,
+        coll: &str,
+        rec: RecordId,
+        field: &str,
+        key: &str,
+        elem: impl Into<Value>,
+    ) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
+        let tag = Self::tag_of(c, field, "map_set_add", &[MergeKind::MapSet])?;
+        self.push(Op::MapSetAdd { coll: cid, rec, tag, key: key.into(), elem: elem.into() })
+    }
+
+    /// Removes an element from one key of a `map<set>` field (the adds this device has seen).
+    pub fn map_set_remove(
+        &mut self,
+        coll: &str,
+        rec: RecordId,
+        field: &str,
+        key: &str,
+        elem: impl Into<Value>,
+    ) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
+        let tag = Self::tag_of(c, field, "map_set_remove", &[MergeKind::MapSet])?;
+        let elem = elem.into();
+        let observed = match load_visible(self.conn, self.schema, self.space, cid, rec)?
+            .and_then(|r| r.fields.get(&tag).cloned())
+        {
+            Some(FieldState::MapSet(m)) => m
+                .get(key)
+                .and_then(|elems| elems.get(&elem.canonical()))
+                .map(|e| e.adds.iter().copied().collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.push(Op::MapSetRemove { coll: cid, rec, tag, key: key.into(), elem, observed })
+    }
+
     /// Puts a key in a `map` field.
     pub fn put(
         &mut self,

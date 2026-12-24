@@ -40,6 +40,12 @@ pub enum MergeKind {
     /// order devices apply changes in. A write still pending ranks after every sequenced one, so it is tentative
     /// until the server orders it. A null claims nothing.
     FirstWins,
+    /// A map whose keys are each a `counter` (`map<counter>`: votes per option, a tally per member): each change's
+    /// delta to a key counts once. Keys are added to, never deleted.
+    MapCounter,
+    /// A map whose keys are each an observed-remove `set` (`map<set>`: reactions, the accounts per emoji). Keys are
+    /// never deleted; a key whose set is empty doesn't show.
+    MapSet,
 }
 
 /// A field's merged state: enough to merge any later write without the history.
@@ -97,6 +103,11 @@ pub enum FieldState {
         /// The change that claimed it.
         change: ChangeId,
     },
+    /// `map<counter>`: each key's counter. Each keeps its own [`COUNTER_RECENT`] latest deltas, so the state grows
+    /// with the keys. (After `Claim` so the device store's encoding of earlier states doesn't move.)
+    MapCounter(BTreeMap<String, Tally>),
+    /// `map<set>`: each key's set, its elements keyed by their canonical encoding as in [`FieldState::Set`].
+    MapSet(BTreeMap<String, BTreeMap<Vec<u8>, SetElement>>),
 }
 
 /// How many of a counter's latest changes keep their own delta. Older ones fold into the total, so a counter's
@@ -243,6 +254,16 @@ impl FieldState {
             Self::Counter(t) => Value::I64(t.value()),
             Self::Set(m) => Value::List(m.values().filter(|e| e.present()).map(|e| e.value.clone()).collect()),
             Self::Map(m) => Value::Map(m.iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect()),
+            Self::MapCounter(m) => Value::Map(m.iter().map(|(k, t)| (k.clone(), Value::I64(t.value()))).collect()),
+            Self::MapSet(m) => Value::Map(
+                m.iter()
+                    .filter_map(|(k, elems)| {
+                        let live: Vec<Value> =
+                            elems.values().filter(|e| e.present()).map(|e| e.value.clone()).collect();
+                        (!live.is_empty()).then(|| (k.clone(), Value::List(live)))
+                    })
+                    .collect(),
+            ),
             Self::Unknown(_) => Value::Null,
         }
     }

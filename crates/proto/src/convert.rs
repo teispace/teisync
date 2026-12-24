@@ -175,6 +175,20 @@ impl TryFrom<Op> for OpMsg {
             Op::Reset { coll, rec, tag, generation, value } => {
                 P::Reset(op_msg::Reset { coll: coll.0, rec: r(rec), tag: tag.0, generation, value: Some(value.into()) })
             }
+            Op::MapAdd { coll, rec, tag, key, delta } => {
+                P::MapAdd(op_msg::MapAdd { coll: coll.0, rec: r(rec), tag: tag.0, key, delta })
+            }
+            Op::MapSetAdd { coll, rec, tag, key, elem } => {
+                P::MapSetAdd(op_msg::MapSetAdd { coll: coll.0, rec: r(rec), tag: tag.0, key, elem: Some(elem.into()) })
+            }
+            Op::MapSetRemove { coll, rec, tag, key, elem, observed } => P::MapSetRemove(op_msg::MapSetRemove {
+                coll: coll.0,
+                rec: r(rec),
+                tag: tag.0,
+                key,
+                elem: Some(elem.into()),
+                observed: observed.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            }),
             Op::Redirect { coll, rec, to } => P::Redirect(op_msg::Redirect { coll: coll.0, rec: r(rec), to: r(to) }),
             // Passed on as it came; bytes that don't read back as an unknown op would change what it is.
             Op::Unknown { bytes } => {
@@ -194,6 +208,7 @@ impl TryFrom<Op> for OpMsg {
 impl TryFrom<OpMsg> for Op {
     type Error = ProtoError;
 
+    #[allow(clippy::too_many_lines)] // one arm per op
     fn try_from(m: OpMsg) -> Result<Self, ProtoError> {
         use op_msg::Op as P;
         let c = CollectionId;
@@ -290,6 +305,7 @@ impl TryFrom<OpMsg> for Op {
                 generation: o.generation,
                 value: value("Reset.value", o.value)?,
             },
+            op @ (P::MapAdd(_) | P::MapSetAdd(_) | P::MapSetRemove(_)) => keyed(op)?,
             P::Redirect(o) => Self::Redirect {
                 coll: c(o.coll),
                 rec: record_id("Redirect.rec", &o.rec)?,
@@ -297,6 +313,37 @@ impl TryFrom<OpMsg> for Op {
             },
         })
     }
+}
+
+/// An op on one key of a `map<counter>` or `map<set>` field.
+fn keyed(op: op_msg::Op) -> Result<Op, ProtoError> {
+    use op_msg::Op as P;
+    let (c, t) = (CollectionId, FieldTag);
+    Ok(match op {
+        P::MapAdd(o) => Op::MapAdd {
+            coll: c(o.coll),
+            rec: record_id("MapAdd.rec", &o.rec)?,
+            tag: t(o.tag),
+            key: o.key,
+            delta: o.delta,
+        },
+        P::MapSetAdd(o) => Op::MapSetAdd {
+            coll: c(o.coll),
+            rec: record_id("MapSetAdd.rec", &o.rec)?,
+            tag: t(o.tag),
+            key: o.key,
+            elem: value("MapSetAdd.elem", o.elem)?,
+        },
+        P::MapSetRemove(o) => Op::MapSetRemove {
+            coll: c(o.coll),
+            rec: record_id("MapSetRemove.rec", &o.rec)?,
+            tag: t(o.tag),
+            key: o.key,
+            elem: value("MapSetRemove.elem", o.elem)?,
+            observed: o.observed.iter().map(|b| change_id("MapSetRemove.observed", b)).collect::<Result<_, _>>()?,
+        },
+        _ => return Err(ProtoError::Bad("not a map key op")),
+    })
 }
 
 // ---- series index (the sealed header's ext slot) ----
@@ -424,24 +471,14 @@ impl From<FieldState> for FieldStateMsg {
                     .collect(),
                 resolved: Some(resolved.into()),
             }),
-            FieldState::Counter(t) => State::Counter(fs::Counter {
-                total: t.total,
-                deltas: t
-                    .recent
-                    .into_iter()
-                    .map(|(c, delta)| fs::Delta { change_id: c.as_bytes().to_vec(), delta })
-                    .collect(),
+            FieldState::Counter(t) => State::Counter(counter_msg(t)),
+            FieldState::Set(elements) => State::Set(set_msg(elements)),
+            FieldState::MapCounter(keys) => State::MapCounter(fs::MapCounter {
+                entries: keys.into_iter().map(|(k, t)| (k, counter_msg(t))).collect(),
             }),
-            FieldState::Set(elements) => State::Set(fs::Set {
-                elements: elements
-                    .into_values()
-                    .map(|e| fs::Element {
-                        value: Some(e.value.into()),
-                        adds: e.adds.iter().map(|c| c.as_bytes().to_vec()).collect(),
-                        removed: e.removed.iter().map(|c| c.as_bytes().to_vec()).collect(),
-                    })
-                    .collect(),
-            }),
+            FieldState::MapSet(keys) => {
+                State::MapSet(fs::MapSet { entries: keys.into_iter().map(|(k, e)| (k, set_msg(e))).collect() })
+            }
             FieldState::Unknown(bytes) => return Self { state: None, unknown: bytes },
             FieldState::Ranked { value, stamp, generation } => {
                 State::Ranked(fs::Ranked { value: Some(value.into()), stamp: Some(stamp.into()), generation })
@@ -461,6 +498,52 @@ impl From<FieldState> for FieldStateMsg {
         };
         Self { state: Some(state), unknown: Vec::new() }
     }
+}
+
+/// A counter's state (`counter`, and each key of a `map<counter>`).
+fn counter_msg(t: Tally) -> fs::Counter {
+    fs::Counter {
+        total: t.total,
+        deltas: t.recent.into_iter().map(|(c, delta)| fs::Delta { change_id: c.as_bytes().to_vec(), delta }).collect(),
+    }
+}
+
+/// A set's elements (`set`, and each key of a `map<set>`).
+fn set_msg(elements: BTreeMap<Vec<u8>, SetElement>) -> fs::Set {
+    fs::Set {
+        elements: elements
+            .into_values()
+            .map(|e| fs::Element {
+                value: Some(e.value.into()),
+                adds: e.adds.iter().map(|c| c.as_bytes().to_vec()).collect(),
+                removed: e.removed.iter().map(|c| c.as_bytes().to_vec()).collect(),
+            })
+            .collect(),
+    }
+}
+
+/// A counter read back through `add`, so a peer's oversized list folds the same way ours would.
+fn tally(c: fs::Counter) -> Result<Tally, ProtoError> {
+    let mut t = Tally { total: c.total, recent: BTreeMap::new() };
+    for d in c.deltas {
+        t.add(change_id("Delta.change_id", &d.change_id)?, d.delta);
+    }
+    Ok(t)
+}
+
+/// A set's elements read back, keyed by their canonical encoding.
+fn set_elements(s: fs::Set) -> Result<BTreeMap<Vec<u8>, SetElement>, ProtoError> {
+    let mut out = BTreeMap::new();
+    for e in s.elements {
+        let v = value("Element.value", e.value)?;
+        let adds = e.adds.iter().map(|b| change_id("Element.adds", b)).collect::<Result<BTreeSet<_>, _>>()?;
+        let removed = e.removed.iter().map(|b| change_id("Element.removed", b)).collect::<Result<BTreeSet<_>, _>>()?;
+        let mut el = SetElement::new(&v);
+        el.adds = adds;
+        el.removed = removed;
+        out.insert(v.canonical(), el);
+    }
+    Ok(out)
 }
 
 impl TryFrom<FieldStateMsg> for FieldState {
@@ -489,32 +572,14 @@ impl TryFrom<FieldStateMsg> for FieldState {
                 // Absent from older writers: nothing resolved yet.
                 resolved: r.resolved.map(Stamp::try_from).transpose()?.unwrap_or_default(),
             },
-            State::Counter(c) => {
-                // Through `add`, so a peer's oversized list folds the same way ours would.
-                let mut t = Tally { total: c.total, recent: BTreeMap::new() };
-                for d in c.deltas {
-                    t.add(change_id("Delta.change_id", &d.change_id)?, d.delta);
-                }
-                Self::Counter(t)
-            }
-            State::Set(s) => {
-                let mut out = BTreeMap::new();
-                for e in s.elements {
-                    let v = value("Element.value", e.value)?;
-                    let adds =
-                        e.adds.iter().map(|b| change_id("Element.adds", b)).collect::<Result<BTreeSet<_>, _>>()?;
-                    let removed = e
-                        .removed
-                        .iter()
-                        .map(|b| change_id("Element.removed", b))
-                        .collect::<Result<BTreeSet<_>, _>>()?;
-                    let mut el = SetElement::new(&v);
-                    el.adds = adds;
-                    el.removed = removed;
-                    out.insert(v.canonical(), el);
-                }
-                Self::Set(out)
-            }
+            State::Counter(c) => Self::Counter(tally(c)?),
+            State::Set(s) => Self::Set(set_elements(s)?),
+            State::MapCounter(m) => Self::MapCounter(
+                m.entries.into_iter().map(|(k, c)| Ok((k, tally(c)?))).collect::<Result<_, ProtoError>>()?,
+            ),
+            State::MapSet(m) => Self::MapSet(
+                m.entries.into_iter().map(|(k, s)| Ok((k, set_elements(s)?))).collect::<Result<_, ProtoError>>()?,
+            ),
             State::Map(m) => Self::Map(
                 m.entries
                     .into_iter()

@@ -14983,7 +14983,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `delete`, `restore` or\n`redirect` (marks the record a duplicate of `to`, a smaller id in the same collection: reads answer with `to`)."
+            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `map_add` (a key of a\n`map<counter>`), `map_set_add` (an element to a key of a `map<set>`), `delete`, `restore` or `redirect` (marks\nthe record a duplicate of `to`, a smaller id in the same collection: reads answer with `to`)."
           },
           "collection": {
             "type": "string",
@@ -15005,10 +15005,17 @@
               "string",
               "null"
             ],
-            "description": "With `set`, `add`, `set_add` and `reset`: the field's name."
+            "description": "With `set`, `add`, `set_add`, `reset`, `map_add` and `map_set_add`: the field's name."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `map_add` and `map_set_add`: the map's key."
           },
           "value": {
-            "description": "With `set` and `reset`: the new value; with `set_add`: the element to add."
+            "description": "With `set` and `reset`: the new value; with `set_add` and `map_set_add`: the element to add."
           },
           "delta": {
             "type": [
@@ -15016,7 +15023,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "With `add`: how much to add to the counter."
+            "description": "With `add` and `map_add`: how much to add to the counter (or the key's)."
           },
           "generation": {
             "type": [
