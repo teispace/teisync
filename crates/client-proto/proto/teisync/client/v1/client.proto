@@ -546,6 +546,13 @@ message WriteOp {
     // Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
     // it, larger or not. A set of such a field writes at the generation this device shows.
     Set reset = 15;
+    // (16 is taken by another op: redirect.)
+    // Adds to one key of a map<counter> field: each key is a counter.
+    MapAdd map_add = 17;
+    // Adds an element to one key of a map<set> field: each key is a set.
+    MapSetElem map_set_add = 18;
+    // Removes an element from one key of a map<set> field (the adds this device has seen).
+    MapSetElem map_set_remove = 19;
   }
 
   // Creates a record.
@@ -631,6 +638,34 @@ message WriteOp {
     string field = 3;
     // The key.
     string key = 4;
+  }
+
+  // Adds to one key of a map<counter> field.
+  message MapAdd {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+    // The field.
+    string field = 3;
+    // The key.
+    string key = 4;
+    // The amount (may be negative).
+    sint64 delta = 5;
+  }
+
+  // An element of one key of a map<set> field.
+  message MapSetElem {
+    // The collection.
+    string collection = 1;
+    // The record (16 bytes).
+    bytes id = 2;
+    // The field.
+    string field = 3;
+    // The key.
+    string key = 4;
+    // The element.
+    teisync.sync.v1.ValueMsg elem = 5;
   }
 
   // A record.

@@ -275,6 +275,7 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
                     ops.push(Op::SetAdd { coll, rec, tag, elem: e.value.clone() });
                 }
             }
+            FieldState::MapCounter(_) | FieldState::MapSet(_) => keyed_ops(coll, rec, tag, state, have, &mut ops),
             FieldState::Map(keys) => {
                 // `map<max>` and `map<min>` keep each key's extreme, whatever its stamp: a put of every key whose
                 // value differs lets the merge decide.
@@ -295,6 +296,41 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
         }
     }
     ops
+}
+
+/// The ops that bring a `map<counter>` or `map<set>` of theirs (`have`) up to date with ours, key by key: a counter
+/// key they don't have yet goes over with its value; a set key's elements they don't hold, each.
+fn keyed_ops(
+    coll: teisync_foundation::CollectionId,
+    rec: RecordId,
+    tag: FieldTag,
+    state: &FieldState,
+    have: Option<&FieldState>,
+    ops: &mut Vec<Op>,
+) {
+    match state {
+        FieldState::MapCounter(keys) => {
+            for (key, t) in keys {
+                if !matches!(have, Some(FieldState::MapCounter(h)) if h.contains_key(key)) {
+                    ops.push(Op::MapAdd { coll, rec, tag, key: key.clone(), delta: t.value() });
+                }
+            }
+        }
+        FieldState::MapSet(keys) => {
+            let present = |key: &str, v: &Value| match have {
+                Some(FieldState::MapSet(t)) => {
+                    t.get(key).is_some_and(|elems| elems.values().any(|e| e.present() && e.value == *v))
+                }
+                _ => false,
+            };
+            for (key, elems) in keys {
+                for e in elems.values().filter(|e| e.present() && !present(key, &e.value)) {
+                    ops.push(Op::MapSetAdd { coll, rec, tag, key: key.clone(), elem: e.value.clone() });
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What makes two records look like the same thing: the values of their synced fields. `None` for a record with

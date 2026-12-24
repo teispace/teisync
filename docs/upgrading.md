@@ -142,6 +142,7 @@ New, for an app to take up when it wants:
 | Query pages (#379) | `Client::subscribe_page`, `Window::next_cursor` | `SubscribeRequest.limit`, `cursor` | `subscribePage` |
 
 New in the schema: merge groups (#367), `map<max>` and `map<min>` (#370), strict refs (#374), resettable `max` and
-`min` (`resettable = true`, #158), `first_wins` (#158). A schema that uses them needs app builds on the new SDK;
-`teisync schema check` in the app's CI says so. Lost `first_wins` claims: `lost_claims` and `dismiss_lost_claims`
-(C ABI 430, 431; Swift and Kotlin `lostClaims`, `dismissLostClaims`).
+`min` (`resettable = true`, #158), `first_wins` (#158), `map<counter>` and `map<set>` (#158; C ABI `WriteOp`
+`map_add`, `map_set_add`, `map_set_remove`; Swift and Kotlin `mapAdd`, `mapSetAdd`, `mapSetRemove`). A schema that
+uses them needs app builds on the new SDK; `teisync schema check` in the app's CI says so. Lost `first_wins` claims:
+`lost_claims` and `dismiss_lost_claims` (C ABI 430, 431; Swift and Kotlin `lostClaims`, `dismissLostClaims`).

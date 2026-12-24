@@ -29,13 +29,15 @@ const PRUNED: &str = "applied_pruned_ms";
 /// How often `_ts_applied` is pruned.
 const PRUNE_EVERY_MS: u64 = 3_600_000;
 
-/// Whether a change with `ops` may apply again harmlessly: it writes no counter. An op on a collection or field
-/// this schema doesn't know counts as one, to be safe.
+/// Whether a change with `ops` may apply again harmlessly: it writes no counter (nor a `map<counter>`). An op on a
+/// collection or field this schema doesn't know counts as one, to be safe.
 pub(crate) fn again<'a>(schema: &Schema, ops: impl IntoIterator<Item = &'a Op>) -> bool {
     ops.into_iter().all(|op| {
-        let counter = |c: &teisync_schema::Collection, tag| c.merge_kind(tag).is_none_or(|k| k == MergeKind::Counter);
+        let counter = |c: &teisync_schema::Collection, tag| {
+            c.merge_kind(tag).is_none_or(|k| matches!(k, MergeKind::Counter | MergeKind::MapCounter))
+        };
         match (op, schema.by_id(op.collection())) {
-            (Op::Add { .. }, _) => false,
+            (Op::Add { .. } | Op::MapAdd { .. }, _) => false,
             (Op::Create { fields, .. }, Some(c)) => !fields.iter().any(|(t, _)| counter(c, *t)),
             (Op::Set { tag, .. } | Op::Resolve { tag, .. }, Some(c)) => !counter(c, *tag),
             (_, None) => op.record().is_none(),

@@ -51,6 +51,10 @@ public data class Todo(
     public val readUpTo: Map<String, Long>?,
     /** `best_streak`: i64, merged max, resettable. */
     public val bestStreak: Long?,
+    /** `tallies`: map<i64>, merged map<counter>. */
+    public val tallies: Map<String, Long>?,
+    /** `reactions`: map<set<uuid>>, merged map<set>. */
+    public val reactions: Map<String, List<ByteString>>?,
 ) {
     /** `estimate`, the old name of `estimate_hours`. */
     @Deprecated("Renamed to estimateHours", ReplaceWith("estimateHours"))
@@ -82,6 +86,8 @@ public data class Todo(
                 grid = TeisyncRecordValue.field(row, "grid", { v0 -> TeisyncRecordValue.list(v0, { v1 -> TeisyncRecordValue.list(v1, TeisyncRecordValue::int) }) }),
                 readUpTo = TeisyncRecordValue.field(row, "read_up_to", { v0 -> TeisyncRecordValue.map(v0, TeisyncRecordValue::int) }),
                 bestStreak = TeisyncRecordValue.field(row, "best_streak", TeisyncRecordValue::int),
+                tallies = TeisyncRecordValue.field(row, "tallies", { v0 -> TeisyncRecordValue.map(v0, TeisyncRecordValue::int) }),
+                reactions = TeisyncRecordValue.field(row, "reactions", { v0 -> TeisyncRecordValue.map(v0, { v1 -> TeisyncRecordValue.list(v1, TeisyncRecordValue::uuid) }) }),
             )
 
         /**
@@ -105,6 +111,8 @@ public data class Todo(
             grid: List<List<Long>>? = null,
             readUpTo: Map<String, Long>? = null,
             bestStreak: Long? = null,
+            tallies: Map<String, Long>? = null,
+            reactions: Map<String, List<ByteString>>? = null,
         ): TeisyncWriteOp {
             val _fields = LinkedHashMap<String, TeisyncValue>()
             if (title != null) _fields["title"] = TeisyncValues.text(title)
@@ -122,6 +130,8 @@ public data class Todo(
             if (grid != null) _fields["grid"] = TeisyncValues.list(grid.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) })
             if (readUpTo != null) _fields["read_up_to"] = TeisyncValues.map(readUpTo.mapValues { (_, e0) -> TeisyncValues.int(e0) })
             if (bestStreak != null) _fields["best_streak"] = TeisyncValues.int(bestStreak)
+            if (tallies != null) _fields["tallies"] = TeisyncValues.map(tallies.mapValues { (_, e0) -> TeisyncValues.int(e0) })
+            if (reactions != null) _fields["reactions"] = TeisyncValues.map(reactions.mapValues { (_, e0) -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.uuid(e1) }) })
             return TeisyncOps.create(COLLECTION, _fields, id)
         }
 
@@ -206,6 +216,18 @@ public data class Todo(
         /** Resets `best_streak` to [value]: it beats every value written before it, larger or not. */
         public fun resetBestStreak(id: ByteString, value: Long?): TeisyncWriteOp =
             TeisyncOps.reset(COLLECTION, id, "best_streak", if (value == null) TeisyncValues.NULL else TeisyncValues.int(value))
+
+        /** Adds [delta] (may be negative) to [key] of `tallies`. */
+        public fun addTallies(id: ByteString, key: String, delta: Long): TeisyncWriteOp =
+            TeisyncOps.mapAdd(COLLECTION, id, "tallies", key, delta)
+
+        /** Adds an element to [key] of `reactions`. */
+        public fun addReactions(id: ByteString, key: String, element: ByteString): TeisyncWriteOp =
+            TeisyncOps.mapSetAdd(COLLECTION, id, "reactions", key, TeisyncValues.uuid(element))
+
+        /** Removes an element from [key] of `reactions`. */
+        public fun removeReactions(id: ByteString, key: String, element: ByteString): TeisyncWriteOp =
+            TeisyncOps.mapSetRemove(COLLECTION, id, "reactions", key, TeisyncValues.uuid(element))
 
         /** Moves a record to Trash. */
         public fun delete(id: ByteString): TeisyncWriteOp = TeisyncOps.delete(COLLECTION, id)

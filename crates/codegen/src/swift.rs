@@ -176,6 +176,29 @@ fn field_ops(f: &Field, upper: &str, attr: &str, out: &mut String) {
                 );
             }
         }
+        Writes::MapCounter => op(
+            format!("Adds `delta` (may be negative) to `key` of `{name}`."),
+            format!("add{upper}({id}, key: String, _ delta: Int64)"),
+            format!("Teisync.WriteOp.mapAdd(Self.collection, id: id, \"{name}\", key: key, delta)"),
+        ),
+        Writes::MapSet => {
+            // Each key's set: the element is the set's.
+            let inner = match &elem {
+                FieldType::Set(t) => (**t).clone(),
+                t => t.clone(),
+            };
+            let (t, e) = (ty(&inner), encode(&inner, "element", 0));
+            op(
+                format!("Adds an element to `key` of `{name}`."),
+                format!("add{upper}({id}, key: String, _ element: {t})"),
+                format!("Teisync.WriteOp.mapSetAdd(Self.collection, id: id, \"{name}\", key: key, {e})"),
+            );
+            op(
+                format!("Removes an element from `key` of `{name}`."),
+                format!("remove{upper}({id}, key: String, _ element: {t})"),
+                format!("Teisync.WriteOp.mapSetRemove(Self.collection, id: id, \"{name}\", key: key, {e})"),
+            );
+        }
     }
 }
 

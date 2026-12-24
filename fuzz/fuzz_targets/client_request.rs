@@ -33,6 +33,7 @@ fn write_op(op: pb::WriteOp) {
         Some(W::Create(c)) => c.fields.into_values().for_each(|v| value(Some(v))),
         Some(W::Set(s) | W::Resolve(s)) => value(s.value),
         Some(W::SetAdd(e) | W::SetRemove(e)) => value(e.elem),
+        Some(W::MapSetAdd(e) | W::MapSetRemove(e)) => value(e.elem),
         Some(W::Put(p)) => value(p.value),
         Some(W::KvPut(k)) => value(k.value),
         Some(W::Append(a)) => a.items.into_iter().for_each(|v| value(Some(v))),
