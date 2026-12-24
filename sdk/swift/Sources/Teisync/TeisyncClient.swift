@@ -524,6 +524,9 @@ public final class TeisyncClient: @unchecked Sendable {
         }
     }
 
+    /// Whether `close()` has run.
+    private var isClosed: Bool { lock.read { handle == nil } }
+
     /// Runs `body` with the live handle; does nothing when the client is closed.
     private func ifOpen(_ body: (OpaquePointer) -> Void) {
         lock.read {
@@ -2416,11 +2419,14 @@ public final class TeisyncClient: @unchecked Sendable {
                         }
                     }
                     continuation.finish()
-                } catch is CancellationError {
-                    // The reader stopped iterating, or the client closed.
-                    continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    // The reader stopped iterating, or the client closed (also when a read was pending or under way
+                    // then, which fails as closed): that ends it, as it ends the changes stream.
+                    if error is CancellationError || self.isClosed {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
                 }
                 watcher.cancel()
             }

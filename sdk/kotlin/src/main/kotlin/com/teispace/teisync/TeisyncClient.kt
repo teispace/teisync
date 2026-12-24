@@ -664,6 +664,9 @@ public class TeisyncClient(
 
     private fun cancel(id: Long) = ifOpen { NativeBridge.cancel(it, id) }
 
+    /** Whether [close] has run. */
+    private val closed: Boolean get() = lock.read { handle == 0L }
+
     /** Runs one unary method and returns the encoded reply. */
     internal suspend fun call(method: Method, request: MessageLite): ByteArray {
         val body = request.toByteArray()
@@ -855,10 +858,18 @@ public class TeisyncClient(
                 throw e
             }
         }
-        var last = read()
+        // A read that fails because the client closed (with a re-read still pending, or mid-read) ends the flow the
+        // way the changes stream does, not with the read's error.
+        suspend fun readOrEnd(): T =
+            try {
+                read()
+            } catch (e: TeisyncException) {
+                if (closed) throw engineCancelled() else throw e
+            }
+        var last = readOrEnd()
         send(last)
         for (signal in dirty) {
-            val now = read()
+            val now = readOrEnd()
             if (now != last) {
                 last = now
                 send(now)
