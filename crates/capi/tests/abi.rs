@@ -455,6 +455,31 @@ fn calls_queued_at_close_end_cancelled_not_internal() {
 }
 
 #[test]
+fn pinned_records_are_listed_until_unpinned() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "keep me");
+    let s = space.as_bytes().to_vec();
+    let pin = pb::PinRequest { space: s.clone(), collection: "note".into(), id: id.clone() };
+    let _: pb::PinReply = e.call(Method::Pin, &pin).unwrap();
+    let pinned = e.call::<pb::PinnedReply>(Method::Pinned, &pb::PinnedRequest { space: s.clone() }).unwrap();
+    assert_eq!(pinned.records, vec![pb::PinnedRecord { collection: "note".into(), id: id.clone() }]);
+    let unpin = pb::UnpinRequest { space: s.clone(), collection: "note".into(), id: id.clone() };
+    let _: pb::UnpinReply = e.call(Method::Unpin, &unpin).unwrap();
+    let pinned = e.call::<pb::PinnedReply>(Method::Pinned, &pb::PinnedRequest { space: s.clone() }).unwrap();
+    assert_eq!(pinned.records, vec![]);
+    let kv = pb::PinRequest { space: s.clone(), collection: "prefs".into(), id: vec![7; 16] };
+    assert_eq!(e.call::<pb::PinReply>(Method::Pin, &kv).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Opening a record this device holds reads it here, without a server; nothing was let go of for its age.
+    let open = pb::GetRequest { space: s.clone(), collection: "note".into(), id: id.clone() };
+    let row = e.call::<pb::GetReply>(Method::OpenRecord, &open).unwrap().row.unwrap();
+    assert_eq!(row.id, id);
+    let evicted = pb::EvictedRequest { space: s, collection: "note".into(), limit: 0 };
+    assert_eq!(e.call::<pb::EvictedReply>(Method::Evicted, &evicted).unwrap().records, vec![]);
+}
+
+#[test]
 fn windows_kv_entries_and_intents_locally() {
     let e = Engine::local();
     let space = SpaceId::new_v7(1);
@@ -1009,6 +1034,11 @@ fn attach_from_and_fetch_to_a_path() {
     let empty = pb::AttachPathRequest { path: String::new(), ..req };
     assert_eq!(e.call::<pb::AttachReply>(Method::AttachPath, &empty).unwrap_err().code(), ErrorCode::Invalid);
 
+    // Offloading a file this device holds the only copy of is refused; so is a value that isn't a file.
+    let offload = pb::OffloadRequest { value: back_value(&e, &space, &file) };
+    assert_eq!(e.call::<pb::OffloadReply>(Method::Offload, &offload).unwrap_err().code(), ErrorCode::Invalid);
+    let text_value = pb::OffloadRequest { value: Some(Value::from("text").into()) };
+    assert_eq!(e.call::<pb::OffloadReply>(Method::Offload, &text_value).unwrap_err().code(), ErrorCode::Invalid);
     // Background transfers: a file this device holds needs no task, it is written at once.
     let planned = dir.join("planned.bin");
     let held = back_value(&e, &space, &file);

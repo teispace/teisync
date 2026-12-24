@@ -134,7 +134,8 @@ impl Store {
         let expired: Vec<(Vec<u8>, u32, Vec<u8>)> = {
             let mut st = tx.prepare_cached(
                 "SELECT l.space, l.coll, l.id FROM _ts_listed l WHERE l.at_ms < ?1 AND NOT EXISTS \
-                 (SELECT 1 FROM _ts_held h WHERE h.space = l.space AND h.coll = l.coll AND h.id = l.id)",
+                 (SELECT 1 FROM _ts_held h WHERE h.space = l.space AND h.coll = l.coll AND h.id = l.id) AND NOT EXISTS \
+                 (SELECT 1 FROM _ts_pin p WHERE p.space = l.space AND p.coll = l.coll AND p.id = l.id)",
             )?;
             st.query_map(params![i64::try_from(cutoff).unwrap_or(i64::MAX)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?

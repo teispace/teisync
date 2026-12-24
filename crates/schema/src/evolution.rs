@@ -360,11 +360,24 @@ impl Checker<'_> {
             return;
         }
         if o.load != n.load {
-            self.push(
+            self.care(
                 Verdict::Compatible,
                 "collection_load_changed",
                 at,
-                format!("load {} -> {}", name_of(o.load), name_of(n.load)),
+                format!("load {} -> {}", load_name(o), load_name(n)),
+                match (o.load.recent(), n.load.recent()) {
+                    (_, Some(_)) => {
+                        "Devices on the new schema keep only the records dated within its window and fetch older ones \
+                         from the server when they are opened; devices on the old schema keep what they kept. Nothing \
+                         changes on the server or the wire."
+                    }
+                    (Some(_), None) => {
+                        "Devices on the new schema fetch the records they let go of for their age back from the \
+                         server; devices on the old schema go on letting old ones go. Nothing changes on the server or \
+                         the wire."
+                    }
+                    (None, None) => "",
+                },
             );
         }
         if o.privacy != n.privacy {
@@ -1253,6 +1266,19 @@ fn merge_name(m: MergeKind) -> String {
 /// A unit variant as the schema writes it (`OnDemand` is `on_demand`).
 fn name_of(v: impl fmt::Debug) -> String {
     snake(&format!("{v:?}"))
+}
+
+/// A collection's `load` as the schema writes it.
+fn load_name(c: &Collection) -> String {
+    match c.load.recent() {
+        Some((ms, by)) => {
+            let by = c.field_by_tag(by).map_or("?", |f| f.name.as_str());
+            let within =
+                if ms % 86_400_000 == 0 { format!("{}d", ms / 86_400_000) } else { format!("{}h", ms / 3_600_000) };
+            format!("{{ instant_within = \"{within}\", by = \"{by}\" }}")
+        }
+        None => name_of(c.load),
+    }
 }
 
 /// An optional value, or `none`.

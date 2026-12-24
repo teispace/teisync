@@ -174,6 +174,10 @@ impl<'a> Writer<'a> {
 
     /// Applies an op to the visible state, without recording it.
     fn apply(&mut self, op: &Op) -> Result<(), StoreError> {
+        // A record this device let go of for its age: the op goes to the outbox, and shows once the record is back.
+        if crate::recent::skip(self.conn, self.schema, self.space, op, teisync_foundation::Seq(0), &mut self.tags)? {
+            return Ok(());
+        }
         // A counter counts each change once, as the sum of what the change gave the field (a create's value, adds):
         // `counted` carries that across this transaction's ops, as every other device applies them. Adds to one
         // field are summed into one when the change set is made. Records whose collection keeps history are noted
