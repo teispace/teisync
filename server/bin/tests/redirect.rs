@@ -146,3 +146,64 @@ async fn offline_duplicates_converge_through_a_redirect() {
     let (status, body) = backend_ops(&addr, space, same).await;
     assert!(status >= 400, "{status} {body}");
 }
+
+/// A redirect hides its record for good, so it needs both the `update` and the `delete` permit (owner decision on
+/// #415): a role that may update but not delete is refused, and its device takes the redirect back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_needs_update_and_delete() {
+    const GUARDED: &str = r#"
+version = 1
+[collections.bike]
+id = 1
+access = { update = [1, 2], delete = [1] }
+fields = { name = { tag = 1, type = "text" } }
+"#;
+    let server = common::start(GUARDED).await;
+    let addr = server.addr.clone();
+    let url = format!("ws://{addr}/v1/sync");
+    let schema = Arc::new(Schema::from_toml(GUARDED).unwrap());
+    let (alice, bob) = (common::subject("redirect-admin"), common::subject("redirect-writer"));
+    let body = serde_json::json!({
+        "tenant": TENANT, "kind": "home", "mode": "readable",
+        "members": [{ "subject": alice, "role": 1 }, { "subject": bob, "role": 2 }],
+    })
+    .to_string();
+    let (status, body) = http(&addr, "POST", "/v1/admin/spaces", ADMIN, &body).await;
+    assert_eq!(status, 201, "{body}");
+    let space: SpaceId = json(&body)["id"].as_str().unwrap().parse().unwrap();
+    let open = |who: &str| Client::open(Config::new(schema.clone()).token(token(who)), WsTransport::new(&url)).unwrap();
+    let (a, b) = (open(&alice), open(&bob));
+    let (small, big, other) = (id(1), id(2), id(3));
+    for (i, n) in [(small, "a"), (big, "b"), (other, "c")] {
+        b.write(space, |w| w.create_with_id("bike", i, [("name", n.into())])).unwrap();
+    }
+    for c in [&a, &b] {
+        c.start();
+        tokio::time::timeout(Duration::from_secs(5), c.status().wait_for(|s| *s == SyncStatus::Live))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(common::eventually(|| a.read(|s| s.get_raw(space, "bike", other)).unwrap().is_some()).await);
+
+    // Bob may update but not delete: the server refuses his redirect, and his device shows the bike again.
+    b.write(space, |w| w.redirect("bike", big, small)).unwrap();
+    let refused = common::eventually(|| {
+        b.read(teisync::Store::couldnt_sync).unwrap().iter().any(|(cs, code, _)| {
+            code == teisync::ErrorKind::Forbidden.code()
+                && cs.ops.iter().any(|op| matches!(op, teisync_merge::Op::Redirect { .. }))
+        })
+    })
+    .await;
+    assert!(refused, "{:?}", b.read(teisync::Store::couldnt_sync).unwrap());
+    assert!(common::eventually(|| b.resolve(space, "bike", big).unwrap() == big).await, "taken back");
+
+    // Alice holds both: her redirect goes through, to every device.
+    a.write(space, |w| w.redirect("bike", other, small)).unwrap();
+    let both = common::eventually(|| {
+        [&a, &b].iter().all(|c| c.resolve(space, "bike", other).unwrap() == small)
+            && b.resolve(space, "bike", big).unwrap() == big
+    })
+    .await;
+    assert!(both, "the admin's redirect reaches every device; the refused one stays undone");
+}

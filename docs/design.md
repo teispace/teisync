@@ -221,8 +221,8 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
   app SQL join through `COALESCE(_redirect, id)`. The server keeps `redirect_to` on materialised records: its read
   API and search leave duplicates out, a fetch by id brings the records a duplicate's redirects lead to, and a strict
   ref to a duplicate counts when the record it resolves to is live. The duplicate's fields aren't merged into the
-  target: it is kept as it was, readable as it is, and a late write to it lands there. Writing one needs `update`
-  on `rec`.
+  target: it is kept as it was, readable as it is, and a late write to it lands there. Writing one needs both the
+  `update` and the `delete` permit on `rec` (it hides the record for good).
 
 ### 4.4 Device-side writes and the outbox **[frozen: durability]**
 
@@ -379,9 +379,9 @@ says which roles `create`, `update` and `delete` its records, and a field group'
 collection's for its fields; the lists narrow the kind's `write_roles`, which stays the gate for writing at all. A
 list that isn't given lets every writing role, an empty one nobody. `Create` and `Append` create (a `Create`'s
 grouped fields need the group's `create` too), except that a `Create` of a record that is already there writes over
-it, so each of its fields needs `update` instead; `Set`, `Resolve`, `Add`, set, map and text ops, `Redirect` and
-`KvPut` update;
-`Delete`, `Restore`, `Move` out and `DeleteSeries` delete. A collection with `edit_restores` takes no `delete` list
+it, so each of its fields needs `update` instead; `Set`, `Resolve`, `Add`, set, map and text ops and `KvPut` update;
+`Delete`, `Restore`, `Move` out and `DeleteSeries` delete; `Redirect` needs both. A collection with `edit_restores`
+takes no `delete` list
 (any edit restores there). A change is refused whole (`forbidden`) unless one role its author holds may make every
 op. `read` in a table is `visibility = "roles:[…]"` on the collection or the group's fields (§6.3.2). File uploads
 take the kind's `write_roles` as changes do.
