@@ -4,6 +4,18 @@ What changes between two commits for whoever runs the server and whoever builds 
 upgrade itself (back up, roll the nodes, roll back) are in [Running in production § Upgrades and
 migrations](operations.md#upgrades-and-migrations).
 
+## After `teiride-r1-2026-12-24`
+
+What changes after the first tag for apps (`03a8153d`). Sections are added as pull requests land; the next tag
+closes the list.
+
+### Linking a new device needs updated trusted devices (#129)
+
+Device links and recovery contacts' answers are now sealed to the new device's ML-KEM key as well as its X25519 key
+(design §7.3), with no fallback to the classic method. A device or recovery contact still on an older build can't
+seal to a new device: it must update before it can approve a link or answer a recovery request. Ship the app
+update before asking users to link new devices; devices already linked keep working.
+
 ## From `c9a1225a` to `f314dee3`
 
 `c9a1225a` (#363, 22 December 2026) is the commit apps pinned before the first tag; `f314dee3` (#373) is the

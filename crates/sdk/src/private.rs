@@ -405,7 +405,8 @@ impl Keys {
             Ok(_) | Err(Error::Server { status: 404, .. }) => {}
             Err(e) => return Err(e),
         }
-        self.rekey(true).await
+        let _one = self.rekeying.lock().await;
+        self.rekey_locked(true, true).await
     }
 
     /// Moves the account to a new root key ("lock everything", design §7.3): makes it, hands it to the devices in
@@ -490,11 +491,13 @@ impl Keys {
     /// whose log names an older one. With `rotate` false, only finishes what is pending.
     pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
         let _one = self.rekeying.lock().await;
-        self.rekey_locked(rotate).await
+        self.rekey_locked(rotate, false).await
     }
 
-    /// [`Keys::rekey`], with `rekeying` held by the caller.
-    async fn rekey_locked(&self, rotate: bool) -> Result<(), Error> {
+    /// [`Keys::rekey`], with `rekeying` held by the caller. With `catch_up` (a revoke the app asked for), a space
+    /// whose log moved on first is rekeyed again on the new head ([`Keys::rekey_space`]); otherwise a conflict is
+    /// tried again by the background task once its keys synced.
+    async fn rekey_locked(&self, rotate: bool, catch_up: bool) -> Result<(), Error> {
         if rotate {
             self.sync_box().await?;
         }
@@ -514,16 +517,63 @@ impl Keys {
             self.publish_or_adopt(&ab).await?;
         }
         let mut first = None;
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
         for space in self.ring.stale_spaces() {
-            let Some(rekey) = self.ring.rekey_events(space)? else { continue };
-            let mut events = self.ring.missing_certs(space, &certs)?;
-            events.extend(rekey);
-            // A conflict (another member changed the log first) is tried again once its keys synced.
-            if let Err(e) = self.post(space, events).await {
+            let posted = if catch_up {
+                self.rekey_space(space, &certs, deadline).await
+            } else {
+                match self.rekey_events(space, &certs)? {
+                    Some(events) => self.post(space, events).await,
+                    None => continue,
+                }
+            };
+            if let Err(e) = posted {
                 first.get_or_insert(e);
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// The events that move `space` to a new epoch, with the device certificates its log lacks: `None` when it
+    /// needs none.
+    fn rekey_events(&self, space: SpaceId, certs: &[DeviceCert]) -> Result<Option<Vec<Vec<u8>>>, Error> {
+        let Some(rekey) = self.ring.rekey_events(space)? else { return Ok(None) };
+        let mut events = self.ring.missing_certs(space, certs)?;
+        events.extend(rekey);
+        Ok(Some(events))
+    }
+
+    /// Rekeys `space`, and when its log moved on first (409: another member's change, or another device of this
+    /// account rekeying for the same removal) waits for this space's log to move here and builds the rekey again on
+    /// the new head. Each try waits for this space's log to move first (events of other spaces don't count), so a
+    /// rekey of many events another device posted is followed event by event without running out of tries; the
+    /// `deadline` shared by every space of one revoke bounds it, so the whole revoke waits at most [`CATCH_UP`].
+    async fn rekey_space(
+        &self,
+        space: SpaceId,
+        certs: &[DeviceCert],
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        loop {
+            self.settled_by(space, deadline).await;
+            // Watched from before the attempt, so events that land while it runs count.
+            let mut moved = self.received.subscribe();
+            let before = self.ring.key_cursor(space);
+            let Some(events) = self.rekey_events(space, certs)? else { return Ok(()) };
+            match self.post(space, events).await {
+                Err(e @ Error::Server { status: 409, .. }) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    while self.ring.key_cursor(space) == before {
+                        if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                            return Err(e);
+                        }
+                    }
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Publishes a box key made here. When another device of the account published one of the same or a later
@@ -577,7 +627,7 @@ impl Keys {
             Some(_) => false,
         };
         if stale {
-            self.rekey_locked(true).await?;
+            self.rekey_locked(true, false).await?;
         }
         Ok(true)
     }
@@ -878,7 +928,11 @@ impl Keys {
     /// built before then would miss them: an add after a remove would wrap the epochs before the remove's
     /// rotation, and the new member couldn't read what is sealed with the new one.
     async fn settled(&self, space: SpaceId) {
-        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        self.settled_by(space, tokio::time::Instant::now() + CATCH_UP).await;
+    }
+
+    /// [`Keys::settled`] until `deadline`.
+    async fn settled_by(&self, space: SpaceId, deadline: tokio::time::Instant) {
         loop {
             let mut moved = self.received.subscribe();
             if !self.ring.holding(space) {

@@ -85,6 +85,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0041_account_feed.sql"),
     include_str!("migrations/0043_restore_marks.sql"),
     include_str!("migrations/0044_mutation_switches.sql"),
+    include_str!("migrations/0047_link_pq_keys.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -2259,8 +2260,8 @@ impl SyncStore for PgStore {
                 return Ok(false);
             }
             tx.execute(
-                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms, pq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                 &[
                     &tb,
                     &ab,
@@ -2269,6 +2270,7 @@ impl SyncStore for PgStore {
                     &&link.commitment[..],
                     &link.created_ms,
                     &link.expires_ms,
+                    &link.pq.as_deref(),
                 ],
             )
             .await
@@ -2390,8 +2392,8 @@ impl SyncStore for PgStore {
             let n = tx
                 .execute(
                     "INSERT INTO contact_asks
-                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms, pq)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
                     &[
                         &tb,
                         &&l.id[..],
@@ -2401,6 +2403,7 @@ impl SyncStore for PgStore {
                         &&l.commitment[..],
                         &l.created_ms,
                         &l.expires_ms,
+                        &l.pq.as_deref(),
                     ],
                 )
                 .await

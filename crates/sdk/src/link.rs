@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use teisync_crypto::keys::{AccountKeys, BoxPublic};
-use teisync_crypto::link::{LinkAnswer, LinkId, LinkSecret, code, commitment, parse_payload};
+use teisync_crypto::link::{LinkAnswer, LinkId, LinkKey, LinkSecret, PAYLOAD_SCHEME, code, commitment, parse_payload};
+use teisync_crypto::pq::PqPublic;
 
 use crate::Error;
 use crate::http::{hex, json, unhex};
@@ -28,6 +29,28 @@ fn link_id(s: &str) -> Result<LinkId, Error> {
 
 fn field32(v: &serde_json::Value, name: &str) -> Option<[u8; 32]> {
     v.get(name)?.as_str().and_then(unhex).and_then(|b| b.try_into().ok())
+}
+
+/// The new device's keys as the server lists a link or an ask: its box key (`public`), and its ML-KEM-768 key
+/// (`pq`, `null` from a device made before #129).
+pub(crate) fn listed_key(v: &serde_json::Value) -> Result<LinkKey, Error> {
+    let public = field32(v, "public").map(BoxPublic).ok_or_else(|| bad("the server sent no public key"))?;
+    let pq = match v.get("pq") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(pq) => Some(
+            pq.as_str()
+                .and_then(unhex)
+                .and_then(|b| PqPublic::from_bytes(&b).ok())
+                .ok_or_else(|| bad("the server sent a malformed ML-KEM key"))?,
+        ),
+    };
+    Ok(LinkKey { public, pq })
+}
+
+/// What a request or an ask sends of the new device's keys: its box key and its ML-KEM-768 key, hex.
+pub(crate) fn key_json(secret: &LinkSecret) -> (String, Option<String>) {
+    let key = secret.key();
+    (hex(&key.public.0), key.pq.map(|pq| hex(pq.as_bytes())))
 }
 
 /// One HTTP endpoint with a token.
@@ -85,9 +108,11 @@ impl std::fmt::Debug for LinkRequest {
 pub(crate) async fn request(url: &str, token: &str) -> Result<LinkRequest, Error> {
     let api = Api { http: crate::http::client()?, url: url.trim_end_matches('/').to_owned(), token: token.to_owned() };
     let secret = LinkSecret::generate().map_err(|e| Error::Keys(teisync_client::KeysError::Crypto(e)))?;
+    let (public, pq) = key_json(&secret);
     let body = json!({
         "id": hex(&secret.id()),
-        "public": hex(&secret.public().0),
+        "public": public,
+        "pq": pq,
         "commitment": hex(&secret.commitment()),
     });
     let out =
@@ -102,8 +127,8 @@ impl LinkRequest {
         hex(&self.secret.id())
     }
 
-    /// What to show as a QR code for the trusted device to scan: it names this device's public key, so the
-    /// trusted device checks it without comparing codes.
+    /// What to show as a QR code for the trusted device to scan: it names this device's public key and the hash of
+    /// its ML-KEM key, so the trusted device checks them without comparing codes.
     pub fn payload(&self) -> String {
         self.secret.payload()
     }
@@ -160,7 +185,7 @@ pub struct PendingLink {
 /// A request this trusted device began answering: the code to compare, and what approving needs.
 pub struct LinkApproval {
     id: LinkId,
-    public: BoxPublic,
+    key: LinkKey,
     n_nonce: [u8; 32],
     t_nonce: [u8; 32],
     code: String,
@@ -208,17 +233,18 @@ impl crate::private::Keys {
     }
 
     pub(crate) async fn link_begin(&self, request: &str) -> Result<LinkApproval, Error> {
-        let (id, scanned) = if request.trim().starts_with(teisync_crypto::link::PAYLOAD_PREFIX) {
-            let (id, public) = parse_payload(request).map_err(|_| Error::NotConfigured("a malformed link payload"))?;
-            (id, Some(public))
+        let (id, scanned) = if request.trim().starts_with(PAYLOAD_SCHEME) {
+            let scanned = parse_payload(request).map_err(|_| Error::NotConfigured("a malformed link payload"))?;
+            (scanned.id, Some(scanned))
         } else {
             (link_id(request.trim())?, None)
         };
         let api = self.api();
         let link = api.get(&id).await?;
-        let public = field32(&link, "public").map(BoxPublic).ok_or_else(|| bad("the server sent no public key"))?;
+        let key = listed_key(&link)?;
         let commit = field32(&link, "commitment").ok_or_else(|| bad("the server sent no commitment"))?;
-        if scanned.is_some_and(|s| s != public) {
+        // A scanned payload names the keys: the listing must carry the same ones (an ML-KEM key it named, too).
+        if scanned.is_some_and(|s| !s.matches(&key)) {
             return Err(Error::Keys(teisync_client::KeysError::Crypto(teisync_crypto::CryptoError::Decrypt)));
         }
         let t_nonce = teisync_crypto::keys::Secret::random()
@@ -228,16 +254,16 @@ impl crate::private::Keys {
         api.put(&id, "challenge", json!({ "nonce": hex(&t_nonce) })).await?;
         let n_nonce = api.wait(&id, |l| field32(l, "reveal")).await?;
         // The server checked the reveal too; this device checks it itself.
-        if commitment(&id, &public, &n_nonce) != commit {
+        if commitment(&id, &key, &n_nonce) != commit {
             return Err(bad("the new device's nonce doesn't match its commitment"));
         }
-        let code = code(&id, &public, &n_nonce, &t_nonce);
-        Ok(LinkApproval { id, public, n_nonce, t_nonce, code })
+        let code = code(&id, &key, &n_nonce, &t_nonce);
+        Ok(LinkApproval { id, key, n_nonce, t_nonce, code })
     }
 
     pub(crate) async fn link_approve(&self, approval: &LinkApproval) -> Result<(), Error> {
         let a = approval;
-        let answer = LinkAnswer::new(self.ring.account(), &a.id, a.public, &a.n_nonce, &a.t_nonce)
+        let answer = LinkAnswer::new(self.ring.account(), &a.id, &a.key, &a.n_nonce, &a.t_nonce)
             .and_then(|x| x.to_bytes())
             .map_err(|e| Error::Keys(teisync_client::KeysError::Crypto(e)))?;
         self.api().put(&a.id, "answer", json!({ "answer": hex(&answer) })).await

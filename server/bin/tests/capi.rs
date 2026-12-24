@@ -627,7 +627,7 @@ fn the_c_abi_links_a_new_device_and_revokes_one() {
         }
     });
     let asked = asked.unwrap();
-    assert!(asked.payload.starts_with("teisync-link:1:") && asked.expires_ms > 0);
+    assert!(asked.payload.starts_with("teisync-link:2:") && asked.expires_ms > 0);
     let listed = c1.ok::<pb::LinkRequestsReply>(Method::LinkRequests, &pb::LinkRequestsRequest {}).links;
     assert_eq!(listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), vec![asked.id.as_str()]);
     let shown = new.begin(Method::LinkCode, &pb::LinkCodeRequest { id: asked.id.clone() });

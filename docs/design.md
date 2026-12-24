@@ -1377,7 +1377,8 @@ without encryption, still signed.
     hybrid wrap can't be turned into a classic one: the signature covers the format, and the combined key needs
     the ML-KEM secret. Limits: the server can serve an older format-1 card of an account, or withhold a `BindPq`
     from a member that wraps, which then wraps classic; once the binding is in the log that wrap is refused, so
-    this costs availability, not secrecy. Device links (§7.4) still seal the ARK with classic HPKE (follow-up).
+    this costs availability, not secrecy. Device links and recovery contacts' answers (§7.4) seal to the new
+    device's ML-KEM key too (#129).
   - **Sizes.** ML-KEM-768 public key 1184 B, ciphertext 1088 B. A wrap of a 32-byte key: 113 B classic, 1203 B
     hybrid. A signed epoch wrap: about 260 B classic, 1350 B hybrid, so 1090 B more per member per epoch; an
     account box grant 1090 B more per device; a card 129 B in format 1, 1323 B in format 2; a device certificate
@@ -1594,17 +1595,30 @@ code.
 **Link from a trusted device** is relayed live rather than stored. Both devices sign in as the account; the server
 relays and checks each step, and never sees a key (`/v1/links`, bearer token).
 
-1. The new device N makes a fresh X25519 box key and a 32-byte nonce, and opens a request: a random 16-byte id, its
-   public key and a commitment `H("teisync/v1/link-commit" ‖ id ‖ pub_N ‖ nonce_N)`. It shows the payload
-   `teisync-link:1:<id>:<pub_N>` as a QR code.
+1. The new device N makes a fresh X25519 box key with its ML-KEM-768 key (from the same seed, as a device's DBK)
+   and a 32-byte nonce, and opens a request: a random 16-byte id, both public keys and a commitment
+   `H("teisync/v2/link-commit" ‖ id ‖ pub_N ‖ H(pq_N) ‖ nonce_N)`. It shows the payload
+   `teisync-link:2:<id>:<pub_N>:<H(pq_N)>` as a QR code.
 2. A trusted device T (one holding the ARK) lists open requests or scans the QR code, and posts a nonce of its own.
+   A scanned payload must name the keys the server lists.
 3. N reveals its nonce. The server checks it against the commitment, and so does T; a wrong one ends the request.
-4. Both show six digits from `H("teisync/v1/link-code" ‖ H(id ‖ pub_N ‖ nonce_N ‖ nonce_T))`, and the user confirms on
-   T that they match.
-5. T posts an answer: the ARK HPKE-sealed to `pub_N`, with the transcript hash as context, and signed by the AIK. The
-   server takes it only when the signature is the account's pinned identity's, for that request's transcript.
+4. Both show six digits from `H("teisync/v1/link-code" ‖ H("teisync/v2/link" ‖ id ‖ pub_N ‖ H(pq_N) ‖ nonce_N ‖
+   nonce_T))`, and the user confirms on T that they match.
+5. T posts an answer (format 2): the ARK in a hybrid wrap (§7.3) to `pub_N` and `pq_N`, purpose `device-link`, with
+   the transcript hash as context, signed by the AIK under `device-link-v2`. The server takes it only when the
+   signature is the account's pinned identity's, for that request's transcript, and the wrap is hybrid.
 6. N opens it and derives the account keys. It checks that the AIK they derive signed the answer, and ends the
-   request.
+   request. N refuses a classic answer.
+
+*Format 1.* A device made before #129 sends no ML-KEM key. Its request runs as before: the commitment
+`H("teisync/v1/link-commit" ‖ id ‖ pub_N ‖ nonce_N)`, the payload `teisync-link:1:<id>:<pub_N>`, the code from
+`H("teisync/v1/link" ‖ id ‖ pub_N ‖ nonce_N ‖ nonce_T)`, and an answer HPKE-sealed to `pub_N` and signed under
+`device-link` (format 1, no prefix). A format-2 answer starts with the 8-byte prefix of §7.3. The server stores the
+ML-KEM key with the request (`pq`, 1184 bytes; `null` in a listing without one) and takes answers up to 2 KiB (a
+hybrid one is about 1.4 KB). A server that drops `pq` from the listing changes the transcript, so the codes don't
+match, and N would refuse the classic answer anyway. A trusted device made before #129 can't link a new one: it
+doesn't know the format-2 commitment, so it reports a mismatch; update it first. Servers upgrade before devices
+send `pq` (an older server refuses the field).
 
 Box keys made after a revocation (§7.3) reach N from another device of the account, once N announces itself.
 
@@ -1625,6 +1639,8 @@ The C ABI, Swift and Kotlin have the same methods.
 - **Denial of service.** A token holder can post a nonce first (write-once) and stall a request, or deny it.
 - **Who sees what.** The server sees public keys, nonces and the sealed answer, never a key. N's secrets stay in
   memory and are gone when the request ends.
+- **A recording.** Someone who records the exchange and later breaks X25519 still needs the ML-KEM-768 secret to
+  open the answer (format 2); a format-1 answer, from a device without an ML-KEM key, gives the ARK to them.
 
 **Trusted contacts** split the ARK among 2 to 8 other accounts, any `t` of whom (2 ≤ `t` ≤ `n`) give it back; fewer
 learn nothing about it. Shamir sharing over GF(2⁸) (the AES field) splits the 32 ARK bytes. Each contact's share is a
@@ -1639,16 +1655,20 @@ Getting the ARK back runs the link exchange once per contact, between the owner'
 client C (`/v1/recovery/asks`, each with its own bearer token):
 
 1. N fetches the set and, while on a call with a contact, opens an ask to that contact's AIK: a random id, a fresh
-   box key and the commitment, as in a link.
+   box key with its ML-KEM key, and the commitment, as in a link.
 2. C lists asks to it, posts its nonce, and gets the ask with the owner's set. Only the contact asked may challenge
    and answer, and only the owner may reveal.
 3. N reveals its nonce. The server and C check it against the commitment.
 4. Both show the six-digit code. The owner reads it out on the call, and the contact approves only when it matches
    the code on their own screen.
 5. C opens its share from the set (with the root box key, or a later box key its ring holds). It posts a
-   `ShareAnswer`: the share HPKE-sealed to `pub_N` with purpose `recovery-share-answer` and context
-   `transcript ‖ owner AIK`, signed by C's AIK over the transcript. The server takes it only when that signature is
-   the contact's pinned identity's.
+   `ShareAnswer`: the share in a hybrid wrap to `pub_N` and `pq_N` with purpose `recovery-share-answer` and context
+   `transcript ‖ owner AIK`, signed by C's AIK over the transcript under `recovery-share-answer-v2` (format 2). The
+   server takes it only when that signature is the contact's pinned identity's and the wrap is hybrid. An ask from
+   a device without an ML-KEM key gets a format-1 answer (HPKE, signed under `recovery-share-answer`), as a link
+   does; N refuses a classic answer. As with a trusted device, a contact whose client predates #129 can't answer
+   a new device's ask (it reports a commitment mismatch): the owner asks the contact to update first, or asks
+   another contact.
 6. N opens each answer, checks it came from the contact it asked, and with `t` shares rebuilds the ARK. It keeps the
    ARK only if the AIK it derives is the set's owner.
 
@@ -3004,6 +3024,11 @@ lines each.
 
 - **Conformance:** YAML scenarios run against a local server through every SDK. This is the parity gate, as in
   teistro-sdk. README examples run as tests.
+  - Built in `crates/conformance`: the scenarios (`scenarios/*.yaml`: a schema, spaces and members, devices signed
+    in as users, and steps that go online and offline, write, undo, and expect what devices read once they
+    converge, Trash, history and lost claims included), a runner, and a local server on SQLite. An SDK takes part
+    through a `Driver` that opens devices; the Rust SDK and the C ABI (`crates/capi/tests/conformance.rs`) run
+    every scenario in CI. Swift and Kotlin drivers are to come (#205).
 - **S0 (with B3):**
   - Write the `client.v1` protos and ABI rules.
   - Build one slice both ways (local RPC and UniFFI 0.33) for Swift and Kotlin, and measure it against the §1

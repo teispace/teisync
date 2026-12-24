@@ -1,0 +1,18 @@
+name: A record written on one device reaches the others, edits and deletes too
+schema: |
+  version = 1
+  [collections.note]
+  id = 1
+  fields = { body = { tag = 1, type = "text" }, pinned = { tag = 2, type = "bool" } }
+spaces:
+  home: { members: [alice] }
+devices: { phone: alice, laptop: alice }
+steps:
+  - online: [phone, laptop]
+  - write: { device: phone, space: home, ops: [{ create: { collection: note, id: n1, fields: { body: hello } } }] }
+  - expect: { devices: [phone, laptop], space: home, collection: note, id: n1, fields: { body: hello } }
+  - write: { device: laptop, space: home, ops: [{ set: { collection: note, id: n1, field: pinned, value: true } }] }
+  - expect: { device: phone, space: home, collection: note, id: n1, fields: { body: hello, pinned: true } }
+  - write: { device: phone, space: home, ops: [{ delete: { collection: note, id: n1 } }] }
+  - expect: { device: laptop, space: home, collection: note, id: n1, deleted: true }
+  - expect: { device: laptop, space: home, collection: note, count: 0 }
