@@ -29,6 +29,7 @@ version = 1
 id = 1
 fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
 fts = ["body"]
+history_days = 90
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -278,6 +279,54 @@ fn write_then_read_locally() {
     };
     let _: pb::WriteReply = e.call(Method::Write, &del).unwrap();
     assert!(e.get(space, &id).unwrap().deleted);
+}
+
+#[test]
+fn history_undo_and_trash_locally() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "hi");
+    let w = |op| pb::WriteOp { op: Some(op) };
+    let write = |op| pb::WriteRequest { space: space.as_bytes().to_vec(), ops: vec![w(op)], mutation: None };
+    let add = write_op::Add { collection: "note".into(), id: id.clone(), field: "likes".into(), delta: 3 };
+    let _: pb::WriteReply = e.call(Method::Write, &write(write_op::Op::Add(add))).unwrap();
+    let del = write(write_op::Op::Delete(write_op::RecordRef { collection: "note".into(), id: id.clone() }));
+    let deleted: pb::WriteReply = e.call(Method::Write, &del).unwrap();
+    assert!(e.get(space, &id).unwrap().deleted);
+
+    // History, Trash and undo (#172): the delete is the newest change, the record is in Trash, and undoing the
+    // delete brings it back as a new change.
+    let history = |e: &Engine| {
+        e.call::<pb::HistoryReply>(
+            Method::History,
+            &pb::HistoryRequest { space: space.as_bytes().to_vec(), collection: "note".into(), id: id.clone() },
+        )
+        .unwrap()
+        .entries
+    };
+    let h = history(&e);
+    assert_eq!(h.len(), 3, "create, the add, the delete");
+    assert_eq!((h[0].change_id.clone(), h[0].deleted), (deleted.change_id.clone(), Some(true)));
+    assert_eq!(h[1].fields[0].field, "likes");
+    assert_eq!((h[1].fields[0].before.clone(), h[1].fields[0].after.clone()), (None, Some(Value::I64(3).into())));
+    assert!(h[2].created && h[2].device.len() == 16 && h[2].hlc > 0);
+    let trash: pb::TrashReply = e.call(Method::Trash, &pb::TrashRequest { space: space.as_bytes().to_vec() }).unwrap();
+    assert_eq!(trash.items.len(), 1);
+    assert_eq!(
+        (trash.items[0].collection.as_str(), trash.items[0].row.as_ref().unwrap().id.clone()),
+        ("note", id.clone())
+    );
+    assert_eq!(trash.items[0].expires_ms, None, "no retention_days");
+    let undone: pb::UndoReply =
+        e.call(Method::Undo, &pb::UndoRequest { change_id: deleted.change_id.clone() }).unwrap();
+    assert!(undone.undone && undone.change_id.len() == 16 && undone.skipped.is_empty());
+    assert_eq!(undone.space, space.as_bytes().to_vec());
+    assert!(!e.get(space, &id).unwrap().deleted);
+    assert_eq!(history(&e)[0].change_id, undone.change_id);
+    let unknown = e.call::<pb::UndoReply>(Method::Undo, &pb::UndoRequest { change_id: vec![7; 16] });
+    assert_eq!(unknown.unwrap_err().code(), ErrorCode::NotFound);
+    let short = e.call::<pb::UndoReply>(Method::Undo, &pb::UndoRequest { change_id: vec![7; 3] });
+    assert_eq!(short.unwrap_err().code(), ErrorCode::Invalid);
 }
 
 #[test]

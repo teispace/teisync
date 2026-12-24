@@ -408,6 +408,16 @@ impl Checker<'_> {
                 format!("retention_days {} -> {}", o.retention_days, n.retention_days),
             );
         }
+        if o.history_days != n.history_days {
+            self.care(
+                Verdict::Compatible,
+                "collection_history_changed",
+                at,
+                format!("history_days {} -> {}", o.history_days, n.history_days),
+                "Devices keep record history from the new schema on: turned on, it starts with the changes that \
+                 follow; a shorter window drops older entries at the next prune; turned off, the entries go.",
+            );
+        }
         if o.delete != n.delete {
             self.care(
                 Verdict::Breaking,

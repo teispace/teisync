@@ -20,6 +20,7 @@ mod files;
 mod franking;
 mod fts;
 mod grants;
+mod history;
 mod import;
 mod keys;
 mod leave;
@@ -50,6 +51,7 @@ pub use files::{
 pub use franking::Franked;
 pub use fts::{SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, Snippet};
 pub use grants::{FeedApplied, FeedList};
+pub use history::{FieldChange, HistoryEntry, SkipReason, TrashItem, UndoSkip, Undone};
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
 pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};
 pub use leave::{LEAVE_CHUNK, LEAVE_MUTATION, RecordRef};

@@ -174,7 +174,15 @@ impl Store {
         }
         let s = space.as_bytes().as_slice();
         let tags = drop_visible(&tx, &self.schema, space)?;
-        for t in ["_ts_base", "_ts_series", "_ts_series_deleted", "_ts_local_field", "_ts_pin", "_ts_local_space"] {
+        for t in [
+            "_ts_base",
+            "_ts_series",
+            "_ts_series_deleted",
+            "_ts_local_field",
+            "_ts_pin",
+            "_ts_history",
+            "_ts_local_space",
+        ] {
             tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
         }
         tx.commit()?;

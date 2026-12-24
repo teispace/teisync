@@ -201,6 +201,7 @@ impl Store {
             }
             tx.exec("DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3", params![space_b, coll, id_b])?;
             tx.exec("DELETE FROM _ts_listed WHERE space = ?1 AND coll = ?2 AND id = ?3", params![space_b, coll, id_b])?;
+            crate::history::forget_record(&tx, space, CollectionId(coll), id)?;
             tags.record(space, CollectionId(coll), id);
         }
         tx.commit()?;

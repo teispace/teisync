@@ -78,6 +78,7 @@ fn seeds_converge_without_losing_writes() {
                             let mut t = totals.lock().unwrap();
                             t.writes += r.writes;
                             t.private_writes += r.private_writes;
+                            t.undos += r.undos;
                             t.board_writes += r.board_writes;
                             t.board_held += r.board_held;
                             t.orders_held += r.orders_held;
@@ -104,10 +105,11 @@ fn seeds_converge_without_losing_writes() {
     });
     let t = totals.into_inner().unwrap();
     eprintln!(
-        "{} seeds: {} writes ({} private, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, slowest settle {} ms",
+        "{} seeds: {} writes ({} private, {} undos, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, slowest settle {} ms",
         seeds.len(),
         t.writes,
         t.private_writes,
+        t.undos,
         t.board_writes,
         t.board_held,
         t.orders_held,

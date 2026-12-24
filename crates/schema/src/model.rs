@@ -336,6 +336,11 @@ pub struct Collection {
     /// The field that says whose data a record is (an account, or any id the app gives a person): the key of
     /// `server_encrypt = "subject_key"` fields. Immutable.
     pub subject: Option<FieldTag>,
+    /// Table collections only: how many days each device keeps a record's history (`history_days`; 0, the
+    /// default, keeps none): which change altered which fields from what to what, for `history` and `undo`
+    /// (design §8b). Entries go after that many days, and past [`HISTORY_PER_RECORD`](crate::HISTORY_PER_RECORD)
+    /// for one record.
+    pub history_days: u32,
 }
 
 /// What a kv collection's log keeps of its writes (design §5).
