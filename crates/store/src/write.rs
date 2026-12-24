@@ -276,7 +276,7 @@ impl<'a> Writer<'a> {
         let (c, cid) = self.table(coll)?;
         let tag = Self::tag(c, field)?;
         if c.field_by_tag(tag).is_some_and(|f| f.resettable) {
-            let generation = self.generation(cid, rec, tag)?;
+            let generation = self.generation(c, rec, tag, field)?;
             return self.push(Op::Reset { coll: cid, rec, tag, generation, value: value.into() });
         }
         self.push(Op::Set { coll: cid, rec, tag, value: value.into() })
@@ -292,14 +292,26 @@ impl<'a> Writer<'a> {
         if !c.field_by_tag(tag).is_some_and(|f| f.resettable) {
             return Err(StoreError::Invalid(format!("field `{}.{field}` isn't resettable", c.name)));
         }
-        let generation = self.generation(cid, rec, tag)?.saturating_add(1);
+        let generation = self
+            .generation(c, rec, tag, field)?
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Invalid(format!("field `{}.{field}` is at its last generation", c.name)))?;
         self.push(Op::Reset { coll: cid, rec, tag, generation, value: value.into() })
     }
 
-    /// The generation a resettable field of a record shows on this device (0 before any reset).
-    fn generation(&self, coll: CollectionId, rec: RecordId, tag: FieldTag) -> Result<u64, StoreError> {
-        let shown = load_visible(self.conn, self.schema, self.space, coll, rec)?;
-        Ok(shown.and_then(|r| r.fields.get(&tag).map(FieldState::generation)).unwrap_or(0))
+    /// The generation a resettable field of a record shows on this device (0 before any reset). A record the
+    /// device doesn't hold (not loaded yet, or let go of for its age) is refused: its field may be at a later
+    /// generation than the device can see, and a write at an older one would be lost.
+    fn generation(&self, c: &Collection, rec: RecordId, tag: FieldTag, field: &str) -> Result<u64, StoreError> {
+        let evicted = crate::recent::is_evicted(self.conn, self.space, c.id, rec)?;
+        let Some(shown) = load_visible(self.conn, self.schema, self.space, c.id, rec)?.filter(|_| !evicted) else {
+            return Err(StoreError::Invalid(format!(
+                "record {rec} of `{}` isn't on this device: a resettable field (`{field}`) is written at the \
+                 generation the device shows",
+                c.name
+            )));
+        };
+        Ok(shown.fields.get(&tag).map_or(0, FieldState::generation))
     }
 
     /// Picks the value of a `review` field, clearing the conflicts shown to the person.

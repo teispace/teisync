@@ -117,8 +117,33 @@ fn a_reset_beats_the_values_before_it() {
     assert_eq!((best(&a), best(&b)), (Value::I64(12), Value::I64(12)));
     assert_eq!(snapshot(&a, space), snapshot(&b, space));
 
-    // Only a resettable field resets.
+    // Only a resettable field resets, and only on a record the device holds (it can't see the generation of
+    // one it doesn't).
     assert!(a.write(space, |w| w.reset("task", task, "score", 1)).is_err());
+    let mut c = device(1_000);
+    assert!(c.write(space, |w| w.reset("task", task, "best", 1)).is_err());
+    assert!(c.write(space, |w| w.set("task", task, "best", 1)).is_err());
+
+    // A reset aimed at a plain `max` (which the server refuses) is skipped on every device alike.
+    a.write(space, |w| w.set("task", task, "score", 3)).unwrap();
+    server.sync(&mut a, space);
+    let score = teisync_foundation::FieldTag(2);
+    let rogue = ChangeSet {
+        change_id: teisync_foundation::ChangeId::new_random(),
+        device_id: teisync_foundation::DeviceId::new_random(),
+        ops: vec![Op::Reset {
+            coll: teisync_foundation::CollectionId(1),
+            rec: task,
+            tag: score,
+            generation: 9,
+            value: 1.into(),
+        }],
+        ..server.log[0].1.clone()
+    };
+    let seq = Seq(server.log.len() as u64 + 1);
+    server.log.push((seq, rogue));
+    server.pull(&mut a, space);
+    assert_eq!(a.get(space, "task", task).unwrap().unwrap().get("score"), Value::I64(3));
 }
 
 /// A merge group (design §4.2): each device writes one half of the position offline, and the halves never mix.

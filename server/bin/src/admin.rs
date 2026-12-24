@@ -301,8 +301,8 @@ struct ServerOp {
     value: Option<serde_json::Value>,
     /// With `add`: how much to add to the counter.
     delta: Option<i64>,
-    /// With `reset`: the generation to write at (a resettable field takes only `reset`). One past the field's
-    /// starts it over; within its generation the write merges as `max` (`min`); below it, the write loses.
+    /// With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a
+    /// resettable field writes at the field's generation.
     generation: Option<u64>,
 }
 

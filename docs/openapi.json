@@ -14533,7 +14533,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "With `reset`: the generation to write at (a resettable field takes only `reset`). One past the field's\nstarts it over; within its generation the write merges as `max` (`min`); below it, the write loses.",
+            "description": "With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a\nresettable field writes at the field's generation.",
             "minimum": 0
           }
         }

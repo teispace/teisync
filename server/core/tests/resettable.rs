@@ -87,6 +87,35 @@ async fn the_server_folds_resets_and_refuses_them_elsewhere() {
         other => panic!("{other:?}"),
     }
 
+    // A reset goes at most one generation past the field's, from a device or the backend, so no write puts the
+    // field out of reach of later resets.
+    let far = |generation| Op::Reset { coll: PLAYER, rec: player, tag: BEST, generation, value: Value::I64(1) };
+    match server.write_as_server(tenant, space, vec![far(u64::MAX - 1)]).await {
+        Err(CoreError::Refused(ErrorKind::Invalid, why)) => assert!(why.starts_with("generation_skip"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let mut cs = dev.pending(space, 1).unwrap().pop().unwrap_or_else(|| {
+        dev.write(space, |w| w.set("player", player, "top", 1)).unwrap();
+        dev.pending(space, 1).unwrap().remove(0)
+    });
+    cs.ops = vec![far(3), far(2)];
+    let pushed = server.push(&session, space, vec![Envelope::Plain(cs)]).await.unwrap();
+    let got = outcomes(&pushed);
+    assert!(
+        matches!(&got[0], PushOutcome::Rejected { kind: ErrorKind::Invalid, message, .. } if message.starts_with("generation_skip")),
+        "{got:?}"
+    );
+
+    // The backend can't read the generation: its set goes at the field's, its reset without one a step past it.
+    let set = Op::Set { coll: PLAYER, rec: player, tag: BEST, value: Value::I64(7) };
+    server.write_as_server(tenant, space, vec![set]).await.unwrap();
+    let page = server.read_records(tenant, space, Reader::Backend, query).await.unwrap();
+    assert_eq!(page.records[0].record.get(BEST), Some(Value::I64(7)), "a set in generation 1 merges as max");
+    server.write_as_server(tenant, space, vec![far(teisync_server_core::RESET_NEXT)]).await.unwrap();
+    let page = server.read_records(tenant, space, Reader::Backend, query).await.unwrap();
+    let state = page.records[0].record.fields.get(&BEST).cloned();
+    assert!(matches!(state, Some(FieldState::Ranked { value: Value::I64(1), generation: 2, .. })), "{state:?}");
+
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();
         p.push(suffix);

@@ -1377,9 +1377,10 @@ impl Sim {
                                 w.set("note", rec, if v % 2 == 0 { "lon" } else { "lat" }, -(v as f64))?;
                             }
                         }
-                        // A resettable max: a set at the generation the device shows, or a reset past it.
-                        3 if v % 4 == 0 => w.reset("note", rec, "best", (v % 10) as i64)?,
-                        3 if v % 4 == 1 => w.set("note", rec, "best", (v % 100) as i64)?,
+                        // A resettable max on a note the device holds: a set at the generation it shows, or a
+                        // reset past it.
+                        3 if *held && v % 4 == 0 => w.reset("note", rec, "best", (v % 10) as i64)?,
+                        3 if *held && v % 4 == 1 => w.set("note", rec, "best", (v % 100) as i64)?,
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,

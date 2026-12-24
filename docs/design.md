@@ -160,8 +160,12 @@ ranked: the value, its stamp and its generation, ordered by (generation, value, 
 (`min`) compares them. A `set` writes at the generation the device shows and `reset(v)` at one more, so a reset beats
 every value written before it, larger or not (a season's best starting over), and a set that hadn't seen it loses.
 A plain `Set` or a create's value ranks at generation 0, as does the register the field held before its first reset,
-so the order writes arrive in doesn't matter. Devices and servers released before this skip or refuse the op (§4.3),
-and the flag isn't turned on or off for an existing field. Existing kinds and their bytes are unchanged.
+so the order writes arrive in doesn't matter. A device writes such a field only on a record it holds (it writes at
+the generation it can see). In readable and server spaces the server refuses a reset more than one generation past
+the field's (`invalid`, `generation_skip`), so no write puts the field out of reach of later resets, and it fills in
+the generation of the backend's writes (a `set` at the field's, a `reset` one past it). Devices and servers released
+before this skip or refuse the op (§4.3), and the flag isn't turned on or off for an existing field. Existing kinds
+and their bytes are unchanged.
 
 **Deletes are their own layer:** a record header has a `deleted` LWW register that field ops never touch. By default
 delete wins: an edit concurrent with a delete leaves the record in Trash. A collection can set `edit_restores`

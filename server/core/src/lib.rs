@@ -29,6 +29,7 @@ mod export;
 mod feed;
 pub mod fields;
 mod franking;
+mod generations;
 mod group;
 mod heard;
 mod intents;
@@ -44,6 +45,7 @@ mod policy;
 mod provider;
 mod read;
 mod record_limits;
+use generations::Generations;
 use policy::Policies;
 use record_limits::RecordLimits;
 use strict_refs::StrictRefs;
@@ -72,6 +74,7 @@ pub use export::{ExportCounts, ExportLines};
 pub use feed::{FEED_MARGIN_MS, FEED_MAX_AGE_MS};
 pub use fields::{DEFAULT_KEY_AGE, FieldKeys};
 pub use franking::{FrankingConfig, MIN_FRANKING_SECRET};
+pub use generations::RESET_NEXT;
 pub use heard::FLUSH_EVERY as FLUSH_HEARD_EVERY;
 pub use intents::{IntentCtx, IntentMap, IntentResult, Intents};
 pub use invites::{
@@ -1376,6 +1379,11 @@ impl<S: SyncStore> Server<S> {
         let last = w.device_seqs(&[device]).await?.into_iter().next().map_or(DeviceSeq::default(), |(_, s)| s);
         let next = last.next();
         let now = at_ms.unwrap_or_else(|| self.clock.now_ms());
+        // The backend can't read a resettable field's generation: the server fills it in.
+        let ops = match &self.schema {
+            Some(schema) => generations::fill(&mut w, schema, ops).await?,
+            None => ops,
+        };
         let cs = ChangeSet {
             change_id: ChangeId::new_random(),
             space_id: space,
@@ -1418,6 +1426,9 @@ impl<S: SyncStore> Server<S> {
             }
             if let Some(refs) = StrictRefs::load(&mut w, schema, [cs]).await? {
                 refs.check(cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
+            }
+            if let Some(g) = Generations::load(&mut w, schema, [cs]).await? {
+                g.check(schema, cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
             }
             let streams = self.streams_for(&info);
             let folded = materialise::fold(&mut w, schema, &[cs], &streams).await?;
@@ -1751,7 +1762,8 @@ impl<S: SyncStore> Server<S> {
         let records = RecordLimits::load(w, schema, limits, account, accepted()).await?;
         let trash = TrashGate::load(w, schema, accepted()).await?;
         let refs = StrictRefs::load(w, schema, accepted()).await?;
-        Ok(Gates { records, trash, refs })
+        let generations = Generations::load(w, schema, accepted()).await?;
+        Ok(Gates { records, trash, refs, generations })
     }
 
     /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
@@ -1796,7 +1808,7 @@ impl<S: SyncStore> Server<S> {
                 *v = Verdict::Refuse(ErrorKind::NotFound, SERIES_DELETED.into());
             }
             if matches!(v, Verdict::Accept(_)) {
-                let mut admitted = None;
+                let (mut admitted, mut reset) = (None, None);
                 let body = encode_body(e)?;
                 let size = body.len() as u64;
                 // Read from what the device sent, in clear in readable and server spaces.
@@ -1823,6 +1835,11 @@ impl<S: SyncStore> Server<S> {
                     && let Err(why) = refs.check(cs).map(|a| admitted = Some(a))
                 {
                     *v = Verdict::Refuse(ErrorKind::Invalid, why);
+                } else if let (Some(g), Some(schema), Envelope::Plain(cs)) =
+                    (&gates.generations, self.schema.as_deref(), e)
+                    && let Err(why) = g.check(schema, cs).map(|a| reset = Some(a))
+                {
+                    *v = Verdict::Refuse(ErrorKind::Invalid, why);
                 } else if let (Some(limits), Envelope::Plain(cs)) = (gates.records.as_mut(), e)
                     && let Err((limit, why)) = limits.admit(cs)
                 {
@@ -1832,6 +1849,9 @@ impl<S: SyncStore> Server<S> {
                     // Strict refs' targets as this change leaves them, for the changes after it.
                     if let (Some(refs), Some(a)) = (gates.refs.as_mut(), admitted) {
                         refs.admit(a);
+                    }
+                    if let (Some(g), Some(a)) = (gates.generations.as_mut(), reset) {
+                        g.admit(a);
                     }
                     room.take(size);
                     batch.entries.push(BatchEntry::Accept(NewChange {
@@ -2173,6 +2193,8 @@ struct Gates<'s> {
     trash: Option<TrashGate>,
     /// The records strict refs point at (design §4.2), when the changes write any.
     refs: Option<StrictRefs<'s>>,
+    /// The generations of the resettable fields the changes reset (design §4.2), when they reset any.
+    generations: Option<Generations>,
 }
 
 /// Why a chunk of a deleted series is refused.
