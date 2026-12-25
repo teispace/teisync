@@ -3,26 +3,41 @@
 //! extra round trip. Records already sealed in private spaces stay end-to-end encrypted either way; this guards
 //! the transport (tokens, readable spaces, metadata) against record-now, decrypt-later.
 
-use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::crypto::{CryptoProvider, KeyProvider, aws_lc_rs};
+use rustls::pki_types::PrivateKeyDer;
+use rustls::sign::SigningKey;
 
-/// The provider: aws-lc-rs with its default groups (X25519MLKEM768, X25519, P-256, P-384).
+/// The provider: aws-lc-rs with its default groups (X25519MLKEM768, X25519, P-256, P-384), cipher suites and
+/// signature algorithms, and without private keys. The SDK never presents a client certificate, so rustls's
+/// private key parsing and signing stay out of the mobile libraries (about 11 KB of the compressed Android
+/// library, #207).
 pub(crate) fn provider() -> CryptoProvider {
-    aws_lc_rs::default_provider()
+    CryptoProvider { key_provider: &NoPrivateKeys, ..aws_lc_rs::default_provider() }
 }
 
-/// Installs [`provider`] as the process default, unless the host app installed one.
-#[cfg(feature = "ws")]
-pub(crate) fn install_default() {
-    let _ = provider().install_default();
+/// A key provider that loads no private keys.
+#[derive(Debug)]
+struct NoPrivateKeys;
+
+impl KeyProvider for NoPrivateKeys {
+    fn load_private_key(&self, _: PrivateKeyDer<'static>) -> Result<std::sync::Arc<dyn SigningKey>, rustls::Error> {
+        Err(rustls::Error::General("teisync's TLS client loads no private keys".into()))
+    }
 }
 
-/// A client config trusting `roots`.
-#[cfg(any(feature = "http", test))]
-pub(crate) fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
-    let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap_or_else(|_| rustls::ClientConfig::builder());
-    builder.with_root_certificates(roots).with_no_client_auth()
+/// A client config trusting `roots`, on [`provider`]. Never on the process-wide default provider
+/// (`ClientConfig::builder`): that would link rustls's own aws-lc-rs provider, private keys and all, into the
+/// mobile libraries.
+pub(crate) fn client_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig, rustls::Error> {
+    Ok(rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// A client config trusting the web PKI roots (the same on every platform).
+pub(crate) fn web_pki_client_config() -> Result<rustls::ClientConfig, rustls::Error> {
+    client_config(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
 }
 
 #[cfg(test)]
@@ -48,14 +63,28 @@ mod tests {
         assert!(groups.contains(&NamedGroup::X25519), "a classical fallback stays");
     }
 
+    /// aws-lc-rs's defaults (cipher suites, groups, signature algorithms), with private keys refused.
+    #[test]
+    fn the_provider_is_aws_lc_rs_without_private_keys() {
+        let (ours, theirs) = (provider(), aws_lc_rs::default_provider());
+        assert_eq!(format!("{:?}", ours.cipher_suites), format!("{:?}", theirs.cipher_suites));
+        assert_eq!(format!("{:?}", ours.kx_groups), format!("{:?}", theirs.kx_groups));
+        assert_eq!(
+            format!("{:?}", ours.signature_verification_algorithms),
+            format!("{:?}", theirs.signature_verification_algorithms)
+        );
+        assert!(theirs.key_provider.load_private_key(PrivateKeyDer::from_pem_slice(KEY).unwrap()).is_ok());
+        assert!(ours.key_provider.load_private_key(PrivateKeyDer::from_pem_slice(KEY).unwrap()).is_err());
+    }
+
     /// A full handshake in memory between the SDK's client config and a server on the same provider: the hybrid
     /// group is what they agree on.
     #[test]
     fn the_handshake_negotiates_x25519mlkem768() {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_slice(CA).unwrap()).unwrap();
-        let client_cfg = Arc::new(client_config(roots));
-        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
+        let client_cfg = Arc::new(client_config(roots).unwrap());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()

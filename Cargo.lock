@@ -3835,6 +3835,7 @@ dependencies = [
  "teisync-wire",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
  "uuid",
