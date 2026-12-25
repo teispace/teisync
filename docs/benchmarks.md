@@ -42,7 +42,9 @@ of every `budgets` run shows what it measured against the baselines.
     AAR ships it. The result is `libteisync_jni.so` compressed with deflate at level 9, which is how zip
     compresses it in an APK or AAB. Every size build uses `cargo rustc --crate-type`, because cargo skips the
     profile's fat LTO for a library that also builds an rlib (worth about 0.5 MB compressed on Android, #207).
-    Both size builds compile C with the mobile flags in `sdk/mobile-cflags.sh`, as the SDK builds do.
+    Both size builds compile C with the mobile flags in `sdk/mobile-cflags.sh`, as the SDK builds do. The Android
+    build also turns off LLVM's machine outliner (Rust and C) and links with lld's `-O2`: outlining makes the library
+    smaller raw but about 5% larger compressed, and an APK is compressed (`build-android.sh` says why, #207).
   - **Open and write** (`budgets measure`, a release build): a device database filled to 100 MiB with notes another
     device wrote (1 KB bodies, applied as the server delivers them). *Open* is `Client::open` plus one read by id,
     as an app does at launch, with the file in the OS page cache. Each round takes the median of 15 opens.
