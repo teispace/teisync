@@ -64,9 +64,10 @@ hpke = { version = "0.15.2", default-features = false, features = ["alloc", "get
 jni = { version = "0.22.4", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
-# MLS (#186, docs/research/mls-spike.md): optional deps of teisync-crypto's `mls` feature only. mls-rs without its
-# `rfc_compliant` default set (no private messages, PSKs, by-reference proposals or prior epochs: teisync's key log
-# signs and orders plaintext commits), on aws-lc-rs, the provider the apps link already.
+# MLS (#186, docs/research/mls-spike.md): optional deps of teisync-crypto's `mls` and `mls-spike` features only.
+# mls-rs without its `rfc_compliant` default set (no private messages, PSKs, by-reference proposals or prior epochs:
+# teisync's key log signs and orders plaintext commits), on aws-lc-rs, the provider the apps link already; without
+# `tree_index` (the spike's features add it back, to reproduce its numbers).
 mls-rs = { version = "0.58.2", default-features = false, features = ["std", "rayon", "fast_serialize"] }
 mls-rs-core = { version = "0.27.0", default-features = false, features = ["std"] }
 mls-rs-crypto-awslc = { version = "0.28.2", default-features = false, features = ["non-fips"] }
