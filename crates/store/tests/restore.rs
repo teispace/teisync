@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_foundation::{Clock, Seq, SpaceId, Value};
+use teisync_foundation::{ChangeId, Clock, Seq, SpaceId, Value};
 use teisync_merge::Record;
 use teisync_schema::Schema;
-use teisync_store::{ACKED_RETAIN_MS, SnapshotTook, Store};
+use teisync_store::{ACKED_RETAIN_MS, Quarantined, SnapshotTook, Store};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -65,6 +65,31 @@ fn a_new_backend_epoch_queues_recent_changes_again() {
     assert_eq!(s.list(space, "note", false).unwrap().len(), 4, "nothing undone");
     let pending: Vec<_> = s.pending(space, 10).unwrap().into_iter().map(|cs| cs.change_id).collect();
     assert_eq!(pending, vec![waiting.unwrap()]);
+}
+
+/// A change held in quarantine (it couldn't open yet) came at the old log's seq. After a restore the space reads the
+/// restored log from 0, so it is let go of: opened later at its old seq, it would move the applied seq past changes
+/// the read hasn't brought yet, and the device would never apply them (#423). The read brings it again if the
+/// restored server has it.
+#[test]
+fn a_new_backend_epoch_lets_go_of_changes_held_from_the_old_log() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let held = Quarantined {
+        space,
+        seq: Seq(9),
+        change_id: ChangeId::from_bytes([7; 16]),
+        reason: "no key for epoch 0".into(),
+        body: vec![1, 2, 3],
+    };
+    s.apply_remote_quarantining(space, &[], &[held]).unwrap();
+    assert_eq!((s.quarantined().unwrap().len(), s.applied_seq(space).unwrap()), (1, Seq(9)));
+
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    assert_eq!(s.quarantined().unwrap(), Vec::<Quarantined>::new());
+    assert_eq!(s.applied_seq(space).unwrap(), Seq::ZERO, "read again from the start");
 }
 
 const COUNTED: &str = r#"

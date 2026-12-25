@@ -11,10 +11,10 @@ repository.workspace = true
 ## Share links (#173): sealed snapshots opened in a browser with WebCrypto (AES-256-GCM through aws-lc-rs).
 share = ["dep:aws-lc-rs"]
 ## MLS library spike (#186, docs/research/mls-spike.md): mls-rs on aws-lc-rs, the library the owner chose. Off by
-## default and not part of the API; it exists to reproduce the report's numbers. `mls-pq` adds mls-rs's X25519 +
-## ML-KEM-768 suite (private-use code point, aws-lc-rs's `unstable` feature), measured but not chosen for now.
-mls = ["dep:mls-rs", "dep:mls-rs-crypto-awslc"]
-mls-pq = ["mls", "mls-rs-crypto-awslc/post-quantum"]
+## default and not part of the API; it exists to reproduce the report's numbers. `mls-spike-pq` adds mls-rs's
+## X25519 + ML-KEM-768 suite (private-use code point, aws-lc-rs's `unstable` feature), measured but not chosen.
+mls-spike = ["dep:mls-rs", "dep:mls-rs-crypto-awslc"]
+mls-spike-pq = ["mls-spike", "mls-rs-crypto-awslc/post-quantum"]
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }

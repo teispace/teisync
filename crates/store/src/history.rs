@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, CollectionId, DeviceId, FieldTag, Hlc, RecordId, SpaceId, Stamp, Value};
 use teisync_merge::{FieldState, MergeKind, Op, Record, SetElement};
 use teisync_schema::{Collection, CollectionKind, HISTORY_PER_RECORD, Schema};
@@ -146,6 +146,50 @@ struct Diff {
     fields: Vec<(FieldTag, Value, Value)>,
 }
 
+/// Joins `diff`, what ops of `change` applied later did to a record (design §4.3), to the entry the change already
+/// has. The record is noted as it is now, after the changes since this one: a field a later change also wrote would
+/// show that change's value as before (or after), so it's left out; the entry keeps what it said of its fields.
+fn add_to_entry(
+    conn: &Connection,
+    (space, coll, id): (SpaceId, CollectionId, RecordId),
+    (change, stamp): (ChangeId, Stamp),
+    diff: &mut Diff,
+) -> Result<(), StoreError> {
+    let s = space.as_bytes().as_slice();
+    let later: Vec<Vec<u8>> = {
+        let mut st = conn.prepare_cached(
+            "SELECT diff FROM _ts_history WHERE space = ?1 AND coll = ?2 AND id = ?3 \
+             AND (hlc > ?4 OR (hlc = ?4 AND change_id > ?5))",
+        )?;
+        let at = i64::try_from(stamp.hlc.as_u64()).unwrap_or(i64::MAX);
+        st.query_map(params![s, coll.0, id.as_bytes(), at, change.as_bytes()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut since: Vec<FieldTag> = Vec::new();
+    for d in later {
+        since.extend(dec::<Diff>(&d)?.fields.into_iter().map(|(t, ..)| t));
+    }
+    diff.fields.retain(|(t, ..)| !since.contains(t));
+    let had: Option<Vec<u8>> = conn
+        .row(
+            "SELECT diff FROM _ts_history WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change_id = ?4",
+            params![s, coll.0, id.as_bytes(), change.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(had) = had {
+        let had: Diff = dec(&had)?;
+        diff.created |= had.created;
+        diff.deleted = diff.deleted.or(had.deleted);
+        for (tag, was, now) in had.fields {
+            diff.fields.retain(|(t, ..)| *t != tag);
+            diff.fields.push((tag, was, now));
+        }
+        diff.fields.sort_by_key(|(t, ..)| *t);
+    }
+    Ok(())
+}
+
 /// When a deleted record leaves Trash for good under `c`'s `retention_days`; `None` when it never does.
 pub(crate) fn expires_ms(c: &Collection, rec: &Record) -> Option<u64> {
     (c.expires_trash() && rec.is_deleted())
@@ -175,13 +219,21 @@ pub(crate) struct Before {
     confirmed: bool,
     /// Replaces the entries written with the change on this device.
     replaces: bool,
+    /// Adds to the change's entries already here: ops of it applied later (an earlier build couldn't).
+    adds: bool,
     recs: BTreeMap<(CollectionId, RecordId), Option<Record>>,
 }
 
 impl Before {
     /// For a change the server delivered or confirmed; `own` when this device wrote it.
     pub(crate) fn confirmed(own: bool) -> Self {
-        Self { confirmed: true, replaces: own, recs: BTreeMap::new() }
+        Self { confirmed: true, replaces: own, adds: false, recs: BTreeMap::new() }
+    }
+
+    /// For ops of a confirmed change that apply later than the rest of it (design §4.3: an earlier build couldn't):
+    /// what they change goes into the change's entries, which keep what the change did before.
+    pub(crate) fn replayed() -> Self {
+        Self { confirmed: true, replaces: false, adds: true, recs: BTreeMap::new() }
     }
 
     fn load(
@@ -269,6 +321,9 @@ impl Before {
                 let have: Vec<FieldTag> = diff.fields.iter().map(|(t, ..)| *t).collect();
                 diff.fields.extend(k.fields.into_iter().filter(|(t, ..)| !have.contains(t)));
                 diff.fields.sort_by_key(|(t, ..)| *t);
+            }
+            if self.adds && !(diff.fields.is_empty() && !diff.created && diff.deleted.is_none()) {
+                add_to_entry(conn, (space, coll, id), (change, stamp), &mut diff)?;
             }
             if !diff.created && diff.deleted.is_none() && diff.fields.is_empty() {
                 continue;

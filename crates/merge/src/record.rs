@@ -107,6 +107,28 @@ impl Record {
         self.fields.get(&tag).map(FieldState::value)
     }
 
+    /// Whether a field holds a state this build doesn't know ([`FieldState::Unknown`]).
+    pub fn holds_unknown(&self) -> bool {
+        self.fields.values().any(|s| matches!(s, FieldState::Unknown(_)))
+    }
+
+    /// What of `op` this record skips because the field it writes holds a state this build doesn't know (design
+    /// §4.3): the op itself, or for a create only the fields in that case. `None` when every write of it applies (or
+    /// it writes no field of this record). A build that knows the state applies this part again.
+    pub fn blocked(&self, op: &Op) -> Option<Op> {
+        if op.collection() != self.coll || op.record() != Some(self.id) {
+            return None;
+        }
+        let unknown = |t: &FieldTag| matches!(self.fields.get(t), Some(FieldState::Unknown(_)));
+        match op {
+            Op::Create { coll, rec, fields } => {
+                let fields: Vec<_> = fields.iter().filter(|(t, _)| unknown(t)).cloned().collect();
+                (!fields.is_empty()).then_some(Op::Create { coll: *coll, rec: *rec, fields })
+            }
+            _ => op.tag().filter(unknown).map(|_| op.clone()),
+        }
+    }
+
     /// Applies one op written at `stamp` by change `change`, a change with no other op on this record and no seq
     /// yet (pending). `kind_of` gives each field's merge kind from the schema; a tag it doesn't know is merged
     /// last-writer-wins and kept. A change with several ops here goes through [`Record::apply_change`] or
@@ -1003,6 +1025,23 @@ mod tests {
             assert_eq!(r.fields.get(&tag), Some(&state), "tag {tag:?}");
             assert_eq!(r.get(tag), Some(Value::Null));
         }
+    }
+
+    #[test]
+    fn blocked_names_the_writes_an_unknown_state_skips() {
+        let rec = RecordId::new_v7(1);
+        let mut r = Record::new(C, rec);
+        assert!(!r.holds_unknown());
+        r.fields.insert(ODO, FieldState::Unknown(vec![0x9a, 0x06, 0x00]));
+        assert!(r.holds_unknown());
+        let create = Op::Create { coll: C, rec, fields: vec![(TITLE, "a".into()), (ODO, Value::I64(3))] };
+        assert_eq!(r.blocked(&create), Some(Op::Create { coll: C, rec, fields: vec![(ODO, Value::I64(3))] }));
+        let set = s_op(rec, ODO, Value::I64(4));
+        assert_eq!(r.blocked(&set), Some(set));
+        assert_eq!(r.blocked(&s_op(rec, TITLE, "b".into())), None, "another field applies");
+        assert_eq!(r.blocked(&s_op(RecordId::new_v7(2), ODO, Value::I64(4))), None, "another record");
+        assert_eq!(r.blocked(&Op::Delete { coll: C, rec }), None);
+        assert_eq!(r.blocked(&Op::Unknown { bytes: vec![0x9a, 0x06, 0x00] }), None);
     }
 
     fn s_op(rec: RecordId, tag: FieldTag, value: Value) -> Op {

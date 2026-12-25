@@ -512,6 +512,13 @@ lock on Postgres, `GET_LOCK` on MySQL), so several nodes starting together apply
 
 Rolling back a release that migrated means restoring the backup taken in step 1.
 
+**A release that adds an op or a field state** (a new merge kind, such as resettable `max` or `first_wins`): roll
+every node to it before shipping app builds that write the new op. A node still on the older build can't read a
+change or record that a newer node stored with it, and reports it as corrupt (`CoreError::Corrupt` in its logs)
+instead of serving it. Until every node runs the new build, it also refuses (`unsupported`, retryable) a push
+carrying the op, so devices hold it and send it again later. Older app builds don't need to update first: they keep
+what they can't read and apply it once they're updated (design §4.3, §8b `_ts_unknown`).
+
 The app's schema (`schema = …`) changes on its own schedule: deploy a new one to every node before the apps built with
 it ship, after `teisync schema check` in the app's CI. [Evolving an app's schema](schema-evolution.md) has the rules
 and a worked migration.

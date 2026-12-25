@@ -40,6 +40,7 @@ mod snapshot;
 mod sql;
 mod store;
 mod tags;
+mod unknown;
 mod windows;
 mod write;
 

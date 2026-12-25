@@ -12,7 +12,7 @@ use prost::{DecodeError, Message};
 
 use crate::pb::{field_state_msg, op_msg};
 
-mod tags {
+pub(crate) mod tags {
     include!(concat!(env!("OUT_DIR"), "/known/tags.rs"));
 }
 

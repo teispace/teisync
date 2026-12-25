@@ -1,9 +1,9 @@
 //! MLS library spike (#186): mls-rs on aws-lc-rs, measured on the scenario below.
 //!
 //! Not part of the crate's API and not used by any other code: it exists so that the numbers in
-//! `docs/research/mls-spike.md` can be reproduced. Feature `mls` builds it on 0x0003; `mls-pq` adds mls-rs's
-//! X25519 + ML-KEM-768 suite. The spike also measured OpenMLS 0.10 and mls-rs's RustCrypto provider; the owner chose
-//! mls-rs on aws-lc-rs, and the other candidates' code was removed (it is in the history of #428).
+//! `docs/research/mls-spike.md` can be reproduced. Feature `mls-spike` builds it on 0x0003; `mls-spike-pq` adds
+//! mls-rs's X25519 + ML-KEM-768 suite. The spike also measured OpenMLS 0.10 and mls-rs's RustCrypto provider; the
+//! owner chose mls-rs on aws-lc-rs, and the other candidates' code was removed (it is in the history of #428).
 //!
 //! The scenario ([`mlsrs::measure`]): a space of `leaves` devices (5,000 accounts of 2.5 devices on
 //! average give the 12,500 of [`Params::target`]; leaves are devices, as #186 decided) is built by one bulk add
@@ -34,7 +34,7 @@ pub enum Suite {
     /// `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519` (0x0003, RFC 9420).
     Classic,
     /// mls-rs's X25519 + ML-KEM-768 hybrid suite `ML_KEM_768_X25519` (65100, a private-use code point; the same
-    /// construction as draft-ietf-mls-pq-ciphersuites's 0x0010). Needs the `mls-pq` feature.
+    /// construction as draft-ietf-mls-pq-ciphersuites's 0x0010). Needs the `mls-spike-pq` feature.
     PostQuantum,
 }
 

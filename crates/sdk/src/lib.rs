@@ -141,6 +141,7 @@ pub mod franking {
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
+    pub use teisync_client::group_keys::GroupKeysPolicy;
     pub use teisync_client::{IdentityMove, Invitation, Unsealed};
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
@@ -307,6 +308,7 @@ pub struct Config {
     account: Option<Arc<keys::AccountKeys>>,
     server: Option<String>,
     window_ttl: std::time::Duration,
+    group_keys: keys::GroupKeysPolicy,
     #[cfg(feature = "files")]
     files: Option<FilesConfig>,
 }
@@ -330,6 +332,7 @@ impl Config {
             account: None,
             server: None,
             window_ttl: std::time::Duration::from_millis(teisync_store::WINDOW_TTL_MS),
+            group_keys: keys::GroupKeysPolicy::default(),
             #[cfg(feature = "files")]
             files: None,
         }
@@ -340,6 +343,16 @@ impl Config {
     #[must_use]
     pub fn window_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.window_ttl = ttl;
+        self
+    }
+
+    /// When this account's devices move a private space's keys to an MLS group (above 200 members by default) and
+    /// how often an MLS space gets a post-quantum rotation (every 7 days by default); turn the switch off with
+    /// [`keys::GroupKeysPolicy::with_auto_mls`]`(false)`. Neither happens while this build has no MLS implementation
+    /// (#186).
+    #[must_use]
+    pub fn group_keys(mut self, policy: keys::GroupKeysPolicy) -> Self {
+        self.group_keys = policy;
         self
     }
 

@@ -36,12 +36,12 @@ const LIBRARY: &str = "mls-rs 0.58 + aws-lc-rs";
 pub fn cipher_suite(suite: Suite) -> Result<CipherSuite, SpikeError> {
     match suite {
         Suite::Classic => Ok(CipherSuite::CURVE25519_CHACHA),
-        // `ML_KEM_768_X25519` exists only with mls-rs-core's `post-quantum` feature, which `mls-pq` turns on through
-        // the aws-lc provider.
-        #[cfg(feature = "mls-pq")]
+        // `ML_KEM_768_X25519` exists only with mls-rs-core's `post-quantum` feature, which `mls-spike-pq` turns on
+        // through the aws-lc provider.
+        #[cfg(feature = "mls-spike-pq")]
         Suite::PostQuantum => Ok(CipherSuite::ML_KEM_768_X25519),
-        #[cfg(not(feature = "mls-pq"))]
-        Suite::PostQuantum => Err(SpikeError("the post-quantum suite needs the `mls-pq` feature".into())),
+        #[cfg(not(feature = "mls-spike-pq"))]
+        Suite::PostQuantum => Err(SpikeError("the post-quantum suite needs the `mls-spike-pq` feature".into())),
     }
 }
 
@@ -332,7 +332,7 @@ mod tests {
     use super::*;
 
     fn suites() -> Vec<Suite> {
-        if cfg!(feature = "mls-pq") { vec![Suite::Classic, Suite::PostQuantum] } else { vec![Suite::Classic] }
+        if cfg!(feature = "mls-spike-pq") { vec![Suite::Classic, Suite::PostQuantum] } else { vec![Suite::Classic] }
     }
 
     #[test]
@@ -345,7 +345,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "mls-pq"))]
+    #[cfg(not(feature = "mls-spike-pq"))]
     #[test]
     fn the_post_quantum_suite_needs_its_feature() {
         assert!(exercise(Suite::PostQuantum).is_err());
