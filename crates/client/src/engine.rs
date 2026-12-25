@@ -1230,8 +1230,16 @@ impl SyncEngine {
         let changes: Vec<Envelope> =
             pending.into_iter().map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok()).collect();
         if !changes.is_empty() {
+            // The queue's changes going again after a server restore come first (design §6.5).
+            let mut again = 0;
+            for e in &changes {
+                if !store.pushed_again(e.change_id())? {
+                    break;
+                }
+                again += 1;
+            }
             self.in_flight.insert(space, changes.len());
-            out.push(Action::Send(Outgoing::Push { space, changes }));
+            out.push(Action::Send(Outgoing::Push { space, changes, again }));
         }
         Ok(())
     }

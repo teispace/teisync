@@ -24,6 +24,8 @@ pub(crate) struct Waiting {
     pub(crate) token: u64,
     pub(crate) session: Session,
     pub(crate) changes: Vec<Envelope>,
+    /// How many of `changes`, from the first, go again after a server restore (design §6.5).
+    pub(crate) again: usize,
     /// The account's membership, read before queueing.
     pub(crate) member: Option<Member>,
     pub(crate) fetched: fields::Fetched,
@@ -190,6 +192,7 @@ mod tests {
             token,
             session,
             changes: (0..changes).map(change).collect(),
+            again: 0,
             member: None,
             fetched: crate::fields::Fetched::default(),
             policies: crate::policy::Policies::default(),

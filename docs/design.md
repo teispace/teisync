@@ -160,10 +160,11 @@ or server space the server refuses a create or set (from a device or the backend
 record of its target collection: `invalid`, with a message starting `missing_ref`. A target created earlier in the
 same push, or by the change itself, counts; one in Trash doesn't; null always goes through. Deleting a record strict
 refs point at is allowed, and those references dangle as any `ref` may: when a delete and a new reference race, the
-server's order decides which is refused. The server can't read private spaces, so there a strict ref is a `ref` (and a
-strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving records to another space (leaving with
-one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
-are unchanged.
+server's order decides which is refused. A change a device pushes again after a server restore (§6.5) isn't checked:
+the server took it once, before the restore, and its target's change may come back after it (#445). The server can't
+read private spaces, so there a strict ref is a `ref` (and a strict ref can't be `server_encrypt`ed: the server checks
+it in clear). Moving records to another space (leaving with one's records) leaves out strict refs to records that
+stay behind. No kind, op or encoding is added; existing kinds are unchanged.
 
 **Resettable `max` and `min`** (`resettable = true` on a `max` or `min` field, #158) add an op and a field state.
 Every write is a `Reset` op carrying a generation and a value, and once one has written the field its state is
@@ -603,7 +604,7 @@ since the server opens old values by it.
 | S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles; for the account feed, each space's heads, the next cursor, whether the list is partial, spaces left and a digest of the whole list (§6.3) |
 | C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
 | S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
-| C→S | `Push` | change sets, ordered per space |
+| C→S | `Push` | change sets, ordered per space, and how many of them, first, go again after a restore (§6.5) |
 | S→C | `PushResult` | per change: `accepted{seq}`, `rewritten{seq, ops}`, `duplicate{seq}` or `rejected{code, retryable}` |
 | S→C | `Changes` | space or bucket, `from..to`, change sets (envelope and ciphertext in private spaces) |
 | S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, the change each latest kv key keeps, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
@@ -955,7 +956,11 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     as the refusal listed it, and nothing is undone or applied again, whatever the restored server answers). It
     notes the epoch from every `Welcome`. When it changes, the device:
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
-      it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
+      it reads. A push says how many of its changes, from the first, go again (`Push.again`). A server restored in
+      the last 14 days doesn't refuse those for a strict ref at no live record (`missing_ref`, §4.2) when their clock
+      is within drift of the restore: the server took them once, and devices push again independently, so a
+      reference may come back before its target, or the target not at all. Every other check holds, a new write is
+      still checked, and a server that wasn't restored ignores the count (#445). They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
       is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
       private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and

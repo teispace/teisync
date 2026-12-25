@@ -114,6 +114,15 @@ impl Store {
         Ok(())
     }
 
+    /// Whether `change` is queued to go again after a server restore (the server took it once before the restore).
+    pub fn pushed_again(&self, change: ChangeId) -> Result<bool, StoreError> {
+        Ok(self.conn.row(
+            "SELECT EXISTS (SELECT 1 FROM _ts_repush WHERE change_id = ?1)",
+            [change.as_bytes()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Change sets queued to go again after a server restore, in all spaces.
     pub fn repush_count(&self) -> Result<u64, StoreError> {
         let n: i64 = self.conn.row("SELECT count(*) FROM _ts_repush", [], |r| r.get(0))?;

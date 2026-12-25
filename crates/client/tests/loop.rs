@@ -82,7 +82,7 @@ impl Server {
                 }
                 (out, vec![])
             }
-            Outgoing::Push { space, changes } => {
+            Outgoing::Push { space, changes, .. } => {
                 let log = self.logs.entry(space).or_default();
                 let mut results = Vec::new();
                 for env in changes {
@@ -847,6 +847,46 @@ fn a_push_queue_that_ends_in_a_refusal_still_reads_the_subscriptions_again() {
     assert_eq!(store.couldnt_sync().unwrap().len(), 1);
 }
 
+/// After a server restore (design §6.5) the changes going again lead the push and the push says how many they are,
+/// so the restored server knows them from new writes (#445).
+#[test]
+fn a_push_after_a_restore_says_which_changes_go_again() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock))).unwrap();
+    let mut engine = SyncEngine::new(9);
+    let space = SpaceId::new_v7(1);
+    let welcome = |epoch: u8| Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(space)],
+        feed: None,
+        backend_epoch: [epoch; 16],
+    };
+    let push = |acts: &[Action]| {
+        acts.iter().find_map(|a| match a {
+            Action::Send(Outgoing::Push { changes, again, .. }) => Some((changes.len(), *again)),
+            _ => None,
+        })
+    };
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    engine.handle(&mut store, 1_000, Event::Received(welcome(1))).unwrap();
+    let ((), taken) = store.write(space, |w| w.create("note", [("body", "taken".into())]).map(|_| ())).unwrap();
+    let acts = engine.handle(&mut store, 1_001, Event::LocalWrite(space)).unwrap();
+    assert_eq!(push(&acts), Some((1, 0)), "a new write");
+    let results = vec![(taken.unwrap(), PushOutcome::Accepted(Seq(1)))];
+    engine.handle(&mut store, 1_002, Event::Received(Incoming::PushResult { space, results })).unwrap();
+
+    // Offline, a new write; back on a restored server, the taken change goes again ahead of it.
+    engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
+    store.write(space, |w| w.create("note", [("body", "new".into())]).map(|_| ())).unwrap();
+    engine.handle(&mut store, 60_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 60_001, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 60_002, Event::Received(welcome(2))).unwrap();
+    assert_eq!(push(&acts), Some((2, 1)), "{acts:?}");
+}
+
 /// Local-only data (#169) never appears in a push: not a `sync = false` collection, not a local space.
 #[test]
 fn local_data_never_goes_up() {
@@ -1241,7 +1281,7 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     // Its turn goes up empty, so the server's device sequence for the space has no gap; and subscriptions are asked
     // for again, since the server counts what they held there as still on the device.
     match &sent(&acts)[..] {
-        [Outgoing::Push { space, changes }, Outgoing::Subscribe { id, .. }] => {
+        [Outgoing::Push { space, changes, .. }, Outgoing::Subscribe { id, .. }] => {
             assert_eq!((*space, *id), (home, feed));
             assert!(matches!(&changes[..], [Envelope::Plain(cs)] if cs.change_id == mine && cs.ops.is_empty()));
         }

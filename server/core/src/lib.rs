@@ -326,6 +326,8 @@ enum Pass {
 struct Unit<'a> {
     session: &'a Session,
     changes: Vec<Envelope>,
+    /// How many of `changes`, from the first, go again after a server restore.
+    again: usize,
     member: Option<&'a Member>,
     fetched: &'a fields::Fetched,
     policies: &'a Policies,
@@ -582,8 +584,8 @@ impl<S: SyncStore> Server<S> {
     /// `Incoming::Error` and keep the connection.
     pub async fn handle(&self, session: &Session, msg: Outgoing) -> Result<(Vec<Incoming>, Option<Pushed>), CoreError> {
         match msg {
-            Outgoing::Push { space, changes } => {
-                let pushed = self.push(session, space, changes).await?;
+            Outgoing::Push { space, changes, again } => {
+                let pushed = self.push_again(session, space, changes, again).await?;
                 Ok((vec![pushed.reply.clone()], Some(pushed)))
             }
             Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
@@ -952,14 +954,24 @@ impl<S: SyncStore> Server<S> {
     /// Accepts what it can of one device's changes to one space (§4.5). Changes past
     /// [`Config::max_push_changes`] are not looked at: they are answered as refused for now (retryable,
     /// `quota`), and the device sends them again.
-    pub async fn push(
+    pub async fn push(&self, session: &Session, space: SpaceId, changes: Vec<Envelope>) -> Result<Pushed, CoreError> {
+        self.push_again(session, space, changes, 0).await
+    }
+
+    /// [`Server::push`], where the first `again` of `changes` go again after a server restore (design §6.5): the
+    /// server took them once before it. A server restored in the last 14 days doesn't refuse such a change for a
+    /// strict ref at no live record (`missing_ref`, design §4.2), when it could have been taken before the
+    /// restore (its clock); every other check holds. Elsewhere `again` changes nothing.
+    pub async fn push_again(
         &self,
         session: &Session,
         space: SpaceId,
         mut changes: Vec<Envelope>,
+        again: usize,
     ) -> Result<Pushed, CoreError> {
         let over = changes.split_off(changes.len().min(self.config.max_push_changes.max(1)));
-        let mut pushed = self.push_within(session, space, changes).await?;
+        let again = again.min(changes.len());
+        let mut pushed = self.push_within(session, space, changes, again).await?;
         if !over.is_empty()
             && let Incoming::PushResult { results, .. } = &mut pushed.reply
         {
@@ -971,11 +983,39 @@ impl<S: SyncStore> Server<S> {
         Ok(pushed)
     }
 
+    /// Per change of a pass: whether its push sends it again after a server restore (design §6.5) and the server
+    /// could have taken it before that restore (its clock is within drift of the restore's time), on a server
+    /// restored in the last 14 days. Such a change was taken once, so a strict ref of it is not refused for its
+    /// target missing now (#445): the target's own change may come back after it, or not at all.
+    async fn taken_before(
+        &self,
+        units: &[Unit<'_>],
+        ranges: &[std::ops::Range<usize>],
+        changes: &[Envelope],
+    ) -> Result<Vec<bool>, CoreError> {
+        if units.iter().all(|u| u.again == 0) {
+            return Ok(Vec::new());
+        }
+        let since = i64::try_from(self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS)).unwrap_or(i64::MAX);
+        let Some(restored_ms) = self.store.restore_state().await?.restored_ms.filter(|at| *at >= since) else {
+            return Ok(Vec::new());
+        };
+        let restored_ms = u64::try_from(restored_ms).unwrap_or(0);
+        let mut out = vec![false; changes.len()];
+        for (u, r) in units.iter().zip(ranges) {
+            for i in r.clone().take(u.again) {
+                out[i] = teisync_foundation::within_drift(changes[i].hlc(), restored_ms);
+            }
+        }
+        Ok(out)
+    }
+
     async fn push_within(
         &self,
         session: &Session,
         space: SpaceId,
         changes: Vec<Envelope>,
+        again: usize,
     ) -> Result<Pushed, CoreError> {
         // A device that registered its key after the handshake (sign-in, then registration) gets it now.
         let session = if session.sign_key.is_none() && changes.iter().any(|e| matches!(e, Envelope::Sealed(_))) {
@@ -996,7 +1036,8 @@ impl<S: SyncStore> Server<S> {
         };
         let policies = self.policies_for(&session, space, &changes).await?;
         let member = self.store.membership(session.tenant, space, session.account).await?;
-        let push = Waiting { token: 0, session, changes, member, fetched, policies, answer: oneshot::channel().0 };
+        let push =
+            Waiting { token: 0, session, changes, again, member, fetched, policies, answer: oneshot::channel().0 };
         if !self.config.group_commit {
             return self.push_alone(space, push).await;
         }
@@ -1050,6 +1091,7 @@ impl<S: SyncStore> Server<S> {
             .map(|w| Unit {
                 session: &w.session,
                 changes: w.changes.clone(),
+                again: w.again,
                 member: w.member.as_ref(),
                 fetched: &w.fetched,
                 policies: &w.policies,
@@ -1069,11 +1111,17 @@ impl<S: SyncStore> Server<S> {
 
     /// One push on its own, with as many passes as getting keys for encrypted fields takes.
     async fn push_alone(&self, space: SpaceId, push: Waiting) -> Result<Pushed, CoreError> {
-        let Waiting { session, mut changes, member, mut fetched, policies, .. } = push;
+        let Waiting { session, mut changes, again: pushed_again, member, mut fetched, policies, .. } = push;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| changes.clone());
-            let unit =
-                Unit { session: &session, changes, member: member.as_ref(), fetched: &fetched, policies: &policies };
+            let unit = Unit {
+                session: &session,
+                changes,
+                again: pushed_again,
+                member: member.as_ref(),
+                fetched: &fetched,
+                policies: &policies,
+            };
             match self.push_units(space, vec![unit], 0).await? {
                 GroupPass::Done(mut pushed) => return pushed.pop().ok_or(CoreError::Encode),
                 GroupPass::Needs(scopes) => self.fetch_keys(session.tenant, scopes, &mut fetched).await?,
@@ -1112,6 +1160,7 @@ impl<S: SyncStore> Server<S> {
             changes.append(&mut u.changes);
             ranges.push(start..changes.len());
         }
+        let taken_before = self.taken_before(&units, &ranges, &changes).await?;
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
         let known: HashMap<ChangeId, KnownOutcome> =
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
@@ -1172,6 +1221,7 @@ impl<S: SyncStore> Server<S> {
             let series = series_indexes(stored, &mut verdicts);
             let deleted = deleted_series(&mut w, &series, &verdicts).await?;
             let mut gates = self.gates(&mut w, &info, &limits, account.as_ref(), stored, &verdicts).await?;
+            gates.taken_before.clone_from(&taken_before);
             let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
             let room = Room::new(&info, &limits, account.as_ref(), self.config.limits.max_private_space_bytes);
             let (batch, limited) =
@@ -1575,7 +1625,7 @@ impl<S: SyncStore> Server<S> {
                 gate.check(cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
             }
             if let Some(refs) = StrictRefs::load(&mut w, schema, [cs]).await? {
-                refs.check(cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
+                refs.check(cs, false).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
             }
             if let Some(g) = Generations::load(&mut w, schema, [cs]).await? {
                 g.check(schema, cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
@@ -1927,7 +1977,7 @@ impl<S: SyncStore> Server<S> {
         let trash = TrashGate::load(w, schema, accepted()).await?;
         let refs = StrictRefs::load(w, schema, accepted()).await?;
         let generations = Generations::load(w, schema, accepted()).await?;
-        Ok(Gates { records, trash, refs, generations })
+        Ok(Gates { records, trash, refs, generations, taken_before: Vec::new() })
     }
 
     /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
@@ -1996,7 +2046,8 @@ impl<S: SyncStore> Server<S> {
                 {
                     *v = Verdict::Refuse(ErrorKind::NotFound, why);
                 } else if let (Some(refs), Envelope::Plain(cs)) = (&gates.refs, e)
-                    && let Err(why) = refs.check(cs).map(|a| admitted = Some(a))
+                    && let Err(why) =
+                        refs.check(cs, gates.taken_before.get(i).copied().unwrap_or(false)).map(|a| admitted = Some(a))
                 {
                     *v = Verdict::Refuse(ErrorKind::Invalid, why);
                 } else if let (Some(g), Some(schema), Envelope::Plain(cs)) =
@@ -2394,6 +2445,8 @@ struct Gates<'s> {
     trash: Option<TrashGate>,
     /// The records strict refs point at (design §4.2), when the changes write any.
     refs: Option<StrictRefs<'s>>,
+    /// Per change: pushed again after a restore, and could have been taken before it ([`Server::taken_before`]).
+    taken_before: Vec<bool>,
     /// The generations of the resettable fields the changes reset (design §4.2), when they reset any.
     generations: Option<Generations>,
 }

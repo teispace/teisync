@@ -42,6 +42,7 @@ fn codec(c: &mut Criterion) {
     let push = Outgoing::Push {
         space,
         changes: Changes::new(space, 200).take(100).into_iter().map(Envelope::Plain).collect(),
+        again: 0,
     };
     let bytes = encode_frame(&ClientCodec::new("token", "bench/1").encode(push.clone()).unwrap());
     g.throughput(Throughput::Elements(100));

@@ -1398,10 +1398,6 @@ impl Sim {
             ops.push(self.rng.next_u64());
         }
         let secret = self.private == Some(space);
-        // A strict ref the server accepted, lost in a restore and refused when pushed again stays on the devices
-        // that read it from the log (design §6.5): where restores happen, strict refs point only at notes nobody
-        // creates, which the server always refuses (readable spaces) or always takes (the private space).
-        let restores = self.cfg.restore > 0.0;
         let schema_coll = CollectionId(1);
         let d = &mut self.devs[i];
         // Notes the device holds: it may write half of their merge group and the store writes the rest.
@@ -1439,7 +1435,7 @@ impl Sim {
                         // when a delete got there first); now and then at one nobody created (always refused in
                         // readable spaces), or cleared; or a plain ref, which may dangle.
                         1 if v % 5 == 2 => {
-                            let n = if restores { 6 + (v / 5) % 2 } else { (v / 5) % 8 };
+                            let n = (v / 5) % 8;
                             let pin = match live.get(n as usize) {
                                 Some(true) | None => {
                                     Value::Uuid(*RecordId::derived(space, schema_coll, &[n as u8]).as_bytes())

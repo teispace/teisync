@@ -447,10 +447,11 @@ impl ClientCodec {
                 account_feed: account.is_some(),
                 account_cursor: account.unwrap_or_default(),
             }),
-            Outgoing::Push { space, changes } => {
+            Outgoing::Push { space, changes, again } => {
                 let request_id = self.request(About::Push(space));
                 Body::Push(pb::Push {
                     request_id,
+                    again: u32::try_from(again.min(changes.len())).unwrap_or(u32::MAX),
                     changes: changes.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
                 })
             }
@@ -690,7 +691,8 @@ impl ServerCodec {
                     return Err(ProtoError::Missing("one space per push"));
                 }
                 self.requests.insert(About::Push(space), p.request_id);
-                ClientFrame::Msg(Outgoing::Push { space, changes })
+                let again = usize::try_from(p.again).unwrap_or(usize::MAX).min(changes.len());
+                ClientFrame::Msg(Outgoing::Push { space, changes, again })
             }
             Body::Fetch(f) if f.records.is_empty() && is_keys(f.scope.as_ref()) => {
                 let space = space_of(f.scope.as_ref())?;
