@@ -111,7 +111,9 @@ pub(crate) async fn fetch(
         kind: None,
         retry_after_ms: None,
     };
-    let page = pb::SnapshotPage::decode(bytes).map_err(|_| bad("no SnapshotPage"))?;
+    // From a slice, as every other message is decoded: from `Bytes` prost would compile its whole decoder again for
+    // that buffer type (about 30 KB of the mobile libraries), and the fields are copied out either way.
+    let page = pb::SnapshotPage::decode(bytes.as_ref()).map_err(|_| bad("no SnapshotPage"))?;
     let mut records = Vec::with_capacity(page.records.len());
     for r in page.records {
         let Some(pb::snapshot_record::Body::Plain(m)) = r.body else { return Err(bad("a sealed record")) };
