@@ -949,8 +949,11 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     sequence in the space may too within 14 days of the restore. Its commit clears the mark. Changes at or below the stored seq are
     answered `duplicate`, by change id while the dedupe row is there and by device seq after.
   - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
-    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
-    epoch from every `Welcome`. When it changes, the device:
+    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and an empty
+    copy of each one the server refused for good, which took its turn in the device sequence: a server restored
+    from before the refusal waits for that turn, and the empty copy takes it again ("Couldn't sync" keeps the change
+    as the refusal listed it, and nothing is undone or applied again, whatever the restored server answers). It
+    notes the epoch from every `Welcome`. When it changes, the device:
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
       it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
       is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;

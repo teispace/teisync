@@ -191,6 +191,11 @@ pub(crate) fn repush_taken(
     now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    // An empty copy of a change refused before: the server took its turn, and there is nothing to apply (the log
+    // brings the empty change like another device's).
+    if crate::store::is_discarded(&cs) && ops.is_none() {
+        return Ok(ChangeTags::default());
+    }
     let mut touched = cs.ops.clone();
     let apply = match ops {
         Some(ops) => ops,
@@ -250,9 +255,19 @@ pub(crate) fn repush_refused(
     message: &str,
 ) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    // An empty copy of a change refused before only takes its turn again: "Couldn't sync" keeps the change as the
+    // first refusal listed it, and there is nothing to undo.
+    if crate::store::is_discarded(&cs) {
+        return Ok(ChangeTags::default());
+    }
     conn.exec(
         "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
+    )?;
+    // Refused now, it goes again after another restore only to take its turn.
+    conn.exec(
+        "UPDATE _ts_acked SET body = ?2 WHERE change_id = ?1",
+        params![change.as_bytes(), enc(&crate::store::emptied(&cs))?],
     )?;
     if applied {
         return Ok(ChangeTags::default());

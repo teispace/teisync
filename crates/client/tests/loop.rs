@@ -778,6 +778,75 @@ fn a_rule_space_syncs_through_bucket_pages_only() {
     assert_eq!(store.list(team, "task", false).unwrap().len(), 0);
 }
 
+/// Own writes in a space that syncs by rules stay until a stream status lets go of those no subscription holds, so
+/// the device reads its subscriptions again once its push queue drains. A queue whose last batch the server only
+/// refused for good (a strict ref at a record in Trash) drains too: the device still reads them again, or an own
+/// write acknowledged earlier stays for ever.
+#[test]
+fn a_push_queue_that_ends_in_a_refusal_still_reads_the_subscriptions_again() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(RULES).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock))).unwrap();
+    let mut engine = SyncEngine::new(9);
+    let team = SpaceId::new_v7(1);
+    let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![teisync_foundation::SpaceGrant { kind: "team".into(), ..grant(team) }],
+        feed: None,
+        backend_epoch: [0; 16],
+    };
+    engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
+    // The subscription has read its bucket in the space.
+    let bucket = teisync_foundation::BucketId([3; 16]);
+    let upto = teisync_foundation::BucketPos::at(Seq(1));
+    let after = teisync_foundation::BucketPos::START;
+    let page = Incoming::Rows {
+        id,
+        space: team,
+        bucket,
+        after,
+        upto,
+        records: vec![],
+        removed: vec![],
+        reset: false,
+        more: false,
+    };
+    engine.handle(&mut store, 1_000, Event::Received(page)).unwrap();
+    let status = Incoming::StreamStatus { id, buckets: vec![(team, bucket)], since: None };
+    engine.handle(&mut store, 1_000, Event::Received(status)).unwrap();
+
+    // Two writes go up in one push: the server takes the first and asks for the second again (so many per push).
+    let mut changes = Vec::new();
+    for title in ["taken", "refused"] {
+        let ((), c) = store.write(team, |w| w.create("task", [("title", title.into())]).map(|_| ())).unwrap();
+        changes.push(c.unwrap());
+    }
+    let pushed = |acts: &[Action]| {
+        acts.iter().any(|a| matches!(a, Action::Send(Outgoing::Push { space, .. }) if *space == team))
+    };
+    let subscribed = |acts: &[Action]| acts.iter().any(|a| matches!(a, Action::Send(Outgoing::Subscribe { .. })));
+    assert!(pushed(&engine.handle(&mut store, 1_001, Event::LocalWrite(team)).unwrap()));
+    let later = PushOutcome::Rejected { kind: ErrorKind::Quota, message: "at most 1".into(), retryable: true };
+    let results = vec![(changes[0], PushOutcome::Accepted(Seq(1))), (changes[1], later)];
+    let acts =
+        engine.handle(&mut store, 1_002, Event::Received(Incoming::PushResult { space: team, results })).unwrap();
+    assert!(pushed(&acts) && !subscribed(&acts), "the second goes up again at once; the queue hasn't drained");
+    assert!(store.holds_own(team).unwrap());
+
+    // The server refuses it for good: the queue has drained, and the subscriptions are read again.
+    let refused =
+        PushOutcome::Rejected { kind: ErrorKind::Invalid, message: "missing_ref: …".into(), retryable: false };
+    let results = vec![(changes[1], refused)];
+    let acts =
+        engine.handle(&mut store, 1_003, Event::Received(Incoming::PushResult { space: team, results })).unwrap();
+    assert!(subscribed(&acts), "{acts:?}");
+    assert_eq!(store.couldnt_sync().unwrap().len(), 1);
+}
+
 /// Local-only data (#169) never appears in a push: not a `sync = false` collection, not a local space.
 #[test]
 fn local_data_never_goes_up() {
