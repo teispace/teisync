@@ -19,4 +19,17 @@ public interface HandOverReplyOrBuilder extends
    * @return The device.
    */
   com.google.protobuf.ByteString getDevice();
+
+  /**
+   * <pre>
+   * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+   * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+   * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+   * signed in until then.
+   * </pre>
+   *
+   * <code>bool rekeyed = 2;</code>
+   * @return The rekeyed.
+   */
+  boolean getRekeyed();
 }

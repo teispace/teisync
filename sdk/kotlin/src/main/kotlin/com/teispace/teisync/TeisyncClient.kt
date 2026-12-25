@@ -1160,17 +1160,20 @@ public class TeisyncClient(
 
     /**
      * Moves the account to the new phone a link this device approved ([linkApprove]), and takes this device out of it
-     * (design §7.4): waits up to [waitMs] for the new device to sign in with the keys, grants it the account's current
-     * box key when it has none (so it reads every private space's history), then removes this device on the server;
-     * the new device moves the account's keys on. Returns the new device's id (16 bytes). Throws INVALID while changes
-     * or uploads haven't reached the server ([flush] or discard them first), or when the new device doesn't sign in in
-     * time (this device stays in the account; call it again), and NOT_FOUND for a link this client didn't approve.
-     * Afterwards sync stops: [wipe], then remove the account root key and the sign-in from the Keystore. Needs the
-     * network.
+     * (design §7.4): waits up to [waitMs] for the new device to sign in with the keys (the one device that joined
+     * since [linkBegin]), grants it the account's current box key when it has none (so it reads every private space's
+     * history), then removes this device on the server; the new device moves the account's keys on. Returns the new
+     * device's id (`device`, 16 bytes) and whether this device saw it move the keys on (`rekeyed`; when false, keep
+     * the new phone online and signed in a while). Throws INVALID for a link begun but not approved, while changes or
+     * uploads haven't reached the server (let them sync, or discard them, first), when more than one device joined
+     * meanwhile (revoke the one that isn't the new phone), or when the new device doesn't sign in in time (this
+     * device stays in the account; call it again), and NOT_FOUND for a link this client didn't begin. Writes that
+     * would sync are refused from the start until it fails, or for good once it succeeded. Afterwards sync stops:
+     * [wipe], then remove the account root key and the sign-in from the Keystore. Needs the network.
      */
-    public suspend fun handOver(linkId: String, waitMs: Long = 60_000): ByteString {
+    public suspend fun handOver(linkId: String, waitMs: Long = 60_000): HandOverReply {
         if (waitMs < 0) throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "waitMs must be 0 or more")
-        val reply = HandOverReply.parseFrom(
+        return HandOverReply.parseFrom(
             call(
                 Method.METHOD_HAND_OVER,
                 handOverRequest {
@@ -1179,7 +1182,6 @@ public class TeisyncClient(
                 },
             ),
         )
-        return reply.device
     }
 
     /**

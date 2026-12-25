@@ -625,6 +625,10 @@ fn the_c_abi_hands_the_account_to_a_new_phone() {
     let begun = old.ok::<pb::LinkBeginReply>(Method::LinkBegin, &pb::LinkBeginRequest { request: asked.payload });
     assert_eq!(shown.recv_timeout(Duration::from_secs(30)).unwrap().0, TsyncStatus::Ok);
     let finished = ask.begin(Method::LinkFinish, &pb::LinkFinishRequest { id: asked.id });
+    // A link only begun hands nothing over.
+    let begun_only = pb::HandOverRequest { id: begun.id.clone(), wait_ms: 0 };
+    let refused = old.call::<pb::HandOverReply>(Method::HandOver, &begun_only);
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Invalid);
     let _: pb::LinkApproveReply = old.ok(Method::LinkApprove, &pb::LinkApproveRequest { id: begun.id.clone() });
     let (status, out) = finished.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(status, TsyncStatus::Ok);
@@ -638,8 +642,9 @@ fn the_c_abi_hands_the_account_to_a_new_phone() {
     let new = open("dave-new", Some(root));
     let _: pb::StartReply = new.ok(Method::Start, &pb::StartRequest {});
     let hand_over = pb::HandOverRequest { id: begun.id, wait_ms: 10_000 };
-    let to = old.ok::<pb::HandOverReply>(Method::HandOver, &hand_over).device;
-    assert_eq!(to, new.1, "the new phone");
+    let out = old.ok::<pb::HandOverReply>(Method::HandOver, &hand_over);
+    assert_eq!(out.device, new.1, "the new phone");
+    assert!(out.rekeyed, "nothing sealed yet: no keys to move");
     let devices = new.ok::<pb::DevicesReply>(Method::Devices, &pb::DevicesRequest {}).devices;
     assert!(devices.iter().any(|d| d.device == old.1 && d.revoked_ms.is_some()), "the old phone is removed");
     assert!(devices.iter().any(|d| d.device == new.1 && d.revoked_ms.is_none()));

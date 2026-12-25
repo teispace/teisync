@@ -60,6 +60,53 @@ public  final class HandOverReply extends
     device_ = getDefaultInstance().getDevice();
   }
 
+  public static final int REKEYED_FIELD_NUMBER = 2;
+  private boolean rekeyed_;
+  /**
+   * <pre>
+   * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+   * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+   * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+   * signed in until then.
+   * </pre>
+   *
+   * <code>bool rekeyed = 2;</code>
+   * @return The rekeyed.
+   */
+  @java.lang.Override
+  public boolean getRekeyed() {
+    return rekeyed_;
+  }
+  /**
+   * <pre>
+   * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+   * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+   * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+   * signed in until then.
+   * </pre>
+   *
+   * <code>bool rekeyed = 2;</code>
+   * @param value The rekeyed to set.
+   */
+  private void setRekeyed(boolean value) {
+    
+    rekeyed_ = value;
+  }
+  /**
+   * <pre>
+   * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+   * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+   * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+   * signed in until then.
+   * </pre>
+   *
+   * <code>bool rekeyed = 2;</code>
+   */
+  private void clearRekeyed() {
+
+    rekeyed_ = false;
+  }
+
   public static com.teispace.teisync.proto.client.v1.HandOverReply parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -201,6 +248,55 @@ public  final class HandOverReply extends
       return this;
     }
 
+    /**
+     * <pre>
+     * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+     * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+     * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+     * signed in until then.
+     * </pre>
+     *
+     * <code>bool rekeyed = 2;</code>
+     * @return The rekeyed.
+     */
+    @java.lang.Override
+    public boolean getRekeyed() {
+      return instance.getRekeyed();
+    }
+    /**
+     * <pre>
+     * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+     * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+     * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+     * signed in until then.
+     * </pre>
+     *
+     * <code>bool rekeyed = 2;</code>
+     * @param value The rekeyed to set.
+     * @return This builder for chaining.
+     */
+    public Builder setRekeyed(boolean value) {
+      copyOnWrite();
+      instance.setRekeyed(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+     * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+     * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+     * signed in until then.
+     * </pre>
+     *
+     * <code>bool rekeyed = 2;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearRekeyed() {
+      copyOnWrite();
+      instance.clearRekeyed();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.HandOverReply)
   }
   @java.lang.Override
@@ -218,9 +314,11 @@ public  final class HandOverReply extends
       case BUILD_MESSAGE_INFO: {
           java.lang.Object[] objects = new java.lang.Object[] {
             "device_",
+            "rekeyed_",
           };
           java.lang.String info =
-              "\u0000\u0001\u0000\u0000\u0001\u0001\u0001\u0000\u0000\u0000\u0001\n";
+              "\u0000\u0002\u0000\u0000\u0001\u0002\u0002\u0000\u0000\u0000\u0001\n\u0002\u0007" +
+              "";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

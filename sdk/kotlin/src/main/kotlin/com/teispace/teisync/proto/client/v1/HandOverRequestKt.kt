@@ -13,12 +13,14 @@ public inline fun handOverRequest(block: com.teispace.teisync.proto.client.v1.Ha
 /**
  * ```
  * Moves the account to the new phone a link this device approved, and takes this device out of it: waits for the new
- * device to sign in with the keys, grants it the account's current box key when it has none (so it reads every
- * private space's history), then removes this device on the server; the new device moves the account's keys on.
- * Refused (INVALID) while changes or uploads haven't reached the server (flush or discard them first), and when the
- * new device doesn't sign in within wait_ms (this device stays in the account; call it again). On success sync stops
- * and this engine does no more key work: wipe it (METHOD_WIPE) and remove the account root key and the sign-in from
- * the platform key store.
+ * device to sign in with the keys (the one device that joined since LINK_BEGIN), grants it the account's current box
+ * key when it has none (so it reads every private space's history), then removes this device on the server; the new
+ * device moves the account's keys on. Refused (INVALID) for a link begun but not approved, while changes or uploads
+ * haven't reached the server (flush or discard them first), when more than one device joined since LINK_BEGIN
+ * (revoke the one that isn't the new phone), and when the new device doesn't sign in within wait_ms (this device
+ * stays in the account; call it again). From the start until it fails, or for good once it succeeded, writes that
+ * would sync are refused. On success sync stops and this engine does no more key work: wipe it (METHOD_WIPE) and
+ * remove the account root key and the sign-in from the platform key store.
  * ```
  *
  * Protobuf type `teisync.client.v1.HandOverRequest`

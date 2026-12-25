@@ -57,6 +57,37 @@ public object HandOverReplyKt {
     public fun clearDevice() {
       _builder.clearDevice()
     }
+
+    /**
+     * ```
+     * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+     * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+     * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+     * signed in until then.
+     * ```
+     *
+     * `bool rekeyed = 2;`
+     */
+    public var rekeyed: kotlin.Boolean
+      @kotlin.jvm.JvmName("getRekeyed")
+        get() = _builder.rekeyed
+      @kotlin.jvm.JvmName("setRekeyed")
+        set(value) {
+        _builder.rekeyed = value
+      }
+    /**
+     * ```
+     * Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+     * what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+     * box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+     * signed in until then.
+     * ```
+     *
+     * `bool rekeyed = 2;`
+     */
+    public fun clearRekeyed() {
+      _builder.clearRekeyed()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.HandOverReply.copy(block: `com.teispace.teisync.proto.client.v1`.HandOverReplyKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.HandOverReply =

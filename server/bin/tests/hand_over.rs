@@ -135,12 +135,16 @@ async fn the_old_phone_hands_the_account_to_the_new_one() {
     let (shown, approval) = tokio::join!(req.code(), old.link_begin(&payload));
     let (shown, approval) = (shown.unwrap(), approval.unwrap());
     assert_eq!(approval.code(), shown);
+    // Only an approved link hands over.
+    let e = old.hand_over(&approval, Duration::ZERO).await.unwrap_err();
+    assert!(e.to_string().contains("approve the link first"), "{e}");
     old.link_approve(&approval).await.unwrap();
     let linked = Arc::new(req.finish().await.unwrap());
 
-    // The new phone hasn't signed in yet: nothing to hand over to, and the old phone stays in the account.
+    // The new phone hasn't signed in yet: nothing to hand over to, and the old phone stays in the account. Writes
+    // are taken again once it failed.
     let e = old.hand_over(&approval, Duration::from_millis(300)).await.unwrap_err();
-    assert!(matches!(e, teisync::Error::NotConfigured(_)), "{e:?}");
+    assert!(e.to_string().contains("hasn't signed in"), "{e}");
     assert!(active(&old).await.contains(&device(&old)));
 
     // A write that hasn't reached the server holds the hand-over back: nothing syncs from a removed device.
@@ -151,22 +155,58 @@ async fn the_old_phone_hands_the_account_to_the_new_one() {
     old.start();
     assert!(old.flush(Duration::from_secs(10)).await.unwrap().is_empty(), "the write synced");
 
-    // The new phone signs in with the keys; the old one hands over and leaves.
+    // The new phone signs in with the keys, and so does a device recovered with the code meanwhile: the old phone
+    // can't tell which is the new phone, so it refuses rather than guess, and stays.
+    let code = teisync::keys::RecoveryCode::generate().unwrap();
+    old.save_recovery(&code).await.unwrap();
+    let recovered = Arc::new(teisync::recover(&url, &token, &code).await.unwrap());
     let new = client(&alice, "alice-new", linked);
-    tokio::time::timeout(Duration::from_secs(10), new.status().wait_for(|s| *s == SyncStatus::Live))
-        .await
-        .unwrap()
-        .unwrap();
+    let other = client(&alice, "alice-recovered", recovered);
+    for c in [&new, &other] {
+        tokio::time::timeout(Duration::from_secs(10), c.status().wait_for(|s| *s == SyncStatus::Live))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let other_id = device(&other);
+    for _ in 0..250 {
+        let listed = active(&old).await;
+        if listed.contains(&other_id) && listed.contains(&device(&new)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let e = old.hand_over(&approval, Duration::from_secs(10)).await.unwrap_err();
+    assert!(e.to_string().contains("more than one device"), "{e}");
+    assert!(active(&old).await.contains(&device(&old)));
+    let (fourth, _) = old.write(space, |w| w.create("note", [("body", "after a refusal".into())])).unwrap();
+    assert!(old.flush(Duration::from_secs(10)).await.unwrap().is_empty(), "writes are taken again");
+    // The user revokes the device that isn't the new phone; then the old phone hands over to the one left.
+    other.stop();
+    old.revoke_device(other_id).await.unwrap();
+    let generation = account_box(&addr, &alice).await.unwrap().generation();
+
+    // From the start of the hand-over, writes that would sync are refused, and they stay refused once it is done.
     let old_id = device(&old);
-    let to = old.hand_over(&approval, Duration::from_secs(10)).await.unwrap();
-    assert_eq!(to, device(&new), "the device the link brought in");
+    let (out, refused) = tokio::join!(old.hand_over(&approval, Duration::from_secs(10)), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        old.write(space, |w| w.create("note", [("body", "lost on the way out".into())])).is_err()
+    });
+    let out = out.unwrap();
+    assert!(refused, "a write during the hand-over is refused");
+    assert!(old.write(space, |w| w.create("note", [("body", "too late".into())])).is_err());
+    assert_eq!(out.device, device(&new), "the device the link brought in");
+    assert!(out.rekeyed, "the old phone saw the new one move the account's keys on");
     let listed = new.devices().await.unwrap();
     assert!(listed.iter().any(|d| d.device == old_id && d.revoked_ms.is_some()), "the old phone is removed");
 
     // The new phone reads the space's whole history, the notes sealed on the newer box key too.
-    for (note, text) in
-        [(first, "before the tablet went"), (second, "on the new box key"), (third, "written on the way out")]
-    {
+    for (note, text) in [
+        (first, "before the tablet went"),
+        (second, "on the new box key"),
+        (third, "written on the way out"),
+        (fourth, "after a refusal"),
+    ] {
         eventually("the new phone reads the history", || body(&new, space, note) == Some(Value::from(text))).await;
     }
 
@@ -199,5 +239,5 @@ async fn the_old_phone_hands_the_account_to_the_new_one() {
 
     // The old phone did no more key work and is wiped by the app.
     old.wipe().unwrap();
-    drop((old, new, tablet, b));
+    drop((old, new, other, tablet, b));
 }

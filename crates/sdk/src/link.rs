@@ -194,6 +194,8 @@ pub struct LinkApproval {
     /// The account's active devices when this device began answering: the new device holds no key yet, so it
     /// registers only after, and [`crate::Client::hand_over`] knows it from every device listed here.
     pub(crate) before: Vec<DeviceId>,
+    /// Set once [`crate::Client::link_approve`] handed the keys over: only then may this device hand the account over.
+    approved: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for LinkApproval {
@@ -211,6 +213,11 @@ impl LinkApproval {
     /// The six digits the new device shows too. Approve only when the user confirms they match.
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    /// Whether this device approved it ([`crate::Client::link_approve`] succeeded).
+    pub fn approved(&self) -> bool {
+        self.approved.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -265,7 +272,15 @@ impl crate::private::Keys {
             return Err(bad("the new device's nonce doesn't match its commitment"));
         }
         let code = code(&id, &key, &n_nonce, &t_nonce);
-        Ok(LinkApproval { id, key, n_nonce, t_nonce, code, before })
+        Ok(LinkApproval {
+            id,
+            key,
+            n_nonce,
+            t_nonce,
+            code,
+            before,
+            approved: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     pub(crate) async fn link_approve(&self, approval: &LinkApproval) -> Result<(), Error> {
@@ -273,7 +288,9 @@ impl crate::private::Keys {
         let answer = LinkAnswer::new(self.ring.account(), &a.id, &a.key, &a.n_nonce, &a.t_nonce)
             .and_then(|x| x.to_bytes())
             .map_err(|e| Error::Keys(teisync_client::KeysError::Crypto(e)))?;
-        self.api().put(&a.id, "answer", json!({ "answer": hex(&answer) })).await
+        self.api().put(&a.id, "answer", json!({ "answer": hex(&answer) })).await?;
+        a.approved.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub(crate) async fn link_deny(&self, id: &str) -> Result<(), Error> {

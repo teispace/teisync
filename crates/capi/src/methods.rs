@@ -658,9 +658,9 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
         Method::HandOver => {
             let r: pb::HandOverRequest = decode(req)?;
             let approval = Remote::get(&remote.approvals, &r.id)?;
-            let device = client.hand_over(&approval, std::time::Duration::from_millis(r.wait_ms)).await.map_err(sdk)?;
+            let out = client.hand_over(&approval, std::time::Duration::from_millis(r.wait_ms)).await.map_err(sdk)?;
             Remote::forget(&remote.approvals, &r.id);
-            pb::HandOverReply { device: device.as_bytes().to_vec() }.encode_to_vec()
+            pb::HandOverReply { device: out.device.as_bytes().to_vec(), rekeyed: out.rekeyed }.encode_to_vec()
         }
         Method::LinkDeny => {
             let id = decode::<pb::LinkDenyRequest>(req)?.id;

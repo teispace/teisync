@@ -51,6 +51,8 @@ pub struct Store {
     pub(crate) window_ttl_ms: u64,
     /// Signs creates in `signed` collections (design §7.8), when the client gave it this device's keys.
     pub(crate) signer: Option<Arc<dyn crate::RecordSigner>>,
+    /// Writes that would go to the server are refused ([`Store::close_outbox`]).
+    outbox_closed: bool,
 }
 
 impl std::fmt::Debug for Store {
@@ -113,6 +115,7 @@ impl Store {
             listeners: Vec::new(),
             window_ttl_ms: WINDOW_TTL_MS,
             signer: None,
+            outbox_closed: false,
         };
         store.follow_visibility()?;
         Ok(store)
@@ -283,6 +286,13 @@ impl Store {
         }
     }
 
+    /// Refuses (`true`) or takes again (`false`) writes that would go to the server: a device handing its account
+    /// over closes its outbox before it checks it is empty, so nothing written after the check is lost. Writes to
+    /// local-only data still apply. Not kept in the database: a new open takes writes.
+    pub fn close_outbox(&mut self, closed: bool) {
+        self.outbox_closed = closed;
+    }
+
     /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit,
     /// except local-only data (a local space, a `sync = false` collection), which is applied and never uploaded.
     /// Returns `f`'s result and the change id (`None` when nothing goes to the server).
@@ -344,6 +354,11 @@ impl Store {
                 "collection {} has visibility, which a private space can't enforce",
                 c.name
             )));
+        }
+        if self.outbox_closed {
+            return Err(StoreError::Invalid(
+                "this device is leaving its account: writes that would sync are refused".into(),
+            ));
         }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
         let (device_seq, applied): (i64, i64) = tx.row(
