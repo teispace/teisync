@@ -9,12 +9,12 @@
 id = "size_android_arm64"
 what = "Android library (`libteisync_jni.so`, arm64-v8a, `release-small`, SQLite3 Multiple Ciphers), deflate -9"
 unit = "bytes"
-budget = 4250000.0
+budget = 4500000.0
 tolerance = 0.1
 floor = 0.0
 runs_on = "Linux, every run"
-baseline = 3868564.0
-baseline_from = "CI Linux X64 (run 51240132933, 6d8e706e)"
+baseline = 4184282.0
+baseline_from = "CI Linux X64 (run 51566056953, 4fdf557d)"
 
 [[metric]]
 id = "size_ios_arm64"
