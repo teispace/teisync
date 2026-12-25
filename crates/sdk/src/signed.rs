@@ -21,6 +21,7 @@ pub(crate) fn open_ring(
 ) -> Result<Option<Arc<teisync_client::StoreKeyring>>, Error> {
     let Some(account) = &config.account else { return Ok(None) };
     let ring = Arc::new(teisync_client::StoreKeyring::open(store, account.clone())?);
+    ring.set_group_keys_policy(config.group_keys);
     if let Some(keys) = teisync_client::Keyring::device_keys(ring.as_ref()) {
         let cert = ring.cert(config.clock.now_ms());
         store.set_record_signer(Some(Arc::new(teisync_client::signed::DeviceSigner::new(keys, cert))));
@@ -71,5 +72,32 @@ impl RecordSignature {
             edited: check.edited.into_iter().map(name).collect(),
             problem: check.problem,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use teisync_schema::Schema;
+
+    use super::*;
+    use crate::keys::{AccountKeys, GroupKeysPolicy};
+
+    #[test]
+    fn the_keyring_takes_the_configs_group_keys_policy() {
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let off = GroupKeysPolicy::default().with_auto_mls(false).with_mls_threshold(50);
+        let config = Config::new(schema.clone()).account(account.clone()).group_keys(off);
+        let mut store = Store::open_in_memory(schema.clone(), config.clock.clone()).unwrap();
+        let ring = open_ring(&mut store, &config).unwrap().unwrap();
+        assert_eq!(ring.group_keys_policy(), off);
+        // By default the switch is on, above 200 members (and inert while no MLS implementation is compiled in).
+        let config = Config::new(schema.clone()).account(account);
+        let mut store = Store::open_in_memory(schema, config.clock.clone()).unwrap();
+        let ring = open_ring(&mut store, &config).unwrap().unwrap();
+        let policy = ring.group_keys_policy();
+        assert!(policy.auto_mls && policy.mls_threshold == 200);
     }
 }

@@ -1571,6 +1571,17 @@ without encryption, still signed.
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
   migration**: only how keys reach devices changes.
+- **Group keys** (#186, phase 2 groundwork; details in `docs/research/mls-phase2.md` §7). A membership entry
+  `SetGroupKeys { keys: hpke | mls(suite) }` by an admin, followed by that admin's `Rotate`, switches how the space's
+  keys travel from that epoch on; switching back is the same entry and a phase-1 rotation. In an MLS space any member
+  may `Rotate`, and the epoch's key comes from the MLS commit posted with it, a new key event (`KeyPayload::Mls`: a
+  commit, a welcome or a group info, MLS bytes opaque to the server, signed by the posting account under
+  `mls-event`). `EK[n]` there is `HKDF(salt = EK[a].subkey("mls"), ikm = MLS-Exporter("teisync/v1/epoch",
+  space_id ‖ n, 32), info = "teisync/v1/epoch" ‖ space_id ‖ n)`, with `EK[a]` the space's newest phase-1 epoch key
+  before `n` (an admin's phase-1 rotation of an MLS space, with hybrid wraps, renews it). Members check every commit
+  against the log: the membership log leads and MLS follows. *Compatibility:* additive (a new entry, a new key event,
+  one HKDF purpose); a space that never switches writes the bytes it wrote before, and a version from before this
+  can't read the log of a space that switched.
 
 ### 7.4 Recovery
 
