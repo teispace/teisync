@@ -1,2 +1,2 @@
-change: §4.2, §6.2, §6.5: a push says how many of its changes, first, go again after a server restore (`Push.again`, sync.v1 field 3); a server restored in the last 14 days takes those back without the strict-ref check, which still holds for new writes
+change: §4.2, §6.2, §6.5: a push says how many of its changes, first, go again after a server restore (`Push.again`, sync.v1 field 3: those queued, and those pushed before it with no answer back); the server takes those without the strict-ref check, which still holds for new writes
 why: a strict ref taken before a restore was refused when pushed again if its target had not come back yet, so the devices that had read it differed from the server for good (#445)

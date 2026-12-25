@@ -88,7 +88,9 @@ impl Store {
                 "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
                  SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
                 [since],
-            )?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
+            )?;
+            // Pushed before the restore with no answer back: the old server may have taken them (#445).
+            tx.exec("UPDATE _ts_outbox SET sent = 2 WHERE sent IS NOT NULL", [])?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
             // they go pending until the log read again gives them their seqs anew (design §4.2).
             crate::claims::unsequence(&tx, &self.schema)?;
         }
@@ -114,13 +116,26 @@ impl Store {
         Ok(())
     }
 
-    /// Whether `change` is queued to go again after a server restore (the server took it once before the restore).
+    /// Whether `change` goes again after a server restore: the server took it before the restore (it is queued to
+    /// go again), or may have (it was pushed before the restore and no answer came back).
     pub fn pushed_again(&self, change: ChangeId) -> Result<bool, StoreError> {
         Ok(self.conn.row(
-            "SELECT EXISTS (SELECT 1 FROM _ts_repush WHERE change_id = ?1)",
+            "SELECT EXISTS (SELECT 1 FROM _ts_repush WHERE change_id = ?1) \
+             OR EXISTS (SELECT 1 FROM _ts_outbox WHERE change_id = ?1 AND sent = 2)",
             [change.as_bytes()],
             |r| r.get(0),
         )?)
+    }
+
+    /// The engine pushed `changes`: once a server restore is noticed, those still in the outbox go again as changes
+    /// the old server may have taken ([`Store::pushed_again`]).
+    pub fn pushed(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
+        let mut st =
+            self.conn.prepare_cached("UPDATE _ts_outbox SET sent = 1 WHERE change_id = ?1 AND sent IS NULL")?;
+        for c in changes {
+            st.execute([c.as_bytes()])?;
+        }
+        Ok(())
     }
 
     /// Change sets queued to go again after a server restore, in all spaces.

@@ -959,9 +959,8 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// [`Server::push`], where the first `again` of `changes` go again after a server restore (design §6.5): the
-    /// server took them once before it. A server restored in the last 14 days doesn't refuse such a change for a
-    /// strict ref at no live record (`missing_ref`, design §4.2), when it could have been taken before the
-    /// restore (its clock); every other check holds. Elsewhere `again` changes nothing.
+    /// server took them before it, or may have. Such a change isn't refused for a strict ref at no live record
+    /// (`missing_ref`, design §4.2, #445); every other check holds.
     pub async fn push_again(
         &self,
         session: &Session,
@@ -983,31 +982,22 @@ impl<S: SyncStore> Server<S> {
         Ok(pushed)
     }
 
-    /// Per change of a pass: whether its push sends it again after a server restore (design §6.5) and the server
-    /// could have taken it before that restore (its clock is within drift of the restore's time), on a server
-    /// restored in the last 14 days. Such a change was taken once, so a strict ref of it is not refused for its
-    /// target missing now (#445): the target's own change may come back after it, or not at all.
-    async fn taken_before(
-        &self,
-        units: &[Unit<'_>],
-        ranges: &[std::ops::Range<usize>],
-        changes: &[Envelope],
-    ) -> Result<Vec<bool>, CoreError> {
+    /// Per change of a pass: whether its push sends it again after a server restore (design §6.5): the server
+    /// took it before the restore, or may have (it went up and no answer came back). A strict ref of such a change
+    /// isn't refused for its target missing now (#445): the target's own change may come back after it, or not at
+    /// all. The server can't always tell it was restored (a backup from before any device sequence, its epoch row
+    /// deleted), so the device's word decides; a strict ref is no access rule (a member may delete its target).
+    fn taken_before(units: &[Unit<'_>], ranges: &[std::ops::Range<usize>], len: usize) -> Vec<bool> {
         if units.iter().all(|u| u.again == 0) {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let since = i64::try_from(self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS)).unwrap_or(i64::MAX);
-        let Some(restored_ms) = self.store.restore_state().await?.restored_ms.filter(|at| *at >= since) else {
-            return Ok(Vec::new());
-        };
-        let restored_ms = u64::try_from(restored_ms).unwrap_or(0);
-        let mut out = vec![false; changes.len()];
+        let mut out = vec![false; len];
         for (u, r) in units.iter().zip(ranges) {
             for i in r.clone().take(u.again) {
-                out[i] = teisync_foundation::within_drift(changes[i].hlc(), restored_ms);
+                out[i] = true;
             }
         }
-        Ok(out)
+        out
     }
 
     async fn push_within(
@@ -1160,7 +1150,7 @@ impl<S: SyncStore> Server<S> {
             changes.append(&mut u.changes);
             ranges.push(start..changes.len());
         }
-        let taken_before = self.taken_before(&units, &ranges, &changes).await?;
+        let taken_before = Self::taken_before(&units, &ranges, changes.len());
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
         let known: HashMap<ChangeId, KnownOutcome> =
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
@@ -2445,7 +2435,7 @@ struct Gates<'s> {
     trash: Option<TrashGate>,
     /// The records strict refs point at (design §4.2), when the changes write any.
     refs: Option<StrictRefs<'s>>,
-    /// Per change: pushed again after a restore, and could have been taken before it ([`Server::taken_before`]).
+    /// Per change: pushed again after a server restore ([`Server::taken_before`]).
     taken_before: Vec<bool>,
     /// The generations of the resettable fields the changes reset (design §4.2), when they reset any.
     generations: Option<Generations>,

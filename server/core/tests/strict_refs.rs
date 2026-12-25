@@ -173,8 +173,7 @@ async fn push_queue(
 
 /// After a server restore (design §6.5), a strict ref the server took before it goes again and is taken again,
 /// though its target's change hasn't come back yet (#445): it was valid once, and may dangle as after a delete.
-/// A new write pointing at the missing target is still refused, and so is a change flagged as going again on a
-/// server that was never restored.
+/// A new write pointing at the missing target is still refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_strict_ref_pushed_again_after_a_restore_is_taken_again() {
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
@@ -210,14 +209,10 @@ async fn a_strict_ref_pushed_again_after_a_restore_is_taken_again() {
     assert!(accepted(&push_queue(&old, &host_old, &mut host, space).await));
     let answer = guest.write(space, |w| w.create("rsvp", [("event", id(party))])).unwrap().0;
     assert!(accepted(&push_queue(&old, &guest_old, &mut guest, space).await));
-    // Flagged as going again on a server never restored, a strict ref at nothing is still refused.
+    // A new write at nothing is refused, as ever.
     let nowhere = RecordId::new_v7(2);
     guest.write(space, |w| w.create("rsvp", [("event", id(nowhere))])).unwrap();
-    let queue: Vec<Envelope> = guest.pending(space, 10).unwrap().into_iter().map(Envelope::Plain).collect();
-    let (_, pushed) = old.handle(&guest_old, Outgoing::Push { space, changes: queue.clone(), again: 1 }).await.unwrap();
-    let got = outcomes(&pushed.unwrap());
-    assert!(missing_ref(&got[0]), "{got:?}");
-    guest.reject(queue[0].change_id(), "invalid", "missing_ref").unwrap();
+    assert!(missing_ref(&push_queue(&old, &guest_old, &mut guest, space).await[0]));
 
     // The server is restored from before both: the guest's answer comes back first, and is taken again.
     let new = open_server(&after, &schema).await;

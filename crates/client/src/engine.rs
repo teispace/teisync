@@ -1238,6 +1238,7 @@ impl SyncEngine {
                 }
                 again += 1;
             }
+            store.pushed(&changes.iter().map(Envelope::change_id).collect::<Vec<_>>())?;
             self.in_flight.insert(space, changes.len());
             out.push(Action::Send(Outgoing::Push { space, changes, again }));
         }

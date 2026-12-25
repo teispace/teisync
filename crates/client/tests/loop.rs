@@ -848,7 +848,8 @@ fn a_push_queue_that_ends_in_a_refusal_still_reads_the_subscriptions_again() {
 }
 
 /// After a server restore (design §6.5) the changes going again lead the push and the push says how many they are,
-/// so the restored server knows them from new writes (#445).
+/// so the restored server knows them from new writes (#445): those it took before, and those pushed before it whose
+/// answer never came (it may have taken them).
 #[test]
 fn a_push_after_a_restore_says_which_changes_go_again() {
     let clock = Arc::new(AtomicU64::new(1_000));
@@ -878,13 +879,26 @@ fn a_push_after_a_restore_says_which_changes_go_again() {
     let results = vec![(taken.unwrap(), PushOutcome::Accepted(Seq(1)))];
     engine.handle(&mut store, 1_002, Event::Received(Incoming::PushResult { space, results })).unwrap();
 
-    // Offline, a new write; back on a restored server, the taken change goes again ahead of it.
-    engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
+    // Another goes up and its answer is lost: the server may have taken it.
+    store.write(space, |w| w.create("note", [("body", "unanswered".into())]).map(|_| ())).unwrap();
+    let acts = engine.handle(&mut store, 1_003, Event::LocalWrite(space)).unwrap();
+    assert_eq!(push(&acts), Some((1, 0)));
+
+    // Offline, a new write; back on a restored server, the taken change and the unanswered one go again ahead of
+    // it.
+    engine.handle(&mut store, 1_004, Event::Disconnected).unwrap();
     store.write(space, |w| w.create("note", [("body", "new".into())]).map(|_| ())).unwrap();
     engine.handle(&mut store, 60_000, Event::Tick).unwrap();
     engine.handle(&mut store, 60_001, Event::Connected).unwrap();
     let acts = engine.handle(&mut store, 60_002, Event::Received(welcome(2))).unwrap();
-    assert_eq!(push(&acts), Some((2, 1)), "{acts:?}");
+    assert_eq!(push(&acts), Some((3, 2)), "{acts:?}");
+
+    // Pushed to the restored server and unanswered again, the new write stays a new write.
+    engine.handle(&mut store, 60_003, Event::Disconnected).unwrap();
+    engine.handle(&mut store, 120_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 120_001, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 120_002, Event::Received(welcome(2))).unwrap();
+    assert_eq!(push(&acts), Some((3, 2)), "{acts:?}");
 }
 
 /// Local-only data (#169) never appears in a push: not a `sync = false` collection, not a local space.
