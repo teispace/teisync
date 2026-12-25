@@ -175,6 +175,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # MLS (#186): aws-lc-sys has no pre-generated `all-bindings` for the iOS targets; its build script runs bindgen.
+      - run: cargo install --locked bindgen-cli
       - run: SOURCES_PATH=Sources/Teisync sdk/swift/scripts/release.sh "$VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

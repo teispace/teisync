@@ -7,7 +7,9 @@ use teisync_client::{Incoming, Outgoing};
 use teisync_crypto::delivery::{AccountCard, KeyPayload, SignedWrap};
 use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
 use teisync_crypto::membership::{Action, GroupKeys, Log};
-use teisync_crypto::mls::{MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MlsEvent, MlsKind};
+use teisync_crypto::mls::{
+    MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MAX_MLS_TREE_BYTES, MLS_TREES_KEPT, MlsEvent, MlsKind,
+};
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, SystemClock, TenantId};
 use teisync_server_core::{CoreError, KeyPosted, MAX_KEY_BATCH_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, Server};
@@ -268,5 +270,167 @@ async fn the_server_takes_mls_events_only_as_the_log_allows() {
         }
     }
     assert_eq!(pages, [1, 1], "the commit alone, then the group info");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A server on a fresh store, a tenant, and the store's path to remove.
+async fn server() -> (Server<SqliteStore>, TenantId, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("teisync-mls-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    (Server::new(Arc::new(store), None, Arc::new(Wall)), TenantId::new_random(), path)
+}
+
+/// How far the tests' wall clock runs ahead of the system's (key packages are capped in a time window).
+static AHEAD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The system's clock, plus [`AHEAD_MS`]. It only moves forward, so tests that share it don't mind.
+struct Wall;
+
+impl teisync_foundation::Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        SystemClock.now_ms() + AHEAD_MS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Alice's private space with Bob in it, at phase-1 epoch 1.
+async fn club(server: Server<SqliteStore>, tenant: TenantId, alice: &Who, bob: &Who) -> Fixture {
+    let space = SpaceId::new_v7(1);
+    assert!(server.create_private_space(tenant, alice.account, space, "club").await.unwrap());
+    let log = Log::genesis(space, &alice.keys).unwrap();
+    let mut s = Fixture { server, tenant, space, log: Log::replay(space, []).unwrap() };
+    let genesis = KeyPayload::Member(log.entries()[0].clone()).to_bytes().unwrap();
+    s.post(alice, log, vec![genesis]).await.unwrap();
+    let mut log = s.log.clone();
+    let add = Action::Add { account: bob.keys.identity_public(), boxk: bob.keys.box_public(), role: 2 };
+    let batch =
+        vec![Fixture::entry(&mut log, alice, add), Fixture::entry(&mut log, alice, Action::Rotate { epoch: 1 })];
+    s.post(alice, log, batch).await.unwrap();
+    s
+}
+
+/// Switches the space to MLS at `epoch`, by Alice (an admin), with the first epoch's commit.
+async fn switch(s: &mut Fixture, alice: &Who, epoch: u32) {
+    let mut log = s.log.clone();
+    let set = Fixture::entry(&mut log, alice, Action::SetGroupKeys { keys: MLS });
+    let rotate = Fixture::entry(&mut log, alice, Action::Rotate { epoch });
+    let batch = vec![set, rotate, s.commit(alice, epoch), s.mls(alice, epoch, MlsKind::GroupInfo, 500)];
+    s.post(alice, log, batch).await.unwrap();
+}
+
+/// Key packages (#186): a member's, in a phase-1 space and an MLS space, for everyone; one per account in a post;
+/// never from an invitee or an account the log doesn't name.
+#[tokio::test]
+async fn members_post_key_packages() {
+    let (server, tenant, path) = server().await;
+    let alice = register(&server, tenant).await;
+    let bob = register(&server, tenant).await;
+    let carol = register(&server, tenant).await;
+    let dave = register(&server, tenant).await;
+    let mut s = club(server, tenant, &alice, &bob).await;
+    let package = |s: &Fixture, who: &Who, epoch| s.mls(who, epoch, MlsKind::KeyPackage, 1500);
+
+    // In a phase-1 space, before any switch: stored, and delivered to every member.
+    let posted = s.post(&bob, s.log.clone(), vec![package(&s, &bob, 1)]).await.unwrap();
+    assert_eq!((payloads_for(&posted, alice.account), payloads_for(&posted, bob.account)), (1, 1));
+    let last = s.server.store().key_event_last(tenant, s.space, KeyEventKind::MlsKeyPackage, None).await.unwrap();
+    assert_eq!(last.map(|e| (e.seq, e.epoch)), Some((posted.seqs[0], 1)));
+    // One per account in a post, and never relayed (a copy could be posted again and again).
+    let twice = vec![package(&s, &bob, 1), package(&s, &bob, 1)];
+    assert_eq!(refused(s.post(&bob, s.log.clone(), twice).await), ErrorKind::Invalid);
+    let relayed = vec![package(&s, &alice, 1)];
+    assert_eq!(refused(s.post(&bob, s.log.clone(), relayed).await), ErrorKind::Forbidden);
+    // Not for a future epoch, and not from an account the log doesn't name: its own post, or relayed.
+    let future = vec![package(&s, &bob, 2)];
+    assert_eq!(refused(s.post(&bob, s.log.clone(), future).await), ErrorKind::Invalid);
+    let stranger = vec![package(&s, &dave, 1)];
+    assert_eq!(refused(s.post(&dave, s.log.clone(), stranger.clone()).await), ErrorKind::Forbidden);
+    assert_eq!(refused(s.post(&bob, s.log.clone(), stranger).await), ErrorKind::Forbidden, "relayed");
+
+    // Not from an invitee (it can't be added before it accepts).
+    let mut log = s.log.clone();
+    let invite = Action::Invite { account: carol.keys.identity_public(), boxk: carol.keys.box_public(), role: 2 };
+    let invite = Fixture::entry(&mut log, &alice, invite);
+    s.post(&alice, log, vec![invite]).await.unwrap();
+    assert!(s.post(&carol, s.log.clone(), vec![package(&s, &carol, 1)]).await.is_err());
+
+    // In an MLS space, from a member that didn't start the epoch.
+    switch(&mut s, &alice, 2).await;
+    let posted = s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
+    assert_eq!(payloads_for(&posted, alice.account), 1);
+    // At most `KEY_PACKAGES_PER_DEVICE` per active device of the account (Bob has one, and posted two) in the window:
+    // a burst past it is refused, but a device that posts again later (its package expired, or no commit took it) can,
+    // window after window, for as long as the space lives.
+    for _ in 2..teisync_server_core::KEY_PACKAGES_PER_DEVICE {
+        s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
+    }
+    assert_eq!(refused(s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await), ErrorKind::Quota);
+    let window = u64::try_from(teisync_server_core::KEY_PACKAGE_WINDOW_MS).unwrap();
+    for _ in 0..5 {
+        AHEAD_MS.fetch_add(window + 1, std::sync::atomic::Ordering::Relaxed);
+        s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
+    }
+    // Within one window the cap holds again.
+    for _ in 1..teisync_server_core::KEY_PACKAGES_PER_DEVICE {
+        s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
+    }
+    assert_eq!(refused(s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await), ErrorKind::Quota);
+    let _ = std::fs::remove_file(&path);
+}
+
+async fn put(s: &Fixture, who: &Who, epoch: u32, tree: Vec<u8>) -> Result<(), CoreError> {
+    s.server.post_mls_tree(s.tenant, who.account, s.space, epoch, tree).await
+}
+
+async fn get(s: &Fixture, who: &Who, epoch: u32) -> Result<Option<Vec<u8>>, CoreError> {
+    s.server.mls_tree(s.tenant, who.account, s.space, epoch).await
+}
+
+/// Ratchet trees (#186): the epoch's committer stores its tree, for an MLS epoch the log reached, up to the size
+/// limit; members and invitees read it; the newest `MLS_TREES_KEPT` epochs' trees are kept.
+#[tokio::test]
+async fn the_committer_stores_the_ratchet_tree() {
+    let (server, tenant, path) = server().await;
+    let alice = register(&server, tenant).await;
+    let bob = register(&server, tenant).await;
+    let carol = register(&server, tenant).await;
+    let dave = register(&server, tenant).await;
+    let mut s = club(server, tenant, &alice, &bob).await;
+
+    // Not for a phase-1 epoch.
+    assert_eq!(refused(put(&s, &alice, 1, vec![1; 100]).await), ErrorKind::Invalid);
+    switch(&mut s, &alice, 2).await;
+    put(&s, &alice, 2, vec![2; 100]).await.unwrap();
+    put(&s, &alice, 2, vec![3; 100]).await.unwrap();
+    assert_eq!(get(&s, &bob, 2).await.unwrap(), Some(vec![3; 100]), "a member reads the newest put");
+    assert_eq!(get(&s, &bob, 1).await.unwrap(), None);
+    // Only the epoch's rotator, for an epoch the log reached, 1 byte to the limit.
+    assert_eq!(refused(put(&s, &bob, 2, vec![1; 100]).await), ErrorKind::Forbidden, "not the rotator");
+    assert_eq!(refused(put(&s, &alice, 3, vec![1; 100]).await), ErrorKind::Invalid, "a future epoch");
+    assert_eq!(refused(put(&s, &alice, 2, vec![]).await), ErrorKind::Invalid, "empty");
+    let over = vec![0; MAX_MLS_TREE_BYTES + 1];
+    assert_eq!(refused(put(&s, &alice, 2, over).await), ErrorKind::TooLarge);
+    put(&s, &alice, 2, vec![4; MAX_MLS_TREE_BYTES]).await.unwrap();
+    assert_eq!(get(&s, &bob, 2).await.unwrap().map(|t| t.len()), Some(MAX_MLS_TREE_BYTES));
+    // An account outside the space doesn't read it; an invitee does.
+    assert_eq!(refused(get(&s, &carol, 2).await), ErrorKind::Forbidden);
+    let mut log = s.log.clone();
+    let invite = Action::Invite { account: dave.keys.identity_public(), boxk: dave.keys.box_public(), role: 2 };
+    let invite = Fixture::entry(&mut log, &alice, invite);
+    s.post(&alice, log, vec![invite]).await.unwrap();
+    assert!(get(&s, &dave, 2).await.unwrap().is_some());
+    assert_eq!(refused(put(&s, &dave, 2, vec![1; 10]).await), ErrorKind::Forbidden);
+
+    // Bob commits to the epoch he starts and stores its tree. The newest `MLS_TREES_KEPT` epochs' trees stay.
+    for epoch in 3..=2 + MLS_TREES_KEPT {
+        let who = if epoch == 3 { &bob } else { &alice };
+        let mut log = s.log.clone();
+        let rotate = Fixture::entry(&mut log, who, Action::Rotate { epoch });
+        s.post(who, log, vec![rotate, s.commit(who, epoch)]).await.unwrap();
+        put(&s, who, epoch, vec![u8::try_from(epoch).unwrap(); 10]).await.unwrap();
+    }
+    assert_eq!(get(&s, &alice, 2).await.unwrap(), None, "older than the newest {MLS_TREES_KEPT}");
+    assert_eq!(get(&s, &alice, 3).await.unwrap(), Some(vec![3; 10]), "Bob's");
+    assert_eq!(get(&s, &alice, 2 + MLS_TREES_KEPT).await.unwrap(), Some(vec![18; 10]));
     let _ = std::fs::remove_file(&path);
 }

@@ -13,6 +13,13 @@
 //!   space and everything in it are erased and its files left to garbage collection (200 `{"members": n}`; 403
 //!   when the signer isn't an admin; 409 when the log moved on, or the space was deleted with another entry).
 //!   Repeating the same entry after a failure finishes the erase.
+//! - `PUT /v1/spaces/{space}/mls/tree/{epoch}` (raw bytes, `application/octet-stream`, up to
+//!   `teisync_crypto::mls::MAX_MLS_TREE_BYTES`): stores the MLS ratchet tree of an MLS space's epoch for joining
+//!   devices (#186), replacing one stored for it; the space keeps its newest 16 epochs' trees. Only the member whose
+//!   `Rotate` started the epoch (204; 400 for a phase-1 or future epoch or an empty tree; 403 for anyone else; 413
+//!   over the limit).
+//! - `GET /v1/spaces/{space}/mls/tree/{epoch}`: that tree, raw (200 `application/octet-stream`), for a member or
+//!   invitee by the space's log (403 for anyone else; 404 when none is stored).
 //! - `GET /v1/accounts/{account}/card`: an account's card, `{"card": "<hex>"}` (404 when it has none). Members
 //!   use it to add the account to a space.
 //! - `PUT /v1/account/box` `{"card": "<hex>", "box": "<hex>"}`: moves the caller's account to a random box key
@@ -53,13 +60,14 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
+use teisync_crypto::mls::MAX_MLS_TREE_BYTES;
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, SpaceId};
 use teisync_server_core::{CoreError, MAX_KEY_EVENTS, ROLE_ADMIN};
 use teisync_storage::{Member, MemberState, StoreError, SyncStore};
@@ -237,6 +245,11 @@ pub fn keys_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S, A,
         .route("/v1/spaces", post(create::<S, A, B>))
         .route("/v1/spaces/{space}/keys", post(post_keys::<S, A, B>))
         .route("/v1/spaces/{space}/delete", post(delete::<S, A, B>))
+        .route(
+            "/v1/spaces/{space}/mls/tree/{epoch}",
+            // A tree is several MB: over the API's JSON body limit, so this route has its own.
+            put(put_mls_tree::<S, A, B>).layer(DefaultBodyLimit::max(MAX_MLS_TREE_BYTES)).get(get_mls_tree::<S, A, B>),
+        )
         .route("/v1/accounts/{account}/card", get(card::<S, A, B>))
         .route("/v1/account/box", put(put_box::<S, A, B>).get(get_box::<S, A, B>))
         .route("/v1/account/identity", put(put_identity::<S, A, B>).get(get_identity::<S, A, B>))
@@ -398,6 +411,105 @@ async fn delete<S: SyncStore, A: Authenticator, B: Bus>(
             gw.publish_erased(p.tenant, erased).await;
             Json(serde_json::json!({ "members": members })).into_response()
         }
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+/// The space and epoch of an MLS tree route.
+fn tree_path(space: &str, epoch: &str) -> Result<(SpaceId, u32), Response> {
+    let Ok(space) = space.parse::<SpaceId>() else { return Err(fail(StatusCode::BAD_REQUEST, "bad space id")) };
+    let Ok(epoch) = epoch.parse::<u32>() else { return Err(fail(StatusCode::BAD_REQUEST, "bad epoch")) };
+    Ok((space, epoch))
+}
+
+/// Stores an MLS epoch's ratchet tree.
+///
+/// `PUT /v1/spaces/{space}/mls/tree/{epoch}`: stores the MLS ratchet tree of an MLS space's epoch for joining
+/// devices (#186), replacing one stored for it; the space keeps its newest 16 epochs' trees. Only the member whose
+/// `Rotate` started the epoch stores it. The body is the tree's raw bytes, up to 24 MiB.
+#[utoipa::path(
+    put,
+    path = "/v1/spaces/{space}/mls/tree/{epoch}",
+    operation_id = "putMlsTree",
+    tag = "keys",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("epoch" = u32, Path, description = "The space epoch, an MLS epoch the log reached"),
+    ),
+    request_body(content = Vec<u8>, content_type = "application/octet-stream", description = "The MLS ratchet tree, opaque to the server"),
+    responses(
+        (status = 204, description = "Stored"),
+        (status = 400, description = "A phase-1 or future epoch, an empty tree, or not a private space", body = crate::openapi::Error),
+        (status = 403, description = "The caller didn't start the epoch", body = crate::openapi::Error),
+        (status = 404, description = "No such space", body = crate::openapi::Error),
+        (status = 413, description = "Over 24 MiB", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
+async fn put_mls_tree<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path((space, epoch)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (space, epoch) = match tree_path(&space, &epoch) {
+        Ok(at) => at,
+        Err(r) => return r,
+    };
+    // Only the epoch's committer may store it: checked before the body (up to 24 MiB) is read.
+    if let Err(e) = gw.server.may_post_mls_tree(p.tenant, p.account, space, epoch).await {
+        return keys_refusal(&e);
+    }
+    let Ok(body) = axum::body::to_bytes(body, MAX_MLS_TREE_BYTES).await else {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "an MLS tree is at most 24 MiB");
+    };
+    match gw.server.post_mls_tree(p.tenant, p.account, space, epoch, Vec::from(body)).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => keys_refusal(&e),
+    }
+}
+
+/// Reads an MLS epoch's ratchet tree.
+///
+/// `GET /v1/spaces/{space}/mls/tree/{epoch}`: the MLS ratchet tree stored for an epoch of the space (#186), raw, for
+/// a member or invitee by the space's log (404 when none is stored: never posted, or older than the newest 16
+/// epochs).
+#[utoipa::path(
+    get,
+    path = "/v1/spaces/{space}/mls/tree/{epoch}",
+    operation_id = "getMlsTree",
+    tag = "keys",
+    params(
+        ("space" = String, Path, description = "The space id (UUID)"),
+        ("epoch" = u32, Path, description = "The space epoch"),
+    ),
+    responses(
+        (status = 200, description = "The tree", content_type = "application/octet-stream", body = Vec<u8>),
+        (status = 403, description = "Not a member or invitee of the space", body = crate::openapi::Error),
+        (status = 404, description = "No such space, or no tree stored for the epoch", body = crate::openapi::Error),
+    ),
+    security(("device" = [])),
+)]
+async fn get_mls_tree<S: SyncStore, A: Authenticator, B: Bus>(
+    State(gw): State<Arc<Gateway<S, A, B>>>,
+    Path((space, epoch)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let (space, epoch) = match tree_path(&space, &epoch) {
+        Ok(at) => at,
+        Err(r) => return r,
+    };
+    match gw.server.mls_tree(p.tenant, p.account, space, epoch).await {
+        Ok(Some(tree)) => ([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], tree).into_response(),
+        Ok(None) => fail(StatusCode::NOT_FOUND, "no MLS tree stored for this epoch"),
         Err(e) => keys_refusal(&e),
     }
 }
@@ -870,6 +982,8 @@ async fn list_passkeys<S: SyncStore, A: Authenticator, B: Bus>(
     create,
     post_keys,
     delete,
+    put_mls_tree,
+    get_mls_tree,
     card,
     put_box,
     get_box,

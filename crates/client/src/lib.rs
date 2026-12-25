@@ -22,6 +22,8 @@
 mod engine;
 pub mod group_keys;
 mod keys;
+#[cfg(feature = "mls")]
+mod mls;
 mod msg;
 mod policy;
 mod resync;

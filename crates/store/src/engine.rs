@@ -157,6 +157,10 @@ const ENGINE_DDL: &[&str] = &[
     // A member device's signing key and the account that certified it (NULL: stored before it was kept).
     "CREATE TABLE IF NOT EXISTS _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
      account BLOB, PRIMARY KEY (space, device)) WITHOUT ROWID",
+    // A space's MLS group on this device (#186), by kind: its state (sealed by the caller), its ratchet tree in pages
+    // (public), key packages members posted (public), this device's own key package secret (sealed), bookkeeping.
+    "CREATE TABLE IF NOT EXISTS _ts_key_mls (space BLOB NOT NULL, kind INTEGER NOT NULL, id BLOB NOT NULL, \
+     bytes BLOB NOT NULL, PRIMARY KEY (space, kind, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_franking (space BLOB NOT NULL, id BLOB NOT NULL, commitment BLOB NOT NULL, \
      tag BLOB NOT NULL, PRIMARY KEY (space, id)) WITHOUT ROWID",
     // The account each device that wrote a record here writes for, in readable and server spaces (design §14.1,

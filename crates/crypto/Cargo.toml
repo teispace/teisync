@@ -10,10 +10,13 @@ repository.workspace = true
 [features]
 ## Share links (#173): sealed snapshots opened in a browser with WebCrypto (AES-256-GCM through aws-lc-rs).
 share = ["dep:aws-lc-rs"]
+## Large private groups (#186): a space's epoch keys from an MLS group (`mls_rs`), on mls-rs and aws-lc-rs with the
+## classic suite 0x0003. The SDK and the mobile libraries turn it on.
+mls = ["dep:mls-rs", "dep:mls-rs-core", "dep:mls-rs-crypto-awslc"]
 ## MLS library spike (#186, docs/research/mls-spike.md): mls-rs on aws-lc-rs, the library the owner chose. Off by
 ## default and not part of the API; it exists to reproduce the report's numbers. `mls-spike-pq` adds mls-rs's
 ## X25519 + ML-KEM-768 suite (private-use code point, aws-lc-rs's `unstable` feature), measured but not chosen.
-mls-spike = ["dep:mls-rs", "dep:mls-rs-crypto-awslc"]
+mls-spike = ["dep:mls-rs", "mls-rs/tree_index", "dep:mls-rs-crypto-awslc"]
 mls-spike-pq = ["mls-spike", "mls-rs-crypto-awslc/post-quantum"]
 
 [dependencies]
@@ -26,6 +29,7 @@ hmac.workspace = true
 hpke.workspace = true
 libcrux-ml-kem.workspace = true
 mls-rs = { workspace = true, optional = true }
+mls-rs-core = { workspace = true, optional = true }
 mls-rs-crypto-awslc = { workspace = true, optional = true }
 postcard.workspace = true
 serde.workspace = true

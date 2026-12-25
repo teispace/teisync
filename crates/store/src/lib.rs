@@ -58,7 +58,7 @@ pub use fts::{SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, Search
 pub use grants::{FeedApplied, FeedList};
 pub use history::{FieldChange, HistoryEntry, SkipReason, TrashItem, UndoSkip, Undone};
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
-pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};
+pub use keys::{DeviceRow, KeyringRows, KeyringUpdate, MlsRow, MlsWrite};
 pub use leave::{LEAVE_CHUNK, LEAVE_MUTATION, RecordRef};
 pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};

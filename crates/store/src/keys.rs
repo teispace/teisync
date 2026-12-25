@@ -43,6 +43,12 @@ pub struct KeyringUpdate {
     pub device: Option<(DeviceId, [u8; 32], [u8; 32])>,
 }
 
+/// A row of a space's MLS group as read: its id and bytes.
+pub type MlsRow = (Vec<u8>, Vec<u8>);
+
+/// A write to a space's MLS group: the kind, the id, and the bytes (`None` deletes the row).
+pub type MlsWrite = (u8, Vec<u8>, Option<Vec<u8>>);
+
 /// The meta key prefix of a space's key hold, and the first key after every such key.
 const HOLD: &str = "keyhold:";
 const HOLD_END: &str = "keyhold;";
@@ -206,6 +212,58 @@ impl Store {
                 Ok((space, Seq(u64::from_le_bytes(upto))))
             })
             .collect()
+    }
+
+    /// The rows of `space`'s MLS group of one `kind` (the keyring's numbering), by id.
+    pub fn mls_rows(&self, space: SpaceId, kind: u8) -> Result<Vec<MlsRow>, StoreError> {
+        let mut st =
+            self.conn.prepare_cached("SELECT id, bytes FROM _ts_key_mls WHERE space = ?1 AND kind = ?2 ORDER BY id")?;
+        let rows = st.query_map(params![space.as_bytes(), i64::from(kind)], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One row of `space`'s MLS group.
+    pub fn mls_row(&self, space: SpaceId, kind: u8, id: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .conn
+            .row(
+                "SELECT bytes FROM _ts_key_mls WHERE space = ?1 AND kind = ?2 AND id = ?3",
+                params![space.as_bytes(), i64::from(kind), id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Writes rows of `space`'s MLS group in one transaction: `(kind, id, Some(bytes))` puts one, `None` deletes it;
+    /// `clear` first deletes every row of those kinds.
+    pub fn mls_write(&mut self, space: SpaceId, clear: &[u8], rows: &[MlsWrite]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let s = space.as_bytes();
+        for kind in clear {
+            tx.exec("DELETE FROM _ts_key_mls WHERE space = ?1 AND kind = ?2", params![s, i64::from(*kind)])?;
+        }
+        for (kind, id, bytes) in rows {
+            match bytes {
+                Some(b) => tx.exec(
+                    "INSERT OR REPLACE INTO _ts_key_mls (space, kind, id, bytes) VALUES (?1, ?2, ?3, ?4)",
+                    params![s, i64::from(*kind), id, b],
+                )?,
+                None => tx.exec(
+                    "DELETE FROM _ts_key_mls WHERE space = ?1 AND kind = ?2 AND id = ?3",
+                    params![s, i64::from(*kind), id],
+                )?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The spaces with MLS rows of `kind`.
+    pub fn mls_spaces(&self, kind: u8) -> Result<Vec<SpaceId>, StoreError> {
+        let mut st =
+            self.conn.prepare_cached("SELECT DISTINCT space FROM _ts_key_mls WHERE kind = ?1 ORDER BY space")?;
+        let rows = st.query_map([i64::from(kind)], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|b| space_of(&b?)).collect()
     }
 
     /// A sealed keyring secret by name (this device's key seeds).

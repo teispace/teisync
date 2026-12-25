@@ -1582,6 +1582,16 @@ without encryption, still signed.
   against the log: the membership log leads and MLS follows. *Compatibility:* additive (a new entry, a new key event,
   one HKDF purpose); a space that never switches writes the bytes it wrote before, and a version from before this
   can't read the log of a space that switched.
+- **MLS on devices** (#186; `docs/research/mls-phase2.md` §8). The group runs on mls-rs with the classic suite
+  `0x0003`, plus the scheduled phase-1 rotation (every 7 days by default) as the post-quantum anchor. Leaves are
+  devices: a leaf's credential is a format-1 certificate of the device by its account. A device posts a key package
+  (`KeyPayload::Mls`, kind `KeyPackage`, signed by its account; from a member, in a phase-1 space about to switch
+  or an MLS space it isn't in yet), so whoever commits next can add it. The ratchet tree travels apart from
+  the key log: the epoch's committer stores it on the server (`PUT /v1/spaces/{space}/mls/tree/{epoch}`; the server
+  checks only that the poster started that MLS epoch, and keeps the newest 16), and a joiner fetches the tree of its
+  welcome's epoch (`GET`); a device whose tree is gone joins by an external commit from the newest group info.
+  *Compatibility:* additive (a key event kind, two HTTP routes, a server table); without the `mls` feature nothing
+  changes.
 
 ### 7.4 Recovery
 
