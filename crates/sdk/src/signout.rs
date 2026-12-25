@@ -43,7 +43,8 @@ impl Client {
     /// Returns what is left: empty when everything synced. Sync must be on ([`Client::start`]); uploads also wait
     /// for the transfer policy (a metered network, low power).
     pub async fn flush(&self, timeout: Duration) -> Result<Unsynced, Error> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        // A timeout too long to add is no deadline.
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
         for space in self.read(Store::pending_spaces)? {
             self.mailbox.wrote(space);
         }
@@ -54,10 +55,11 @@ impl Client {
         loop {
             let left = self.unsynced()?;
             let now = tokio::time::Instant::now();
-            if left.is_empty() || now >= deadline {
+            if left.is_empty() || deadline.is_some_and(|d| now >= d) {
                 return Ok(left);
             }
-            tokio::time::sleep_until(deadline.min(now + FLUSH_POLL)).await;
+            let next = now + FLUSH_POLL;
+            tokio::time::sleep_until(deadline.map_or(next, |d| d.min(next))).await;
         }
     }
 

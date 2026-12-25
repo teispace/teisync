@@ -380,6 +380,28 @@ enum Method {
   // of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
   // fail with INVALID; close it (after an error, open the path again and wipe again). Local.
   METHOD_WIPE = 450;
+  // 500 to 509 are sign-out's and the local spaces' (design §8b).
+  // UnsyncedRequest -> UnsyncedReply. What hasn't reached the server yet: changes in the outbox and file uploads
+  // waiting to go. Local, offline too.
+  METHOD_UNSYNCED = 500;
+  // FlushRequest -> UnsyncedReply. Pushes what is pending and waits until the server has all of it or the timeout
+  // passes; replies what is left. Needs START (and the network) to empty.
+  METHOD_FLUSH = 501;
+  // DiscardPendingRequest -> DiscardPendingReply. Drops pending changes (METHOD_PENDING's change ids) and undoes
+  // them on this device, at the person's request. Local.
+  METHOD_DISCARD_PENDING = 502;
+  // CreateLocalSpaceRequest -> CreateLocalSpaceReply. Makes a space that lives only on this device. Local.
+  METHOD_CREATE_LOCAL_SPACE = 503;
+  // LocalSpacesRequest -> LocalSpacesReply. The spaces that live only on this device, oldest first. Local.
+  METHOD_LOCAL_SPACES = 504;
+  // DeleteLocalSpaceRequest -> DeleteLocalSpaceReply. Deletes a local space and everything in it. Local.
+  METHOD_DELETE_LOCAL_SPACE = 505;
+  // CopyToLocalRequest -> CopyToLocalReply. Copies records and kv entries into a local space: what is pending
+  // (sign-out: "keep a copy"), some pending changes, or a whole space. Local.
+  METHOD_COPY_TO_LOCAL = 506;
+  // ImportLocalRequest -> ImportLocalReply. Imports a local space into a synced one (guest data at sign-in): the
+  // writes sync like any other. Local.
+  METHOD_IMPORT_LOCAL = 507;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -2226,6 +2248,146 @@ message WipeRequest {
 
 // Wiped.
 message WipeReply {}
+
+// What hasn't reached the server yet; offline too. Sign-out asks this before WIPE.
+message UnsyncedRequest {}
+
+// What is still only on this device. Both 0: everything reached the server.
+message UnsyncedReply {
+  // Changes waiting in the outbox (as many as METHOD_PENDING lists).
+  uint64 changes = 1;
+  // File uploads waiting to go (their bytes are only on this device).
+  uint64 uploads = 2;
+}
+
+// Pushes what is pending now and waits until the server has all of it or `timeout_ms` passes, whichever comes
+// first, then replies what is left (UnsyncedReply). Sync must be on (METHOD_START); uploads also wait for the
+// transfer policy (a metered network, low power). Sign-out: flush for a few seconds; if anything is left, show it
+// (METHOD_PENDING) and let the person sync (flush again), discard (METHOD_DISCARD_PENDING, after METHOD_COPY_TO_LOCAL
+// to keep a copy) or stay signed in.
+message FlushRequest {
+  // How long to wait, in milliseconds; 0 pushes and returns what is left at once.
+  uint64 timeout_ms = 1;
+}
+
+// Drops pending changes and undoes them on this device: what they touched goes back to what the server confirmed
+// plus the changes still pending. Ids no longer pending are skipped. A change already on its way may still reach
+// the server: METHOD_STOP first to be sure. METHOD_CHANGES reports what changed.
+message DiscardPendingRequest {
+  // The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+  repeated bytes changes = 1;
+}
+
+// Discarded.
+message DiscardPendingReply {}
+
+// Makes a space that lives only on this device (guest data before sign-in, drafts that must never leave, a copy
+// kept at sign-out): everything written to it stays here. Its records read and write like any other space's, and
+// WIPE with `keep_local` keeps it.
+message CreateLocalSpaceRequest {
+  // What the app calls it (`guest`, `drafts`).
+  string kind = 1;
+}
+
+// The new local space.
+message CreateLocalSpaceReply {
+  // Its id (16 bytes).
+  bytes space = 1;
+}
+
+// The spaces that live only on this device.
+message LocalSpacesRequest {}
+
+// The local spaces.
+message LocalSpacesReply {
+  // Oldest first.
+  repeated LocalSpace spaces = 1;
+}
+
+// A space that lives only on this device.
+message LocalSpace {
+  // Its id (16 bytes).
+  bytes space = 1;
+  // What the app calls it (CreateLocalSpaceRequest.kind; an imported space's manifest kind).
+  string kind = 2;
+  // When it was made, in milliseconds since the Unix epoch.
+  uint64 created_ms = 3;
+}
+
+// Deletes a local space and everything in it, its files' bytes on this device too. Fails with INVALID for a space
+// that syncs.
+message DeleteLocalSpaceRequest {
+  // The local space (16 bytes).
+  bytes space = 1;
+}
+
+// Deleted.
+message DeleteLocalSpaceReply {}
+
+// Copies records and kv entries into a local space, every field with its stamp. A record already there with the same
+// id is replaced. Series points are not copied. Fails with INVALID when `target` isn't a local space or nothing says
+// what to copy.
+message CopyToLocalRequest {
+  // The local space to copy into (16 bytes).
+  bytes target = 1;
+  // What to copy.
+  oneof what {
+    // The records and kv entries every pending change touches ("keep a copy" of what didn't sync).
+    CopyPending pending = 2;
+    // The records and kv entries these pending changes touch.
+    CopyChanges changes = 3;
+    // Every record and kv entry of this space (16 bytes).
+    bytes space = 4;
+  }
+}
+
+// Every pending change.
+message CopyPending {}
+
+// Some pending changes.
+message CopyChanges {
+  // The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+  repeated bytes changes = 1;
+}
+
+// Copied.
+message CopyToLocalReply {
+  // How many records and kv entries were copied.
+  uint64 copied = 1;
+}
+
+// Imports the local space `from` into the synced space `into` (guest data at sign-in): each record merges by id and
+// stamp, kv entries by stamp, and series chunks the target lacks are appended. The writes sync like any other.
+// Idempotent. A move is this followed by METHOD_DELETE_LOCAL_SPACE.
+message ImportLocalRequest {
+  // The local space (16 bytes).
+  bytes from = 1;
+  // The space it goes into (16 bytes).
+  bytes into = 2;
+}
+
+// What the import wrote.
+message ImportLocalReply {
+  // Records created or updated in `into`.
+  uint64 records = 1;
+  // kv entries written in `into`.
+  uint64 entries = 2;
+  // Series chunks appended in `into`.
+  uint64 chunks = 3;
+  // Records of `into` that hold the same values as an imported record under another id: likely the same thing made
+  // twice, for the app to merge or keep.
+  repeated LocalDuplicate duplicates = 4;
+}
+
+// A likely duplicate found by METHOD_IMPORT_LOCAL.
+message LocalDuplicate {
+  // The collection.
+  string collection = 1;
+  // The record imported from the local space (16 bytes).
+  bytes imported = 2;
+  // The record `into` already had (16 bytes).
+  bytes existing = 3;
+}
 
 // Opens a space that sleeps: archived spaces aren't pulled until they move, so call this when the person opens one.
 message WakeSpaceRequest {

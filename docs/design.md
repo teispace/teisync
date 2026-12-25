@@ -2683,7 +2683,12 @@ export class TeisyncEvents {
   new one, on the same path to find the local spaces; after an error too, opening the path again and wiping again
   (`retry`: another connection was still reading the database). Apps on the bindings call C ABI `METHOD_WIPE`
   (450, `keep_local`): it spends the engine as it starts, whatever its outcome, so later calls and streams (a second
-  wipe too) fail with `INVALID`; Swift and Kotlin `wipe(keepLocal:)` close the client.
+  wipe too) fail with `INVALID`; Swift and Kotlin `wipe(keepLocal:)` close the client. The rest of sign-out and the
+  local spaces are C ABI methods 500 to 507 too (additive): `UNSYNCED` (500), `FLUSH` (501, `timeout_ms`, replies
+  `UnsyncedReply`), `DISCARD_PENDING` (502), `CREATE_LOCAL_SPACE` (503), `LOCAL_SPACES` (504), `DELETE_LOCAL_SPACE`
+  (505), `COPY_TO_LOCAL` (506, a `pending`, `changes` or `space` filter) and `IMPORT_LOCAL` (507); `PENDING` (44)
+  is the bindings' `pending_summary()`. Swift and Kotlin wrap each (`unsynced`, `flush`, `discardPending`,
+  `createLocalSpace`, `localSpaces`, `deleteLocalSpace`, `copyToLocal`, `importLocal`).
 - **A removed device stops for good** (`DeviceRevoked`, #182). When another of the account's devices or the app's
   backend removes a device (§7.3), the server ends its session with an `unauthorized` `Error` marked
   `device_revoked` (sync.proto field 6): at once on an open connection, else at its next handshake, which the
