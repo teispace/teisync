@@ -54,11 +54,22 @@ for abi in $abis; do
 done
 # RUSTFLAGS, not CARGO_TARGET_<triple>_RUSTFLAGS: cargo ignores the per-target flags whenever RUSTFLAGS is set (CI
 # sets it). With --target it applies only to the Android artifacts, not to build scripts.
-export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+#
+# Size (#207, sizes of the compressed arm64 library):
+# - No machine outliner, in Rust and in C (`-mllvm` below). At `opt-level = "z"` LLVM moves repeated instruction
+#   sequences into shared OUTLINED_FUNCTIONs: the library gets about 1.5% smaller raw but about 5% larger compressed
+#   (about 220 KB), since the repeats it removes are what deflate compresses best, and every outlined sequence costs
+#   a call. A device downloads the library compressed (an APK is a zip). The iOS libraries keep the outliner: the
+#   App Store encrypts an app's code, so there the raw size is what is downloaded.
+# - lld's -O2 also merges a string into another that ends with it (read-only string sections only) and lays strings
+#   out so they compress better: about 8 KB.
+export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C llvm-args=-enable-machine-outliner=never \
+-C link-arg=-Wl,-O2"
 # cargo-ndk passes TARGET_CFLAGS on to the NDK's clang for the Android targets (not to build scripts).
 # The mobile C flags (sdk/mobile-cflags.sh) go with them.
 . "$repo/sdk/mobile-cflags.sh"
-export TARGET_CFLAGS="${TARGET_CFLAGS:-} -fno-unwind-tables -fno-asynchronous-unwind-tables $TEISYNC_MOBILE_CFLAGS$TEISYNC_REMAP_CFLAGS"
+export TARGET_CFLAGS="${TARGET_CFLAGS:-} -fno-unwind-tables -fno-asynchronous-unwind-tables -mllvm \
+-enable-machine-outliner=never $TEISYNC_MOBILE_CFLAGS$TEISYNC_REMAP_CFLAGS"
 # Paths in the library: the repository, the Cargo home and the target directory (sdk/mobile-cflags.sh).
 export RUSTFLAGS="$RUSTFLAGS$TEISYNC_REMAP_RUSTFLAGS"
 command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
