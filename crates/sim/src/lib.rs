@@ -35,8 +35,14 @@
 //!   does), with no subscription of their own: every store reads the visibility stream;
 //! - **liveness:** all of that within a bounded time after healing, with nothing left in outboxes or quarantine;
 //! - **revocation:** when the run revokes one of the first account's devices, the account moves to a new box key
-//!   and the private space to a new epoch; every other device opens it, and the revoked device, even fed the
-//!   whole key log, holds no key of that epoch or after;
+//!   and each private space to a new epoch; every other device opens it, and the revoked device, even fed the
+//!   whole key log, holds no key of that epoch or after (in the MLS space the log names it revoked, too);
+//! - **MLS beside phase 1** (#186): most runs with a private space and no server restore have a second private space
+//!   whose keys come from an MLS group. The admin's device switches it, the second account's devices join it by their
+//!   key packages, a commit and its welcome (fetching the ratchet tree from the server) or by an external commit, and
+//!   devices post the commits that add, warm up and publish a revocation, as the SDK's background task does. After
+//!   healing every member device holds the key of its newest epoch and the same state there, so it opened every change
+//!   written after it joined;
 //! - **the history** (`history.rs`): every change set a device committed is recorded, and the converged state of
 //!   every space equals what the merge rules give for its accepted changes, worked out from that history alone (no
 //!   acknowledged write lost, none counted twice, no value nobody wrote); the server's log holds no change a device
@@ -60,6 +66,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
+use teisync_client::group_keys::GroupKeysPolicy;
 use teisync_client::{Action, Envelope, Event, Incoming, Keyring, Outgoing, PushOutcome, StoreKeyring, SyncEngine};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::keys::{AccountKeys, DeviceCert, Secret};
@@ -162,6 +169,8 @@ pub struct Config {
     pub restart_server: f64,
     /// Whether the run has a private space.
     pub private: bool,
+    /// Whether the run has a second private space, whose keys come from an MLS group (#186), beside the phase-1 one.
+    pub mls: bool,
     /// Largest one-way latency in ms.
     pub max_latency_ms: u64,
     /// How far ahead of the server the last device's clock runs, in ms (beyond the 5 minute drift bound when
@@ -209,6 +218,7 @@ impl Config {
             restart_device: r.unit() * 0.01,
             restart_server: r.unit() * 0.004,
             private: r.chance(0.7),
+            mls: false,
             max_latency_ms: 5 + r.below(400),
             clock_ahead_ms: if r.chance(0.2) { r.below(9 * 60_000) } else { 0 },
             pull_rows: [3, 10, 500][r.below(3) as usize],
@@ -226,6 +236,14 @@ impl Config {
         }
         .with_revoke(&mut r)
         .with_faults(seed)
+        .with_mls(seed)
+    }
+
+    /// The MLS space, drawn from its own stream so the knobs above stay what they were for every seed. Only in runs
+    /// without server restores: a restored server loses MLS commits whose groups the devices moved on with.
+    fn with_mls(mut self, seed: u64) -> Self {
+        self.mls = self.private && self.restore == 0.0 && Rng::new(seed ^ 0x0186_5eed_0000_0001).chance(0.6);
+        self
     }
 
     /// Partitions, stalls, clock skew and jumps, and crashes after a commit (#206), drawn from their own stream so
@@ -256,8 +274,14 @@ impl Config {
 pub struct Report {
     /// Local transactions committed on devices.
     pub writes: u64,
-    /// Of those, in the private space.
+    /// Of those, in the private spaces.
     pub private_writes: u64,
+    /// Of those, in the MLS space.
+    pub mls_writes: u64,
+    /// MLS commits the devices posted (the switch, adds, warm-ups, removals and external joins).
+    pub mls_commits: u64,
+    /// The MLS space's epoch at the end.
+    pub mls_epoch: u64,
     /// Of those, undos of a change in a note's history (#172).
     pub undos: u64,
     /// Of those, to the board (a space synced by rules).
@@ -461,7 +485,10 @@ pub struct Sim {
     personal: Vec<SpaceId>,
     private: Option<SpaceId>,
     private_id: SpaceId,
-    /// Whether the second account was added to the private space yet.
+    /// The private space whose keys come from an MLS group, once created.
+    mls: Option<SpaceId>,
+    mls_id: SpaceId,
+    /// Whether the second account was added to the private spaces yet.
     second_added: bool,
     revocation: Revocation,
     trace: VecDeque<String>,
@@ -492,6 +519,33 @@ struct Backup {
 const MAX_RESTORES: u64 = 2;
 
 type R<T> = Result<T, String>;
+
+/// What key events are, for the trace: each one's kind, and a membership entry's action.
+fn describe(events: &[Vec<u8>]) -> String {
+    use teisync_crypto::delivery::KeyPayload;
+    events
+        .iter()
+        .map(|e| match KeyPayload::from_bytes(e) {
+            Ok(KeyPayload::Member(m)) => {
+                let a = format!("{:?}", m.action());
+                a.split([' ', '{', '(']).next().unwrap_or_default().to_owned()
+                    + &match m.action() {
+                        teisync_crypto::membership::Action::Rotate { epoch } => format!("({epoch})"),
+                        _ => String::new(),
+                    }
+            }
+            Ok(KeyPayload::Mls(m)) => {
+                let k = format!("{:?}", m.kind());
+                format!("mls:{}", k.split([' ', '{', '(']).next().unwrap_or_default())
+            }
+            Ok(KeyPayload::Epoch(_)) => "wrap".into(),
+            Ok(KeyPayload::Device(_)) => "cert".into(),
+            Ok(_) => "other".into(),
+            Err(_) => "?".into(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 fn err<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E) -> String {
     move |e| format!("{what}: {e}")
@@ -552,6 +606,14 @@ impl Sim {
             personal: Vec::new(),
             private: None,
             private_id,
+            mls: None,
+            mls_id: {
+                let mut r = Rng::new(cfg.seed ^ 0x0186_01d5);
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&r.next_u64().to_be_bytes());
+                b[8..].copy_from_slice(&r.next_u64().to_be_bytes());
+                SpaceId::from_bytes(b)
+            },
             second_added: false,
             revocation: Revocation::default(),
             trace: VecDeque::new(),
@@ -703,6 +765,11 @@ impl Sim {
         let clock = VClock { now: self.clock.clone(), skew_ms: skew_ms.clone() };
         let mut store = Store::open(&path, self.schema.clone(), Arc::new(clock)).map_err(err("open device db"))?;
         let ring = Arc::new(StoreKeyring::open(&mut store, self.accounts[account].1.clone()).map_err(err("keyring"))?);
+        if self.cfg.mls {
+            // The switch on, from one member: the admin's device switches the MLS space as soon as it can (the
+            // phase-1 one it never switches: the sim makes no switch there).
+            ring.set_group_keys_policy(GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0));
+        }
         let jitter = seed.unwrap_or_else(|| self.cfg.seed.wrapping_mul(31).wrapping_add(account as u64 + 1)) | 1;
         let engine = SyncEngine::new(jitter).with_keyring(ring.clone());
         // Every device reads its account's open tasks (the same subscription again after a restart).
@@ -755,7 +822,30 @@ impl Sim {
         d.ring.mark_private(&mut d.store, space).map_err(err("mark private"))?;
         let events = d.ring.create_events(space, now).map_err(err("create events"))?;
         self.private = Some(space);
-        self.post_keys(0, space, &events)
+        self.post_keys(0, space, &events)?;
+        if self.cfg.mls {
+            let space = self.mls_id;
+            let server = self.server.as_ref().ok_or("no server")?;
+            self.rt
+                .block_on(server.create_private_space(self.tenant, account, space, "private"))
+                .map_err(err("create MLS space"))?;
+            let d = &mut self.devs[0];
+            d.ring.mark_private(&mut d.store, space).map_err(err("mark private"))?;
+            let events = d.ring.create_events(space, now).map_err(err("create events"))?;
+            self.mls = Some(space);
+            self.post_keys(0, space, &events)?;
+        }
+        Ok(())
+    }
+
+    /// The private spaces: the phase-1 one, and the MLS one beside it.
+    fn privates(&self) -> Vec<SpaceId> {
+        self.private.into_iter().chain(self.mls).collect()
+    }
+
+    /// Whether `space` is a private space.
+    fn is_private(&self, space: SpaceId) -> bool {
+        self.private == Some(space) || self.mls == Some(space)
     }
 
     /// Posts key events from device `i` (the control plane: POST /v1/spaces/{id}/keys), applies them here when
@@ -764,24 +854,26 @@ impl Sim {
         self.post_keys_answered(i, space, events).map(drop)
     }
 
-    /// [`Self::post_keys`], saying whether the server refused the events for good (anything but a conflict).
-    fn post_keys_answered(&mut self, i: usize, space: SpaceId, events: &[Vec<u8>]) -> R<bool> {
-        let Some(server) = &self.server else { return Ok(false) };
+    /// [`Self::post_keys`], saying whether the server took the events (`Some(true)`), refused them for good
+    /// (`Some(false)`: anything but a conflict or a busy server), or the poster tries again later (`None`).
+    fn post_keys_answered(&mut self, i: usize, space: SpaceId, events: &[Vec<u8>]) -> R<Option<bool>> {
+        let Some(server) = &self.server else { return Ok(None) };
         let account = self.accounts[self.devs[i].account].0;
         let posted: KeyPosted = match self.rt.block_on(server.post_keys(self.tenant, account, space, events.to_vec())) {
             Ok(p) => p,
             // A stale log (another post got there first) or a busy server: the caller tries again later.
             Err(e) => {
                 self.log(format!("dev{i} post keys refused: {e}"));
-                return Ok(!matches!(
+                let later = matches!(
                     e.kind(),
                     teisync_foundation::ErrorKind::Conflict
                         | teisync_foundation::ErrorKind::Retry
                         | teisync_foundation::ErrorKind::Io
-                ));
+                );
+                return Ok(if later { None } else { Some(false) });
             }
         };
-        self.log(format!("dev{i} posted {} key events to {space}", posted.seqs.len()));
+        self.log(format!("dev{i} posted {} key events to {space}: {}", posted.seqs.len(), describe(events)));
         let first = posted.seqs.first().copied().unwrap_or(Seq::ZERO);
         let d = &mut self.devs[i];
         if first.0 > 0 && d.ring.key_cursor(space) == Some(Seq(first.0 - 1)) {
@@ -797,7 +889,7 @@ impl Sim {
             d.ring.hold(&mut d.store, space, last).map_err(err("hold"))?;
         }
         self.relay_keys(&posted)?;
-        Ok(false)
+        Ok(Some(true))
     }
 
     fn relay_keys(&mut self, posted: &KeyPosted) -> R<()> {
@@ -1200,8 +1292,7 @@ impl Sim {
     /// The control plane: devices announce themselves in private spaces they joined, and the first account adds
     /// the second one once.
     fn control(&mut self) -> R<()> {
-        let Some(space) = self.private else { return Ok(()) };
-        if self.server.is_none() {
+        if self.private.is_none() || self.server.is_none() {
             return Ok(());
         }
         for i in 0..self.devs.len() {
@@ -1232,21 +1323,126 @@ impl Sim {
             }
         }
         self.revocation()?;
-        if !self.second_added && self.devs[0].online && self.devs[0].ring.current(space).is_some() {
-            let server = self.server.as_ref().ok_or("no server")?;
-            let other = self.accounts[1].0;
-            let card = self.rt.block_on(server.account_card(self.tenant, other)).map_err(err("card"))?;
-            let card = AccountCard::from_bytes(&card.ok_or("no card")?).map_err(err("card"))?;
-            if let Ok(events) = self.devs[0].ring.add_events(space, &card, ROLE_WRITER) {
-                self.post_keys(0, space, &events)?;
-                let m = self
-                    .rt
-                    .block_on(self.server.as_ref().ok_or("no server")?.store().membership(self.tenant, space, other))
-                    .map_err(err("membership"))?;
-                self.second_added = m.is_some_and(|m| m.state == MemberState::Active);
+        self.mls_control()?;
+        if !self.second_added && self.devs[0].online {
+            let mut added = true;
+            for space in self.privates() {
+                let other = self.accounts[1].0;
+                let server = self.server.as_ref().ok_or("no server")?;
+                let active = |m: Option<Member>| m.is_some_and(|m| m.state == MemberState::Active);
+                if active(self.rt.block_on(server.store().membership(self.tenant, space, other)).map_err(err("m"))?) {
+                    continue;
+                }
+                added = false;
+                // The MLS space: once it switched, so the second account joins the group by a commit.
+                let ready = self.devs[0].ring.current(space).is_some()
+                    && (Some(space) != self.mls
+                        || self.devs[0].ring.log(space).is_some_and(|l| l.group_keys().is_mls()));
+                if !ready {
+                    continue;
+                }
+                let card = self.rt.block_on(server.account_card(self.tenant, other)).map_err(err("card"))?;
+                let card = AccountCard::from_bytes(&card.ok_or("no card")?).map_err(err("card"))?;
+                if let Ok(events) = self.devs[0].ring.add_events(space, &card, ROLE_WRITER) {
+                    self.post_keys(0, space, &events)?;
+                }
+            }
+            self.second_added = added;
+        }
+        Ok(())
+    }
+
+    /// The MLS control plane, as the SDK's background task runs it (`Keys::mls`): devices post their key packages,
+    /// fetch the ratchet trees they wait for (and join, or post an external commit), upload the trees of the epochs
+    /// they committed, and post the commits that add waiting devices, warm the tree or publish a revocation; the
+    /// admin's device switches the MLS space; any device starts an epoch a revocation or a leave left owed.
+    fn mls_control(&mut self) -> R<()> {
+        let Some(space) = self.mls else { return Ok(()) };
+        if self.server.is_none() {
+            return Ok(());
+        }
+        for i in 0..self.devs.len() {
+            if !self.devs[i].online || Some(i) == self.revocation.device {
+                continue;
+            }
+            let account = self.accounts[self.devs[i].account].0;
+            let packages = {
+                let d = &mut self.devs[i];
+                d.ring.mls_key_package_events(&mut d.store).map_err(err("key packages"))?
+            };
+            for (s, ev) in packages {
+                if s != space {
+                    continue;
+                }
+                if self.post_keys_answered(i, s, &[ev])? == Some(true) {
+                    let d = &mut self.devs[i];
+                    d.ring.mls_key_package_posted(&mut d.store, s).map_err(err("posted"))?;
+                }
+            }
+            for (s, epoch) in self.devs[i].ring.mls_uploads() {
+                let server = self.server.as_ref().ok_or("no server")?;
+                let d = &self.devs[i];
+                let Some(tree) = d.ring.mls_tree_bytes(&d.store, s, epoch).map_err(err("tree bytes"))? else {
+                    continue;
+                };
+                let r = self.rt.block_on(server.post_mls_tree(self.tenant, account, s, epoch, tree));
+                // Taken, or refused for good (no longer the epoch's committer, say): either way it's done.
+                let done = match &r {
+                    Ok(()) => true,
+                    Err(e) => {
+                        !matches!(e.kind(), teisync_foundation::ErrorKind::Retry | teisync_foundation::ErrorKind::Io)
+                    }
+                };
+                if done {
+                    let d = &mut self.devs[i];
+                    d.ring.mls_tree_uploaded(&mut d.store, s, epoch).map_err(err("uploaded"))?;
+                }
+            }
+            for (s, epoch) in self.devs[i].ring.mls_trees_wanted() {
+                let server = self.server.as_ref().ok_or("no server")?;
+                let Ok(tree) = self.rt.block_on(server.mls_tree(self.tenant, account, s, epoch)) else { continue };
+                let events = {
+                    let d = &mut self.devs[i];
+                    d.ring.mls_tree(&mut d.store, s, epoch, tree.as_deref()).map_err(err("mls tree"))?
+                };
+                // A join from a welcome brings epoch keys, as the SDK tells its engine.
+                if tree.is_some() {
+                    self.event(i, Event::KeysChanged)?;
+                }
+                if let Some(events) = events {
+                    let posted = self.post_keys_answered(i, s, &events)?;
+                    self.report.mls_commits += u64::from(posted == Some(true));
+                    if posted == Some(false) {
+                        let d = &mut self.devs[i];
+                        d.ring.mls_external_failed(&mut d.store, s).map_err(err("external failed"))?;
+                    }
+                }
+            }
+            if self.devs[i].account == 0
+                && let Some(events) = self.devs[i].ring.switch_events(space).map_err(err("switch"))?
+            {
+                let posted = self.post_mls(i, space, &events)?;
+                self.report.mls_commits += u64::from(posted);
+                let now = self.devs[i].ring.current(space).map(|k| k.epoch);
+                self.log(format!("dev{i} switched the MLS space: posted {posted}, current {now:?}"));
+            }
+            for s in self.devs[i].ring.pending_rotations() {
+                if let Ok(Some(events)) = self.devs[i].ring.rotate_events(s) {
+                    self.post_keys(i, s, &events)?;
+                }
+            }
+            if self.devs[i].ring.mls_spaces().contains(&space)
+                && let Some(events) = self.devs[i].ring.mls_commit_events(space).map_err(err("commit"))?
+            {
+                self.report.mls_commits += u64::from(self.post_mls(i, space, &events)?);
             }
         }
         Ok(())
+    }
+
+    /// Posts MLS key events from device `i`; whether the server took them.
+    fn post_mls(&mut self, i: usize, space: SpaceId, events: &[Vec<u8>]) -> R<bool> {
+        Ok(self.post_keys_answered(i, space, events)? == Some(true))
     }
 
     /// Revoking a device, as `Client::revoke_device` and the SDK's background task do it: once the second account
@@ -1288,11 +1484,13 @@ impl Sim {
                 .filter_map(|d| DeviceCert::from_bytes(&d.cert).ok()?.verify().ok())
                 .map(|(d, public)| (d, teisync_crypto::wrap::Recipient { boxk: public.boxk, pq: public.pq }))
                 .collect();
+            let revoked: Vec<_> = listed.iter().filter(|d| d.revoked_ms.is_some()).map(|d| d.device).collect();
             let d = &mut self.devs[0];
             let ab = if d.ring.box_pending() {
                 d.ring.account_box(&keep).map_err(err("account box"))?.ok_or("no box")?
             } else {
                 d.ring.set_box_pending(&mut d.store, true).map_err(err("box pending"))?;
+                d.ring.note_revoked(&mut d.store, &revoked).map_err(err("note revoked"))?;
                 d.ring.rotate_box(&mut d.store, &keep).map_err(err("rotate box"))?
             };
             let card = d.ring.card().map_err(err("card"))?.to_bytes().map_err(err("card"))?;
@@ -1344,11 +1542,7 @@ impl Sim {
         }
         let d = &self.devs[i];
         let mut spaces = vec![self.shared, self.personal[d.account], self.board];
-        if let Some(p) = self.private
-            && d.ring.current(p).is_some()
-        {
-            spaces.push(p);
-        }
+        spaces.extend(self.privates().into_iter().filter(|p| d.ring.current(*p).is_some()));
         let space = spaces[self.rng.below(spaces.len() as u64) as usize];
         if space == self.board {
             return self.write_task(i);
@@ -1365,7 +1559,7 @@ impl Sim {
         for _ in 0..n {
             ops.push(self.rng.next_u64());
         }
-        let secret = self.private == Some(space);
+        let secret = self.is_private(space);
         let schema_coll = CollectionId(1);
         let d = &mut self.devs[i];
         // Notes the device holds: it may write half of their merge group and the store writes the rest.
@@ -1440,6 +1634,7 @@ impl Sim {
             d.committed.insert(c);
             self.report.writes += 1;
             self.report.private_writes += u64::from(secret);
+            self.report.mls_writes += u64::from(self.mls == Some(space));
             self.committed(i, space, c)?;
             self.event(i, Event::LocalWrite(space))?;
         }
@@ -1459,7 +1654,8 @@ impl Sim {
         d.committed.insert(c);
         self.report.writes += 1;
         self.report.undos += 1;
-        self.report.private_writes += u64::from(self.private == Some(space));
+        self.report.private_writes += u64::from(self.is_private(space));
+        self.report.mls_writes += u64::from(self.mls == Some(space));
         self.committed(i, space, c)?;
         self.event(i, Event::LocalWrite(space))
     }
@@ -1801,7 +1997,7 @@ impl Sim {
     fn logged(&self) -> R<BTreeSet<ChangeId>> {
         let mut spaces = vec![self.shared, self.board];
         spaces.extend(self.personal.iter().copied());
-        spaces.extend(self.private);
+        spaces.extend(self.privates());
         let mut out = BTreeSet::new();
         for s in spaces {
             out.extend(self.server_log(s)?.into_iter().map(|c| c.change_id));
@@ -1898,10 +2094,8 @@ impl Sim {
     fn spaces_of(&self, i: usize) -> Vec<SpaceId> {
         let d = &self.devs[i];
         let mut v = vec![self.shared, self.personal[d.account]];
-        if let Some(p) = self.private
-            && (d.account == 0 || self.second_added)
-        {
-            v.push(p);
+        if d.account == 0 || self.second_added {
+            v.extend(self.privates());
         }
         v
     }
@@ -1934,9 +2128,30 @@ impl Sim {
             }
             // A certificate this device posted may still be on its way to it: `unannounced` doesn't ask for it again
             // meanwhile, so the hold counts here.
-            if !d.ring.unannounced().is_empty() || d.ring.settling() || self.private.is_some_and(|p| d.ring.holding(p))
+            if !d.ring.unannounced().is_empty()
+                || d.ring.settling()
+                || self.privates().iter().any(|p| d.ring.holding(*p))
             {
                 return Ok(false);
+            }
+            // The MLS space: every device is in the group at the log's newest epoch, with nothing owed to the server,
+            // and the revoked device is out by the log.
+            if let Some(m) = self.mls {
+                let log = d.ring.log(m);
+                let newest = log.as_ref().map(teisync_crypto::membership::Log::epoch);
+                if !log.as_ref().is_some_and(|l| l.group_keys().is_mls())
+                    || log.as_ref().is_some_and(teisync_crypto::membership::Log::pending_rotation)
+                    || d.ring.current(m).map(|k| k.epoch) != newest
+                    || !d.ring.mls_uploads().is_empty()
+                    || !d.ring.mls_trees_wanted().is_empty()
+                {
+                    return Ok(false);
+                }
+                if let Some(r) = self.revocation.device
+                    && !log.is_some_and(|l| l.device_revoked(&self.accounts[0].1.identity_public(), self.devs[r].id))
+                {
+                    return Ok(false);
+                }
             }
             for s in self.spaces_of(i) {
                 if !d.store.pending_within(s, 1, usize::MAX).map_err(err("pending"))?.is_empty() {
@@ -2035,9 +2250,24 @@ impl Sim {
                 d.ring.resyncing().len(),
                 d.ring.relay_spaces().len()
             ));
-            if let Some(p) = self.private {
+            if let Some(m) = self.mls {
+                let log = d.ring.log(m);
                 out.push(format!(
-                    "  dev{i} private space: private {}, cursor {:?}, log {:?}, current {:?}",
+                    "  dev{i} MLS: mls {:?}, pending {:?}, in group {}, uploads {:?}, wanted {:?}, revoked in log {:?}",
+                    log.as_ref().map(|l| l.group_keys().is_mls()),
+                    log.as_ref().map(teisync_crypto::membership::Log::pending_rotation),
+                    d.ring.mls_spaces().contains(&m),
+                    d.ring.mls_uploads(),
+                    d.ring.mls_trees_wanted(),
+                    self.revocation.device.map(|r| {
+                        log.as_ref()
+                            .is_some_and(|l| l.device_revoked(&self.accounts[0].1.identity_public(), self.devs[r].id))
+                    }),
+                ));
+            }
+            for p in self.privates() {
+                out.push(format!(
+                    "  dev{i} private space {p}: private {}, cursor {:?}, log {:?}, current {:?}",
                     d.ring.is_private(p),
                     d.ring.key_cursor(p),
                     d.ring.log(p).map(|l| (l.len(), l.epoch())),
@@ -2076,7 +2306,7 @@ impl Sim {
     fn check(&mut self) -> R<()> {
         let mut spaces = vec![self.shared, self.board];
         spaces.extend(self.personal.iter().copied());
-        spaces.extend(self.private);
+        spaces.extend(self.privates());
         let mut logged: BTreeSet<ChangeId> = BTreeSet::new();
         for s in &spaces {
             let log = self.server_log(*s)?;
@@ -2087,7 +2317,7 @@ impl Sim {
                 if !logged.insert(c.change_id) {
                     return Err(format!("change {} is in the log twice", c.change_id));
                 }
-                if Some(*s) == self.private && contains(&c.body, SECRET) {
+                if self.is_private(*s) && contains(&c.body, SECRET) {
                     return Err(format!("the server holds plaintext of change {}", c.change_id));
                 }
             }
@@ -2155,21 +2385,33 @@ impl Sim {
         self.report.board_held = held;
         self.check_orders()?;
         self.check_search()?;
-        // The private space: every device that holds its key agrees.
-        if let Some(p) = self.private {
+        self.check_privates()
+    }
+
+    /// The private spaces: every member device holds the newest epoch's key, and they all agree, so each opened
+    /// every change written there (one it couldn't open would be quarantined, or missing from its state).
+    fn check_privates(&mut self) -> R<()> {
+        for p in self.privates() {
+            let newest = self.devs[0].ring.log(p).ok_or("no log")?.epoch();
+            if self.mls == Some(p) {
+                self.report.mls_epoch = u64::from(newest);
+            }
             let mut first: Option<(usize, Vec<Vec<Value>>)> = None;
             for (i, d) in self.devs.iter().enumerate() {
                 if Some(i) == self.revocation.device {
                     continue;
                 }
                 if d.ring.current(p).is_none() {
-                    return Err(format!("dev{i} never got the private space's key"));
+                    return Err(format!("dev{i} never got the key of private space {p}"));
+                }
+                if d.ring.epoch(p, newest).is_none() {
+                    return Err(format!("dev{i} has no key of epoch {newest}, the newest of private space {p}"));
                 }
                 let st = state(&d.store, p)?;
                 match &first {
                     None => first = Some((i, st)),
                     Some((j, want)) if *want != st => {
-                        return Err(format!("dev{i} and dev{j} differ in the private space"));
+                        return Err(format!("dev{i} and dev{j} differ in private space {p}"));
                     }
                     Some(_) => {}
                 }
@@ -2229,7 +2471,7 @@ impl Sim {
             // Notes and kv entries as a device holds them: a fresh one that read the log in a readable space; in
             // the private space, which the server can't read, a member device (they all agree, checked above).
             let reference;
-            let store = if Some(s) == self.private {
+            let store = if self.is_private(s) {
                 let Some(i) = (0..self.devs.len()).find(|i| Some(*i) != self.revocation.device) else { continue };
                 &self.devs[i].store
             } else {
@@ -2249,17 +2491,40 @@ impl Sim {
         Ok(())
     }
 
-    /// After a revocation: the space moved to an epoch the first account started after its `SetBox`; every other
-    /// device holds its key; the revoked device, fed every key event the server holds for its account (as a
-    /// server that leaks would), opens no key of that epoch or after, and has no grant of the new box key.
+    /// After a revocation, in each private space: the space moved to an epoch the first account started after its
+    /// `SetBox`; every other device holds its key; the revoked device, fed every key event the server holds for its
+    /// account (as a server that leaks would), opens no key of that epoch or after, and has no grant of the new box
+    /// key. In the MLS space the log names the device revoked (`RevokeDevices`), and its leaf is out of the group.
     fn check_revoked(&mut self) -> R<()> {
-        let (Some(p), Some(r)) = (self.private, self.revocation.device) else { return Ok(()) };
+        let Some(r) = self.revocation.device else { return Ok(()) };
+        for p in self.privates() {
+            self.check_revoked_in(p, r)?;
+        }
+        Ok(())
+    }
+
+    fn check_revoked_in(&mut self, p: SpaceId, r: usize) -> R<()> {
         let me = self.accounts[0].1.identity_public();
         let log = self.devs[0].ring.log(p).ok_or("no log")?;
-        let epoch = (1..=log.epoch()).rev().find(|e| log.rotator(*e) == Some(me)).ok_or("the space never rotated")?;
+        // The first epoch started after the account's newest box move: the one the revoked device must not get.
+        let moved = log
+            .entries()
+            .iter()
+            .rposition(|e| e.author() == me && matches!(e.action(), teisync_crypto::membership::Action::SetBox { .. }))
+            .ok_or("the account never moved its box")?;
+        let epoch = log.entries()[moved..]
+            .iter()
+            .find_map(|e| match e.action() {
+                teisync_crypto::membership::Action::Rotate { epoch } => Some(*epoch),
+                _ => None,
+            })
+            .ok_or("the space never rotated after the box moved")?;
+        if self.mls == Some(p) && !log.device_revoked(&me, self.devs[r].id) {
+            return Err(format!("the MLS space's log doesn't name dev{r} revoked"));
+        }
         for (i, d) in self.devs.iter().enumerate() {
             if Some(i) != self.revocation.device && d.ring.epoch(p, epoch).is_none() {
-                return Err(format!("dev{i} never got the key of epoch {epoch}"));
+                return Err(format!("dev{i} never got the key of epoch {epoch} of {p}"));
             }
         }
         let server = self.server.as_ref().ok_or("no server")?;
@@ -2278,7 +2543,7 @@ impl Sim {
             return Err(format!("dev{r} opened the account box after it was revoked"));
         }
         if let Some(e) = (epoch..=log.epoch()).find(|e| d.ring.epoch(p, *e).is_some()) {
-            return Err(format!("dev{r} opened the key of epoch {e} after it was revoked"));
+            return Err(format!("dev{r} opened the key of epoch {e} of {p} after it was revoked"));
         }
         Ok(())
     }
