@@ -462,7 +462,34 @@ public object ChangesItemKt {
 @kotlin.jvm.JvmName("clearLostClaims")
     public fun com.google.protobuf.kotlin.DslList<com.google.protobuf.ByteString, LostClaimsProxy>.clear() {
       _builder.clearLostClaims()
-    }}
+    }
+    /**
+     * ```
+     * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+     * finished): read SYNC_INFO again. May come alone, with no records or kv.
+     * ```
+     *
+     * `bool outbox = 6;`
+     */
+    public var outbox: kotlin.Boolean
+      @kotlin.jvm.JvmName("getOutbox")
+        get() = _builder.outbox
+      @kotlin.jvm.JvmName("setOutbox")
+        set(value) {
+        _builder.outbox = value
+      }
+    /**
+     * ```
+     * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+     * finished): read SYNC_INFO again. May come alone, with no records or kv.
+     * ```
+     *
+     * `bool outbox = 6;`
+     */
+    public fun clearOutbox() {
+      _builder.clearOutbox()
+    }
+  }
 }
 public inline fun com.teispace.teisync.proto.client.v1.ChangesItem.copy(block: `com.teispace.teisync.proto.client.v1`.ChangesItemKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.ChangesItem =
   `com.teispace.teisync.proto.client.v1`.ChangesItemKt.Dsl._create(this.toBuilder()).apply { block() }._build()

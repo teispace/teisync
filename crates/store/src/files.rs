@@ -132,7 +132,9 @@ impl Store {
                 u.media_type
             ],
         )?;
-        drop_tasks(&self.conn, &u.blob, None)
+        drop_tasks(&self.conn, &u.blob, None)?;
+        self.notify(&crate::ChangeTags { outbox: true, ..Default::default() });
+        Ok(())
     }
 
     /// Uploads due now, oldest first.
@@ -259,7 +261,9 @@ impl Store {
     /// The upload is stored and committed.
     pub fn upload_done(&mut self, blob: [u8; 16]) -> Result<(), StoreError> {
         self.conn.exec("UPDATE _ts_blob SET state = ?2, error = NULL WHERE blob = ?1", params![&blob[..], DONE])?;
-        drop_tasks(&self.conn, &blob, None)
+        drop_tasks(&self.conn, &blob, None)?;
+        self.notify(&crate::ChangeTags { outbox: true, ..Default::default() });
+        Ok(())
     }
 
     /// The upload failed; it is tried again at `retry_at_ms` (at most [`MAX_TRANSFER_WAIT_MS`] from now), or never
@@ -276,7 +280,11 @@ impl Store {
                 params![&blob[..], FAILED, error],
             )?,
         };
-        drop_tasks(&self.conn, &blob, None)
+        drop_tasks(&self.conn, &blob, None)?;
+        if retry_at_ms.is_none() {
+            self.notify(&crate::ChangeTags { outbox: true, ..Default::default() });
+        }
+        Ok(())
     }
 
     /// How many file uploads wait to go (sign-out: their bytes are only on this device).
@@ -334,6 +342,10 @@ impl Store {
             "INSERT INTO _ts_blob_release (blob, space) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
             params![&blob[..], &space.as_bytes()[..]],
         )?;
+        if staged.is_some() {
+            // An upload that waited is gone.
+            self.notify(&crate::ChangeTags { outbox: true, ..Default::default() });
+        }
         Ok(staged)
     }
 

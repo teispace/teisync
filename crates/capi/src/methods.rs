@@ -996,6 +996,37 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let row = client.read(|s| s.get(space, &r.collection, id)).map_err(sdk)?;
             pb::GetReply { row: row.map(convert::row) }.encode_to_vec()
         }
+        Ok(Method::SyncInfo) => {
+            decode::<pb::SyncInfoRequest>(req)?;
+            let info = client.sync_info().map_err(sdk)?;
+            pb::SyncInfoReply {
+                status: convert::status(info.status).into(),
+                pending: info.pending,
+                couldnt_sync: info.couldnt_sync,
+                uploads: info.uploads,
+                last_error: info.last_error.map(|e| pb::Error::new(e.kind, e.message)),
+            }
+            .encode_to_vec()
+        }
+        Ok(Method::Conflicts) => {
+            let r: pb::ConflictsRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            let conflicts = client.conflicts(space, &r.collection, id).map_err(sdk)?;
+            let conflicts = conflicts
+                .into_iter()
+                .map(|c| pb::Conflict {
+                    field: c.field,
+                    shown: Some(c.shown.into()),
+                    others: c.others.into_iter().map(Into::into).collect(),
+                })
+                .collect();
+            pb::ConflictsReply { conflicts }.encode_to_vec()
+        }
+        Ok(Method::Conflicted) => {
+            let r: pb::ConflictedRequest = decode(req)?;
+            let ids = client.conflicted(convert::space(&r.space)?, &r.collection).map_err(sdk)?;
+            pb::ConflictedReply { ids: ids.iter().map(|i| i.as_bytes().to_vec()).collect() }.encode_to_vec()
+        }
         Ok(Method::List) => {
             let r: pb::ListRequest = decode(req)?;
             let space = convert::space(&r.space)?;

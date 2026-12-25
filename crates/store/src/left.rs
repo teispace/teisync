@@ -139,6 +139,8 @@ pub(crate) fn drop_left(
         params![s, kind, i64::try_from(now_ms).unwrap_or(i64::MAX), refused],
     )?;
     tags.left.insert(space);
+    // Its pending changes moved from the outbox to "Couldn't sync".
+    tags.outbox |= refused > 0;
     Ok(tags)
 }
 

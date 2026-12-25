@@ -13,6 +13,8 @@ import com.teispace.teisync.proto.client.v1.AddLiveShareReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AskToJoinReply
 import com.teispace.teisync.proto.client.v1.AttachReply
+import com.teispace.teisync.proto.client.v1.ConflictedReply
+import com.teispace.teisync.proto.client.v1.ConflictsReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
 import com.teispace.teisync.proto.client.v1.CreateShareReply
@@ -57,6 +59,7 @@ import com.teispace.teisync.proto.client.v1.PinnedRecord
 import com.teispace.teisync.proto.client.v1.PinnedReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
 import com.teispace.teisync.proto.client.v1.SendEphemeralHttpReply
+import com.teispace.teisync.proto.client.v1.SyncInfoReply
 import com.teispace.teisync.proto.client.v1.WatchersReply
 import com.teispace.teisync.proto.client.v1.PrivateStateReply
 import com.teispace.teisync.proto.client.v1.ExportSpaceReply
@@ -80,6 +83,8 @@ import com.teispace.teisync.proto.client.v1.UploadStateReply
 import com.teispace.teisync.proto.client.v1.VerifyRecordReply
 import com.teispace.teisync.proto.client.v1.ReportTransferReply
 import com.teispace.teisync.proto.client.v1.TransferPlanReply
+import com.teispace.teisync.proto.client.v1.conflictedRequest
+import com.teispace.teisync.proto.client.v1.conflictsRequest
 import com.teispace.teisync.proto.client.v1.planDownloadRequest
 import com.teispace.teisync.proto.client.v1.planUploadsRequest
 import com.teispace.teisync.proto.client.v1.reportTransferRequest
@@ -204,6 +209,7 @@ import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.searchRequest
 import com.teispace.teisync.proto.client.v1.historyRequest
+import com.teispace.teisync.proto.client.v1.syncInfoRequest
 import com.teispace.teisync.proto.client.v1.trashRequest
 import com.teispace.teisync.proto.client.v1.undoRequest
 import com.teispace.teisync.proto.client.v1.sendEphemeralHttpRequest
@@ -398,6 +404,15 @@ public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 /** A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`. */
 public typealias LeftSpace = com.teispace.teisync.proto.client.v1.LeftSpace
 public typealias LostClaim = com.teispace.teisync.proto.client.v1.LostClaim
+
+/**
+ * Where sync stands: `status`, `pending` (changes waiting to reach the server), `uploads` (files waiting to go),
+ * `couldntSync` (changes it refused), and `lastError` (when `hasLastError()`) saying why sync last stopped working.
+ */
+public typealias SyncInfo = com.teispace.teisync.proto.client.v1.SyncInfoReply
+
+/** A `review` field's open conflict: the value `shown` and the `others` written concurrently, oldest first. */
+public typealias Conflict = com.teispace.teisync.proto.client.v1.Conflict
 
 /** A record a search found ([TeisyncClient.search]): `space`, `id`, `score` (BM25, higher is better), `snippet`. */
 public typealias SearchHit = com.teispace.teisync.proto.client.v1.SearchHit
@@ -849,17 +864,43 @@ public class TeisyncClient(
      */
     public fun <T> observe(collections: Set<String>, space: ByteString? = null, read: suspend () -> T): Flow<T> {
         val named = { t: Touched -> t.collection in collections && (space == null || t.space == space) }
-        return observing({ item -> item.recordsList.any(named) || item.kvList.any(named) }, read)
+        return observing({ item -> item.recordsList.any(named) || item.kvList.any(named) }, read = read)
     }
 
     /**
-     * Reads now, then after each change [touches] matches (or after the change stream lagged), emitting only new
-     * results. The change stream opens before the first read, so a write between the two is not missed, and the
-     * changes that arrive during a read are coalesced into one more read.
+     * Where sync stands ([syncInfo]) now, then again each time it is different: read again when the status changes
+     * and when what waits to reach the server moves (a write, the server taking or refusing a change, an upload
+     * finishing). For an offline badge or a settings screen. Ends as [observeList] does.
      */
-    private fun <T> observing(touches: (ChangesItem) -> Boolean, read: suspend () -> T): Flow<T> = channelFlow {
+    public fun observeSyncInfo(): Flow<SyncInfo> = observing({ it.outbox }, onStatus = true) { syncInfo() }
+
+    /**
+     * A record's open conflicts ([conflicts]) now, then again each time a change touches that record and they are
+     * different, for a "pick one" view. Ends as [observeList] does.
+     */
+    public fun observeConflicts(space: ByteString, collection: String, id: ByteString): Flow<List<Conflict>> =
+        observing({ item ->
+            item.recordsList.any { it.space == space && it.collection == collection && it.idsList.contains(id) }
+        }) {
+            conflicts(space, collection, id)
+        }
+
+    /**
+     * Reads now, then after each change [touches] matches (or after the change stream lagged), and with [onStatus]
+     * after each status, emitting only new results. The streams open before the first read, so a write between the
+     * two is not missed, and what arrives during a read is coalesced into one more read.
+     */
+    private fun <T> observing(
+        touches: (ChangesItem) -> Boolean,
+        onStatus: Boolean = false,
+        read: suspend () -> T,
+    ): Flow<T> = channelFlow {
         // Holds at most one pending "read again", however many changes arrive meanwhile.
         val dirty = Channel<Unit>(Channel.CONFLATED)
+        if (onStatus) {
+            // Closing the client cancels this one; the changes stream, closed with it, ends the reads.
+            launch(start = CoroutineStart.UNDISPATCHED) { status().collect { dirty.trySend(Unit) } }
+        }
         // Undispatched, the engine stream is open (and has asked for its first item) before the first read.
         launch(start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -1338,6 +1379,34 @@ public class TeisyncClient(
     /** Takes [spaces] off [leftSpaces] once the app has told the person. Local. */
     public suspend fun dismissLeftSpaces(spaces: List<ByteString>) {
         call(Method.METHOD_DISMISS_LEFT_SPACES, dismissLeftSpacesRequest { this.spaces.addAll(spaces) })
+    }
+
+    /**
+     * Where sync stands, for an offline badge or a settings screen: the status, what waits to reach the server, what
+     * it refused, and why sync last stopped working. Local. [observeSyncInfo] keeps it current.
+     */
+    public suspend fun syncInfo(): SyncInfo = SyncInfoReply.parseFrom(call(Method.METHOD_SYNC_INFO, syncInfoRequest {}))
+
+    /**
+     * A record's open conflicts: `review` fields with values written concurrently waiting beside the one shown, for a
+     * "pick one" UI (empty when none). Settle one with a resolve op. Local.
+     */
+    public suspend fun conflicts(space: ByteString, collection: String, id: ByteString): List<Conflict> {
+        val request = conflictsRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        return ConflictsReply.parseFrom(call(Method.METHOD_CONFLICTS, request)).conflictsList
+    }
+
+    /** The records (ids) of a collection in a space with open conflicts, oldest first; Trash left out. Local. */
+    public suspend fun conflicted(space: ByteString, collection: String): List<ByteString> {
+        val request = conflictedRequest {
+            this.space = space
+            this.collection = collection
+        }
+        return ConflictedReply.parseFrom(call(Method.METHOD_CONFLICTED, request)).idsList
     }
 
     /**

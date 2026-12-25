@@ -176,6 +176,12 @@ pub struct SyncEngine {
     /// server): when, and how many refusals in a row.
     retry: BTreeMap<SpaceId, (u64, u32)>,
     failures: u32,
+    /// The last error the server ended a session with, until the next handshake succeeds.
+    last_error: Option<(ErrorKind, String)>,
+    /// How many such errors the server sent, and how many handshakes succeeded: a host that copies the error
+    /// elsewhere tells a repeat of the same one, and the end of it, by these.
+    error_seq: u64,
+    handshakes: u64,
     /// While waiting to reconnect: not before this time (ms), whoever ticks the engine.
     reconnect_at_ms: u64,
     jitter_seed: u64,
@@ -217,6 +223,9 @@ impl SyncEngine {
             key_gate: BTreeSet::new(),
             retry: BTreeMap::new(),
             failures: 0,
+            last_error: None,
+            error_seq: 0,
+            handshakes: 0,
             reconnect_at_ms: 0,
             jitter_seed,
             last_heard_ms: 0,
@@ -238,6 +247,22 @@ impl SyncEngine {
     pub fn with_keyring(mut self, keyring: Arc<dyn Keyring>) -> Self {
         self.keyring = keyring;
         self
+    }
+
+    /// The last error the server ended a session with (a refused token, an upgrade needed, a rate limit), until a
+    /// handshake succeeds again. Changes the server refused are kept apart, in the store's `couldnt_sync`.
+    pub fn last_error(&self) -> Option<(ErrorKind, &str)> {
+        self.last_error.as_ref().map(|(k, m)| (*k, m.as_str()))
+    }
+
+    /// Grows by one with each error the server ends a session with, also one the same as the last.
+    pub fn error_seq(&self) -> u64 {
+        self.error_seq
+    }
+
+    /// Grows by one with each handshake that succeeds (a connection that went live).
+    pub fn handshakes(&self) -> u64 {
+        self.handshakes
     }
 
     /// The current status.
@@ -811,6 +836,10 @@ impl SyncEngine {
         // On an open connection the server has the subscriptions already, and follows the account's spaces itself.
         let opened = std::mem::replace(&mut self.conn, Conn::Live) != Conn::Live;
         self.failures = 0;
+        self.last_error = None;
+        if opened {
+            self.handshakes += 1;
+        }
         self.spaces.extend(spaces.iter().map(|g| g.space));
         let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
         let readable: BTreeSet<_> = spaces.iter().filter(|g| g.mode != SpaceMode::Private).map(|g| g.space).collect();
@@ -975,7 +1004,9 @@ impl SyncEngine {
                 self.refused(store, about, kind, &message, out)?;
             }
             Incoming::DeviceRevoked { .. } => self.revoked(out),
-            Incoming::Error { kind, retry_after_ms, .. } => {
+            Incoming::Error { kind, retry_after_ms, message, .. } => {
+                self.last_error = Some((kind, message));
+                self.error_seq += 1;
                 if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {
                     // The host must refresh the token or ask for an update; stop until told to start.
                     self.reset_session();

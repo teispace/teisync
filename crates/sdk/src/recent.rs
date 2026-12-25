@@ -35,6 +35,8 @@ pub(crate) fn spawn(
         let _ = fetch_due(&http, &store).await;
         loop {
             match changes.recv().await {
+                // Only the outbox moved: no data to look at.
+                Ok(t) if t.outbox_only() => continue,
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return,
             }

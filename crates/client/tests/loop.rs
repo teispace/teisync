@@ -1275,3 +1275,31 @@ fn a_cursor_the_server_rejects_or_a_list_that_doesnt_add_up_brings_the_whole_lis
         assert_eq!(devs[1].store.applied_seq(space).unwrap(), Seq(1));
     }
 }
+
+#[test]
+fn the_last_session_error_stays_until_a_handshake_succeeds() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 3)];
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    assert_eq!(devs[0].engine.last_error(), None);
+
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "draining".into(), about: None, retry_after_ms: 500 };
+    let d = &mut devs[0];
+    d.engine.handle(&mut d.store, 1_001, Event::Received(busy)).unwrap();
+    assert_eq!(d.engine.last_error(), Some((ErrorKind::Retry, "draining")));
+    assert_eq!(d.engine.status(), SyncStatus::Offline);
+    let (errors, handshakes) = (d.engine.error_seq(), d.engine.handshakes());
+    assert_eq!(handshakes, 1);
+
+    act(&mut devs, &mut server, 0, Event::Tick, 60_000);
+    assert_eq!(devs[0].engine.status(), SyncStatus::Live);
+    assert_eq!(devs[0].engine.last_error(), None);
+    assert_eq!(devs[0].engine.handshakes(), handshakes + 1);
+
+    // The same error again counts again, so a host copying it can tell.
+    let d = &mut devs[0];
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "draining".into(), about: None, retry_after_ms: 500 };
+    d.engine.handle(&mut d.store, 60_001, Event::Received(busy)).unwrap();
+    assert_eq!(d.engine.error_seq(), errors + 1);
+}

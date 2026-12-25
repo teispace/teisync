@@ -1315,6 +1315,32 @@ public enum Method
    * <code>METHOD_WIPE = 450;</code>
    */
   METHOD_WIPE(450),
+  /**
+   * <pre>
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands, for an offline badge or a settings screen: the status, what
+   * waits to go up, what the server refused, and why sync last stopped working. Local. 480 to 489 are the SDK
+   * ergonomics' (#204).
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 480;</code>
+   */
+  METHOD_SYNC_INFO(480),
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts, for a "pick one" UI. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 481;</code>
+   */
+  METHOD_CONFLICTS(481),
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 482;</code>
+   */
+  METHOD_CONFLICTED(482),
   UNRECOGNIZED(-1),
   ;
 
@@ -2617,6 +2643,32 @@ public enum Method
    * <code>METHOD_WIPE = 450;</code>
    */
   public static final int METHOD_WIPE_VALUE = 450;
+  /**
+   * <pre>
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands, for an offline badge or a settings screen: the status, what
+   * waits to go up, what the server refused, and why sync last stopped working. Local. 480 to 489 are the SDK
+   * ergonomics' (#204).
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 480;</code>
+   */
+  public static final int METHOD_SYNC_INFO_VALUE = 480;
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts, for a "pick one" UI. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 481;</code>
+   */
+  public static final int METHOD_CONFLICTS_VALUE = 481;
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 482;</code>
+   */
+  public static final int METHOD_CONFLICTED_VALUE = 482;
 
 
   @java.lang.Override
@@ -2795,6 +2847,9 @@ public enum Method
       case 430: return METHOD_LOST_CLAIMS;
       case 431: return METHOD_DISMISS_LOST_CLAIMS;
       case 450: return METHOD_WIPE;
+      case 480: return METHOD_SYNC_INFO;
+      case 481: return METHOD_CONFLICTS;
+      case 482: return METHOD_CONFLICTED;
       default: return null;
     }
   }

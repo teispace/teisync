@@ -3048,6 +3048,17 @@ lines each.
   change that touches what it reads (or after the stream lagged), with the changes that arrive during a read
   coalesced into one more read; and emits only results that differ from the last. A slow reader gets the newest
   result, not every one in between. Swift returns an `AsyncThrowingStream`, Kotlin a `Flow`.
+- **For app screens:**
+  - `sync_info()` (`SYNC_INFO`): the status, how many local changes and file uploads wait to reach the server, how
+    many changes it refused, and why sync last stopped working (an unreachable server, a refused token, a rate
+    limit) until it is live again. The changes stream sets `outbox` when what waits moves (a write, the server
+    taking or refusing a change, a discard, an upload queued or finished), alone when no data changed;
+    `observeSyncInfo` re-reads on that and on every status.
+  - `conflicts(space, collection, id)` and `conflicted(space, collection)` (`CONFLICTS`, `CONFLICTED`): the open
+    values of `review` fields, for a "pick one" UI; a resolve op settles them. `observeConflicts` keeps a record's
+    current.
+  - Generated records (`teisync-codegen`) have `observe(client, space, id)` and `observeList(client, space)`, the
+    live reads above mapped to the typed model.
 - **Versioning:** one version for every package, released together with trusted publishing and attestations.
 
 ### 11.4 Server and backend SDKs
