@@ -193,8 +193,10 @@ bytes, opaque to teisync and the server. Kinds:
 
 A batch that starts an epoch in an MLS space carries that epoch's commit, or, from an admin, its wraps (a phase-1
 rotation), never both; the first MLS epoch always has its commit. In MLS epochs only an admin's wraps count (history
-hand-outs). MLS events may be up to 64 KiB (an update path at 12,500 leaves is about 2 KB classic, 30 KB with a PQ
-hybrid suite); others stay at 3 KiB. The server stores them under new key-event kinds 8 (commit), 9 (welcome) and
+hand-outs). Welcomes and the group info come in the batch of their epoch's commit: one group info per epoch, one
+welcome per account (or one for everyone). MLS events may be up to 64 KiB (an update path at 12,500 leaves is about
+2 KB classic, 30 KB with a PQ hybrid suite) and 256 KiB per post together; others stay at 3 KiB, checked by the
+payload's tag before anything is read, and a post holds 3 MiB at most. Pulls page by `pull_bytes` as well as rows. The server stores them under new key-event kinds 8 (commit), 9 (welcome) and
 10 (group info) in the existing `key_events` table: no migration.
 
 MLS epochs map one to one onto space epochs; a phase-1 rotation of an MLS space is a space epoch with no MLS epoch.
@@ -205,13 +207,15 @@ The MLS library sits behind `trait MlsGroup { leaves, inspect_commit, apply_comm
 `(account, device)` read from the device certificate in the credential. Before a device applies a commit:
 
 - its signer started the epoch (`Log::rotator`), and the MLS sender is a device of that account;
-- the sender's account is a member by the log; a regular commit's sender is a leaf of the group;
+- the sender's account is a member by the log; a regular commit's sender is a leaf of the group and a certified,
+  not revoked, device;
 - an **external commit** adds only its sender's own certified device (and may remove only its own stale leaf), and
   only for an account the log already names as a member (an accepted invite or a membership): a server that
   publishes a group info can't add anyone;
 - every added leaf is a certified device of a member; every removed leaf is of an account that left, a device no
   longer certified (revoked), or the committer's own account's;
-- afterwards every leaf belongs to a member (a `Remove` whose commit keeps the account's devices is refused).
+- afterwards every leaf is a certified, not revoked, device of a member: a `Remove` whose commit keeps the account's
+  devices is refused, and so is any commit that keeps a device revoked since the last one.
 
 A device that joins from a welcome checks the group's leaves the same way (`mls::check_leaves`).
 

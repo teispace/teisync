@@ -3,14 +3,14 @@
 
 use std::sync::Arc;
 
-use teisync_client::Incoming;
+use teisync_client::{Incoming, Outgoing};
 use teisync_crypto::delivery::{AccountCard, KeyPayload, SignedWrap};
 use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
 use teisync_crypto::membership::{Action, GroupKeys, Log};
-use teisync_crypto::mls::{MAX_MLS_EVENT_BYTES, MlsEvent, MlsKind};
+use teisync_crypto::mls::{MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MlsEvent, MlsKind};
 use teisync_crypto::wrap::Recipient;
-use teisync_foundation::{AccountId, DeviceId, ErrorKind, SpaceId, SystemClock, TenantId};
-use teisync_server_core::{CoreError, KeyPosted, Server};
+use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, SystemClock, TenantId};
+use teisync_server_core::{CoreError, KeyPosted, MAX_KEY_BATCH_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, Server};
 use teisync_storage::{KeyEventKind, MemberState, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 
@@ -91,7 +91,9 @@ async fn the_server_takes_mls_events_only_as_the_log_allows() {
     let path = std::env::temp_dir().join(format!("teisync-mls-{}.db", uuid::Uuid::new_v4()));
     let store = SqliteStore::open(&path).await.unwrap();
     store.migrate().await.unwrap();
-    let server = Server::new(Arc::new(store), None, Arc::new(SystemClock));
+    // Pull pages of 16 KiB at most, so MLS events page by bytes.
+    let config = teisync_server_core::Config { pull_bytes: 16 * 1024, ..teisync_server_core::Config::default() };
+    let server = Server::new(Arc::new(store), None, Arc::new(SystemClock)).with_config(config);
     let tenant = TenantId::new_random();
     let alice = register(&server, tenant).await;
     let bob = register(&server, tenant).await;
@@ -169,41 +171,102 @@ async fn the_server_takes_mls_events_only_as_the_log_allows() {
     assert_eq!(refused(s.post(&alice, log.clone(), both).await), ErrorKind::Invalid);
     s.post(&alice, log, vec![rotate, s.wrap(&alice, &alice, 5), s.wrap(&alice, &bob, 5)]).await.unwrap();
 
-    // A welcome goes to an account the log names, and only to it.
-    let stranger = s.mls(&alice, 4, MlsKind::Welcome { to: Some(carol.keys.identity_public()) }, 900);
-    assert_eq!(refused(s.post(&alice, s.log.clone(), vec![stranger]).await), ErrorKind::Invalid);
+    // A welcome goes to an account the log names, and only to it, with its epoch's commit, once per account.
+    let to_carol =
+        |s: &Fixture, epoch| s.mls(&alice, epoch, MlsKind::Welcome { to: Some(carol.keys.identity_public()) }, 900);
+    let mut log = s.log.clone();
+    let rotate = Fixture::entry(&mut log, &alice, Action::Rotate { epoch: 6 });
+    let stranger = vec![rotate, s.commit(&alice, 6), to_carol(&s, 6)];
+    assert_eq!(refused(s.post(&alice, log, stranger).await), ErrorKind::Invalid);
     let mut log = s.log.clone();
     let invite = Action::Invite { account: carol.keys.identity_public(), boxk: carol.keys.box_public(), role: 2 };
     let invite = Fixture::entry(&mut log, &alice, invite);
-    let welcome = s.mls(&alice, 4, MlsKind::Welcome { to: Some(carol.keys.identity_public()) }, 900);
-    let posted = s.post(&alice, log, vec![invite, welcome]).await.unwrap();
-    assert_eq!((payloads_for(&posted, carol.account), payloads_for(&posted, bob.account)), (2, 1));
+    let rotate = Fixture::entry(&mut log, &alice, Action::Rotate { epoch: 6 });
+    let twice = vec![invite.clone(), rotate.clone(), s.commit(&alice, 6), to_carol(&s, 6), to_carol(&s, 6)];
+    assert_eq!(refused(s.post(&alice, log.clone(), twice).await), ErrorKind::Invalid, "one welcome per account");
+    let no_commit = vec![invite.clone(), rotate.clone(), to_carol(&s, 6), s.commit(&alice, 6)];
+    assert_eq!(refused(s.post(&alice, log.clone(), no_commit).await), ErrorKind::Invalid, "welcomes come with commits");
+    let infos = vec![
+        invite.clone(),
+        rotate.clone(),
+        s.commit(&alice, 6),
+        s.mls(&alice, 6, MlsKind::GroupInfo, 500),
+        s.mls(&alice, 6, MlsKind::GroupInfo, 500),
+    ];
+    assert_eq!(refused(s.post(&alice, log.clone(), infos).await), ErrorKind::Invalid, "one group info per epoch");
+    let batch = vec![invite, rotate, s.commit(&alice, 6), to_carol(&s, 6), s.mls(&alice, 6, MlsKind::GroupInfo, 500)];
+    let posted = s.post(&alice, log, batch).await.unwrap();
+    assert_eq!((payloads_for(&posted, carol.account), payloads_for(&posted, bob.account)), (5, 4));
+    let late = s.mls(&alice, 6, MlsKind::GroupInfo, 500);
+    assert_eq!(refused(s.post(&alice, s.log.clone(), vec![late]).await), ErrorKind::Invalid, "no second group info");
 
     // Carol joins by an external commit once she accepted, in one batch; not before.
     let ext = |s: &Fixture, epoch| s.mls(&carol, epoch, MlsKind::Commit { external: true, prev: None }, 2000);
     let mut log = s.log.clone();
     let mut early = log.clone();
-    let not_yet = early.sign(&carol.keys, Action::Rotate { epoch: 6 }).unwrap();
+    let not_yet = early.sign(&carol.keys, Action::Rotate { epoch: 7 }).unwrap();
     assert!(early.apply(not_yet.clone()).is_err(), "an invitee doesn't start epochs");
-    let not_yet = vec![KeyPayload::Member(not_yet).to_bytes().unwrap(), ext(&s, 6)];
+    let not_yet = vec![KeyPayload::Member(not_yet).to_bytes().unwrap(), ext(&s, 7)];
     assert_eq!(refused(s.post(&carol, log.clone(), not_yet).await), ErrorKind::Forbidden);
     let accept = Fixture::entry(&mut log, &carol, Action::Accept);
-    let rotate = Fixture::entry(&mut log, &carol, Action::Rotate { epoch: 6 });
-    let join = vec![accept, rotate, ext(&s, 6), s.mls(&carol, 6, MlsKind::GroupInfo, 500)];
+    let rotate = Fixture::entry(&mut log, &carol, Action::Rotate { epoch: 7 });
+    let join = vec![accept, rotate, ext(&s, 7), s.mls(&carol, 7, MlsKind::GroupInfo, 500)];
     s.post(&carol, log, join).await.unwrap();
     let m = s.server.store().membership(tenant, space, carol.account).await.unwrap().unwrap();
     assert_eq!(m.state, MemberState::Active);
     let info = s.server.store().key_event_last(tenant, space, KeyEventKind::MlsGroupInfo, None).await.unwrap();
-    assert_eq!(info.map(|i| (i.epoch, i.kind)), Some((6, KeyEventKind::MlsGroupInfo)), "the newest group info");
+    assert_eq!(info.map(|i| (i.epoch, i.kind)), Some((7, KeyEventKind::MlsGroupInfo)), "the newest group info");
 
     // Switching back is a phase-1 rotation: an admin's, with its wraps; MLS events stop there.
     let mut log = s.log.clone();
     let set = Fixture::entry(&mut log, &alice, Action::SetGroupKeys { keys: GroupKeys::Hpke });
-    let rotate = Fixture::entry(&mut log, &alice, Action::Rotate { epoch: 7 });
-    let wraps: Vec<_> = [&alice, &bob, &carol].iter().map(|to| s.wrap(&alice, to, 7)).collect();
+    let rotate = Fixture::entry(&mut log, &alice, Action::Rotate { epoch: 8 });
+    let wraps: Vec<_> = [&alice, &bob, &carol].iter().map(|to| s.wrap(&alice, to, 8)).collect();
     s.post(&alice, log, [vec![set, rotate], wraps].concat()).await.unwrap();
     assert_eq!(s.log.group_keys(), GroupKeys::Hpke);
-    let after = s.mls(&alice, 7, MlsKind::GroupInfo, 500);
+    let after = s.mls(&alice, 8, MlsKind::GroupInfo, 500);
     assert_eq!(refused(s.post(&alice, s.log.clone(), vec![after]).await), ErrorKind::Invalid);
+
+    // Sizes, before anything is read: only an MLS event may be over 3 KiB, and a post has a total.
+    let big = |tag: u8, len: usize| [vec![tag], vec![0; len - 1]].concat();
+    let not_mls = vec![big(0, MAX_KEY_EVENT_BYTES + 1)];
+    assert_eq!(refused(s.post(&alice, s.log.clone(), not_mls).await), ErrorKind::TooLarge);
+    let mls_tagged = vec![big(7, MAX_KEY_EVENT_BYTES + 1)];
+    assert_eq!(refused(s.post(&alice, s.log.clone(), mls_tagged).await), ErrorKind::Invalid, "read, then refused");
+    let too_much_mls = vec![big(7, MAX_MLS_EVENT_BYTES); MAX_MLS_BATCH_BYTES / MAX_MLS_EVENT_BYTES + 1];
+    assert_eq!(refused(s.post(&alice, s.log.clone(), too_much_mls).await), ErrorKind::TooLarge);
+    let mut too_much = vec![big(0, MAX_KEY_EVENT_BYTES); MAX_KEY_EVENTS - 4];
+    too_much.extend(vec![big(7, MAX_MLS_EVENT_BYTES); 4]);
+    assert!(too_much.iter().map(Vec::len).sum::<usize>() > MAX_KEY_BATCH_BYTES);
+    assert_eq!(refused(s.post(&alice, s.log.clone(), too_much).await), ErrorKind::TooLarge);
+
+    // Pulls page by bytes as well as rows: the 60 KiB event goes alone, then the rest.
+    let mut log = s.log.clone();
+    let set = Fixture::entry(&mut log, &alice, Action::SetGroupKeys { keys: MLS });
+    let rotate = Fixture::entry(&mut log, &alice, Action::Rotate { epoch: 9 });
+    let commit = s.mls(&alice, 9, MlsKind::Commit { external: false, prev: None }, 60 * 1024);
+    let posted =
+        s.post(&alice, log, vec![set, rotate, commit, s.mls(&alice, 9, MlsKind::GroupInfo, 500)]).await.unwrap();
+    let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 0, cursors: vec![], account: None };
+    let (session, _) = s.server.hello(tenant, alice.account, &hello).await.unwrap();
+    let mut after = posted.seqs[1];
+    let mut pages = Vec::new();
+    loop {
+        let pulled = s.server.pull_keys(&session, space, after).await.unwrap();
+        let events: Vec<_> = pulled
+            .iter()
+            .filter_map(|i| match i {
+                Incoming::KeyEvent { seq, payload, .. } => Some((seq.0, payload.len())),
+                _ => None,
+            })
+            .collect();
+        let more = pulled.iter().any(|i| matches!(i, Incoming::KeyPoke { .. }));
+        after = events.last().map_or(after, |(seq, _)| Seq(*seq));
+        pages.push(events.iter().filter(|(_, len)| *len > 0).count());
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(pages, [1, 1], "the commit alone, then the group info");
     let _ = std::fs::remove_file(&path);
 }

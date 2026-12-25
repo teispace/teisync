@@ -42,7 +42,7 @@ use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
 use teisync_crypto::identity::{IdentityChange, RemovalRequest, ResetNotice};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
-use teisync_crypto::mls::{MAX_MLS_EVENT_BYTES, MlsKind};
+use teisync_crypto::mls::{MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MlsKind};
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_schema::DEFAULT_WRITE_ROLES;
@@ -56,8 +56,11 @@ use crate::{CoreError, ROLE_ADMIN, Server, Session};
 /// The most key events in one post.
 pub const MAX_KEY_EVENTS: usize = 1000;
 /// The largest key event, in bytes (so a relayed event fits the bus's inline limit). MLS events may be larger
-/// (up to `teisync_crypto::mls::MAX_MLS_EVENT_BYTES`): they go out as pokes, and devices pull them.
+/// (up to `teisync_crypto::mls::MAX_MLS_EVENT_BYTES`, `MAX_MLS_BATCH_BYTES` in one post): they go out as pokes, and
+/// devices pull them.
 pub const MAX_KEY_EVENT_BYTES: usize = 3072;
+/// The most bytes in one post of key events, all kinds together.
+pub const MAX_KEY_BATCH_BYTES: usize = 3 << 20;
 
 /// What a post stored, and what each member's connections must be sent.
 #[derive(Clone, PartialEq, Debug)]
@@ -736,8 +739,13 @@ impl<S: SyncStore> Server<S> {
         if payloads.is_empty() || payloads.len() > MAX_KEY_EVENTS {
             return Err(invalid(format!("send 1 to {MAX_KEY_EVENTS} key events")));
         }
-        if payloads.iter().any(|p| p.len() > MAX_MLS_EVENT_BYTES) {
-            return Err(refused(ErrorKind::TooLarge, "a key event is too large"));
+        // Sizes before anything is read: only an MLS event (told by its tag) may be over the 3 KiB others are held to.
+        let mls = |p: &Vec<u8>| KeyPayload::is_mls_bytes(p);
+        if payloads.iter().any(|p| p.len() > if mls(p) { MAX_MLS_EVENT_BYTES } else { MAX_KEY_EVENT_BYTES })
+            || payloads.iter().map(Vec::len).sum::<usize>() > MAX_KEY_BATCH_BYTES
+            || payloads.iter().filter(|p| mls(p)).map(Vec::len).sum::<usize>() > MAX_MLS_BATCH_BYTES
+        {
+            return Err(refused(ErrorKind::TooLarge, "a key event, or the post, is too large"));
         }
         let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
         if info.mode != SpaceMode::Private {
@@ -773,11 +781,11 @@ impl<S: SyncStore> Server<S> {
         let mut started: Vec<(u32, bool)> = Vec::new();
         let mut committed = std::collections::BTreeSet::new();
         let mut wrapped = std::collections::BTreeSet::new();
+        // What the batch's commit brings with it: one group info, and one welcome per account (or one for everyone).
+        let mut infos = std::collections::BTreeSet::new();
+        let mut welcomes = std::collections::BTreeSet::new();
         for payload in payloads {
             let p = KeyPayload::from_bytes(&payload).map_err(|_| invalid("a key event can't be read"))?;
-            if payload.len() > MAX_KEY_EVENT_BYTES && !matches!(p, KeyPayload::Mls(_)) {
-                return Err(refused(ErrorKind::TooLarge, "a key event is too large"));
-            }
             let mut ev = NewKeyEvent {
                 kind: KeyEventKind::Member,
                 member_index: None,
@@ -1072,6 +1080,10 @@ impl<S: SyncStore> Server<S> {
                             KeyEventKind::MlsCommit
                         }
                         MlsKind::Welcome { to } => {
+                            // With the commit that adds its devices, once per account and epoch.
+                            if !committed.contains(&m.epoch()) || !welcomes.insert((m.epoch(), to.map(|t| t.0))) {
+                                return Err(invalid("an MLS welcome comes with its epoch's commit, once per account"));
+                            }
                             if let Some(to) = to {
                                 if log.member(to).is_none() && log.invitation(to).is_none() {
                                     return Err(invalid("an MLS welcome for an account the log doesn't name"));
@@ -1081,8 +1093,9 @@ impl<S: SyncStore> Server<S> {
                             KeyEventKind::MlsWelcome
                         }
                         MlsKind::GroupInfo => {
-                            if m.epoch() != log.epoch() {
-                                return Err(invalid("an MLS group info for an epoch that isn't the newest"));
+                            // With the commit, once: the newest epoch's, which joiners read.
+                            if m.epoch() != log.epoch() || !committed.contains(&m.epoch()) || !infos.insert(m.epoch()) {
+                                return Err(invalid("an MLS group info comes once, with the newest epoch's commit"));
                             }
                             KeyEventKind::MlsGroupInfo
                         }
@@ -1296,8 +1309,20 @@ impl<S: SyncStore> Server<S> {
         if !member.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
         }
-        let page =
+        let mut page =
             self.store.key_events_after(session.tenant, space, session.account, after, self.config.pull_rows).await?;
+        // Pages hold `pull_bytes` at most too (MLS events are up to 64 KiB each), and always at least one event.
+        let mut bytes = 0usize;
+        let budget = self.config.pull_bytes as usize;
+        let cut = page.events.iter().position(|e| {
+            bytes += e.payload.len();
+            bytes > budget
+        });
+        if let Some(cut) = cut.map(|c| c.max(1)).filter(|c| *c < page.events.len()) {
+            page.upto = page.events[cut - 1].seq;
+            page.events.truncate(cut);
+            page.has_more = true;
+        }
         let events = page.events.into_iter().map(|e| (e.seq, e.payload)).collect();
         // More after this page: the head comes first, so the device knows the page's end isn't the log's (a device
         // reading again after a restore judges the server's log only at its head).

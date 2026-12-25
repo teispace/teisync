@@ -545,6 +545,9 @@ pub enum KeyPayload {
     Mls(crate::mls::MlsEvent),
 }
 
+/// The wire tag of [`KeyPayload::Mls`] (its place in `PayloadWire`, one postcard varint byte).
+const MLS_TAG: u8 = 7;
+
 /// How a [`KeyPayload`] is encoded: format-1 kinds keep their tags, format 2 adds new ones.
 #[derive(Serialize, Deserialize)]
 enum PayloadWire {
@@ -576,6 +579,12 @@ impl KeyPayload {
             Self::Mls(m) => PayloadWire::Mls(m.clone()),
         };
         bytes_of(&wire, "key event")
+    }
+
+    /// Whether `b` is the bytes of a [`KeyPayload::Mls`], by its tag alone (nothing else is read): what a server
+    /// checks before it reads an event larger than other events may be.
+    pub fn is_mls_bytes(b: &[u8]) -> bool {
+        b.first() == Some(&MLS_TAG)
     }
 
     /// Reads [`KeyPayload::to_bytes`] (signatures are not checked here).

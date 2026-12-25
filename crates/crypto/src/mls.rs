@@ -43,6 +43,9 @@ pub const EXPORTER_LABEL: &str = "teisync/v1/epoch";
 /// and about 30 KB with a post-quantum hybrid one, far above the 3 KiB other key events are held to.
 pub const MAX_MLS_EVENT_BYTES: usize = 64 * 1024;
 
+/// The most bytes of MLS key events in one batch (a commit, its welcomes and its group info).
+pub const MAX_MLS_BATCH_BYTES: usize = 256 * 1024;
+
 /// One leaf of a space's MLS group: a device of a member account (leaves are devices, research §3.2). The
 /// leaf's credential is the device's certificate; the [`MlsGroup`] implementation reads it into this.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -231,7 +234,8 @@ pub fn epoch_key(group: &dyn MlsGroup, space: SpaceId, epoch: u32, anchor: &Epoc
 /// Checks a commit against the membership log before the group applies it (research §3.4). `log` is the log as it
 /// stands where the commit comes in the key log (after the entries of its batch); `before` is the group's leaves;
 /// `info` is what [`MlsGroup::inspect_commit`] read; `certified` says whether a device is certified by its account
-/// and not revoked (by the certificates in the key log and the account's device list).
+/// and not revoked (by the certificates in the key log and the account's device list). A revoked device neither
+/// commits nor stays: every commit must take out the devices revoked since the last one.
 pub fn check_commit(
     log: &Log,
     before: &[Leaf],
@@ -268,6 +272,8 @@ pub fn check_commit(
         }
     } else if !before.contains(&committer) {
         return refuse("the committer isn't in the group");
+    } else if !certified(&committer) {
+        return refuse("a commit from a revoked device");
     }
     let mut after: Vec<Leaf> = before.to_vec();
     for leaf in &info.removes {
@@ -287,14 +293,18 @@ pub fn check_commit(
         }
         after.push(*leaf);
     }
-    check_leaves(log, &after)
+    check_leaves(log, &after, certified)
 }
 
-/// Checks that every leaf of a group belongs to a member of the log: after a commit, and when a device joins from a
-/// welcome.
-pub fn check_leaves(log: &Log, leaves: &[Leaf]) -> Result<(), CryptoError> {
+/// Checks that every leaf of a group is a certified, not revoked, device of a member of the log: after a commit
+/// (so each commit takes out the devices of accounts that left and the devices revoked since), and when a device
+/// joins from a welcome.
+pub fn check_leaves(log: &Log, leaves: &[Leaf], certified: impl Fn(&Leaf) -> bool) -> Result<(), CryptoError> {
     if leaves.iter().any(|l| log.member(&l.account).is_none()) {
         return Err(CryptoError::Chain("the group has a device of an account the log doesn't list"));
+    }
+    if !leaves.iter().all(&certified) {
+        return Err(CryptoError::Chain("the group keeps a revoked device"));
     }
     Ok(())
 }
@@ -446,6 +456,9 @@ mod tests {
         assert_eq!(KeyPayload::Mls(ev.clone()).epoch(), 1);
         // The wire tags: additive, after the earlier kinds (key payload 7; membership action 16).
         assert_eq!(bytes[0], 7);
+        assert!(KeyPayload::is_mls_bytes(&bytes));
+        let wrap = KeyPayload::Member(w.log.entries()[0].clone()).to_bytes().unwrap();
+        assert!(!KeyPayload::is_mls_bytes(&wrap) && !KeyPayload::is_mls_bytes(&[]));
         let switch = postcard::to_stdvec(&Action::SetGroupKeys { keys: GroupKeys::Mls { suite: SUITE } }).unwrap();
         assert_eq!(switch, [16, 1, 3]);
         // The kind is signed: a group info can't be passed off as a welcome.
@@ -469,7 +482,7 @@ mod tests {
         // Bob's device joins by the welcome: the same group as Alice's after the commit.
         let mut gb = before;
         gb.apply_commit(ev.message()).unwrap();
-        check_leaves(&w.log, &gb.leaves()).unwrap();
+        check_leaves(&w.log, &gb.leaves(), |_| true).unwrap();
         (ga, gb, key)
     }
 
@@ -563,6 +576,41 @@ mod tests {
         assert!(check_commit(&w.log, &ga.leaves(), &ev, &info, |l| *l != b2).is_err());
         // Bob's own new device is.
         assert_eq!(check(&ev, &info), Ok(()));
+    }
+
+    #[test]
+    fn a_revoked_device_neither_stays_nor_commits() {
+        let mut w = world();
+        let anchor = EpochKey::generate(w.space, 1).unwrap();
+        let (mut ga, _, _) = switch(&mut w, &anchor);
+        let (a1, b1, phone) = (leaf(&w.alice, 1), leaf(&w.bob, 1), leaf(&w.bob, 2));
+        // Bob's phone joins (Bob's laptop adds it), then Bob revokes it.
+        sign(&mut w.log, &w.bob, Action::Rotate { epoch: 3 });
+        let add = CommitInfo { committer: b1, external: false, adds: vec![phone], removes: vec![] };
+        apply_commit(&mut ga, &w.log, &commit_event(&w, &w.bob, &add, None), |_| true, &anchor).unwrap();
+        let revoked = |l: &Leaf| *l != phone;
+        sign(&mut w.log, &w.alice, Action::Rotate { epoch: 4 });
+        // A commit that keeps the phone is refused, though Bob is still a member.
+        let keeps = CommitInfo { committer: a1, external: false, adds: vec![], removes: vec![] };
+        let ev = commit_event(&w, &w.alice, &keeps, None);
+        assert_eq!(
+            check_commit(&w.log, &ga.leaves(), &ev, &keeps, revoked),
+            Err(CryptoError::Chain("the group keeps a revoked device"))
+        );
+        // A commit the phone sends is refused (here it removes itself, to look harmless; Bob's rotation).
+        let mut log = w.log.clone();
+        log.apply(log.sign(&w.bob, Action::Rotate { epoch: 5 }).unwrap()).unwrap();
+        let from_phone = CommitInfo { committer: phone, external: false, adds: vec![], removes: vec![phone] };
+        let kind = MlsKind::Commit { external: false, prev: None };
+        let ev = MlsEvent::new(&w.bob, w.space, 5, kind, commit(&from_phone)).unwrap();
+        assert_eq!(
+            check_commit(&log, &ga.leaves(), &ev, &from_phone, revoked),
+            Err(CryptoError::Chain("a commit from a revoked device"))
+        );
+        // Alice's commit that takes the phone out goes through.
+        let removes = CommitInfo { committer: a1, external: false, adds: vec![], removes: vec![phone] };
+        apply_commit(&mut ga, &w.log, &commit_event(&w, &w.alice, &removes, None), revoked, &anchor).unwrap();
+        assert!(!ga.leaves().contains(&phone) && ga.leaves().contains(&b1));
     }
 
     #[test]
