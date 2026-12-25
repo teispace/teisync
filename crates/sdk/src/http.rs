@@ -6,14 +6,10 @@ use std::time::Duration;
 
 use crate::Error;
 
-fn tls() -> rustls::ClientConfig {
-    crate::tls::client_config(rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() })
-}
-
 /// A new HTTP client.
 pub(crate) fn client() -> Result<reqwest::Client, Error> {
     reqwest::Client::builder()
-        .tls_backend_preconfigured(tls())
+        .tls_backend_preconfigured(crate::tls::web_pki_client_config().map_err(|e| Error::Network(e.to_string()))?)
         .user_agent(concat!("teisync/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))

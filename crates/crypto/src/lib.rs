@@ -20,6 +20,7 @@
 //! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment, and
 //!   the copies of live messages sealed for a link's holders.
 //! - [`share_proof`]: the proof a link's holder gives that it opened the link, to follow its live part.
+//! - `mls_spike` (features `mls-spike`, `mls-spike-pq`): the MLS library spike of #186 (mls-rs), measurements only, not an API.
 //! - [`signed`]: signed records: a device's signature over what a record's create wrote, kept in the record.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
@@ -39,6 +40,9 @@ pub mod keys;
 pub mod link;
 pub mod membership;
 pub mod mls;
+#[cfg(feature = "mls-spike")]
+#[doc(hidden)]
+pub mod mls_spike;
 pub mod notice;
 pub mod policy;
 pub mod pq;

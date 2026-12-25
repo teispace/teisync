@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use teisync_foundation::{
     BlobRefBytes, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq, SeriesKey,
-    SpaceId, Stamp, Value,
+    SpaceId, Stamp, Value, collect_map,
 };
 use teisync_merge::{ChangeSet, FieldState, MutationCall, Op, Record, SeriesChunk, SeriesIndex, SetElement, Tally};
 
@@ -50,7 +50,9 @@ impl From<Value> for ValueMsg {
             Value::Bytes(b) => Kind::BytesValue(b),
             Value::Uuid(u) => Kind::UuidValue(u.to_vec()),
             Value::List(items) => Kind::ListValue(ValueList { items: items.into_iter().map(Into::into).collect() }),
-            Value::Map(m) => Kind::MapValue(ValueMap { entries: m.into_iter().map(|(k, v)| (k, v.into())).collect() }),
+            Value::Map(m) => {
+                Kind::MapValue(ValueMap { entries: collect_map(m.into_iter().map(|(k, v)| (k, v.into())).collect()) })
+            }
             Value::Blob(b) => Kind::BlobValue(b.0),
         };
         Self { kind: Some(kind) }
@@ -71,9 +73,13 @@ impl TryFrom<ValueMsg> for Value {
             Kind::BytesValue(b) => Self::Bytes(b),
             Kind::UuidValue(u) => Self::Uuid(id16("ValueMsg.uuid_value", &u)?),
             Kind::ListValue(l) => Self::List(l.items.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?),
-            Kind::MapValue(m) => Self::Map(
-                m.entries.into_iter().map(|(k, v)| Ok((k, v.try_into()?))).collect::<Result<_, ProtoError>>()?,
-            ),
+            Kind::MapValue(m) => {
+                Self::Map(collect_map(m.entries.into_iter().map(|(k, v)| Ok((k, v.try_into()?))).collect::<Result<
+                    _,
+                    ProtoError,
+                >>(
+                )?))
+            }
             Kind::BlobValue(b) => Self::Blob(BlobRefBytes(b)),
         })
     }

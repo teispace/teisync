@@ -417,7 +417,9 @@ fn val(v: &Value) -> Val {
         Value::Bytes(b) => Val::Bytes(b.clone()),
         Value::Uuid(id) => Val::Str(RecordId::from_bytes(*id).to_string()),
         Value::List(l) => Val::List(l.iter().map(val).collect()),
-        Value::Map(m) => Val::Map(m.iter().map(|(k, v)| (k.clone(), val(v))).collect()),
+        Value::Map(m) => {
+            Val::Map(teisync_foundation::collect_map(m.iter().map(|(k, v)| (k.clone(), val(v))).collect()))
+        }
         _ => Val::Null,
     }
 }

@@ -324,11 +324,13 @@ fn error_kind(code: i32) -> ErrorKind {
 }
 
 fn params_to_pb(params: BTreeMap<String, Value>) -> BTreeMap<String, pb::ValueMsg> {
-    params.into_iter().map(|(k, v)| (k, v.into())).collect()
+    teisync_foundation::collect_map(params.into_iter().map(|(k, v)| (k, v.into())).collect())
 }
 
 fn params_from_pb(params: BTreeMap<String, pb::ValueMsg>) -> Result<BTreeMap<String, Value>, ProtoError> {
-    params.into_iter().map(|(k, v)| Ok((k, Value::try_from(v)?))).collect()
+    Ok(teisync_foundation::collect_map(
+        params.into_iter().map(|(k, v)| Ok((k, Value::try_from(v)?))).collect::<Result<_, ProtoError>>()?,
+    ))
 }
 
 fn window_to_pb(

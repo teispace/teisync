@@ -465,18 +465,20 @@ fn class(s: &str) -> Option<NotifyClass> {
 }
 
 fn disclosed(o: Option<Map<String, Json>>) -> BTreeMap<String, Value> {
-    o.into_iter()
-        .flatten()
-        .filter_map(|(k, v)| {
-            let v = match v {
-                Json::Bool(b) => Value::Bool(b),
-                Json::String(s) => Value::Text(s),
-                Json::Number(n) => n.as_i64().map(Value::I64).or_else(|| n.as_f64().map(Value::F64))?,
-                _ => return None,
-            };
-            Some((k, v))
-        })
-        .collect()
+    teisync_foundation::collect_map(
+        o.into_iter()
+            .flatten()
+            .filter_map(|(k, v)| {
+                let v = match v {
+                    Json::Bool(b) => Value::Bool(b),
+                    Json::String(s) => Value::Text(s),
+                    Json::Number(n) => n.as_i64().map(Value::I64).or_else(|| n.as_f64().map(Value::F64))?,
+                    _ => return None,
+                };
+                Some((k, v))
+            })
+            .collect(),
+    )
 }
 
 /// Reads a push as JSON: the APNs `userInfo` or FCM `data` (the fields under `teisync`), a Web Push or relay body,

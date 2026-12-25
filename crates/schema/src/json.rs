@@ -11,7 +11,7 @@
 //! both back.
 
 use serde_json::{Map, Value as Json};
-use teisync_foundation::{BlobRefBytes, RecordId, Value};
+use teisync_foundation::{BlobRefBytes, RecordId, Value, collect_map};
 
 use crate::FieldType;
 
@@ -32,7 +32,7 @@ pub fn value_json(v: &Value, file: FileOut<'_>) -> Json {
         Value::Bytes(b) => Json::Array(b.iter().map(|x| Json::from(*x)).collect()),
         Value::Uuid(id) => Json::String(RecordId::from_bytes(*id).to_string()),
         Value::List(items) => Json::Array(items.iter().map(|i| value_json(i, file)).collect()),
-        Value::Map(m) => Json::Object(m.iter().map(|(k, v)| (k.clone(), value_json(v, file))).collect()),
+        Value::Map(m) => Json::Object(collect_map(m.iter().map(|(k, v)| (k.clone(), value_json(v, file))).collect())),
         Value::Blob(b) => file(b),
     }
 }
@@ -46,7 +46,7 @@ pub fn field_json(ty: &FieldType, v: &Value, file: FileOut<'_>) -> Json {
             Json::Array(items.iter().map(|i| field_json(t, i, file)).collect())
         }
         (FieldType::Map(t), Value::Map(m)) => {
-            Json::Object(m.iter().map(|(k, v)| (k.clone(), field_json(t, v, file))).collect())
+            Json::Object(collect_map(m.iter().map(|(k, v)| (k.clone(), field_json(t, v, file))).collect()))
         }
         (_, v) => value_json(v, file),
     }
@@ -59,7 +59,7 @@ pub fn untyped_json(v: &Value, file: FileOut<'_>) -> Json {
         Value::Bytes(_) => serde_json::json!({ "$bytes": value_json(v, file) }),
         Value::Uuid(_) => serde_json::json!({ "$uuid": value_json(v, file) }),
         Value::List(items) => Json::Array(items.iter().map(|i| untyped_json(i, file)).collect()),
-        Value::Map(m) => Json::Object(m.iter().map(|(k, v)| (k.clone(), untyped_json(v, file))).collect()),
+        Value::Map(m) => Json::Object(collect_map(m.iter().map(|(k, v)| (k.clone(), untyped_json(v, file))).collect())),
         v => value_json(v, file),
     }
 }
@@ -95,9 +95,9 @@ pub fn json_value(ty: &FieldType, j: &Json, file: FileIn<'_>) -> Result<Value, S
         (FieldType::List(t) | FieldType::Set(t), Json::Array(a)) => {
             Value::List(a.iter().map(|x| json_value(t, x, file)).collect::<Result<_, _>>()?)
         }
-        (FieldType::Map(t), Json::Object(o)) => {
-            Value::Map(o.iter().map(|(k, x)| Ok((k.clone(), json_value(t, x, file)?))).collect::<Result<_, String>>()?)
-        }
+        (FieldType::Map(t), Json::Object(o)) => Value::Map(collect_map(
+            o.iter().map(|(k, x)| Ok((k.clone(), json_value(t, x, file)?))).collect::<Result<_, String>>()?,
+        )),
         (FieldType::Any, j) => any(j, file)?,
         _ => return Err("the value doesn't fit the field's type".into()),
     })
@@ -121,9 +121,9 @@ fn any(j: &Json, file: FileIn<'_>) -> Result<Value, String> {
             }
             _ => match file(o) {
                 Some(v) => v?,
-                None => {
-                    Value::Map(o.iter().map(|(k, x)| Ok((k.clone(), any(x, file)?))).collect::<Result<_, String>>()?)
-                }
+                None => Value::Map(collect_map(
+                    o.iter().map(|(k, x)| Ok((k.clone(), any(x, file)?))).collect::<Result<_, String>>()?,
+                )),
             },
         },
     })
