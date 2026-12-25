@@ -42,7 +42,7 @@ use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, 
 use teisync_crypto::identity::{IdentityLink, RemovalRequest, ResetNotice, chain_from_bytes, chain_to_bytes};
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
-use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
+use teisync_crypto::membership::{Action, Entry, GroupKeys, Log, Member, ROLE_ADMIN};
 use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice, seal_notice};
 use teisync_crypto::policy::{Policy, PolicyTerms};
 use teisync_crypto::wrap::Recipient;
@@ -51,6 +51,7 @@ use teisync_schema::Schema;
 use teisync_store::{KeyringUpdate, Store, StoreError};
 use zeroize::Zeroizing;
 
+use crate::group_keys::{GroupKeysPolicy, MLS_SUITE};
 use crate::policy::{MAX_POLICY_BATCH, SpacePolicy};
 use crate::resync::{CaughtUp, Phase, Resync};
 use crate::seal::{Keyring, Writers};
@@ -209,6 +210,8 @@ pub struct StoreKeyring {
     /// The keyring moved to another root key ([`StoreKeyring::adopt_identity`]): it takes no more key events, and
     /// the client opens again with the new key.
     retired: AtomicBool,
+    /// When a space's keys move to an MLS group, and how often an MLS space gets a post-quantum rotation (#186).
+    group_keys: RwLock<GroupKeysPolicy>,
 }
 
 impl std::fmt::Debug for StoreKeyring {
@@ -396,6 +399,7 @@ impl StoreKeyring {
             device_id,
             state: RwLock::new(st),
             retired: AtomicBool::new(false),
+            group_keys: RwLock::new(GroupKeysPolicy::default()),
         })
     }
 
@@ -2184,6 +2188,24 @@ impl StoreKeyring {
         Ok(())
     }
 
+    /// Sets when spaces switch to MLS and how often MLS spaces get a post-quantum rotation (#186). Nothing switches
+    /// until an MLS implementation is compiled in.
+    pub fn set_group_keys_policy(&self, policy: GroupKeysPolicy) {
+        *self.group_keys.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// How this device's account switches spaces between phase 1 and MLS ([`Self::set_group_keys_policy`]).
+    pub fn group_keys_policy(&self) -> GroupKeysPolicy {
+        *self.group_keys.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The group keys this device (an admin's) should switch `space` to by its policy, if any. Always `None` while no
+    /// MLS implementation is compiled in.
+    pub fn group_keys_due(&self, space: SpaceId) -> Option<GroupKeys> {
+        let log = self.log(space)?;
+        self.group_keys_policy().switch_due(&log, &self.account.identity_public(), MLS_SUITE)
+    }
+
     /// The spaces where a new epoch is due that this device can start: post [`Self::rotate_events`] to each. Until one
     /// lands, nothing new is sealed there. Due: a member left (or was removed), or the space is under an earlier epoch
     /// of its parent than the parent's newest.
@@ -2195,6 +2217,12 @@ impl StoreKeyring {
     fn rotation_due(&self, space: SpaceId) -> bool {
         let me = self.account.identity_public();
         let Some(log) = self.log(space) else { return false };
+        // In an MLS space a member that isn't an admin starts an epoch only with an MLS commit, which needs an MLS
+        // implementation; an admin's device may rotate in phase 1 (its wraps) either way.
+        let admin = log.member(&me).is_some_and(|m| m.role == ROLE_ADMIN);
+        if log.group_keys().is_mls() && MLS_SUITE.is_none() && !admin {
+            return false;
+        }
         let Some(parent) = log.parent() else { return log.pending_rotation() && log.member(&me).is_some() };
         // Its epochs go under the parent's newest, so only a device that holds that key can start one.
         let Some(key) = self.newest_key(parent) else { return false };
@@ -2388,10 +2416,14 @@ impl StoreKeyring {
                 let log = st.logs.get(&space)?;
                 // An invitee takes its keys before it accepts; the server sends it the space only once it does.
                 let earlier = st.previous.iter().find(|a| a.identity_public() == w.to());
+                // In an MLS epoch members derive the key; only an admin hands one out (history, or a phase-1 rotation
+                // of the MLS space), as the server checks.
+                let admin = log.member(&w.author()).is_some_and(|m| m.role == ROLE_ADMIN);
                 if w.space() != space
                     || (w.to() != self.account.identity_public() && earlier.is_none())
                     || !log.may_wrap(&w.author(), w.epoch())
                     || w.epoch() > log.epoch()
+                    || log.group_keys_at(w.epoch()).is_mls() && !admin
                 {
                     return None;
                 }
@@ -3821,6 +3853,77 @@ mod tests {
         let claims = alice.claims();
         assert_eq!(claims.len(), 1);
         assert!(alice.claim_events(space, &claims[0].1).unwrap().is_some(), "bob is invited again");
+    }
+
+    /// An MLS space on a device without an MLS implementation (#186): the switch replays, MLS events are skipped, a
+    /// member that isn't an admin starts no epoch (it would need a commit), and only an admin's wraps count; an
+    /// admin's phase-1 rotation still moves the space on after a leave.
+    #[test]
+    fn an_mls_space_without_an_mls_implementation_changes_nothing_else() {
+        use teisync_crypto::mls::{MlsEvent, MlsKind};
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        for who in [&bob, &carol] {
+            log.extend(alice.add_events(space, &who.card().unwrap(), 2).unwrap());
+            catch_up(&alice, &mut sa, space, &log);
+        }
+        // Even an eager policy switches nothing without an implementation.
+        alice.set_group_keys_policy(crate::group_keys::GroupKeysPolicy::default().with_mls_threshold(0));
+        assert_eq!(alice.group_keys_due(space), None);
+
+        // Alice switches (as a device with MLS would): the entry, its rotation and the group's commit.
+        let mut l = alice.log(space).unwrap();
+        let mls = GroupKeys::Mls { suite: 3 };
+        for a in [Action::SetGroupKeys { keys: mls }, Action::Rotate { epoch: l.epoch() + 1 }] {
+            let e = l.sign(&alice.account, a).unwrap();
+            l.apply(e.clone()).unwrap();
+            log.push(KeyPayload::Member(e).to_bytes().unwrap());
+        }
+        let kind = MlsKind::Commit { external: false, prev: None };
+        let commit = MlsEvent::new(&alice.account, space, l.epoch(), kind, vec![1]).unwrap();
+        log.push(KeyPayload::Mls(commit).to_bytes().unwrap());
+        for (k, st) in [(&alice, &mut sa), (&bob, &mut sb), (&carol, &mut sc)] {
+            catch_up(k, st, space, &log);
+            assert_eq!(k.log(space).unwrap().group_keys(), mls);
+            assert_eq!(k.key_cursor(space).unwrap().0, log.len() as u64, "the commit is skipped, not stuck on");
+        }
+        let mls_epoch = alice.log(space).unwrap().epoch();
+        assert!(alice.epoch(space, mls_epoch).is_none(), "no implementation: no MLS epoch key");
+
+        // Carol leaves. Bob, not an admin, would need a commit to start the next epoch: he doesn't try.
+        log.extend(carol.leave_events(space).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+        assert_eq!(bob.pending_rotations(), Vec::<SpaceId>::new());
+        // A wrap a member that isn't an admin makes for an MLS epoch doesn't count.
+        let mut sneaky = bob.log(space).unwrap();
+        let e = sneaky.sign(&bob.account, Action::Rotate { epoch: sneaky.epoch() + 1 }).unwrap();
+        sneaky.apply(e.clone()).unwrap();
+        let key = EpochKey::generate(space, sneaky.epoch()).unwrap();
+        let to = sneaky.recipient(&alice.account.identity_public()).unwrap();
+        let wrap = SignedWrap::new(&bob.account, &key, alice.account.identity_public(), &to).unwrap();
+        let mut forked = log.clone();
+        forked.extend([KeyPayload::Member(e).to_bytes().unwrap(), KeyPayload::Epoch(wrap).to_bytes().unwrap()]);
+        let mut sx = store();
+        let other = StoreKeyring::open(&mut sx, alice.account.clone()).unwrap();
+        catch_up(&other, &mut sx, space, &forked);
+        assert_eq!(other.log(space).unwrap().epoch(), sneaky.epoch(), "his rotation applies");
+        assert!(other.epoch(space, sneaky.epoch()).is_none(), "only an admin hands out keys in an MLS space");
+
+        // Alice, an admin, moves the space on in phase 1: her wraps reach Bob, not Carol.
+        assert_eq!(alice.pending_rotations(), vec![space]);
+        log.extend(alice.rotate_events(space).unwrap().unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+        let next = bob.log(space).unwrap().epoch();
+        assert!(next > mls_epoch);
+        assert_eq!(bob.epoch(space, next).unwrap().secret(), alice.epoch(space, next).unwrap().secret());
+        assert!(bob.log(space).unwrap().group_keys().is_mls(), "still an MLS space");
     }
 
     #[test]

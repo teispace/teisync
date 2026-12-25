@@ -7,6 +7,8 @@
 //!   [`pq`] once the recipient published an ML-KEM key.
 //! - [`child`]: the epoch keys of a space with a parent, wrapped once under the parent's epoch key.
 //! - [`membership`]: the signed, ordered membership log of a space.
+//! - [`mls`]: large private groups (phase 2): MLS messages in the key log, their checks against the membership log,
+//!   and epoch keys from an MLS group's exporter, with the MLS library behind a trait.
 //! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
 //! - [`contacts`]: recovery contacts: the root key split among trusted accounts (Shamir), given back by a threshold.
@@ -36,6 +38,7 @@ pub mod invite;
 pub mod keys;
 pub mod link;
 pub mod membership;
+pub mod mls;
 pub mod notice;
 pub mod policy;
 pub mod pq;

@@ -14,10 +14,13 @@
 //!   device can't open goes to the store's quarantine and the stream goes on.
 //! - **Keys:** a [`StoreKeyring`] keeps keys in the device store and takes the space key logs the server relays
 //!   (membership, device certificates, wrapped epoch keys), in order per space.
+//! - **Group keys:** [`group_keys`] says when a space's keys move to an MLS group and when an MLS space owes a
+//!   post-quantum rotation (both off until an MLS implementation is compiled in).
 //! - **Signed records:** [`signed`] signs this device's creates in `signed` collections for the store and checks a
 //!   record's signature.
 
 mod engine;
+pub mod group_keys;
 mod keys;
 mod msg;
 mod policy;

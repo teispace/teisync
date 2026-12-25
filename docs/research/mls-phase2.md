@@ -160,3 +160,90 @@ mls-rs on aws-lc-rs avoids a second crypto stack, which `deny.toml` now guards a
    key log; the change set and data envelope don't change.
 4. SDK: MLS spaces behind the `mls` feature; C ABI and bindings unchanged, since apps don't see group keys.
 5. Simulation and benchmarks green, then the switch (§3.7).
+
+## 7. Key-log integration (#186, library-agnostic)
+
+Status: built, without an MLS library (the library spike is separate). The owner's decisions are in #186:
+leaves are devices; a space switches to MLS on its own above about 200 members, with an app setting to turn the
+switch off; post-quantum: if the chosen library has no PQ hybrid suite, MLS runs on `0x0003` with a scheduled
+phase-1 rotation about weekly. Nothing here runs until an MLS implementation is compiled in.
+
+### 7.1 Switching (`SetGroupKeys`)
+
+- A membership entry `SetGroupKeys { keys }` (`GroupKeys::Hpke` or `GroupKeys::Mls { suite }`, the RFC 9420
+  ciphersuite), by an admin. The next entry must be the same admin's `Rotate`: its epoch is the first under the new
+  keys, so keys change how they travel only at an epoch boundary (`Log::group_keys_at`).
+- Switching to MLS: the space must have no parent (an MLS space must switch back before it goes under one), and the
+  batch carries the first epoch's MLS commit (it creates the group) and the welcome. Switching back to phase 1 is the
+  same entry with `Hpke`, and that epoch's key is wrapped as in phase 1.
+- In an MLS space **any member may `Rotate`**: the epoch's key comes from its commit, so a rotation hands out no
+  keys. This covers a member adding its own new device and an accepted invitee joining by an external commit.
+
+### 7.2 Key events (`KeyPayload::Mls`)
+
+One new key payload, `MlsEvent { space, epoch, kind, message, author, sig }`, signed by the posting account's
+identity under purpose `mls-event` (the kind is signed, so one kind can't pass as another). `message` is the MLS
+bytes, opaque to teisync and the server. Kinds:
+
+| Kind | What | Server checks (no MLS parsing) |
+|---|---|---|
+| `Commit { external, prev }` | starts space epoch `epoch` | the log's newest epoch is MLS, `epoch` is it, its `Rotate` is in the same batch and signed by the event's author, one commit per epoch |
+| `Welcome { to }` | for joining devices of `to` (`None`: every member, at the switch) | signed by the epoch's committer; `to` is a member or invitee by the log; delivered to that account only |
+| `GroupInfo` | for external joins | signed by the epoch's committer, for the newest epoch; the newest is read with `key_event_last` |
+
+A batch that starts an epoch in an MLS space carries that epoch's commit, or, from an admin, its wraps (a phase-1
+rotation), never both; the first MLS epoch always has its commit. In MLS epochs only an admin's wraps count (history
+hand-outs). MLS events may be up to 64 KiB (an update path at 12,500 leaves is about 2 KB classic, 30 KB with a PQ
+hybrid suite); others stay at 3 KiB. The server stores them under new key-event kinds 8 (commit), 9 (welcome) and
+10 (group info) in the existing `key_events` table: no migration.
+
+MLS epochs map one to one onto space epochs; a phase-1 rotation of an MLS space is a space epoch with no MLS epoch.
+
+### 7.3 Log ↔ MLS checks (`mls::check_commit`)
+
+The MLS library sits behind `trait MlsGroup { leaves, inspect_commit, apply_commit, export_secret }`; leaves are
+`(account, device)` read from the device certificate in the credential. Before a device applies a commit:
+
+- its signer started the epoch (`Log::rotator`), and the MLS sender is a device of that account;
+- the sender's account is a member by the log; a regular commit's sender is a leaf of the group;
+- an **external commit** adds only its sender's own certified device (and may remove only its own stale leaf), and
+  only for an account the log already names as a member (an accepted invite or a membership): a server that
+  publishes a group info can't add anyone;
+- every added leaf is a certified device of a member; every removed leaf is of an account that left, a device no
+  longer certified (revoked), or the committer's own account's;
+- afterwards every leaf belongs to a member (a `Remove` whose commit keeps the account's devices is refused).
+
+A device that joins from a welcome checks the group's leaves the same way (`mls::check_leaves`).
+
+### 7.4 Epoch keys and history
+
+`EK[n] = HKDF-SHA256(salt = EK[a].subkey("mls"), ikm = MLS-Exporter("teisync/v1/epoch", space ‖ n, 32),
+info = "teisync/v1/epoch" ‖ space ‖ n)`, where `a` is the space's newest phase-1 epoch before `n` (the last epoch
+before the switch, or the latest scheduled post-quantum rotation). This differs from §3.1 (exporter only) on
+purpose: with `0x0003`, someone who records today and later breaks X25519 learns the exporter output, but not the
+anchor, which went out in hybrid wraps. The weekly phase-1 rotation then really caps how long MLS epochs rest on the
+classic suite alone, in the spirit of draft-ietf-mls-combiner. A joining account needs the anchor: the admin who adds
+or invites it wraps the anchor to it (one hybrid wrap, as an add does today), and its account's later devices get
+it like any wrap.
+
+History: a commit may carry `prev`, a `ChainLink`: the previous epoch's key sealed under the new epoch key's `prev`
+subkey (XChaCha20-Poly1305, associated data `teisync/v1/prev ‖ space ‖ n ‖ prev`). The switch's commit links the
+first MLS epoch to the last phase-1 epoch. A commit that adds an account without history, and an external commit
+(its author lacks the previous key), carry none; an admin can still hand out old keys with wraps.
+
+### 7.5 Policy
+
+`GroupKeysPolicy { auto_mls: true, mls_threshold: 200, pq_rotation: 7 days }` (client crate; `Config::group_keys`
+in the SDK): an admin's device switches a space with more members than the threshold and no parent, and starts a
+phase-1 rotation of an MLS space when the newest phase-1 epoch is older than `pq_rotation`. Both are off while
+`group_keys::MLS_SUITE` is `None`, i.e. until the library's feature sets it.
+
+### 7.6 Still open
+
+- The library (spike), its persistence of group state, and the code that builds commits, welcomes and group infos.
+- The ratchet tree: a joiner needs it, and at 12,500 leaves with device certificates as credentials it is several
+  MB, far over 64 KiB. It needs its own delivery (a blob, or rebuilt from the log), decided with the library.
+- Device-side processing of `KeyPayload::Mls` (devices skip it today), the anchor wrap on adds, the time of the last
+  phase-1 epoch for the scheduled rotation, and the wiring of `GroupKeysPolicy` into the background key task.
+- The app setting through the C ABI and the Swift and Kotlin wrappers (a client.v1 `OpenRequest` field).
+- Simulation with MLS and phase-1 spaces side by side, and the commit benchmark (§5).
