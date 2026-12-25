@@ -1578,7 +1578,7 @@ fn open_push_reply(n: teisync::PushNotice) -> pb::OpenPushReply {
         sender: n.sender.map(|s| s.0.to_vec()).unwrap_or_default(),
         epoch: n.epoch.unwrap_or_default(),
         payload: n.payload,
-        disclosed: n.disclosed.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        disclosed: teisync_foundation::collect_map(n.disclosed.into_iter().map(|(k, v)| (k, v.into())).collect()),
     }
 }
 

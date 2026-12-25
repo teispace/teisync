@@ -105,14 +105,15 @@ impl Store {
                 CollectionKind::Table => {
                     for trash in [false, true] {
                         for row in self.list(space, &c.name, trash)? {
-                            let fields: Map<String, Json> = row
-                                .fields
-                                .iter()
-                                .filter_map(|(k, v)| {
-                                    let f = c.fields.get(k).filter(|f| carries(f))?;
-                                    Some((k.clone(), field_json(&f.ty, v, file)))
-                                })
-                                .collect();
+                            let fields: Map<String, Json> = teisync_foundation::collect_map(
+                                row.fields
+                                    .iter()
+                                    .filter_map(|(k, v)| {
+                                        let f = c.fields.get(k).filter(|f| carries(f))?;
+                                        Some((k.clone(), field_json(&f.ty, v, file)))
+                                    })
+                                    .collect(),
+                            );
                             let mut l = json!({
                                 "type": "record", "collection": c.name, "id": row.id.to_string(),
                                 "deleted": row.deleted, "fields": fields,
