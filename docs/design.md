@@ -1650,6 +1650,18 @@ send `pq` (an older server refuses the field).
 
 Box keys made after a revocation (§7.3) reach N from another device of the account, once N announces itself.
 
+**Moving to a new phone** (#126) is a link followed by a hand-over, with no new wire message. When T begins answering
+a request it notes the account's active devices (N can't register before it has the keys). After approving, T calls
+`Client::hand_over(approval, wait)`: it refuses while T's outbox or uploads aren't empty (nothing syncs from a removed
+device), waits for an active device of the account that T didn't note (N signing in), grants N the account box's
+current key when the box on the server has no grant for N yet (so N reads every space's history even when the box
+moved after a revocation), then removes T itself (`DELETE /v1/devices/{T}`) and stops. N then moves the account's
+keys on as after any removal (§7.3, "a device removed by someone else"); a remaining device that sees a newer box than
+its own takes its grant before it checks. The app wipes T. With the old phone lost, the new one gets the ARK from a
+recovery code, a passkey or recovery contacts and revokes the lost phone (`Client::revoke_device`); with all of them
+gone too, "start fresh" (§7.3) is the last resort. The C ABI has `METHOD_HAND_OVER` (510); Swift and Kotlin have
+`handOver`.
+
 Each step is written once and in order. A request lapses after five minutes, an account has at most three open, and
 the request, the approval and every cancel go to the audit log (`device.link.request`, `.approve`, `.cancel`).
 Rust: `teisync::link_request` on N; `Client::link_requests`, `link_begin`, `link_approve` and `link_deny` on T.

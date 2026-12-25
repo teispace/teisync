@@ -1944,6 +1944,26 @@ impl Client {
         self.keys()?.link_deny(id).await
     }
 
+    /// Moves the account to a new phone and takes this one out of it (design §7.4), after a link this device
+    /// approved ([`Client::link_begin`], [`Client::link_approve`]): waits up to `wait` for the new device to sign in
+    /// with the keys (an active device of the account that wasn't one when this device began answering the link),
+    /// makes sure it can open the account's current box key (grants it one now when it has none, so it reads every
+    /// private space's history), then removes this device on the server. The new device then moves the account's keys
+    /// on, as after any removal, so this one reads nothing written from then on. Returns the new device's id.
+    ///
+    /// Refused while changes or uploads haven't reached the server ([`Client::unsynced`]): flush first
+    /// ([`Client::flush`]), or let the person discard them ([`Client::discard_pending`]), since nothing more syncs
+    /// from here. Fails when the new device doesn't sign in within `wait` (call it again: it hands over only once
+    /// one did), and this device stays in the account. On success this client stops and does no more key work: wipe
+    /// it ([`Client::wipe`]) and remove the account root key and the sign-in from the platform key store. A device
+    /// lost before it could hand over is revoked from the new one instead ([`Client::revoke_device`]).
+    #[cfg(feature = "private")]
+    pub async fn hand_over(&self, approval: &LinkApproval, wait: std::time::Duration) -> Result<DeviceId, Error> {
+        let to = self.keys()?.hand_over(&approval.before, wait).await?;
+        self.stop();
+        Ok(to)
+    }
+
     /// Removes an account by its id (its card names its identity).
     #[cfg(feature = "private")]
     pub async fn remove_account(&self, space: SpaceId, account: AccountId) -> Result<(), Error> {

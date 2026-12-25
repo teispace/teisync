@@ -409,6 +409,76 @@ impl Keys {
         self.rekey_locked(true, true).await
     }
 
+    /// Hands the account over to the device a link approved here (the new phone), then removes this one (design
+    /// §7.4, moving to a new phone): waits up to `wait` for an active device of the account that wasn't listed when
+    /// this device began answering the link (`before`), makes sure it can open the account's current box (grants it
+    /// one now when it has none), removes this device on the server and retires this client. The new device moves
+    /// the account's keys on when it sees this one removed (as for any removal, [`Keys::drop_removed`]).
+    pub(crate) async fn hand_over(&self, before: &[DeviceId], wait: Duration) -> Result<DeviceId, Error> {
+        let me = self.ring.device_id();
+        self.unsynced_refused()?;
+        self.ensure_registered().await?;
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut pause = Duration::from_millis(100);
+        let (to, active) = loop {
+            let active = self.active_boxes().await?;
+            if let Some((d, _)) = active.iter().find(|(d, _)| *d != me && !before.contains(d)) {
+                break (*d, active);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::NotConfigured("the new device hasn't signed in with the account's keys yet"));
+            }
+            tokio::time::sleep(pause.min(deadline - now)).await;
+            pause = (pause * 2).min(Duration::from_secs(1));
+        };
+        {
+            let _one = self.rekeying.lock().await;
+            // A box key made here that the server doesn't have yet goes first: the new device's grant is in it.
+            if self.ring.box_pending() {
+                let ab = self.ring.account_box(&active)?.ok_or(Error::NotConfigured("no box key"))?;
+                self.publish_or_adopt(&ab).await?;
+            }
+            self.sync_box().await?;
+            if let Some(current) = self.fetch_box().await? {
+                let pq = active.iter().find(|(d, _)| *d == to).is_some_and(|(_, r)| r.pq.is_some());
+                let granted = current.hybrid_for(to).is_some_and(|hybrid| hybrid || !pq);
+                if !granted {
+                    if current.generation() != self.ring.box_generation() {
+                        return Err(Error::NotConfigured(
+                            "this device isn't on the account's newest box key: it can't hand it over",
+                        ));
+                    }
+                    let ab = self.ring.account_box(&active)?.ok_or(Error::NotConfigured("no box key"))?;
+                    self.publish_box(&ab).await?;
+                }
+            }
+            // No box on the server: every device of the account derives it from the root key, the new one too.
+        }
+        // Again just before leaving: a write made while this waited would never sync.
+        self.unsynced_refused()?;
+        let url = format!("{}/v1/devices/{me}", self.url);
+        match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
+            // 404: removed already (an earlier try that lost its answer).
+            Ok(_) | Err(Error::Server { status: 404, .. }) => {}
+            Err(e) => return Err(e),
+        }
+        self.retired.store(true, Ordering::Relaxed);
+        self.set_on(false);
+        Ok(to)
+    }
+
+    /// Refuses to hand over while changes or uploads haven't reached the server: nothing syncs from a removed device.
+    fn unsynced_refused(&self) -> Result<(), Error> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        if store.pending_count()? > 0 || store.pending_uploads()? > 0 {
+            return Err(Error::NotConfigured(
+                "changes or uploads haven't reached the server yet: flush them, or discard them, first",
+            ));
+        }
+        Ok(())
+    }
+
     /// Moves the account to a new root key ("lock everything", design §7.3): makes it, hands it to the devices in
     /// `keep` (active devices of the account, sealed to each one's own box key), has the server re-pin the account
     /// to the new identity (every other device is removed, every recovery envelope deleted), and moves this
@@ -616,7 +686,14 @@ impl Keys {
         if removed.is_empty() {
             return Ok(true);
         }
-        let stale = match self.fetch_box().await? {
+        let mut current = self.fetch_box().await?;
+        // A newer box than this device's: take its grant first (a device that handed the account over to this one
+        // granted it just before it left, say), so the check below sees the box the removed device was on.
+        if current.as_ref().is_some_and(|c| c.generation() > self.ring.box_generation()) {
+            self.sync_box().await?;
+            current = self.fetch_box().await?;
+        }
+        let stale = match current {
             // No random box yet: every device, the removed one too, derives the box key from the root key.
             None => self.ring.box_generation() == 0,
             Some(current) if current.generation() == self.ring.box_generation() => {
