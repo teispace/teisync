@@ -504,11 +504,14 @@ impl Keys {
         let listed = self.listed().await?;
         let keep: Vec<(DeviceId, Recipient)> =
             listed.iter().filter(|(d, _)| d.revoked_ms.is_none()).map(|(d, _)| (d.device, d.to.clone())).collect();
+        let revoked: Vec<DeviceId> =
+            listed.iter().filter(|(d, _)| d.revoked_ms.is_some()).map(|(d, _)| d.device).collect();
         let certs: Vec<DeviceCert> = listed.into_iter().map(|(_, c)| c).collect();
         if rotate {
             let ab = {
                 let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                 self.ring.set_box_pending(&mut store, true)?;
+                self.ring.note_revoked(&mut store, &revoked)?;
                 self.ring.rotate_box(&mut store, &keep)?
             };
             self.publish_or_adopt(&ab).await?;
@@ -995,6 +998,10 @@ impl Keys {
                         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                         self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
                     };
+                    // A join from a welcome brings epoch keys: changes that waited for them open now.
+                    if tree.is_some() {
+                        let _ = self.cmds.send(Cmd::KeysChanged);
+                    }
                     // An external commit the server refuses is dropped here, not tried again from the same group info.
                     if let Some(events) = events
                         && !posted(self.post(space, events).await)?

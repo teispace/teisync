@@ -1594,6 +1594,23 @@ without encryption, still signed.
   on: `Config::group_keys` in Rust, `OpenRequest.auto_mls` (field 12) on the C ABI, `autoMls` in Swift and Kotlin.
   *Compatibility:* additive (a key event kind, two HTTP routes, a server table, an `OpenRequest` field); without the
   `mls` feature nothing changes.
+- **Revoked devices in MLS spaces** (#186). A revoked device keeps the ARK, so it could still sign a key package or
+  an external commit for its own leaf, and only its account's devices knew it was revoked. In each MLS space the
+  revoking account posts a membership entry `RevokeDevices { devices }` (postcard tag 17; 1 to 32 device ids, each
+  revoked once, by a member about its own devices, only in an MLS space) with the epoch whose commit takes them out;
+  a device that missed it posts it later with its next commit. From that entry on every member's device treats those
+  devices as no devices of the group: each commit must remove their leaves, no add or external commit brings them
+  back, and their key packages are dropped; the log owes a new epoch, which any member may start. A device named
+  there never joins again by itself. The server takes the entry from the account itself only when every device it
+  names is one the server revoked (a relay after a restore goes by the log alone), so a revoked device that can
+  still sign in can't put its account's other devices out. Checks of others' commits use only what the log says;
+  what an account's devices know of their own revocations before the entry lands decides only what they commit, so
+  they don't fall out of step meanwhile. *Threat model:* this closes the revoked device's own id. One that can
+  still sign in as the account (or a colluding server) can still certify a new device id and post its key package,
+  as in phase 1 (limit (a) of "Revoking a device"), and post an external commit that every device refuses but
+  that still takes the epoch it names until the devices join again (availability); only a new ARK removes the AIK.
+  *Compatibility:* additive; the
+  entry appears only in MLS spaces, which builds without MLS can't read anyway.
 
 ### 7.4 Recovery
 

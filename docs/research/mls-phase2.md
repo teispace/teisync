@@ -358,18 +358,19 @@ the roughly 4x of a mid-range phone.
 
 ### 8.7 Still open
 
-- **Simulation** with MLS and phase-1 spaces side by side (§5): the client tests run the whole flow (switch, joins,
-  removal, a non-admin's revocation, the post-quantum rotation, an add under the new anchor, a restart, an external
-  join) on real keyrings, but not under the simulator's faults.
+- **Simulation** (done): `crates/sim` runs an MLS private space beside the phase-1 one in 60% of the seeds that have a
+  private space and no server restore, under the simulator's faults (drops, cuts, partitions, stalls, device and
+  server restarts, offline devices, clock skew). Server restores with an MLS space are still open: a restored server
+  loses commits the devices' groups moved on with. The admin's
+  device switches it, the second account joins it by key packages and a commit, devices fetch and upload trees and
+  join by welcomes or external commits, and a revocation goes in its log. After healing every member device holds
+  the newest epoch's key and the same state (so it opened every change written there), and the revoked device, fed the
+  whole key log, opens nothing from the revocation's epoch on.
 - **Joining is slow at 12,500 leaves** (about 5 s on the Mac): mls-rs checks the whole tree without `tree_index`.
-- **Revocation is visible only to the revoking account's devices.** What is done without a wire change: a device a
-  commit removed while its account stayed (revoked) never joins again by itself (no key package, no external join);
-  every device bars a leaf removed while its account stayed from coming back (by an external commit or anyone's add);
-  the revoking account's devices treat the devices it revoked as uncertified, and devices it links later stay in. What
-  remains: a revoked device that still holds the account's root key and runs other code can post a key package under a
-  new device id (a new certificate), which an admin's device adds; and its forged external commit, though no honest
-  device derives a key under it, leaves the honest devices out of step until they join again. Publishing revocations
-  in the key log (a wire addition, an owner decision) would close both.
+- **Revocation** (done, §8.8): devices revoked in an MLS space are published in its log, and every member keeps them
+  out. What stays as in phase 1: a revoked device that can still sign in as the account (or a colluding server) can
+  certify a new device id and post its key package, and can post an external commit that every device refuses but
+  that still takes its epoch until the devices join again.
 - **A key package's signature** is checked only when a commit adds it; one that fails is left out of the commit and
   dropped (its certificate, suite and lifetime are checked when it arrives). The server caps packages per account,
   not per device (it doesn't read them); devices keep the newest per device.
@@ -379,3 +380,26 @@ the roughly 4x of a mid-range phone.
   device to join again by an external commit.
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.
+
+### 8.8 Revoked devices in the log
+
+A revoked device keeps the account's root key. Before this, only its own account's devices knew it was revoked: they
+took its leaf out and refused it, while the others would add a key package it posted or take its external commit,
+and each device of the account refused other members' commits that kept it until its removal landed (falling out of
+step meanwhile). Now:
+
+- **The entry.** `Action::RevokeDevices { devices }` (membership postcard tag 17): a member names devices of its own
+  account it revoked, 1 to 32 (`MAX_REVOKED_DEVICES`), each once and never again (a device the server revoked can't
+  register again), only in an MLS space (a phase-1 space leaves a revoked device out by the new box key, and builds
+  without MLS can't read the log of an MLS space anyway). The log keeps them per account (moved along a `Repin`) and
+  owes a new epoch, which any member may start.
+- **Who posts it.** The revoking device, in the rekey of each MLS space (`SetBox`, `RevokeDevices`, `Rotate` and the
+  commit that takes the leaves out). A revocation from before the space switched, or a rekey that didn't get through,
+  goes with the next commit of any of the account's devices (`mls_commit_events`).
+- **Server.** The log's rules, and for the account's own post: no device it names is still active on the server (a
+  revoked device that can still sign in can't put the others out). A relay after a restore goes by the log alone.
+- **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
+  commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
+  it doesn't check out. Key packages of such devices are dropped. A device named there posts no key package and asks
+  for no tree. The devices an account revoked that its log doesn't name yet count only for what its own devices commit,
+  not for checking others' commits, so every member checks a commit the same way.

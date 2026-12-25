@@ -879,6 +879,27 @@ impl<S: SyncStore> Server<S> {
                     {
                         return Err(refused(ErrorKind::Forbidden, "an ML-KEM key the account didn't publish"));
                     }
+                    // An account revokes in the log (#186) only devices the server took away from it: a device it
+                    // revoked that can still sign in as the account can't use this to put its account's other devices
+                    // out. Relayed entries (after a restore) aren't held to it: the server may have lost the removal.
+                    if let Action::RevokeDevices { devices } = e.action()
+                        && !relayed
+                    {
+                        let active: std::collections::BTreeSet<DeviceId> = self
+                            .store
+                            .account_devices(tenant, account)
+                            .await?
+                            .into_iter()
+                            .filter(|d| d.revoked_ms.is_none())
+                            .map(|d| d.device)
+                            .collect();
+                        if devices.iter().any(|d| active.contains(d)) {
+                            return Err(refused(
+                                ErrorKind::Forbidden,
+                                "a revocation of a device the account still has",
+                            ));
+                        }
+                    }
                     match (e.action(), log.parent()) {
                         (Action::Attach { parent, parent_epoch }, _) => {
                             self.check_parent(tenant, *parent, signer).await?;
