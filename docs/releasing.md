@@ -27,6 +27,30 @@ Versions follow [Semantic Versioning](https://semver.org) as Cargo reads it: whi
 (`0.2.0` to `0.3.0`) may break things and a patch (`0.2.0` to `0.2.1`) may not. Release candidates are
 `0.3.0-rc.1` and so on.
 
+### Semantic versioning, checked
+
+`scripts/release.sh semver [<version>]` (the workspace version when none is given) compares the version with the
+previous release, the newest `vMAJOR.MINOR.PATCH` tag in the history (release candidates aside):
+
+- A **breaking change** since then needs a version Cargo treats as incompatible: a new minor on `0.x`, a new major
+  from `1.0`. A commit is breaking when its type has a `!` (`feat(proto)!: …`) or it has a `BREAKING CHANGE:`
+  footer, as in the changelog.
+- From `1.0`, a **feature** (`feat`) needs at least a new minor.
+- [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) compares every published crate's public
+  Rust API with the previous release's tag, allowing what the step allows. A breaking API change without its `!`
+  fails here. A crate added since that tag has nothing to compare with: it is listed as new and not checked.
+
+`prepare` runs it before changing anything, and CI runs it on every release pull request (the `semver` job, for
+branches named `release/v*`). Before the first release there is nothing to compare with, and it says so.
+
+What it doesn't cover, so the release PR's reviewer checks it by hand:
+
+- the sync and client protocols (`teisync.sync.v1`, `teisync.client.v1`): field numbers and meanings are frozen
+  ([Protocol compatibility](#protocol-compatibility));
+- the C ABI (`tsync_v1_*`): a changed C signature is a new `TSYNC_ABI_VERSION`;
+- the Swift and Kotlin API, server configuration keys, the admin API and metrics
+  ([Deprecations](#deprecations)).
+
 ## The changelog
 
 `CHANGELOG.md` is generated from the commits on `main` by [git-cliff](https://git-cliff.org) (`cliff.toml`).
@@ -53,11 +77,13 @@ To see what the next release will say: `git cliff --unreleased`.
 
 ## Making a release
 
-Needs [cargo-release](https://github.com/crate-ci/cargo-release) and git-cliff
-(`cargo install cargo-release git-cliff`), and push rights for tags.
+Needs [cargo-release](https://github.com/crate-ci/cargo-release), git-cliff and cargo-semver-checks
+(`cargo install cargo-release git-cliff cargo-semver-checks`), a signing key for tags ([Signed
+tags](#signed-tags)), and push rights for tags.
 
 1. **Prepare**: `scripts/release.sh prepare 0.2.0`.
-   - It branches `release/v0.2.0` from `origin/main`.
+   - It branches `release/v0.2.0` from `origin/main`, and checks that `0.2.0` is a big enough step from the
+     previous release ([Semantic versioning, checked](#semantic-versioning-checked)).
    - It sets the version (`cargo release version`: the workspace version and every `teisync-*` requirement in
      `[workspace.dependencies]`) and updates `Cargo.lock`, sets the Helm chart's `version` and `appVersion`, and
      renders `deploy/kubernetes/teisync.yaml` again (with `helm` installed; otherwise run
@@ -65,14 +91,20 @@ Needs [cargo-release](https://github.com/crate-ci/cargo-release) and git-cliff
    - It regenerates `CHANGELOG.md` with a `0.2.0` section, runs `check`, and commits
      `chore(release): v0.2.0`.
 2. **Review**: push the branch and open its pull request, titled exactly `chore(release): v0.2.0` (the script
-   prints the commands). CI runs as for any change. Edit nothing in `CHANGELOG.md` by hand: fix a bad entry by
-   fixing the cause (a pull request title can't change after merging, so call it out in the release notes instead).
+   prints the commands). CI runs as for any change, plus the `semver` job. Edit nothing in `CHANGELOG.md` by hand:
+   fix a bad entry by fixing the cause (a pull request title can't change after merging, so call it out in the
+   release notes instead). The reviewer also checks:
+   - the protocol, C ABI and SDK changes `semver` can't see;
+   - [upgrading.md](upgrading.md): the "After `<previous tag>`" section becomes "Upgrading to 0.2.0" in this pull
+     request, and a new empty "After `v0.2.0`" section starts above it if the next changes need one.
 3. **Release**: once it has merged, `scripts/release.sh tag 0.2.0`. This is the one command that publishes.
    - It finds the merged `chore(release): v0.2.0` commit on `origin/main`, checks its version and changelog, and
-     pushes the annotated tag `v0.2.0` on it.
+     pushes the signed tag `v0.2.0` on it (`git tag -s`). It stops if git made the tag without a signature.
    - The tag starts `.github/workflows/release.yml`, which builds, signs and publishes every package. `tag`
      refuses a commit that doesn't have that workflow, since a tag that publishes nothing would spend the version.
-   - Git signs the tag if `tag.gpgSign` is set (`git config tag.gpgSign true` with an SSH or GPG signing key).
+   - `DRY_RUN=1 scripts/release.sh tag 0.2.0` runs every check and stops before tagging.
+4. **Check**: once every job has finished (and Maven Central's Publish is pressed), `scripts/release.sh verify 0.2.0`
+   ([After a release](#after-a-release)).
 
 The first release is `0.1.0`, the version the workspace already has: `prepare 0.1.0` skips the bump and only writes
 the changelog.
@@ -80,6 +112,21 @@ the changelog.
 cargo-release only bumps the version here (`release.toml` turns off its publishing, tagging and pushing). `main` is
 protected, so the bump goes through a pull request, and publishing happens in CI with each registry's trusted
 publishing rather than with tokens on a laptop.
+
+### Signed tags
+
+Release tags are signed, so anyone can check that a maintainer made the tag the release was built from.
+
+- Set up once: an SSH key (`git config gpg.format ssh` and `git config user.signingkey ~/.ssh/id_ed25519.pub`) or a
+  GPG key (`git config user.signingkey <key id>`), and add the same key to your GitHub account as a **signing** key,
+  so GitHub shows the tag as Verified.
+- `scripts/release.sh tag` signs with it. `UNSIGNED=1 scripts/release.sh tag 0.2.0` makes an unsigned annotated tag
+  instead, for a maintainer without a key yet; avoid it.
+- The workflow's `meta` job asks GitHub whether it verified the tag's signature. An unverified tag is a warning in
+  the run, or stops the release when the repository variable `REQUIRE_SIGNED_TAGS` is `true` (Settings → Secrets
+  and variables → Actions → Variables). Set it once every maintainer who releases has a signing key on GitHub.
+- To check a tag yourself: `git tag -v v0.2.0` (for SSH, with `gpg.ssh.allowedSignersFile` listing the
+  maintainers' keys), or the Verified badge on the tag's GitHub page.
 
 ### The release workflow
 
@@ -113,9 +160,31 @@ workflow's page for any branch. The `release-files` artifact is what a tag would
 signed in a dry run, because a signature writes the run's identity to Sigstore's public log. Nothing is uploaded
 anywhere either. The Maven bundle is signed with a throwaway key and checked.
 
-**If a release fails part way**, re-run the failed jobs: `publish-crates` skips the crates that made it, and the
-others start over. If the cause is in the code, fix it on `main` and release the next patch. Never move or reuse a
-tag: crates.io versions can't be replaced, and SwiftPM pins the tag's commit and the XCFramework's checksum.
+### After a release
+
+`scripts/release.sh verify 0.2.0` checks, read only, that the release reached every place it should:
+
+- the tag `v0.2.0` is annotated and GitHub verifies its signature;
+- the GitHub release is published (a pre-release only for `-rc.N` and the like) with `SHA256SUMS`, its Sigstore
+  bundle, the server tar.gz files, the XCFramework, the Maven zip and the server SBOM;
+- crates.io has every published crate at `0.2.0`;
+- `ghcr.io/teispace/teisync-server:0.2.0` pulls anonymously;
+- Maven Central has `com.teispace:teisync:0.2.0` (it can take half an hour after Publish);
+- `teispace/teisync-swift` has the tag `v0.2.0`.
+
+It runs every check and exits non-zero if one failed. It doesn't check signatures and provenance: the release notes
+and [supply-chain.md](supply-chain.md#in-place) give the `gh attestation verify` and `cosign verify` commands, worth
+running on one file and the image. Then:
+
+- try the release as a user would: `cargo add teisync@0.2.0` in a scratch project, the Swift package at `0.2.0`, the
+  Android dependency, and `docker run ghcr.io/teispace/teisync-server:0.2.0 --version`;
+- close the milestone, if there is one, and announce the release with a link to its notes.
+
+### If a release fails part way
+
+Re-run the failed jobs: `publish-crates` skips the crates that made it, and the others start over. If the cause is
+in the code, fix it on `main` and release the next patch. Never move or reuse a tag: crates.io versions can't be
+replaced, and SwiftPM pins the tag's commit and the XCFramework's checksum.
 
 ### Before the first release
 
@@ -145,7 +214,9 @@ The registries need setting up once. These steps belong to the owner:
 6. **Swift**: create `teispace/teisync-swift` (public, with a README so it has a `main` branch to check out) and
    give it a deploy key with write access. The private half goes in the `release` environment secret
    `SWIFT_DEPLOY_KEY`.
-7. **The first release**: `scripts/release.sh prepare 0.1.0`, merge that PR, then `scripts/release.sh tag 0.1.0`.
+7. **Signed tags**: every maintainer who releases adds a signing key to their GitHub account
+   ([Signed tags](#signed-tags)); then set the repository variable `REQUIRE_SIGNED_TAGS` to `true`.
+8. **The first release**: `scripts/release.sh prepare 0.1.0`, merge that PR, then `scripts/release.sh tag 0.1.0`.
    A release candidate first (`0.1.0-rc.1`) tries every step without taking `0.1.0`.
 
 ## Support policy
