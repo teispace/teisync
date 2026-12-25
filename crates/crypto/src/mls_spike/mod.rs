@@ -1,16 +1,11 @@
-//! MLS library spike (#186): OpenMLS and mls-rs side by side, measured on the same scenario.
+//! MLS library spike (#186): mls-rs on aws-lc-rs, measured on the scenario below.
 //!
 //! Not part of the crate's API and not used by any other code: it exists so that the numbers in
-//! `docs/research/mls-spike.md` can be reproduced. Each candidate sits behind its own feature:
+//! `docs/research/mls-spike.md` can be reproduced. Feature `mls` builds it on 0x0003; `mls-pq` adds mls-rs's
+//! X25519 + ML-KEM-768 suite. The spike also measured OpenMLS 0.10 and mls-rs's RustCrypto provider; the owner chose
+//! mls-rs on aws-lc-rs, and the other candidates' code was removed (it is in the history of #428).
 //!
-//! | Feature | Library | Crypto provider |
-//! |---|---|---|
-//! | `mls-spike-openmls` | OpenMLS | RustCrypto (`openmls_rust_crypto`) |
-//! | `mls-spike-openmls-libcrux` | OpenMLS | libcrux (`openmls_libcrux_crypto`) |
-//! | `mls-spike-mlsrs-awslc` | mls-rs | aws-lc-rs (`mls-rs-crypto-awslc`) |
-//! | `mls-spike-mlsrs-rustcrypto` | mls-rs | RustCrypto (`mls-rs-crypto-rustcrypto`) |
-//!
-//! The scenario (`measure` in each library module): a space of `leaves` devices (5,000 accounts of 2.5 devices on
+//! The scenario ([`mlsrs::measure`]): a space of `leaves` devices (5,000 accounts of 2.5 devices on
 //! average give the 12,500 of [`Params::target`]; leaves are devices, as #186 decided) is built by one bulk add
 //! from leaf 0. Then leaf 0 removes
 //! one account of [`Params::removed`] devices (leaves 1..=removed) and another member processes that commit.
@@ -25,10 +20,7 @@
 //!
 //! Real groups sit between the two; how fast they move from cold to warm depends on how often devices commit.
 
-#[cfg(any(feature = "mls-spike-mlsrs-awslc", feature = "mls-spike-mlsrs-rustcrypto"))]
 pub mod mlsrs;
-#[cfg(any(feature = "mls-spike-openmls", feature = "mls-spike-openmls-libcrux"))]
-pub mod openmls;
 
 use std::fmt;
 use std::time::Duration;
@@ -41,9 +33,8 @@ pub const EPOCH_LABEL: &str = "teisync/v1/epoch";
 pub enum Suite {
     /// `MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519` (0x0003, RFC 9420).
     Classic,
-    /// The X25519 + ML-KEM-768 hybrid suite the library ships: OpenMLS's
-    /// `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519` (0x0010, draft-ietf-mls-pq-ciphersuites), mls-rs's
-    /// `ML_KEM_768_X25519` (65100, a private-use code point).
+    /// mls-rs's X25519 + ML-KEM-768 hybrid suite `ML_KEM_768_X25519` (65100, a private-use code point; the same
+    /// construction as draft-ietf-mls-pq-ciphersuites's 0x0010). Needs the `mls-pq` feature.
     PostQuantum,
 }
 
@@ -113,8 +104,8 @@ pub struct Measurement {
     pub state_bytes: usize,
     /// Bytes the library writes to storage when the committer merges the remove commit.
     pub state_write_bytes: usize,
-    /// The same state with the ratchet tree kept outside the library, where the library allows it (mls-rs's
-    /// `write_to_storage_without_ratchet_tree`; OpenMLS has no such option).
+    /// The same state with the ratchet tree kept outside the library (mls-rs's
+    /// `write_to_storage_without_ratchet_tree`).
     pub state_without_tree_bytes: Option<usize>,
 }
 
@@ -155,7 +146,7 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// What [`exercise`](openmls::exercise) proves on a small group: every member derives the same epoch key from the
+/// What [`exercise`](mlsrs::exercise) proves on a small group: every member derives the same epoch key from the
 /// exporter, and a member's state survives a round trip through opaque bytes.
 #[derive(Clone, Debug)]
 pub struct Exercise {

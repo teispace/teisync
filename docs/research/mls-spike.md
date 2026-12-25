@@ -1,9 +1,25 @@
 # Research: MLS library spike (OpenMLS or mls-rs)
 
 Status: spike report, 2026-12-25 (#186). It answers §4 of `docs/research/mls-phase2.md` with measurements and the
-post-quantum (PQ) question the owner left to the spike (#186, decision 3). The code that produced every number is
-in `crates/crypto/src/mls_spike/`, behind off-by-default features; §8 says how to run it. No design text changes
-here, and the default build is unchanged (§6).
+post-quantum (PQ) question the owner left to the spike (#186, decision 3). The code that reproduces the chosen
+library's numbers is in `crates/crypto/src/mls_spike/`, behind the off-by-default features `mls` and `mls-pq`; §8
+says how to run it. The OpenMLS and mls-rs-on-RustCrypto code that produced the other rows was removed after the
+decision; it is in the first commit of #428. No design text changes here, and the default build is unchanged (§6).
+
+## Decision
+
+The owner decided on 2026-12-25 (recorded on #186):
+
+1. **Library: mls-rs on aws-lc-rs**, as recommended below: the fastest for the devices that process commits, the
+   smallest addition to the mobile libraries, and the only candidate that can keep the ratchet tree outside its
+   saved state.
+2. **Suite: classic 0x0003, plus the scheduled weekly phase-1 PQ rotation** in MLS spaces, not the PQ MLS suite for
+   now. At 12,500 leaves a PQ remove commit, which every device downloads, is about 17× larger than a classic one
+   (30,291 against 1,816 bytes on a warm tree; 14.6 MB against 1.0 MB on a cold one), and so is the per-removal
+   download traffic, about 375 MB against 23 MB across all devices. The joiner's ratchet tree is 7× larger
+   (17.3 MB against 2.4 MB). The weekly phase-1 rotation (hybrid X25519 + ML-KEM-768 wraps) still caps how long
+   anything rests on classical crypto alone. mls-rs's PQ suite stays measurable behind `mls-pq`.
+3. **Android size budget raised to 4.5 MB** (#429), so mls-rs's +212 KB fits (§4).
 
 ## 1. Summary
 
@@ -49,7 +65,7 @@ Three findings matter more than the choice of library:
    compressed on 2026-12-24 against a 4,250,000-byte budget: 66 KB of room. The smallest candidate adds 212 KB.
    **Owner:** raise the Android budget by about 0.25 MB, or ship MLS as an opt-in feature that an app pays for in
    its own size (as image `variants` are), which conflicts with switching spaces to MLS automatically. Or find
-   about 150 KB elsewhere first (§4).
+   about 150 KB elsewhere first (§4). *Decided: the budget is now 4.5 MB (see Decision).*
 2. **A tree straight after the switch is cold, and a cold PQ commit is 14.6 MB**, which every one of the 12,500
    devices downloads. Phase 2 has to warm the tree after a switch (§3.3).
 3. **Per-epoch state is tens of MB at 12,500 PQ leaves.** The key store must keep the ratchet tree outside the
@@ -226,9 +242,10 @@ saved as opaque bytes and loaded into a fresh client exports the same key.
   from it), and feature unification turns that on for the whole build. mls-rs on RustCrypto has no PQ suite.
   OpenMLS on RustCrypto adds the RustCrypto NIST curves, ML-DSA, `ml-kem`, `x-wing` and hpke-rs next to our `hpke`
   and `libcrux-ml-kem`: a second ML-KEM implementation.
-- **Default build unchanged.** All MLS crates are optional dependencies of teisync-crypto, pulled only by the
-  `mls-spike-*` features (`mls` turns on all four). `cargo tree --workspace -e normal,build,dev` is identical to
-  `main`, apart from paths. CI's `--all-features` jobs now compile both libraries.
+- **Default build unchanged.** mls-rs and mls-rs-crypto-awslc are optional dependencies of teisync-crypto, pulled
+  only by its `mls` and `mls-pq` features. `cargo tree --workspace -e normal,build,dev` is identical to
+  `main`, apart from paths. CI's `--all-features` jobs (Linux and macOS hosts, which have aws-lc's pre-generated
+  bindings) compile mls-rs; no job builds the workspace with all features for iOS.
 - **MSRV.** OpenMLS 0.10 needs Rust 1.94, above the workspace's `rust-version = "1.90"`. mls-rs needs 1.82.
 - **mls-rs-crypto-awslc pins aws-lc exactly** (`aws-lc-rs = "=1.19.0"`, `aws-lc-sys = "=0.47.0"`), so our
   aws-lc-rs (rustls's provider) can only move when it releases. It also calls aws-lc-sys directly with that crate's
@@ -260,32 +277,35 @@ that parses messages from other members. mls-rs has had less public scrutiny, no
   feature called `unstable`. For a closed group of our own clients that difference doesn't matter. It is the
   thing to revisit if the draft's KEM changes before it becomes an RFC.
 
-So mls-rs on aws-lc-rs, PQ suite on, and `tree_index` decided by the simulation (it trades snapshot size for
-add and remove speed). OpenMLS stays the fallback if mls-rs stalls on standard PQ code points.
+So mls-rs on aws-lc-rs, with `tree_index` decided by the simulation (it trades snapshot size for add and remove
+speed). This report recommended its PQ suite; the owner chose 0x0003 plus the weekly phase-1 PQ rotation for the
+traffic reasons in the Decision section. OpenMLS stays the fallback if a standard PQ MLS suite is wanted later and
+mls-rs hasn't adopted one.
 
 ## 8. Reproducing
 
 ```sh
-# Unit checks (small groups, every enabled candidate):
-cargo test -p teisync-crypto --features mls --lib mls_spike
-# The 12,500-leaf table (about 6 min parallel, 7 min single-threaded on an M5 Pro):
-cargo test -p teisync-crypto --release --features mls --test mls_spike -- --ignored --nocapture
-RAYON_NUM_THREADS=1 cargo test -p teisync-crypto --release --features mls --test mls_spike -- --ignored --nocapture
-# Narrower: MLS_SPIKE_LEAVES=1250 MLS_SPIKE_ONLY=mlsrs-awslc MLS_SPIKE_SUITES=pq MLS_SPIKE_TREES=warm
+# Unit checks (small groups; `mls-pq` adds the PQ suite):
+cargo test -p teisync-crypto --features mls-pq --lib mls_spike
+# The mls-rs + aws-lc-rs rows at 12,500 leaves, classic and PQ (about 2 min on an M5 Pro):
+cargo test -p teisync-crypto --release --features mls-pq --test mls_spike -- --ignored --nocapture
+RAYON_NUM_THREADS=1 cargo test -p teisync-crypto --release --features mls-pq --test mls_spike -- --ignored --nocapture
+# Narrower: MLS_SPIKE_LEAVES=1250 MLS_SPIKE_SUITES=classic MLS_SPIKE_TREES=warm
 ```
 
 The size probe (§4) is this local patch to `crates/capi`, built as `docs/benchmarks.md` describes, with
-`--features teisync-capi/spike-<candidate>` (Android through teisync-jni):
+`--features teisync-capi/spike-mls` (Android through teisync-jni). The other candidates' probes called their own
+`exercise` the same way:
 
 ```rust
-// crates/capi/Cargo.toml, one feature per candidate:
-//   [features] spike-mlsrs-awslc = ["dep:teisync-crypto", "teisync-crypto/mls-spike-mlsrs-awslc"]
+// crates/capi/Cargo.toml:
+//   [features] spike-mls = ["dep:teisync-crypto", "teisync-crypto/mls-pq"]
 //   [dependencies] teisync-crypto = { workspace = true, optional = true }
 #[unsafe(no_mangle)]
 pub extern "C" fn tsync_mls_spike_probe(pq: bool) -> u64 {
     use teisync_crypto::mls_spike::{mlsrs, Suite};
     let suite = if pq { Suite::PostQuantum } else { Suite::Classic };
-    mlsrs::exercise(mlsrs::Provider::AwsLc, suite).map(|e| e.epoch).unwrap_or(0)
+    mlsrs::exercise(suite).map(|e| e.epoch).unwrap_or(0)
 }
 ```
 

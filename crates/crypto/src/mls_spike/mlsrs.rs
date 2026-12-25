@@ -1,6 +1,6 @@
-//! The mls-rs side of the spike (mls-rs 0.58, AWS Labs), on aws-lc-rs or RustCrypto.
+//! The spike on mls-rs 0.58 (AWS Labs) with its aws-lc-rs provider, the library the owner chose for phase 2.
 //!
-//! Choices, so the numbers compare with the OpenMLS module:
+//! Choices (the same ones the OpenMLS run of the spike made, so the report compares like with like):
 //!
 //! - **Commits are PublicMessages.** The crate builds mls-rs without its `private_message` feature, so every
 //!   handshake message is a signed plaintext (there is no other option without that feature). The key log signs
@@ -23,79 +23,38 @@ use mls_rs::storage_provider::in_memory::InMemoryGroupStateStorage;
 use mls_rs::{
     CipherSuite, CipherSuiteProvider, Client, CryptoProvider, ExtensionList, Group, GroupStateStorage, MlsMessage,
 };
+use mls_rs_crypto_awslc::AwsLcCryptoProvider;
 
 use super::{
     EPOCH_LABEL, Exercise, Measurement, Params, SpikeError, Suite, Tree, epoch_context, err, median, warm_committers,
 };
 
-/// The crypto provider mls-rs runs on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Provider {
-    /// `mls-rs-crypto-awslc` (aws-lc-rs, the crate's TLS provider), with its `post-quantum` feature.
-    #[cfg(feature = "mls-spike-mlsrs-awslc")]
-    AwsLc,
-    /// `mls-rs-crypto-rustcrypto` (RustCrypto crates). No post-quantum suite.
-    #[cfg(feature = "mls-spike-mlsrs-rustcrypto")]
-    RustCrypto,
-}
-
-impl Provider {
-    /// Every provider this build has.
-    pub fn all() -> Vec<Self> {
-        vec![
-            #[cfg(feature = "mls-spike-mlsrs-awslc")]
-            Self::AwsLc,
-            #[cfg(feature = "mls-spike-mlsrs-rustcrypto")]
-            Self::RustCrypto,
-        ]
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            #[cfg(feature = "mls-spike-mlsrs-awslc")]
-            Self::AwsLc => "mls-rs 0.58 + aws-lc-rs",
-            #[cfg(feature = "mls-spike-mlsrs-rustcrypto")]
-            Self::RustCrypto => "mls-rs 0.58 + RustCrypto",
-        }
-    }
-}
+/// How the measurements name this candidate.
+const LIBRARY: &str = "mls-rs 0.58 + aws-lc-rs";
 
 /// The mls-rs code point for a [`Suite`].
 pub fn cipher_suite(suite: Suite) -> Result<CipherSuite, SpikeError> {
     match suite {
         Suite::Classic => Ok(CipherSuite::CURVE25519_CHACHA),
-        // `ML_KEM_768_X25519` exists only with mls-rs-core's `post-quantum` feature, which the aws-lc provider's
-        // `post-quantum` feature turns on.
-        #[cfg(feature = "mls-spike-mlsrs-awslc")]
+        // `ML_KEM_768_X25519` exists only with mls-rs-core's `post-quantum` feature, which `mls-pq` turns on through
+        // the aws-lc provider.
+        #[cfg(feature = "mls-pq")]
         Suite::PostQuantum => Ok(CipherSuite::ML_KEM_768_X25519),
-        #[cfg(not(feature = "mls-spike-mlsrs-awslc"))]
-        Suite::PostQuantum => Err(SpikeError("mls-rs has a post-quantum suite only with mls-rs-crypto-awslc".into())),
+        #[cfg(not(feature = "mls-pq"))]
+        Suite::PostQuantum => Err(SpikeError("the post-quantum suite needs the `mls-pq` feature".into())),
     }
 }
 
-/// Runs the scenario of the module docs of [`super`] on mls-rs.
-pub fn measure(provider: Provider, params: Params) -> Result<Measurement, SpikeError> {
+/// Runs the scenario of the module docs of [`super`] on mls-rs with aws-lc-rs.
+pub fn measure(params: Params) -> Result<Measurement, SpikeError> {
     let suite = cipher_suite(params.suite)?;
-    match provider {
-        #[cfg(feature = "mls-spike-mlsrs-awslc")]
-        Provider::AwsLc => run(&mls_rs_crypto_awslc::AwsLcCryptoProvider::new(), provider.label(), suite, params),
-        #[cfg(feature = "mls-spike-mlsrs-rustcrypto")]
-        Provider::RustCrypto => {
-            run(&mls_rs_crypto_rustcrypto::RustCryptoProvider::new(), provider.label(), suite, params)
-        }
-    }
+    run(&AwsLcCryptoProvider::new(), LIBRARY, suite, params)
 }
 
 /// A 4-device group: create, add three, remove one, check that every remaining member exports the same epoch key,
 /// and that a member's state saved by one client loads in a fresh one.
-pub fn exercise(provider: Provider, suite: Suite) -> Result<Exercise, SpikeError> {
-    let suite = cipher_suite(suite)?;
-    match provider {
-        #[cfg(feature = "mls-spike-mlsrs-awslc")]
-        Provider::AwsLc => exercise_on(&mls_rs_crypto_awslc::AwsLcCryptoProvider::new(), suite),
-        #[cfg(feature = "mls-spike-mlsrs-rustcrypto")]
-        Provider::RustCrypto => exercise_on(&mls_rs_crypto_rustcrypto::RustCryptoProvider::new(), suite),
-    }
+pub fn exercise(suite: Suite) -> Result<Exercise, SpikeError> {
+    exercise_on(&AwsLcCryptoProvider::new(), cipher_suite(suite)?)
 }
 
 /// A client for leaf `id`: its own signature key, a basic credential naming the leaf, its own storage.
@@ -237,7 +196,7 @@ fn run<P: CryptoProvider + Clone>(
     let remove = last.ok_or_else(|| SpikeError("no commit".into()))?;
     let commit = median(times);
 
-    // Merge and process include writing the new state to storage, as OpenMLS's do (it writes on every merge).
+    // Merge and process include writing the new state to storage, as an app would after every commit.
     let t = Instant::now();
     committer.apply_pending_commit().map_err(err)?;
     committer.write_to_storage().map_err(err)?;
@@ -372,51 +331,34 @@ fn exercise_on<P: CryptoProvider + Clone>(crypto: &P, suite: CipherSuite) -> Res
 mod tests {
     use super::*;
 
-    fn suites(provider: Provider) -> Vec<Suite> {
-        #[cfg(feature = "mls-spike-mlsrs-awslc")]
-        if provider == Provider::AwsLc {
-            return vec![Suite::Classic, Suite::PostQuantum];
-        }
-        let _ = provider;
-        vec![Suite::Classic]
+    fn suites() -> Vec<Suite> {
+        if cfg!(feature = "mls-pq") { vec![Suite::Classic, Suite::PostQuantum] } else { vec![Suite::Classic] }
     }
 
     #[test]
     fn every_member_exports_the_same_epoch_key_and_state_reloads() {
-        for provider in Provider::all() {
-            for suite in suites(provider) {
-                let e = exercise(provider, suite).unwrap();
-                assert_eq!(e.epoch, 3, "{provider:?} {suite:?}");
-                assert!(e.state_bytes > 0);
-                assert_ne!(e.epoch_key, [0; 32]);
-            }
+        for suite in suites() {
+            let e = exercise(suite).unwrap();
+            assert_eq!(e.epoch, 3, "{suite:?}");
+            assert!(e.state_bytes > 0);
+            assert_ne!(e.epoch_key, [0; 32]);
         }
     }
 
-    #[cfg(all(feature = "mls-spike-mlsrs-rustcrypto", not(feature = "mls-spike-mlsrs-awslc")))]
+    #[cfg(not(feature = "mls-pq"))]
     #[test]
-    fn rustcrypto_alone_has_no_post_quantum_suite() {
-        assert!(exercise(Provider::RustCrypto, Suite::PostQuantum).is_err());
-    }
-
-    #[cfg(all(feature = "mls-spike-mlsrs-rustcrypto", feature = "mls-spike-mlsrs-awslc"))]
-    #[test]
-    fn rustcrypto_refuses_the_post_quantum_suite() {
-        assert!(exercise(Provider::RustCrypto, Suite::PostQuantum).is_err());
+    fn the_post_quantum_suite_needs_its_feature() {
+        assert!(exercise(Suite::PostQuantum).is_err());
     }
 
     #[test]
     fn a_small_group_measures_cold_and_warm() {
-        for provider in Provider::all() {
-            for suite in suites(provider) {
-                for tree in [Tree::Cold, Tree::Warm] {
-                    let p = Params { leaves: 40, removed: 3, added: 3, tree, suite, samples: 2 };
-                    let m = measure(provider, p).unwrap();
-                    assert!(m.commit_bytes > 0 && m.add_commit_bytes > 0 && m.welcome_bytes > 0);
-                    assert!(m.group_info_bytes > 0 && m.tree_bytes > 0 && m.key_package_bytes > 0);
-                    assert!(m.state_bytes > m.tree_bytes);
-                    eprintln!("{m}");
-                }
+        for suite in suites() {
+            for tree in [Tree::Cold, Tree::Warm] {
+                let m = measure(Params { leaves: 40, removed: 3, added: 3, tree, suite, samples: 2 }).unwrap();
+                assert!(m.commit_bytes > 0 && m.add_commit_bytes > 0 && m.welcome_bytes > 0);
+                assert!(m.group_info_bytes > 0 && m.tree_bytes > 0 && m.key_package_bytes > 0);
+                assert!(m.state_bytes > m.tree_bytes);
             }
         }
     }
@@ -424,17 +366,9 @@ mod tests {
     /// The warm tree's remove commit is smaller than the cold one's: it encrypts to one node per level.
     #[test]
     fn warm_commits_are_smaller_than_cold() {
-        let provider = Provider::all()[0];
-        let cold = measure(
-            provider,
-            Params { leaves: 64, removed: 3, added: 1, tree: Tree::Cold, suite: Suite::Classic, samples: 1 },
-        )
-        .unwrap();
-        let warm = measure(
-            provider,
-            Params { leaves: 64, removed: 3, added: 1, tree: Tree::Warm, suite: Suite::Classic, samples: 1 },
-        )
-        .unwrap();
+        let params = |tree| Params { leaves: 64, removed: 3, added: 1, tree, suite: Suite::Classic, samples: 1 };
+        let cold = measure(params(Tree::Cold)).unwrap();
+        let warm = measure(params(Tree::Warm)).unwrap();
         assert!(warm.commit_bytes < cold.commit_bytes, "warm {} cold {}", warm.commit_bytes, cold.commit_bytes);
     }
 }
