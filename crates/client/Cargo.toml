@@ -7,8 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+## Large private groups (#186): MLS spaces through `teisync-crypto/mls`.
+mls = ["teisync-crypto/mls", "dep:postcard", "dep:serde"]
+
 [dependencies]
+postcard = { workspace = true, optional = true }
 prost.workspace = true
+serde = { workspace = true, optional = true }
 teisync-crypto.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true

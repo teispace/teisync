@@ -440,6 +440,12 @@ impl DeviceCert {
         if self.pq.is_some() { 2 } else { 1 }
     }
 
+    /// The device and its signing key, without checking the signature (for a certificate checked before, such as an
+    /// MLS leaf's: [`crate::mls_rs`]).
+    pub fn unverified_device(&self) -> (DeviceId, SignPublic) {
+        (self.body.device, self.body.sign)
+    }
+
     /// Checks the certificate and returns the device's public keys.
     pub fn verify(&self) -> Result<(DeviceId, DevicePublic), CryptoError> {
         match &self.pq {

@@ -813,6 +813,8 @@ impl Keys {
                 Err(e) => return Err(e),
             }
         }
+        #[cfg(feature = "mls")]
+        self.mls().await?;
         self.resume_starts().await
     }
 
@@ -941,6 +943,89 @@ impl Keys {
             if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
                 return;
             }
+        }
+    }
+
+    /// The MLS side of the background task (#186): this device's key packages, the ratchet trees it waits for to
+    /// join (or to join again by an external commit) and the ones it owes the server, an admin's switch of a big
+    /// space to MLS and its scheduled post-quantum rotation, and the commits that add waiting devices or warm the tree.
+    /// Another device may post first: a conflict waits for the next pass, after the log synced.
+    #[cfg(feature = "mls")]
+    async fn mls(&self) -> Result<(), Error> {
+        let posted = |r: Result<(), Error>| match r {
+            Ok(()) => Ok(true),
+            Err(Error::Server { status: 400..=499, .. }) => Ok(false),
+            Err(e) => Err(e),
+        };
+        let packages = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.mls_key_package_events(&mut store).map_err(Error::Keys)?
+        };
+        for (space, event) in packages {
+            if posted(self.post(space, vec![event]).await)? {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.mls_key_package_posted(&mut store, space)?;
+            }
+        }
+        for (space, epoch) in self.ring.mls_trees_wanted() {
+            let tree = self.mls_tree(space, epoch).await?;
+            let events = {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
+            };
+            if let Some(events) = events {
+                posted(self.post(space, events).await)?;
+            }
+        }
+        for (space, epoch) in self.ring.mls_uploads() {
+            if let Some(tree) = self.ring.mls_tree_bytes(space, epoch) {
+                let url = format!("{}/v1/spaces/{space}/mls/tree/{epoch}", self.url);
+                let r = self.http.put(url).bearer_auth(self.token()).body(tree).send().await;
+                let r = r.map_err(|e| Error::Network(e.to_string()))?;
+                // A newer epoch came first, or the server refuses it for good: nothing more to do for this one.
+                if r.status().is_server_error() {
+                    return Err(Error::Server {
+                        status: r.status().as_u16(),
+                        message: String::new(),
+                        kind: None,
+                        retry_after_ms: None,
+                    });
+                }
+            }
+            self.ring.mls_tree_uploaded(space, epoch);
+        }
+        let now = self.clock.now_ms();
+        for space in self.ring.admin_spaces() {
+            if let Some(events) = self.ring.switch_events(space).map_err(Error::Keys)? {
+                posted(self.post(space, events).await)?;
+                continue;
+            }
+            let pq = {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.pq_rotation_events(&mut store, space, now).map_err(Error::Keys)?
+            };
+            if let Some(events) = pq {
+                posted(self.post(space, events).await)?;
+            }
+        }
+        for space in self.ring.mls_spaces() {
+            if let Some(events) = self.ring.mls_commit_events(space).map_err(Error::Keys)? {
+                posted(self.post(space, events).await)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ratchet tree of `space`'s MLS group at `epoch`, as its committer left it on the server (`None`: gone).
+    #[cfg(feature = "mls")]
+    async fn mls_tree(&self, space: SpaceId, epoch: u32) -> Result<Option<Vec<u8>>, Error> {
+        self.ensure_registered().await?;
+        let url = format!("{}/v1/spaces/{space}/mls/tree/{epoch}", self.url);
+        let r = self.http.get(url).bearer_auth(self.token()).send().await.map_err(|e| Error::Network(e.to_string()))?;
+        match r.status().as_u16() {
+            200 => Ok(Some(r.bytes().await.map_err(|e| Error::Network(e.to_string()))?.to_vec())),
+            400..=499 => Ok(None),
+            status => Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None }),
         }
     }
 

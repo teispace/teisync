@@ -64,6 +64,12 @@ hpke = { version = "0.15.2", default-features = false, features = ["alloc", "get
 jni = { version = "0.22.4", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
+# MLS (#186, docs/research/mls-spike.md): optional deps of teisync-crypto's `mls` feature only. mls-rs without its
+# `rfc_compliant` default set (no private messages, PSKs, by-reference proposals or prior epochs: teisync's key log
+# signs and orders plaintext commits), on aws-lc-rs, the provider the apps link already.
+mls-rs = { version = "0.58.2", default-features = false, features = ["std", "rayon", "fast_serialize"] }
+mls-rs-core = { version = "0.27.0", default-features = false, features = ["std"] }
+mls-rs-crypto-awslc = { version = "0.28.2", default-features = false, features = ["non-fips"] }
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "trace", "reqwest-blocking-client"] }

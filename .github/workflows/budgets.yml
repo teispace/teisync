@@ -80,6 +80,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup target add aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
+      # MLS (#186): mls-rs-crypto-awslc calls aws-lc-sys with its `all-bindings`, which has no pre-generated bindings
+      # for aarch64-apple-ios: its build script runs bindgen.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: bindgen-cli
       # As sdk/swift/scripts/release.sh builds it (release-small, SQLite3 Multiple Ciphers, the mobile C flags), as a
       # dylib. `cargo rustc` with one crate type: cargo skips LTO for a library that also builds an rlib.
       - name: C ABI for iOS (arm64, release-small)

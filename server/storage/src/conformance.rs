@@ -152,6 +152,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     support_requests_decide_issue_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
     mls_key_events_store_and_deliver(&*store).await;
+    mls_trees_keep_the_newest(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
     account_erase_removes_the_account(&*store).await;
@@ -2230,10 +2231,10 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!(store.key_append(t, s2, racing(Seq::ZERO)).await.unwrap(), KeyAppend::Appended(vec![Seq(1)]));
 }
 
-/// MLS key events (#186): their kinds read back, a welcome reaches only its account, and the newest group info is
-/// what a joiner reads.
+/// MLS key events (#186): their kinds read back, a welcome reaches only its account, the newest group info is
+/// what a joiner reads, and a key package reaches everyone.
 pub async fn mls_key_events_store_and_deliver<S: SyncStore>(store: &S) {
-    use KeyEventKind::{Member as M, MlsCommit, MlsGroupInfo, MlsWelcome};
+    use KeyEventKind::{Member as M, MlsCommit, MlsGroupInfo, MlsKeyPackage, MlsWelcome};
     let t = TenantId::new_random();
     let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
     let ns = new_space(
@@ -2265,6 +2266,56 @@ pub async fn mls_key_events_store_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!(kinds(&b)[..2], [(2, MlsCommit), (3, MlsWelcome)], "the welcome to bob reaches him");
     let info = store.key_event_last(t, s, MlsGroupInfo, None).await.unwrap().unwrap();
     assert_eq!((info.seq, info.kind, info.epoch, info.payload), (Seq(6), MlsGroupInfo, 3, vec![3; 3]));
+    let batch = KeyBatch { events: vec![key_event(MlsKeyPackage, None, None, bob, 3)], ..KeyBatch::default() };
+    assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended(vec![Seq(7)]));
+    for who in [alice, bob] {
+        let page = store.key_events_after(t, s, who, Seq(6), 100).await.unwrap();
+        assert_eq!(kinds(&page)[..1], [(7, MlsKeyPackage)], "a key package reaches every member");
+    }
+    let package = store.key_event_last(t, s, MlsKeyPackage, None).await.unwrap().unwrap();
+    assert_eq!((package.kind, package.epoch), (MlsKeyPackage, 3));
+}
+
+/// MLS ratchet trees (#186): stored per space epoch, replaced, the newest `MLS_TREES_KEPT` epochs kept, other spaces
+/// untouched, and gone with their space.
+pub async fn mls_trees_keep_the_newest<S: SyncStore>(store: &S) {
+    let keep = crate::MLS_TREES_KEPT;
+    let t = TenantId::new_random();
+    let alice = AccountId::new_random();
+    let mut spaces = Vec::new();
+    for _ in 0..2 {
+        let ns = new_space(SpaceMode::Private, vec![Member { account: alice, role: 1, state: MemberState::Active }]);
+        spaces.push(ns.id);
+        store.create_space(t, ns).await.unwrap();
+    }
+    let (s, other) = (spaces[0], spaces[1]);
+    assert_eq!(store.mls_tree(t, s, 1).await.unwrap(), None);
+    store.put_mls_tree(t, s, 1, &[1; 10]).await.unwrap();
+    store.put_mls_tree(t, other, 1, &[9; 4]).await.unwrap();
+    assert_eq!(store.mls_tree(t, s, 1).await.unwrap(), Some(vec![1; 10]));
+    store.put_mls_tree(t, s, 1, &[2; 3]).await.unwrap();
+    assert_eq!(store.mls_tree(t, s, 1).await.unwrap(), Some(vec![2; 3]), "replaced");
+    // A tree of a few MB, as at thousands of leaves.
+    let big: Vec<u8> = (0..3 << 20).map(|i: u32| (i % 251) as u8).collect();
+    store.put_mls_tree(t, s, 2, &big).await.unwrap();
+    assert_eq!(store.mls_tree(t, s, 2).await.unwrap().as_deref(), Some(big.as_slice()));
+    for epoch in 3..=keep {
+        store.put_mls_tree(t, s, epoch, &[u8::try_from(epoch).unwrap()]).await.unwrap();
+    }
+    assert!(store.mls_tree(t, s, 1).await.unwrap().is_some(), "epochs 1 to {keep}: all kept");
+    store.put_mls_tree(t, s, keep + 1, &[0]).await.unwrap();
+    assert_eq!(store.mls_tree(t, s, 1).await.unwrap(), None, "the oldest went");
+    assert!(store.mls_tree(t, s, 2).await.unwrap().is_some());
+    // An epoch put long after: every tree from before its newest `keep` epochs goes.
+    store.put_mls_tree(t, s, keep + 10, &[5]).await.unwrap();
+    for epoch in 1..=keep + 10 {
+        let kept = store.mls_tree(t, s, epoch).await.unwrap().is_some();
+        assert_eq!(kept, epoch > 10 && epoch <= keep + 1 || epoch == keep + 10, "epoch {epoch}");
+    }
+    assert_eq!(store.mls_tree(t, other, 1).await.unwrap(), Some(vec![9; 4]), "another space's trees stay");
+    store.space_delete(t, s, vec![]).await.unwrap();
+    assert_eq!(store.mls_tree(t, s, keep + 10).await.unwrap(), None, "gone with the space");
+    assert_eq!(store.mls_tree(t, other, 1).await.unwrap(), Some(vec![9; 4]));
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

@@ -24,14 +24,14 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, MutationSwitch, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate,
-    PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES,
-    ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
-    expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MutationSwitch, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
+    SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -81,6 +81,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0043_restore_marks.sql"),
     include_str!("0044_mutation_switches.sql"),
     include_str!("0047_link_pq_keys.sql"),
+    include_str!("0050_mls_trees.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -3355,6 +3356,40 @@ impl SyncStore for SqliteStore {
                 )
                 .db()?;
             Ok(Seq(head as u64))
+        })
+        .await
+    }
+
+    async fn put_mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32, tree: &[u8]) -> Result<(), StoreError> {
+        let tree = tree.to_vec();
+        call(&self.writer, move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let key = (t.as_bytes(), s.as_bytes(), i64::from(epoch));
+            tx.execute(
+                "INSERT INTO mls_trees (tenant_id, space_id, epoch, tree) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (tenant_id, space_id, epoch) DO UPDATE SET tree = excluded.tree",
+                params![key.0, key.1, key.2, tree],
+            )
+            .db()?;
+            tx.execute(
+                "DELETE FROM mls_trees WHERE tenant_id = ?1 AND space_id = ?2 AND epoch <= ?3 - ?4",
+                params![key.0, key.1, key.2, i64::from(MLS_TREES_KEPT)],
+            )
+            .db()?;
+            tx.commit().db()
+        })
+        .await
+    }
+
+    async fn mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32) -> Result<Option<Vec<u8>>, StoreError> {
+        call(&self.reader, move |conn| {
+            conn.query_row(
+                "SELECT tree FROM mls_trees WHERE tenant_id = ?1 AND space_id = ?2 AND epoch = ?3",
+                params![t.as_bytes(), s.as_bytes(), i64::from(epoch)],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()
         })
         .await
     }

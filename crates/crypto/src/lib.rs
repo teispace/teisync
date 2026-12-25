@@ -39,6 +39,8 @@ pub mod keys;
 pub mod link;
 pub mod membership;
 pub mod mls;
+#[cfg(feature = "mls")]
+pub mod mls_rs;
 pub mod notice;
 pub mod policy;
 pub mod pq;

@@ -1238,6 +1238,9 @@ pub enum KeyEventKind {
     /// An MLS group info, signed by its epoch's committer, for devices that join by an external commit. Opaque to
     /// the server; the newest is what a joiner reads.
     MlsGroupInfo,
+    /// An MLS key package of one of its sender's devices, so that any member can add the device to the group.
+    /// Opaque to the server; for every member.
+    MlsKeyPackage,
 }
 
 impl KeyEventKind {
@@ -1254,6 +1257,7 @@ impl KeyEventKind {
             Self::MlsCommit => 8,
             Self::MlsWelcome => 9,
             Self::MlsGroupInfo => 10,
+            Self::MlsKeyPackage => 11,
         }
     }
 
@@ -1270,6 +1274,7 @@ impl KeyEventKind {
             8 => Some(Self::MlsCommit),
             9 => Some(Self::MlsWelcome),
             10 => Some(Self::MlsGroupInfo),
+            11 => Some(Self::MlsKeyPackage),
             _ => None,
         }
     }

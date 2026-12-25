@@ -19,8 +19,13 @@ use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{GroupKeys, Log, ROLE_ADMIN};
 
 /// The MLS ciphersuite of the MLS implementation compiled in, if any. `None`: no implementation, so no space
-/// switches to MLS and no MLS rotation is due (the MLS library's feature sets it).
+/// switches to MLS and no MLS rotation is due (the `mls` feature sets it: mls-rs with 0x0003).
+#[cfg(not(feature = "mls"))]
 pub const MLS_SUITE: Option<u16> = None;
+
+/// The MLS ciphersuite of the MLS implementation compiled in: mls-rs on aws-lc-rs, 0x0003.
+#[cfg(feature = "mls")]
+pub const MLS_SUITE: Option<u16> = Some(teisync_crypto::mls_rs::SUITE);
 
 /// The member count above which a space switches to MLS by default.
 pub const DEFAULT_MLS_THRESHOLD: usize = 200;
@@ -152,6 +157,7 @@ mod tests {
         assert_eq!(policy.switch_due(&log, &me, SUITE), None);
     }
 
+    #[cfg(not(feature = "mls"))]
     #[test]
     fn without_an_mls_implementation_nothing_is_due() {
         assert_eq!(MLS_SUITE, None);
