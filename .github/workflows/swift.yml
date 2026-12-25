@@ -39,6 +39,10 @@ concurrency:
   # Superseded PR runs are cancelled; every commit on main finishes its run, so a red main names its commit.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Read-only by default: no job here writes to the repository, its issues or its packages.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # aws-lc-rs (rustls) builds C for the target and needs the deployment target named.
@@ -53,10 +57,12 @@ jobs:
       run:
         working-directory: sdk/swift
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: sdk/swift/.build/checkouts
           key: swiftpm-${{ runner.os }}-${{ hashFiles('sdk/swift/Package.swift') }}

@@ -50,7 +50,7 @@ jobs:
       seconds: ${{ steps.plan.outputs.seconds }}
       also: ${{ steps.plan.outputs.also }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - id: plan
@@ -111,10 +111,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: nightly-sim
           save-if: ${{ matrix.shard == 0 }}
@@ -147,7 +147,7 @@ jobs:
             awk '$1 == "start" {s[$2] = 1} $1 == "end" {delete s[$2]} END {for (k in s) print "seed " k ": never ended"}' \
               "$RUNNER_TEMP/out/progress.txt" | tee -a "$RUNNER_TEMP/out/summary.txt"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: sim-${{ matrix.shard }}
@@ -172,19 +172,19 @@ jobs:
       # assertions on, so an overflow is a crash here rather than a wrapped value.
       FUZZ: cargo +nightly fuzz run -O -a --target x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
           shared-key: nightly-fuzz
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-fuzz
       # Each night starts from the corpus the last one left, so coverage grows night to night.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -200,7 +200,7 @@ jobs:
       - name: Minimize the corpus
         if: success()
         run: cargo +nightly fuzz cmin -O -a --target x86_64-unknown-linux-gnu "$TARGET"
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: always() && github.event_name != 'pull_request' && hashFiles(format('fuzz/corpus/{0}/*', matrix.target)) != ''
         with:
           path: fuzz/corpus/${{ matrix.target }}
@@ -217,7 +217,7 @@ jobs:
             timeout 300 cargo +nightly fuzz tmin -O -a --target x86_64-unknown-linux-gnu "$TARGET" "$f" || true
           done
           cp -r fuzz/artifacts/"$TARGET" "$RUNNER_TEMP/out/artifacts" || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure() || cancelled()
         with:
           name: fuzz-${{ matrix.target }}
@@ -233,7 +233,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         continue-on-error: true
         with:
           path: results

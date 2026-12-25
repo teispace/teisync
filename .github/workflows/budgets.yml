@@ -27,6 +27,10 @@ concurrency:
   group: budgets-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Read-only by default: no job here writes to the repository, its issues or its packages.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -38,9 +42,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-ndk@4.1.2
       # Fat LTO, as the AAR ships it (sdk/kotlin/scripts/release.sh).
@@ -60,7 +66,7 @@ jobs:
         run: |
           TMPDIR=/dev/shm TEISYNC_BUDGETS_OUT="$RESULTS" \
             cargo test --release -p teisync-server --test budgets -- --ignored --nocapture
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: budgets-linux-${{ github.sha }}
@@ -77,21 +83,25 @@ jobs:
     env:
       IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - run: rustup target add aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-      # As sdk/swift/scripts/release.sh builds it (release-small, SQLite3 Multiple Ciphers, the mobile C flags), as a
-      # dylib. `cargo rustc` with one crate type: cargo skips LTO for a library that also builds an rlib.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # As sdk/swift/scripts/release.sh builds it (release-small, SQLite3 Multiple Ciphers, the mobile C flags and
+      # path remapping), as a dylib. `cargo rustc` with one crate type: cargo skips LTO for a library that also builds
+      # an rlib.
       - name: C ABI for iOS (arm64, release-small)
         run: |
           . sdk/mobile-cflags.sh
-          TARGET_CFLAGS="$TEISYNC_MOBILE_CFLAGS" cargo rustc -p teisync-capi --features teisync-sqlite-sys/cipher \
-            --lib --crate-type cdylib --profile release-small --target aarch64-apple-ios
+          TARGET_CFLAGS="$TEISYNC_MOBILE_CFLAGS$TEISYNC_REMAP_CFLAGS" RUSTFLAGS="${RUSTFLAGS:-}$TEISYNC_REMAP_RUSTFLAGS" \
+            cargo rustc -p teisync-capi --features teisync-sqlite-sys/cipher \
+              --lib --crate-type cdylib --profile release-small --target aarch64-apple-ios
       - name: iOS size
         run: |
           cargo run -p teisync-bench --bin budgets -- size "$RESULTS" size_ios_arm64 \
             target/aarch64-apple-ios/release-small/libteisync_capi.dylib
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: budgets-ios-${{ github.sha }}
