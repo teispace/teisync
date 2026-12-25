@@ -291,6 +291,7 @@ where
         key_package_bytes,
         state_bytes: state_size(&after),
         state_write_bytes: bytes_written(&before, &after),
+        state_without_tree_bytes: None,
     })
 }
 

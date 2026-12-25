@@ -113,20 +113,23 @@ pub struct Measurement {
     pub state_bytes: usize,
     /// Bytes the library writes to storage when the committer merges the remove commit.
     pub state_write_bytes: usize,
+    /// The same state with the ratchet tree kept outside the library, where the library allows it (mls-rs's
+    /// `write_to_storage_without_ratchet_tree`; OpenMLS has no such option).
+    pub state_without_tree_bytes: Option<usize>,
 }
 
 impl Measurement {
     /// The header of [`Measurement`]'s table rows.
     pub const HEADER: &'static str = "| library | suite | leaves | tree | build s | commit ms | merge ms | process ms | \
-commit B | add commit B | welcome B | group info B | tree B | key package B | state B | state write B |\n\
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|";
+commit B | add commit B | welcome B | group info B | tree B | key package B | state B | state write B | \
+state w/o tree B |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|";
 }
 
 impl fmt::Display for Measurement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "| {} | 0x{:04x} | {} | {:?} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | 0x{:04x} | {} | {:?} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             self.library,
             self.suite_id,
             self.params.leaves,
@@ -143,6 +146,7 @@ impl fmt::Display for Measurement {
             self.key_package_bytes,
             self.state_bytes,
             self.state_write_bytes,
+            self.state_without_tree_bytes.map_or_else(|| "n/a".to_owned(), |b| b.to_string()),
         )
     }
 }

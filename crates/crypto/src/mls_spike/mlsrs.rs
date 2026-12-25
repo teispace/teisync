@@ -256,6 +256,8 @@ fn run<P: CryptoProvider + Clone>(
     // Persisted state after the remove: mls-rs rewrites the whole snapshot (tree included) on every write.
     let state_bytes = stored_bytes(&storage0, committer.group_id(), committer.current_epoch())?;
     let state_write_bytes = state_bytes;
+    committer.write_to_storage_without_ratchet_tree().map_err(err)?;
+    let state_without_tree_bytes = Some(stored_bytes(&storage0, committer.group_id(), committer.current_epoch())?);
     let tree_bytes = committer.export_tree().to_bytes().map_err(err)?.len();
     let group_info_bytes =
         committer.group_info_message_allowing_ext_commit(false).map_err(err)?.to_bytes().map_err(err)?.len();
@@ -293,6 +295,7 @@ fn run<P: CryptoProvider + Clone>(
         key_package_bytes,
         state_bytes,
         state_write_bytes,
+        state_without_tree_bytes,
     })
 }
 
