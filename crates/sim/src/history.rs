@@ -84,6 +84,9 @@ pub(crate) struct History {
     /// Whether the server was restored from a backup: the restored server orders what it lost anew, so a
     /// `first_wins` claim's seq (and its winner) may change once, as devices read the new log.
     restored: bool,
+    /// Changes the server refused for good. A device pushes an empty copy of one again after a restore, to take its
+    /// turn in its sequence: in the log it is empty.
+    refused: BTreeSet<ChangeId>,
 }
 
 impl History {
@@ -94,6 +97,7 @@ impl History {
             seen: (0..devices).map(|_| Seen::default()).collect(),
             reads: 0,
             restored: false,
+            refused: BTreeSet::new(),
         }
     }
 
@@ -109,6 +113,40 @@ impl History {
             return Err(format!("change {id} committed twice (dev{other} and dev{dev})"));
         }
         Ok(())
+    }
+
+    /// The server refused device `dev`'s change `change` for good (a strict ref at no live record): the device undoes
+    /// its effects, so what it read of the records the change wrote may go back. Their reads start over.
+    pub(crate) fn refused(&mut self, dev: usize, change: ChangeId) {
+        self.refused.insert(change);
+        let Some((_, cs)) = self.changes.get(&change) else { return };
+        let space = cs.space_id;
+        let touched: BTreeSet<(CollectionId, RecordId)> =
+            cs.ops.iter().filter_map(|op| op.record().map(|r| (op.collection(), r))).collect();
+        let keys: BTreeSet<(u32, &[u8])> = cs
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } => Some((coll.0, key.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let seen = &mut self.seen[dev];
+        seen.records.retain(|(s, c, r), _| *s != space || !touched.contains(&(*c, *r)));
+        seen.kv.retain(|(s, c, k), _| *s != space || !keys.contains(&(*c, k.as_slice())));
+    }
+
+    /// Whether change `change` points a strict ref at a record (null clears one and is never refused).
+    pub(crate) fn points_strict_ref(&self, change: ChangeId) -> bool {
+        let Some((_, cs)) = self.changes.get(&change) else { return false };
+        let strict = |coll: CollectionId, tag: FieldTag| {
+            self.schema.by_id(coll).and_then(|c| c.field_by_tag(tag)).is_some_and(|f| f.strict)
+        };
+        cs.ops.iter().any(|op| match op {
+            Op::Create { coll, fields, .. } => fields.iter().any(|(t, v)| strict(*coll, *t) && !v.is_null()),
+            Op::Set { coll, tag, value, .. } => strict(*coll, *tag) && !value.is_null(),
+            _ => false,
+        })
     }
 
     fn kind(&self, coll: CollectionId, tag: FieldTag) -> MergeKind {
@@ -352,7 +390,9 @@ impl History {
         let mut records: BTreeMap<(CollectionId, RecordId), Want> = BTreeMap::new();
         let mut kv: BTreeMap<(u32, Vec<u8>), KvWant> = BTreeMap::new();
         for (id, (_, cs)) in &self.changes {
-            let Some(&seq) = logged.get(id).filter(|_| cs.space_id == space) else { continue };
+            let Some(&seq) = logged.get(id).filter(|_| cs.space_id == space && !self.refused.contains(id)) else {
+                continue;
+            };
             let stamp = Stamp::new(cs.hlc, cs.device_id);
             // A counter counts a change once, as the sum of what it gave the field.
             for op in &cs.ops {
@@ -921,6 +961,20 @@ mod tests {
         assert!(h.check_space(space(), &logged(&all), &[NOTE], &lost, None).is_err());
         h.read(0, space(), &good.values().cloned().collect::<Vec<_>>(), &[], &[NOTE]).unwrap();
         assert!(h.read(0, space(), &lost.values().cloned().collect::<Vec<_>>(), &[], &[NOTE]).is_err());
+    }
+
+    /// A change the server refused counts for nothing, even once its empty copy is in the log (pushed again after a
+    /// restore to take its turn); and the device that undid it may read its records going back.
+    #[test]
+    fn a_refused_change_counts_for_nothing() {
+        let all = changes();
+        let mut h = committed(&all);
+        let undone = merged(&h, &all[..2]);
+        h.read(0, space(), &merged(&h, &all).into_values().collect::<Vec<_>>(), &[], &[NOTE]).unwrap();
+        assert!(h.check_space(space(), &logged(&all), &[NOTE], &undone, None).is_err());
+        h.refused(0, all[2].change_id);
+        h.check_space(space(), &logged(&all), &[NOTE], &undone, None).unwrap();
+        h.read(0, space(), &undone.into_values().collect::<Vec<_>>(), &[], &[NOTE]).unwrap();
     }
 
     #[test]

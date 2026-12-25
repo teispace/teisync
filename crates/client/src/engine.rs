@@ -635,8 +635,9 @@ impl SyncEngine {
     ) -> Result<(), StoreError> {
         self.in_flight.remove(&space);
         let mut retry_later = false;
-        // Whether the server took any of the batch: then a change refused for now (the server takes so many per
-        // push) goes up again at once, in the next push, without a pause.
+        // Whether the server answered any of the batch for good (took it, or refused it for good): then a change
+        // refused for now (the server takes so many per push) goes up again at once, in the next push, without a
+        // pause, and once the queue has drained the subscriptions are read again for the own writes it holds.
         let mut progress = false;
         for (change, outcome) in results {
             match outcome {
@@ -671,6 +672,8 @@ impl SyncEngine {
                     break;
                 }
                 PushOutcome::Rejected { kind, message, retryable: false } => {
+                    // The queue moved on: a last batch the server only refused still ends it.
+                    progress = true;
                     store.reject(change, kind.code(), &message)?;
                 }
             }

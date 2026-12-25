@@ -949,8 +949,11 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     sequence in the space may too within 14 days of the restore. Its commit clears the mark. Changes at or below the stored seq are
     answered `duplicate`, by change id while the dedupe row is there and by device seq after.
   - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
-    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
-    epoch from every `Welcome`. When it changes, the device:
+    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and an empty
+    copy of each one the server refused for good, which took its turn in the device sequence: a server restored
+    from before the refusal waits for that turn, and the empty copy takes it again ("Couldn't sync" keeps the change
+    as the refusal listed it, and nothing is undone or applied again, whatever the restored server answers). It
+    notes the epoch from every `Welcome`. When it changes, the device:
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
       it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
       is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
@@ -967,8 +970,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       (`_ts_restored`), so what other devices push again applies once more on top, and its own queued changes show
       on top of the snapshot until the server takes them (an accepted one goes into the confirmed state, a
       `duplicate` is in it already);
-    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
-      log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
+    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it (and only an
+      empty copy is kept, for its turn); read from the log, they stay in the confirmed state, where the server
+      accepted them once, and the whole change stays kept, so a later restore takes it back too. A mutation the server re-runs
       with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
