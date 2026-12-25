@@ -242,6 +242,45 @@ final class TeisyncTests: XCTestCase {
         XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path))
     }
 
+    func testSignOutKeepsALocalCopyAndDiscardsTheRest() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let account = newSpace()
+        let id = try await client.write(space: account, [.create("note", ["body": .text("draft")])]).created[0]
+        var left = try await client.unsynced()
+        XCTAssertEqual(left.changes, 1)
+        // Never started: the flush moves nothing and returns what is left once the timeout passes.
+        left = try await client.flush(timeout: 0.05)
+        XCTAssertEqual(left.changes, 1)
+        let pending = try await client.pending().map(\.changeID)
+
+        let guest = try await client.createLocalSpace(kind: "guest")
+        let spaces = try await client.localSpaces()
+        XCTAssertEqual(spaces.map(\.space), [guest])
+        XCTAssertEqual(spaces[0].kind, "guest")
+        let copied = try await client.copyToLocal(guest, .pending)
+        XCTAssertEqual(copied, 1)
+
+        try await client.discardPending(pending)
+        left = try await client.unsynced()
+        XCTAssertEqual(left.changes, 0)
+        let discarded = try await client.get(space: account, collection: "note", id: id)
+        XCTAssertNil(discarded)
+        let kept = try await client.get(space: guest, collection: "note", id: id)
+        XCTAssertEqual(kept?.fields["body"]?.textValue, "draft")
+
+        let imported = try await client.importLocal(guest, into: account)
+        XCTAssertEqual(imported.records, 1)
+        try await client.deleteLocalSpace(guest)
+        let none = try await client.localSpaces()
+        XCTAssertTrue(none.isEmpty)
+        do {
+            try await client.deleteLocalSpace(account)
+            XCTFail("a space that syncs isn't local")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+    }
+
     func testWipeKeepingLocalSpacesThenEverything() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

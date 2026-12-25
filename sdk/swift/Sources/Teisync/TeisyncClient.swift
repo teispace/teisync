@@ -148,6 +148,26 @@ public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 public typealias SeriesRead = Teisync_Client_V1_ReadSeriesReply
 /// A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`.
 public typealias Unsealed = Teisync_Client_V1_OpenSealedReply
+/// What hasn't reached the server yet (`unsynced()`, `flush(timeout:)`): `changes` in the outbox and file `uploads`
+/// waiting to go. Both 0: everything reached the server.
+public typealias Unsynced = Teisync_Client_V1_UnsyncedReply
+/// A space that lives only on this device: `space`, `kind` and `createdMs`.
+public typealias LocalSpace = Teisync_Client_V1_LocalSpace
+/// What `importLocal(_:into:)` wrote: `records`, `entries` (kv) and `chunks` (series), and likely `duplicates`.
+public typealias ImportedLocal = Teisync_Client_V1_ImportLocalReply
+/// A likely duplicate an import found: the `imported` record and the one the space already had (`existing`) hold the
+/// same values in `collection`.
+public typealias LocalDuplicate = Teisync_Client_V1_LocalDuplicate
+
+/// What `copyToLocal(_:_:)` copies into a local space.
+public enum CopyToLocal: Sendable, Equatable {
+    /// The records and kv entries every pending change touches ("keep a copy" of what didn't sync).
+    case pending
+    /// The records and kv entries these pending changes touch (`LocalChange.changeID` from `pending()`).
+    case changes([Data])
+    /// Every record and kv entry of a space.
+    case space(Data)
+}
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -2291,6 +2311,90 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_WipeRequest()
         req.keepLocal = keepLocal
         let _: Teisync_Client_V1_WipeReply = try await call(.wipe, req)
+    }
+
+    /// What hasn't reached the server yet: changes in the outbox and file uploads waiting to go. Sign-out asks this
+    /// before `wipe(keepLocal:)`. Local, offline too.
+    public func unsynced() async throws -> Unsynced {
+        try await call(.unsynced, Teisync_Client_V1_UnsyncedRequest())
+    }
+
+    /// Pushes what is pending now and waits until the server has all of it or `timeout` seconds pass, whichever comes
+    /// first; returns what is left (empty when everything synced). Sync must be on (`start()`); uploads also wait for
+    /// the transfer policy. Sign-out: flush for a few seconds; if anything is left, show it (`pending()`) and let the
+    /// person sync (flush again), discard (`discardPending(_:)`, after `copyToLocal(_:_:)` to keep a copy) or stay
+    /// signed in.
+    public func flush(timeout: TimeInterval = 5) async throws -> Unsynced {
+        guard timeout.isFinite, timeout >= 0 else {
+            throw TeisyncError(.invalid, "timeout must be a finite number of seconds, 0 or more")
+        }
+        var req = Teisync_Client_V1_FlushRequest()
+        // Past 10^15 seconds it waits as long as it takes.
+        req.timeoutMs = UInt64(min(timeout, 1e15) * 1000)
+        return try await call(.flush, req)
+    }
+
+    /// Drops pending changes (`LocalChange.changeID` from `pending()`) and undoes them on this device, at the person's
+    /// request: what they touched goes back to what the server confirmed plus the changes still pending. Ids no longer
+    /// pending are skipped. A change already on its way may still reach the server: `stop()` first to be sure. Local.
+    public func discardPending(_ changes: [Data]) async throws {
+        var req = Teisync_Client_V1_DiscardPendingRequest()
+        req.changes = changes
+        let _: Teisync_Client_V1_DiscardPendingReply = try await call(.discardPending, req)
+    }
+
+    /// Makes a space that lives only on this device (guest data before sign-in, drafts that must never leave, a copy
+    /// kept at sign-out) and returns its id: everything written to it stays here, and `wipe(keepLocal: true)` keeps it.
+    /// Local.
+    public func createLocalSpace(kind: String) async throws -> Data {
+        var req = Teisync_Client_V1_CreateLocalSpaceRequest()
+        req.kind = kind
+        let reply: Teisync_Client_V1_CreateLocalSpaceReply = try await call(.createLocalSpace, req)
+        return reply.space
+    }
+
+    /// The spaces that live only on this device, oldest first. Local.
+    public func localSpaces() async throws -> [LocalSpace] {
+        let reply: Teisync_Client_V1_LocalSpacesReply =
+            try await call(.localSpaces, Teisync_Client_V1_LocalSpacesRequest())
+        return reply.spaces
+    }
+
+    /// Deletes a local space and everything in it, its files' bytes on this device too. Throws `.invalid` for a space
+    /// that syncs. Local.
+    public func deleteLocalSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_DeleteLocalSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_DeleteLocalSpaceReply = try await call(.deleteLocalSpace, req)
+    }
+
+    /// Copies records and kv entries into the local space `target`, every field with its stamp, and returns how many
+    /// it copied. A record already there with the same id is replaced; series points are not copied. Throws `.invalid`
+    /// unless `target` is a local space. Local.
+    public func copyToLocal(_ target: Data, _ what: CopyToLocal) async throws -> UInt64 {
+        var req = Teisync_Client_V1_CopyToLocalRequest()
+        req.target = target
+        switch what {
+        case .pending: req.pending = Teisync_Client_V1_CopyPending()
+        case .changes(let changes):
+            var c = Teisync_Client_V1_CopyChanges()
+            c.changes = changes
+            req.changes = c
+        case .space(let space): req.space = space
+        }
+        let reply: Teisync_Client_V1_CopyToLocalReply = try await call(.copyToLocal, req)
+        return reply.copied
+    }
+
+    /// Imports the local space `from` into the synced space `into` (guest data at sign-in): each record merges by id
+    /// and stamp, kv entries by stamp, and series chunks the target lacks are appended. The writes sync like any other.
+    /// Idempotent. Reports likely duplicates for the app to merge or keep. A move is this followed by
+    /// `deleteLocalSpace(_:)`. Local.
+    public func importLocal(_ from: Data, into: Data) async throws -> ImportedLocal {
+        var req = Teisync_Client_V1_ImportLocalRequest()
+        req.from = from
+        req.into = into
+        return try await call(.importLocal, req)
     }
 
     /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
