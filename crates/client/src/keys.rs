@@ -1174,7 +1174,12 @@ impl StoreKeyring {
 
     /// Spaces this account is a member of where this device's certificate hasn't come back yet: send
     /// [`StoreKeyring::device_event`] to each, so members can check what it seals. A space it is in only through the
-    /// parent counts too.
+    /// parent counts too. Not while this device can't tell yet whether it is there, as posting it on every pass
+    /// adds an entry each time that every device has to read through, and the device may never catch up (#423):
+    /// - a space reading its key log again after a restore (it seals nothing there meanwhile); its certificate goes
+    ///   once the read settles ([`Self::recert_spaces`]);
+    /// - a space where events this device posted are still on their way to it ([`Self::holding`]), its certificate
+    ///   among them, maybe.
     pub fn unannounced(&self) -> Vec<SpaceId> {
         let me = self.account.identity_public();
         self.read(|s| {
@@ -1184,7 +1189,11 @@ impl StoreKeyring {
                     // In it through the parent too: the space's members from outside the parent, and those it gets
                     // later (a buyer), know this device only from a certificate in the space itself.
                     let here = log.member(&me).is_some() || self.parent_log(s, log).is_some();
+                    let cursor = s.cursors.get(*space).copied().unwrap_or(Seq::ZERO);
+                    let holding = s.holds.get(*space).is_some_and(|&upto| cursor < upto);
                     here && !s.devices.contains_key(&(**space, self.device_id))
+                        && !s.resync.contains_key(*space)
+                        && !holding
                 })
                 .map(|(space, _)| *space)
                 .collect()
@@ -3918,6 +3927,35 @@ mod tests {
         catch_up(&carol, &mut sc, space, &log);
         assert!(carol.log(space).unwrap().deleted());
         assert!(carol.current(space).is_none(), "nothing is sealed in a deleted space");
+    }
+
+    /// A device posts its certificate once and waits for it: not again while what it posted is on its way, nor while
+    /// a restore has it read the key log again (each post is an entry every device reads through, #423).
+    #[test]
+    fn a_device_posts_its_certificate_again_only_once_it_can_tell_it_is_missing() {
+        let (mut sa, mut sb) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log = alice.create_events(space, 1).unwrap();
+        let at = feed(&alice, &mut sa, space, &log, 0);
+        let add = alice.add_events(space, &bob.card().unwrap(), 2).unwrap();
+        feed(&alice, &mut sa, space, &add, at);
+        log.extend(add);
+        let seq = feed(&bob, &mut sb, space, &log, 0);
+        assert_eq!(bob.unannounced(), vec![space]);
+
+        // Posted; another event came first, so it arrives through the sync connection.
+        bob.hold(&mut sb, space, Seq(seq + 2)).unwrap();
+        assert_eq!(bob.unannounced(), Vec::<SpaceId>::new());
+        // The log went past it without it (refused, say): it is missing.
+        let other = alice.device_event(1).unwrap();
+        feed(&bob, &mut sb, space, &[other.clone(), other], seq);
+        assert_eq!(bob.unannounced(), vec![space]);
+
+        // A restore: the space reads its key log again, and the certificate goes once that settles.
+        assert_eq!(bob.restore(&mut sb).unwrap(), vec![space]);
+        assert_eq!(bob.unannounced(), Vec::<SpaceId>::new());
     }
 
     #[test]
