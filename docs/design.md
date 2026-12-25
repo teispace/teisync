@@ -1590,8 +1590,10 @@ without encryption, still signed.
   the key log: the epoch's committer stores it on the server (`PUT /v1/spaces/{space}/mls/tree/{epoch}`; the server
   checks only that the poster started that MLS epoch, and keeps the newest 16), and a joiner fetches the tree of its
   welcome's epoch (`GET`); a device whose tree is gone joins by an external commit from the newest group info.
-  *Compatibility:* additive (a key event kind, two HTTP routes, a server table); without the `mls` feature nothing
-  changes.
+  The automatic switch (an admin's device moving a space above 200 members to MLS) is off unless the app turns it
+  on: `Config::group_keys` in Rust, `OpenRequest.auto_mls` (field 12) on the C ABI, `autoMls` in Swift and Kotlin.
+  *Compatibility:* additive (a key event kind, two HTTP routes, a server table, an `OpenRequest` field); without the
+  `mls` feature nothing changes.
 
 ### 7.4 Recovery
 

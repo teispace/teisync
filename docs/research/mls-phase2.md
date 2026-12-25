@@ -254,7 +254,7 @@ benchmark; §8.7 says what is still open.)
   MB, far over 64 KiB. It needs its own delivery (a blob, or rebuilt from the log), decided with the library.
 - Device-side processing of `KeyPayload::Mls` (devices skip it today), the anchor wrap on adds, the time of the last
   phase-1 epoch for the scheduled rotation, and the wiring of `GroupKeysPolicy` into the background key task.
-- The app setting through the C ABI and the Swift and Kotlin wrappers (a client.v1 `OpenRequest` field).
+- The app setting through the C ABI and the Swift and Kotlin wrappers: done (§8.5, `OpenRequest.auto_mls`).
 - Simulation with MLS and phase-1 spaces side by side, and the commit benchmark (§5).
 
 ## 8. mls-rs integration (#186)
@@ -333,6 +333,11 @@ root node is blank (or carries more than half a block of unmerged leaves). That 
 any commit encrypts to its own block's leaves and about one node per level. At the 200-member switch (about 500
 leaves) that is about 8 commits; at 12,500 leaves about 200, spread over the devices that come online.
 
+Who turns it on: Rust apps set the policy with `Config::group_keys`; apps on the C ABI set the switch with
+`OpenRequest.auto_mls` (field 12, `optional bool`), which Swift and Kotlin take as `autoMls` at open. Absent leaves
+the engine's default (off); `true` turns the switch on at the default threshold (200 members); `false` keeps every
+space in phase 1. The threshold and the rotation interval stay at their defaults there.
+
 ### 8.6 Measurements
 
 `cargo bench -p teisync-bench --bench mls` (Apple M5 Pro, release, 12,500 leaves of 5,000 accounts; other builds
@@ -373,6 +378,4 @@ the roughly 4x of a mid-range phone.
 - The committer's own pending commit lives in memory: a restart between posting and the key log's echo leaves the
   device to join again by an external commit.
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
-- The app's opt-out through the C ABI and the Swift and Kotlin wrappers (a client.v1 `OpenRequest` field, which needs
-  the owner's sign-off); Rust apps set it with `Config::group_keys`.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.

@@ -530,7 +530,9 @@ private fun engineCancelled(): CancellationException = CancellationException("te
  * applied before any other statement; keep it in the Android Keystore too. The codec comes from the SQLite the engine
  * links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); the engine built from this package links plain
  * SQLite for now. Without a codec, opening throws `ERROR_CODE_UNSUPPORTED` rather than write in the clear; a wrong key
- * throws `ERROR_CODE_INVALID`. Ignored when `path` is null.
+ * throws `ERROR_CODE_INVALID`. Ignored when `path` is null. `autoMls` lets an admin's device switch a private space it
+ * administers to MLS group keys on its own once the space has more than 200 members; `false` keeps every space on its
+ * phase-1 keys, null leaves the engine's default (off: no space moves to MLS on its own).
  * Close it with [close]: calls and streams in flight then end with a [CancellationException].
  *
  * Cancelling the coroutine of a call cancels the call in the engine. Each collection of a Flow opens its own
@@ -549,6 +551,7 @@ public class TeisyncClient(
     accountRoot: ByteString? = null,
     windowTtlMs: Long? = null,
     storeKey: ByteString? = null,
+    autoMls: Boolean? = null,
 ) : AutoCloseable {
     /** Readers are native calls on the handle; [close] takes the write side so it never frees it under them. */
     private val lock = ReentrantReadWriteLock()
@@ -582,6 +585,7 @@ public class TeisyncClient(
             this.accountRoot = accountRoot ?: ByteString.EMPTY
             if (windowTtlMs != null) this.windowTtlMs = windowTtlMs
             this.storeKey = storeKey ?: ByteString.EMPTY
+            if (autoMls != null) this.autoMls = autoMls
         }
         val out = LongArray(1)
         val reply = NativeBridge.open(request.toByteArray(), out)

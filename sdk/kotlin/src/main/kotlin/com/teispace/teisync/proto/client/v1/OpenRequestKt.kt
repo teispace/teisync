@@ -354,6 +354,48 @@ public object OpenRequestKt {
     public fun clearStoreKey() {
       _builder.clearStoreKey()
     }
+
+    /**
+     * ```
+     * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+     * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+     * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+     * ```
+     *
+     * `optional bool auto_mls = 12;`
+     */
+    public var autoMls: kotlin.Boolean
+      @kotlin.jvm.JvmName("getAutoMls")
+        get() = _builder.autoMls
+      @kotlin.jvm.JvmName("setAutoMls")
+        set(value) {
+        _builder.autoMls = value
+      }
+    /**
+     * ```
+     * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+     * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+     * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+     * ```
+     *
+     * `optional bool auto_mls = 12;`
+     */
+    public fun clearAutoMls() {
+      _builder.clearAutoMls()
+    }
+    /**
+     * ```
+     * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+     * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+     * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+     * ```
+     *
+     * `optional bool auto_mls = 12;`
+     * @return Whether the autoMls field is set.
+     */
+    public fun hasAutoMls(): kotlin.Boolean {
+      return _builder.hasAutoMls()
+    }
   }
 }
 public inline fun com.teispace.teisync.proto.client.v1.OpenRequest.copy(block: `com.teispace.teisync.proto.client.v1`.OpenRequestKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.OpenRequest =

@@ -215,4 +215,27 @@ public interface OpenRequestOrBuilder extends
    * @return The storeKey.
    */
   com.google.protobuf.ByteString getStoreKey();
+
+  /**
+   * <pre>
+   * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+   * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+   * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+   * </pre>
+   *
+   * <code>optional bool auto_mls = 12;</code>
+   * @return Whether the autoMls field is set.
+   */
+  boolean hasAutoMls();
+  /**
+   * <pre>
+   * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+   * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+   * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+   * </pre>
+   *
+   * <code>optional bool auto_mls = 12;</code>
+   * @return The autoMls.
+   */
+  boolean getAutoMls();
 }

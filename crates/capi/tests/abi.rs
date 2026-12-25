@@ -767,6 +767,19 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
 }
 
 #[test]
+fn auto_mls_is_an_open_option() {
+    // Absent, on or off, with an account (whose keyring takes the policy) or without: every open succeeds.
+    for auto_mls in [None, Some(true), Some(false)] {
+        for account_root in [vec![], vec![9; 32]] {
+            let req = pb::OpenRequest { schema: SCHEMA.into(), account_root, auto_mls, ..Default::default() };
+            let (e, _) = Engine::open(&req).unwrap();
+            let spaces = e.call::<pb::SpacesReply>(Method::Spaces, &pb::SpacesRequest {}).unwrap();
+            assert_eq!(spaces.spaces.len(), 0);
+        }
+    }
+}
+
+#[test]
 fn a_store_key_needs_a_codec_and_32_bytes() {
     let path = std::env::temp_dir().join(format!("teisync-capi-key-{}.db", uuid::Uuid::new_v4()));
     let open = |key: Vec<u8>| {
