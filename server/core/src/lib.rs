@@ -986,18 +986,11 @@ impl<S: SyncStore> Server<S> {
     /// took it before the restore, or may have (it went up and no answer came back). A strict ref of such a change
     /// isn't refused for its target missing now (#445): the target's own change may come back after it, or not at
     /// all. The server can't always tell it was restored (a backup from before any device sequence, its epoch row
-    /// deleted), so the device's word decides; a strict ref is no access rule (a member may delete its target).
-    fn taken_before(units: &[Unit<'_>], ranges: &[std::ops::Range<usize>], len: usize) -> Vec<bool> {
-        if units.iter().all(|u| u.again == 0) {
-            return Vec::new();
-        }
-        let mut out = vec![false; len];
-        for (u, r) in units.iter().zip(ranges) {
-            for i in r.clone().take(u.again) {
-                out[i] = true;
-            }
-        }
-        out
+    /// deleted), so the device's word decides: a writer can skip the check by claiming a re-push. A strict ref
+    /// keeps honest devices consistent and is no access rule (a member may also delete its target).
+    /// By change id, so it follows each change through whatever the pass does to the list.
+    fn taken_before(units: &[Unit<'_>]) -> HashSet<ChangeId> {
+        units.iter().flat_map(|u| u.changes.iter().take(u.again).map(Envelope::change_id)).collect()
     }
 
     async fn push_within(
@@ -1143,6 +1136,7 @@ impl<S: SyncStore> Server<S> {
         let info = w.space().clone();
 
         // Every push's changes in one list, each push a range of it.
+        let taken_before = Self::taken_before(&units);
         let mut ranges = Vec::with_capacity(units.len());
         let mut changes = Vec::new();
         for u in &mut units {
@@ -1150,7 +1144,6 @@ impl<S: SyncStore> Server<S> {
             changes.append(&mut u.changes);
             ranges.push(start..changes.len());
         }
-        let taken_before = Self::taken_before(&units, &ranges, changes.len());
         let ids: Vec<ChangeId> = changes.iter().map(Envelope::change_id).collect();
         let known: HashMap<ChangeId, KnownOutcome> =
             w.known_changes(&ids).await?.into_iter().map(|k| (k.change_id, k.outcome)).collect();
@@ -1967,7 +1960,7 @@ impl<S: SyncStore> Server<S> {
         let trash = TrashGate::load(w, schema, accepted()).await?;
         let refs = StrictRefs::load(w, schema, accepted()).await?;
         let generations = Generations::load(w, schema, accepted()).await?;
-        Ok(Gates { records, trash, refs, generations, taken_before: Vec::new() })
+        Ok(Gates { records, trash, refs, generations, taken_before: HashSet::new() })
     }
 
     /// The commit for the verdicts: accepted changes, as `stored`, and remembered refusals. An accepted change over the size limit
@@ -2037,7 +2030,7 @@ impl<S: SyncStore> Server<S> {
                     *v = Verdict::Refuse(ErrorKind::NotFound, why);
                 } else if let (Some(refs), Envelope::Plain(cs)) = (&gates.refs, e)
                     && let Err(why) =
-                        refs.check(cs, gates.taken_before.get(i).copied().unwrap_or(false)).map(|a| admitted = Some(a))
+                        refs.check(cs, gates.taken_before.contains(&cs.change_id)).map(|a| admitted = Some(a))
                 {
                     *v = Verdict::Refuse(ErrorKind::Invalid, why);
                 } else if let (Some(g), Some(schema), Envelope::Plain(cs)) =
@@ -2435,8 +2428,8 @@ struct Gates<'s> {
     trash: Option<TrashGate>,
     /// The records strict refs point at (design §4.2), when the changes write any.
     refs: Option<StrictRefs<'s>>,
-    /// Per change: pushed again after a server restore ([`Server::taken_before`]).
-    taken_before: Vec<bool>,
+    /// The changes pushed again after a server restore ([`Server::taken_before`]).
+    taken_before: HashSet<ChangeId>,
     /// The generations of the resettable fields the changes reset (design §4.2), when they reset any.
     generations: Option<Generations>,
 }

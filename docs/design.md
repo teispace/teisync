@@ -161,10 +161,11 @@ record of its target collection: `invalid`, with a message starting `missing_ref
 same push, or by the change itself, counts; one in Trash doesn't; null always goes through. Deleting a record strict
 refs point at is allowed, and those references dangle as any `ref` may: when a delete and a new reference race, the
 server's order decides which is refused. A change a device pushes again after a server restore (§6.5) isn't checked:
-the server took it once, before the restore, and its target's change may come back after it (#445). The server can't
-read private spaces, so there a strict ref is a `ref` (and a strict ref can't be `server_encrypt`ed: the server checks
-it in clear). Moving records to another space (leaving with one's records) leaves out strict refs to records that
-stay behind. No kind, op or encoding is added; existing kinds are unchanged.
+the server took it once, before the restore, and its target's change may come back after it. The device says which
+changes those are, so a writer can skip the check by claiming a re-push: a strict ref is no access rule (#445). The
+server can't read private spaces, so there a strict ref is a `ref` (and a strict ref can't be `server_encrypt`ed: the
+server checks it in clear). Moving records to another space (leaving with one's records) leaves out strict refs to
+records that stay behind. No kind, op or encoding is added; existing kinds are unchanged.
 
 **Resettable `max` and `min`** (`resettable = true` on a `max` or `min` field, #158) add an op and a field state.
 Every write is a `Reset` op carrying a generation and a value, and once one has written the field its state is
@@ -957,12 +958,14 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     notes the epoch from every `Welcome`. When it changes, the device:
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
       it reads. A push says how many of its changes, from the first, go again (`Push.again`): those queued, and
-      those of its outbox it pushed before the restore with no answer back (the old server may have taken them).
+      those of its outbox it pushed before the restore with no answer back (the old server may have taken them; one
+      answered as refused for now wasn't taken, and an outbox change from before this was noted counts as pushed).
       The server doesn't refuse those for a strict ref at no live record (`missing_ref`, §4.2): it took them once,
       and devices push again each on its own, so a reference may come back before its target, or the target not at
       all. Every other check holds, and a new write is still checked. The device's count decides, since a server
-      can't always tell it was restored (a backup from before any device sequence, with its epoch row deleted); a
-      strict ref is no access rule, as a member may delete its target (#445). They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
+      can't always tell it was restored (a backup from before any device sequence, with its epoch row deleted). So a
+      writer can skip the check by claiming a re-push: a strict ref keeps honest devices consistent and is no access
+      rule, as a member may also delete its target (#445). They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
       is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
       private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and

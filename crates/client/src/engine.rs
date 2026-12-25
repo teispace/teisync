@@ -634,6 +634,13 @@ impl SyncEngine {
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         self.in_flight.remove(&space);
+        // Answered as not taken (for now): they didn't go into the server's log on this push (#445).
+        let not_taken: Vec<ChangeId> = results
+            .iter()
+            .filter(|(_, o)| matches!(o, PushOutcome::Rejected { retryable: true, .. }))
+            .map(|(c, _)| *c)
+            .collect();
+        store.not_taken(&not_taken)?;
         let mut retry_later = false;
         // Whether the server answered any of the batch for good (took it, or refused it for good): then a change
         // refused for now (the server takes so many per push) goes up again at once, in the next push, without a

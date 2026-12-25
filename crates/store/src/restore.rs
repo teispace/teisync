@@ -127,8 +127,18 @@ impl Store {
         )?)
     }
 
-    /// The engine pushed `changes`: once a server restore is noticed, those still in the outbox go again as changes
-    /// the old server may have taken ([`Store::pushed_again`]).
+    /// The server answered `changes` as not taken (refused for now, or not reached in its push): the old server didn't
+    /// take them on this push, so they don't count as going again after a restore unless they went before one.
+    pub fn not_taken(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
+        let mut st = self.conn.prepare_cached("UPDATE _ts_outbox SET sent = NULL WHERE change_id = ?1 AND sent = 1")?;
+        for c in changes {
+            st.execute([c.as_bytes()])?;
+        }
+        Ok(())
+    }
+
+    /// The engine pushed `changes`: once a server restore is noticed, those still in the outbox with no answer back
+    /// go again as changes the old server may have taken ([`Store::pushed_again`]).
     pub fn pushed(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
         let mut st =
             self.conn.prepare_cached("UPDATE _ts_outbox SET sent = 1 WHERE change_id = ?1 AND sent IS NULL")?;

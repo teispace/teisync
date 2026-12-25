@@ -237,3 +237,91 @@ async fn a_strict_ref_pushed_again_after_a_restore_is_taken_again() {
     remove_db(&before);
     remove_db(&after);
 }
+
+/// Pushes that wait for the space together share a commit (design §4.5): each push's own count of changes going
+/// again exempts those changes only, whatever else its group holds or refuses (#445).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn pushes_grouped_together_each_exempt_only_their_own_changes() {
+    use teisync_foundation::{ChangeId, DeviceSeq, Hlc, Seq};
+    let path = std::env::temp_dir().join(format!("teisync-strict-refs-{}.db", uuid::Uuid::new_v4()));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let server = Arc::new(open_server(&path, &schema).await);
+    let tenant = TenantId::new_random();
+    let accounts: Vec<AccountId> = (0..16).map(|_| AccountId::new_random()).collect();
+    let space = SpaceId::new_v7(1);
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "events".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: accounts[1..]
+            .iter()
+            .map(|&account| Member { account, role: ROLE_WRITER, state: MemberState::Active })
+            .collect(),
+    };
+    server.store().create_space(tenant, ns).await.unwrap();
+    // Account 0 isn't a member: its pushes are refused whole, before any strict ref is looked at.
+    let mut sessions = Vec::new();
+    for &account in &accounts {
+        let hello = Outgoing::Hello {
+            device: teisync_foundation::DeviceId::new_random(),
+            schema: 1,
+            cursors: vec![],
+            account: None,
+        };
+        sessions.push(server.hello(tenant, account, &hello).await.unwrap().0);
+    }
+    let nowhere = RecordId::new_v7(9);
+    let rsvp = move |device, seq| {
+        Envelope::Plain(teisync_merge::ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: space,
+            device_id: device,
+            device_seq: DeviceSeq(seq),
+            base_seq: Seq::ZERO,
+            hlc: Hlc::new(SystemClock.now_ms(), 0),
+            schema: 1,
+            mutation: None,
+            ops: vec![Op::Create {
+                coll: RSVP,
+                rec: RecordId::new_v7(seq),
+                fields: vec![(FieldTag(1), Value::Uuid(*nowhere.as_bytes()))],
+            }],
+        })
+    };
+    // Every device pushes three rsvps at a missing event, four times at once with the others: the first one or
+    // two go again (odd devices), or none (even devices).
+    let mut tasks = Vec::new();
+    for (i, session) in sessions.iter().cloned().enumerate() {
+        let server = server.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut out = Vec::new();
+            for p in 0..4u64 {
+                let changes: Vec<Envelope> = (1..=3).map(|k| rsvp(session.device, p * 3 + k)).collect();
+                let again = if i % 2 == 1 { 1 + (p as usize % 2) } else { 0 };
+                let pushed = server.push_again(&session, space, changes, again).await.unwrap();
+                out.push((i, again, pushed));
+            }
+            out
+        }));
+    }
+    let mut grouped = 0;
+    for t in tasks {
+        for (i, again, pushed) in t.await.unwrap() {
+            grouped += usize::from(pushed.group > 1);
+            for (k, o) in outcomes(&pushed).iter().enumerate() {
+                match o {
+                    PushOutcome::Rejected { kind: ErrorKind::Forbidden, .. } if i == 0 => {}
+                    PushOutcome::Accepted(_) if i > 0 && k < again => {}
+                    o if i > 0 && k >= again && missing_ref(o) => {}
+                    o => panic!("device {i}, change {k} (again {again}): {o:?}"),
+                }
+            }
+        }
+    }
+    assert!(grouped > 0, "some pushes shared a commit");
+    remove_db(&path);
+}

@@ -901,6 +901,44 @@ fn a_push_after_a_restore_says_which_changes_go_again() {
     assert_eq!(push(&acts), Some((3, 2)), "{acts:?}");
 }
 
+/// A change the server answered as not taken (refused for now) didn't go into its log on that push: after a restore
+/// it goes up as a new write, not as one going again (#445).
+#[test]
+fn a_change_refused_for_now_does_not_go_again_after_a_restore() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock))).unwrap();
+    let mut engine = SyncEngine::new(9);
+    let space = SpaceId::new_v7(1);
+    let welcome = |epoch: u8| Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(space)],
+        feed: None,
+        backend_epoch: [epoch; 16],
+    };
+    let push = |acts: &[Action]| {
+        acts.iter().find_map(|a| match a {
+            Action::Send(Outgoing::Push { changes, again, .. }) => Some((changes.len(), *again)),
+            _ => None,
+        })
+    };
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    engine.handle(&mut store, 1_000, Event::Received(welcome(1))).unwrap();
+    let ((), c) = store.write(space, |w| w.create("note", [("body", "later".into())]).map(|_| ())).unwrap();
+    assert_eq!(push(&engine.handle(&mut store, 1_001, Event::LocalWrite(space)).unwrap()), Some((1, 0)));
+    let later = PushOutcome::Rejected { kind: ErrorKind::Quota, message: "slow down".into(), retryable: true };
+    let results = vec![(c.unwrap(), later)];
+    engine.handle(&mut store, 1_002, Event::Received(Incoming::PushResult { space, results })).unwrap();
+
+    engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
+    engine.handle(&mut store, 60_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 60_001, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 60_002, Event::Received(welcome(2))).unwrap();
+    assert_eq!(push(&acts), Some((1, 0)), "{acts:?}");
+}
+
 /// Local-only data (#169) never appears in a push: not a `sync = false` collection, not a local space.
 #[test]
 fn local_data_never_goes_up() {
