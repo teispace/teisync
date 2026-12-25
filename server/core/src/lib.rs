@@ -858,10 +858,18 @@ impl<S: SyncStore> Server<S> {
             };
             let cut = restricted(key);
             let (fp, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
-                // Sent as it is stored.
-                (teisync_foundation::fingerprint(&row.body), None)
+                match crate::materialise::reread_record(&row.body).ok_or(CoreError::Corrupt(row.seq))? {
+                    // A state an earlier build stored as unknown, read again: devices hold (and fingerprint) the
+                    // record as this build reads it.
+                    (rec, true) => {
+                        let body = postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?;
+                        (teisync_foundation::fingerprint(&body), rec)
+                    }
+                    // Sent as it is stored.
+                    (rec, false) => (teisync_foundation::fingerprint(&row.body), rec),
+                }
             } else {
-                let mut rec = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                let mut rec = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
                 self.open_records(session.tenant, space, std::slice::from_mut(&mut rec)).await?;
                 let seen = match cut {
                     Some(c) => reader.and_then(|r| c.view(r, rec)),
@@ -869,16 +877,13 @@ impl<S: SyncStore> Server<S> {
                 };
                 let Some(seen) = seen else { continue };
                 let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
-                (teisync_foundation::fingerprint(&body), Some(seen))
+                (teisync_foundation::fingerprint(&body), seen)
             };
             ids.push((key.coll, key.rec));
             listed.push(fp);
             // The device holds this exact version already: the window only names it.
             if !have.holds(fp) {
-                records.push(match rec {
-                    Some(r) => r,
-                    None => postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?,
-                });
+                records.push(rec);
             }
         }
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
@@ -2553,7 +2558,8 @@ fn decode_body(mode: SpaceMode, body: &[u8]) -> Option<Envelope> {
         }
         Some(Envelope::Sealed(s))
     } else {
-        postcard::from_bytes(body).ok().map(Envelope::Plain)
+        // Ops an earlier build stored as unknown and this one knows read as what they are (design §4.3).
+        crate::materialise::stored_change(body).map(Envelope::Plain)
     }
 }
 

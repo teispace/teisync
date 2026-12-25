@@ -2164,6 +2164,13 @@ account either: they are the record that a key is gone. A restored backup may sa
 service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
 the one that was restored.
 
+Change bodies and records are stored as postcard of the engine types, so an op or field state that a newer server
+build stored as what it is doesn't decode on an older build: that node reports the row as corrupt. §4.3's "a
+change already in the log with one … is sent on as it is" therefore holds between devices and one server build,
+not across a deployment's nodes: every node of a deployment runs a build that knows an op before devices write it
+([operations](operations.md#upgrades-and-migrations)). A build reads what an earlier build stored as unknown
+(`Op::Unknown`, `FieldState::Unknown`) as the op or state it now knows, as it loads changes and records.
+
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
 
@@ -2523,6 +2530,9 @@ export class TeisyncEvents {
   | `_ts_history` | per-record diffs of each change, for `history_days` collections |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
+  | `_ts_unknown` | ops the confirmed state couldn't take (§4.3): an op of a newer kind, or a write a field state of a newer kind held off, with its change, seq and stamp, how many equal ops come before it in the change (the same in every copy of it the device meets), and its record when this build can tell it, in the order they came. When the store opens with a build that reads something else (`_ts_meta`: the `OpMsg` and `FieldStateMsg` members, a digest of the `.proto` files and the protocol crate's version), those it can now apply apply at their seq, as when they came (history, an evicted record's bookkeeping, `first_wins` losses in `_ts_lost_claim`), and the visible state is rebuilt, so it ends as a device that knew them from the start; the rest stay, and so does a row the build can't read (after a downgrade). A space is replayed whole or not at all: one whose visible state can't be rebuilt, or that hits an error other than a row that doesn't read, is read again at the next open. A read-again op that writes a record no longer here (let go of by rules or a bucket) is dropped unless it makes the record; the history entry of its change gains the fields it wrote that no later change wrote. The first open by a build with these tables notes the records an earlier build kept with unknown states. A page of records from a readable or server space that names the seq it is as of (a snapshot page, a rule bucket's page, a fetch of records let go of for their age) drops those of the records it replaced, up to that seq (the server folded them in); a window names none, so it drops nothing |
+  | `_ts_unknown_state` | records whose confirmed state holds a field state of a newer kind: read again, on that same open, before the ops |
+  | `_ts_unknown_snap` | records such a page replaced while ops of a newer kind (whose record shows only once read) up to its seq waited: such an op isn't applied to them again |
 
 - **Reads:**
   - A typed query plan from the schema: filters, order, limit, joins on `ref`.
