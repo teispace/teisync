@@ -27,7 +27,13 @@ target_for() {
 # The mobile C flags (sdk/mobile-cflags.sh, shared with the Android build): zstd with only what a device uses. cc
 # reads TARGET_CFLAGS for the targets the host isn't (all three on an Intel Mac, the two iOS ones on Apple silicon).
 . "$repo/sdk/mobile-cflags.sh"
-export TARGET_CFLAGS="${TARGET_CFLAGS:-} $TEISYNC_MOBILE_CFLAGS"
+export TARGET_CFLAGS="${TARGET_CFLAGS:-} $TEISYNC_MOBILE_CFLAGS$TEISYNC_REMAP_CFLAGS"
+# The same paths in the Rust code (with --target, RUSTFLAGS reach the libraries, not build scripts).
+export RUSTFLAGS="${RUSTFLAGS:-}$TEISYNC_REMAP_RUSTFLAGS"
+# For the host's own target (macOS on a Mac of the same architecture) cc reads HOST_CFLAGS, not TARGET_CFLAGS, and
+# CFLAGS_<target> before either: that slice gets the path remapping through its own variable.
+host_cflags="CFLAGS_$(rustc -vV | sed -n 's/^host: //p' | tr '-' '_')"
+export "$host_cflags=${!host_cflags:-${HOST_CFLAGS:-${CFLAGS:-}}}$TEISYNC_REMAP_CFLAGS"
 
 installed="$(rustup target list --installed)"
 args=()

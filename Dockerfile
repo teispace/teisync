@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7.1@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 # The teisync server on distroless, as an unprivileged user.
 #
 #   docker build -t teisync-server .
@@ -10,6 +10,7 @@
 # The base images are build arguments so that a release can pin them by digest (RUST_IMAGE=rust:1-bookworm@sha256:…):
 # the release workflow resolves both once and records them in the release notes, which is what rebuilding a release
 # bit for bit needs (docs/supply-chain.md, "Reproducible builds").
+# The frontend on the first line (BuildKit's Dockerfile parser, which runs inside the build) is pinned by digest too.
 ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian12:nonroot
 

@@ -69,7 +69,9 @@ export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C llvm-
 # The mobile C flags (sdk/mobile-cflags.sh) go with them.
 . "$repo/sdk/mobile-cflags.sh"
 export TARGET_CFLAGS="${TARGET_CFLAGS:-} -fno-unwind-tables -fno-asynchronous-unwind-tables -mllvm \
--enable-machine-outliner=never $TEISYNC_MOBILE_CFLAGS"
+-enable-machine-outliner=never $TEISYNC_MOBILE_CFLAGS$TEISYNC_REMAP_CFLAGS"
+# Paths in the library: the repository, the Cargo home and the target directory (sdk/mobile-cflags.sh).
+export RUSTFLAGS="$RUSTFLAGS$TEISYNC_REMAP_RUSTFLAGS"
 command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
 
 rm -rf "$out"
