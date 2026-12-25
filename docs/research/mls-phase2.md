@@ -293,7 +293,8 @@ would switch (more members than the threshold). Every device keeps the packages 
 yet (stored apart by account and device, removed once the device is in), so whoever commits next adds them; a
 package counts only for a device its own account certified in the space when it arrives. The server stores them as
 key-event kind 11 for everyone, from their own account only (never relayed), and at most 4 per active device of the
-account over the space's life (every member downloads each one). A device whose package no commit took within 16
+account within 30 days (every member downloads each one): a burst is refused, a device that posts again now and then
+never is. A device whose package no commit took within 16
 epochs joins by an external commit instead.
 
 ### 8.3 The ratchet tree's channel

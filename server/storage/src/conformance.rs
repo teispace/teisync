@@ -2274,10 +2274,11 @@ pub async fn mls_key_events_store_and_deliver<S: SyncStore>(store: &S) {
     }
     let package = store.key_event_last(t, s, MlsKeyPackage, None).await.unwrap().unwrap();
     assert_eq!((package.kind, package.epoch), (MlsKeyPackage, 3));
-    // Counted per sender and kind (the server caps key packages per account with it).
-    assert_eq!(store.key_event_count(t, s, MlsKeyPackage, bob).await.unwrap(), 1);
-    assert_eq!(store.key_event_count(t, s, MlsKeyPackage, alice).await.unwrap(), 0);
-    assert_eq!(store.key_event_count(t, s, MlsCommit, alice).await.unwrap(), 2);
+    // Counted per sender and kind, from a time on (the server caps key packages per account in a window with it).
+    assert_eq!(store.key_event_count(t, s, MlsKeyPackage, bob, NOW_MS).await.unwrap(), 1);
+    assert_eq!(store.key_event_count(t, s, MlsKeyPackage, bob, NOW_MS + 1).await.unwrap(), 0, "older ones aren't");
+    assert_eq!(store.key_event_count(t, s, MlsKeyPackage, alice, 0).await.unwrap(), 0);
+    assert_eq!(store.key_event_count(t, s, MlsCommit, alice, 0).await.unwrap(), 2);
 }
 
 /// MLS ratchet trees (#186): stored per space epoch, replaced, the newest `MLS_TREES_KEPT` epochs kept, other spaces

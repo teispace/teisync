@@ -962,14 +962,15 @@ pub trait SyncStore: Send + Sync + 'static {
         epoch: Option<u32>,
     ) -> impl Future<Output = Result<Option<StoredKeyEvent>, StoreError>> + Send;
 
-    /// How many key events of `kind` `sender` posted in the space (the server caps MLS key packages per account
-    /// with it, #186).
+    /// How many key events of `kind` `sender` posted in the space at `since_ms` (Unix ms) or later (the server caps
+    /// the MLS key packages an account posts in a window with it, #186).
     fn key_event_count(
         &self,
         tenant: TenantId,
         space: SpaceId,
         kind: KeyEventKind,
         sender: AccountId,
+        since_ms: i64,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// The last key seq of a space (0: none yet).

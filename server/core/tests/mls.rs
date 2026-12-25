@@ -278,7 +278,19 @@ async fn server() -> (Server<SqliteStore>, TenantId, std::path::PathBuf) {
     let path = std::env::temp_dir().join(format!("teisync-mls-{}.db", uuid::Uuid::new_v4()));
     let store = SqliteStore::open(&path).await.unwrap();
     store.migrate().await.unwrap();
-    (Server::new(Arc::new(store), None, Arc::new(SystemClock)), TenantId::new_random(), path)
+    (Server::new(Arc::new(store), None, Arc::new(Wall)), TenantId::new_random(), path)
+}
+
+/// How far the tests' wall clock runs ahead of the system's (key packages are capped in a time window).
+static AHEAD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The system's clock, plus [`AHEAD_MS`]. It only moves forward, so tests that share it don't mind.
+struct Wall;
+
+impl teisync_foundation::Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        SystemClock.now_ms() + AHEAD_MS.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Alice's private space with Bob in it, at phase-1 epoch 1.
@@ -346,9 +358,20 @@ async fn members_post_key_packages() {
     switch(&mut s, &alice, 2).await;
     let posted = s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
     assert_eq!(payloads_for(&posted, alice.account), 1);
-    // At most `KEY_PACKAGES_PER_DEVICE` per active device of the account (Bob has one, and posted two): every member
-    // downloads each.
+    // At most `KEY_PACKAGES_PER_DEVICE` per active device of the account (Bob has one, and posted two) in the window:
+    // a burst past it is refused, but a device that posts again later (its package expired, or no commit took it) can,
+    // window after window, for as long as the space lives.
     for _ in 2..teisync_server_core::KEY_PACKAGES_PER_DEVICE {
+        s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
+    }
+    assert_eq!(refused(s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await), ErrorKind::Quota);
+    let window = u64::try_from(teisync_server_core::KEY_PACKAGE_WINDOW_MS).unwrap();
+    for _ in 0..5 {
+        AHEAD_MS.fetch_add(window + 1, std::sync::atomic::Ordering::Relaxed);
+        s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
+    }
+    // Within one window the cap holds again.
+    for _ in 1..teisync_server_core::KEY_PACKAGES_PER_DEVICE {
         s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
     }
     assert_eq!(refused(s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await), ErrorKind::Quota);

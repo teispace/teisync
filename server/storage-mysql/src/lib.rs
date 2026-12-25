@@ -3270,12 +3270,14 @@ impl SyncStore for MyStore {
         s: SpaceId,
         kind: KeyEventKind,
         sender: AccountId,
+        since_ms: i64,
     ) -> Result<u64, StoreError> {
         let mut c = self.conn().await?;
         let n: Option<i64> = c
             .exec_first(
-                "SELECT count(*) FROM key_events WHERE tenant_id = ? AND space_id = ? AND kind = ? AND sender = ?",
-                vec![b(t.as_bytes()), b(s.as_bytes()), int(kind.code()), b(sender.as_bytes())],
+                "SELECT count(*) FROM key_events
+                 WHERE tenant_id = ? AND space_id = ? AND kind = ? AND sender = ? AND created_ms >= ?",
+                vec![b(t.as_bytes()), b(s.as_bytes()), int(kind.code()), b(sender.as_bytes()), int(since_ms)],
             )
             .await
             .my()?;

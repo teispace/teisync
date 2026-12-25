@@ -47,9 +47,12 @@ use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::mls::{MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MAX_MLS_TREE_BYTES, MlsKind};
 
-/// How many MLS key packages an account may post in a space per active device it has (#186): every member
-/// downloads each one.
+/// How many MLS key packages an account may post in a space per active device it has within
+/// [`KEY_PACKAGE_WINDOW_MS`] (#186): every member downloads each one.
 pub const KEY_PACKAGES_PER_DEVICE: u64 = 4;
+
+/// The window [`KEY_PACKAGES_PER_DEVICE`] counts in: 30 days.
+pub const KEY_PACKAGE_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_schema::DEFAULT_WRITE_ROLES;
@@ -1088,12 +1091,16 @@ impl<S: SyncStore> Server<S> {
                         if !packages.insert(identity.0) {
                             return Err(invalid("one MLS key package per account in a post"));
                         }
-                        // Each goes to every member: an account posts at most a few per device it has, over the
-                        // space's life (a device posts one, and another only when it lost its leaf).
+                        // Each goes to every member: an account posts at most a few per device it has in a window (a
+                        // device posts one, and another when it expired, wasn't taken, or the device lost its leaf),
+                        // so a flood is refused and a device that posts again now and then never is.
                         let devices = self.store.account_devices(tenant, account).await?;
                         let active = devices.iter().filter(|d| d.revoked_ms.is_none()).count().max(1) as u64;
-                        let posted =
-                            self.store.key_event_count(tenant, space, KeyEventKind::MlsKeyPackage, account).await?;
+                        let since = now.saturating_sub(KEY_PACKAGE_WINDOW_MS);
+                        let posted = self
+                            .store
+                            .key_event_count(tenant, space, KeyEventKind::MlsKeyPackage, account, since)
+                            .await?;
                         if posted >= KEY_PACKAGES_PER_DEVICE * active {
                             return Err(refused(
                                 ErrorKind::Quota,
