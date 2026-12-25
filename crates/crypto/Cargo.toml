@@ -10,6 +10,29 @@ repository.workspace = true
 [features]
 ## Share links (#173): sealed snapshots opened in a browser with WebCrypto (AES-256-GCM through aws-lc-rs).
 share = ["dep:aws-lc-rs"]
+## MLS library spike (#186, docs/research/mls-spike.md): both candidate libraries, off by default and not part of
+## the API. `mls` turns on every candidate; each `mls-spike-*` feature is one library on one crypto provider.
+mls = ["mls-spike-openmls", "mls-spike-openmls-libcrux", "mls-spike-mlsrs-awslc", "mls-spike-mlsrs-rustcrypto"]
+mls-spike-openmls = [
+    "dep:openmls",
+    "dep:openmls_rust_crypto",
+    "dep:openmls_basic_credential",
+    "dep:openmls_traits",
+    "dep:openmls_memory_storage",
+    "openmls_traits/draft-ietf-mls-pq-ciphersuites",
+    "openmls_rust_crypto/draft-ietf-mls-pq-ciphersuites",
+]
+mls-spike-openmls-libcrux = [
+    "dep:openmls",
+    "dep:openmls_libcrux_crypto",
+    "dep:openmls_basic_credential",
+    "dep:openmls_traits",
+    "dep:openmls_memory_storage",
+    "openmls_traits/draft-ietf-mls-pq-ciphersuites",
+    "openmls_libcrux_crypto/draft-ietf-mls-pq-ciphersuites",
+]
+mls-spike-mlsrs-awslc = ["dep:mls-rs", "dep:mls-rs-crypto-awslc", "mls-rs-crypto-awslc/post-quantum"]
+mls-spike-mlsrs-rustcrypto = ["dep:mls-rs", "dep:mls-rs-crypto-rustcrypto"]
 
 [dependencies]
 aws-lc-rs = { workspace = true, optional = true }
@@ -20,6 +43,15 @@ hkdf.workspace = true
 hmac.workspace = true
 hpke.workspace = true
 libcrux-ml-kem.workspace = true
+mls-rs = { workspace = true, optional = true }
+mls-rs-crypto-awslc = { workspace = true, optional = true }
+mls-rs-crypto-rustcrypto = { workspace = true, optional = true }
+openmls = { workspace = true, optional = true }
+openmls_basic_credential = { workspace = true, optional = true }
+openmls_libcrux_crypto = { workspace = true, optional = true }
+openmls_memory_storage = { workspace = true, optional = true }
+openmls_rust_crypto = { workspace = true, optional = true }
+openmls_traits = { workspace = true, optional = true }
 postcard.workspace = true
 serde.workspace = true
 sha2.workspace = true
