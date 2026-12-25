@@ -80,8 +80,9 @@ pub const SPACE_TABLES: [&str; 24] = [
 /// `teisync_crypto::mls::MLS_TREES_KEPT`.
 pub const MLS_TREES_KEPT: u32 = 16;
 /// The tables that grow with use, which [`SyncStore::storage_size`] reports on: the change logs, the materialised
-/// records, series chunks, sync-rule buckets, the key logs and the event outbox.
-pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_rows", "key_events", "outbox"];
+/// records, series chunks, sync-rule buckets, the key logs, the event outbox and MLS spaces' ratchet trees.
+pub const SIZED_TABLES: [&str; 7] =
+    ["changes", "records", "series", "bucket_rows", "key_events", "outbox", "mls_trees"];
 pub use types::{
     AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketPos, BucketRead, BucketRow,

@@ -181,6 +181,29 @@ pub fn key_package_leaf(message: &[u8]) -> Result<Leaf, CryptoError> {
     leaf_of(kp.signing_identity())
 }
 
+/// Checks a key package (MLS bytes) as far as a member can before adding it: [`key_package_leaf`], and that it hasn't
+/// expired at `now_ms` (Unix ms). Its signature is checked when a commit adds it; a package that fails there is
+/// dropped ([`RsGroup::commit`] reports which).
+pub fn check_key_package(message: &[u8], now_ms: u64) -> Result<Leaf, CryptoError> {
+    let leaf = key_package_leaf(message)?;
+    let m = MlsMessage::from_bytes(message).map_err(mls_err)?;
+    let kp = m.into_key_package().ok_or(CryptoError::Malformed("not an MLS key package"))?;
+    let expires = kp.expiration().map_err(mls_err)?.seconds_since_epoch();
+    if expires.saturating_mul(1000) < now_ms {
+        return Err(CryptoError::Malformed("an expired key package"));
+    }
+    Ok(leaf)
+}
+
+/// Whether `welcome` (MLS bytes) carries the group's secrets for the key package whose secret is `secret` (from
+/// [`MlsDevice::key_package`]): a welcome to other devices (of the same account, or to everyone added at once) doesn't
+/// open here.
+pub fn welcome_for(welcome: &[u8], secret: &[u8]) -> bool {
+    let Ok((id, _)) = <(Vec<u8>, KeyPackageData)>::mls_decode(&mut &*secret) else { return false };
+    let Ok(m) = MlsMessage::from_bytes(welcome) else { return false };
+    m.welcome_key_package_references().iter().any(|r| r.as_ref() == id.as_slice())
+}
+
 /// A key package of this device, made by [`MlsDevice::key_package`].
 pub struct KeyPackageOut {
     /// The MLS `KeyPackage` message, to post in the key log.

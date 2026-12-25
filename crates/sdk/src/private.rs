@@ -813,9 +813,13 @@ impl Keys {
                 Err(e) => return Err(e),
             }
         }
+        // MLS work never holds up the rest: its failures come back after the spaces' starts resumed.
         #[cfg(feature = "mls")]
-        self.mls().await?;
-        self.resume_starts().await
+        let mls = self.mls().await;
+        self.resume_starts().await?;
+        #[cfg(feature = "mls")]
+        mls?;
+        Ok(())
     }
 
     /// Removals and demotions an admin's device makes: accounts the app's backend removed or banned, and, on a
@@ -949,74 +953,121 @@ impl Keys {
     /// The MLS side of the background task (#186): this device's key packages, the ratchet trees it waits for to
     /// join (or to join again by an external commit) and the ones it owes the server, an admin's switch of a big
     /// space to MLS and its scheduled post-quantum rotation, and the commits that add waiting devices or warm the tree.
-    /// Another device may post first: a conflict waits for the next pass, after the log synced.
+    /// Another device may post first: a conflict waits for the next pass, after the log synced. A failure in one space
+    /// doesn't stop the others; the first one is returned at the end (the task backs off and tries again).
     #[cfg(feature = "mls")]
     async fn mls(&self) -> Result<(), Error> {
-        let posted = |r: Result<(), Error>| match r {
-            Ok(()) => Ok(true),
-            Err(Error::Server { status: 400..=499, .. }) => Ok(false),
-            Err(e) => Err(e),
+        let mut first: Option<Error> = None;
+        let mut keep = |r: Result<(), Error>| {
+            if let Err(e) = r {
+                first.get_or_insert(e);
+            }
         };
         let packages = {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            self.ring.mls_key_package_events(&mut store).map_err(Error::Keys)?
+            self.ring.mls_key_package_events(&mut store).map_err(Error::Keys)
+        };
+        let packages = match packages {
+            Ok(p) => p,
+            Err(e) => {
+                keep(Err(e));
+                Vec::new()
+            }
         };
         for (space, event) in packages {
-            if posted(self.post(space, vec![event]).await)? {
-                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                self.ring.mls_key_package_posted(&mut store, space)?;
-            }
-        }
-        for (space, epoch) in self.ring.mls_trees_wanted() {
-            let tree = self.mls_tree(space, epoch).await?;
-            let events = {
-                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
-            };
-            if let Some(events) = events {
-                posted(self.post(space, events).await)?;
-            }
-        }
-        for (space, epoch) in self.ring.mls_uploads() {
-            if let Some(tree) = self.ring.mls_tree_bytes(space, epoch) {
-                let url = format!("{}/v1/spaces/{space}/mls/tree/{epoch}", self.url);
-                let r = self.http.put(url).bearer_auth(self.token()).body(tree).send().await;
-                let r = r.map_err(|e| Error::Network(e.to_string()))?;
-                // A newer epoch came first, or the server refuses it for good: nothing more to do for this one.
-                if r.status().is_server_error() {
-                    return Err(Error::Server {
-                        status: r.status().as_u16(),
-                        message: String::new(),
-                        kind: None,
-                        retry_after_ms: None,
-                    });
+            keep(
+                async {
+                    if posted(self.post(space, vec![event]).await)? {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_key_package_posted(&mut store, space)?;
+                    }
+                    Ok(())
                 }
-            }
-            self.ring.mls_tree_uploaded(space, epoch);
+                .await,
+            );
+        }
+        keep(self.mls_upload(None).await);
+        for (space, epoch) in self.ring.mls_trees_wanted() {
+            keep(
+                async {
+                    let tree = self.mls_tree(space, epoch).await?;
+                    let events = {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
+                    };
+                    // An external commit the server refuses is dropped here, not tried again from the same group info.
+                    if let Some(events) = events
+                        && !posted(self.post(space, events).await)?
+                    {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_external_failed(&mut store, space)?;
+                    }
+                    Ok(())
+                }
+                .await,
+            );
         }
         let now = self.clock.now_ms();
         for space in self.ring.admin_spaces() {
-            if let Some(events) = self.ring.switch_events(space).map_err(Error::Keys)? {
-                posted(self.post(space, events).await)?;
-                continue;
-            }
-            let pq = {
-                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                self.ring.pq_rotation_events(&mut store, space, now).map_err(Error::Keys)?
-            };
-            if let Some(events) = pq {
-                posted(self.post(space, events).await)?;
-            }
+            keep(
+                async {
+                    if let Some(events) = self.ring.switch_events(space).map_err(Error::Keys)? {
+                        posted(self.post(space, events).await)?;
+                        return Ok(());
+                    }
+                    let pq = {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.pq_rotation_events(&mut store, space, now).map_err(Error::Keys)?
+                    };
+                    if let Some(events) = pq {
+                        posted(self.post(space, events).await)?;
+                    }
+                    Ok(())
+                }
+                .await,
+            );
         }
         for space in self.ring.mls_spaces() {
-            if let Some(events) = self.ring.mls_commit_events(space).map_err(Error::Keys)? {
-                posted(self.post(space, events).await)?;
+            keep(
+                async {
+                    if let Some(events) = self.ring.mls_commit_events(space).map_err(Error::Keys)? {
+                        posted(self.post(space, events).await)?;
+                    }
+                    Ok(())
+                }
+                .await,
+            );
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Uploads the ratchet trees this device owes the server for the epochs it committed (of `space`, or all). A tree
+    /// the server refuses for good (403, 404, 400, 413: no longer the epoch's committer, the space gone) is dropped;
+    /// anything else is tried again on the next pass.
+    #[cfg(feature = "mls")]
+    async fn mls_upload(&self, space: Option<SpaceId>) -> Result<(), Error> {
+        for (sp, epoch) in self.ring.mls_uploads().into_iter().filter(|(s, _)| space.is_none_or(|x| x == *s)) {
+            let tree = {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.mls_tree_bytes(&store, sp, epoch)?
+            };
+            if let Some(tree) = tree {
+                let url = format!("{}/v1/spaces/{sp}/mls/tree/{epoch}", self.url);
+                let r = self.http.put(url).bearer_auth(self.token()).body(tree).send().await;
+                let status = r.map_err(|e| Error::Network(e.to_string()))?.status().as_u16();
+                if !matches!(status, 200..=299 | 400 | 403 | 404 | 413) {
+                    return Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None });
+                }
             }
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.mls_tree_uploaded(&mut store, sp, epoch)?;
         }
         Ok(())
     }
 
-    /// The ratchet tree of `space`'s MLS group at `epoch`, as its committer left it on the server (`None`: gone).
+    /// The ratchet tree of `space`'s MLS group at `epoch`, as its committer left it on the server: `None` when the
+    /// server has none (404: not uploaded yet, or pruned) or won't give it (403). Other failures are errors, so the
+    /// next pass asks again.
     #[cfg(feature = "mls")]
     async fn mls_tree(&self, space: SpaceId, epoch: u32) -> Result<Option<Vec<u8>>, Error> {
         self.ensure_registered().await?;
@@ -1024,7 +1075,7 @@ impl Keys {
         let r = self.http.get(url).bearer_auth(self.token()).send().await.map_err(|e| Error::Network(e.to_string()))?;
         match r.status().as_u16() {
             200 => Ok(Some(r.bytes().await.map_err(|e| Error::Network(e.to_string()))?.to_vec())),
-            400..=499 => Ok(None),
+            403 | 404 => Ok(None),
             status => Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None }),
         }
     }
@@ -1061,6 +1112,10 @@ impl Keys {
             let _ = self.cmds.send(Cmd::KeysChanged);
             self.changed.notify_one();
         }
+        // A commit of this device's that applied here: its epoch's tree goes to the server now, before joiners ask for
+        // it. A failure is tried again on the next pass of the background task.
+        #[cfg(feature = "mls")]
+        let _ = self.mls_upload(Some(space)).await;
         Ok(())
     }
 
@@ -1283,6 +1338,16 @@ impl Keys {
 }
 
 /// The wait after `failures` failed passes in a row: [`RETRY`], doubling up to [`RETRY_MAX`].
+/// Whether a key post went through (`false`: refused for good, or the log moved on: the next pass builds it again).
+#[cfg(feature = "mls")]
+fn posted(r: Result<(), Error>) -> Result<bool, Error> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(Error::Server { status: 400..=499, .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn retry_after(failures: u32) -> Duration {
     RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(RETRY_MAX)
 }

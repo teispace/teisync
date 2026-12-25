@@ -29,7 +29,7 @@
 //!   messages in the key log (`KeyPayload::Mls`), opaque here. The server checks what the log says: a commit comes in
 //!   the batch whose `Rotate` its signer posted, a welcome or group info is signed by its epoch's committer, a
 //!   welcome goes to an account the log names, and a new epoch of an MLS space comes with its commit (or, from an
-//!   admin, with its wraps: a phase-1 rotation). A member or invitee posts its devices' key packages, one per post,
+//!   admin, with its wraps: a phase-1 rotation). A member posts its devices' key packages, one per post,
 //!   in a phase-1 space too. The epoch's committer stores the epoch's ratchet tree for joiners on its own channel
 //!   ([`Server::post_mls_tree`], [`Server::mls_tree`]): at several MB it is far over a key event. Members' devices
 //!   check the MLS contents against the log.
@@ -758,8 +758,8 @@ impl<S: SyncStore> Server<S> {
             return Err(invalid("key events belong to private spaces"));
         }
         let me = self.store.membership(tenant, space, account).await?;
-        // An invited account posts only its answer (and, accepting, its device certificate, or the MLS key package of
-        // a device); the log checks the answer is its own.
+        // An invited account posts only its answer (and, accepting, its device certificate); the log checks the answer
+        // is its own.
         let invited = me.is_some_and(|m| m.state == MemberState::Invited);
         if !(invited || me.is_some_and(|m| m.state == MemberState::Active)) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
@@ -807,7 +807,6 @@ impl<S: SyncStore> Server<S> {
             if invited
                 && log.member(&identity).is_none()
                 && !matches!(&p, KeyPayload::Device(_))
-                && !matches!(&p, KeyPayload::Mls(m) if matches!(m.kind(), MlsKind::KeyPackage))
                 && !matches!(&p, KeyPayload::Member(e)
                     if matches!(e.action(), Action::Accept | Action::Decline | Action::SetBox { .. })
                         || matches!(e.action(), Action::BindPq { account, .. } if *account == identity)
@@ -1068,9 +1067,11 @@ impl<S: SyncStore> Server<S> {
                         return Err(invalid("an MLS event for another space or a future epoch"));
                     }
                     // A key package of one of its author's devices, for any member to add the device: from a member
-                    // or an invitee, in a phase-1 space about to switch too, and not tied to an epoch's committer.
+                    // (an invitee can't be added before it accepts, so it has no use for one: that also keeps
+                    // invitees from filling every member's key log), in a phase-1 space about to switch too, and not
+                    // tied to an epoch's committer.
                     if matches!(m.kind(), MlsKind::KeyPackage) {
-                        if log.member(&identity).is_none() && log.invitation(&identity).is_none() {
+                        if log.member(&identity).is_none() {
                             return Err(refused(
                                 ErrorKind::Forbidden,
                                 "an MLS key package from an account the log doesn't name",

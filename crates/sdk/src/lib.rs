@@ -346,10 +346,10 @@ impl Config {
         self
     }
 
-    /// When this account's devices move a private space's keys to an MLS group (above 200 members by default) and
-    /// how often an MLS space gets a post-quantum rotation (every 7 days by default); turn the switch off with
-    /// [`keys::GroupKeysPolicy::with_auto_mls`]`(false)`. Neither happens while this build has no MLS implementation
-    /// (#186).
+    /// When this account's devices move a private space's keys to an MLS group and how often an MLS space gets a
+    /// post-quantum rotation (every 7 days by default). The switch is off by default; turn it on with
+    /// [`keys::GroupKeysPolicy::with_auto_mls`]`(true)` (above 200 members by default). Nothing switches in a build
+    /// without the `mls` feature (#186).
     #[must_use]
     pub fn group_keys(mut self, policy: keys::GroupKeysPolicy) -> Self {
         self.group_keys = policy;

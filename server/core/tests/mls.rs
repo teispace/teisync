@@ -306,10 +306,10 @@ async fn switch(s: &mut Fixture, alice: &Who, epoch: u32) {
     s.post(alice, log, batch).await.unwrap();
 }
 
-/// Key packages (#186): a member's or invitee's, in a phase-1 space and an MLS space, for everyone; one per
-/// account in a post; never from an account the log doesn't name.
+/// Key packages (#186): a member's, in a phase-1 space and an MLS space, for everyone; one per account in a post;
+/// never from an invitee or an account the log doesn't name.
 #[tokio::test]
-async fn members_and_invitees_post_key_packages() {
+async fn members_post_key_packages() {
     let (server, tenant, path) = server().await;
     let alice = register(&server, tenant).await;
     let bob = register(&server, tenant).await;
@@ -334,18 +334,17 @@ async fn members_and_invitees_post_key_packages() {
     assert_eq!(refused(s.post(&dave, s.log.clone(), stranger.clone()).await), ErrorKind::Forbidden);
     assert_eq!(refused(s.post(&bob, s.log.clone(), stranger).await), ErrorKind::Forbidden, "relayed");
 
-    // An invitee posts its own, before it accepts.
+    // Not from an invitee (it can't be added before it accepts).
     let mut log = s.log.clone();
     let invite = Action::Invite { account: carol.keys.identity_public(), boxk: carol.keys.box_public(), role: 2 };
     let invite = Fixture::entry(&mut log, &alice, invite);
     s.post(&alice, log, vec![invite]).await.unwrap();
-    let posted = s.post(&carol, s.log.clone(), vec![package(&s, &carol, 1)]).await.unwrap();
-    assert_eq!(payloads_for(&posted, alice.account), 1);
+    assert!(s.post(&carol, s.log.clone(), vec![package(&s, &carol, 1)]).await.is_err());
 
     // In an MLS space, from a member that didn't start the epoch.
     switch(&mut s, &alice, 2).await;
     let posted = s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
-    assert_eq!((payloads_for(&posted, alice.account), payloads_for(&posted, carol.account)), (1, 1));
+    assert_eq!(payloads_for(&posted, alice.account), 1);
     let _ = std::fs::remove_file(&path);
 }
 
