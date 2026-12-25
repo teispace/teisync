@@ -970,8 +970,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       (`_ts_restored`), so what other devices push again applies once more on top, and its own queued changes show
       on top of the snapshot until the server takes them (an accepted one goes into the confirmed state, a
       `duplicate` is in it already);
-    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
-      log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
+    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it (and only an
+      empty copy is kept, for its turn); read from the log, they stay in the confirmed state, where the server
+      accepted them once, and the whole change stays kept, so a later restore takes it back too. A mutation the server re-runs
       with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
