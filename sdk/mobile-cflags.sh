@@ -15,17 +15,18 @@ TEISYNC_MOBILE_CFLAGS="-DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZ
 -DZSTD_NO_INLINE=1 -DZSTD_STRIP_ERROR_STRINGS=1"
 
 # Paths the build writes into the libraries (panic locations, the file names of generated code, C's __FILE__): the
-# repository, the Cargo home and an outside target directory become /teisync, /cargo and /target, so the same commit
-# built in another directory, by another user or on another runner gives the same bytes (docs/supply-chain.md,
-# "Reproducible builds"), and the libraries don't carry the build machine's home directory. RUSTFLAGS and CFLAGS are
-# split on spaces, so a path with a space in it is left as it is.
+# repository, the Cargo home and the target directory become /teisync, /cargo and /target, so the same commit built
+# in another directory, by another user, on another runner or with another target directory gives the same bytes
+# (docs/supply-chain.md, "Reproducible builds"), and the libraries don't carry the build machine's home directory.
+# The target directory comes last so that it wins over the repository's mapping when it is inside the repository
+# (rustc applies the last mapping that matches, clang the longest). RUSTFLAGS and CFLAGS are split on spaces, so a path
+# with a space in it is left as it is.
 _teisync_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-_teisync_target="${CARGO_TARGET_DIR:-}"
-[[ "$_teisync_target" == /* && "$_teisync_target/" != "$_teisync_root/"* ]] || _teisync_target=""
+_teisync_target="${CARGO_TARGET_DIR:-$_teisync_root/target}"
+[[ "$_teisync_target" == /* ]] || _teisync_target="$PWD/$_teisync_target"
 TEISYNC_REMAP_RUSTFLAGS=""
 TEISYNC_REMAP_CFLAGS=""
-for _teisync_map in "$_teisync_root=/teisync" "${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-  ${_teisync_target:+"$_teisync_target=/target"}; do
+for _teisync_map in "$_teisync_root=/teisync" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$_teisync_target=/target"; do
   [[ "$_teisync_map" == *" "* ]] && continue
   TEISYNC_REMAP_RUSTFLAGS+=" --remap-path-prefix=$_teisync_map"
   TEISYNC_REMAP_CFLAGS+=" -ffile-prefix-map=$_teisync_map"

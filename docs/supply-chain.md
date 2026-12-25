@@ -144,7 +144,7 @@ byte differs. The two binaries are kept for three days so a difference can be ex
 | Build and runtime images | `RUST_IMAGE` and `RUNTIME_IMAGE` build arguments. The release workflow resolves them to digests once (`rust:1-bookworm@sha256:…`), builds both architectures with them, and names them in the release notes |
 | C code (`aws-lc-sys`, bundled SQLite) | Built by `cc` and `cmake` from the locked crates, with the image's compiler |
 | Paths in the binary | Always `/src` and `/usr/local/cargo`, inside the build container |
-| Paths in the mobile libraries | `--remap-path-prefix` and `-ffile-prefix-map` (`sdk/mobile-cflags.sh`): the checkout, the Cargo home and an outside target directory become `/teisync`, `/cargo` and `/target` |
+| Paths in the mobile libraries | `--remap-path-prefix` and `-ffile-prefix-map` (`sdk/mobile-cflags.sh`): the checkout, the Cargo home and the target directory (wherever it is) become `/teisync`, `/cargo` and `/target` |
 | Code generation | `codegen-units = 1`, thin LTO, no incremental builds in release |
 | Timestamps | `SOURCE_DATE_EPOCH` (the commit time) for the image (`rewrite-timestamp=true`) and the tar archives (`--mtime`, `--sort=name`, numeric owners, `gzip -n`). BuildKit's own provenance is off, because it records build times; GitHub's attestation covers provenance |
 
