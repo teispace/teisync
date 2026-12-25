@@ -38,7 +38,7 @@ previous release, the newest `vMAJOR.MINOR.PATCH` tag in the history (release ca
 - From `1.0`, a **feature** (`feat`) needs at least a new minor.
 - [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks) compares every published crate's public
   Rust API with the previous release's tag, allowing what the step allows. A breaking API change without its `!`
-  fails here.
+  fails here. A crate added since that tag has nothing to compare with: it is listed as new and not checked.
 
 `prepare` runs it before changing anything, and CI runs it on every release pull request (the `semver` job, for
 branches named `release/v*`). Before the first release there is nothing to compare with, and it says so.

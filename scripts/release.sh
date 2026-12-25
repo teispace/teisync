@@ -3,7 +3,7 @@
 #
 #   scripts/release.sh check               # the workspace is releasable as is (CI runs this)
 #   scripts/release.sh published           # the crates that go to crates.io, one per line
-#   scripts/release.sh unpublished         # those of them crates.io doesn't have at this version yet
+#   scripts/release.sh unpublished [0.2.0] # those of them crates.io doesn't have at that version yet
 #   scripts/release.sh semver [0.2.0]      # the version is a big enough step from the last release (CI, prepare)
 #   scripts/release.sh prepare 0.2.0       # branch release/v0.2.0 off origin/main: version bump and CHANGELOG
 #   scripts/release.sh tag 0.2.0           # after that branch's PR merged: sign the tag and push it
@@ -70,11 +70,11 @@ published() {
   cargo metadata --format-version 1 --no-deps --locked | jq -r '.packages[] | select(.publish != []) | .name' | sort
 }
 
-# The published crates whose workspace version isn't on crates.io yet (its sparse index), so a release workflow run
-# that stopped part way publishes only the rest when it runs again.
+# The published crates whose version ($1, else the workspace version) isn't on crates.io yet (its sparse index), so a
+# release workflow run that stopped part way publishes only the rest when it runs again.
 unpublished() {
-  local version names name index code
-  version="$(workspace_version)"
+  local version="${1:-}" names name index code
+  [[ -n "$version" ]] || version="$(workspace_version)"
   # Its own statement, so a failing `published` stops here (errexit skips a command substitution in a for list).
   names="$(published)"
   [[ -n "$names" ]] || die "no published crates found"
@@ -174,8 +174,35 @@ semver() {
 
   command -v cargo-semver-checks >/dev/null ||
     die "needs cargo-semver-checks to compare the API with v$prev: cargo install cargo-semver-checks"
-  echo "semver: comparing every published crate's API with v$prev (as a $release_type release)"
-  cargo semver-checks --workspace --baseline-rev "v$prev" --release-type "$release_type"
+  # cargo-semver-checks stops at a crate the baseline doesn't have, so a crate added since is listed, not compared.
+  local old names name args=()
+  old="$(baseline_packages "v$prev")"
+  names="$(published)"
+  for name in $names; do
+    if grep -q -x -F "$name" <<<"$old"; then
+      args+=(--package "$name")
+    else
+      echo "semver: $name is new since $prev, not checked"
+    fi
+  done
+  if ((${#args[@]} == 0)); then
+    echo "semver: no published crate existed at v$prev, nothing to compare"
+    return
+  fi
+  echo "semver: comparing the published crates' API with v$prev (as a $release_type release)"
+  # Crates without a library (the server) are skipped by cargo-semver-checks.
+  cargo semver-checks "${args[@]}" --baseline-rev "v$prev" --release-type "$release_type"
+}
+
+# The package names in every Cargo.toml at revision $1, one per line. awk reads to the end: exiting early would fail
+# the pipe (pipefail).
+baseline_packages() {
+  local rev="$1" manifest
+  for manifest in $(git ls-tree -r --name-only "$rev" | grep -E '(^|/)Cargo\.toml$'); do
+    git show "$rev:$manifest" | awk '
+      /^\[/ { in_package = ($0 == "[package]") }
+      in_package && !found && /^name *= *"/ { sub(/^name *= *"/, ""); sub(/".*/, ""); print; found = 1 }'
+  done
 }
 
 # The first version that may break compatibility with $1.
@@ -201,10 +228,18 @@ prepare() {
 
   git fetch -q origin main --tags
   branch="release/v$version"
-  git switch -c "$branch" "$base"
+  git rev-parse -q --verify "refs/heads/$branch" >/dev/null && die "branch $branch exists: delete it to start again"
+  local back
+  back="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
+  git switch -q -c "$branch" "$base"
 
-  # Before anything changes: a version too small for what changed stops here.
-  semver "$version" HEAD
+  # Before anything changes: a version too small for what changed stops here, back where it started and without the
+  # branch, so it can run again. Its own process, so errexit holds inside it.
+  if ! "$repo/scripts/release.sh" semver "$version"; then
+    git checkout -q "$back"
+    git branch -q -D "$branch"
+    die "not preparing $version (back on $back)"
+  fi
 
   current="$(workspace_version)"
   if [[ "$version" != "$current" ]]; then
@@ -330,7 +365,7 @@ verify() {
   fi
 
   # crates.io: every published crate at this version.
-  if pending="$(unpublished)"; then
+  if pending="$(unpublished "$version")"; then
     if [[ -z "$pending" ]]; then
       ok "crates.io has every published crate at $version"
     else
@@ -383,7 +418,7 @@ case "${1:-}" in
   semver) [[ $# -le 2 ]] || die "usage: scripts/release.sh semver [<version>]"; semver "${2:-}" HEAD ;;
   verify) [[ $# -eq 2 ]] || die "usage: scripts/release.sh verify <version>"; verify "$2" ;;
   published) published ;;
-  unpublished) unpublished ;;
+  unpublished) [[ $# -le 2 ]] || die "usage: scripts/release.sh unpublished [<version>]"; unpublished "${2:-}" ;;
   prepare) [[ $# -eq 2 ]] || die "usage: scripts/release.sh prepare <version>"; prepare "$2" ;;
   tag) [[ $# -eq 2 ]] || die "usage: scripts/release.sh tag <version>"; tag "$2" ;;
   *) sed -n '2,15p' "$0" >&2; exit 2 ;;
