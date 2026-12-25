@@ -46,6 +46,10 @@ use teisync_crypto::identity::{IdentityChange, RemovalRequest, ResetNotice};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
 use teisync_crypto::mls::{MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MAX_MLS_TREE_BYTES, MlsKind};
+
+/// How many MLS key packages an account may post in a space per active device it has (#186): every member
+/// downloads each one.
+pub const KEY_PACKAGES_PER_DEVICE: u64 = 4;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_schema::DEFAULT_WRITE_ROLES;
@@ -1057,6 +1061,10 @@ impl<S: SyncStore> Server<S> {
                 }
                 KeyPayload::Mls(m) => {
                     m.verify().map_err(|_| invalid("MLS event: the signature doesn't verify"))?;
+                    // A key package only from its own account: a relayed copy could be posted again and again.
+                    if matches!(m.kind(), MlsKind::KeyPackage) && m.author() != identity {
+                        return Err(refused(ErrorKind::Forbidden, "an MLS key package comes from its own account"));
+                    }
                     // Another account's only as relayed by an active member (design §6.5): after a restore lost it,
                     // members post back what they verified, checked as its signer's own post.
                     if m.author() != identity && !me.is_some_and(|m| m.state == MemberState::Active) {
@@ -1079,6 +1087,18 @@ impl<S: SyncStore> Server<S> {
                         }
                         if !packages.insert(identity.0) {
                             return Err(invalid("one MLS key package per account in a post"));
+                        }
+                        // Each goes to every member: an account posts at most a few per device it has, over the
+                        // space's life (a device posts one, and another only when it lost its leaf).
+                        let devices = self.store.account_devices(tenant, account).await?;
+                        let active = devices.iter().filter(|d| d.revoked_ms.is_none()).count().max(1) as u64;
+                        let posted =
+                            self.store.key_event_count(tenant, space, KeyEventKind::MlsKeyPackage, account).await?;
+                        if posted >= KEY_PACKAGES_PER_DEVICE * active {
+                            return Err(refused(
+                                ErrorKind::Quota,
+                                "this account posted as many MLS key packages as its devices may in this space",
+                            ));
                         }
                         ev.kind = KeyEventKind::MlsKeyPackage;
                         batch.events.push(ev);
@@ -1348,6 +1368,19 @@ impl<S: SyncStore> Server<S> {
         if tree.len() > MAX_MLS_TREE_BYTES {
             return Err(refused(ErrorKind::TooLarge, format!("an MLS tree is at most {MAX_MLS_TREE_BYTES} bytes")));
         }
+        self.may_post_mls_tree(tenant, account, space, epoch).await?;
+        Ok(self.store.put_mls_tree(tenant, space, epoch, &tree).await?)
+    }
+
+    /// Whether `account` may store the MLS tree of `space`'s `epoch` ([`Self::post_mls_tree`]): it is an active member
+    /// that started that MLS epoch. The gateway asks before it reads the (up to 24 MiB) body.
+    pub async fn may_post_mls_tree(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        epoch: u32,
+    ) -> Result<(), CoreError> {
         let (identity, log) = self.mls_tree_log(tenant, account, space, false).await?;
         if epoch > log.epoch() || !log.group_keys_at(epoch).is_mls() {
             return Err(invalid("an MLS tree for a future epoch or a phase-1 epoch"));
@@ -1355,7 +1388,7 @@ impl<S: SyncStore> Server<S> {
         if log.rotator(epoch) != Some(identity) || log.member(&identity).is_none() {
             return Err(refused(ErrorKind::Forbidden, "only the member that started the epoch stores its MLS tree"));
         }
-        Ok(self.store.put_mls_tree(tenant, space, epoch, &tree).await?)
+        Ok(())
     }
 
     /// The MLS ratchet tree stored for `space`'s `epoch` (#186), for a member or invitee by the log; `None` when

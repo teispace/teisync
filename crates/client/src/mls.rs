@@ -31,7 +31,7 @@ use teisync_crypto::mls::{
     self, ChainLink, Leaf, MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MLS_TREES_KEPT, MlsEvent, MlsGroup, MlsKind,
 };
 use teisync_crypto::mls_rs::{
-    MlsDevice, RsGroup, check_key_package, join_tree_pages, page_hash as sha256_page, welcome_for,
+    MlsDevice, RsGroup, check_key_package, join_tree_pages, key_package_leaf, page_hash as sha256_page, welcome_for,
 };
 use teisync_foundation::{DeviceId, SpaceId};
 use teisync_store::{Store, StoreError};
@@ -56,6 +56,19 @@ const REVOKED: &str = "mls-revoked-devices";
 
 /// The most devices one commit adds (fewer when the commit or its welcome would pass a key event's size).
 pub(crate) const MAX_ADDS: usize = 100;
+
+/// How many epochs a device waits for a commit to take its key package before it joins by an external commit.
+const PACKAGE_WAIT: u32 = 16;
+
+/// How long a device waits for its welcome's tree (the committer uploads it after its commit) before it joins by an
+/// external commit instead.
+const WELCOME_WAIT_MS: u64 = 10 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// The most commits kept waiting for this device's join.
 const MAX_QUEUE: usize = 256;
@@ -82,6 +95,12 @@ struct Meta {
     barred: Vec<([u8; 32], [u8; 16])>,
     /// The epoch of the group info an external join from it failed here: not tried again until a newer one comes.
     tried: Option<u32>,
+    /// The log's newest epoch when this device posted its key package: after [`PACKAGE_WAIT`] more with no welcome,
+    /// it joins by an external commit instead.
+    posted_at: Option<u32>,
+    /// When the tree of the waiting welcome was first missing (Unix ms): after [`WELCOME_WAIT_MS`] the device joins by
+    /// an external commit instead.
+    welcome_missing_ms: Option<u64>,
 }
 
 impl Meta {
@@ -91,14 +110,30 @@ impl Meta {
     }
 }
 
+/// A key package's key: its device's account and id.
+type PackageKey = ([u8; 32], [u8; 16]);
+
+fn package_key(l: &Leaf) -> PackageKey {
+    (l.account.0, *l.device.as_bytes())
+}
+
+fn package_leaf(k: &PackageKey) -> Leaf {
+    Leaf { account: SignPublic(k.0), device: DeviceId::from_bytes(k.1) }
+}
+
+fn package_id(k: &PackageKey) -> Vec<u8> {
+    [k.0.as_slice(), &k.1].concat()
+}
+
 #[derive(Default)]
 struct SpaceMls {
     meta: Meta,
     group: Option<RsGroup>,
     /// The hashes of the tree pages stored.
     pages: Vec<[u8; 32]>,
-    /// Key packages of member devices not in the group: the device's account and the package.
-    packages: BTreeMap<DeviceId, (SignPublic, Vec<u8>)>,
+    /// Key packages of member devices not in the group, by account and device: the newest one each device posted
+    /// that was certified (by its own account) when it came.
+    packages: BTreeMap<PackageKey, Vec<u8>>,
     links: BTreeMap<u32, ChainLink>,
     /// Commits that came after a welcome this device waits to use, with the log each is checked against.
     queue: Vec<(MlsEvent, Log)>,
@@ -113,7 +148,7 @@ struct SpaceMls {
     /// epoch it starts goes to the server.
     pending: Option<(u32, Vec<u8>)>,
     /// Key packages a commit couldn't add (they fail MLS's checks), to delete from the store.
-    dropped: Vec<DeviceId>,
+    dropped: Vec<PackageKey>,
 }
 
 /// The MLS side of a keyring.
@@ -223,11 +258,10 @@ impl StoreKeyring {
                     store.mls_write(space, &[STATE, PAGE], &[])?;
                 }
             }
-            for (id, b) in store.mls_rows(space, PACKAGE)? {
-                let (Ok(d), Some((a, kp))) = (<[u8; 16]>::try_from(id.as_slice()), b.split_first_chunk::<32>()) else {
-                    continue;
-                };
-                sp.packages.insert(DeviceId::from_bytes(d), (SignPublic(*a), kp.to_vec()));
+            for (id, kp) in store.mls_rows(space, PACKAGE)? {
+                let Some((a, d)) = id.split_first_chunk::<32>() else { continue };
+                let Ok(d) = <[u8; 16]>::try_from(d) else { continue };
+                sp.packages.insert((*a, d), kp);
             }
             for (id, b) in store.mls_rows(space, LINK)? {
                 if let (Ok(e), Ok(l)) = (<[u8; 4]>::try_from(id.as_slice()), postcard::from_bytes::<ChainLink>(&b)) {
@@ -281,8 +315,10 @@ impl StoreKeyring {
     /// Writes the group's state and the tree pages that changed.
     fn save_group(&self, store: &mut Store, space: SpaceId, sp: &mut SpaceMls) -> Result<(), StoreError> {
         let Some(group) = sp.group.as_mut() else {
+            // No group (removed, or it fell out of step): its bookkeeping still goes, so a restart keeps it.
             sp.pages.clear();
-            return store.mls_write(space, &[STATE, PAGE], &[]);
+            let b = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+            return store.mls_write(space, &[STATE, PAGE], &[(META, Vec::new(), Some(b))]);
         };
         let state = group.save().map_err(|_| corrupt("state"))?;
         let sealed = seal_at_rest(self.account().vault(), "mls-state", &space_ctx(space), &state)
@@ -307,6 +343,7 @@ impl StoreKeyring {
 
     /// Takes one MLS key event of `space`'s log (in order), with `log` the membership log as it stands there. A
     /// commit that gives this device the epoch's key returns it, sealed for the store, like a wrap would.
+    #[allow(clippy::too_many_lines)] // one arm per kind of MLS event
     pub(crate) fn mls_receive(
         &self,
         store: &mut Store,
@@ -318,6 +355,13 @@ impl StoreKeyring {
             return Ok(None);
         }
         let me = self.account().identity_public();
+        // A key package's device: who certified it in this space, read before the MLS state is locked.
+        let certified_now = match ev.kind() {
+            MlsKind::KeyPackage => {
+                key_package_leaf(ev.message()).ok().and_then(|l| self.device_certified_by(space, l.device))
+            }
+            _ => None,
+        };
         let mut guard = self.mls.lock();
         if self.mls_device(&mut guard).is_err() {
             return Ok(None);
@@ -329,17 +373,20 @@ impl StoreKeyring {
             MlsKind::KeyPackage => {
                 // Checked as far as a member can now (its certificate, suite and lifetime); a package that still fails
                 // when a commit adds it is dropped then. One per device: the newest replaces the one before.
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-                let Ok(leaf) = check_key_package(ev.message(), now) else { return Ok(None) };
+                let Ok(leaf) = check_key_package(ev.message(), now_ms()) else { return Ok(None) };
                 let in_group = sp.group.as_ref().is_some_and(|g| g.leaves().contains(&leaf));
-                if leaf.account != ev.author() || Some(leaf) == own_leaf || in_group {
+                // Only for a device its own account certified in this space, as it stands now (and not one this
+                // account revoked or a commit took out while its account stayed): a member can't put its package in
+                // for another account's device, nor mint packages for devices the log doesn't know.
+                let certified = certified_now == Some(leaf.account)
+                    && !(leaf.account == me && inner.revoked.contains(&leaf.device))
+                    && !sp.meta.barred.contains(&package_key(&leaf));
+                if leaf.account != ev.author() || Some(leaf) == own_leaf || in_group || !certified {
                     return Ok(None);
                 }
-                let row = [leaf.account.0.as_slice(), ev.message()].concat();
-                store.mls_write(space, &[], &[(PACKAGE, leaf.device.as_bytes().to_vec(), Some(row))])?;
-                sp.packages.insert(leaf.device, (leaf.account, ev.message().to_vec()));
+                let key = package_key(&leaf);
+                store.mls_write(space, &[], &[(PACKAGE, package_id(&key), Some(ev.message().to_vec()))])?;
+                sp.packages.insert(key, ev.message().to_vec());
                 Self::save_meta(store, space, &sp.meta)?;
                 Ok(None)
             }
@@ -500,17 +547,12 @@ impl StoreKeyring {
                 sp.meta.barred.push(b);
             }
         }
-        let gone: Vec<DeviceId> = sp
-            .packages
-            .iter()
-            .filter(|(d, (a, _))| leaves.contains(&Leaf { account: *a, device: **d }))
-            .map(|(d, _)| *d)
-            .collect();
-        for d in &gone {
-            sp.packages.remove(d);
+        let gone: Vec<PackageKey> = sp.packages.keys().filter(|k| leaves.contains(&package_leaf(k))).copied().collect();
+        for k in &gone {
+            sp.packages.remove(k);
         }
         if !gone.is_empty() {
-            let rows: Vec<_> = gone.iter().map(|d| (PACKAGE, d.as_bytes().to_vec(), None)).collect();
+            let rows: Vec<_> = gone.iter().map(|k| (PACKAGE, package_id(k), None)).collect();
             store.mls_write(space, &[], &rows)?;
         }
         self.save_group(store, space, sp)?;
@@ -620,12 +662,18 @@ impl StoreKeyring {
     fn mls_lost(&self, space: SpaceId, sp: &SpaceMls) -> bool {
         let Some(log) = self.log(space) else { return false };
         let me = self.account().identity_public();
+        // Its key package was taken (and the welcome is gone), or no commit took it for a while, or it expired.
+        let package_stuck = sp.own.is_none()
+            || sp.meta.posted_at.is_none_or(|at| log.epoch() >= at.saturating_add(PACKAGE_WAIT))
+            || own_message(sp.own.as_ref().map(|o| o.as_slice()))
+                .is_none_or(|m| check_key_package(&m, now_ms()).is_err());
         log.group_keys().is_mls()
             && log.member(&me).is_some()
             && sp.group.is_none()
-            && sp.own.is_none()
+            && sp.welcome.is_none()
             && sp.meta.posted
             && !sp.meta.removed
+            && package_stuck
     }
 
     /// Takes the ratchet tree of `space` at `epoch` the server returned (`None`: not there). With a welcome waiting,
@@ -647,10 +695,16 @@ impl StoreKeyring {
         let Some(sp) = spaces.get_mut(&space) else { return Ok(None) };
         if sp.welcome.as_ref().is_some_and(|(e, _, _)| *e == epoch) {
             let newest = log.as_ref().map_or(0, Log::epoch);
-            if tree.is_none() && newest < epoch.saturating_add(MLS_TREES_KEPT) {
-                // Not uploaded yet (the committer uploads it once its commit is in): ask again later.
-                return Ok(None);
+            if tree.is_none() {
+                // Not uploaded yet (the committer uploads it once its commit is in): ask again later, for a while.
+                let now = now_ms();
+                let since = *sp.meta.welcome_missing_ms.get_or_insert(now);
+                Self::save_meta(store, space, &sp.meta)?;
+                if newest < epoch.saturating_add(MLS_TREES_KEPT) && now.saturating_sub(since) < WELCOME_WAIT_MS {
+                    return Ok(None);
+                }
             }
+            sp.meta.welcome_missing_ms = None;
             let Some((e, welcome, log)) = sp.welcome.take() else { return Ok(None) };
             let joined = match (tree, &sp.own) {
                 (Some(t), Some(own)) => own_secret(own).and_then(|o| device.join(&welcome, t, o).ok()),
@@ -758,7 +812,7 @@ impl StoreKeyring {
         // Key packages a commit couldn't add go from the store too.
         for (space, sp) in &mut inner.spaces {
             if !sp.dropped.is_empty() {
-                let rows: Vec<_> = sp.dropped.drain(..).map(|d| (PACKAGE, d.as_bytes().to_vec(), None)).collect();
+                let rows: Vec<_> = sp.dropped.drain(..).map(|k| (PACKAGE, package_id(&k), None)).collect();
                 store.mls_write(*space, &[], &rows)?;
             }
         }
@@ -804,9 +858,11 @@ impl StoreKeyring {
 
     /// This device's key package of `space` is posted.
     pub fn mls_key_package_posted(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        let epoch = self.log(space).map(|l| l.epoch());
         let mut inner = self.mls.lock();
         let sp = inner.spaces.entry(space).or_default();
         sp.meta.posted = true;
+        sp.meta.posted_at = epoch;
         Self::save_meta(store, space, &sp.meta)
     }
 
@@ -855,13 +911,13 @@ impl StoreKeyring {
         let leaves = group.leaves();
         let adds: Vec<(Leaf, Vec<u8>)> = packages
             .iter()
-            .map(|(d, (a, kp))| (Leaf { account: *a, device: *d }, kp.clone()))
+            .map(|(k, kp)| (package_leaf(k), kp.clone()))
             .filter(|(l, _)| log.member(&l.account).is_some() && certified(l) && !leaves.contains(l))
             .collect();
         let (c, bad) = build_commit(group, self.account(), space, epoch, &adds, &removes, &anchor, prev_key.as_ref())?;
-        for d in bad {
-            packages.remove(&d);
-            dropped.push(d);
+        for l in bad {
+            packages.remove(&package_key(&l));
+            dropped.push(package_key(&l));
         }
         *pending = Some((epoch, c.commit.clone()));
         Ok(Some(c))
@@ -892,13 +948,13 @@ impl StoreKeyring {
         let adds: Vec<(Leaf, Vec<u8>)> = sp
             .packages
             .iter()
-            .map(|(d, (a, kp))| (Leaf { account: *a, device: *d }, kp.clone()))
+            .map(|(k, kp)| (package_leaf(k), kp.clone()))
             .filter(|(l, _)| log.member(&l.account).is_some() && certified(l) && *l != own)
             .collect();
         let (c, bad) = build_commit(&mut group, self.account(), space, n, &adds, &[], &anchor, Some(&anchor))?;
-        for d in bad {
-            sp.packages.remove(&d);
-            sp.dropped.push(d);
+        for l in bad {
+            sp.packages.remove(&package_key(&l));
+            sp.dropped.push(package_key(&l));
         }
         // The group stays here with its commit pending until the key log brings it back.
         // If another admin's switch gets in first, this device joins by that one's welcome (its key package stays).
@@ -931,10 +987,9 @@ impl StoreKeyring {
                 return Ok(None);
             };
             let leaves = group.leaves();
-            let adds = sp.packages.iter().any(|(d, (a, _))| {
-                let l = Leaf { account: *a, device: *d };
-                (mine.role == ROLE_ADMIN || *a == me)
-                    && log.member(a).is_some()
+            let adds = sp.packages.keys().map(package_leaf).any(|l| {
+                (mine.role == ROLE_ADMIN || l.account == me)
+                    && log.member(&l.account).is_some()
                     && certified(&l)
                     && !leaves.contains(&l)
             });
@@ -1030,7 +1085,7 @@ fn build_commit(
     removes: &[Leaf],
     anchor: &EpochKey,
     prev: Option<&EpochKey>,
-) -> Result<(EpochCommit, Vec<DeviceId>), KeysError> {
+) -> Result<(EpochCommit, Vec<Leaf>), KeysError> {
     let mut adds: Vec<(Leaf, Vec<u8>)> = adds.to_vec();
     let mut bad = Vec::new();
     let mut n = adds.len().min(MAX_ADDS);
@@ -1042,21 +1097,21 @@ fn build_commit(
             Err(e) if n == 0 => return Err(e.into()),
             Err(_) => {
                 // Find the packages MLS refuses on their own, leave them out, and try again.
-                let refused: Vec<DeviceId> = chosen
+                let refused: Vec<Leaf> = chosen
                     .iter()
                     .filter(|(_, kp)| {
                         let r = group.commit(std::slice::from_ref(kp), &[]);
                         group.clear_pending();
                         r.is_err()
                     })
-                    .map(|(l, _)| l.device)
+                    .map(|(l, _)| *l)
                     .collect();
                 if refused.is_empty() {
                     // Together they fail, each alone passes: add one fewer.
                     n -= 1;
                     continue;
                 }
-                adds.retain(|(l, _)| !refused.contains(&l.device));
+                adds.retain(|(l, _)| !refused.contains(l));
                 bad.extend(refused);
                 n = n.min(adds.len());
                 continue;
@@ -1102,7 +1157,7 @@ mod tests {
 
     use std::sync::Arc;
 
-    use teisync_crypto::keys::AccountKeys;
+    use teisync_crypto::keys::{AccountKeys, DeviceKeys};
     use teisync_foundation::{Seq, SystemClock};
     use teisync_schema::Schema;
 
@@ -1365,7 +1420,12 @@ mod tests {
         w.post(&mut [&mut a1, &mut b1, &mut b2], rekey);
         let e = a1.ring.log(space).unwrap().epoch();
         assert!(key(&b1, space, e).is_some() && key(&b2, space, e).is_none());
-        // The revoked device asks for no tree, posts no key package: it doesn't come back by itself.
+        // The revoked device asks for no tree, posts no key package: it doesn't come back by itself, also after a
+        // restart.
+        assert_eq!(b2.ring.mls_trees_wanted(), vec![]);
+        assert_eq!(b2.ring.mls_key_package_events(&mut b2.store).unwrap(), vec![]);
+        let Dev { store: mut s2, .. } = std::mem::replace(&mut b2, dev(&bob));
+        b2 = Dev { ring: StoreKeyring::open(&mut s2, bob.clone()).unwrap(), store: s2 };
         assert_eq!(b2.ring.mls_trees_wanted(), vec![]);
         assert_eq!(b2.ring.mls_key_package_events(&mut b2.store).unwrap(), vec![]);
 
@@ -1381,10 +1441,25 @@ mod tests {
         let e = a1.ring.log(space).unwrap().epoch();
         assert!(key(&b3, space, e).is_some(), "the new device joined");
 
-        // Carol joins with a key package whose signature doesn't check: Bob's commit leaves it out and still goes
-        // through (here with Carol's good one after).
+        // A member can't put its own key package in for another account's device: Carol certifies a device under
+        // Bob's laptop's id; members keep nothing of it.
         let add = b1.ring.add_events(space, &c1.ring.card().unwrap(), 2).unwrap();
         w.post(&mut [&mut a1, &mut b1, &mut b3], add);
+        let fake = DeviceKeys::generate().unwrap();
+        let cert = carol.certify(b1.store.device_id(), &DevicePublic { pq: None, ..fake.public() }, 0);
+        let kp = MlsDevice::new(&fake, &cert).unwrap().key_package().unwrap();
+        let ev = MlsEvent::new(&carol, space, a1.ring.log(space).unwrap().epoch(), MlsKind::KeyPackage, kp.message);
+        w.log.push(event_bytes(ev.unwrap()).unwrap());
+        w.catch_up(&mut a1);
+        assert!(
+            a1.ring.mls.lock().spaces[&space].packages.is_empty(),
+            "nothing kept for a device Carol didn't certify"
+        );
+
+        // Carol joins with a key package whose signature doesn't check: Bob's commit leaves it out and still goes
+        // through (here with Carol's good one after).
+        w.catch_up(&mut b1);
+        w.catch_up(&mut b3);
         w.log.push(c1.ring.device_event(1).unwrap());
         w.catch_up(&mut c1);
         let good = c1.ring.mls_key_package_events(&mut c1.store).unwrap().pop().unwrap().1;
@@ -1425,5 +1500,48 @@ mod tests {
             MlsEvent::new(&bob, space, log.epoch(), MlsKind::Commit { external: true, prev: None }, commit).unwrap();
         w.post(&mut [&mut a1, &mut b1], vec![KeyPayload::Member(rotate).to_bytes().unwrap(), event_bytes(ev).unwrap()]);
         assert!(key(&a1, space, log.epoch()).is_none() && key(&b1, space, log.epoch()).is_none());
+    }
+
+    #[test]
+    fn a_device_left_waiting_joins_by_an_external_commit() {
+        let (alice, bob) = (Arc::new(AccountKeys::generate().unwrap()), Arc::new(AccountKeys::generate().unwrap()));
+        let (mut a1, mut b1) = (dev(&alice), dev(&bob));
+        let space = SpaceId::new_v7(8);
+        let mut w = World { space, trees: BTreeMap::new(), log: a1.ring.create_events(space, 1).unwrap() };
+        w.catch_up(&mut a1);
+        let add = a1.ring.add_events(space, &b1.ring.card().unwrap(), 2).unwrap();
+        w.post(&mut [&mut a1], add);
+        w.log.push(b1.ring.device_event(1).unwrap());
+        w.catch_up(&mut b1);
+        post_packages(&mut w, &mut [&mut b1]);
+        w.catch_up(&mut a1);
+        let switch = a1.ring.switch_events(space).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut b1], switch);
+        let n = a1.ring.log(space).unwrap().epoch();
+
+        // The welcome's tree never comes (its committer is gone, say): after a while the device stops waiting.
+        assert!(b1.ring.mls_tree(&mut b1.store, space, n, None).unwrap().is_none());
+        assert_eq!(b1.ring.mls_trees_wanted(), vec![(space, n)], "still waiting");
+        b1.ring.mls.lock().spaces.get_mut(&space).unwrap().meta.welcome_missing_ms = Some(0);
+        assert!(b1.ring.mls_tree(&mut b1.store, space, n, None).unwrap().is_none());
+        let join = w.fetch(&mut [&mut b1]);
+        assert_eq!(join.len(), 3, "it joins by an external commit");
+        w.post(&mut [&mut a1, &mut b1], join);
+        assert_eq!(key(&b1, space, n + 1), key(&a1, space, n + 1));
+        assert!(key(&b1, space, n + 1).is_some());
+
+        // A device whose key package no commit takes: after `PACKAGE_WAIT` epochs it joins by itself.
+        let mut b2 = dev(&bob);
+        w.log.push(b2.ring.device_event(1).unwrap());
+        w.catch_up(&mut b2);
+        post_packages(&mut w, &mut [&mut b2]);
+        assert_eq!(b2.ring.mls_trees_wanted(), vec![], "waiting for a commit to add it");
+        // (As if it posted `PACKAGE_WAIT` epochs ago: when it posted isn't known any more.)
+        b2.ring.mls.lock().spaces.get_mut(&space).unwrap().meta.posted_at = None;
+        let join = w.fetch(&mut [&mut b2]);
+        assert_eq!(join.len(), 3);
+        w.post(&mut [&mut a1, &mut b1, &mut b2], join);
+        let e = a1.ring.log(space).unwrap().epoch();
+        assert!(key(&b2, space, e).is_some() && key(&b2, space, e) == key(&b1, space, e));
     }
 }

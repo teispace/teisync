@@ -450,7 +450,7 @@ async fn put_mls_tree<S: SyncStore, A: Authenticator, B: Bus>(
     State(gw): State<Arc<Gateway<S, A, B>>>,
     Path((space, epoch)): Path<(String, String)>,
     headers: HeaderMap,
-    body: bytes::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let p = match principal(&*gw.auth, &**gw.server.store(), &*gw.clock, gw.server.limiter(), &headers).await {
         Ok(p) => p,
@@ -459,6 +459,13 @@ async fn put_mls_tree<S: SyncStore, A: Authenticator, B: Bus>(
     let (space, epoch) = match tree_path(&space, &epoch) {
         Ok(at) => at,
         Err(r) => return r,
+    };
+    // Only the epoch's committer may store it: checked before the body (up to 24 MiB) is read.
+    if let Err(e) = gw.server.may_post_mls_tree(p.tenant, p.account, space, epoch).await {
+        return keys_refusal(&e);
+    }
+    let Ok(body) = axum::body::to_bytes(body, MAX_MLS_TREE_BYTES).await else {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "an MLS tree is at most 24 MiB");
     };
     match gw.server.post_mls_tree(p.tenant, p.account, space, epoch, Vec::from(body)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

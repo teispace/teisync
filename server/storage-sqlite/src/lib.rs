@@ -3346,6 +3346,27 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn key_event_count(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+    ) -> Result<u64, StoreError> {
+        call(&self.reader, move |conn| {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM key_events
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND kind = ?3 AND sender = ?4",
+                    params![t.as_bytes(), s.as_bytes(), kind.code(), sender.as_bytes()],
+                    |r| r.get(0),
+                )
+                .db()?;
+            Ok(n.max(0) as u64)
+        })
+        .await
+    }
+
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         call(&self.reader, move |conn| {
             let head: i64 = conn

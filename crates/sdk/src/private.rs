@@ -1338,12 +1338,13 @@ impl Keys {
 }
 
 /// The wait after `failures` failed passes in a row: [`RETRY`], doubling up to [`RETRY_MAX`].
-/// Whether a key post went through (`false`: refused for good, or the log moved on: the next pass builds it again).
+/// Whether a key post went through (`false`: refused for good, 400, 403 or 413, or the log moved on, 409: the next
+/// pass builds it again). Anything else (401, 408, 429, 5xx, the network) is an error, so the pass retries it as it is.
 #[cfg(feature = "mls")]
 fn posted(r: Result<(), Error>) -> Result<bool, Error> {
     match r {
         Ok(()) => Ok(true),
-        Err(Error::Server { status: 400..=499, .. }) => Ok(false),
+        Err(Error::Server { status: 400 | 403 | 409 | 413, .. }) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -1581,6 +1582,19 @@ mod tests {
         // The client is gone: the task ends instead of sleeping on.
         drop(keys);
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    #[cfg(feature = "mls")]
+    #[test]
+    fn only_refusals_for_good_count_as_posted_or_not() {
+        let server = |status| Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None });
+        assert!(super::posted(Ok(())).unwrap());
+        for status in [400, 403, 409, 413] {
+            assert!(!super::posted(server(status)).unwrap(), "{status}");
+        }
+        for status in [401, 404, 408, 429, 500, 503] {
+            assert!(super::posted(server(status)).is_err(), "{status}: tried again");
+        }
     }
 
     #[test]

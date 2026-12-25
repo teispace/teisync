@@ -83,8 +83,9 @@ pub use invites::{
 };
 pub use json::{ops_from_json, value as value_from_json, value_json};
 pub use keys::{
-    IdentityReset, KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES, MAX_IDENTITY_CHANGE_BYTES,
-    MAX_KEY_BATCH_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, MAX_PASSKEY_WRAPS, SpaceErased,
+    IdentityReset, KEY_PACKAGES_PER_DEVICE, KeyPosted, MAX_ACCOUNT_BOX_BYTES, MAX_ENVELOPE_BYTES,
+    MAX_IDENTITY_CHANGE_BYTES, MAX_KEY_BATCH_BYTES, MAX_KEY_EVENT_BYTES, MAX_KEY_EVENTS, MAX_PASSKEY_WRAPS,
+    SpaceErased,
 };
 pub use limits::{
     ConnBuckets, Limiter, Limits, Op as Limited, Rate, Refusal, ScopeRates, SharedBucket, SharedFuture, SharedLimits,

@@ -323,10 +323,11 @@ async fn members_post_key_packages() {
     assert_eq!((payloads_for(&posted, alice.account), payloads_for(&posted, bob.account)), (1, 1));
     let last = s.server.store().key_event_last(tenant, s.space, KeyEventKind::MlsKeyPackage, None).await.unwrap();
     assert_eq!(last.map(|e| (e.seq, e.epoch)), Some((posted.seqs[0], 1)));
-    // One per account in a post; another account's relayed beside its own is fine.
+    // One per account in a post, and never relayed (a copy could be posted again and again).
     let twice = vec![package(&s, &bob, 1), package(&s, &bob, 1)];
     assert_eq!(refused(s.post(&bob, s.log.clone(), twice).await), ErrorKind::Invalid);
-    s.post(&bob, s.log.clone(), vec![package(&s, &bob, 1), package(&s, &alice, 1)]).await.unwrap();
+    let relayed = vec![package(&s, &alice, 1)];
+    assert_eq!(refused(s.post(&bob, s.log.clone(), relayed).await), ErrorKind::Forbidden);
     // Not for a future epoch, and not from an account the log doesn't name: its own post, or relayed.
     let future = vec![package(&s, &bob, 2)];
     assert_eq!(refused(s.post(&bob, s.log.clone(), future).await), ErrorKind::Invalid);
@@ -345,6 +346,12 @@ async fn members_post_key_packages() {
     switch(&mut s, &alice, 2).await;
     let posted = s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
     assert_eq!(payloads_for(&posted, alice.account), 1);
+    // At most `KEY_PACKAGES_PER_DEVICE` per active device of the account (Bob has one, and posted two): every member
+    // downloads each.
+    for _ in 2..teisync_server_core::KEY_PACKAGES_PER_DEVICE {
+        s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await.unwrap();
+    }
+    assert_eq!(refused(s.post(&bob, s.log.clone(), vec![package(&s, &bob, 2)]).await), ErrorKind::Quota);
     let _ = std::fs::remove_file(&path);
 }
 

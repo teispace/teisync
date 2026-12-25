@@ -3264,6 +3264,25 @@ impl SyncStore for MyStore {
         rows.first().map(row::key_event).transpose()
     }
 
+    async fn key_event_count(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        let n: Option<i64> = c
+            .exec_first(
+                "SELECT count(*) FROM key_events WHERE tenant_id = ? AND space_id = ? AND kind = ? AND sender = ?",
+                vec![b(t.as_bytes()), b(s.as_bytes()), int(kind.code()), b(sender.as_bytes())],
+            )
+            .await
+            .my()?;
+        #[allow(clippy::cast_sign_loss)]
+        Ok(n.unwrap_or(0).max(0) as u64)
+    }
+
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         #[allow(clippy::cast_sign_loss)]
         Ok(Seq(key_head(&mut self.conn().await?, t, s).await? as u64))

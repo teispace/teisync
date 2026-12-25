@@ -2536,6 +2536,12 @@ impl StoreKeyring {
         self.device.clone()
     }
 
+    /// The account that certified `device` in `space`, by the certificates taken.
+    #[cfg(feature = "mls")]
+    pub(crate) fn device_certified_by(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic> {
+        self.read(|s| s.certified_by.get(&(space, device)).copied()).flatten()
+    }
+
     /// The account that certified each device of `space`, by the certificates taken.
     #[cfg(feature = "mls")]
     pub(crate) fn certified_by_of(&self, space: SpaceId) -> BTreeMap<DeviceId, SignPublic> {

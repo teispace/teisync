@@ -106,6 +106,22 @@ async fn a_tree_of_several_mb_goes_through_its_route() {
     let stranger = token("bob", clock.now_ms() / 1000 + 3600);
     let (status, _, _) = http(&addr, "GET", &format!("{route}/1"), &stranger, &[]).await;
     assert_eq!(status, 403);
+    // A PUT from someone who may not store it is refused before its body is read: only the head goes out here,
+    // announcing 20 MiB, and the answer comes all the same.
+    let mut c = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let head = format!(
+        "PUT {route}/1 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {stranger}\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+        20u32 << 20
+    );
+    c.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = [0u8; 12];
+    tokio::time::timeout(std::time::Duration::from_secs(10), c.read_exact(&mut answer)).await.unwrap().unwrap();
+    assert_eq!(&answer[9..12], b"403", "{}", String::from_utf8_lossy(&answer));
+    // Over the tree's limit from its committer: 413.
+    let big = vec![1u8; teisync_crypto::mls::MAX_MLS_TREE_BYTES + 1];
+    let (status, _, _) = http(&addr, "PUT", &format!("{route}/1"), &bearer, &big).await;
+    assert_eq!(status, 413);
     serving.abort();
     let _ = std::fs::remove_file(&path);
 }

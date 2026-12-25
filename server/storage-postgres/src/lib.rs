@@ -3256,6 +3256,26 @@ impl SyncStore for PgStore {
         row.as_ref().map(row::key_event).transpose()
     }
 
+    async fn key_event_count(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+    ) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "SELECT count(*)::bigint FROM key_events
+                 WHERE tenant_id = $1 AND space_id = $2 AND kind = $3 AND sender = $4",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &kind.code(), &&sender.as_bytes()[..]],
+            )
+            .await
+            .pg()?;
+        let n: i64 = row.get(0);
+        Ok(n.max(0) as u64)
+    }
+
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         let client = self.client().await?;
         Columns::seq(

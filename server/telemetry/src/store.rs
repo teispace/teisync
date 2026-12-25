@@ -945,6 +945,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("key_event_last", self.0.key_event_last(t, s, kind, epoch)).await
     }
 
+    async fn key_event_count(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+    ) -> Result<u64, StoreError> {
+        timed("key_event_count", self.0.key_event_count(t, s, kind, sender)).await
+    }
+
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         timed("key_head", self.0.key_head(t, s)).await
     }

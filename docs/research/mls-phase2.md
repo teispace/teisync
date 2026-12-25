@@ -290,8 +290,11 @@ scheduled phase-1 rotation (§7.4, §7.5) as the post-quantum anchor.
 Adds need each device's key package, which no earlier design named. A device posts one (`MlsKind::KeyPackage`,
 signed by its account) in each space it belongs in the group of and isn't: an MLS space, or a phase-1 space the policy
 would switch (more members than the threshold). Every device keeps the packages of member devices not in the group
-yet (stored apart, removed once the device is in), so whoever commits next adds them. The server stores them as
-key-event kind 11 for everyone.
+yet (stored apart by account and device, removed once the device is in), so whoever commits next adds them; a
+package counts only for a device its own account certified in the space when it arrives. The server stores them as
+key-event kind 11 for everyone, from their own account only (never relayed), and at most 4 per active device of the
+account over the space's life (every member downloads each one). A device whose package no commit took within 16
+epochs joins by an external commit instead.
 
 ### 8.3 The ratchet tree's channel
 
@@ -299,8 +302,10 @@ A joiner needs the tree of its welcome's epoch; at 12,500 leaves it is 4.3 MB (f
 far over a key event. The committer of each MLS epoch stores it on the server after its commit lands:
 `PUT /v1/spaces/{space}/mls/tree/{epoch}` (raw bytes, up to 24 MiB). The server checks, without reading MLS, that
 the poster started that MLS epoch (its `Rotate`) and is a member, and keeps the newest 16 epochs' trees per space
-(table `mls_trees`, migrations 0050 Postgres/SQLite and 0046 MySQL). Members and invitees read it with `GET`. A
-welcome whose tree isn't there yet waits (a 404 means "not yet" until the server would have pruned it); one whose tree
+(table `mls_trees`, migrations 0050 Postgres/SQLite and 0046 MySQL). The gateway checks the poster before it reads
+the body. Members and invitees read it with `GET`. A
+welcome whose tree isn't there yet waits (a 404 means "not yet", for up to 10 minutes and until the server would have
+pruned it); one whose tree
 doesn't fit, or a group that fell out of step, is replaced by an external commit from the newest group info no commit
 superseded (a phase-1 epoch may have come after it) and its tree, tried once per group info. The external joiner posts
 the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
@@ -360,8 +365,8 @@ the roughly 4x of a mid-range phone.
   device derives a key under it, leaves the honest devices out of step until they join again. Publishing revocations
   in the key log (a wire addition, an owner decision) would close both.
 - **A key package's signature** is checked only when a commit adds it; one that fails is left out of the commit and
-  dropped (its certificate, suite and lifetime are checked when it arrives). The server can't tell packages apart, so
-  a member can still post many; devices keep the newest per device.
+  dropped (its certificate, suite and lifetime are checked when it arrives). The server caps packages per account,
+  not per device (it doesn't read them); devices keep the newest per device.
 - **Old builds and offline devices**: a member device without the `mls` feature, or one that never posts a key
   package, can't read the space's MLS epochs until it is added; the switch doesn't wait for every device.
 - The committer's own pending commit lives in memory: a restart between posting and the key log's echo leaves the
