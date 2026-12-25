@@ -50,7 +50,7 @@ jobs:
       seconds: ${{ steps.plan.outputs.seconds }}
       also: ${{ steps.plan.outputs.also }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - id: plan
@@ -111,7 +111,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
@@ -147,7 +147,7 @@ jobs:
             awk '$1 == "start" {s[$2] = 1} $1 == "end" {delete s[$2]} END {for (k in s) print "seed " k ": never ended"}' \
               "$RUNNER_TEMP/out/progress.txt" | tee -a "$RUNNER_TEMP/out/summary.txt"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
           name: sim-${{ matrix.shard }}
@@ -172,7 +172,7 @@ jobs:
       # assertions on, so an overflow is a crash here rather than a wrapped value.
       FUZZ: cargo +nightly fuzz run -O -a --target x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup toolchain install nightly --profile minimal
@@ -184,7 +184,7 @@ jobs:
         with:
           tool: cargo-fuzz
       # Each night starts from the corpus the last one left, so coverage grows night to night.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -200,7 +200,7 @@ jobs:
       - name: Minimize the corpus
         if: success()
         run: cargo +nightly fuzz cmin -O -a --target x86_64-unknown-linux-gnu "$TARGET"
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         if: always() && github.event_name != 'pull_request' && hashFiles(format('fuzz/corpus/{0}/*', matrix.target)) != ''
         with:
           path: fuzz/corpus/${{ matrix.target }}
@@ -217,7 +217,7 @@ jobs:
             timeout 300 cargo +nightly fuzz tmin -O -a --target x86_64-unknown-linux-gnu "$TARGET" "$f" || true
           done
           cp -r fuzz/artifacts/"$TARGET" "$RUNNER_TEMP/out/artifacts" || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure() || cancelled()
         with:
           name: fuzz-${{ matrix.target }}
@@ -233,7 +233,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           path: results

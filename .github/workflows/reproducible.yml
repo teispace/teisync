@@ -30,7 +30,7 @@ jobs:
       rust-image: ${{ steps.pin.outputs.rust-image }}
       runtime-image: ${{ steps.pin.outputs.runtime-image }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: pin
@@ -55,7 +55,7 @@ jobs:
       RUST_IMAGE: ${{ needs.inputs.outputs.rust-image }}
       RUNTIME_IMAGE: ${{ needs.inputs.outputs.runtime-image }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
@@ -81,13 +81,13 @@ jobs:
             echo "index $(sha256sum image/index.json | cut -d' ' -f1)"
             (cd image/blobs/sha256 && sha256sum -- * | sed 's/^/blob /')
           } | tee "$RUNNER_TEMP/digests.txt"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.copy }}
           path: ${{ runner.temp }}/digests.txt
           retention-days: 7
       # The binaries themselves, to look inside with diffoscope when `compare` finds a difference.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-${{ matrix.copy }}
           path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}/out/teisync-server
@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digests-*
       - run: |
