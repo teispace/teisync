@@ -160,10 +160,11 @@ or server space the server refuses a create or set (from a device or the backend
 record of its target collection: `invalid`, with a message starting `missing_ref`. A target created earlier in the
 same push, or by the change itself, counts; one in Trash doesn't; null always goes through. Deleting a record strict
 refs point at is allowed, and those references dangle as any `ref` may: when a delete and a new reference race, the
-server's order decides which is refused. The server can't read private spaces, so there a strict ref is a `ref` (and a
-strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving records to another space (leaving with
-one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
-are unchanged.
+server's order decides which is refused. A change a device pushes again after a server restore (§6.5) isn't checked:
+the server took it once, before the restore, and its target's change may come back after it (#445). The server can't
+read private spaces, so there a strict ref is a `ref` (and a strict ref can't be `server_encrypt`ed: the server checks
+it in clear). Moving records to another space (leaving with one's records) leaves out strict refs to records that
+stay behind. No kind, op or encoding is added; existing kinds are unchanged.
 
 **Resettable `max` and `min`** (`resettable = true` on a `max` or `min` field, #158) add an op and a field state.
 Every write is a `Reset` op carrying a generation and a value, and once one has written the field its state is
@@ -603,7 +604,7 @@ since the server opens old values by it.
 | S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles; for the account feed, each space's heads, the next cursor, whether the list is partial, spaces left and a digest of the whole list (§6.3) |
 | C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
 | S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
-| C→S | `Push` | change sets, ordered per space |
+| C→S | `Push` | change sets, ordered per space, and how many of them, first, go again after a restore (§6.5) |
 | S→C | `PushResult` | per change: `accepted{seq}`, `rewritten{seq, ops}`, `duplicate{seq}` or `rejected{code, retryable}` |
 | S→C | `Changes` | space or bucket, `from..to`, change sets (envelope and ciphertext in private spaces) |
 | S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, the change each latest kv key keeps, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
@@ -949,10 +950,19 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     sequence in the space may too within 14 days of the restore. Its commit clears the mark. Changes at or below the stored seq are
     answered `duplicate`, by change id while the dedupe row is there and by device seq after.
   - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
-    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
-    epoch from every `Welcome`. When it changes, the device:
+    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and an empty
+    copy of each one the server refused for good, which took its turn in the device sequence: a server restored
+    from before the refusal waits for that turn, and the empty copy takes it again ("Couldn't sync" keeps the change
+    as the refusal listed it, and nothing is undone or applied again, whatever the restored server answers). It
+    notes the epoch from every `Welcome`. When it changes, the device:
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
-      it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
+      it reads. A push says how many of its changes, from the first, go again (`Push.again`): those queued, and
+      those of its outbox it pushed before the restore with no answer back (the old server may have taken them).
+      The server doesn't refuse those for a strict ref at no live record (`missing_ref`, §4.2): it took them once,
+      and devices push again each on its own, so a reference may come back before its target, or the target not at
+      all. Every other check holds, and a new write is still checked. The device's count decides, since a server
+      can't always tell it was restored (a backup from before any device sequence, with its epoch row deleted); a
+      strict ref is no access rule, as a member may delete its target (#445). They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
       is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
       private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
@@ -967,8 +977,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       (`_ts_restored`), so what other devices push again applies once more on top, and its own queued changes show
       on top of the snapshot until the server takes them (an accepted one goes into the confirmed state, a
       `duplicate` is in it already);
-    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
-      log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
+    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it (and only an
+      empty copy is kept, for its turn); read from the log, they stay in the confirmed state, where the server
+      accepted them once, and the whole change stays kept, so a later restore takes it back too. A mutation the server re-runs
       with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's

@@ -169,6 +169,9 @@ const ENGINE_DDL: &[&str] = &[
 /// them when it opens; rows it holds read NULL there.
 const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_key_device", "account", "BLOB"),
+    // An outbox change's pushes: NULL never pushed; 1 pushed to this server; 2 pushed before a server restore, so
+    // the old server may have taken it without its answer coming back (design §6.5, #445).
+    ("_ts_outbox", "sent", "INTEGER"),
     // The blob field a queued upload is for and its media type (design §9, upload policies).
     ("_ts_blob", "field", "TEXT"),
     ("_ts_blob", "media_type", "TEXT"),

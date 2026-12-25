@@ -193,7 +193,7 @@ async fn device(sh: Arc<Shared>, subject: String) {
             }
             in_flight = std::mem::take(&mut queued);
             totals.pushes.fetch_add(1, Ordering::Relaxed);
-            tx.send(send(&mut codec, Outgoing::Push { space, changes })).await.unwrap();
+            tx.send(send(&mut codec, Outgoing::Push { space, changes, again: 0 })).await.unwrap();
         }
     }
 }

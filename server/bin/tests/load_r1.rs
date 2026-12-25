@@ -185,7 +185,7 @@ async fn device(sh: Arc<Shared>, subject: String, space: SpaceId, writer: bool) 
                 };
                 in_flight = Some(Instant::now());
                 totals.pushed.fetch_add(1, Ordering::Relaxed);
-                tx.send(send(&mut codec, Outgoing::Push { space, changes: vec![Envelope::Plain(change)] })).await.unwrap();
+                tx.send(send(&mut codec, Outgoing::Push { space, changes: vec![Envelope::Plain(change)], again: 0 })).await.unwrap();
             }
         }
     }

@@ -115,7 +115,7 @@ async fn write(addr: &str, subject: &str, device: DeviceId, spaces: &[SpaceId], 
     let mut link = Link::open(addr, subject).await;
     link.send(Outgoing::Hello { device, schema: 1, cursors: vec![], account: None }).await;
     for &space in spaces {
-        link.send(Outgoing::Push { space, changes: vec![change(space, device, seq)] }).await;
+        link.send(Outgoing::Push { space, changes: vec![change(space, device, seq)], again: 0 }).await;
         loop {
             if let Incoming::PushResult { space: s, results } = link.next().await
                 && s == space

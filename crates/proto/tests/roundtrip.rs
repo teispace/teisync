@@ -265,7 +265,7 @@ fn push_frame() -> Frame {
     let change = pb::ChangeEnvelope {
         body: Some(pb::change_envelope::Body::Plain(ChangeSetMsg::try_from(change_set()).unwrap())),
     };
-    Frame { body: Some(Body::Push(pb::Push { request_id: 1, changes: vec![change; 8] })) }
+    Frame { body: Some(Body::Push(pb::Push { request_id: 1, changes: vec![change; 8], again: 0 })) }
 }
 
 #[test]

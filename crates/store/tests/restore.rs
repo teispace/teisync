@@ -157,3 +157,73 @@ fn a_snapshot_read_after_a_restore_keeps_queued_changes_and_counts_once() {
     s.apply_remote(space, &[(Seq(2), cs_b), (Seq(3), cs_c)]).unwrap();
     assert_eq!(shown(&s), all, "c applies again, b isn't counted twice");
 }
+
+/// A change the server refused for good took its turn in the device sequence. A server restored from before the
+/// refusal forgets it and waits for that turn, so an empty copy goes again after a restore, between the accepted
+/// changes kept around it, and takes it once more. "Couldn't sync" keeps the change as the refusal listed it, and
+/// its effects stay undone whatever the restored server answers.
+#[test]
+fn a_change_refused_before_a_restore_takes_its_turn_again() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let mut ids = Vec::new();
+    for body in ["first", "refused", "third"] {
+        let ((), change) = s.write(space, |w| w.create("note", [("body", body.into())]).map(|_| ())).unwrap();
+        ids.push(change.unwrap());
+    }
+    s.ack(ids[0], Seq(1)).unwrap();
+    s.reject(ids[1], "invalid", "missing_ref: note.pin points at nothing").unwrap();
+    s.ack(ids[2], Seq(2)).unwrap();
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 2, "the refused create is undone");
+    let listed = s.couldnt_sync().unwrap();
+
+    for (epoch, refused_again) in [([2; 16], false), ([3; 16], true)] {
+        assert!(s.note_backend_epoch(epoch).unwrap());
+        let queue = s.pending_within(space, 10, usize::MAX).unwrap();
+        assert_eq!(queue.iter().map(|cs| cs.change_id).collect::<Vec<_>>(), ids, "in device sequence order");
+        assert!(queue[1].ops.is_empty() && queue[1].mutation.is_none(), "only its turn goes again");
+        assert!(s.pending(space, 10).unwrap().is_empty(), "nothing the app hasn't seen sync");
+        s.ack(ids[0], Seq(1)).unwrap();
+        if refused_again {
+            // A server that still remembers the refusal answers with its code alone.
+            s.reject(ids[1], "invalid", "invalid").unwrap();
+        } else {
+            s.ack(ids[1], Seq(2)).unwrap();
+        }
+        s.ack(ids[2], Seq(3)).unwrap();
+        assert_eq!(s.repush_count().unwrap(), 0);
+        assert_eq!(s.couldnt_sync().unwrap(), listed, "listed as the refusal listed it");
+        assert_eq!(s.list(space, "note", false).unwrap().len(), 2, "its effects stay undone");
+    }
+}
+
+/// A change the server accepted, then refused when pushed again after a restore while its effects are still in the
+/// confirmed state (read from the log, no snapshot since), stays shown. So it stays kept whole: a second restore,
+/// from before it, pushes the whole change again (where its target is live, the server takes it), not just its
+/// turn, which would leave the device with values no server has.
+#[test]
+fn a_change_refused_on_a_push_again_but_still_shown_goes_again_whole() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let ((), c) = s.write(space, |w| w.create("note", [("body", "kept".into())]).map(|_| ())).unwrap();
+    let c = c.unwrap();
+    s.ack(c, Seq(1)).unwrap();
+
+    // The first restore lost it, and the restored server refuses it now: it stays shown, where it was accepted.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    s.reject(c, "invalid", "missing_ref: note.pin points at nothing").unwrap();
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 1, "still shown");
+
+    // A second restore, from before it: the whole change goes again, and the server takes it.
+    assert!(s.note_backend_epoch([3; 16]).unwrap());
+    let queue = s.pending_within(space, 10, usize::MAX).unwrap();
+    assert_eq!(queue.iter().map(|cs| cs.change_id).collect::<Vec<_>>(), vec![c]);
+    assert!(!queue[0].ops.is_empty(), "the whole change, not only its turn");
+    s.ack(c, Seq(1)).unwrap();
+    assert_eq!(s.repush_count().unwrap(), 0);
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 1);
+}

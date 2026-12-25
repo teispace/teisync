@@ -635,8 +635,9 @@ impl SyncEngine {
     ) -> Result<(), StoreError> {
         self.in_flight.remove(&space);
         let mut retry_later = false;
-        // Whether the server took any of the batch: then a change refused for now (the server takes so many per
-        // push) goes up again at once, in the next push, without a pause.
+        // Whether the server answered any of the batch for good (took it, or refused it for good): then a change
+        // refused for now (the server takes so many per push) goes up again at once, in the next push, without a
+        // pause, and once the queue has drained the subscriptions are read again for the own writes it holds.
         let mut progress = false;
         for (change, outcome) in results {
             match outcome {
@@ -671,6 +672,8 @@ impl SyncEngine {
                     break;
                 }
                 PushOutcome::Rejected { kind, message, retryable: false } => {
+                    // The queue moved on: a last batch the server only refused still ends it.
+                    progress = true;
                     store.reject(change, kind.code(), &message)?;
                 }
             }
@@ -1227,8 +1230,17 @@ impl SyncEngine {
         let changes: Vec<Envelope> =
             pending.into_iter().map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok()).collect();
         if !changes.is_empty() {
+            // The queue's changes going again after a server restore come first (design §6.5).
+            let mut again = 0;
+            for e in &changes {
+                if !store.pushed_again(e.change_id())? {
+                    break;
+                }
+                again += 1;
+            }
+            store.pushed(&changes.iter().map(Envelope::change_id).collect::<Vec<_>>())?;
             self.in_flight.insert(space, changes.len());
-            out.push(Action::Send(Outgoing::Push { space, changes }));
+            out.push(Action::Send(Outgoing::Push { space, changes, again }));
         }
         Ok(())
     }
