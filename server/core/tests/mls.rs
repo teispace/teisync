@@ -435,8 +435,8 @@ async fn the_committer_stores_the_ratchet_tree() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Revoked devices in the log (#186): an account publishes only devices the server took from it, and only in an MLS
-/// space; a member relays one after a restore whatever the server holds now.
+/// Revoked devices in the log (#186): an account publishes only devices the server revoked for it, and only in an MLS
+/// space; a relayed entry is held to the same check.
 #[tokio::test]
 async fn an_account_publishes_only_devices_it_revoked() {
     let (server, tenant, path) = server().await;
@@ -459,7 +459,13 @@ async fn an_account_publishes_only_devices_it_revoked() {
     // Not a device the account still has: a revoked device that can still sign in can't put the others out.
     let mut log = s.log.clone();
     let active = vec![Fixture::entry(&mut log, &bob, revoke(vec![phone, tablet]))];
-    assert_eq!(refused(s.post(&bob, log, active).await), ErrorKind::Forbidden);
+    assert_eq!(refused(s.post(&bob, log, active.clone()).await), ErrorKind::Forbidden);
+    // Nor relayed by another member (signed with a stolen root key, say): the same check, for the signer's account.
+    assert_eq!(refused(s.post(&alice, s.log.clone(), active).await), ErrorKind::Forbidden, "relayed");
+    // Nor a device the server never knew for the account: only devices it revoked.
+    let mut log = s.log.clone();
+    let unknown = vec![Fixture::entry(&mut log, &bob, revoke(vec![DeviceId::new_random()]))];
+    assert_eq!(refused(s.post(&bob, log, unknown).await), ErrorKind::Forbidden);
     // The revoked one, with the commit that takes it out: the log owes that epoch.
     let mut log = s.log.clone();
     let entry = Fixture::entry(&mut log, &bob, revoke(vec![phone]));

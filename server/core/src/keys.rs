@@ -879,24 +879,24 @@ impl<S: SyncStore> Server<S> {
                     {
                         return Err(refused(ErrorKind::Forbidden, "an ML-KEM key the account didn't publish"));
                     }
-                    // An account revokes in the log (#186) only devices the server took away from it: a device it
-                    // revoked that can still sign in as the account can't use this to put its account's other devices
-                    // out. Relayed entries (after a restore) aren't held to it: the server may have lost the removal.
-                    if let Action::RevokeDevices { devices } = e.action()
-                        && !relayed
-                    {
-                        let active: std::collections::BTreeSet<DeviceId> = self
+                    // An account revokes in the log (#186) only devices the server took away from it, also when a
+                    // member relays the entry: one signed with a revoked device's root key can't put its account's
+                    // active devices out for good (the log never takes a revocation back).
+                    if let Action::RevokeDevices { devices } = e.action() {
+                        let signer =
+                            if relayed { self.account_of(tenant, &mut accounts, e.author().0).await? } else { account };
+                        let revoked: std::collections::BTreeSet<DeviceId> = self
                             .store
-                            .account_devices(tenant, account)
+                            .account_devices(tenant, signer)
                             .await?
                             .into_iter()
-                            .filter(|d| d.revoked_ms.is_none())
+                            .filter(|d| d.revoked_ms.is_some())
                             .map(|d| d.device)
                             .collect();
-                        if devices.iter().any(|d| active.contains(d)) {
+                        if devices.iter().any(|d| !revoked.contains(d)) {
                             return Err(refused(
                                 ErrorKind::Forbidden,
-                                "a revocation of a device the account still has",
+                                "a revocation of a device the server didn't revoke for the account",
                             ));
                         }
                     }

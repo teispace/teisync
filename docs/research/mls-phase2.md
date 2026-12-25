@@ -398,8 +398,10 @@ step meanwhile). Now:
 - **Who posts it.** The revoking device, in the rekey of each MLS space (`SetBox`, `RevokeDevices`, `Rotate` and the
   commit that takes the leaves out). A revocation from before the space switched, or a rekey that didn't get through,
   goes with the next commit of any of the account's devices (`mls_commit_events`).
-- **Server.** The log's rules, and for the account's own post: no device it names is still active on the server (a
-  revoked device that can still sign in can't put the others out). A relay after a restore goes by the log alone.
+- **Server.** The log's rules, and every device it names must be one the server revoked for the signer's account,
+  also when a member relays the entry (a revoked device that can still sign in, or a member relaying an entry signed
+  with a stolen root key, can't put the account's active devices out). A relay after a restore that lost the
+  revocation is refused until the server has it again.
 - **Found by the simulation, fixed with it.**
   - A device builds no switch, commit or rekey while its last post to the space is on its way. Built then, it replaced the pending commit that the log kept.
   - A device commits only once it holds the previous epoch's key. A `Rotate` can arrive before its commit when a batch is split across pull pages.
@@ -409,5 +411,7 @@ step meanwhile). Now:
 - **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
   commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
   it doesn't check out. Key packages of such devices are dropped. A device named there posts no key package and asks
-  for no tree. The devices an account revoked that its log doesn't name yet count only for what its own devices commit,
-  not for checking others' commits, so every member checks a commit the same way.
+  for no tree. The devices an account revoked that its log doesn't name yet count for what its own devices commit,
+  not for checking which leaves others' commits keep, so every member checks those the same way; a commit sent by one of
+  them is still refused by the account's own devices (a revoked phone can't take the account's other devices out
+  before the entry lands).

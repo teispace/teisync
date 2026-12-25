@@ -61,7 +61,7 @@ use teisync_crypto::keys::{AccountKeys, DeviceCert};
 use teisync_crypto::membership::ROLE_ADMIN;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap, RecoveryCode, passkey_ref};
 use teisync_crypto::wrap::Recipient;
-use teisync_foundation::{AccountId, Clock, DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode};
 use teisync_store::Store;
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -562,8 +562,19 @@ impl Keys {
             // Watched from before the attempt, so events that land while it runs count.
             let mut moved = self.received.subscribe();
             let before = self.ring.key_cursor(space);
-            let Some(events) = self.rekey_events(space, certs)? else { return Ok(()) };
-            match self.post(space, events).await {
+            let posted = match self.rekey_events(space, certs)? {
+                Some(events) => self.post(space, events).await,
+                // Nothing to build only because this device's last post to the space hasn't come back yet: not done.
+                // It waits for the log to move, as after a conflict, and fails as one when it doesn't in time.
+                None if self.ring.holding(space) => Err(Error::Server {
+                    status: 409,
+                    message: "this device's last key events of the space haven't come back yet".into(),
+                    kind: Some(ErrorKind::Conflict),
+                    retry_after_ms: None,
+                }),
+                None => return Ok(()),
+            };
+            match posted {
                 Err(e @ Error::Server { status: 409, .. }) => {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(e);
@@ -1513,6 +1524,24 @@ mod tests {
             .await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_revoke_isnt_done_while_this_devices_last_post_hasnt_come_back() {
+        let (keys, _) = offline_keys();
+        let space = SpaceId::new_v7(1);
+        {
+            let mut store = keys.store.lock().unwrap();
+            keys.ring.hold(&mut store, space, Seq(5)).unwrap();
+        }
+        // Nothing comes back before the deadline: the space was never rekeyed, and the revoke says so.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let r = keys.rekey_space(space, &[], deadline).await;
+        assert!(matches!(r, Err(Error::Server { status: 409, .. })), "{r:?}");
+        assert_eq!(tokio::time::Instant::now(), deadline, "it waited for the post to come back until the deadline");
+        // A space with nothing held and nothing to move is done at once.
+        let r = keys.rekey_space(SpaceId::new_v7(2), &[], tokio::time::Instant::now()).await;
+        assert!(r.is_ok(), "{r:?}");
     }
 
     #[tokio::test(start_paused = true)]
