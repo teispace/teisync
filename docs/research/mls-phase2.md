@@ -233,8 +233,9 @@ it like any wrap.
 
 History: a commit may carry `prev`, a `ChainLink`: the previous epoch's key sealed under the new epoch key's `prev`
 subkey (XChaCha20-Poly1305, associated data `teisync/v1/prev ‖ space ‖ n ‖ prev`). The switch's commit links the
-first MLS epoch to the last phase-1 epoch. A commit that adds an account without history, and an external commit
-(its author lacks the previous key), carry none; an admin can still hand out old keys with wraps.
+first MLS epoch to the last phase-1 epoch. A commit that adds an account without history carries none, and so does
+an external commit whose author lacks the previous key (§8.8: one whose author holds it carries the link); an admin
+can still hand out old keys with wraps.
 
 ### 7.5 Policy
 
@@ -254,7 +255,7 @@ benchmark; §8.7 says what is still open.)
   MB, far over 64 KiB. It needs its own delivery (a blob, or rebuilt from the log), decided with the library.
 - Device-side processing of `KeyPayload::Mls` (devices skip it today), the anchor wrap on adds, the time of the last
   phase-1 epoch for the scheduled rotation, and the wiring of `GroupKeysPolicy` into the background key task.
-- The app setting through the C ABI and the Swift and Kotlin wrappers (a client.v1 `OpenRequest` field).
+- The app setting through the C ABI and the Swift and Kotlin wrappers: done (§8.5, `OpenRequest.auto_mls`).
 - Simulation with MLS and phase-1 spaces side by side, and the commit benchmark (§5).
 
 ## 8. mls-rs integration (#186)
@@ -333,6 +334,11 @@ root node is blank (or carries more than half a block of unmerged leaves). That 
 any commit encrypts to its own block's leaves and about one node per level. At the 200-member switch (about 500
 leaves) that is about 8 commits; at 12,500 leaves about 200, spread over the devices that come online.
 
+Who turns it on: Rust apps set the policy with `Config::group_keys`; apps on the C ABI set the switch with
+`OpenRequest.auto_mls` (field 12, `optional bool`), which Swift and Kotlin take as `autoMls` at open. Absent leaves
+the engine's default (off); `true` turns the switch on at the default threshold (200 members); `false` keeps every
+space in phase 1. The threshold and the rotation interval stay at their defaults there.
+
 ### 8.6 Measurements
 
 `cargo bench -p teisync-bench --bench mls` (Apple M5 Pro, release, 12,500 leaves of 5,000 accounts; other builds
@@ -353,26 +359,59 @@ the roughly 4x of a mid-range phone.
 
 ### 8.7 Still open
 
-- **Simulation** with MLS and phase-1 spaces side by side (§5): the client tests run the whole flow (switch, joins,
-  removal, a non-admin's revocation, the post-quantum rotation, an add under the new anchor, a restart, an external
-  join) on real keyrings, but not under the simulator's faults.
+- **Simulation** (done): `crates/sim` runs an MLS private space beside the phase-1 one in 60% of the seeds that have a
+  private space and no server restore, under the simulator's faults (drops, cuts, partitions, stalls, device and
+  server restarts, offline devices, clock skew). Server restores with an MLS space are still open: a restored server
+  loses commits the devices' groups moved on with. The admin's
+  device switches it, the second account joins it by key packages and a commit, devices fetch and upload trees and
+  join by welcomes or external commits, and a revocation goes in its log. After healing every member device holds
+  the newest epoch's key and the same state (so it opened every change written there), and the revoked device, fed the
+  whole key log, opens nothing from the revocation's epoch on.
 - **Joining is slow at 12,500 leaves** (about 5 s on the Mac): mls-rs checks the whole tree without `tree_index`.
-- **Revocation is visible only to the revoking account's devices.** What is done without a wire change: a device a
-  commit removed while its account stayed (revoked) never joins again by itself (no key package, no external join);
-  every device bars a leaf removed while its account stayed from coming back (by an external commit or anyone's add);
-  the revoking account's devices treat the devices it revoked as uncertified, and devices it links later stay in. What
-  remains: a revoked device that still holds the account's root key and runs other code can post a key package under a
-  new device id (a new certificate), which an admin's device adds; and its forged external commit, though no honest
-  device derives a key under it, leaves the honest devices out of step until they join again. Publishing revocations
-  in the key log (a wire addition, an owner decision) would close both.
+- **Revocation** (done, §8.8): devices revoked in an MLS space are published in its log, and every member keeps them
+  out. What stays as in phase 1: a revoked device that can still sign in as the account (or a colluding server) can
+  certify a new device id and post its key package, and can post an external commit that every device refuses but
+  that still takes its epoch until the devices join again.
 - **A key package's signature** is checked only when a commit adds it; one that fails is left out of the commit and
   dropped (its certificate, suite and lifetime are checked when it arrives). The server caps packages per account,
   not per device (it doesn't read them); devices keep the newest per device.
 - **Old builds and offline devices**: a member device without the `mls` feature, or one that never posts a key
   package, can't read the space's MLS epochs until it is added; the switch doesn't wait for every device.
 - The committer's own pending commit lives in memory: a restart between posting and the key log's echo leaves the
-  device to join again by an external commit.
+  device to join again by an external commit. The epoch's tree then never reaches the server, so when that device
+  was the group's only member device, nobody can join or commit again (the simulation skips such restarts for now).
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
-- The app's opt-out through the C ABI and the Swift and Kotlin wrappers (a client.v1 `OpenRequest` field, which needs
-  the owner's sign-off); Rust apps set it with `Config::group_keys`.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.
+
+### 8.8 Revoked devices in the log
+
+A revoked device keeps the account's root key. Before this, only its own account's devices knew it was revoked: they
+took its leaf out and refused it, while the others would add a key package it posted or take its external commit,
+and each device of the account refused other members' commits that kept it until its removal landed (falling out of
+step meanwhile). Now:
+
+- **The entry.** `Action::RevokeDevices { devices }` (membership postcard tag 17): a member names devices of its own
+  account it revoked, 1 to 32 (`MAX_REVOKED_DEVICES`), each once and never again (a device the server revoked can't
+  register again), only in an MLS space (a phase-1 space leaves a revoked device out by the new box key, and builds
+  without MLS can't read the log of an MLS space anyway). The log keeps them per account (moved along a `Repin`) and
+  owes a new epoch, which any member may start.
+- **Who posts it.** The revoking device, in the rekey of each MLS space (`SetBox`, `RevokeDevices`, `Rotate` and the
+  commit that takes the leaves out). A revocation from before the space switched, or a rekey that didn't get through,
+  goes with the next commit of any of the account's devices (`mls_commit_events`).
+- **Server.** The log's rules, and every device it names must be one the server revoked for the signer's account,
+  also when a member relays the entry (a revoked device that can still sign in, or a member relaying an entry signed
+  with a stolen root key, can't put the account's active devices out). A relay after a restore that lost the
+  revocation is refused until the server has it again.
+- **Found by the simulation, fixed with it.**
+  - A device builds no switch, commit or rekey while its last post to the space is on its way. Built then, it replaced the pending commit that the log kept.
+  - A device commits only once it holds the previous epoch's key. A `Rotate` can arrive before its commit when a batch is split across pull pages.
+  - The admin whose switch lost drops the group it made, so it takes the winner's welcome.
+  - An external commit carries a chain link when its author holds the previous epoch's key.
+  - The SDK tells its engine about keys gained when a fetched tree completes a join.
+- **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
+  commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
+  it doesn't check out. Key packages of such devices are dropped. A device named there posts no key package and asks
+  for no tree. The devices an account revoked that its log doesn't name yet count for what its own devices commit,
+  not for checking which leaves others' commits keep, so every member checks those the same way; a commit sent by one of
+  them is still refused by the account's own devices (a revoked phone can't take the account's other devices out
+  before the entry lands).

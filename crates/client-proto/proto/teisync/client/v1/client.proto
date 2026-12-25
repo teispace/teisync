@@ -444,6 +444,10 @@ message OpenRequest {
   // v4 mode): without one the open fails with UNSUPPORTED rather than write in the clear, and a wrong key fails with
   // INVALID. Ignored for an in-memory database.
   bytes store_key = 11;
+  // The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+  // space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+  // keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+  optional bool auto_mls = 12;
 }
 
 // Where the files API is and where files are kept on this device.

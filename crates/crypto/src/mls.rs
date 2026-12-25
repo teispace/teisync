@@ -13,8 +13,9 @@
 //!   the server.
 //! - **The log leads, MLS follows** ([`check_commit`]). A commit counts only when its signer started its epoch, its
 //!   sender is a device of a member account, every leaf it adds is a certified device of a member, every leaf it
-//!   removes is one the log let go (its account left, or the device is no longer certified, or it is the committer's
-//!   own account's), and after it every leaf belongs to a member. An external commit joins only a device of an
+//!   removes is one the log let go (its account left, or the device is no longer certified or revoked in the log, or it
+//!   is the committer's own account's), and after it every leaf belongs to a member and none is revoked in the log
+//!   (`Action::RevokeDevices`). An external commit joins only a device of an
 //!   account the log already names as a member (an accepted invitation or a membership), so a server that publishes
 //!   a group info can't add anyone.
 //! - **Epoch keys** ([`epoch_key`]): `EK[n]` comes from the MLS exporter of the epoch that the commit naming `n`
@@ -24,7 +25,7 @@
 //!   exporter but not the anchor.
 //! - **History** ([`ChainLink`]): MLS keeps no old epoch secrets, so a commit carries the previous epoch's key sealed
 //!   under the new one's `prev` subkey. A member who joins at epoch `n` walks the links back; a commit that adds an
-//!   account without history (or an external commit, whose author doesn't hold the previous key) carries none.
+//!   account without history (or an external commit whose author doesn't hold the previous key) carries none.
 
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
@@ -248,8 +249,9 @@ pub fn epoch_key(group: &dyn MlsGroup, space: SpaceId, epoch: u32, anchor: &Epoc
 /// Checks a commit against the membership log before the group applies it (research §3.4). `log` is the log as it
 /// stands where the commit comes in the key log (after the entries of its batch); `before` is the group's leaves;
 /// `info` is what [`MlsGroup::inspect_commit`] read; `certified` says whether a device is certified by its account
-/// and not revoked (by the certificates in the key log and the account's device list). A revoked device neither
-/// commits nor stays: every commit must take out the devices revoked since the last one.
+/// (by the certificates in the key log). A device its account revoked in the log ([`Log::device_revoked`]) counts as
+/// not certified, for every member alike: it neither commits nor stays, so every commit must take out the devices
+/// revoked since the last one.
 pub fn check_commit(
     log: &Log,
     before: &[Leaf],
@@ -258,6 +260,8 @@ pub fn check_commit(
     certified: impl Fn(&Leaf) -> bool,
 ) -> Result<(), CryptoError> {
     let refuse = |why| Err(CryptoError::Chain(why));
+    // A device its account revoked in the log is no device of the group, for every member alike.
+    let certified = |l: &Leaf| certified(l) && !log.device_revoked(&l.account, l.device);
     let MlsKind::Commit { external, .. } = event.kind() else { return refuse("not a commit") };
     if Some(event.space()) != log.space() {
         return refuse("a commit for another space");
@@ -314,6 +318,7 @@ pub fn check_commit(
 /// (so each commit takes out the devices of accounts that left and the devices revoked since), and when a device
 /// joins from a welcome.
 pub fn check_leaves(log: &Log, leaves: &[Leaf], certified: impl Fn(&Leaf) -> bool) -> Result<(), CryptoError> {
+    let certified = |l: &Leaf| certified(l) && !log.device_revoked(&l.account, l.device);
     if leaves.iter().any(|l| log.member(&l.account).is_none()) {
         return Err(CryptoError::Chain("the group has a device of an account the log doesn't list"));
     }
@@ -332,8 +337,25 @@ pub fn apply_commit(
     certified: impl Fn(&Leaf) -> bool,
     anchor: &EpochKey,
 ) -> Result<EpochKey, CryptoError> {
+    apply_commit_from(group, log, event, certified, |_| true, anchor)
+}
+
+/// [`apply_commit`], taking the commit only from a committer `committer_ok` accepts: a device takes no commit from
+/// one of its own account's devices it knows revoked, though the log doesn't name it yet (which leaves a commit may
+/// keep still goes by `certified` and the log alone, the same for every member).
+pub fn apply_commit_from(
+    group: &mut dyn MlsGroup,
+    log: &Log,
+    event: &MlsEvent,
+    certified: impl Fn(&Leaf) -> bool,
+    committer_ok: impl Fn(&Leaf) -> bool,
+    anchor: &EpochKey,
+) -> Result<EpochKey, CryptoError> {
     event.verify()?;
     let info = group.inspect_commit(event.message())?;
+    if !committer_ok(&info.committer) {
+        return Err(CryptoError::Chain("a commit from a device its account revoked"));
+    }
     check_commit(log, &group.leaves(), event, &info, certified)?;
     group.apply_commit(event.message())?;
     epoch_key(group, event.space(), event.epoch(), anchor)
@@ -423,7 +445,7 @@ mod tests {
     use super::double::{FakeGroup, commit};
     use super::*;
     use crate::delivery::KeyPayload;
-    use crate::membership::{Action, GroupKeys};
+    use crate::membership::{Action, GroupKeys, MAX_REVOKED_DEVICES};
 
     const SUITE: u16 = 0x0003;
 
@@ -625,6 +647,92 @@ mod tests {
         let removes = CommitInfo { committer: a1, external: false, adds: vec![], removes: vec![phone] };
         apply_commit(&mut ga, &w.log, &commit_event(&w, &w.alice, &removes, None), revoked, &anchor).unwrap();
         assert!(!ga.leaves().contains(&phone) && ga.leaves().contains(&b1));
+    }
+
+    #[test]
+    fn a_device_revoked_in_the_log_is_out_for_every_member() {
+        let mut w = world();
+        let anchor = EpochKey::generate(w.space, 1).unwrap();
+        // Revocations go in an MLS space's log only.
+        let mut phase1 = w.log.clone();
+        let revoke = Action::RevokeDevices { devices: vec![DeviceId::from_bytes([2; 16])] };
+        assert!(phase1.apply(phase1.sign(&w.bob, revoke.clone()).unwrap()).is_err());
+        let (mut ga, _, _) = switch(&mut w, &anchor);
+        let (a1, b1, phone) = (leaf(&w.alice, 1), leaf(&w.bob, 1), leaf(&w.bob, 2));
+        sign(&mut w.log, &w.bob, Action::Rotate { epoch: 3 });
+        let add = CommitInfo { committer: b1, external: false, adds: vec![phone], removes: vec![] };
+        apply_commit(&mut ga, &w.log, &commit_event(&w, &w.bob, &add, None), |_| true, &anchor).unwrap();
+        // Bob publishes the phone's revocation. Alice's device has no view of Bob's devices of its own (everything is
+        // certified to it), yet the log alone settles it: the space owes an epoch, and its commit takes the phone out.
+        sign(&mut w.log, &w.bob, revoke.clone());
+        assert!(w.log.device_revoked(&w.bob.identity_public(), phone.device));
+        assert!(!w.log.device_revoked(&w.alice.identity_public(), phone.device), "only Bob's device of that id");
+        assert!(w.log.pending_rotation());
+        // Not twice, not empty, not too many, and only by a member about its own account.
+        let mut again = w.log.clone();
+        assert!(again.apply(again.sign(&w.bob, revoke).unwrap()).is_err());
+        assert!(again.apply(again.sign(&w.bob, Action::RevokeDevices { devices: vec![] }).unwrap()).is_err());
+        let many: Vec<DeviceId> =
+            (0..=MAX_REVOKED_DEVICES as u8).map(|i| DeviceId::from_bytes([100 + i; 16])).collect();
+        assert!(again.apply(again.sign(&w.bob, Action::RevokeDevices { devices: many }).unwrap()).is_err());
+        let carol = AccountKeys::generate().unwrap();
+        let stranger = Action::RevokeDevices { devices: vec![DeviceId::from_bytes([9; 16])] };
+        assert!(again.apply(again.sign(&carol, stranger).unwrap()).is_err());
+        sign(&mut w.log, &w.alice, Action::Rotate { epoch: 4 });
+        let all = |_: &Leaf| true;
+        let keeps = CommitInfo { committer: a1, external: false, adds: vec![], removes: vec![] };
+        assert_eq!(
+            check_commit(&w.log, &ga.leaves(), &commit_event(&w, &w.alice, &keeps, None), &keeps, all),
+            Err(CryptoError::Chain("the group keeps a revoked device"))
+        );
+        // Alice (not Bob) takes it out: allowed by the log, though the phone's account stays.
+        let removes = CommitInfo { committer: a1, external: false, adds: vec![], removes: vec![phone] };
+        apply_commit(&mut ga, &w.log, &commit_event(&w, &w.alice, &removes, None), all, &anchor).unwrap();
+        // It can't come back: not by an add, not by its own external commit (it still holds Bob's root key).
+        let mut log = w.log.clone();
+        log.apply(log.sign(&w.bob, Action::Rotate { epoch: 5 }).unwrap()).unwrap();
+        let ev = |info: &CommitInfo| {
+            let kind = MlsKind::Commit { external: info.external, prev: None };
+            MlsEvent::new(&w.bob, w.space, 5, kind, commit(info)).unwrap()
+        };
+        let readd = CommitInfo { committer: b1, external: false, adds: vec![phone], removes: vec![] };
+        assert_eq!(
+            check_commit(&log, &ga.leaves(), &ev(&readd), &readd, all),
+            Err(CryptoError::Chain("the commit adds a device the log doesn't name"))
+        );
+        let join = CommitInfo { committer: phone, external: true, adds: vec![phone], removes: vec![] };
+        assert_eq!(
+            check_commit(&log, &ga.leaves(), &ev(&join), &join, all),
+            Err(CryptoError::Chain("an external commit adds its own certified device only"))
+        );
+        // A welcome into a group that still has it doesn't check out either.
+        assert!(check_leaves(&log, &[a1, b1, phone], all).is_err());
+        // The entry's wire tag: additive, after `SetGroupKeys` (16).
+        let bytes = postcard::to_stdvec(&Action::RevokeDevices { devices: vec![phone.device] }).unwrap();
+        assert_eq!(bytes[..2], [17, 1]);
+    }
+
+    #[test]
+    fn a_commit_from_a_device_its_account_revoked_is_refused_before_the_log_says_so() {
+        let mut w = world();
+        let anchor = EpochKey::generate(w.space, 1).unwrap();
+        let (mut ga, _, _) = switch(&mut w, &anchor);
+        let (a1, b1, phone) = (leaf(&w.alice, 1), leaf(&w.bob, 1), leaf(&w.bob, 2));
+        sign(&mut w.log, &w.bob, Action::Rotate { epoch: 3 });
+        let add = CommitInfo { committer: b1, external: false, adds: vec![phone], removes: vec![] };
+        apply_commit(&mut ga, &w.log, &commit_event(&w, &w.bob, &add, None), |_| true, &anchor).unwrap();
+        // Bob revoked his phone; before his entry lands, the phone (it holds Bob's root key) commits Bob's laptop out.
+        sign(&mut w.log, &w.bob, Action::Rotate { epoch: 4 });
+        let out = CommitInfo { committer: phone, external: false, adds: vec![], removes: vec![b1] };
+        let ev = commit_event(&w, &w.bob, &out, None);
+        // Bob's own devices refuse it; others, who can't tell yet, take it.
+        let mine = |l: &Leaf| *l != phone;
+        assert_eq!(
+            apply_commit_from(&mut ga.clone(), &w.log, &ev, |_| true, mine, &anchor).err(),
+            Some(CryptoError::Chain("a commit from a device its account revoked"))
+        );
+        apply_commit_from(&mut ga, &w.log, &ev, |_| true, |_| true, &anchor).unwrap();
+        assert!(ga.leaves().contains(&a1));
     }
 
     #[test]

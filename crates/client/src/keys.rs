@@ -704,6 +704,17 @@ impl StoreKeyring {
         self.account_box(devices)?.ok_or(KeysError::Membership("no box key"))
     }
 
+    /// Notes this account's devices the server lists as revoked (`GET /v1/devices`), with [`Self::rotate_box`]: in MLS
+    /// spaces they go in the log ([`Action::RevokeDevices`]) and stay out of the group, also one that never announced
+    /// itself in a space. Nothing without the `mls` feature.
+    pub fn note_revoked(&self, store: &mut Store, devices: &[DeviceId]) -> Result<(), StoreError> {
+        #[cfg(feature = "mls")]
+        self.mls_note_revoked(store, devices)?;
+        #[cfg(not(feature = "mls"))]
+        let _ = (store, devices);
+        Ok(())
+    }
+
     /// The [`AccountBox`] of the current generation for `devices` (this device is added), to hand it to a device
     /// that has none yet. `None` while the account uses the box derived from the root key.
     pub fn account_box(&self, devices: &[(DeviceId, Recipient)]) -> Result<Option<AccountBox>, KeysError> {
@@ -777,6 +788,11 @@ impl StoreKeyring {
     /// older box keys can't read what comes next, and the epoch whose key went out only in classic wraps ends. An
     /// invitee only moves its box.
     pub fn rekey_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        // Events this device posted haven't come back yet (its last rekey, say): built now, the rekey would start from
+        // a log behind them, and in an MLS space its commit would replace the one on its way.
+        if self.holding(space) {
+            return Ok(None);
+        }
         let me = self.account.identity_public();
         let to = self.box_recipient();
         let Some(mut log) = self.log(space) else { return Ok(None) };
@@ -804,6 +820,12 @@ impl StoreKeyring {
         }
         if member.is_none() {
             return Ok(Some(out));
+        }
+        // In an MLS space the devices this account revoked go in the log too, so every member's device leaves them out
+        // of the group (the commit of the epoch below takes them out).
+        #[cfg(feature = "mls")]
+        if let Some(revoke) = self.mls_revoke_entry(&mut log)? {
+            out.push(KeyPayload::Member(revoke).to_bytes()?);
         }
         // Under a parent this device isn't in, the moved box leaves the log waiting for an epoch another member starts.
         out.extend(self.start_epoch(space, &mut log)?.unwrap_or_default());

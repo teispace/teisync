@@ -2074,12 +2074,25 @@ public nonisolated struct Teisync_Client_V1_OpenRequest: Sendable {
   /// INVALID. Ignored for an in-memory database.
   public var storeKey: Data = Data()
 
+  /// The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+  /// space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+  /// keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+  public var autoMls: Bool {
+    get {_autoMls ?? false}
+    set {_autoMls = newValue}
+  }
+  /// Returns true if `autoMls` has been explicitly set.
+  public var hasAutoMls: Bool {self._autoMls != nil}
+  /// Clears the value of `autoMls`. Subsequent reads from it will return its default value.
+  public mutating func clearAutoMls() {self._autoMls = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _files: Teisync_Client_V1_FilesConfig? = nil
   fileprivate var _windowTtlMs: UInt64? = nil
+  fileprivate var _autoMls: Bool? = nil
 }
 
 /// Where the files API is and where files are kept on this device.
@@ -9343,7 +9356,7 @@ nonisolated extension Teisync_Client_V1_Error: SwiftProtobuf.Message, SwiftProto
 
 nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".OpenRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}schema\0\u{3}schema_format\0\u{1}path\0\u{1}token\0\u{1}build\0\u{3}server_url\0\u{3}api_url\0\u{1}files\0\u{3}account_root\0\u{3}window_ttl_ms\0\u{3}store_key\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}schema\0\u{3}schema_format\0\u{1}path\0\u{1}token\0\u{1}build\0\u{3}server_url\0\u{3}api_url\0\u{1}files\0\u{3}account_root\0\u{3}window_ttl_ms\0\u{3}store_key\0\u{3}auto_mls\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9362,6 +9375,7 @@ nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, Swif
       case 9: try { try decoder.decodeSingularBytesField(value: &self.accountRoot) }()
       case 10: try { try decoder.decodeSingularUInt64Field(value: &self._windowTtlMs) }()
       case 11: try { try decoder.decodeSingularBytesField(value: &self.storeKey) }()
+      case 12: try { try decoder.decodeSingularBoolField(value: &self._autoMls) }()
       default: break
       }
     }
@@ -9405,6 +9419,9 @@ nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, Swif
     if !self.storeKey.isEmpty {
       try visitor.visitSingularBytesField(value: self.storeKey, fieldNumber: 11)
     }
+    try { if let v = self._autoMls {
+      try visitor.visitSingularBoolField(value: v, fieldNumber: 12)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -9420,6 +9437,7 @@ nonisolated extension Teisync_Client_V1_OpenRequest: SwiftProtobuf.Message, Swif
     if lhs.accountRoot != rhs.accountRoot {return false}
     if lhs._windowTtlMs != rhs._windowTtlMs {return false}
     if lhs.storeKey != rhs.storeKey {return false}
+    if lhs._autoMls != rhs._autoMls {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

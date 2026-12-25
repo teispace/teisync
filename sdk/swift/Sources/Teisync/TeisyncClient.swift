@@ -454,6 +454,9 @@ public final class TeisyncClient: @unchecked Sendable {
     /// nil.
     /// `windowTTL` (seconds) is how long a record from a window stays on the device after no window lists it; nil
     /// for the engine's default (7 days).
+    /// `autoMls` lets an admin's device switch a private space it administers to MLS group keys on its own once the
+    /// space has more than 200 members; `false` keeps every space on its phase-1 keys, nil leaves the engine's default
+    /// (off: no space moves to MLS on its own).
     public init(
         schema: String,
         format: SchemaFormat = .toml,
@@ -465,7 +468,8 @@ public final class TeisyncClient: @unchecked Sendable {
         files: FilesConfig? = nil,
         accountRoot: Data? = nil,
         windowTTL: TimeInterval? = nil,
-        storeKey: Data? = nil
+        storeKey: Data? = nil,
+        autoMls: Bool? = nil
     ) throws {
         guard tsync_v1_abi_version() == UInt32(TSYNC_ABI_VERSION) else {
             throw TeisyncError(.unsupported, "engine ABI \(tsync_v1_abi_version()), expected \(TSYNC_ABI_VERSION)")
@@ -492,6 +496,7 @@ public final class TeisyncClient: @unchecked Sendable {
             }
             req.windowTtlMs = UInt64(min(windowTTL, 1e15) * 1000)
         }
+        if let autoMls { req.autoMls = autoMls }
         let body: Data = try req.serializedBytes()
         var out: OpaquePointer?
         var reply = TsyncBytes(data: nil, len: 0, cap: 0)

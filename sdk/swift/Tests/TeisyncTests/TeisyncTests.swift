@@ -756,6 +756,16 @@ final class TeisyncTests: XCTestCase {
         client.close()
     }
 
+    func testAutoMlsIsAnOpenOption() async throws {
+        // On, off or the engine's default, with an account (whose keyring takes the setting): the engine opens.
+        for autoMls in [nil, true, false] as [Bool?] {
+            let client = try TeisyncClient(schema: schema, accountRoot: Data(repeating: 7, count: 32), autoMls: autoMls)
+            let spaces = try await client.spaces()
+            XCTAssertTrue(spaces.isEmpty)
+            client.close()
+        }
+    }
+
     func testEphemeralGrantsAndRecoveryOffline() async throws {
         let client = try TeisyncClient(schema: schema, windowTTL: 60)
         let space = newSpace()

@@ -668,6 +668,17 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun autoMlsIsAnOpenOption() = test {
+        // On, off or the engine's default, with an account (whose keyring takes the setting): the engine opens.
+        for (autoMls in listOf(null, true, false)) {
+            val root = ByteString.copyFrom(ByteArray(32) { 7 })
+            TeisyncClient(schema, accountRoot = root, autoMls = autoMls).use { client ->
+                assertTrue(client.spaces().isEmpty())
+            }
+        }
+    }
+
+    @Test
     fun accountsAndDerivedIds() = test {
         TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
             val card = client.accountCard()

@@ -70,5 +70,7 @@ in CI; if it disagrees with the tests, the tests are right.
 - `status()` streams the sync status (stopped, offline, connecting, live) for an offline banner.
 - A private space needs the account root key, kept in the Keychain and passed as `accountRoot` at every open
   ([Private spaces and keys](../concepts/private-spaces.md)).
+- `autoMls: true` lets an admin's device move a private space it administers to MLS group keys on its own once the
+  space has more than 200 members; left out, no space moves on its own.
 - `storeKey` encrypts the database file at rest; the engine refuses to open without a codec rather than write in the
   clear.

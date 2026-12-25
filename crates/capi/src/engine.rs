@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use prost::Message;
+use teisync::keys::GroupKeysPolicy;
 use teisync::{BoxFuture, Client, Config, FilesConfig, Link, Schema, Transport, WsTransport};
 use teisync_client_proto::pb::{self, Method};
 use teisync_foundation::ErrorKind;
@@ -60,6 +61,12 @@ pub(crate) struct Engine {
     spent: Arc<AtomicBool>,
 }
 
+/// The group-keys policy of `OpenRequest.auto_mls` (#186); none when absent, leaving the engine's default (the
+/// automatic switch to MLS off).
+fn group_keys(auto_mls: Option<bool>) -> Option<GroupKeysPolicy> {
+    auto_mls.map(|on| GroupKeysPolicy::default().with_auto_mls(on))
+}
+
 /// A transport for engines opened without a server URL: always offline.
 #[derive(Debug)]
 struct NoServer;
@@ -101,6 +108,9 @@ impl Engine {
         }
         if let Some(ms) = req.window_ttl_ms {
             config = config.window_ttl(Duration::from_millis(ms));
+        }
+        if let Some(policy) = group_keys(req.auto_mls) {
+            config = config.group_keys(policy);
         }
         let remote = Arc::new(methods::Remote::new(req.api_url.clone()));
         if !req.account_root.is_empty() {
@@ -362,5 +372,16 @@ mod tests {
         let Some(Err(e)) = outcome(panicked) else { panic!("a panic is an error") };
         assert_eq!(e.code(), pb::ErrorCode::Internal);
         assert_eq!(outcome(Ok(Ok(vec![1]))), Some(Ok(vec![1])));
+    }
+
+    #[test]
+    fn auto_mls_sets_the_switch_and_absent_keeps_the_default() {
+        assert_eq!(group_keys(None), None);
+        let on = group_keys(Some(true)).unwrap();
+        assert!(on.auto_mls);
+        assert_eq!(on, GroupKeysPolicy::default().with_auto_mls(true));
+        let off = group_keys(Some(false)).unwrap();
+        assert_eq!(off, GroupKeysPolicy::default());
+        assert!(!GroupKeysPolicy::default().auto_mls, "the switch stays off unless an app turns it on");
     }
 }

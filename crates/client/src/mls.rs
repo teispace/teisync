@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use teisync_crypto::CryptoError;
 use teisync_crypto::delivery::{KeyPayload, open_at_rest, seal_at_rest};
 use teisync_crypto::keys::{DevicePublic, EpochKey, SignPublic};
-use teisync_crypto::membership::{Action, GroupKeys, Log, ROLE_ADMIN};
+use teisync_crypto::membership::{Action, Entry, GroupKeys, Log, MAX_REVOKED_DEVICES, ROLE_ADMIN};
 use teisync_crypto::mls::{
     self, ChainLink, Leaf, MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MLS_TREES_KEPT, MlsEvent, MlsGroup, MlsKind,
 };
@@ -357,9 +357,10 @@ impl StoreKeyring {
         let me = self.account().identity_public();
         // A key package's device: who certified it in this space, read before the MLS state is locked.
         let certified_now = match ev.kind() {
-            MlsKind::KeyPackage => {
-                key_package_leaf(ev.message()).ok().and_then(|l| self.device_certified_by(space, l.device))
-            }
+            MlsKind::KeyPackage => key_package_leaf(ev.message())
+                .ok()
+                .filter(|l| !self.log(space).is_some_and(|log| log.device_revoked(&l.account, l.device)))
+                .and_then(|l| self.device_certified_by(space, l.device)),
             _ => None,
         };
         let mut guard = self.mls.lock();
@@ -375,9 +376,10 @@ impl StoreKeyring {
                 // when a commit adds it is dropped then. One per device: the newest replaces the one before.
                 let Ok(leaf) = check_key_package(ev.message(), now_ms()) else { return Ok(None) };
                 let in_group = sp.group.as_ref().is_some_and(|g| g.leaves().contains(&leaf));
-                // Only for a device its own account certified in this space, as it stands now (and not one this
-                // account revoked or a commit took out while its account stayed): a member can't put its package in
-                // for another account's device, nor mint packages for devices the log doesn't know.
+                // Only for a device its own account certified in this space, as it stands now (and not one its
+                // account revoked, in the log or as this device knows, or a commit took out while its account stayed):
+                // a member can't put its package in for another account's device, nor mint packages for devices the
+                // log doesn't know.
                 let certified = certified_now == Some(leaf.account)
                     && !(leaf.account == me && inner.revoked.contains(&leaf.device))
                     && !sp.meta.barred.contains(&package_key(&leaf));
@@ -448,6 +450,17 @@ impl StoreKeyring {
                     drop(guard);
                     return self.mls_joined(store, space, &log, epoch);
                 }
+                // Another admin's switch got in before this device's: the group this device made for its own is no
+                // group of the space. It joins by that switch's welcome (its key package stays), or by an external
+                // commit.
+                let first = log.group_keys_switches().iter().any(|(from, _)| *from == epoch);
+                if first && sp.pending.as_ref().is_some_and(|(e, c)| *e == epoch && c.as_slice() != ev.message()) {
+                    sp.group = None;
+                    sp.pending = None;
+                    sp.meta.group_epoch = 0;
+                    self.save_group(store, space, sp)?;
+                    return Ok(None);
+                }
                 if sp.welcome.is_some() {
                     if sp.queue.len() < MAX_QUEUE {
                         let row = [
@@ -471,21 +484,61 @@ impl StoreKeyring {
     }
 
     /// Whether `leaf` is a certified device of its account in `space`, by the certificates this device took, and
-    /// isn't one this account revoked or one a commit took out while its account stayed (a revoked device: its
-    /// account's certificate of it still verifies for everyone else).
+    /// isn't one a commit took out while its account stayed (a revoked device: its account's certificate of it still
+    /// verifies for everyone else). What commits are checked with; the checks add the devices revoked in the log
+    /// ([`Action::RevokeDevices`]), which every member sees alike. The devices this account revoked that the log
+    /// doesn't name yet count only for what this device commits ([`Self::commit_fn`]): checking others' commits
+    /// against them would leave this account's devices alone out of step until its revocation lands.
     fn certified_fn(&self, space: SpaceId) -> impl Fn(&Leaf) -> bool + use<> {
         let by = self.certified_by_of(space);
-        let me = self.account().identity_public();
         let inner = self.mls.lock();
-        let revoked = inner.revoked.clone();
         let barred: BTreeSet<([u8; 32], [u8; 16])> =
             inner.spaces.get(&space).map(|s| s.meta.barred.iter().copied().collect()).unwrap_or_default();
         drop(inner);
+        move |l: &Leaf| by.get(&l.device) == Some(&l.account) && !barred.contains(&(l.account.0, *l.device.as_bytes()))
+    }
+
+    /// The devices this device's commits keep or add in `space` (by `log`): certified ([`Self::certified_fn`]), not
+    /// revoked in the log, and not among this account's devices it revoked.
+    fn commit_fn(&self, space: SpaceId, log: &Log) -> impl Fn(&Leaf) -> bool + use<> {
+        let certified = self.certified_fn(space);
+        let me = self.account().identity_public();
+        let revoked = self.mls.lock().revoked.clone();
+        let in_log: BTreeSet<([u8; 32], DeviceId)> = log
+            .members()
+            .flat_map(|(a, _)| log.revoked_devices(&a).map(move |d| (a.0, d)).collect::<Vec<_>>())
+            .collect();
         move |l: &Leaf| {
-            by.get(&l.device) == Some(&l.account)
+            certified(l)
                 && !(l.account == me && revoked.contains(&l.device))
-                && !barred.contains(&(l.account.0, *l.device.as_bytes()))
+                && !in_log.contains(&(l.account.0, l.device))
         }
+    }
+
+    /// The entry that publishes, in `space`'s log, devices this account revoked that the log doesn't name yet (at most
+    /// [`MAX_REVOKED_DEVICES`]; the rest go in a later one), so every member's device leaves them out of the group
+    /// ([`Action::RevokeDevices`]). Applied to `log`. `None` outside an MLS space, for an account that isn't a member,
+    /// or with nothing to publish.
+    pub(crate) fn mls_revoke_entry(&self, log: &mut Log) -> Result<Option<Entry>, KeysError> {
+        let me = self.account().identity_public();
+        if !log.group_keys().is_mls() || log.switching().is_some() || log.deleted() || log.member(&me).is_none() {
+            return Ok(None);
+        }
+        let devices: Vec<DeviceId> = self
+            .mls
+            .lock()
+            .revoked
+            .iter()
+            .filter(|d| !log.device_revoked(&me, **d))
+            .take(MAX_REVOKED_DEVICES)
+            .copied()
+            .collect();
+        if devices.is_empty() {
+            return Ok(None);
+        }
+        let e = log.sign(self.account(), Action::RevokeDevices { devices })?;
+        log.apply(e.clone())?;
+        Ok(Some(e))
     }
 
     /// The anchor of space epoch `epoch`: the key of the newest phase-1 epoch before it this device holds.
@@ -502,7 +555,12 @@ impl StoreKeyring {
         log: &Log,
     ) -> Result<Option<Applied>, StoreError> {
         let certified = self.certified_fn(space);
+        // A commit sent by one of this account's devices it revoked is refused here, though the log doesn't name the
+        // device yet: it could take the account's other devices out. (Which leaves others' commits keep goes by the
+        // log alone, so that this account's devices don't fall out of step until the revocation lands.)
         let me = self.account().identity_public();
+        let own_revoked = self.mls.lock().revoked.clone();
+        let not_own_revoked = move |l: &Leaf| !(l.account == me && own_revoked.contains(&l.device));
         let mut guard = self.mls.lock();
         let inner = &mut *guard;
         let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
@@ -514,7 +572,7 @@ impl StoreKeyring {
         };
         let Some(group) = sp.group.as_mut() else { return Ok(None) };
         let before = group.leaves();
-        let result = mls::apply_commit(group, log, ev, &certified, &anchor);
+        let result = mls::apply_commit_from(group, log, ev, &certified, &not_own_revoked, &anchor);
         let key = match result {
             Ok(k) => k,
             Err(_) if group.removed() => {
@@ -669,6 +727,7 @@ impl StoreKeyring {
                 .is_none_or(|m| check_key_package(&m, now_ms()).is_err());
         log.group_keys().is_mls()
             && log.member(&me).is_some()
+            && !log.device_revoked(&me, self.device_id())
             && sp.group.is_none()
             && sp.welcome.is_none()
             && sp.meta.posted
@@ -749,7 +808,17 @@ impl StoreKeyring {
         let next = log.epoch() + 1;
         let rotate = log.sign(self.account(), Action::Rotate { epoch: next })?;
         log.apply(rotate.clone())?;
-        let kind = MlsKind::Commit { external: true, prev: None };
+        // History for whoever joins later: the previous epoch's key under the new one, when this device holds it (a
+        // device that fell out of step often does).
+        let prev = self.held_keys(space, next).into_iter().next_back().filter(|k| k.epoch + 1 == next);
+        let anchor = self.mls_anchor(space, next, &sp.meta.committed);
+        let link = match (prev, anchor) {
+            (Some(prev), Some(anchor)) => {
+                mls::epoch_key(&group, space, next, &anchor).ok().and_then(|key| ChainLink::seal(&key, &prev).ok())
+            }
+            _ => None,
+        };
+        let kind = MlsKind::Commit { external: true, prev: link };
         let ev = MlsEvent::new(self.account(), space, next, kind, commit.clone())?;
         let info = MlsEvent::new(self.account(), space, next, MlsKind::GroupInfo, group.group_info()?)?;
         sp.external = Some((next, commit, group));
@@ -821,8 +890,9 @@ impl StoreKeyring {
             if log.member(&me).is_none() || log.deleted() || log.parent().is_some() {
                 continue;
             }
-            // My certificate first: members add only certified devices.
-            if !self.device_announced(space) {
+            // My certificate first: members add only certified devices. A device its account revoked in the log never
+            // joins again.
+            if !self.device_announced(space) || log.device_revoked(&me, self.device_id()) {
                 continue;
             }
             let wanted = log.group_keys().is_mls()
@@ -893,19 +963,39 @@ impl StoreKeyring {
         Ok(())
     }
 
+    /// Adds `devices` (this account's devices the server lists as revoked) to the ones this account revoked: a device
+    /// revoked before it announced itself in any space (its certificate may come later, relayed by the rekey) is then
+    /// published and kept out too.
+    pub(crate) fn mls_note_revoked(&self, store: &mut Store, devices: &[DeviceId]) -> Result<(), StoreError> {
+        let me = self.device_id();
+        let mut inner = self.mls.lock();
+        let before = inner.revoked.len();
+        inner.revoked.extend(devices.iter().copied().filter(|d| *d != me));
+        if inner.revoked.len() != before {
+            let bytes: Vec<u8> = inner.revoked.iter().flat_map(|d| *d.as_bytes()).collect();
+            store.set_keyring_secret(REVOKED, &bytes)?;
+        }
+        Ok(())
+    }
+
     /// The MLS events that start space epoch `epoch` (whose `Rotate` is in `log` already) with a commit from this
     /// device, and the epoch's key: `None` when this device can't (it isn't in the group, or its group is behind).
     pub(crate) fn mls_epoch_events(&self, space: SpaceId, log: &Log) -> Result<Option<EpochCommit>, KeysError> {
         let epoch = log.epoch();
-        let certified = self.certified_fn(space);
+        let certified = self.commit_fn(space, log);
         let prev_key = self.held_keys(space, epoch).into_iter().next_back();
+        // The previous epoch's key first: without it, its commit (or its wraps) hasn't come here yet, though its
+        // `Rotate` has (a batch split across pages), and a commit built now would be on a group behind the log.
+        if prev_key.as_ref().is_none_or(|k| k.epoch + 1 != epoch) {
+            return Ok(None);
+        }
         let mut inner = self.mls.lock();
         let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
         let Some(anchor) = self.mls_anchor(space, epoch, &sp.meta.committed) else { return Ok(None) };
         let SpaceMls { group, packages, meta, pending, dropped, .. } = sp;
         let Some(group) = group.as_mut().filter(|_| meta.current()) else { return Ok(None) };
-        // Out: accounts that left, and devices no longer certified (as this device sees it: its own account's revoked
-        // ones included).
+        // Out: accounts that left, devices no longer certified or revoked in the log, and this account's own revoked
+        // ones.
         let removes: Vec<Leaf> =
             group.leaves().into_iter().filter(|l| log.member(&l.account).is_none() || !certified(l)).collect();
         let leaves = group.leaves();
@@ -928,6 +1018,11 @@ impl StoreKeyring {
     /// key packages are here (as many as fit; the rest come in later commits), with the welcome and the group info.
     /// The commit links the first MLS epoch's key to the last phase-1 epoch's, which is its anchor too.
     pub fn switch_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        // Events this device posted haven't come back yet (its switch, say): a switch built now would replace the group
+        // whose commit is on its way, and the device would fall out of step with its own switch.
+        if self.holding(space) {
+            return Ok(None);
+        }
         let Some(keys) = self.group_keys_due(space) else { return Ok(None) };
         let Some(mut log) = self.log(space) else { return Ok(None) };
         let n = log.epoch() + 1;
@@ -938,7 +1033,7 @@ impl StoreKeyring {
         log.apply(switch.clone())?;
         let rotate = log.sign(self.account(), Action::Rotate { epoch: n })?;
         log.apply(rotate.clone())?;
-        let certified = self.certified_fn(space);
+        let certified = self.commit_fn(space, &log);
         let mut inner = self.mls.lock();
         self.mls_device(&mut inner)?;
         let device = inner.device.as_ref().ok_or(KeysError::NoKey)?;
@@ -973,14 +1068,34 @@ impl StoreKeyring {
     /// account's, or anyone's when it is an admin), or to warm its block of the tree ([`RsGroup::warm_up_due`]). A
     /// `Rotate` and the commit; `None` when nothing is due.
     pub fn mls_commit_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        // As for the switch: a commit built while this device's last one is on its way would replace it.
+        if self.holding(space) {
+            return Ok(None);
+        }
         let Some(mut log) = self.log(space) else { return Ok(None) };
         let me = self.account().identity_public();
         let Some(mine) = log.member(&me) else { return Ok(None) };
+        // Devices this account revoked that the log doesn't name yet (a revocation made before the space switched, or
+        // a rekey that didn't get through): published now, with the commit that takes them out when this device can
+        // make it (otherwise another member does, as the log then owes an epoch).
+        if !log.pending_rotation()
+            && let Some(revoke) = self.mls_revoke_entry(&mut log)?
+        {
+            let mut out = vec![KeyPayload::Member(revoke).to_bytes()?];
+            let rotate = log.sign(self.account(), Action::Rotate { epoch: log.epoch() + 1 })?;
+            let mut with = log.clone();
+            with.apply(rotate.clone())?;
+            if let Some(c) = self.mls_epoch_events(space, &with)? {
+                out.push(KeyPayload::Member(rotate).to_bytes()?);
+                out.extend(c.events);
+            }
+            return Ok(Some(out));
+        }
         if !log.group_keys().is_mls() || log.pending_rotation() || log.switching().is_some() || log.deleted() {
             return Ok(None);
         }
         let due = {
-            let certified = self.certified_fn(space);
+            let certified = self.commit_fn(space, &log);
             let inner = self.mls.lock();
             let Some(sp) = inner.spaces.get(&space) else { return Ok(None) };
             let Some(group) = sp.group.as_ref().filter(|_| sp.meta.current()) else {
@@ -1384,6 +1499,118 @@ mod tests {
                 d.ring.mls_key_package_posted(&mut d.store, sp).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_revocation_goes_in_the_log_and_every_members_device_keeps_the_device_out() {
+        let (alice, bob) = (Arc::new(AccountKeys::generate().unwrap()), Arc::new(AccountKeys::generate().unwrap()));
+        let (mut a1, mut b1, mut b2) = (dev(&alice), dev(&bob), dev(&bob));
+        let space = SpaceId::new_v7(8);
+        let mut w = World { space, trees: BTreeMap::new(), log: a1.ring.create_events(space, 1).unwrap() };
+        w.catch_up(&mut a1);
+        let add = a1.ring.add_events(space, &b1.ring.card().unwrap(), 2).unwrap();
+        w.post(&mut [&mut a1], add);
+        for d in [&mut b1, &mut b2] {
+            w.log.push(d.ring.device_event(1).unwrap());
+        }
+        for d in [&mut a1, &mut b1, &mut b2] {
+            w.catch_up(d);
+        }
+        post_packages(&mut w, &mut [&mut b1, &mut b2]);
+        w.catch_up(&mut a1);
+        let switch = a1.ring.switch_events(space).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut b1, &mut b2], switch);
+        w.fetch(&mut [&mut b1, &mut b2]);
+        let n = a1.ring.log(space).unwrap().epoch();
+        assert!(key(&b1, space, n).is_some() && key(&b2, space, n).is_some());
+        let phone = b2.store.device_id();
+
+        // Bob revokes his phone, but his laptop's events haven't gone out yet when Alice's device commits (a warm-up,
+        // say), keeping the phone as everyone but Bob's devices sees it. Bob's laptop follows that commit all the same:
+        // what it alone knows doesn't put it out of step.
+        b1.ring.rotate_box(&mut b1.store, &[]).unwrap();
+        let mut log = a1.ring.log(space).unwrap();
+        let rotate = log.sign(&alice, Action::Rotate { epoch: n + 1 }).unwrap();
+        log.apply(rotate.clone()).unwrap();
+        let c = a1.ring.mls_epoch_events(space, &log).unwrap().unwrap();
+        let mut events = vec![KeyPayload::Member(rotate).to_bytes().unwrap()];
+        events.extend(c.events);
+        w.post(&mut [&mut a1, &mut b1, &mut b2], events);
+        assert!(key(&a1, space, n + 1).is_some());
+        assert_eq!(key(&b1, space, n + 1), key(&a1, space, n + 1), "Bob's laptop took Alice's commit");
+        assert!(b1.ring.mls.lock().spaces[&space].meta.current());
+
+        // Bob's laptop publishes the revocation in the log, with the commit that takes the phone out.
+        let events = b1.ring.mls_commit_events(space).unwrap().unwrap();
+        let first = KeyPayload::from_bytes(&events[0]).unwrap();
+        assert!(
+            matches!(&first, KeyPayload::Member(e) if *e.action() == Action::RevokeDevices { devices: vec![phone] }),
+            "the revocation comes first"
+        );
+        w.post(&mut [&mut a1, &mut b1, &mut b2], events);
+        let log = a1.ring.log(space).unwrap();
+        assert!(log.device_revoked(&bob.identity_public(), phone));
+        let e = log.epoch();
+        assert!(key(&a1, space, e).is_some() && key(&b1, space, e) == key(&a1, space, e));
+        assert_eq!(key(&b2, space, e), None, "the phone gets nothing new");
+        assert!(b1.ring.mls_commit_events(space).unwrap().is_none(), "published once");
+        // The phone sees itself revoked in the log: it asks for nothing and posts nothing.
+        assert_eq!(b2.ring.mls_trees_wanted(), vec![]);
+        assert_eq!(b2.ring.mls_key_package_events(&mut b2.store).unwrap(), vec![]);
+
+        // A device that never saw the commit take the phone out (Alice's new tablet, reading the log from the start)
+        // still keeps no key package the phone posts again (it holds Bob's root key): the log names it revoked.
+        let keys = b2.ring.device_keys_ref();
+        let cert = bob.certify(phone, &DevicePublic { pq: None, ..keys.public() }, 0);
+        let kp = MlsDevice::new(&keys, &cert).unwrap().key_package().unwrap();
+        let ev = MlsEvent::new(&bob, space, e, MlsKind::KeyPackage, kp.message.clone()).unwrap();
+        w.log.push(event_bytes(ev).unwrap());
+        let mut a2 = dev(&alice);
+        w.catch_up(&mut a2);
+        w.catch_up(&mut a1);
+        for d in [&a1, &a2] {
+            let held =
+                d.ring.mls.lock().spaces.get(&space).is_some_and(|sp| sp.packages.values().any(|p| *p == kp.message));
+            assert!(!held, "no member keeps the revoked phone's new key package");
+        }
+    }
+
+    #[test]
+    fn an_accounts_devices_refuse_a_commit_from_a_device_it_revoked_before_the_log_names_it() {
+        let (alice, bob) = (Arc::new(AccountKeys::generate().unwrap()), Arc::new(AccountKeys::generate().unwrap()));
+        let (mut a1, mut b1, mut b2) = (dev(&alice), dev(&bob), dev(&bob));
+        let space = SpaceId::new_v7(9);
+        let mut w = World { space, trees: BTreeMap::new(), log: a1.ring.create_events(space, 1).unwrap() };
+        w.catch_up(&mut a1);
+        let add = a1.ring.add_events(space, &b1.ring.card().unwrap(), 2).unwrap();
+        w.post(&mut [&mut a1], add);
+        for d in [&mut b1, &mut b2] {
+            w.log.push(d.ring.device_event(1).unwrap());
+        }
+        for d in [&mut a1, &mut b1, &mut b2] {
+            w.catch_up(d);
+        }
+        post_packages(&mut w, &mut [&mut b1, &mut b2]);
+        w.catch_up(&mut a1);
+        let switch = a1.ring.switch_events(space).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut b1, &mut b2], switch);
+        w.fetch(&mut [&mut b1, &mut b2]);
+        let n = a1.ring.log(space).unwrap().epoch();
+        assert!(key(&b1, space, n).is_some() && key(&b2, space, n).is_some());
+
+        // Bob revokes his phone; before his events go out, the phone (it still holds Bob's root key) commits.
+        b1.ring.rotate_box(&mut b1.store, &[]).unwrap();
+        let mut log = b2.ring.log(space).unwrap();
+        let rotate = log.sign(&bob, Action::Rotate { epoch: n + 1 }).unwrap();
+        log.apply(rotate.clone()).unwrap();
+        let c = b2.ring.mls_epoch_events(space, &log).unwrap().unwrap();
+        let mut events = vec![KeyPayload::Member(rotate).to_bytes().unwrap()];
+        events.extend(c.events);
+        w.post(&mut [&mut a1, &mut b1, &mut b2], events);
+        // Alice can't tell yet and takes it; Bob's laptop refuses it, and joins again once the log names the phone.
+        assert!(key(&a1, space, n + 1).is_some());
+        assert_eq!(key(&b1, space, n + 1), None, "no key under a commit from a device Bob revoked");
+        assert!(!b1.ring.mls.lock().spaces[&space].meta.current());
     }
 
     #[test]
