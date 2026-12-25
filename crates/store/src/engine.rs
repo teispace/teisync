@@ -118,6 +118,21 @@ const ENGINE_DDL: &[&str] = &[
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",
+    // Ops the confirmed state couldn't take, kept for a build that can (design §4.3): an op of a newer kind, or a
+    // write a field state of a newer kind held off, with the change, seq and stamp, in the order they came, and the
+    // record when this build can tell it (NULL for an op of a newer kind). `k` counts the equal ops before it in the
+    // change, so equal ops stay apart and a change met again (whatever copy of it) notes nothing twice.
+    "CREATE TABLE IF NOT EXISTS _ts_unknown (n INTEGER PRIMARY KEY, space BLOB NOT NULL, change_id BLOB NOT NULL, \
+     k INTEGER NOT NULL, seq INTEGER NOT NULL, hlc INTEGER NOT NULL, device BLOB NOT NULL, coll INTEGER, id BLOB, \
+     op BLOB NOT NULL, UNIQUE (change_id, op, k))",
+    "CREATE INDEX IF NOT EXISTS _ts_unknown_rec ON _ts_unknown (space, coll, id)",
+    // Records whose confirmed state holds a field state of a newer kind.
+    "CREATE TABLE IF NOT EXISTS _ts_unknown_state (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Records a snapshot of a readable or server space replaced while ops of a newer kind up to its seq were kept:
+    // such an op, once read, isn't applied to them again (the server folded it in).
+    "CREATE TABLE IF NOT EXISTS _ts_unknown_snap (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     upto INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     // Changes already applied (dedupe), with their server seq.
     "CREATE TABLE IF NOT EXISTS _ts_applied (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      seq INTEGER NOT NULL) WITHOUT ROWID",

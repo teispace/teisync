@@ -218,7 +218,7 @@ impl<S: SyncStore> Server<S> {
                 if (row.deleted && !query.deleted) || row.redirect_to.is_some_and(|to| standing.contains(&to)) {
                     continue;
                 }
-                let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
                 self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
                 let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { continue };
                 records.push(ReadRecord { seq: row.seq, record, created_by: None, updated_by: None });
@@ -265,7 +265,7 @@ impl<S: SyncStore> Server<S> {
                 out.removed.push((key.coll, key.rec));
                 continue;
             };
-            let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+            let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
             self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
             let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else {
                 out.removed.push((key.coll, key.rec));

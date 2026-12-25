@@ -124,6 +124,9 @@ pub(crate) fn drop_left(
         "_ts_acked",
         "_ts_repush",
         "_ts_restored",
+        "_ts_unknown",
+        "_ts_unknown_state",
+        "_ts_unknown_snap",
     ] {
         tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
     }

@@ -24,7 +24,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use teisync_client::Incoming;
 use teisync_foundation::{BucketId, BucketPos, RecordId, Seq, SpaceId, TenantId, Value};
-use teisync_merge::Record;
 use teisync_schema::{Reader, Stream, SyncMode, Visibility};
 use teisync_storage::{BucketRead, BucketUpsert, Limit, Member, SpaceInfo, SpaceMode, StoreError, SyncStore};
 
@@ -233,7 +232,7 @@ impl<S: SyncStore> Server<S> {
                 let aged = horizon.is_some_and(|h| row.sort.is_none_or(|s| s < h));
                 let rec = match row.body {
                     Some(body) if row.present && !aged => {
-                        let mut rec = postcard::from_bytes::<Record>(&body).map_err(|_| CoreError::Corrupt(row.seq))?;
+                        let mut rec = crate::materialise::stored_record(&body).ok_or(CoreError::Corrupt(row.seq))?;
                         self.open_records(t, space, std::slice::from_mut(&mut rec)).await?;
                         match coll {
                             Some(c) => c.view(reader, rec),
@@ -296,7 +295,7 @@ impl<S: SyncStore> Server<S> {
                     if !spaces.get(&key).and_then(Option::as_ref).is_some_and(|i| applies(stream, i)) {
                         continue;
                     }
-                    let Ok(rec) = postcard::from_bytes::<Record>(&r.row.body) else {
+                    let Some(rec) = crate::materialise::stored_record(&r.row.body) else {
                         out.skipped += 1;
                         continue;
                     };

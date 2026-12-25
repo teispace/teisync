@@ -152,6 +152,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     mutation_switches_put_list_and_delete(&*store).await;
     support_requests_decide_issue_and_end(&*store).await;
     key_events_append_and_deliver(&*store).await;
+    mls_key_events_store_and_deliver(&*store).await;
     spaces_and_members_page(&*store).await;
     space_delete_removes_everything(&*store).await;
     account_erase_removes_the_account(&*store).await;
@@ -2273,6 +2274,43 @@ pub async fn record_redirects_round_trip<S: SyncStore>(store: &S) {
     };
     commit(store, t, s, batch).await.unwrap();
     assert_eq!(targets(&store.records(t, s, &keys).await.unwrap()), vec![None, None]);
+}
+
+/// MLS key events (#186): their kinds read back, a welcome reaches only its account, and the newest group info is
+/// what a joiner reads.
+pub async fn mls_key_events_store_and_deliver<S: SyncStore>(store: &S) {
+    use KeyEventKind::{Member as M, MlsCommit, MlsGroupInfo, MlsWelcome};
+    let t = TenantId::new_random();
+    let (alice, bob) = (AccountId::new_random(), AccountId::new_random());
+    let ns = new_space(
+        SpaceMode::Private,
+        vec![
+            Member { account: alice, role: 1, state: MemberState::Active },
+            Member { account: bob, role: 2, state: MemberState::Active },
+        ],
+    );
+    let s = ns.id;
+    store.create_space(t, ns).await.unwrap();
+    assert_eq!(store.key_event_last(t, s, MlsGroupInfo, None).await.unwrap(), None);
+    let batch = KeyBatch {
+        events: vec![
+            key_event(M, Some(0), None, alice, 1),
+            key_event(MlsCommit, None, None, alice, 2),
+            key_event(MlsWelcome, None, Some(bob), alice, 2),
+            key_event(MlsGroupInfo, None, None, alice, 2),
+            key_event(MlsCommit, None, None, alice, 3),
+            key_event(MlsGroupInfo, None, None, alice, 3),
+        ],
+        ..KeyBatch::default()
+    };
+    assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended((1..=6).map(Seq).collect()));
+    let kinds = |p: &crate::KeyPage| p.events.iter().map(|e| (e.seq.0, e.kind)).collect::<Vec<_>>();
+    let a = store.key_events_after(t, s, alice, Seq::ZERO, 100).await.unwrap();
+    assert_eq!(kinds(&a), [(1, M), (2, MlsCommit), (4, MlsGroupInfo), (5, MlsCommit), (6, MlsGroupInfo)]);
+    let b = store.key_events_after(t, s, bob, Seq(1), 100).await.unwrap();
+    assert_eq!(kinds(&b)[..2], [(2, MlsCommit), (3, MlsWelcome)], "the welcome to bob reaches him");
+    let info = store.key_event_last(t, s, MlsGroupInfo, None).await.unwrap().unwrap();
+    assert_eq!((info.seq, info.kind, info.epoch, info.payload), (Seq(6), MlsGroupInfo, 3, vec![3; 3]));
 }
 
 /// Materialised records: read under the write lock and paged for bootstrap.

@@ -138,7 +138,7 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 
-# Mobile and browser libraries: smallest size (client budget: under 4 MB compressed per platform, 4.25 MB on Android). Cargo skips LTO
+# Mobile and browser libraries: smallest size (client budget: under 4 MB compressed per platform, 4.5 MB on Android). Cargo skips LTO
 # for a library that also builds an rlib (teisync-capi and teisync-jni do), so the release scripts build the one crate
 # type they ship with `cargo rustc --crate-type cdylib|staticlib` (sdk/kotlin/scripts/build-android.sh,
 # sdk/swift/scripts/build-xcframework.sh).

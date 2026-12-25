@@ -26,7 +26,7 @@ until 1.0. Only the **[frozen]** decisions get full care up front.
 | Live | A change on one online device visible on another in < 1 s p95 |
 | Private when asked | Any space can be end-to-end encrypted; the server then stores and orders ciphertext only |
 | Cheap and battery-kind | An idle device sends only a heartbeat on an open socket; pushes coalesced; no polling; zstd |
-| Small and fast | Client library under 4 MB compressed per platform (Android: 4.25 MB); 100 MB database opens in < 150 ms |
+| Small and fast | Client library under 4 MB compressed per platform (Android: 4.5 MB); 100 MB database opens in < 150 ms |
 | Compatible | Current protocol and the two before it; old clients never erase fields they don't know |
 | Configurable | Modes, merge kinds, load, files, keys, recovery, databases, auth: configuration, not forks |
 | Everywhere | iOS, iPadOS, macOS, Android, Windows, Linux, browser, Node/Deno/Bun; watches through their phone |
@@ -974,10 +974,13 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
       each add once and a delete it saw stays. `first_wins` claims go pending first and take the seq the new log
       gives their change, applied before or not. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
-      and changes nothing: it has no counter in it. Below the restored server's floor the space comes as a snapshot,
-      which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
-      other devices push again applies once more on top, and its own queued changes show on top of the snapshot
-      until the server takes them (an accepted one goes into the confirmed state, a `duplicate` is in it already);
+      and changes nothing: it has no counter in it. Changes held in quarantine came at the old log's seqs and are let
+      go of: the log read again brings each the restored server has at its new seq (opened at the old one, a change
+      would move the applied seq past what the read hasn't brought yet). Below the restored server's floor the space
+      comes as a snapshot, which replaces the confirmed state: the space then forgets which changes it applied
+      (`_ts_restored`), so what other devices push again applies once more on top, and its own queued changes show
+      on top of the snapshot until the server takes them (an accepted one goes into the confirmed state, a
+      `duplicate` is in it already);
     - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
       log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
       with other ops has those ops applied on top.
@@ -1048,12 +1051,14 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
       leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
       a refused key pull ends that.
-    - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
-      log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
-      current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of
-      the accounts they added). The server takes another account's certificate from an active member for an account
-      the log names. Relays go in batches of 100 entries; a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked
-      against its signer's card and identity changes as on the server now.
+    - What goes back after the entries: each device's certificate (posted once the read settles, not while it
+      reads, nor while events the device posted are still on their way to it: each post is an entry every device
+      reads through) and the certificates it verified of accounts the log names, the key of each epoch as wrapped to
+      its account, and from an admin's or the rotator's device the current epoch's key wrapped to every member (and,
+      from the device that posted the entries, the history keys of the accounts they added). The server takes another
+      account's certificate from an active member for an account the log names. Relays go in batches of 100 entries;
+      a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked against its signer's card and identity changes as
+      on the server now.
     - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, the
       history keys of an account added after the restore point when the device that posts its addition back may not
       wrap them, and the account box (outside the key log). An entry whose check needs a card or identity change the
@@ -1580,6 +1585,17 @@ without encryption, still signed.
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
   migration**: only how keys reach devices changes.
+- **Group keys** (#186, phase 2 groundwork; details in `docs/research/mls-phase2.md` §7). A membership entry
+  `SetGroupKeys { keys: hpke | mls(suite) }` by an admin, followed by that admin's `Rotate`, switches how the space's
+  keys travel from that epoch on; switching back is the same entry and a phase-1 rotation. In an MLS space any member
+  may `Rotate`, and the epoch's key comes from the MLS commit posted with it, a new key event (`KeyPayload::Mls`: a
+  commit, a welcome or a group info, MLS bytes opaque to the server, signed by the posting account under
+  `mls-event`). `EK[n]` there is `HKDF(salt = EK[a].subkey("mls"), ikm = MLS-Exporter("teisync/v1/epoch",
+  space_id ‖ n, 32), info = "teisync/v1/epoch" ‖ space_id ‖ n)`, with `EK[a]` the space's newest phase-1 epoch key
+  before `n` (an admin's phase-1 rotation of an MLS space, with hybrid wraps, renews it). Members check every commit
+  against the log: the membership log leads and MLS follows. *Compatibility:* additive (a new entry, a new key event,
+  one HKDF purpose); a space that never switches writes the bytes it wrote before, and a version from before this
+  can't read the log of a space that switched.
 
 ### 7.4 Recovery
 
@@ -2162,6 +2178,13 @@ account either: they are the record that a key is gone. A restored backup may sa
 service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
 the one that was restored.
 
+Change bodies and records are stored as postcard of the engine types, so an op or field state that a newer server
+build stored as what it is doesn't decode on an older build: that node reports the row as corrupt. §4.3's "a
+change already in the log with one … is sent on as it is" therefore holds between devices and one server build,
+not across a deployment's nodes: every node of a deployment runs a build that knows an op before devices write it
+([operations](operations.md#upgrades-and-migrations)). A build reads what an earlier build stored as unknown
+(`Op::Unknown`, `FieldState::Unknown`) as the op or state it now knows, as it loads changes and records.
+
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
 
@@ -2521,6 +2544,9 @@ export class TeisyncEvents {
   | `_ts_history` | per-record diffs of each change, for `history_days` collections |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
+  | `_ts_unknown` | ops the confirmed state couldn't take (§4.3): an op of a newer kind, or a write a field state of a newer kind held off, with its change, seq and stamp, how many equal ops come before it in the change (the same in every copy of it the device meets), and its record when this build can tell it, in the order they came. When the store opens with a build that reads something else (`_ts_meta`: the `OpMsg` and `FieldStateMsg` members, a digest of the `.proto` files and the protocol crate's version), those it can now apply apply at their seq, as when they came (history, an evicted record's bookkeeping, `first_wins` losses in `_ts_lost_claim`), and the visible state is rebuilt, so it ends as a device that knew them from the start; the rest stay, and so does a row the build can't read (after a downgrade). A space is replayed whole or not at all: one whose visible state can't be rebuilt, or that hits an error other than a row that doesn't read, is read again at the next open. A read-again op that writes a record no longer here (let go of by rules or a bucket) is dropped unless it makes the record; the history entry of its change gains the fields it wrote that no later change wrote. The first open by a build with these tables notes the records an earlier build kept with unknown states. A page of records from a readable or server space that names the seq it is as of (a snapshot page, a rule bucket's page, a fetch of records let go of for their age) drops those of the records it replaced, up to that seq (the server folded them in); a window names none, so it drops nothing |
+  | `_ts_unknown_state` | records whose confirmed state holds a field state of a newer kind: read again, on that same open, before the ops |
+  | `_ts_unknown_snap` | records such a page replaced while ops of a newer kind (whose record shows only once read) up to its seq waited: such an op isn't applied to them again |
 
 - **Reads:**
   - A typed query plan from the schema: filters, order, limit, joins on `ref`.

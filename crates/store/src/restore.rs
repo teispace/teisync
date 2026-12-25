@@ -80,6 +80,10 @@ impl Store {
             for t in ["_ts_boot", "_ts_boot_seen"] {
                 tx.exec(&format!("DELETE FROM {t}"), [])?;
             }
+            // Changes held for a key or certificate are the old log's, at its seqs: opened later, one would move the
+            // applied seq of the log read again past changes it hasn't brought yet, which the device then never
+            // applies (#423). The log read again brings each the restored server has once more, at its seq there.
+            tx.exec("DELETE FROM _ts_quarantine", [])?;
             tx.exec(
                 "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
                  SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
@@ -196,7 +200,8 @@ pub(crate) fn repush_taken(
     let (stamp, mut counted, mut tags) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new(), ChangeTags::default());
     let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
     let claims = crate::claims::Watch::before(conn, schema, space, &apply)?;
-    for op in &apply {
+    let all: Vec<&Op> = apply.iter().collect();
+    for (idx, op) in apply.iter().enumerate() {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
         if crate::recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
@@ -204,7 +209,15 @@ pub(crate) fn repush_taken(
         if let Some(b) = before.as_mut() {
             b.note(conn, schema, space, op)?;
         }
-        apply_base(conn, schema, space, op, (seq, stamp), change, &mut counted)?;
+        apply_base(
+            conn,
+            schema,
+            space,
+            op,
+            (seq, stamp),
+            (change, crate::unknown::Place::In(&all, idx)),
+            &mut counted,
+        )?;
     }
     if let Some(b) = before {
         b.record(conn, schema, space, change, stamp, now_ms)?;

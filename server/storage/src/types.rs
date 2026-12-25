@@ -1235,6 +1235,13 @@ pub enum KeyEventKind {
     /// A request to the space's admins to remove an account the app's backend removed or banned, written by the
     /// server (#188).
     Removal,
+    /// An MLS commit that starts an epoch of a space whose keys come from an MLS group (#186). Opaque to the server.
+    MlsCommit,
+    /// An MLS welcome for joining devices: to one account, or to every member. Opaque to the server.
+    MlsWelcome,
+    /// An MLS group info, signed by its epoch's committer, for devices that join by an external commit. Opaque to
+    /// the server; the newest is what a joiner reads.
+    MlsGroupInfo,
 }
 
 impl KeyEventKind {
@@ -1248,6 +1255,9 @@ impl KeyEventKind {
             Self::Reset => 5,
             Self::Policy => 6,
             Self::Removal => 7,
+            Self::MlsCommit => 8,
+            Self::MlsWelcome => 9,
+            Self::MlsGroupInfo => 10,
         }
     }
 
@@ -1261,6 +1271,9 @@ impl KeyEventKind {
             5 => Some(Self::Reset),
             6 => Some(Self::Policy),
             7 => Some(Self::Removal),
+            8 => Some(Self::MlsCommit),
+            9 => Some(Self::MlsWelcome),
+            10 => Some(Self::MlsGroupInfo),
             _ => None,
         }
     }
