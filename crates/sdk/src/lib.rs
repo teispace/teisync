@@ -93,7 +93,7 @@ pub use leave_with::LeftWith;
 #[cfg(feature = "private")]
 pub use link::{LinkApproval, LinkRequest, PendingLink};
 #[cfg(feature = "private")]
-pub use private::{AccountDevice, CreatedInvite, OpenInvite, PrivateState, RedeemedInvite};
+pub use private::{AccountDevice, CreatedInvite, HandedOver, OpenInvite, PrivateState, RedeemedInvite};
 #[cfg(feature = "http")]
 pub use push::{
     MAX_BUNDLE_EPOCHS, MAX_BUNDLE_SPACES, MAX_PUSH_TARGET_ID, NoticeBundle, Notified, PushKind, PushNotice,
@@ -1942,6 +1942,37 @@ impl Client {
     #[cfg(feature = "private")]
     pub async fn link_deny(&self, id: &str) -> Result<(), Error> {
         self.keys()?.link_deny(id).await
+    }
+
+    /// Moves the account to a new phone and takes this one out of it (design §7.4), after a link this device
+    /// approved ([`Client::link_begin`], then [`Client::link_approve`]; an approval only begun is refused):
+    ///
+    /// - waits up to `wait` for the new device to sign in with the keys: the one active device of the account that
+    ///   wasn't one when this device began answering the link. When more than one joined meanwhile (another device
+    ///   recovered with the code, say) it refuses rather than guess: revoke the one that isn't the new phone
+    ///   ([`Client::revoke_device`]) and call it again, or revoke this device from the new phone instead;
+    /// - makes sure the new device can open the account's current box key (grants it one now when it has none, so it
+    ///   reads every private space's history);
+    /// - removes this device on the server. The server tells the account's other connections, and the new device
+    ///   moves the account's keys on, as after any removal, so this one reads nothing written from then on. This
+    ///   watches for that within what is left of `wait` (at least 10 s): [`HandedOver::rekeyed`].
+    ///
+    /// Refused while changes or uploads haven't reached the server ([`Client::unsynced`]): flush first
+    /// ([`Client::flush`]), or let the person discard them ([`Client::discard_pending`]). From then on writes that
+    /// would sync are refused (local-only data still writes): until it fails, when they are taken again, or for good
+    /// once it succeeded. It fails, and this device stays in the account, when the new device doesn't sign in within
+    /// `wait`; call it again. On success this client stops and does no more key work: wipe it ([`Client::wipe`]) and
+    /// remove the account root key and the sign-in from the platform key store. A device lost before it could hand
+    /// over is revoked from the new one instead ([`Client::revoke_device`]).
+    #[cfg(feature = "private")]
+    pub async fn hand_over(&self, approval: &LinkApproval, wait: std::time::Duration) -> Result<HandedOver, Error> {
+        let keys = self.keys()?;
+        if !approval.approved() {
+            return Err(Error::NotConfigured("approve the link first (Client::link_approve)"));
+        }
+        let out = keys.hand_over(&approval.before, wait).await?;
+        self.stop();
+        Ok(out)
     }
 
     /// Removes an account by its id (its card names its identity).

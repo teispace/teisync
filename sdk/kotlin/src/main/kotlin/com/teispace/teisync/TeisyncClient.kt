@@ -37,6 +37,7 @@ import com.teispace.teisync.proto.client.v1.HasKeyReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
+import com.teispace.teisync.proto.client.v1.HandOverReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
 import com.teispace.teisync.proto.client.v1.LeaveWithReply
 import com.teispace.teisync.proto.client.v1.LeftSpacesReply
@@ -125,6 +126,7 @@ import com.teispace.teisync.proto.client.v1.getRequest
 import com.teispace.teisync.proto.client.v1.hasKeyRequest
 import com.teispace.teisync.proto.client.v1.invitationsRequest
 import com.teispace.teisync.proto.client.v1.invitesRequest
+import com.teispace.teisync.proto.client.v1.handOverRequest
 import com.teispace.teisync.proto.client.v1.inviteRequest
 import com.teispace.teisync.proto.client.v1.kvEntriesRequest
 import com.teispace.teisync.proto.client.v1.kvGetRequest
@@ -1154,6 +1156,32 @@ public class TeisyncClient(
     /** Turns a link request down: it ends, and the new device's wait fails. */
     public suspend fun linkDeny(id: String) {
         call(Method.METHOD_LINK_DENY, linkDenyRequest { this.id = id })
+    }
+
+    /**
+     * Moves the account to the new phone a link this device approved ([linkApprove]), and takes this device out of it
+     * (design §7.4): waits up to [waitMs] for the new device to sign in with the keys (the one device that joined
+     * since [linkBegin]), grants it the account's current box key when it has none (so it reads every private space's
+     * history), then removes this device on the server; the new device moves the account's keys on. Returns the new
+     * device's id (`device`, 16 bytes) and whether this device saw it move the keys on (`rekeyed`; when false, keep
+     * the new phone online and signed in a while). Throws INVALID for a link begun but not approved, while changes or
+     * uploads haven't reached the server (let them sync, or discard them, first), when more than one device joined
+     * meanwhile (revoke the one that isn't the new phone), or when the new device doesn't sign in in time (this
+     * device stays in the account; call it again), and NOT_FOUND for a link this client didn't begin. Writes that
+     * would sync are refused from the start until it fails, or for good once it succeeded. Afterwards sync stops:
+     * [wipe], then remove the account root key and the sign-in from the Keystore. Needs the network.
+     */
+    public suspend fun handOver(linkId: String, waitMs: Long = 60_000): HandOverReply {
+        if (waitMs < 0) throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "waitMs must be 0 or more")
+        return HandOverReply.parseFrom(
+            call(
+                Method.METHOD_HAND_OVER,
+                handOverRequest {
+                    this.id = linkId
+                    this.waitMs = waitMs
+                },
+            ),
+        )
     }
 
     /**

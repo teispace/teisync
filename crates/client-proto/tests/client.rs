@@ -117,6 +117,7 @@ fn method_ids_are_frozen() {
         (Method::OpenRecord, 414),
         (Method::Evicted, 415),
         (Method::Wipe, 450),
+        (Method::HandOver, 510),
     ];
     for (m, id) in ids {
         assert_eq!(m as i32, id, "{m:?}");

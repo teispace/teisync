@@ -83,6 +83,7 @@ macro_rules! remote_methods {
             | Method::LinkBegin
             | Method::LinkApprove
             | Method::LinkDeny
+            | Method::HandOver
             | Method::Devices
             | Method::RevokeDevice
             | Method::FileUsage
@@ -651,8 +652,15 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
             let id = decode::<pb::LinkApproveRequest>(req)?.id;
             let approval = Remote::get(&remote.approvals, &id)?;
             client.link_approve(&approval).await.map_err(sdk)?;
-            Remote::forget(&remote.approvals, &id);
+            // Kept for METHOD_HAND_OVER, which forgets it (as does METHOD_LINK_DENY).
             pb::LinkApproveReply {}.encode_to_vec()
+        }
+        Method::HandOver => {
+            let r: pb::HandOverRequest = decode(req)?;
+            let approval = Remote::get(&remote.approvals, &r.id)?;
+            let out = client.hand_over(&approval, std::time::Duration::from_millis(r.wait_ms)).await.map_err(sdk)?;
+            Remote::forget(&remote.approvals, &r.id);
+            pb::HandOverReply { device: out.device.as_bytes().to_vec(), rekeyed: out.rekeyed }.encode_to_vec()
         }
         Method::LinkDeny => {
             let id = decode::<pb::LinkDenyRequest>(req)?.id;

@@ -1492,6 +1492,26 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_LinkDenyReply = try await call(.linkDeny, req)
     }
 
+    /// Moves the account to the new phone a link this device approved (`linkApprove(id:)`), and takes this device out
+    /// of it (design §7.4): waits up to `wait` seconds for the new device to sign in with the keys (the one device that
+    /// joined since `linkBegin`), grants it the account's current box key when it has none (so it reads every private
+    /// space's history), then removes this device on the server; the new device moves the account's keys on. Returns
+    /// the new device's id (16 bytes) and whether this device saw it move the keys on (`rekeyed`; when false, keep the
+    /// new phone online and signed in a while). Throws `.invalid` for a link begun but not approved, while changes or
+    /// uploads haven't reached the server (let them sync, or discard them, first), when more than one device joined
+    /// meanwhile (revoke the one that isn't the new phone), or when the new device doesn't sign in in time (this
+    /// device stays in the account; call it again), and `.notFound` for a link this client didn't begin. Writes that
+    /// would sync are refused from the start until it fails, or for good once it succeeded. Afterwards sync stops:
+    /// `wipe()`, then remove the account root key and the sign-in from the Keychain. Needs the network.
+    public func handOver(linkId: String, wait: TimeInterval = 60) async throws -> (device: Data, rekeyed: Bool) {
+        guard wait.isFinite, wait >= 0 else { throw TeisyncError(.invalid, "wait must be a finite number of seconds, 0 or more") }
+        var req = Teisync_Client_V1_HandOverRequest()
+        req.id = linkId
+        req.waitMs = UInt64(min(wait, 1e15) * 1000)
+        let reply: Teisync_Client_V1_HandOverReply = try await call(.handOver, req)
+        return (reply.device, reply.rekeyed)
+    }
+
     /// This account's devices as the server lists them, oldest first, revoked ones included.
     public func devices() async throws -> [AccountDevice] {
         let reply: Teisync_Client_V1_DevicesReply = try await call(.devices, Teisync_Client_V1_DevicesRequest())

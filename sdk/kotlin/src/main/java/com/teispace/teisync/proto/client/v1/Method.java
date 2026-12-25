@@ -1315,6 +1315,16 @@ public enum Method
    * <code>METHOD_WIPE = 450;</code>
    */
   METHOD_WIPE(450),
+  /**
+   * <pre>
+   * HandOverRequest -&gt; HandOverReply. Moving to a new phone (design §7.4): after METHOD_LINK_APPROVE, waits for the
+   * new device to sign in, makes sure it can open the account's box key, and removes this device from the account.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_HAND_OVER = 510;</code>
+   */
+  METHOD_HAND_OVER(510),
   UNRECOGNIZED(-1),
   ;
 
@@ -2617,6 +2627,16 @@ public enum Method
    * <code>METHOD_WIPE = 450;</code>
    */
   public static final int METHOD_WIPE_VALUE = 450;
+  /**
+   * <pre>
+   * HandOverRequest -&gt; HandOverReply. Moving to a new phone (design §7.4): after METHOD_LINK_APPROVE, waits for the
+   * new device to sign in, makes sure it can open the account's box key, and removes this device from the account.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_HAND_OVER = 510;</code>
+   */
+  public static final int METHOD_HAND_OVER_VALUE = 510;
 
 
   @java.lang.Override
@@ -2795,6 +2815,7 @@ public enum Method
       case 430: return METHOD_LOST_CLAIMS;
       case 431: return METHOD_DISMISS_LOST_CLAIMS;
       case 450: return METHOD_WIPE;
+      case 510: return METHOD_HAND_OVER;
       default: return null;
     }
   }

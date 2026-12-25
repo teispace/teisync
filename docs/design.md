@@ -1650,6 +1650,23 @@ send `pq` (an older server refuses the field).
 
 Box keys made after a revocation (§7.3) reach N from another device of the account, once N announces itself.
 
+**Moving to a new phone** (#126) is a link followed by a hand-over, with no new wire message. When T begins answering
+a request it notes the account's active devices (N can't register before it has the keys). After approving, T calls
+`Client::hand_over(approval, wait)`. It refuses an approval only begun. It closes T's outbox, after checking under the
+same lock that it is empty, so nothing written later is lost: writes that would sync are refused until the hand-over
+fails, or for good. It waits for the one active device of the account that T didn't note (N signing in), and refuses
+rather than guess when more than one joined (another device recovered meanwhile: the user revokes the one that isn't
+N). It grants N the account box's current key when the box on the server has no grant for N yet, so N reads every
+space's history even when the box moved after a revocation. Then it removes T itself (`DELETE /v1/devices/{T}`) and
+stops. The server closes the account's other connections (`devices`), so N moves the account's keys on as after any
+removal (§7.3, "a device removed by someone else"); a remaining device that sees a newer box than its own takes its
+grant before it checks. T watches for the new box without a grant for it and reports whether it saw it. The app wipes
+T. The link names N's ephemeral link key, not its device, so T tells N from another device of the account only by when
+it joined; binding the link to N's device key would change the link. With the old phone lost, the new one gets the ARK
+from a recovery code, a passkey or recovery contacts and revokes the lost phone (`Client::revoke_device`); with all of
+them gone too, "start fresh" (§7.3) is the last resort. The C ABI has `METHOD_HAND_OVER` (510); Swift and Kotlin have
+`handOver`.
+
 Each step is written once and in order. A request lapses after five minutes, an account has at most three open, and
 the request, the approval and every cancel go to the audit log (`device.link.request`, `.approve`, `.cancel`).
 Rust: `teisync::link_request` on N; `Client::link_requests`, `link_begin`, `link_approve` and `link_deny` on T.
