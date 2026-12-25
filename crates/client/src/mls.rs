@@ -803,7 +803,17 @@ impl StoreKeyring {
         let next = log.epoch() + 1;
         let rotate = log.sign(self.account(), Action::Rotate { epoch: next })?;
         log.apply(rotate.clone())?;
-        let kind = MlsKind::Commit { external: true, prev: None };
+        // History for whoever joins later: the previous epoch's key under the new one, when this device holds it (a
+        // device that fell out of step often does).
+        let prev = self.held_keys(space, next).into_iter().next_back().filter(|k| k.epoch + 1 == next);
+        let anchor = self.mls_anchor(space, next, &sp.meta.committed);
+        let link = match (prev, anchor) {
+            (Some(prev), Some(anchor)) => {
+                mls::epoch_key(&group, space, next, &anchor).ok().and_then(|key| ChainLink::seal(&key, &prev).ok())
+            }
+            _ => None,
+        };
+        let kind = MlsKind::Commit { external: true, prev: link };
         let ev = MlsEvent::new(self.account(), space, next, kind, commit.clone())?;
         let info = MlsEvent::new(self.account(), space, next, MlsKind::GroupInfo, group.group_info()?)?;
         sp.external = Some((next, commit, group));

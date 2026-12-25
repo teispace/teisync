@@ -233,8 +233,9 @@ it like any wrap.
 
 History: a commit may carry `prev`, a `ChainLink`: the previous epoch's key sealed under the new epoch key's `prev`
 subkey (XChaCha20-Poly1305, associated data `teisync/v1/prev ‖ space ‖ n ‖ prev`). The switch's commit links the
-first MLS epoch to the last phase-1 epoch. A commit that adds an account without history, and an external commit
-(its author lacks the previous key), carry none; an admin can still hand out old keys with wraps.
+first MLS epoch to the last phase-1 epoch. A commit that adds an account without history carries none, and so does
+an external commit whose author lacks the previous key (§8.8: one whose author holds it carries the link); an admin
+can still hand out old keys with wraps.
 
 ### 7.5 Policy
 
@@ -377,7 +378,8 @@ the roughly 4x of a mid-range phone.
 - **Old builds and offline devices**: a member device without the `mls` feature, or one that never posts a key
   package, can't read the space's MLS epochs until it is added; the switch doesn't wait for every device.
 - The committer's own pending commit lives in memory: a restart between posting and the key log's echo leaves the
-  device to join again by an external commit.
+  device to join again by an external commit. The epoch's tree then never reaches the server, so when that device
+  was the group's only member device, nobody can join or commit again (the simulation skips such restarts for now).
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.
 
@@ -398,6 +400,12 @@ step meanwhile). Now:
   goes with the next commit of any of the account's devices (`mls_commit_events`).
 - **Server.** The log's rules, and for the account's own post: no device it names is still active on the server (a
   revoked device that can still sign in can't put the others out). A relay after a restore goes by the log alone.
+- **Found by the simulation, fixed with it.**
+  - A device builds no switch, commit or rekey while its last post to the space is on its way. Built then, it replaced the pending commit that the log kept.
+  - A device commits only once it holds the previous epoch's key. A `Rotate` can arrive before its commit when a batch is split across pull pages.
+  - The admin whose switch lost drops the group it made, so it takes the winner's welcome.
+  - An external commit carries a chain link when its author holds the previous epoch's key.
+  - The SDK tells its engine about keys gained when a fetched tree completes a join.
 - **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
   commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
   it doesn't check out. Key packages of such devices are dropped. A device named there posts no key package and asks

@@ -788,6 +788,11 @@ impl StoreKeyring {
     /// older box keys can't read what comes next, and the epoch whose key went out only in classic wraps ends. An
     /// invitee only moves its box.
     pub fn rekey_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        // Events this device posted haven't come back yet (its last rekey, say): built now, the rekey would start from
+        // a log behind them, and in an MLS space its commit would replace the one on its way.
+        if self.holding(space) {
+            return Ok(None);
+        }
         let me = self.account.identity_public();
         let to = self.box_recipient();
         let Some(mut log) = self.log(space) else { return Ok(None) };

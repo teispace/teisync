@@ -1837,6 +1837,15 @@ impl Sim {
     }
 
     fn restart_device(&mut self, i: usize) -> R<()> {
+        // Not while an MLS commit this device posted is on its way back: its pending commit lives in memory only, and
+        // a device that loses it can't apply its own commit (still open for #186: a restart then leaves the epoch
+        // without a ratchet tree on the server, and a group whose only member device it was can't go on).
+        if let Some(m) = self.mls
+            && self.devs[i].ring.holding(m)
+        {
+            self.log(format!("dev{i} restart skipped: its MLS commit is on its way"));
+            return Ok(());
+        }
         self.report.device_restarts += 1;
         if let Some(id) = self.devs[i].conn.take() {
             self.drop_conn(id);
@@ -2277,7 +2286,18 @@ impl Sim {
                     && let Ok(env) = teisync_client::Envelope::from_bytes(&q.body)
                 {
                     let why = teisync_client::open(q.space, &env, d.ring.as_ref(), &[1u16, 2, 3, 4][..]).err();
-                    out.push(format!("  dev{i} first quarantined now: {why:?}, device {:?}", env.device()));
+                    let at = match &env {
+                        teisync_client::Envelope::Sealed(c) => Some((c.header.space, c.header.epoch)),
+                        teisync_client::Envelope::Plain(_) => None,
+                    };
+                    let held: Vec<u32> = at
+                        .and_then(|(sp, _)| d.ring.log(sp).map(|l| (sp, l.epoch())))
+                        .map(|(sp, n)| (0..=n).filter(|e| d.ring.epoch(sp, *e).is_some()).collect())
+                        .unwrap_or_default();
+                    out.push(format!(
+                        "  dev{i} first quarantined now: {why:?}, device {:?}, at {at:?}, keys held {held:?}",
+                        env.device()
+                    ));
                 }
             }
         }

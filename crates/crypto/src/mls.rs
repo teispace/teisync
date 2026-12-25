@@ -25,7 +25,7 @@
 //!   exporter but not the anchor.
 //! - **History** ([`ChainLink`]): MLS keeps no old epoch secrets, so a commit carries the previous epoch's key sealed
 //!   under the new one's `prev` subkey. A member who joins at epoch `n` walks the links back; a commit that adds an
-//!   account without history (or an external commit, whose author doesn't hold the previous key) carries none.
+//!   account without history (or an external commit whose author doesn't hold the previous key) carries none.
 
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
