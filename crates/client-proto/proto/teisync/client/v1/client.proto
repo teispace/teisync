@@ -380,6 +380,14 @@ enum Method {
   // of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
   // fail with INVALID; close it (after an error, open the path again and wipe again). Local.
   METHOD_WIPE = 450;
+  // SyncInfoRequest -> SyncInfoReply. Where sync stands, for an offline badge or a settings screen: the status, what
+  // waits to go up, what the server refused, and why sync last stopped working. Local. 480 to 489 are the SDK
+  // ergonomics' (#204).
+  METHOD_SYNC_INFO = 480;
+  // ConflictsRequest -> ConflictsReply. A record's open review conflicts, for a "pick one" UI. Local.
+  METHOD_CONFLICTS = 481;
+  // ConflictedRequest -> ConflictedReply. The records of a collection with open review conflicts. Local.
+  METHOD_CONFLICTED = 482;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -847,6 +855,9 @@ message ChangesItem {
   // This device's changes that lost a first_wins claim to an earlier one in the server's order (16 bytes each).
   // METHOD_LOST_CLAIMS keeps them for an app that wasn't listening or fell behind.
   repeated bytes lost_claims = 5;
+  // What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+  // finished): read SYNC_INFO again. May come alone, with no records or kv.
+  bool outbox = 6;
 }
 
 // A collection of a space that changed.
@@ -3609,4 +3620,60 @@ message RecordSignature {
   repeated string edited = 6;
   // Why it's INVALID.
   string problem = 7;
+}
+
+// Where sync stands.
+message SyncInfoRequest {}
+
+// For an offline badge or a settings screen. Read it again when the STATUS or CHANGES stream says something moved.
+message SyncInfoReply {
+  // Offline, connecting, live, stopped or revoked.
+  SyncStatus status = 1;
+  // Local changes waiting to reach the server.
+  uint64 pending = 2;
+  // Changes the server refused (COULDNT_SYNC lists them).
+  uint64 couldnt_sync = 3;
+  // Why sync last stopped working (an unreachable server, a refused token, a rate limit), until it is live again;
+  // absent when nothing went wrong. The message is for developers, not for display.
+  Error last_error = 4;
+  // File uploads waiting to go (their bytes are only on this device).
+  uint64 uploads = 5;
+}
+
+// A record's open conflicts.
+message ConflictsRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// One review field with values waiting beside the one shown.
+message Conflict {
+  // The field.
+  string field = 1;
+  // The value shown until someone picks (the newest write).
+  teisync.sync.v1.ValueMsg shown = 2;
+  // The other values written concurrently, oldest first.
+  repeated teisync.sync.v1.ValueMsg others = 3;
+}
+
+// The open conflicts, by field (empty when none, or when the record doesn't exist). Settle one with a resolve op.
+message ConflictsReply {
+  repeated Conflict conflicts = 1;
+}
+
+// The records of a collection with open conflicts.
+message ConflictedRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // The collection.
+  string collection = 2;
+}
+
+// Their ids (16 bytes each), oldest first; records in Trash are left out.
+message ConflictedReply {
+  repeated bytes ids = 1;
 }

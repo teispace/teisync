@@ -242,6 +242,24 @@ public data class Todo(
         /** The `todo` records in a space, oldest first; [trash] lists deleted ones instead. */
         public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<Todo> =
             client.list(space, COLLECTION, trash).map(::fromRow)
+
+        /**
+         * A `todo` record, live: [get] now, then again each time a change touches the collection in the space and
+         * the record is different ([TeisyncClient.observe]).
+         */
+        public fun observe(client: TeisyncClient, space: ByteString, id: ByteString): kotlinx.coroutines.flow.Flow<Todo?> =
+            client.observe(setOf(COLLECTION), space) { get(client, space, id) }
+
+        /**
+         * The `todo` records in a space, live: [list] now, then again each time a change touches them and the list
+         * is different ([TeisyncClient.observe]).
+         */
+        public fun observeList(
+            client: TeisyncClient,
+            space: ByteString,
+            trash: Boolean = false,
+        ): kotlinx.coroutines.flow.Flow<List<Todo>> =
+            client.observe(setOf(COLLECTION), space) { list(client, space, trash) }
     }
 }
 
@@ -318,5 +336,23 @@ public data class UserProfile(
         /** The `user_profile` records in a space, oldest first; [trash] lists deleted ones instead. */
         public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<UserProfile> =
             client.list(space, COLLECTION, trash).map(::fromRow)
+
+        /**
+         * A `user_profile` record, live: [get] now, then again each time a change touches the collection in the space and
+         * the record is different ([TeisyncClient.observe]).
+         */
+        public fun observe(client: TeisyncClient, space: ByteString, id: ByteString): kotlinx.coroutines.flow.Flow<UserProfile?> =
+            client.observe(setOf(COLLECTION), space) { get(client, space, id) }
+
+        /**
+         * The `user_profile` records in a space, live: [list] now, then again each time a change touches them and the list
+         * is different ([TeisyncClient.observe]).
+         */
+        public fun observeList(
+            client: TeisyncClient,
+            space: ByteString,
+            trash: Boolean = false,
+        ): kotlinx.coroutines.flow.Flow<List<UserProfile>> =
+            client.observe(setOf(COLLECTION), space) { list(client, space, trash) }
     }
 }

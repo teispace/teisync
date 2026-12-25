@@ -86,6 +86,20 @@ final class RecordsTests: XCTestCase {
         XCTAssertEqual(trash.map(\.id), [id])
         try await client.write(space: space, [Todo.restore(id)])
 
+        // Live and typed: the list now, then again after a write changes it.
+        var lists = Todo.observeList(client, space: space).makeAsyncIterator()
+        let restored = try await lists.next()
+        XCTAssertEqual(restored?.map(\.id), [id])
+        var one = Todo.observe(client, space: space, id: id).makeAsyncIterator()
+        let first = try await one.next()
+        XCTAssertEqual(first??.id, id)
+        try await client.write(space: space, [Todo.delete(id)])
+        let emptied = try await lists.next()
+        XCTAssertEqual(emptied?.isEmpty, true)
+        let deleted = try await one.next()
+        XCTAssertEqual(deleted??.deleted, true)
+        try await client.write(space: space, [Todo.restore(id)])
+
         // A renamed field's old name (an alias): a deprecated property and ops that write the new name.
         try await client.write(space: space, [Todo.setEstimate(id, 20)])
         let renamed = try await Todo.get(client, space: space, id: id)

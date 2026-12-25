@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use teisync_client::{Action, Event, SyncEngine, SyncStatus};
-use teisync_foundation::Clock;
+use teisync_foundation::{Clock, ErrorKind};
 use teisync_store::Store;
 use teisync_wire::{ClientCodec, decode_frame, encode_frame};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -48,6 +48,10 @@ pub(crate) struct Driver {
     wakes: Arc<AtomicU64>,
     /// Stops the client's other background work (keys, files) for good, when the server says the device was removed.
     on_revoked: Option<Box<dyn Fn() + Send>>,
+    /// Why sync last stopped working, for [`crate::Client::sync_info`]; cleared once live again.
+    last_error: crate::sync_info::LastError,
+    /// The engine's last error as last copied into `last_error`, so a newer local failure isn't overwritten by it.
+    engine_error: Option<(ErrorKind, String)>,
 }
 
 async fn recv(link: &mut Option<Link>) -> Option<Vec<u8>> {
@@ -89,6 +93,31 @@ impl Driver {
             seen_ms: 0,
             wakes: Arc::default(),
             on_revoked: None,
+            last_error: Arc::default(),
+            engine_error: None,
+        }
+    }
+
+    /// Where the driver keeps why sync last stopped working ([`crate::Client::sync_info`] reads it).
+    pub(crate) fn last_error(&self) -> crate::sync_info::LastError {
+        self.last_error.clone()
+    }
+
+    fn note_error(&self, error: Option<crate::SyncError>) {
+        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = error;
+    }
+
+    /// After each event: a new error from the server replaces the last one, and a live connection clears it.
+    fn track_error(&mut self) {
+        let now = self.engine.last_error().map(|(k, m)| (k, m.to_owned()));
+        if now != self.engine_error {
+            if let Some((kind, message)) = &now {
+                self.note_error(Some(crate::SyncError { kind: *kind, message: message.clone() }));
+            }
+            self.engine_error = now;
+        }
+        if self.engine.status() == SyncStatus::Live {
+            self.note_error(None);
         }
     }
 
@@ -174,12 +203,12 @@ impl Driver {
 
     async fn connect(&mut self) -> Event {
         self.drop_link();
-        match tokio::time::timeout(CONNECT_TIMEOUT, self.transport.connect()).await {
-            Ok(Ok(link)) => {
-                self.link = Some(link);
-                Event::Connected
-            }
-            Ok(Err(_)) | Err(_) => Event::Disconnected,
+        if let Ok(Ok(link)) = tokio::time::timeout(CONNECT_TIMEOUT, self.transport.connect()).await {
+            self.link = Some(link);
+            Event::Connected
+        } else {
+            self.note_error(Some(crate::SyncError::local(ErrorKind::Io, "couldn't reach the server")));
+            Event::Disconnected
         }
     }
 
@@ -194,9 +223,13 @@ impl Driver {
                 match self.engine.handle(&mut store, now, ev) {
                     Ok(a) => a,
                     // A local database error: drop the connection; the backoff retries.
-                    Err(_) => vec![Action::Close, Action::ConnectAfter(5_000)],
+                    Err(e) => {
+                        self.note_error(Some(crate::SyncError::local(e.kind(), "the local database failed")));
+                        vec![Action::Close, Action::ConnectAfter(5_000)]
+                    }
                 }
             };
+            self.track_error();
             for a in actions {
                 match a {
                     Action::Connect => events.push_back(self.connect().await),

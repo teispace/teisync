@@ -112,6 +112,11 @@ public typealias Quarantined = Teisync_Client_V1_Quarantined
 /// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
 public typealias LeftSpace = Teisync_Client_V1_LeftSpace
 public typealias LostClaim = Teisync_Client_V1_LostClaim
+/// Where sync stands: `status`, `pending` (changes waiting to reach the server), `uploads` (files waiting to go),
+/// `couldntSync` (changes it refused), and `lastError` (when `hasLastError`) saying why sync last stopped working.
+public typealias SyncInfo = Teisync_Client_V1_SyncInfoReply
+/// A `review` field's open conflict: the value `shown` and the `others` written concurrently, oldest first.
+public typealias Conflict = Teisync_Client_V1_Conflict
 /// A record a search found: `space`, `id`, `score` (BM25, higher is better) and `snippet` when one was asked for
 /// (`hasSnippet`).
 public typealias SearchHit = Teisync_Client_V1_SearchHit
@@ -2258,6 +2263,32 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
+    /// Where sync stands, for an offline badge or a settings screen: the status, what waits to reach the server, what
+    /// it refused, and why sync last stopped working. Local. `observeSyncInfo()` keeps it current.
+    public func syncInfo() async throws -> SyncInfo {
+        try await call(.syncInfo, Teisync_Client_V1_SyncInfoRequest())
+    }
+
+    /// A record's open conflicts: `review` fields with values written concurrently waiting beside the one shown, for
+    /// a "pick one" UI (empty when none). Settle one with a `.resolve` op. Local.
+    public func conflicts(space: Data, collection: String, id: Data) async throws -> [Conflict] {
+        var req = Teisync_Client_V1_ConflictsRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_ConflictsReply = try await call(.conflicts, req)
+        return reply.conflicts
+    }
+
+    /// The records (ids) of a collection in a space with open conflicts, oldest first; Trash left out. Local.
+    public func conflicted(space: Data, collection: String) async throws -> [Data] {
+        var req = Teisync_Client_V1_ConflictedRequest()
+        req.space = space
+        req.collection = collection
+        let reply: Teisync_Client_V1_ConflictedReply = try await call(.conflicted, req)
+        return reply.ids
+    }
+
     /// This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
     /// can tell the person ("that name was taken"). `changes()` names the changes in `lostClaims` as it happens; this
     /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. Local.
@@ -2418,16 +2449,37 @@ public final class TeisyncClient: @unchecked Sendable {
         }, read)
     }
 
-    /// Reads now, then after each change `touches` matches (or after the change stream lagged), yielding only new
-    /// results. The change stream opens before the first read, so a write between the two is not missed, and the
-    /// changes that arrive during a read are coalesced into one more read.
+    /// Where sync stands (`syncInfo()`) now, then again each time it is different: read again when the status
+    /// changes and when what waits to reach the server moves (a write, the server taking or refusing a change, an
+    /// upload finishing). For an offline badge or a settings screen. Ends as `observeList(space:collection:trash:)`
+    /// does.
+    public func observeSyncInfo() -> AsyncThrowingStream<SyncInfo, Error> {
+        observing({ item in item.outbox }, onStatus: true) { try await self.syncInfo() }
+    }
+
+    /// A record's open conflicts (`conflicts(space:collection:id:)`) now, then again each time a change touches that
+    /// record and they are different, for a "pick one" view. Ends as `observeList(space:collection:trash:)` does.
+    public func observeConflicts(space: Data, collection: String, id: Data) -> AsyncThrowingStream<[Conflict], Error> {
+        observing({ item in
+            item.records.contains { $0.space == space && $0.collection == collection && $0.ids.contains(id) }
+        }) {
+            try await self.conflicts(space: space, collection: collection, id: id)
+        }
+    }
+
+    /// Reads now, then after each change `touches` matches (or after the change stream lagged), and with `onStatus`
+    /// after each status, yielding only new results. The streams open before the first read, so a write between the
+    /// two is not missed, and what arrives during a read is coalesced into one more read.
     private func observing<T: Equatable & Sendable>(
-        _ touches: @escaping @Sendable (ChangesItem) -> Bool, _ read: @escaping @Sendable () async throws -> T
+        _ touches: @escaping @Sendable (ChangesItem) -> Bool, onStatus: Bool = false,
+        _ read: @escaping @Sendable () async throws -> T
     ) -> AsyncThrowingStream<T, Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let changes: TeisyncStream<ChangesItem>
+            let statuses: TeisyncStream<SyncStatus>?
             do {
                 changes = try self.changes()
+                statuses = onStatus ? try self.status() : nil
             } catch {
                 continuation.finish(throwing: error)
                 return
@@ -2442,6 +2494,14 @@ public final class TeisyncClient: @unchecked Sendable {
                     mark.finish()
                 } catch {
                     mark.finish(throwing: error)
+                }
+            }
+            let statusWatcher = statuses.map { statuses in
+                Task {
+                    // Ends with the client, as the changes stream does; that one finishes the reads.
+                    for try await _ in statuses {
+                        mark.yield()
+                    }
                 }
             }
             let reader = Task {
@@ -2466,10 +2526,12 @@ public final class TeisyncClient: @unchecked Sendable {
                     }
                 }
                 watcher.cancel()
+                statusWatcher?.cancel()
             }
             continuation.onTermination = { _ in
                 reader.cancel()
                 watcher.cancel()
+                statusWatcher?.cancel()
             }
         }
     }

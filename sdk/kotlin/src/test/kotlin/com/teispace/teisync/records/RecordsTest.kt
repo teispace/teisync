@@ -12,6 +12,9 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -104,6 +107,16 @@ class RecordsTest {
                     client.write(space, listOf(Todo.delete(id)))
                     assertTrue(Todo.list(client, space).isEmpty())
                     assertEquals(listOf(id), Todo.list(client, space, trash = true).map { it.id })
+                    client.write(space, listOf(Todo.restore(id)))
+
+                    // Live and typed: the list now, then again after a write changes it.
+                    val lists = Channel<List<Todo>>(Channel.UNLIMITED)
+                    val job = launch { Todo.observeList(client, space).collect { lists.send(it) } }
+                    assertEquals(listOf(id), lists.receive().map { it.id })
+                    client.write(space, listOf(Todo.delete(id)))
+                    assertTrue(lists.receive().isEmpty())
+                    job.cancel()
+                    assertEquals(true, Todo.observe(client, space, id).first()?.deleted)
                     client.write(space, listOf(Todo.restore(id)))
 
                     // A renamed field's old name (an alias): a deprecated property and ops that write the new name.

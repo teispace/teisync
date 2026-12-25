@@ -994,6 +994,31 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun syncInfoAndConflicts() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            var info = client.syncInfo()
+            assertEquals(SyncStatus.SYNC_STATUS_STOPPED, info.status)
+            assertEquals(0L, info.pending)
+            assertFalse(info.hasLastError())
+            val reply = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("waiting")))))
+            info = client.syncInfo()
+            assertEquals(1L, info.pending)
+            assertTrue(client.conflicts(space, "note", reply.getCreated(0)).isEmpty())
+            assertTrue(client.conflicted(space, "note").isEmpty())
+            assertTrue(client.observeConflicts(space, "note", reply.getCreated(0)).first().isEmpty())
+
+            // Live: the count now, then again after a write puts another change in the outbox.
+            val infos = Channel<SyncInfo>(Channel.UNLIMITED)
+            val job = launch { client.observeSyncInfo().collect { infos.send(it) } }
+            assertEquals(1L, withTimeout(5_000) { infos.receive() }.pending)
+            client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("another")))))
+            assertEquals(2L, withTimeout(5_000) { infos.receive() }.pending)
+            job.cancel()
+        }
+    }
+
+    @Test
     fun outboxAndAttachFromAPath() = test {
         val dir = createTempDirectory("teisync-kt").toFile()
         try {
