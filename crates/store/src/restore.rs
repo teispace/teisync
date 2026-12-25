@@ -273,14 +273,16 @@ pub(crate) fn repush_refused(
         "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
     )?;
-    // Refused now, it goes again after another restore only to take its turn.
+    // Its effects stay in the confirmed state, where the server accepted it once: the whole change stays kept, so
+    // another restore (from before this one) takes it back too.
+    if applied {
+        return Ok(ChangeTags::default());
+    }
+    // Undone now, it goes again after another restore only to take its turn.
     conn.exec(
         "UPDATE _ts_acked SET body = ?2 WHERE change_id = ?1",
         params![change.as_bytes(), enc(&crate::store::emptied(&cs))?],
     )?;
-    if applied {
-        return Ok(ChangeTags::default());
-    }
     crate::history::forget_change(conn, change)?;
     rebuild(conn, schema, space, &cs.ops)
 }

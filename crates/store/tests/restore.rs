@@ -198,3 +198,32 @@ fn a_change_refused_before_a_restore_takes_its_turn_again() {
         assert_eq!(s.list(space, "note", false).unwrap().len(), 2, "its effects stay undone");
     }
 }
+
+/// A change the server accepted, then refused when pushed again after a restore while its effects are still in the
+/// confirmed state (read from the log, no snapshot since), stays shown. So it stays kept whole: a second restore,
+/// from before it, pushes the whole change again (where its target is live, the server takes it), not just its
+/// turn, which would leave the device with values no server has.
+#[test]
+fn a_change_refused_on_a_push_again_but_still_shown_goes_again_whole() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let ((), c) = s.write(space, |w| w.create("note", [("body", "kept".into())]).map(|_| ())).unwrap();
+    let c = c.unwrap();
+    s.ack(c, Seq(1)).unwrap();
+
+    // The first restore lost it, and the restored server refuses it now: it stays shown, where it was accepted.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    s.reject(c, "invalid", "missing_ref: note.pin points at nothing").unwrap();
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 1, "still shown");
+
+    // A second restore, from before it: the whole change goes again, and the server takes it.
+    assert!(s.note_backend_epoch([3; 16]).unwrap());
+    let queue = s.pending_within(space, 10, usize::MAX).unwrap();
+    assert_eq!(queue.iter().map(|cs| cs.change_id).collect::<Vec<_>>(), vec![c]);
+    assert!(!queue[0].ops.is_empty(), "the whole change, not only its turn");
+    s.ack(c, Seq(1)).unwrap();
+    assert_eq!(s.repush_count().unwrap(), 0);
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 1);
+}
