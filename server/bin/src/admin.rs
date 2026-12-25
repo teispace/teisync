@@ -287,7 +287,8 @@ pub(crate) struct ChangesIn {
 #[allow(dead_code)] // a description: `ops_from_json` reads it
 struct ServerOp {
     /// `create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `map_add` (a key of a
-    /// `map<counter>`), `map_set_add` (an element to a key of a `map<set>`), `delete` or `restore`.
+    /// `map<counter>`), `map_set_add` (an element to a key of a `map<set>`), `delete`, `restore` or `redirect` (marks
+    /// the record a duplicate of `to`, a smaller id in the same collection: reads answer with `to`).
     op: String,
     /// The collection's name.
     collection: String,
@@ -307,6 +308,8 @@ struct ServerOp {
     /// With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a
     /// resettable field writes at the field's generation.
     generation: Option<u64>,
+    /// With `redirect`: the id of the record that stands for this one (UUID, smaller than `id`).
+    to: Option<String>,
 }
 
 /// The OpenAPI description of these routes (`crate::openapi`).

@@ -118,9 +118,9 @@ pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
     Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported, LeftSpace,
-    LocalSpace, LostClaim, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT,
-    SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store,
-    StoreError, TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
+    LocalSpace, LostClaim, MAX_REDIRECT_HOPS, PendingChange, PendingTarget, PendingTouch, RecordRef, Row,
+    SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead,
+    SkipReason, Snippet, Store, StoreError, TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 #[cfg(feature = "ws")]
@@ -768,6 +768,13 @@ impl Client {
                 .ok_or_else(|| StoreError::Unknown { what: "collection", name: coll.into() })?;
             Ok(RecordId::derived(space, c.id, key))
         })
+    }
+
+    /// The id that stands for record `id` of collection `coll` in `space` (design §4.3): where its redirects lead
+    /// among the records this device holds ([`Writer::redirect`]), or `id` itself. Stored references are never
+    /// rewritten; resolve one with this before following it. [`Store::get`] resolves on its own.
+    pub fn resolve(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<RecordId, Error> {
+        self.read(|s| s.resolve(space, coll, id))
     }
 
     /// Reads from the local database.

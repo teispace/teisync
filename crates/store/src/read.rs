@@ -32,7 +32,15 @@ pub struct Row {
     pub updated_by: Option<Author>,
     /// Live field values by name (absent when never written).
     pub fields: BTreeMap<String, Value>,
+    /// The id asked for, when it was redirected to this record (design §4.3): [`Store::get`] of a duplicate answers
+    /// with the record that stands for it.
+    pub redirected_from: Option<RecordId>,
+    /// The record that stands for this one, when a redirect made it a duplicate (design §4.3; read with
+    /// [`Store::get_raw`], or when this device doesn't hold that record).
+    pub redirect_to: Option<RecordId>,
 }
+
+pub use teisync_merge::MAX_REDIRECT_HOPS;
 
 impl Row {
     fn from_record(space: SpaceId, c: &Collection, r: &Record, authors: &mut Authors<'_>) -> Result<Self, StoreError> {
@@ -49,6 +57,8 @@ impl Row {
             created_by,
             updated_by,
             fields,
+            redirected_from: None,
+            redirect_to: r.redirect,
         })
     }
 
@@ -66,9 +76,54 @@ impl Store {
             .ok_or_else(|| StoreError::Unknown { what: "collection", name: name.into() })
     }
 
-    /// A record (also when in Trash).
+    /// A record (also when in Trash). A record redirected to another (design §4.3) answers with the one that stands
+    /// for it, marked [`Row::redirected_from`], when this device holds that one; [`Store::get_raw`] reads it as it is.
     pub fn get(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<Option<Row>, StoreError> {
         let c = self.table(coll)?;
+        let Some(mut rec) = self.record(space, c, id)? else { return Ok(None) };
+        for _ in 0..MAX_REDIRECT_HOPS {
+            match rec.redirect.map(|to| self.record(space, c, to)).transpose()?.flatten() {
+                Some(next) => rec = next,
+                None => break,
+            }
+        }
+        let mut authors = Authors::new(self)?;
+        let mut row = Row::from_record(space, c, &rec, &mut authors)?;
+        row.redirected_from = (row.id != id).then_some(id);
+        Ok(Some(row))
+    }
+
+    /// A record as it is, also one redirected to another (whose fields stay as they were, for recovery).
+    pub fn get_raw(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<Option<Row>, StoreError> {
+        let c = self.table(coll)?;
+        let mut authors = Authors::new(self)?;
+        self.record(space, c, id)?.map(|r| Row::from_record(space, c, &r, &mut authors)).transpose()
+    }
+
+    /// The id that stands for record `id` of `coll` (design §4.3): the end of its redirects among the records this
+    /// device holds, or `id` itself.
+    pub fn resolve(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<RecordId, StoreError> {
+        let c = self.table(coll)?;
+        let mut at = id;
+        for _ in 0..MAX_REDIRECT_HOPS {
+            let next: Option<Option<Vec<u8>>> = self
+                .conn
+                .row(
+                    &format!("SELECT _redirect FROM {} WHERE _space = ?1 AND id = ?2", sqlite::table_name(c)),
+                    params![space.as_bytes(), at.as_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match next.flatten().and_then(|b| RecordId::from_slice(&b)) {
+                Some(to) => at = to,
+                None => break,
+            }
+        }
+        Ok(at)
+    }
+
+    /// A record's visible state.
+    fn record(&self, space: SpaceId, c: &Collection, id: RecordId) -> Result<Option<Record>, StoreError> {
         let meta: Option<Option<Vec<u8>>> = self
             .conn
             .row(
@@ -77,18 +132,30 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        let mut authors = Authors::new(self)?;
-        meta.flatten().map(|b| Row::from_record(space, c, &dec::<Record>(&b)?, &mut authors)).transpose()
+        meta.flatten().map(|b| dec::<Record>(&b)).transpose()
     }
 
-    /// The records of a collection in a space, oldest first; `trash` lists deleted ones instead.
+    /// The records of a collection in a space, oldest first; `trash` lists deleted ones instead. Records redirected to
+    /// another (design §4.3) are left out.
     pub fn list(&self, space: SpaceId, coll: &str, trash: bool) -> Result<Vec<Row>, StoreError> {
+        self.list_rows(space, coll, trash, false)
+    }
+
+    /// [`Store::list`], with the records redirected to another too when `redirected` (an export keeps them).
+    pub(crate) fn list_rows(
+        &self,
+        space: SpaceId,
+        coll: &str,
+        trash: bool,
+        redirected: bool,
+    ) -> Result<Vec<Row>, StoreError> {
         let c = self.table(coll)?;
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT _meta FROM {} WHERE _space = ?1 AND _deleted = ?2 ORDER BY _created_hlc, id",
+            "SELECT _meta FROM {} WHERE _space = ?1 AND _deleted = ?2 AND (?3 OR _redirect IS NULL) \
+             ORDER BY _created_hlc, id",
             sqlite::table_name(c)
         ))?;
-        let rows = st.query_map(params![space.as_bytes(), i64::from(trash)], |r| r.get::<_, Vec<u8>>(0))?;
+        let rows = st.query_map(params![space.as_bytes(), i64::from(trash), redirected], |r| r.get::<_, Vec<u8>>(0))?;
         let mut authors = Authors::new(self)?;
         rows.map(|b| Row::from_record(space, c, &dec::<Record>(&b?)?, &mut authors)).collect()
     }

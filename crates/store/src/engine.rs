@@ -213,6 +213,11 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
         let mut ddl = sqlite::collection_ddl(c).into_iter();
         if let Some(table) = ddl.next() {
             tx.execute(&table, [])?;
+            // Tables made before redirects (design §4.3) get the header column; their rows hold none.
+            let t = sqlite::table_name(c);
+            if !columns(&tx, &t)?.iter().any(|e| e == "_redirect") {
+                tx.execute(&format!("ALTER TABLE {t} ADD COLUMN _redirect BLOB"), [])?;
+            }
         }
         if c.kind == CollectionKind::Table {
             let table = sqlite::table_name(c);

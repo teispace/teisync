@@ -1923,9 +1923,12 @@ async fn an_unknown_field_state_passes_through_a_snapshot_page() {
     rec.fields.insert(FieldTag(9), FieldState::Unknown(state.clone()));
     let body = postcard::to_stdvec(&rec).unwrap();
     let wr = w.server.store().begin_write(w.tenant, space).await.unwrap();
-    wr.commit(CommitBatch { records: vec![RecordUpsert { key, deleted: false, body }], ..CommitBatch::default() })
-        .await
-        .unwrap();
+    wr.commit(CommitBatch {
+        records: vec![RecordUpsert { key, deleted: false, body, redirect_to: None }],
+        ..CommitBatch::default()
+    })
+    .await
+    .unwrap();
     let wire = RecordMsg::from(rec.clone()).encode_to_vec();
     let decoded = Record::try_from(RecordMsg::decode(wire.as_slice()).unwrap()).unwrap();
     assert_eq!(decoded.fields.get(&FieldTag(9)), Some(&FieldState::Unknown(state.clone())));

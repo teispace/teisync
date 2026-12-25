@@ -55,6 +55,8 @@ struct Want {
     map_counters: BTreeMap<FieldTag, BTreeMap<String, i64>>,
     /// `map<set>`: per key, a set's elements.
     map_sets: BTreeMap<FieldTag, BTreeMap<String, SetWant>>,
+    /// The smallest target any redirect of it named (design §4.3).
+    redirect: Option<RecordId>,
 }
 
 /// A kv key's winning write.
@@ -373,6 +375,12 @@ impl History {
     }
 
     fn apply(&self, w: &mut Want, coll: CollectionId, op: &Op, (stamp, seq): (Stamp, Seq), change: ChangeId) {
+        // A redirect to an id that isn't smaller is skipped whole.
+        if let Op::Redirect { rec, to, .. } = op
+            && to >= rec
+        {
+            return;
+        }
         w.updated = w.updated.max(stamp);
         let edit = |w: &mut Want| {
             if self.policy(coll) == DeletePolicy::EditRestores {
@@ -438,6 +446,7 @@ impl History {
             }
             Op::Delete { .. } | Op::Move { .. } => set_deleted(w, true, stamp),
             Op::Restore { .. } => set_deleted(w, false, stamp),
+            Op::Redirect { to, .. } => w.redirect = Some(w.redirect.map_or(*to, |r| r.min(*to))),
             _ => {}
         }
     }
@@ -575,6 +584,9 @@ impl History {
         }
         if r.deleted != w.deleted {
             return Err(format!("deleted is {:?}, but the history says {:?}", r.deleted, w.deleted));
+        }
+        if r.redirect != w.redirect {
+            return Err(format!("redirected to {:?}, but the history says {:?}", r.redirect, w.redirect));
         }
         let mut tags: BTreeSet<FieldTag> = r.fields.keys().copied().collect();
         tags.extend(w.registers.keys().chain(w.extremes.keys()).chain(w.ranked.keys()).chain(w.counters.keys()));

@@ -81,6 +81,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0043_restore_marks.sql"),
     include_str!("0044_mutation_switches.sql"),
     include_str!("0047_link_pq_keys.sql"),
+    include_str!("0048_record_redirects.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -465,8 +466,9 @@ fn upsert_member(conn: &Connection, t: TenantId, s: SpaceId, m: &Member) -> Resu
     Ok(())
 }
 
-fn record_row(key: RecordKey, seq: i64, deleted: bool, body: Vec<u8>) -> RecordRow {
-    RecordRow { key, seq: Seq(seq as u64), deleted, body }
+fn record_row(key: RecordKey, seq: i64, deleted: bool, body: Vec<u8>, redirect: Option<Vec<u8>>) -> RecordRow {
+    let redirect_to = redirect.and_then(|b| RecordId::from_slice(&b));
+    RecordRow { key, seq: Seq(seq as u64), deleted, body, redirect_to }
 }
 
 impl SyncStore for SqliteStore {
@@ -791,7 +793,7 @@ impl SyncStore for SqliteStore {
             let limit = limit.max(1);
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT rec, seq, deleted, body FROM records
+                    "SELECT rec, seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 ORDER BY rec LIMIT ?5",
                 )
                 .db()?;
@@ -800,7 +802,7 @@ impl SyncStore for SqliteStore {
             while let Some(r) = rows.next().db()? {
                 let rec: Vec<u8> = r.get(0).db()?;
                 let key = RecordKey { coll, rec: id(&rec, RecordId::from_slice, "record id")? };
-                records.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?));
+                records.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?, r.get(4).db()?));
             }
             let next = if records.len() > limit as usize {
                 records.truncate(limit as usize);
@@ -3095,14 +3097,14 @@ impl SyncStore for SqliteStore {
         call(&self.reader, move |conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT seq, deleted, body FROM records
+                    "SELECT seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
                 )
                 .db()?;
             keys.into_iter()
                 .map(|key| {
                     stmt.query_row(params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()], |r| {
-                        Ok(record_row(key, r.get(0)?, r.get(1)?, r.get(2)?))
+                        Ok(record_row(key, r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                     })
                     .optional()
                     .db()
@@ -3824,7 +3826,7 @@ impl SyncStore for SqliteStore {
             });
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT tenant_id, space_id, rec, seq, deleted, body FROM records
+                    "SELECT tenant_id, space_id, rec, seq, deleted, body, redirect_to FROM records
                      WHERE coll = ?1 AND (tenant_id, space_id, rec) > (?2, ?3, ?4)
                      ORDER BY tenant_id, space_id, rec LIMIT ?5",
                 )
@@ -3837,7 +3839,7 @@ impl SyncStore for SqliteStore {
                 out.push(ScannedRecord {
                     tenant: id(&tb, TenantId::from_slice, "tenant id")?,
                     space: id(&sb, SpaceId::from_slice, "space id")?,
-                    row: record_row(key, r.get(3).db()?, r.get(4).db()?, r.get(5).db()?),
+                    row: record_row(key, r.get(3).db()?, r.get(4).db()?, r.get(5).db()?, r.get(6).db()?),
                 });
             }
             Ok(out)
@@ -4316,7 +4318,7 @@ impl SyncStore for SqliteStore {
             let after: &[u8] = after.as_ref().map_or(&[], |r| r.as_bytes());
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT rec, seq, deleted, body FROM records
+                    "SELECT rec, seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 AND deleted
                      ORDER BY rec LIMIT ?5",
                 )
@@ -4326,7 +4328,7 @@ impl SyncStore for SqliteStore {
             while let Some(r) = rows.next().db()? {
                 let rec: Vec<u8> = r.get(0).db()?;
                 let key = RecordKey { coll, rec: id(&rec, RecordId::from_slice, "record id")? };
-                out.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?));
+                out.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?, r.get(4).db()?));
             }
             Ok(out)
         })
@@ -4805,12 +4807,23 @@ fn commit_batch(
     };
     for r in &batch.records {
         tx.prepare_cached(
-            "INSERT INTO records (tenant_id, space_id, coll, rec, seq, deleted, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO records (tenant_id, space_id, coll, rec, seq, deleted, body, redirect_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (tenant_id, space_id, coll, rec)
-             DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, body = excluded.body",
+             DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, body = excluded.body,
+               redirect_to = excluded.redirect_to",
         )
         .db()?
-        .execute(params![tb, sb, r.key.coll.0, r.key.rec.as_bytes(), plan.head.0 as i64, r.deleted, r.body])
+        .execute(params![
+            tb,
+            sb,
+            r.key.coll.0,
+            r.key.rec.as_bytes(),
+            plan.head.0 as i64,
+            r.deleted,
+            r.body,
+            r.redirect_to.map(|id| id.as_bytes().to_vec())
+        ])
         .db()?;
     }
     for u in &batch.search {
@@ -5251,14 +5264,14 @@ impl SpaceWrite for SqliteWrite {
         self.run(move |conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT seq, deleted, body FROM records
+                    "SELECT seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
                 )
                 .db()?;
             keys.into_iter()
                 .map(|key| {
                     stmt.query_row(params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()], |r| {
-                        Ok(record_row(key, r.get(0)?, r.get(1)?, r.get(2)?))
+                        Ok(record_row(key, r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                     })
                     .optional()
                     .db()

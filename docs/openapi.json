@@ -14983,7 +14983,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `map_add` (a key of a\n`map<counter>`), `map_set_add` (an element to a key of a `map<set>`), `delete` or `restore`."
+            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `map_add` (a key of a\n`map<counter>`), `map_set_add` (an element to a key of a `map<set>`), `delete`, `restore` or `redirect` (marks\nthe record a duplicate of `to`, a smaller id in the same collection: reads answer with `to`)."
           },
           "collection": {
             "type": "string",
@@ -15033,6 +15033,13 @@
             "format": "int64",
             "description": "With `reset`: the generation to write at; left out, one past the field's, which starts it over. A `set` of a\nresettable field writes at the field's generation.",
             "minimum": 0
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `redirect`: the id of the record that stands for this one (UUID, smaller than `id`)."
           }
         }
       },

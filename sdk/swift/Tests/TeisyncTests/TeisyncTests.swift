@@ -693,6 +693,23 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(again.created, [settings])
         let row = try await client.get(space: space, collection: "note", id: settings)
         XCTAssertEqual(row?.fields["body"]?.textValue, "edited")
+        // A duplicate redirected to the smaller id reads as that record; a redirect to a larger id is refused.
+        let ids = try await client.write(space: space, [
+            .create("note", ["body": .text("one")]), .create("note", ["body": .text("two")]),
+        ]).created
+        let (small, big) = ids[0].lexicographicallyPrecedes(ids[1]) ? (ids[0], ids[1]) : (ids[1], ids[0])
+        do {
+            _ = try await client.write(space: space, [.redirect("note", id: small, to: big)])
+            XCTFail("a redirect points to a smaller id")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        _ = try await client.write(space: space, [.redirect("note", id: big, to: small)])
+        let resolved = try await client.resolve(space: space, collection: "note", id: big)
+        XCTAssertEqual(resolved, small)
+        let winner = try await client.get(space: space, collection: "note", id: big)
+        XCTAssertEqual(winner?.id, small)
+        XCTAssertEqual(winner?.redirectedFrom, big)
         client.close()
     }
 

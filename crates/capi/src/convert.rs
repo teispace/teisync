@@ -114,6 +114,7 @@ pub(crate) enum Op {
     KvDel { coll: String, key: Vec<u8> },
     Append { coll: String, items: Vec<Value> },
     Ensure { coll: String, key: Vec<u8>, fields: Vec<(String, Value)> },
+    Redirect { coll: String, id: RecordId, to: RecordId },
 }
 
 impl TryFrom<pb::WriteOp> for Op {
@@ -177,6 +178,7 @@ impl TryFrom<pb::WriteOp> for Op {
                 coll: e.collection,
                 key: e.key,
             },
+            W::Redirect(r) => Self::Redirect { id: record(&r.id)?, to: record(&r.to)?, coll: r.collection },
         })
     }
 }
@@ -192,6 +194,7 @@ pub(crate) fn row(r: Row) -> pb::Row {
         updated_hlc: r.updated.hlc.as_u64(),
         created_by: r.created_by.map(|a| a.to_bytes()).unwrap_or_default(),
         updated_by: r.updated_by.map(|a| a.to_bytes()).unwrap_or_default(),
+        redirected_from: r.redirected_from.map(|id| id.as_bytes().to_vec()).unwrap_or_default(),
     }
 }
 

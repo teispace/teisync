@@ -1104,7 +1104,7 @@ pub(crate) fn flush_visible(
         )?;
         return Ok(());
     }
-    let mut cols = vec!["id", "_space", "_deleted", "_created_hlc", "_updated_hlc", "_meta"];
+    let mut cols = vec!["id", "_space", "_deleted", "_created_hlc", "_updated_hlc", "_meta", "_redirect"];
     let mut vals: Vec<rusqlite::types::Value> = vec![
         rec.id.as_bytes().to_vec().into(),
         space.as_bytes().to_vec().into(),
@@ -1112,6 +1112,7 @@ pub(crate) fn flush_visible(
         rec.created.map(|s| s.hlc.as_u64() as i64).into(),
         (rec.updated.hlc.as_u64() as i64).into(),
         enc(rec)?.into(),
+        rec.redirect.map(|r| r.as_bytes().to_vec()).into(),
     ];
     if c.kind == CollectionKind::Append {
         cols.push("items");

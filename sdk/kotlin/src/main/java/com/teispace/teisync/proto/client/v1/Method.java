@@ -1307,6 +1307,15 @@ public enum Method
   METHOD_DISMISS_LOST_CLAIMS(431),
   /**
    * <pre>
+   * ResolveRequest -&gt; ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
+   * records this device holds, or the id itself. Local.
+   * </pre>
+   *
+   * <code>METHOD_RESOLVE = 440;</code>
+   */
+  METHOD_RESOLVE(440),
+  /**
+   * <pre>
    * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
    * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
    * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
@@ -2609,6 +2618,15 @@ public enum Method
   public static final int METHOD_DISMISS_LOST_CLAIMS_VALUE = 431;
   /**
    * <pre>
+   * ResolveRequest -&gt; ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
+   * records this device holds, or the id itself. Local.
+   * </pre>
+   *
+   * <code>METHOD_RESOLVE = 440;</code>
+   */
+  public static final int METHOD_RESOLVE_VALUE = 440;
+  /**
+   * <pre>
    * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
    * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
    * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
@@ -2794,6 +2812,7 @@ public enum Method
       case 420: return METHOD_VERIFY_RECORD;
       case 430: return METHOD_LOST_CLAIMS;
       case 431: return METHOD_DISMISS_LOST_CLAIMS;
+      case 440: return METHOD_RESOLVE;
       case 450: return METHOD_WIPE;
       default: return null;
     }

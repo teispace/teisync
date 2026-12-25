@@ -77,6 +77,11 @@ pub enum Op {
     MapSetAdd { coll: CollectionId, rec: RecordId, tag: FieldTag, key: String, elem: Value },
     /// Removes an element from one key of a `map<set>` field: only the adds its writer had seen.
     MapSetRemove { coll: CollectionId, rec: RecordId, tag: FieldTag, key: String, elem: Value, observed: Vec<ChangeId> },
+    /// Points a duplicate record (`rec`) at the record that stands for it (`to`) in the same space and collection
+    /// (design §4.3). `to` must be the smaller id: a redirect to a larger one is refused (server) and skipped
+    /// (devices). Readers resolve the loser to its target; its fields stay as they were and aren't merged. (After
+    /// `MapSetRemove` so the device store's encoding of earlier ops doesn't move.)
+    Redirect { coll: CollectionId, rec: RecordId, to: RecordId },
 }
 
 /// A series chunk (design §4.3): points of one parent record, numbered per parent.
@@ -132,7 +137,8 @@ impl Op {
             | Self::Reset { coll, .. }
             | Self::MapAdd { coll, .. }
             | Self::MapSetAdd { coll, .. }
-            | Self::MapSetRemove { coll, .. } => *coll,
+            | Self::MapSetRemove { coll, .. }
+            | Self::Redirect { coll, .. } => *coll,
             Self::Unknown { .. } => CollectionId(0),
         }
     }
@@ -188,7 +194,8 @@ impl Op {
             | Self::Reset { rec, .. }
             | Self::MapAdd { rec, .. }
             | Self::MapSetAdd { rec, .. }
-            | Self::MapSetRemove { rec, .. } => Some(*rec),
+            | Self::MapSetRemove { rec, .. }
+            | Self::Redirect { rec, .. } => Some(*rec),
             Self::KvPut { .. } | Self::KvDel { .. } | Self::DeleteSeries { .. } | Self::Unknown { .. } => None,
         }
     }

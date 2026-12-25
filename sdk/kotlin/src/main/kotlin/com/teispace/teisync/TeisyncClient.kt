@@ -56,6 +56,7 @@ import com.teispace.teisync.proto.client.v1.PendingReply
 import com.teispace.teisync.proto.client.v1.PinnedRecord
 import com.teispace.teisync.proto.client.v1.PinnedReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
+import com.teispace.teisync.proto.client.v1.ResolveReply
 import com.teispace.teisync.proto.client.v1.SendEphemeralHttpReply
 import com.teispace.teisync.proto.client.v1.WatchersReply
 import com.teispace.teisync.proto.client.v1.PrivateStateReply
@@ -164,6 +165,7 @@ import com.teispace.teisync.proto.client.v1.redeemInviteRequest
 import com.teispace.teisync.proto.client.v1.refreshRequest
 import com.teispace.teisync.proto.client.v1.releaseFileRequest
 import com.teispace.teisync.proto.client.v1.removeMemberRequest
+import com.teispace.teisync.proto.client.v1.resolveRequest
 import com.teispace.teisync.proto.client.v1.revokeDeviceRequest
 import com.teispace.teisync.proto.client.v1.AdoptAccountChangeReply
 import com.teispace.teisync.proto.client.v1.IdentityChangesReply
@@ -1724,6 +1726,20 @@ public class TeisyncClient(
                 this.limit = limit.coerceAtLeast(0)
             }),
         ).recordsList
+
+    /**
+     * The id that stands for record [id] of [collection] (design §4.3): where its redirects ([Ops.redirect]) lead
+     * among the records this device holds, or [id] itself. Stored references are never rewritten; resolve one with
+     * this before following it. [get] resolves on its own (and marks the row `redirectedFrom`).
+     */
+    public suspend fun resolve(space: ByteString, collection: String, id: ByteString): ByteString =
+        ResolveReply.parseFrom(
+            call(Method.METHOD_RESOLVE, resolveRequest {
+                this.space = space
+                this.collection = collection
+                this.id = id
+            }),
+        ).id
 
     /**
      * Says that [space] no longer needs a file (a `blob` field's value): call it when the record holding it is

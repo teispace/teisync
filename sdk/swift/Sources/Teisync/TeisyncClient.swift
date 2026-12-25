@@ -1008,6 +1008,18 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.records
     }
 
+    /// The id that stands for record `id` of `collection` (design §4.3): where its redirects (`WriteOp.redirect`) lead
+    /// among the records this device holds, or `id` itself. Stored references are never rewritten; resolve one with
+    /// this before following it. `get` resolves on its own (and marks the row `redirectedFrom`).
+    public func resolve(space: Data, collection: String, id: Data) async throws -> Data {
+        var req = Teisync_Client_V1_ResolveRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_ResolveReply = try await call(.resolve, req)
+        return reply.id
+    }
+
     /// Says that `space` no longer needs a file (a `blob` field's value): call it when the record holding it is
     /// deleted, or the field gets another file, and no other record of the space refers to it. The server stops
     /// counting it for quotas at once and deletes it after its grace period unless the space commits it again.
@@ -2550,6 +2562,18 @@ extension Teisync_Client_V1_WriteOp {
         e.key = key
         e.fields = fields
         return make { $0.ensure = e }
+    }
+
+    /// Marks record `id` a duplicate of record `to` (design §4.3): reads of `id` answer with `to`, lists and searches
+    /// leave `id` out, and references to it resolve to `to` (`resolve(space:collection:id:)`). `to` must be the
+    /// smaller id; when several redirects name targets for one record, the smallest wins. `id`'s fields aren't
+    /// merged: copy what should survive into `to` in the same write. A redirect isn't undone.
+    public static func redirect(_ collection: String, id: Data, to: Data) -> Self {
+        var r = Redirect()
+        r.collection = collection
+        r.id = id
+        r.to = to
+        return make { $0.redirect = r }
     }
 
     /// Writes a field.

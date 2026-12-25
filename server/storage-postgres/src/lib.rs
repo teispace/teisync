@@ -86,6 +86,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0043_restore_marks.sql"),
     include_str!("migrations/0044_mutation_switches.sql"),
     include_str!("migrations/0047_link_pq_keys.sql"),
+    include_str!("migrations/0048_record_redirects.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -1145,7 +1146,7 @@ impl SyncStore for PgStore {
         let limit = limit.max(1);
         let stmt = tx
             .prepare_cached(
-                "SELECT coll, rec, seq, deleted, body FROM records
+                "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 ORDER BY rec LIMIT $5",
             )
             .await
@@ -3875,7 +3876,7 @@ impl SyncStore for PgStore {
         let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
         let rows = client
             .query(
-                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body
+                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body, r.redirect_to
                  FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
                  JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
                 &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &ids],
@@ -4584,7 +4585,7 @@ impl SyncStore for PgStore {
             .map_or((&[], &[], &[]), |(t, s, r)| (&t.as_bytes()[..], &s.as_bytes()[..], &r.as_bytes()[..]));
         let stmt = client
             .prepare_cached(
-                "SELECT coll, rec, seq, deleted, body, tenant_id, space_id FROM records
+                "SELECT coll, rec, seq, deleted, body, redirect_to, tenant_id, space_id FROM records
                  WHERE coll = $1 AND (tenant_id, space_id, rec) > ($2, $3, $4)
                  ORDER BY tenant_id, space_id, rec LIMIT $5",
             )
@@ -4594,8 +4595,8 @@ impl SyncStore for PgStore {
         rows.iter()
             .map(|r| {
                 Ok(ScannedRecord {
-                    tenant: r.id(5, TenantId::from_slice, "tenant id")?,
-                    space: r.id(6, SpaceId::from_slice, "space id")?,
+                    tenant: r.id(6, TenantId::from_slice, "tenant id")?,
+                    space: r.id(7, SpaceId::from_slice, "space id")?,
                     row: row::record_at(r, 0)?,
                 })
             })
@@ -4850,7 +4851,7 @@ impl SyncStore for PgStore {
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
         let stmt = tx
             .prepare_cached(
-                "SELECT coll, rec, seq, deleted, body FROM records
+                "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 AND deleted ORDER BY rec LIMIT $5",
             )
             .await
@@ -5245,16 +5246,22 @@ impl PgWrite {
             let ids: Vec<&[u8]> = recs.keys().map(|k| &k.rec.as_bytes()[..]).collect();
             let deleted: Vec<bool> = recs.values().map(|r| r.deleted).collect();
             let bodies: Vec<&[u8]> = recs.values().map(|r| r.body.as_slice()).collect();
+            let redirects: Vec<Option<&[u8]>> =
+                recs.values().map(|r| r.redirect_to.as_ref().map(|id| &id.as_bytes()[..])).collect();
             let stmt = c
                 .prepare_cached(
-                    "INSERT INTO records (tenant_id, space_id, coll, rec, deleted, body, seq)
-                     SELECT $1, $2, u.*, $7 FROM UNNEST($3::bigint[], $4::bytea[], $5::boolean[], $6::bytea[]) AS u
+                    "INSERT INTO records (tenant_id, space_id, coll, rec, deleted, body, redirect_to, seq)
+                     SELECT $1, $2, u.*, $7
+                     FROM UNNEST($3::bigint[], $4::bytea[], $5::boolean[], $6::bytea[], $8::bytea[]) AS u
                      ON CONFLICT (tenant_id, space_id, coll, rec)
-                     DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, body = excluded.body",
+                     DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, body = excluded.body,
+                       redirect_to = excluded.redirect_to",
                 )
                 .await
                 .pg()?;
-            c.execute(&stmt, &[&tb, &sb, &colls, &ids, &deleted, &bodies, &(plan.head.0 as i64)]).await.pg()?;
+            c.execute(&stmt, &[&tb, &sb, &colls, &ids, &deleted, &bodies, &(plan.head.0 as i64), &redirects])
+                .await
+                .pg()?;
         }
         let search: Vec<(SearchUpsert, Seq)> = batch.search.iter().map(|u| (u.clone(), plan.head)).collect();
         write_search(c, t, s, &search).await?;
@@ -5585,7 +5592,7 @@ impl SpaceWrite for PgWrite {
         let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
         let stmt = c
             .prepare_cached(
-                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body
+                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body, r.redirect_to
                  FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
                  JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
             )

@@ -299,7 +299,25 @@ public interface WriteOpOrBuilder extends
 
   /**
    * <pre>
-   * (16 is taken by another op: redirect.)
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   * @return Whether the redirect field is set.
+   */
+  boolean hasRedirect();
+  /**
+   * <pre>
+   * Marks a record a duplicate of a record with a smaller id (design §4.3).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.Redirect redirect = 16;</code>
+   * @return The redirect.
+   */
+  com.teispace.teisync.proto.client.v1.WriteOp.Redirect getRedirect();
+
+  /**
+   * <pre>
    * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
    * </pre>
    *
@@ -309,7 +327,6 @@ public interface WriteOpOrBuilder extends
   boolean hasMapAdd();
   /**
    * <pre>
-   * (16 is taken by another op: redirect.)
    * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
    * </pre>
    *
