@@ -66,12 +66,28 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          # Set the repository variable REQUIRE_SIGNED_TAGS to true to stop a release whose tag GitHub can't verify.
+          REQUIRE_SIGNED_TAGS: ${{ vars.REQUIRE_SIGNED_TAGS }}
         run: |
           version="$(sdk/scripts/version.sh)"
           publish=false
           if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]]; then
             [[ "$REF_NAME" == "v$version" ]] || { echo "::error::tag $REF_NAME but Cargo.toml says $version"; exit 1; }
             grep -q -F "## [$version]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no $version section"; exit 1; }
+            # Release tags are signed (docs/releasing.md, "Signed tags"): GitHub verifies the signature against the
+            # tagger's keys on their account. A warning, or an error with REQUIRE_SIGNED_TAGS.
+            tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$REF_NAME" --jq 'select(.object.type == "tag") | .object.sha')"
+            verified=false
+            [[ -z "$tag_sha" ]] || verified="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq .verification.verified)"
+            if [[ "$verified" != true ]]; then
+              if [[ "$REQUIRE_SIGNED_TAGS" == true ]]; then
+                echo "::error::$REF_NAME has no signature GitHub verifies"
+                exit 1
+              fi
+              echo "::warning::$REF_NAME has no signature GitHub verifies"
+            fi
+            echo "tag signature verified: $verified" >>"$GITHUB_STEP_SUMMARY"
             publish=true
           fi
           prerelease=false

@@ -29,3 +29,14 @@ pub use seq::{DeviceSeq, Seq};
 pub use series::{MAX_COLUMNS, MAX_VALUES, Points, SeriesError, SeriesKey};
 pub use space::{SpaceGrant, SpaceMode, SpaceStatus};
 pub use value::{BlobRefBytes, Value};
+
+/// `pairs` as a map (a `BTreeMap`, or serde_json's `Map`): what `pairs.into_iter().collect()` gives, where a later
+/// pair replaces an earlier one with the same key.
+///
+/// It is there for the size of the mobile libraries. Collecting an iterator straight into a `BTreeMap` sorts the
+/// pairs with a closure whose type depends on the iterator's, so every such `collect()` compiles its own copy of the
+/// standard library's sort, about 2 KB of machine code each. Collected into a `Vec` first and handed here
+/// (`collect_map(it.collect())`), there is one copy per map type; the `Vec` is the one `collect()` builds anyway.
+pub fn collect_map<K, V, M: FromIterator<(K, V)>>(pairs: Vec<(K, V)>) -> M {
+    pairs.into_iter().collect()
+}
