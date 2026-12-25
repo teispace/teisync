@@ -26,7 +26,7 @@ until 1.0. Only the **[frozen]** decisions get full care up front.
 | Live | A change on one online device visible on another in < 1 s p95 |
 | Private when asked | Any space can be end-to-end encrypted; the server then stores and orders ciphertext only |
 | Cheap and battery-kind | An idle device sends only a heartbeat on an open socket; pushes coalesced; no polling; zstd |
-| Small and fast | Client library under 4 MB compressed per platform (Android: 4.25 MB); 100 MB database opens in < 150 ms |
+| Small and fast | Client library under 4 MB compressed per platform (Android: 4.5 MB); 100 MB database opens in < 150 ms |
 | Compatible | Current protocol and the two before it; old clients never erase fields they don't know |
 | Configurable | Modes, merge kinds, load, files, keys, recovery, databases, auth: configuration, not forks |
 | Everywhere | iOS, iPadOS, macOS, Android, Windows, Linux, browser, Node/Deno/Bun; watches through their phone |
