@@ -1289,8 +1289,17 @@ fn the_last_session_error_stays_until_a_handshake_succeeds() {
     d.engine.handle(&mut d.store, 1_001, Event::Received(busy)).unwrap();
     assert_eq!(d.engine.last_error(), Some((ErrorKind::Retry, "draining")));
     assert_eq!(d.engine.status(), SyncStatus::Offline);
+    let (errors, handshakes) = (d.engine.error_seq(), d.engine.handshakes());
+    assert_eq!(handshakes, 1);
 
     act(&mut devs, &mut server, 0, Event::Tick, 60_000);
     assert_eq!(devs[0].engine.status(), SyncStatus::Live);
     assert_eq!(devs[0].engine.last_error(), None);
+    assert_eq!(devs[0].engine.handshakes(), handshakes + 1);
+
+    // The same error again counts again, so a host copying it can tell.
+    let d = &mut devs[0];
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "draining".into(), about: None, retry_after_ms: 500 };
+    d.engine.handle(&mut d.store, 60_001, Event::Received(busy)).unwrap();
+    assert_eq!(d.engine.error_seq(), errors + 1);
 }

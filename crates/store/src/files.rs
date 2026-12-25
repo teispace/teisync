@@ -342,6 +342,10 @@ impl Store {
             "INSERT INTO _ts_blob_release (blob, space) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
             params![&blob[..], &space.as_bytes()[..]],
         )?;
+        if staged.is_some() {
+            // An upload that waited is gone.
+            self.notify(&crate::ChangeTags { outbox: true, ..Default::default() });
+        }
         Ok(staged)
     }
 

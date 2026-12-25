@@ -50,8 +50,9 @@ pub(crate) struct Driver {
     on_revoked: Option<Box<dyn Fn() + Send>>,
     /// Why sync last stopped working, for [`crate::Client::sync_info`]; cleared once live again.
     last_error: crate::sync_info::LastError,
-    /// The engine's last error as last copied into `last_error`, so a newer local failure isn't overwritten by it.
-    engine_error: Option<(ErrorKind, String)>,
+    /// The engine's error and handshake counts when `last_error` was last brought up to date: a new server error
+    /// (also the same one again) replaces it, a new handshake clears it, and a newer local failure stays otherwise.
+    seen: (u64, u64),
 }
 
 async fn recv(link: &mut Option<Link>) -> Option<Vec<u8>> {
@@ -94,7 +95,7 @@ impl Driver {
             wakes: Arc::default(),
             on_revoked: None,
             last_error: Arc::default(),
-            engine_error: None,
+            seen: (0, 0),
         }
     }
 
@@ -107,18 +108,20 @@ impl Driver {
         *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = error;
     }
 
-    /// After each event: a new error from the server replaces the last one, and a live connection clears it.
+    /// After each event the engine handled: a handshake that succeeded clears the last error, and an error the
+    /// server sent since replaces it.
     fn track_error(&mut self) {
-        let now = self.engine.last_error().map(|(k, m)| (k, m.to_owned()));
-        if now != self.engine_error {
-            if let Some((kind, message)) = &now {
-                self.note_error(Some(crate::SyncError { kind: *kind, message: message.clone() }));
-            }
-            self.engine_error = now;
-        }
-        if self.engine.status() == SyncStatus::Live {
+        let now = (self.engine.error_seq(), self.engine.handshakes());
+        if now.1 != self.seen.1 {
             self.note_error(None);
         }
+        if now.0 != self.seen.0
+            && let Some((kind, message)) = self.engine.last_error()
+        {
+            let error = crate::SyncError { kind, message: message.to_owned() };
+            self.note_error(Some(error));
+        }
+        self.seen = now;
     }
 
     /// Runs `halt` when the server says this device was removed, before the status turns [`SyncStatus::Revoked`]:
@@ -218,18 +221,22 @@ impl Driver {
         while let Some(ev) = events.pop_front() {
             let now = self.clock.now_ms();
             self.seen_ms = now;
-            let actions = {
+            let handled = {
                 let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                match self.engine.handle(&mut store, now, ev) {
-                    Ok(a) => a,
-                    // A local database error: drop the connection; the backoff retries.
-                    Err(e) => {
-                        self.note_error(Some(crate::SyncError::local(e.kind(), "the local database failed")));
-                        vec![Action::Close, Action::ConnectAfter(5_000)]
-                    }
+                self.engine.handle(&mut store, now, ev)
+            };
+            let actions = match handled {
+                Ok(a) => {
+                    self.track_error();
+                    a
+                }
+                // A local database error: drop the connection; the backoff retries. The error stays until a
+                // handshake succeeds.
+                Err(e) => {
+                    self.note_error(Some(crate::SyncError::local(e.kind(), "the local database failed")));
+                    vec![Action::Close, Action::ConnectAfter(5_000)]
                 }
             };
-            self.track_error();
             for a in actions {
                 match a {
                     Action::Connect => events.push_back(self.connect().await),
@@ -499,5 +506,76 @@ mod tests {
         cmds.send(Cmd::Token("fresh".into())).unwrap();
         tokio::time::sleep(Duration::from_secs(31)).await;
         assert!(matches!(far.next(), Some(ClientFrame::Msg(Outgoing::Ping))), "a ping 30 s on, not 5 min");
+    }
+
+    /// The engine's step, as [`Driver::step`] takes it, without the task: the error bookkeeping after it.
+    fn handle(d: &mut Driver, ev: Event) {
+        // Two minutes on each time: any reconnect wait is over.
+        d.seen_ms += 120_000;
+        let r = d.engine.handle(&mut d.store.lock().unwrap(), d.seen_ms, ev);
+        match r {
+            Ok(_) => d.track_error(),
+            Err(e) => d.note_error(Some(crate::SyncError::local(e.kind(), "the local database failed"))),
+        }
+    }
+
+    #[test]
+    fn the_last_error_stays_until_a_handshake_and_a_repeat_shows_again() {
+        let schema = "version = 1\n[collections.note]\nid = 1\nfields = { body = { tag = 1, type = \"text\" } }";
+        let schema = Arc::new(Schema::from_toml(schema).unwrap());
+        let clock: Arc<dyn Clock> = Arc::new(teisync_foundation::SystemClock);
+        let store = Arc::new(Mutex::new(Store::open_in_memory(schema, clock.clone()).unwrap()));
+        let (links, _far) = mpsc::unbounded_channel();
+        let net = Net { up: Arc::default(), connects: Arc::default(), links };
+        let (eph, _) = broadcast::channel(16);
+        let mut d = Driver::new(
+            store,
+            Arc::new(net),
+            clock,
+            SyncEngine::new(1),
+            "token",
+            "test",
+            watch::channel(SyncStatus::Stopped).0,
+            (eph, Presence::default()),
+        );
+        let last = d.last_error();
+        let now = || last.lock().unwrap().clone().map(|e| (e.kind, e.message));
+        let welcome = || Incoming::Welcome {
+            server_ms: 0,
+            account: AccountId::new_random(),
+            spaces: vec![],
+            feed: None,
+            backend_epoch: [0; 16],
+        };
+        let busy =
+            || Incoming::Error { kind: ErrorKind::Retry, message: "draining".into(), about: None, retry_after_ms: 0 };
+
+        handle(&mut d, Event::Start);
+        handle(&mut d, Event::Connected);
+        handle(&mut d, Event::Received(busy()));
+        assert_eq!(now(), Some((ErrorKind::Retry, "draining".into())));
+
+        // A local failure replaces it; the same server error again shows again.
+        d.note_error(Some(crate::SyncError::local(ErrorKind::Io, "couldn't reach the server")));
+        handle(&mut d, Event::Disconnected);
+        assert_eq!(now().unwrap().0, ErrorKind::Io, "an event without a new error keeps the local one");
+        handle(&mut d, Event::Tick);
+        handle(&mut d, Event::Connected);
+        handle(&mut d, Event::Received(busy()));
+        assert_eq!(now(), Some((ErrorKind::Retry, "draining".into())), "a repeat of the server's error");
+
+        // A handshake clears it.
+        handle(&mut d, Event::Tick);
+        handle(&mut d, Event::Connected);
+        handle(&mut d, Event::Received(welcome()));
+        assert_eq!(d.engine.status(), SyncStatus::Live);
+        assert_eq!(now(), None);
+
+        // A local failure while live stays: being live already is no new handshake.
+        d.note_error(Some(crate::SyncError::local(ErrorKind::Internal, "the local database failed")));
+        d.engine.handle(&mut d.store.lock().unwrap(), d.seen_ms + 1, Event::Tick).unwrap();
+        d.track_error();
+        assert_eq!(d.engine.status(), SyncStatus::Live);
+        assert_eq!(now().unwrap().0, ErrorKind::Internal);
     }
 }
