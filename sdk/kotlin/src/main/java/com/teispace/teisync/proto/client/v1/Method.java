@@ -1317,6 +1317,32 @@ public enum Method
   METHOD_WIPE(450),
   /**
    * <pre>
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands, for an offline badge or a settings screen: the status, what
+   * waits to go up, what the server refused, and why sync last stopped working. Local. 480 to 489 are the SDK
+   * ergonomics' (#204).
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 480;</code>
+   */
+  METHOD_SYNC_INFO(480),
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts, for a "pick one" UI. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 481;</code>
+   */
+  METHOD_CONFLICTS(481),
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 482;</code>
+   */
+  METHOD_CONFLICTED(482),
+  /**
+   * <pre>
    * 500 to 509 are sign-out's and the local spaces' (design §8b).
    * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet: changes in the outbox and file uploads
    * waiting to go. Local, offline too.
@@ -2689,6 +2715,32 @@ public enum Method
   public static final int METHOD_WIPE_VALUE = 450;
   /**
    * <pre>
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands, for an offline badge or a settings screen: the status, what
+   * waits to go up, what the server refused, and why sync last stopped working. Local. 480 to 489 are the SDK
+   * ergonomics' (#204).
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 480;</code>
+   */
+  public static final int METHOD_SYNC_INFO_VALUE = 480;
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts, for a "pick one" UI. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 481;</code>
+   */
+  public static final int METHOD_CONFLICTS_VALUE = 481;
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 482;</code>
+   */
+  public static final int METHOD_CONFLICTED_VALUE = 482;
+  /**
+   * <pre>
    * 500 to 509 are sign-out's and the local spaces' (design §8b).
    * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet: changes in the outbox and file uploads
    * waiting to go. Local, offline too.
@@ -2935,6 +2987,9 @@ public enum Method
       case 430: return METHOD_LOST_CLAIMS;
       case 431: return METHOD_DISMISS_LOST_CLAIMS;
       case 450: return METHOD_WIPE;
+      case 480: return METHOD_SYNC_INFO;
+      case 481: return METHOD_CONFLICTS;
+      case 482: return METHOD_CONFLICTED;
       case 500: return METHOD_UNSYNCED;
       case 501: return METHOD_FLUSH;
       case 502: return METHOD_DISCARD_PENDING;

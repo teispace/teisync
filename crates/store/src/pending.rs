@@ -71,6 +71,7 @@ impl Store {
         for &change in changes {
             if let Some((_, t)) = unpend(&tx, &self.schema, change, true)? {
                 tags.merge(t);
+                tags.outbox = true;
             }
         }
         tx.commit()?;

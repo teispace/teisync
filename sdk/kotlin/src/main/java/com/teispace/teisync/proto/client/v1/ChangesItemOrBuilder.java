@@ -138,4 +138,15 @@ public interface ChangesItemOrBuilder extends
    * @return The lostClaims at the given index.
    */
   com.google.protobuf.ByteString getLostClaims(int index);
+
+  /**
+   * <pre>
+   * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+   * finished): read SYNC_INFO again. May come alone, with no records or kv.
+   * </pre>
+   *
+   * <code>bool outbox = 6;</code>
+   * @return The outbox.
+   */
+  boolean getOutbox();
 }

@@ -331,6 +331,7 @@ pub(crate) fn changes(schema: &Schema, tags: &ChangeTags) -> pb::ChangesItem {
         lagged: false,
         left_spaces: tags.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
         lost_claims: tags.lost_claims.iter().map(|c| c.as_bytes().to_vec()).collect(),
+        outbox: tags.outbox,
     }
 }
 

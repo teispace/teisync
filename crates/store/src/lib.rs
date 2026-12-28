@@ -15,6 +15,7 @@ mod authors;
 mod cipher;
 mod claims;
 mod codec;
+mod conflicts;
 mod engine;
 mod error;
 mod export;
@@ -47,6 +48,7 @@ mod write;
 pub use authors::Author;
 pub use cipher::StoreKey;
 pub use claims::LostClaim;
+pub use conflicts::Conflict;
 pub use error::StoreError;
 pub use export::{ExportCounts, FileIn, FileOut};
 pub use files::{
