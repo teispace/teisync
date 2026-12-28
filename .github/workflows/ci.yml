@@ -188,9 +188,10 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      # bindgen for MLS (#186): aws-lc-sys has no pre-generated `all-bindings` for x86_64-linux-android.
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
-          tool: cargo-ndk@4.1.2
+          tool: cargo-ndk@4.1.2,bindgen-cli@0.73.2
       # Robolectric downloads its Android jar (android-all-instrumented) while the tests run. Keep it between runs,
       # and fetch it from Google's mirror of Maven Central, which doesn't answer 429 like Maven Central did (#403).
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

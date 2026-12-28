@@ -4160,6 +4160,7 @@ dependencies = [
  "teisync",
  "teisync-blobs",
  "teisync-client",
+ "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
  "teisync-proto",
@@ -4255,7 +4256,9 @@ dependencies = [
 name = "teisync-client"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "prost",
+ "serde",
  "teisync-crypto",
  "teisync-foundation",
  "teisync-merge",
@@ -4323,6 +4326,7 @@ dependencies = [
  "hpke",
  "libcrux-ml-kem",
  "mls-rs",
+ "mls-rs-core",
  "mls-rs-crypto-awslc",
  "postcard",
  "serde",

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds libteisync_jni.so (crates/jni, which links the engine) for Android with cargo-ndk, into
-# src/main/jniLibs/<abi>/, where the Android library picks it up. Installs the rustup targets and cargo-ndk only
-# when they are missing.
+# src/main/jniLibs/<abi>/, where the Android library picks it up. Installs the rustup targets, cargo-ndk and
+# bindgen (for the ABIs that need it) only when they are missing.
 #
 #   scripts/build-android.sh                          # arm64-v8a and x86_64, release-small profile
 #   ABIS="arm64-v8a" scripts/build-android.sh         # one ABI
@@ -73,10 +73,31 @@ export TARGET_CFLAGS="${TARGET_CFLAGS:-} -fno-unwind-tables -fno-asynchronous-un
 # Paths in the library: the repository, the Cargo home and the target directory (sdk/mobile-cflags.sh).
 export RUSTFLAGS="$RUSTFLAGS$TEISYNC_REMAP_RUSTFLAGS"
 command -v cargo-ndk >/dev/null || cargo install cargo-ndk --locked
+# MLS (#186): aws-lc-sys has pre-generated `all-bindings` for arm64-v8a only; for any other ABI its build script runs
+# bindgen, here with the NDK's own libclang, which matches the NDK's headers. Those headers refuse a target without an
+# API level (NDK r30), and the arguments cargo-ndk gives bindgen (BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android) have
+# none. bindgen reads the variable with the triple as it is written first, so these win; a shell can't export a name
+# with hyphens, `env` can.
+bindgen_env=()
+if [[ "$abis" != "arm64-v8a" ]]; then
+  command -v bindgen >/dev/null || cargo install bindgen-cli --locked
+  llvm="$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/* | head -1)"
+  for lib in "$llvm"/lib/libclang.{so*,dylib}; do
+    if [[ -e "$lib" ]]; then export LIBCLANG_PATH="${LIBCLANG_PATH:-$llvm/lib}"; fi
+  done
+  for abi in $abis; do
+    t="$(target_for "$abi")"
+    # Clang's name for 32-bit ARM differs from Rust's; its headers are under arm-linux-androideabi.
+    clang="${t/#armv7-/armv7a-}"; include="${t/#armv7-/arm-}"
+    bindgen_env+=("BINDGEN_EXTRA_CLANG_ARGS_$t=--target=$clang$api --sysroot=$llvm/sysroot \
+-I$llvm/sysroot/usr/include/$include")
+  done
+fi
 
 rm -rf "$out"
 # cargo-ndk builds the ABIs one after another (they are heavy).
-cargo ndk --manifest-path "$repo/Cargo.toml" "${args[@]}" --platform "$api" -o "$out" \
+env ${bindgen_env[@]+"${bindgen_env[@]}"} \
+  cargo ndk --manifest-path "$repo/Cargo.toml" "${args[@]}" --platform "$api" -o "$out" \
   rustc -p teisync-jni --features teisync-sqlite-sys/cipher --lib --crate-type cdylib --profile "$profile"
 # Only libteisync_jni.so ships (the shim links the engine); nothing else belongs in jniLibs.
 find "$out" -name '*.so' ! -name 'libteisync_jni.so' -delete

@@ -1961,6 +1961,203 @@
         ]
       }
     },
+    "/v1/spaces/{space}/mls/tree/{epoch}": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Reads an MLS epoch's ratchet tree.",
+        "description": "`GET /v1/spaces/{space}/mls/tree/{epoch}`: the MLS ratchet tree stored for an epoch of the space (#186), raw, for\na member or invitee by the space's log (404 when none is stored: never posted, or older than the newest 16\nepochs).",
+        "operationId": "getMlsTree",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "epoch",
+            "in": "path",
+            "description": "The space epoch",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tree",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not a member or invitee of the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space, or no tree stored for the epoch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Stores an MLS epoch's ratchet tree.",
+        "description": "`PUT /v1/spaces/{space}/mls/tree/{epoch}`: stores the MLS ratchet tree of an MLS space's epoch for joining\ndevices (#186), replacing one stored for it; the space keeps its newest 16 epochs' trees. Only the member whose\n`Rotate` started the epoch stores it. The body is the tree's raw bytes, up to 24 MiB.",
+        "operationId": "putMlsTree",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "epoch",
+            "in": "path",
+            "description": "The space epoch, an MLS epoch the log reached",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The MLS ratchet tree, opaque to the server",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored"
+          },
+          "400": {
+            "description": "A phase-1 or future epoch, an empty tree, or not a private space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The caller didn't start the epoch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Over 24 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
     "/v1/accounts/{account}/card": {
       "get": {
         "tags": [

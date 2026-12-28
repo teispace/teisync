@@ -1,8 +1,9 @@
 //! When a space's epoch keys should move to an MLS group, and when an MLS space owes a post-quantum rotation
 //! (#186, `docs/research/mls-phase2.md` §3.5 and §3.7).
 //!
-//! - **The switch.** A space switches to MLS on its own once it has more than [`GroupKeysPolicy::mls_threshold`]
-//!   members (200 by default), unless the app turned the switch off ([`GroupKeysPolicy::auto_mls`]). An admin's
+//! - **The switch.** With the switch on ([`GroupKeysPolicy::auto_mls`], off by default until the owner signs off the
+//!   MLS wire additions of #186), a space switches to MLS on its own once it has more than
+//!   [`GroupKeysPolicy::mls_threshold`] members (200 by default). An admin's
 //!   device makes it, as a `SetGroupKeys` with its rotation and the group's first commit. Spaces under a parent stay
 //!   in phase 1; a space doesn't switch back on its own.
 //! - **The post-quantum rotation.** Without a post-quantum MLS ciphersuite, MLS removes members with a classic one
@@ -19,8 +20,13 @@ use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{GroupKeys, Log, ROLE_ADMIN};
 
 /// The MLS ciphersuite of the MLS implementation compiled in, if any. `None`: no implementation, so no space
-/// switches to MLS and no MLS rotation is due (the MLS library's feature sets it).
+/// switches to MLS and no MLS rotation is due (the `mls` feature sets it: mls-rs with 0x0003).
+#[cfg(not(feature = "mls"))]
 pub const MLS_SUITE: Option<u16> = None;
+
+/// The MLS ciphersuite of the MLS implementation compiled in: mls-rs on aws-lc-rs, 0x0003.
+#[cfg(feature = "mls")]
+pub const MLS_SUITE: Option<u16> = Some(teisync_crypto::mls_rs::SUITE);
 
 /// The member count above which a space switches to MLS by default.
 pub const DEFAULT_MLS_THRESHOLD: usize = 200;
@@ -32,8 +38,8 @@ pub const DEFAULT_PQ_ROTATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct GroupKeysPolicy {
-    /// Switch a space to MLS on its own above [`Self::mls_threshold`] members. On by default; an app turns it off to
-    /// keep every space in phase 1.
+    /// Switch a space to MLS on its own above [`Self::mls_threshold`] members. Off by default for now (no space moves
+    /// to MLS until an app turns it on); an app that leaves it off keeps every space in phase 1.
     pub auto_mls: bool,
     /// The member count above which a space switches to MLS.
     pub mls_threshold: usize,
@@ -43,7 +49,7 @@ pub struct GroupKeysPolicy {
 
 impl Default for GroupKeysPolicy {
     fn default() -> Self {
-        Self { auto_mls: true, mls_threshold: DEFAULT_MLS_THRESHOLD, pq_rotation: DEFAULT_PQ_ROTATION }
+        Self { auto_mls: false, mls_threshold: DEFAULT_MLS_THRESHOLD, pq_rotation: DEFAULT_PQ_ROTATION }
     }
 }
 
@@ -138,9 +144,14 @@ mod tests {
     fn a_space_switches_to_mls_above_the_threshold_unless_the_app_turned_it_off() {
         let (mut log, alice, bob) = space(3);
         let me = alice.identity_public();
-        let small = GroupKeysPolicy::default().with_mls_threshold(4);
+        assert_eq!(
+            GroupKeysPolicy::default().with_mls_threshold(3).switch_due(&log, &me, SUITE),
+            None,
+            "off by default"
+        );
+        let small = GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(4);
         assert_eq!(small.switch_due(&log, &me, SUITE), None, "4 members");
-        let policy = GroupKeysPolicy::default().with_mls_threshold(3);
+        let policy = GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(3);
         assert_eq!(policy.switch_due(&log, &me, SUITE), Some(GroupKeys::Mls { suite: 3 }));
         // Only an admin's device switches; the app can turn the switch off.
         assert_eq!(policy.switch_due(&log, &bob.identity_public(), SUITE), None);
@@ -152,12 +163,13 @@ mod tests {
         assert_eq!(policy.switch_due(&log, &me, SUITE), None);
     }
 
+    #[cfg(not(feature = "mls"))]
     #[test]
     fn without_an_mls_implementation_nothing_is_due() {
         assert_eq!(MLS_SUITE, None);
         let (mut log, alice, _) = space(3);
         let me = alice.identity_public();
-        let eager = GroupKeysPolicy::default().with_mls_threshold(0);
+        let eager = GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0);
         assert_eq!(eager.switch_due(&log, &me, MLS_SUITE), None);
         step(&mut log, &alice, Action::SetGroupKeys { keys: GroupKeys::Mls { suite: 3 } });
         step(&mut log, &alice, Action::Rotate { epoch: 1 });
