@@ -116,9 +116,10 @@ jobs:
         with:
           persist-credentials: false
           path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+      # bindgen for MLS (#186): aws-lc-sys has no pre-generated `all-bindings` for x86_64-linux-android.
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
-          tool: cargo-ndk@4.1.2
+          tool: cargo-ndk@4.1.2,bindgen-cli@0.73.2
       - name: Build as the release does
         working-directory: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
         env:
@@ -158,6 +159,8 @@ jobs:
         with:
           persist-credentials: false
           path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+      # MLS (#186): aws-lc-sys has no pre-generated `all-bindings` for the iOS targets; its build script runs bindgen.
+      - run: cargo install --locked bindgen-cli@0.73.2
       - name: Build as the release does
         working-directory: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
         env:
