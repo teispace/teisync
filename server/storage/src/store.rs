@@ -962,8 +962,38 @@ pub trait SyncStore: Send + Sync + 'static {
         epoch: Option<u32>,
     ) -> impl Future<Output = Result<Option<StoredKeyEvent>, StoreError>> + Send;
 
+    /// How many key events of `kind` `sender` posted in the space at `since_ms` (Unix ms) or later (the server caps
+    /// the MLS key packages an account posts in a window with it, #186).
+    fn key_event_count(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+        since_ms: i64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
     /// The last key seq of a space (0: none yet).
     fn key_head(&self, tenant: TenantId, space: SpaceId) -> impl Future<Output = Result<Seq, StoreError>> + Send;
+
+    /// Stores the MLS ratchet tree of a space's `epoch` (#186), replacing one stored for that epoch, and deletes the
+    /// space's trees of epochs [`MLS_TREES_KEPT`](crate::MLS_TREES_KEPT) or more before it: the newest are kept.
+    /// Opaque to the store, up to `teisync_crypto::mls::MAX_MLS_TREE_BYTES` (the caller checks).
+    fn put_mls_tree(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        epoch: u32,
+        tree: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The MLS ratchet tree stored for a space's `epoch`, or `None`.
+    fn mls_tree(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        epoch: u32,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
 
     /// Stores a new device link for `account` unless it already has `max_open` that haven't lapsed (then `false`).
     /// Lapsed links of the account go first.

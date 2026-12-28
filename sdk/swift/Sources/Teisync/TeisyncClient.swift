@@ -112,6 +112,11 @@ public typealias Quarantined = Teisync_Client_V1_Quarantined
 /// A space this device dropped because the account lost access to it: `space`, `kind`, `leftMs`, `couldntSync`.
 public typealias LeftSpace = Teisync_Client_V1_LeftSpace
 public typealias LostClaim = Teisync_Client_V1_LostClaim
+/// Where sync stands: `status`, `pending` (changes waiting to reach the server), `uploads` (files waiting to go),
+/// `couldntSync` (changes it refused), and `lastError` (when `hasLastError`) saying why sync last stopped working.
+public typealias SyncInfo = Teisync_Client_V1_SyncInfoReply
+/// A `review` field's open conflict: the value `shown` and the `others` written concurrently, oldest first.
+public typealias Conflict = Teisync_Client_V1_Conflict
 /// A record a search found: `space`, `id`, `score` (BM25, higher is better) and `snippet` when one was asked for
 /// (`hasSnippet`).
 public typealias SearchHit = Teisync_Client_V1_SearchHit
@@ -148,6 +153,26 @@ public typealias AccountDevice = Teisync_Client_V1_AccountDevice
 public typealias SeriesRead = Teisync_Client_V1_ReadSeriesReply
 /// A sealed payload, opened: the `plaintext`, its `sender` (an account identity key, 32 bytes) and its key `epoch`.
 public typealias Unsealed = Teisync_Client_V1_OpenSealedReply
+/// What hasn't reached the server yet (`unsynced()`, `flush(timeout:)`): `changes` in the outbox and file `uploads`
+/// waiting to go. Both 0: everything reached the server.
+public typealias Unsynced = Teisync_Client_V1_UnsyncedReply
+/// A space that lives only on this device: `space`, `kind` and `createdMs`.
+public typealias LocalSpace = Teisync_Client_V1_LocalSpace
+/// What `importLocal(_:into:)` wrote: `records`, `entries` (kv) and `chunks` (series), and likely `duplicates`.
+public typealias ImportedLocal = Teisync_Client_V1_ImportLocalReply
+/// A likely duplicate an import found: the `imported` record and the one the space already had (`existing`) hold the
+/// same values in `collection`.
+public typealias LocalDuplicate = Teisync_Client_V1_LocalDuplicate
+
+/// What `copyToLocal(_:_:)` copies into a local space.
+public enum CopyToLocal: Sendable, Equatable {
+    /// The records and kv entries every pending change touches ("keep a copy" of what didn't sync).
+    case pending
+    /// The records and kv entries these pending changes touch (`LocalChange.changeID` from `pending()`).
+    case changes([Data])
+    /// Every record and kv entry of a space.
+    case space(Data)
+}
 
 /// A failed call: a stable code and a developer-facing message.
 public struct TeisyncError: Error, Sendable, CustomStringConvertible {
@@ -2270,6 +2295,32 @@ public final class TeisyncClient: @unchecked Sendable {
         let _: Teisync_Client_V1_DismissLeftSpacesReply = try await call(.dismissLeftSpaces, req)
     }
 
+    /// Where sync stands, for an offline badge or a settings screen: the status, what waits to reach the server, what
+    /// it refused, and why sync last stopped working. Local. `observeSyncInfo()` keeps it current.
+    public func syncInfo() async throws -> SyncInfo {
+        try await call(.syncInfo, Teisync_Client_V1_SyncInfoRequest())
+    }
+
+    /// A record's open conflicts: `review` fields with values written concurrently waiting beside the one shown, for
+    /// a "pick one" UI (empty when none). Settle one with a `.resolve` op. Local.
+    public func conflicts(space: Data, collection: String, id: Data) async throws -> [Conflict] {
+        var req = Teisync_Client_V1_ConflictsRequest()
+        req.space = space
+        req.collection = collection
+        req.id = id
+        let reply: Teisync_Client_V1_ConflictsReply = try await call(.conflicts, req)
+        return reply.conflicts
+    }
+
+    /// The records (ids) of a collection in a space with open conflicts, oldest first; Trash left out. Local.
+    public func conflicted(space: Data, collection: String) async throws -> [Data] {
+        var req = Teisync_Client_V1_ConflictedRequest()
+        req.space = space
+        req.collection = collection
+        let reply: Teisync_Client_V1_ConflictedReply = try await call(.conflicted, req)
+        return reply.ids
+    }
+
     /// This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
     /// can tell the person ("that name was taken"). `changes()` names the changes in `lostClaims` as it happens; this
     /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. Local.
@@ -2303,6 +2354,90 @@ public final class TeisyncClient: @unchecked Sendable {
         var req = Teisync_Client_V1_WipeRequest()
         req.keepLocal = keepLocal
         let _: Teisync_Client_V1_WipeReply = try await call(.wipe, req)
+    }
+
+    /// What hasn't reached the server yet: changes in the outbox and file uploads waiting to go. Sign-out asks this
+    /// before `wipe(keepLocal:)`. Local, offline too.
+    public func unsynced() async throws -> Unsynced {
+        try await call(.unsynced, Teisync_Client_V1_UnsyncedRequest())
+    }
+
+    /// Pushes what is pending now and waits until the server has all of it or `timeout` seconds pass, whichever comes
+    /// first; returns what is left (empty when everything synced). Sync must be on (`start()`); uploads also wait for
+    /// the transfer policy. Sign-out: flush for a few seconds; if anything is left, show it (`pending()`) and let the
+    /// person sync (flush again), discard (`discardPending(_:)`, after `copyToLocal(_:_:)` to keep a copy) or stay
+    /// signed in.
+    public func flush(timeout: TimeInterval = 5) async throws -> Unsynced {
+        guard timeout.isFinite, timeout >= 0 else {
+            throw TeisyncError(.invalid, "timeout must be a finite number of seconds, 0 or more")
+        }
+        var req = Teisync_Client_V1_FlushRequest()
+        // Past 10^15 seconds it waits as long as it takes.
+        req.timeoutMs = UInt64(min(timeout, 1e15) * 1000)
+        return try await call(.flush, req)
+    }
+
+    /// Drops pending changes (`LocalChange.changeID` from `pending()`) and undoes them on this device, at the person's
+    /// request: what they touched goes back to what the server confirmed plus the changes still pending. Ids no longer
+    /// pending are skipped. A change already on its way may still reach the server: `stop()` first to be sure. Local.
+    public func discardPending(_ changes: [Data]) async throws {
+        var req = Teisync_Client_V1_DiscardPendingRequest()
+        req.changes = changes
+        let _: Teisync_Client_V1_DiscardPendingReply = try await call(.discardPending, req)
+    }
+
+    /// Makes a space that lives only on this device (guest data before sign-in, drafts that must never leave, a copy
+    /// kept at sign-out) and returns its id: everything written to it stays here, and `wipe(keepLocal: true)` keeps it.
+    /// Local.
+    public func createLocalSpace(kind: String) async throws -> Data {
+        var req = Teisync_Client_V1_CreateLocalSpaceRequest()
+        req.kind = kind
+        let reply: Teisync_Client_V1_CreateLocalSpaceReply = try await call(.createLocalSpace, req)
+        return reply.space
+    }
+
+    /// The spaces that live only on this device, oldest first. Local.
+    public func localSpaces() async throws -> [LocalSpace] {
+        let reply: Teisync_Client_V1_LocalSpacesReply =
+            try await call(.localSpaces, Teisync_Client_V1_LocalSpacesRequest())
+        return reply.spaces
+    }
+
+    /// Deletes a local space and everything in it, its files' bytes on this device too. Throws `.invalid` for a space
+    /// that syncs. Local.
+    public func deleteLocalSpace(_ space: Data) async throws {
+        var req = Teisync_Client_V1_DeleteLocalSpaceRequest()
+        req.space = space
+        let _: Teisync_Client_V1_DeleteLocalSpaceReply = try await call(.deleteLocalSpace, req)
+    }
+
+    /// Copies records and kv entries into the local space `target`, every field with its stamp, and returns how many
+    /// it copied. A record already there with the same id is replaced; series points are not copied. Throws `.invalid`
+    /// unless `target` is a local space. Local.
+    public func copyToLocal(_ target: Data, _ what: CopyToLocal) async throws -> UInt64 {
+        var req = Teisync_Client_V1_CopyToLocalRequest()
+        req.target = target
+        switch what {
+        case .pending: req.pending = Teisync_Client_V1_CopyPending()
+        case .changes(let changes):
+            var c = Teisync_Client_V1_CopyChanges()
+            c.changes = changes
+            req.changes = c
+        case .space(let space): req.space = space
+        }
+        let reply: Teisync_Client_V1_CopyToLocalReply = try await call(.copyToLocal, req)
+        return reply.copied
+    }
+
+    /// Imports the local space `from` into the synced space `into` (guest data at sign-in): each record merges by id
+    /// and stamp, kv entries by stamp, and series chunks the target lacks are appended. The writes sync like any other.
+    /// Idempotent. Reports likely duplicates for the app to merge or keep. A move is this followed by
+    /// `deleteLocalSpace(_:)`. Local.
+    public func importLocal(_ from: Data, into: Data) async throws -> ImportedLocal {
+        var req = Teisync_Client_V1_ImportLocalRequest()
+        req.from = from
+        req.into = into
+        return try await call(.importLocal, req)
     }
 
     /// Opens a space that sleeps: an archived space isn't pulled until it moves (design §6.3), so a device that never
@@ -2430,16 +2565,37 @@ public final class TeisyncClient: @unchecked Sendable {
         }, read)
     }
 
-    /// Reads now, then after each change `touches` matches (or after the change stream lagged), yielding only new
-    /// results. The change stream opens before the first read, so a write between the two is not missed, and the
-    /// changes that arrive during a read are coalesced into one more read.
+    /// Where sync stands (`syncInfo()`) now, then again each time it is different: read again when the status
+    /// changes and when what waits to reach the server moves (a write, the server taking or refusing a change, an
+    /// upload finishing). For an offline badge or a settings screen. Ends as `observeList(space:collection:trash:)`
+    /// does.
+    public func observeSyncInfo() -> AsyncThrowingStream<SyncInfo, Error> {
+        observing({ item in item.outbox }, onStatus: true) { try await self.syncInfo() }
+    }
+
+    /// A record's open conflicts (`conflicts(space:collection:id:)`) now, then again each time a change touches that
+    /// record and they are different, for a "pick one" view. Ends as `observeList(space:collection:trash:)` does.
+    public func observeConflicts(space: Data, collection: String, id: Data) -> AsyncThrowingStream<[Conflict], Error> {
+        observing({ item in
+            item.records.contains { $0.space == space && $0.collection == collection && $0.ids.contains(id) }
+        }) {
+            try await self.conflicts(space: space, collection: collection, id: id)
+        }
+    }
+
+    /// Reads now, then after each change `touches` matches (or after the change stream lagged), and with `onStatus`
+    /// after each status, yielding only new results. The streams open before the first read, so a write between the
+    /// two is not missed, and what arrives during a read is coalesced into one more read.
     private func observing<T: Equatable & Sendable>(
-        _ touches: @escaping @Sendable (ChangesItem) -> Bool, _ read: @escaping @Sendable () async throws -> T
+        _ touches: @escaping @Sendable (ChangesItem) -> Bool, onStatus: Bool = false,
+        _ read: @escaping @Sendable () async throws -> T
     ) -> AsyncThrowingStream<T, Error> {
         AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let changes: TeisyncStream<ChangesItem>
+            let statuses: TeisyncStream<SyncStatus>?
             do {
                 changes = try self.changes()
+                statuses = onStatus ? try self.status() : nil
             } catch {
                 continuation.finish(throwing: error)
                 return
@@ -2454,6 +2610,14 @@ public final class TeisyncClient: @unchecked Sendable {
                     mark.finish()
                 } catch {
                     mark.finish(throwing: error)
+                }
+            }
+            let statusWatcher = statuses.map { statuses in
+                Task {
+                    // Ends with the client, as the changes stream does; that one finishes the reads.
+                    for try await _ in statuses {
+                        mark.yield()
+                    }
                 }
             }
             let reader = Task {
@@ -2478,10 +2642,12 @@ public final class TeisyncClient: @unchecked Sendable {
                     }
                 }
                 watcher.cancel()
+                statusWatcher?.cancel()
             }
             continuation.onTermination = { _ in
                 reader.cancel()
                 watcher.cancel()
+                statusWatcher?.cancel()
             }
         }
     }

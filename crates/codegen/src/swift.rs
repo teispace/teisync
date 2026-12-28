@@ -286,6 +286,24 @@ fn record(r: &Record, out: &mut String) {
     ) async throws -> [Self] {{
         try await client.list(space: space, collection: Self.collection, trash: trash).map {{ try Self($0) }}
     }}
+
+    /// A `{coll}` record, live: `get` now, then again each time a change touches the collection in the space and the
+    /// record is different (`TeisyncClient.observe`).
+    public static func observe(
+        _ client: Teisync.TeisyncClient, space: Foundation.Data, id: Foundation.Data
+    ) -> Swift.AsyncThrowingStream<Self?, Swift.Error> {{
+        client.observe(collections: [Self.collection], space: space) {{ try await get(client, space: space, id: id) }}
+    }}
+
+    /// The `{coll}` records in a space, live: `list` now, then again each time a change touches them and the list is
+    /// different (`TeisyncClient.observe`).
+    public static func observeList(
+        _ client: Teisync.TeisyncClient, space: Foundation.Data, trash: Bool = false
+    ) -> Swift.AsyncThrowingStream<[Self], Swift.Error> {{
+        client.observe(collections: [Self.collection], space: space) {{
+            try await list(client, space: space, trash: trash)
+        }}
+    }}
 }}
 "
     );

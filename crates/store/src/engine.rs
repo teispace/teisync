@@ -157,6 +157,10 @@ const ENGINE_DDL: &[&str] = &[
     // A member device's signing key and the account that certified it (NULL: stored before it was kept).
     "CREATE TABLE IF NOT EXISTS _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
      account BLOB, PRIMARY KEY (space, device)) WITHOUT ROWID",
+    // A space's MLS group on this device (#186), by kind: its state (sealed by the caller), its ratchet tree in pages
+    // (public), key packages members posted (public), this device's own key package secret (sealed), bookkeeping.
+    "CREATE TABLE IF NOT EXISTS _ts_key_mls (space BLOB NOT NULL, kind INTEGER NOT NULL, id BLOB NOT NULL, \
+     bytes BLOB NOT NULL, PRIMARY KEY (space, kind, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_franking (space BLOB NOT NULL, id BLOB NOT NULL, commitment BLOB NOT NULL, \
      tag BLOB NOT NULL, PRIMARY KEY (space, id)) WITHOUT ROWID",
     // The account each device that wrote a record here writes for, in readable and server spaces (design §14.1,
@@ -167,8 +171,17 @@ const ENGINE_DDL: &[&str] = &[
 
 /// Columns added to engine tables after they first shipped: (table, column, type). A database made before gets
 /// them when it opens; rows it holds read NULL there.
+/// What a column of [`ENGINE_COLUMNS`] holds for the rows there when it is added.
+const ENGINE_BACKFILL: &[(&str, &str, &str)] = &[
+    // Outbox changes from before: they may have gone up already, with no answer back (#445).
+    ("_ts_outbox", "sent", "UPDATE _ts_outbox SET sent = 1"),
+];
+
 const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_key_device", "account", "BLOB"),
+    // An outbox change's pushes: NULL never pushed; 1 pushed to this server; 2 pushed before a server restore, so
+    // the old server may have taken it without its answer coming back (design §6.5, #445).
+    ("_ts_outbox", "sent", "INTEGER"),
     // The blob field a queued upload is for and its media type (design §9, upload policies).
     ("_ts_blob", "field", "TEXT"),
     ("_ts_blob", "media_type", "TEXT"),
@@ -205,6 +218,11 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
     for (table, column, ty) in ENGINE_COLUMNS {
         if !columns(&tx, table)?.iter().any(|c| c == column) {
             tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
+            for (t, c, fill) in ENGINE_BACKFILL {
+                if t == table && c == column {
+                    tx.execute(fill, [])?;
+                }
+            }
         }
     }
     for c in schema.collections.values() {

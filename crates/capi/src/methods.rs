@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use prost::Message;
 use teisync::{
-    AccountId, AskApproval, Client, ContactRecovery, DeviceId, FileMode, LinkApproval, LinkRequest, Schema,
+    AccountId, AskApproval, Client, ContactRecovery, CopyFilter, DeviceId, FileMode, LinkApproval, LinkRequest, Schema,
     SeriesRange, SpaceId, Store, TenantId, TransferConditions, TransferPlan, TransferPolicy, TransferReport, keys,
 };
 use teisync_client_proto::pb::{self, Method, derive_id_request};
@@ -26,6 +26,16 @@ fn decode<M: Message + Default>(req: &[u8]) -> Result<M, Fail> {
 fn sdk(e: teisync::Error) -> Fail {
     let wait = e.retry_after().map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     pb::Error::new(e.kind(), e.to_string()).with_retry_after_ms(wait)
+}
+
+/// Change ids (16 bytes each) from a request.
+fn change_ids(ids: &[Vec<u8>]) -> Result<Vec<teisync::ChangeId>, Fail> {
+    ids.iter()
+        .map(|c| {
+            teisync::ChangeId::from_slice(c)
+                .ok_or_else(|| invalid(format!("change id has {} bytes, expected 16", c.len())))
+        })
+        .collect()
 }
 
 /// The methods that wait on the server, as a pattern.
@@ -109,6 +119,7 @@ macro_rules! remote_methods {
             | Method::DenySupport
             | Method::RevokeSupport
             | Method::LeaveWith
+            | Method::Flush
             | Method::OpenRecord
             | Method::PlanUploads
             | Method::PlanDownload
@@ -311,6 +322,11 @@ pub(crate) async fn call_remote(client: &Client, remote: &Remote, method: Method
                 refused: out.refused as u64,
             }
             .encode_to_vec()
+        }
+        Method::Flush => {
+            let timeout = std::time::Duration::from_millis(decode::<pb::FlushRequest>(req)?.timeout_ms);
+            let left = client.flush(timeout).await.map_err(sdk)?;
+            pb::UnsyncedReply { changes: left.changes as u64, uploads: left.uploads as u64 }.encode_to_vec()
         }
         Method::AskToJoin => {
             let space = convert::space(&decode::<pb::AskToJoinRequest>(req)?.space)?;
@@ -996,6 +1012,37 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
             let row = client.read(|s| s.get(space, &r.collection, id)).map_err(sdk)?;
             pb::GetReply { row: row.map(convert::row) }.encode_to_vec()
         }
+        Ok(Method::SyncInfo) => {
+            decode::<pb::SyncInfoRequest>(req)?;
+            let info = client.sync_info().map_err(sdk)?;
+            pb::SyncInfoReply {
+                status: convert::status(info.status).into(),
+                pending: info.pending,
+                couldnt_sync: info.couldnt_sync,
+                uploads: info.uploads,
+                last_error: info.last_error.map(|e| pb::Error::new(e.kind, e.message)),
+            }
+            .encode_to_vec()
+        }
+        Ok(Method::Conflicts) => {
+            let r: pb::ConflictsRequest = decode(req)?;
+            let (space, id) = (convert::space(&r.space)?, convert::record(&r.id)?);
+            let conflicts = client.conflicts(space, &r.collection, id).map_err(sdk)?;
+            let conflicts = conflicts
+                .into_iter()
+                .map(|c| pb::Conflict {
+                    field: c.field,
+                    shown: Some(c.shown.into()),
+                    others: c.others.into_iter().map(Into::into).collect(),
+                })
+                .collect();
+            pb::ConflictsReply { conflicts }.encode_to_vec()
+        }
+        Ok(Method::Conflicted) => {
+            let r: pb::ConflictedRequest = decode(req)?;
+            let ids = client.conflicted(convert::space(&r.space)?, &r.collection).map_err(sdk)?;
+            pb::ConflictedReply { ids: ids.iter().map(|i| i.as_bytes().to_vec()).collect() }.encode_to_vec()
+        }
         Ok(Method::List) => {
             let r: pb::ListRequest = decode(req)?;
             let space = convert::space(&r.space)?;
@@ -1358,15 +1405,7 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
         }
         Ok(Method::DismissLostClaims) => {
             let r: pb::DismissLostClaimsRequest = decode(req)?;
-            let changes = r
-                .changes
-                .iter()
-                .map(|c| {
-                    teisync::ChangeId::from_slice(c)
-                        .ok_or_else(|| invalid(format!("change id has {} bytes, expected 16", c.len())))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            client.dismiss_lost_claims(&changes).map_err(sdk)?;
+            client.dismiss_lost_claims(&change_ids(&r.changes)?).map_err(sdk)?;
             pb::DismissLostClaimsReply {}.encode_to_vec()
         }
         Ok(Method::Wipe) => {
@@ -1377,6 +1416,64 @@ pub(crate) fn call_local(client: &Client, schema: &Schema, method: u32, req: &[u
                 client.wipe().map_err(sdk)?;
             }
             pb::WipeReply {}.encode_to_vec()
+        }
+        Ok(Method::Unsynced) => {
+            decode::<pb::UnsyncedRequest>(req)?;
+            let left = client.unsynced().map_err(sdk)?;
+            pb::UnsyncedReply { changes: left.changes as u64, uploads: left.uploads as u64 }.encode_to_vec()
+        }
+        Ok(Method::DiscardPending) => {
+            let r: pb::DiscardPendingRequest = decode(req)?;
+            client.discard_pending(&change_ids(&r.changes)?).map_err(sdk)?;
+            pb::DiscardPendingReply {}.encode_to_vec()
+        }
+        Ok(Method::CreateLocalSpace) => {
+            let r: pb::CreateLocalSpaceRequest = decode(req)?;
+            let space = client.create_local_space(&r.kind).map_err(sdk)?;
+            pb::CreateLocalSpaceReply { space: space.as_bytes().to_vec() }.encode_to_vec()
+        }
+        Ok(Method::LocalSpaces) => {
+            decode::<pb::LocalSpacesRequest>(req)?;
+            let spaces = client.local_spaces().map_err(sdk)?.into_iter().map(|l| pb::LocalSpace {
+                space: l.space.as_bytes().to_vec(),
+                kind: l.kind,
+                created_ms: l.created_ms,
+            });
+            pb::LocalSpacesReply { spaces: spaces.collect() }.encode_to_vec()
+        }
+        Ok(Method::DeleteLocalSpace) => {
+            let r: pb::DeleteLocalSpaceRequest = decode(req)?;
+            client.delete_local_space(convert::space(&r.space)?).map_err(sdk)?;
+            pb::DeleteLocalSpaceReply {}.encode_to_vec()
+        }
+        Ok(Method::CopyToLocal) => {
+            use pb::copy_to_local_request::What;
+            let r: pb::CopyToLocalRequest = decode(req)?;
+            let target = convert::space(&r.target)?;
+            let filter = match r.what {
+                Some(What::Pending(_)) => CopyFilter::Pending,
+                Some(What::Changes(c)) => CopyFilter::Changes(change_ids(&c.changes)?),
+                Some(What::Space(s)) => CopyFilter::Space(convert::space(&s)?),
+                None => return Err(invalid("copy_to_local needs what to copy: pending, changes or a space")),
+            };
+            let copied = client.copy_to_local(target, &filter).map_err(sdk)?;
+            pb::CopyToLocalReply { copied: copied as u64 }.encode_to_vec()
+        }
+        Ok(Method::ImportLocal) => {
+            let r: pb::ImportLocalRequest = decode(req)?;
+            let out = client.import_local(convert::space(&r.from)?, convert::space(&r.into)?).map_err(sdk)?;
+            let duplicates = out.duplicates.into_iter().map(|d| pb::LocalDuplicate {
+                collection: d.collection,
+                imported: d.imported.as_bytes().to_vec(),
+                existing: d.existing.as_bytes().to_vec(),
+            });
+            pb::ImportLocalReply {
+                records: out.records as u64,
+                entries: out.entries as u64,
+                chunks: out.chunks as u64,
+                duplicates: duplicates.collect(),
+            }
+            .encode_to_vec()
         }
         Ok(Method::History) => {
             let r: pb::HistoryRequest = decode(req)?;

@@ -17,12 +17,29 @@ pub struct ChangeTags {
     /// This device's changes that lost a `first_wins` claim to an earlier one in the server's order
     /// ([`crate::Store::lost_claims`]).
     pub lost_claims: BTreeSet<ChangeId>,
+    /// What waits to reach the server moved: a change entered or left the outbox (written, taken by the server,
+    /// refused, discarded) or "Couldn't sync", or a file upload was queued or finished. A sync-status view reads
+    /// again; views of data needn't.
+    pub outbox: bool,
 }
 
 impl ChangeTags {
     /// Whether nothing changed.
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty() && self.kv.is_empty() && self.left.is_empty() && self.lost_claims.is_empty()
+        self.records.is_empty()
+            && self.kv.is_empty()
+            && self.left.is_empty()
+            && self.lost_claims.is_empty()
+            && !self.outbox
+    }
+
+    /// Whether only what waits to reach the server moved ([`ChangeTags::outbox`]), no data.
+    pub fn outbox_only(&self) -> bool {
+        self.outbox
+            && self.records.is_empty()
+            && self.kv.is_empty()
+            && self.left.is_empty()
+            && self.lost_claims.is_empty()
     }
 
     /// Whether a collection of a space changed (a watched list re-runs when this is true).
@@ -41,5 +58,6 @@ impl ChangeTags {
         self.kv.extend(other.kv);
         self.left.extend(other.left);
         self.lost_claims.extend(other.lost_claims);
+        self.outbox |= other.outbox;
     }
 }

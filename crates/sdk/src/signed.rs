@@ -93,11 +93,11 @@ mod tests {
         let mut store = Store::open_in_memory(schema.clone(), config.clock.clone()).unwrap();
         let ring = open_ring(&mut store, &config).unwrap().unwrap();
         assert_eq!(ring.group_keys_policy(), off);
-        // By default the switch is on, above 200 members (and inert while no MLS implementation is compiled in).
+        // By default the switch is off (an app turns it on), with its threshold at 200 members.
         let config = Config::new(schema.clone()).account(account);
         let mut store = Store::open_in_memory(schema, config.clock.clone()).unwrap();
         let ring = open_ring(&mut store, &config).unwrap().unwrap();
         let policy = ring.group_keys_policy();
-        assert!(policy.auto_mls && policy.mls_threshold == 200);
+        assert!(!policy.auto_mls && policy.mls_threshold == 200);
     }
 }

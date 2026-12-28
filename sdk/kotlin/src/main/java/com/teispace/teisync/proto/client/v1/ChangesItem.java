@@ -559,6 +559,47 @@ public  final class ChangesItem extends
     lostClaims_ = emptyProtobufList();
   }
 
+  public static final int OUTBOX_FIELD_NUMBER = 6;
+  private boolean outbox_;
+  /**
+   * <pre>
+   * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+   * finished): read SYNC_INFO again. May come alone, with no records or kv.
+   * </pre>
+   *
+   * <code>bool outbox = 6;</code>
+   * @return The outbox.
+   */
+  @java.lang.Override
+  public boolean getOutbox() {
+    return outbox_;
+  }
+  /**
+   * <pre>
+   * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+   * finished): read SYNC_INFO again. May come alone, with no records or kv.
+   * </pre>
+   *
+   * <code>bool outbox = 6;</code>
+   * @param value The outbox to set.
+   */
+  private void setOutbox(boolean value) {
+    
+    outbox_ = value;
+  }
+  /**
+   * <pre>
+   * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+   * finished): read SYNC_INFO again. May come alone, with no records or kv.
+   * </pre>
+   *
+   * <code>bool outbox = 6;</code>
+   */
+  private void clearOutbox() {
+
+    outbox_ = false;
+  }
+
   public static com.teispace.teisync.proto.client.v1.ChangesItem parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -1215,6 +1256,49 @@ public  final class ChangesItem extends
       return this;
     }
 
+    /**
+     * <pre>
+     * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+     * finished): read SYNC_INFO again. May come alone, with no records or kv.
+     * </pre>
+     *
+     * <code>bool outbox = 6;</code>
+     * @return The outbox.
+     */
+    @java.lang.Override
+    public boolean getOutbox() {
+      return instance.getOutbox();
+    }
+    /**
+     * <pre>
+     * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+     * finished): read SYNC_INFO again. May come alone, with no records or kv.
+     * </pre>
+     *
+     * <code>bool outbox = 6;</code>
+     * @param value The outbox to set.
+     * @return This builder for chaining.
+     */
+    public Builder setOutbox(boolean value) {
+      copyOnWrite();
+      instance.setOutbox(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * What waits to reach the server moved (a change written, taken, refused or discarded; an upload queued or
+     * finished): read SYNC_INFO again. May come alone, with no records or kv.
+     * </pre>
+     *
+     * <code>bool outbox = 6;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearOutbox() {
+      copyOnWrite();
+      instance.clearOutbox();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.ChangesItem)
   }
   @java.lang.Override
@@ -1238,10 +1322,11 @@ public  final class ChangesItem extends
             "lagged_",
             "leftSpaces_",
             "lostClaims_",
+            "outbox_",
           };
           java.lang.String info =
-              "\u0000\u0005\u0000\u0000\u0001\u0005\u0005\u0000\u0004\u0000\u0001\u001b\u0002\u001b" +
-              "\u0003\u0007\u0004\u001c\u0005\u001c";
+              "\u0000\u0006\u0000\u0000\u0001\u0006\u0006\u0000\u0004\u0000\u0001\u001b\u0002\u001b" +
+              "\u0003\u0007\u0004\u001c\u0005\u001c\u0006\u0007";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {
