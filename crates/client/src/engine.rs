@@ -176,6 +176,12 @@ pub struct SyncEngine {
     /// server): when, and how many refusals in a row.
     retry: BTreeMap<SpaceId, (u64, u32)>,
     failures: u32,
+    /// The last error the server ended a session with, until the next handshake succeeds.
+    last_error: Option<(ErrorKind, String)>,
+    /// How many such errors the server sent, and how many handshakes succeeded: a host that copies the error
+    /// elsewhere tells a repeat of the same one, and the end of it, by these.
+    error_seq: u64,
+    handshakes: u64,
     /// While waiting to reconnect: not before this time (ms), whoever ticks the engine.
     reconnect_at_ms: u64,
     jitter_seed: u64,
@@ -217,6 +223,9 @@ impl SyncEngine {
             key_gate: BTreeSet::new(),
             retry: BTreeMap::new(),
             failures: 0,
+            last_error: None,
+            error_seq: 0,
+            handshakes: 0,
             reconnect_at_ms: 0,
             jitter_seed,
             last_heard_ms: 0,
@@ -238,6 +247,22 @@ impl SyncEngine {
     pub fn with_keyring(mut self, keyring: Arc<dyn Keyring>) -> Self {
         self.keyring = keyring;
         self
+    }
+
+    /// The last error the server ended a session with (a refused token, an upgrade needed, a rate limit), until a
+    /// handshake succeeds again. Changes the server refused are kept apart, in the store's `couldnt_sync`.
+    pub fn last_error(&self) -> Option<(ErrorKind, &str)> {
+        self.last_error.as_ref().map(|(k, m)| (*k, m.as_str()))
+    }
+
+    /// Grows by one with each error the server ends a session with, also one the same as the last.
+    pub fn error_seq(&self) -> u64 {
+        self.error_seq
+    }
+
+    /// Grows by one with each handshake that succeeds (a connection that went live).
+    pub fn handshakes(&self) -> u64 {
+        self.handshakes
     }
 
     /// The current status.
@@ -634,6 +659,13 @@ impl SyncEngine {
         out: &mut Vec<Action>,
     ) -> Result<(), StoreError> {
         self.in_flight.remove(&space);
+        // Answered as not taken (for now): they didn't go into the server's log on this push (#445).
+        let not_taken: Vec<ChangeId> = results
+            .iter()
+            .filter(|(_, o)| matches!(o, PushOutcome::Rejected { retryable: true, .. }))
+            .map(|(c, _)| *c)
+            .collect();
+        store.not_taken(&not_taken)?;
         let mut retry_later = false;
         // Whether the server answered any of the batch for good (took it, or refused it for good): then a change
         // refused for now (the server takes so many per push) goes up again at once, in the next push, without a
@@ -814,6 +846,10 @@ impl SyncEngine {
         // On an open connection the server has the subscriptions already, and follows the account's spaces itself.
         let opened = std::mem::replace(&mut self.conn, Conn::Live) != Conn::Live;
         self.failures = 0;
+        self.last_error = None;
+        if opened {
+            self.handshakes += 1;
+        }
         self.spaces.extend(spaces.iter().map(|g| g.space));
         let closed: BTreeSet<_> = spaces.iter().filter(|g| g.status != SpaceStatus::Active).map(|g| g.space).collect();
         let readable: BTreeSet<_> = spaces.iter().filter(|g| g.mode != SpaceMode::Private).map(|g| g.space).collect();
@@ -978,7 +1014,9 @@ impl SyncEngine {
                 self.refused(store, about, kind, &message, out)?;
             }
             Incoming::DeviceRevoked { .. } => self.revoked(out),
-            Incoming::Error { kind, retry_after_ms, .. } => {
+            Incoming::Error { kind, retry_after_ms, message, .. } => {
+                self.last_error = Some((kind, message));
+                self.error_seq += 1;
                 if matches!(kind, ErrorKind::Unauthorized | ErrorKind::UpgradeRequired) {
                     // The host must refresh the token or ask for an update; stop until told to start.
                     self.reset_session();
@@ -1230,8 +1268,17 @@ impl SyncEngine {
         let changes: Vec<Envelope> =
             pending.into_iter().map_while(|cs| seal(cs, self.keyring.as_ref(), store.schema()).ok()).collect();
         if !changes.is_empty() {
+            // The queue's changes going again after a server restore come first (design §6.5).
+            let mut again = 0;
+            for e in &changes {
+                if !store.pushed_again(e.change_id())? {
+                    break;
+                }
+                again += 1;
+            }
+            store.pushed(&changes.iter().map(Envelope::change_id).collect::<Vec<_>>())?;
             self.in_flight.insert(space, changes.len());
-            out.push(Action::Send(Outgoing::Push { space, changes }));
+            out.push(Action::Send(Outgoing::Push { space, changes, again }));
         }
         Ok(())
     }

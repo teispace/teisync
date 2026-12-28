@@ -88,7 +88,9 @@ impl Store {
                 "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
                  SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
                 [since],
-            )?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
+            )?;
+            // Pushed before the restore with no answer back: the old server may have taken them (#445).
+            tx.exec("UPDATE _ts_outbox SET sent = 2 WHERE sent IS NOT NULL", [])?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
             // they go pending until the log read again gives them their seqs anew (design §4.2).
             crate::claims::unsequence(&tx, &self.schema)?;
         }
@@ -111,6 +113,38 @@ impl Store {
     /// The keyring read private spaces' key logs again after the restore.
     pub fn key_restore_done(&mut self) -> Result<(), StoreError> {
         self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [KEYS_DUE])?;
+        Ok(())
+    }
+
+    /// Whether `change` goes again after a server restore: the server took it before the restore (it is queued to
+    /// go again), or may have (it was pushed before the restore and no answer came back).
+    pub fn pushed_again(&self, change: ChangeId) -> Result<bool, StoreError> {
+        Ok(self.conn.row(
+            "SELECT EXISTS (SELECT 1 FROM _ts_repush WHERE change_id = ?1) \
+             OR EXISTS (SELECT 1 FROM _ts_outbox WHERE change_id = ?1 AND sent = 2)",
+            [change.as_bytes()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The server answered `changes` as not taken (refused for now, or not reached in its push): the old server didn't
+    /// take them on this push, so they don't count as going again after a restore unless they went before one.
+    pub fn not_taken(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
+        let mut st = self.conn.prepare_cached("UPDATE _ts_outbox SET sent = NULL WHERE change_id = ?1 AND sent = 1")?;
+        for c in changes {
+            st.execute([c.as_bytes()])?;
+        }
+        Ok(())
+    }
+
+    /// The engine pushed `changes`: once a server restore is noticed, those still in the outbox with no answer back
+    /// go again as changes the old server may have taken ([`Store::pushed_again`]).
+    pub fn pushed(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
+        let mut st =
+            self.conn.prepare_cached("UPDATE _ts_outbox SET sent = 1 WHERE change_id = ?1 AND sent IS NULL")?;
+        for c in changes {
+            st.execute([c.as_bytes()])?;
+        }
         Ok(())
     }
 

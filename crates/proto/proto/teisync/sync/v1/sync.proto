@@ -240,6 +240,9 @@ message Push {
   uint64 request_id = 1;
   // The change sets.
   repeated ChangeEnvelope changes = 2;
+  // How many of `changes`, from the first, go again after a server restore (design §6.5): the server took them once
+  // before it. A restored server doesn't refuse them for a strict ref at no live record (missing_ref).
+  uint32 again = 3;
 }
 
 // The server's answer for one pushed change set.

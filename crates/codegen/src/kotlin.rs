@@ -259,6 +259,24 @@ fn record(r: &Record, out: &mut String) {
         /** The `{coll}` records in a space, oldest first; [trash] lists deleted ones instead. */
         public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<{name}> =
             client.list(space, COLLECTION, trash).map(::fromRow)
+
+        /**
+         * A `{coll}` record, live: [get] now, then again each time a change touches the collection in the space and
+         * the record is different ([TeisyncClient.observe]).
+         */
+        public fun observe(client: TeisyncClient, space: ByteString, id: ByteString): kotlinx.coroutines.flow.Flow<{name}?> =
+            client.observe(setOf(COLLECTION), space) {{ get(client, space, id) }}
+
+        /**
+         * The `{coll}` records in a space, live: [list] now, then again each time a change touches them and the list
+         * is different ([TeisyncClient.observe]).
+         */
+        public fun observeList(
+            client: TeisyncClient,
+            space: ByteString,
+            trash: Boolean = false,
+        ): kotlinx.coroutines.flow.Flow<List<{name}>> =
+            client.observe(setOf(COLLECTION), space) {{ list(client, space, trash) }}
     }}
 }}
 "

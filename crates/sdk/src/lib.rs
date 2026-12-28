@@ -70,6 +70,7 @@ mod signed;
 mod signout;
 #[cfg(feature = "http")]
 mod support;
+mod sync_info;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
 mod transport;
@@ -109,6 +110,7 @@ pub use signed::{RecordSignature, SignatureStatus};
 pub use signout::Unsynced;
 #[cfg(feature = "http")]
 pub use support::{SupportRequest, SupportStatus};
+pub use sync_info::{SyncError, SyncInfo};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
@@ -117,8 +119,8 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported, LeftSpace,
-    LocalSpace, LostClaim, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT,
+    Author, ChangeTags, Conflict, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported,
+    LeftSpace, LocalSpace, LostClaim, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT,
     SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store,
     StoreError, TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
 };
@@ -535,6 +537,7 @@ pub struct Client {
     cmds: mpsc::UnboundedSender<Cmd>,
     mailbox: Arc<mailbox::Mailbox>,
     status: watch::Receiver<SyncStatus>,
+    last_error: sync_info::LastError,
     changes: broadcast::Sender<ChangeTags>,
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: ephemeral::Presence,
@@ -656,6 +659,7 @@ impl Client {
             cmds,
             mailbox,
             status,
+            last_error: d.last_error(),
             changes,
             ephemeral: eph_tx,
             seqs,

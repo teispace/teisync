@@ -224,6 +224,8 @@ async fn sign_out_flushes_lists_discards_and_wipes() {
     let left = a.flush(Duration::from_secs(10)).await.unwrap();
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(a.pending_summary().unwrap(), vec![]);
+    // A timeout too long to add to the clock is no deadline, not a panic.
+    assert!(a.flush(Duration::MAX).await.unwrap().is_empty());
     let b = Client::open(Config::new(schema.clone()).token("t"), transport()).unwrap();
     b.start();
     eventually(|| b.read(|s| s.get(space, "note", notes[2].0)).unwrap().is_some()).await;
