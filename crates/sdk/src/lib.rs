@@ -66,9 +66,11 @@ mod scheduled;
 mod share;
 #[cfg(feature = "share")]
 mod share_live;
+mod signed;
 mod signout;
 #[cfg(feature = "http")]
 mod support;
+mod sync_info;
 #[cfg(any(feature = "ws", feature = "http"))]
 mod tls;
 mod transport;
@@ -104,9 +106,11 @@ pub use scheduled::{FireWhen, MAX_SCHEDULED_NAME, Notice, NotifyClass, NotifyTo,
 pub use share::{CreatedShare, ShareContent, ShareLinkInfo, ShareOptions, read_share};
 #[cfg(feature = "share")]
 pub use share_live::{LiveEvent, LiveFollow, LiveMessage, LiveShare, follow_share};
+pub use signed::{RecordSignature, SignatureStatus};
 pub use signout::Unsynced;
 #[cfg(feature = "http")]
 pub use support::{SupportRequest, SupportStatus};
+pub use sync_info::{SyncError, SyncInfo};
 pub use teisync_client::{KeysError, SyncStatus};
 pub use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, ErrorKind, Points, RecordId, Seq, SeriesError, SpaceGrant,
@@ -115,8 +119,8 @@ pub use teisync_foundation::{
 pub use teisync_schema::Schema;
 pub use teisync_store::StoreKey;
 pub use teisync_store::{
-    Author, ChangeTags, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported, LeftSpace,
-    LocalSpace, LostClaim, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT,
+    Author, ChangeTags, Conflict, CopyFilter, Duplicate, ExportCounts, FieldChange, Franked, HistoryEntry, Imported,
+    LeftSpace, LocalSpace, LostClaim, PendingChange, PendingTarget, PendingTouch, RecordRef, Row, SEARCH_DEFAULT_LIMIT,
     SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, SearchHit, SeriesPart, SeriesRange, SeriesRead, SkipReason, Snippet, Store,
     StoreError, TrashItem, UndoSkip, Undone, UploadState, Window, Writer,
 };
@@ -139,6 +143,7 @@ pub mod franking {
 
 /// Keys for private spaces (design §7): the account's keys, its card, and member roles.
 pub mod keys {
+    pub use teisync_client::group_keys::GroupKeysPolicy;
     pub use teisync_client::{IdentityMove, Invitation, Unsealed};
     pub use teisync_crypto::delivery::AccountCard;
     pub use teisync_crypto::keys::{AccountKeys, Secret, SignPublic};
@@ -305,6 +310,7 @@ pub struct Config {
     account: Option<Arc<keys::AccountKeys>>,
     server: Option<String>,
     window_ttl: std::time::Duration,
+    group_keys: keys::GroupKeysPolicy,
     #[cfg(feature = "files")]
     files: Option<FilesConfig>,
 }
@@ -328,6 +334,7 @@ impl Config {
             account: None,
             server: None,
             window_ttl: std::time::Duration::from_millis(teisync_store::WINDOW_TTL_MS),
+            group_keys: keys::GroupKeysPolicy::default(),
             #[cfg(feature = "files")]
             files: None,
         }
@@ -338,6 +345,16 @@ impl Config {
     #[must_use]
     pub fn window_ttl(mut self, ttl: std::time::Duration) -> Self {
         self.window_ttl = ttl;
+        self
+    }
+
+    /// When this account's devices move a private space's keys to an MLS group and how often an MLS space gets a
+    /// post-quantum rotation (every 7 days by default). The switch is off by default; turn it on with
+    /// [`keys::GroupKeysPolicy::with_auto_mls`]`(true)` (above 200 members by default). Nothing switches in a build
+    /// without the `mls` feature (#186).
+    #[must_use]
+    pub fn group_keys(mut self, policy: keys::GroupKeysPolicy) -> Self {
+        self.group_keys = policy;
         self
     }
 
@@ -520,6 +537,7 @@ pub struct Client {
     cmds: mpsc::UnboundedSender<Cmd>,
     mailbox: Arc<mailbox::Mailbox>,
     status: watch::Receiver<SyncStatus>,
+    last_error: sync_info::LastError,
     changes: broadcast::Sender<ChangeTags>,
     ephemeral: broadcast::Sender<Ephemeral>,
     presence: ephemeral::Presence,
@@ -578,10 +596,7 @@ impl Client {
         let seed = u64::from_le_bytes(store.device_id().as_bytes()[..8].try_into().unwrap_or_default());
         let keys_changed = Arc::new(tokio::sync::Notify::new());
         let received = Arc::new(watch::channel(0u64).0);
-        let ring = match &config.account {
-            Some(a) => Some(Arc::new(teisync_client::StoreKeyring::open(&mut store, a.clone())?)),
-            None => None,
-        };
+        let ring = signed::open_ring(&mut store, &config)?;
         let store = Arc::new(Mutex::new(store));
         let (cmds, rx) = mpsc::unbounded_channel();
         let (status_tx, status) = watch::channel(SyncStatus::Stopped);
@@ -644,6 +659,7 @@ impl Client {
             cmds,
             mailbox,
             status,
+            last_error: d.last_error(),
             changes,
             ephemeral: eph_tx,
             seqs,
@@ -1426,6 +1442,21 @@ impl Client {
     /// kind. A report hands both to the operator with the plaintext and the opening key.
     pub fn franking(&self, space: SpaceId, record: RecordId) -> Result<Option<Franked>, Error> {
         self.read(|s| s.franking(space, record))
+    }
+
+    /// Checks the signature of a record of a `signed` collection (design §7.8) against the record as this device
+    /// holds it: who signed (device and account identity), when, the signed values, and whether it still verifies.
+    /// `None` when this device doesn't hold the record. Local: no keys, no network; it works after compaction and
+    /// after the record moved to another space.
+    pub fn verify_record(&self, space: SpaceId, coll: &str, id: RecordId) -> Result<Option<RecordSignature>, Error> {
+        self.read(|s| {
+            let Some(rec) = s.record_state(space, coll, id)? else { return Ok(None) };
+            let c = s
+                .schema()
+                .collection(coll)
+                .ok_or_else(|| StoreError::Unknown { what: "collection", name: coll.into() })?;
+            Ok(Some(RecordSignature::of(c, teisync_client::signed::check(c, &rec))))
+        })
     }
 
     /// Whether this device holds a key for `space` (it can read and write it).

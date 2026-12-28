@@ -13,8 +13,12 @@ import com.teispace.teisync.proto.client.v1.AddLiveShareReply
 import com.teispace.teisync.proto.client.v1.AppendSeriesReply
 import com.teispace.teisync.proto.client.v1.AskToJoinReply
 import com.teispace.teisync.proto.client.v1.AttachReply
+import com.teispace.teisync.proto.client.v1.ConflictedReply
+import com.teispace.teisync.proto.client.v1.ConflictsReply
+import com.teispace.teisync.proto.client.v1.CopyToLocalReply
 import com.teispace.teisync.proto.client.v1.CouldntSyncReply
 import com.teispace.teisync.proto.client.v1.CreateInviteReply
+import com.teispace.teisync.proto.client.v1.CreateLocalSpaceReply
 import com.teispace.teisync.proto.client.v1.CreateShareReply
 import com.teispace.teisync.proto.client.v1.CreatePrivateSpaceReply
 import com.teispace.teisync.proto.client.v1.DeriveIdReply
@@ -34,12 +38,14 @@ import com.teispace.teisync.proto.client.v1.FrankingOpeningKeyReply
 import com.teispace.teisync.proto.client.v1.FrankingReply
 import com.teispace.teisync.proto.client.v1.GetReply
 import com.teispace.teisync.proto.client.v1.HasKeyReply
+import com.teispace.teisync.proto.client.v1.ImportLocalReply
 import com.teispace.teisync.proto.client.v1.InvitationsReply
 import com.teispace.teisync.proto.client.v1.InvitesReply
 import com.teispace.teisync.proto.client.v1.KvEntriesReply
 import com.teispace.teisync.proto.client.v1.KvGetReply
 import com.teispace.teisync.proto.client.v1.LeaveWithReply
 import com.teispace.teisync.proto.client.v1.LeftSpacesReply
+import com.teispace.teisync.proto.client.v1.LocalSpacesReply
 import com.teispace.teisync.proto.client.v1.LostClaimsReply
 import com.teispace.teisync.proto.client.v1.LinkBeginReply
 import com.teispace.teisync.proto.client.v1.LinkCodeReply
@@ -57,6 +63,8 @@ import com.teispace.teisync.proto.client.v1.PinnedRecord
 import com.teispace.teisync.proto.client.v1.PinnedReply
 import com.teispace.teisync.proto.client.v1.PresenceReply
 import com.teispace.teisync.proto.client.v1.SendEphemeralHttpReply
+import com.teispace.teisync.proto.client.v1.SyncInfoReply
+import com.teispace.teisync.proto.client.v1.UnsyncedReply
 import com.teispace.teisync.proto.client.v1.WatchersReply
 import com.teispace.teisync.proto.client.v1.PrivateStateReply
 import com.teispace.teisync.proto.client.v1.ExportSpaceReply
@@ -77,8 +85,20 @@ import com.teispace.teisync.proto.client.v1.SpacesReply
 import com.teispace.teisync.proto.client.v1.StatusItem
 import com.teispace.teisync.proto.client.v1.SubscribeReply
 import com.teispace.teisync.proto.client.v1.UploadStateReply
+import com.teispace.teisync.proto.client.v1.VerifyRecordReply
 import com.teispace.teisync.proto.client.v1.ReportTransferReply
 import com.teispace.teisync.proto.client.v1.TransferPlanReply
+import com.teispace.teisync.proto.client.v1.conflictedRequest
+import com.teispace.teisync.proto.client.v1.conflictsRequest
+import com.teispace.teisync.proto.client.v1.copyChanges
+import com.teispace.teisync.proto.client.v1.copyPending
+import com.teispace.teisync.proto.client.v1.copyToLocalRequest
+import com.teispace.teisync.proto.client.v1.createLocalSpaceRequest
+import com.teispace.teisync.proto.client.v1.deleteLocalSpaceRequest
+import com.teispace.teisync.proto.client.v1.discardPendingRequest
+import com.teispace.teisync.proto.client.v1.flushRequest
+import com.teispace.teisync.proto.client.v1.importLocalRequest
+import com.teispace.teisync.proto.client.v1.localSpacesRequest
 import com.teispace.teisync.proto.client.v1.planDownloadRequest
 import com.teispace.teisync.proto.client.v1.planUploadsRequest
 import com.teispace.teisync.proto.client.v1.reportTransferRequest
@@ -203,10 +223,12 @@ import com.teispace.teisync.proto.client.v1.sealForSpaceRequest
 import com.teispace.teisync.proto.client.v1.sealPurpose
 import com.teispace.teisync.proto.client.v1.searchRequest
 import com.teispace.teisync.proto.client.v1.historyRequest
+import com.teispace.teisync.proto.client.v1.syncInfoRequest
 import com.teispace.teisync.proto.client.v1.trashRequest
 import com.teispace.teisync.proto.client.v1.undoRequest
 import com.teispace.teisync.proto.client.v1.sendEphemeralHttpRequest
 import com.teispace.teisync.proto.client.v1.sendRequest
+import com.teispace.teisync.proto.client.v1.unsyncedRequest
 import com.teispace.teisync.proto.client.v1.unwatchRequest
 import com.teispace.teisync.proto.client.v1.watchRequest
 import com.teispace.teisync.proto.client.v1.watchersRequest
@@ -224,8 +246,10 @@ import com.teispace.teisync.proto.client.v1.subscribeRequest
 import com.teispace.teisync.proto.client.v1.unpinRequest
 import com.teispace.teisync.proto.client.v1.unsubscribeRequest
 import com.teispace.teisync.proto.client.v1.uploadStateRequest
+import com.teispace.teisync.proto.client.v1.verifyRecordRequest
 import com.teispace.teisync.proto.client.v1.wakeSpaceRequest
 import com.teispace.teisync.proto.client.v1.windowRequest
+import com.teispace.teisync.proto.client.v1.wipeRequest
 import com.teispace.teisync.proto.client.v1.writeRequest
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
@@ -396,6 +420,42 @@ public typealias Quarantined = com.teispace.teisync.proto.client.v1.Quarantined
 public typealias LeftSpace = com.teispace.teisync.proto.client.v1.LeftSpace
 public typealias LostClaim = com.teispace.teisync.proto.client.v1.LostClaim
 
+/**
+ * What hasn't reached the server yet ([TeisyncClient.unsynced], [TeisyncClient.flush]): `changes` in the outbox and
+ * file `uploads` waiting to go. Both 0: everything reached the server.
+ */
+public typealias Unsynced = com.teispace.teisync.proto.client.v1.UnsyncedReply
+
+/** A space that lives only on this device: `space`, `kind` and `createdMs`. */
+public typealias LocalSpace = com.teispace.teisync.proto.client.v1.LocalSpace
+
+/** What [TeisyncClient.importLocal] wrote: `records`, `entries` (kv) and `chunks` (series), and likely `duplicates`. */
+public typealias ImportedLocal = com.teispace.teisync.proto.client.v1.ImportLocalReply
+
+/** A likely duplicate an import found: the `imported` record and the one the space already had (`existing`). */
+public typealias LocalDuplicate = com.teispace.teisync.proto.client.v1.LocalDuplicate
+
+/** What [TeisyncClient.copyToLocal] copies into a local space. */
+public sealed class CopyToLocal {
+    /** The records and kv entries every pending change touches ("keep a copy" of what didn't sync). */
+    public data object Pending : CopyToLocal()
+
+    /** The records and kv entries these pending changes touch (`LocalChange.changeId` from [TeisyncClient.pending]). */
+    public data class Changes(val changes: List<ByteString>) : CopyToLocal()
+
+    /** Every record and kv entry of [space]. */
+    public data class Space(val space: ByteString) : CopyToLocal()
+}
+
+/**
+ * Where sync stands: `status`, `pending` (changes waiting to reach the server), `uploads` (files waiting to go),
+ * `couldntSync` (changes it refused), and `lastError` (when `hasLastError()`) saying why sync last stopped working.
+ */
+public typealias SyncInfo = com.teispace.teisync.proto.client.v1.SyncInfoReply
+
+/** A `review` field's open conflict: the value `shown` and the `others` written concurrently, oldest first. */
+public typealias Conflict = com.teispace.teisync.proto.client.v1.Conflict
+
 /** A record a search found ([TeisyncClient.search]): `space`, `id`, `score` (BM25, higher is better), `snippet`. */
 public typealias SearchHit = com.teispace.teisync.proto.client.v1.SearchHit
 
@@ -431,6 +491,16 @@ public typealias UndoSkip = com.teispace.teisync.proto.client.v1.UndoSkip
  * (`hasExpiresMs()` false when its collection keeps Trash until emptied).
  */
 public typealias TrashItem = com.teispace.teisync.proto.client.v1.TrashItem
+
+/**
+ * A record's signature, checked ([TeisyncClient.verifyRecord]): `status` (only `SIGNATURE_STATUS_INTACT` verifies),
+ * `device` and `identity` (the account identity that certified the device; empty unless the signature verifies),
+ * `signedMs`, the `signedMap` values by field name, the fields `editedList` since, and the `problem` when invalid.
+ */
+public typealias RecordSignature = com.teispace.teisync.proto.client.v1.RecordSignature
+
+/** What a record's signature says of it now ([RecordSignature.getStatus]). */
+public typealias SignatureStatus = com.teispace.teisync.proto.client.v1.SignatureStatus
 /** An open request to link a new device to this account. */
 public typealias PendingLink = com.teispace.teisync.proto.client.v1.PendingLink
 /** An ask to this account as another account's recovery contact. */
@@ -783,8 +853,8 @@ public class TeisyncClient(
     /**
      * The sync status: the current one first, then each change (coalesced while the collector is busy).
      * `SYNC_STATUS_REVOKED`: this device was removed from its account. Sync stays off for good and the data stays:
-     * tell the person, and when the app chooses, close the client, delete its database files and remove the account
-     * root key from the Keystore.
+     * tell the person, and when the app chooses, [wipe] and remove the account root key and the sign-in from the
+     * Keystore.
      */
     public fun status(): Flow<SyncStatus> =
         stream(Method.METHOD_STATUS, statusRequest {}) { StatusItem.parseFrom(it).status }
@@ -836,17 +906,43 @@ public class TeisyncClient(
      */
     public fun <T> observe(collections: Set<String>, space: ByteString? = null, read: suspend () -> T): Flow<T> {
         val named = { t: Touched -> t.collection in collections && (space == null || t.space == space) }
-        return observing({ item -> item.recordsList.any(named) || item.kvList.any(named) }, read)
+        return observing({ item -> item.recordsList.any(named) || item.kvList.any(named) }, read = read)
     }
 
     /**
-     * Reads now, then after each change [touches] matches (or after the change stream lagged), emitting only new
-     * results. The change stream opens before the first read, so a write between the two is not missed, and the
-     * changes that arrive during a read are coalesced into one more read.
+     * Where sync stands ([syncInfo]) now, then again each time it is different: read again when the status changes
+     * and when what waits to reach the server moves (a write, the server taking or refusing a change, an upload
+     * finishing). For an offline badge or a settings screen. Ends as [observeList] does.
      */
-    private fun <T> observing(touches: (ChangesItem) -> Boolean, read: suspend () -> T): Flow<T> = channelFlow {
+    public fun observeSyncInfo(): Flow<SyncInfo> = observing({ it.outbox }, onStatus = true) { syncInfo() }
+
+    /**
+     * A record's open conflicts ([conflicts]) now, then again each time a change touches that record and they are
+     * different, for a "pick one" view. Ends as [observeList] does.
+     */
+    public fun observeConflicts(space: ByteString, collection: String, id: ByteString): Flow<List<Conflict>> =
+        observing({ item ->
+            item.recordsList.any { it.space == space && it.collection == collection && it.idsList.contains(id) }
+        }) {
+            conflicts(space, collection, id)
+        }
+
+    /**
+     * Reads now, then after each change [touches] matches (or after the change stream lagged), and with [onStatus]
+     * after each status, emitting only new results. The streams open before the first read, so a write between the
+     * two is not missed, and what arrives during a read is coalesced into one more read.
+     */
+    private fun <T> observing(
+        touches: (ChangesItem) -> Boolean,
+        onStatus: Boolean = false,
+        read: suspend () -> T,
+    ): Flow<T> = channelFlow {
         // Holds at most one pending "read again", however many changes arrive meanwhile.
         val dirty = Channel<Unit>(Channel.CONFLATED)
+        if (onStatus) {
+            // Closing the client cancels this one; the changes stream, closed with it, ends the reads.
+            launch(start = CoroutineStart.UNDISPATCHED) { status().collect { dirty.trySend(Unit) } }
+        }
         // Undispatched, the engine stream is open (and has asked for its first item) before the first read.
         launch(start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -1328,6 +1424,34 @@ public class TeisyncClient(
     }
 
     /**
+     * Where sync stands, for an offline badge or a settings screen: the status, what waits to reach the server, what
+     * it refused, and why sync last stopped working. Local. [observeSyncInfo] keeps it current.
+     */
+    public suspend fun syncInfo(): SyncInfo = SyncInfoReply.parseFrom(call(Method.METHOD_SYNC_INFO, syncInfoRequest {}))
+
+    /**
+     * A record's open conflicts: `review` fields with values written concurrently waiting beside the one shown, for a
+     * "pick one" UI (empty when none). Settle one with a resolve op. Local.
+     */
+    public suspend fun conflicts(space: ByteString, collection: String, id: ByteString): List<Conflict> {
+        val request = conflictsRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        return ConflictsReply.parseFrom(call(Method.METHOD_CONFLICTS, request)).conflictsList
+    }
+
+    /** The records (ids) of a collection in a space with open conflicts, oldest first; Trash left out. Local. */
+    public suspend fun conflicted(space: ByteString, collection: String): List<ByteString> {
+        val request = conflictedRequest {
+            this.space = space
+            this.collection = collection
+        }
+        return ConflictedReply.parseFrom(call(Method.METHOD_CONFLICTED, request)).idsList
+    }
+
+    /**
      * This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
      * can tell the person ("that name was taken"). [changes] names the changes in `lostClaimsList` as it happens;
      * this list keeps them until [dismissLostClaims]. A write still pending shows as written, tentatively. Local.
@@ -1338,6 +1462,108 @@ public class TeisyncClient(
     /** Takes the claims of [changes] off [lostClaims] once the app has told the person. Local. */
     public suspend fun dismissLostClaims(changes: List<ByteString>) {
         call(Method.METHOD_DISMISS_LOST_CLAIMS, dismissLostClaimsRequest { this.changes.addAll(changes) })
+    }
+
+    /** What hasn't reached the server yet: changes in the outbox and file uploads waiting to go. Local, offline too. */
+    public suspend fun unsynced(): Unsynced =
+        UnsyncedReply.parseFrom(call(Method.METHOD_UNSYNCED, unsyncedRequest {}))
+
+    /**
+     * Pushes what is pending now and waits until the server has all of it or [timeoutMs] passes, whichever comes
+     * first; returns what is left (empty when everything synced). Sync must be on ([start]); uploads also wait for the
+     * transfer policy. Sign-out: flush for a few seconds; if anything is left, show it ([pending]) and let the person
+     * sync (flush again), discard ([discardPending], after [copyToLocal] to keep a copy) or stay signed in.
+     */
+    public suspend fun flush(timeoutMs: Long = 5_000): Unsynced {
+        if (timeoutMs < 0) throw TeisyncException(ErrorCode.ERROR_CODE_INVALID, "timeoutMs must be 0 or more")
+        return UnsyncedReply.parseFrom(call(Method.METHOD_FLUSH, flushRequest { this.timeoutMs = timeoutMs }))
+    }
+
+    /**
+     * Drops pending changes (`LocalChange.changeId` from [pending]) and undoes them on this device, at the person's
+     * request: what they touched goes back to what the server confirmed plus the changes still pending. Ids no longer
+     * pending are skipped. A change already on its way may still reach the server: [stop] first to be sure. Local.
+     */
+    public suspend fun discardPending(changes: List<ByteString>) {
+        call(Method.METHOD_DISCARD_PENDING, discardPendingRequest { this.changes.addAll(changes) })
+    }
+
+    /**
+     * Makes a space that lives only on this device (guest data before sign-in, drafts that must never leave, a copy
+     * kept at sign-out) and returns its id: everything written to it stays here, and `wipe(keepLocal = true)` keeps
+     * it. Local.
+     */
+    public suspend fun createLocalSpace(kind: String): ByteString {
+        val request = createLocalSpaceRequest { this.kind = kind }
+        return CreateLocalSpaceReply.parseFrom(call(Method.METHOD_CREATE_LOCAL_SPACE, request)).space
+    }
+
+    /** The spaces that live only on this device, oldest first. Local. */
+    public suspend fun localSpaces(): List<LocalSpace> =
+        LocalSpacesReply.parseFrom(call(Method.METHOD_LOCAL_SPACES, localSpacesRequest {})).spacesList
+
+    /**
+     * Deletes a local space and everything in it, its files' bytes on this device too. INVALID for a space that syncs.
+     * Local.
+     */
+    public suspend fun deleteLocalSpace(space: ByteString) {
+        call(Method.METHOD_DELETE_LOCAL_SPACE, deleteLocalSpaceRequest { this.space = space })
+    }
+
+    /**
+     * Copies records and kv entries into the local space [target], every field with its stamp, and returns how many it
+     * copied. A record already there with the same id is replaced; series points are not copied. INVALID unless
+     * [target] is a local space. Local.
+     */
+    public suspend fun copyToLocal(target: ByteString, what: CopyToLocal): Long {
+        val request = copyToLocalRequest {
+            this.target = target
+            when (what) {
+                is CopyToLocal.Pending -> pending = copyPending {}
+                is CopyToLocal.Changes -> changes = copyChanges { this.changes.addAll(what.changes) }
+                is CopyToLocal.Space -> space = what.space
+            }
+        }
+        return CopyToLocalReply.parseFrom(call(Method.METHOD_COPY_TO_LOCAL, request)).copied
+    }
+
+    /**
+     * Imports the local space [from] into the synced space [into] (guest data at sign-in): each record merges by id and
+     * stamp, kv entries by stamp, and series chunks the target lacks are appended. The writes sync like any other.
+     * Idempotent. Reports likely duplicates for the app to merge or keep. A move is this followed by
+     * [deleteLocalSpace]. Local.
+     */
+    public suspend fun importLocal(from: ByteString, into: ByteString): ImportedLocal =
+        ImportLocalReply.parseFrom(
+            call(
+                Method.METHOD_IMPORT_LOCAL,
+                importLocalRequest {
+                    this.from = from
+                    this.into = into
+                },
+            ),
+        )
+
+    /**
+     * Erases what this device holds for the account, at sign-out or once [status] says `SYNC_STATUS_REVOKED`.
+     * Nothing is uploaded first. Sync stops; the database (records, the outbox, "Couldn't sync", cursors, sealed keys,
+     * the device id) is scrubbed and its files deleted; the keys in memory are zeroed; staged uploads and cached
+     * downloads are deleted.
+     *
+     * [keepLocal]: the local spaces (a space [importSpace] read in, guest data) and the files their records refer to
+     * stay. The database file stays, scrubbed, with a new device id, and a client opened on the same path (and store
+     * key) finds them.
+     *
+     * The client is closed afterwards. Then remove the account root key and the sign-in from the Keystore, and open a
+     * new client for the next account. When it throws the client is closed too: open the path again and wipe again
+     * (`ERROR_CODE_RETRY`: another connection was still reading the database). Local.
+     */
+    public suspend fun wipe(keepLocal: Boolean = false) {
+        try {
+            call(Method.METHOD_WIPE, wipeRequest { this.keepLocal = keepLocal })
+        } finally {
+            close()
+        }
     }
 
     /**
@@ -1389,6 +1615,23 @@ public class TeisyncClient(
             this.id = id
         }
         return HistoryReply.parseFrom(call(Method.METHOD_HISTORY, request)).entriesList
+    }
+
+    /**
+     * Checks the signature of a record of a `signed = true` collection (design §7.8): who signed it (device and account
+     * identity), when, the signed values, and whether it still verifies (`SIGNATURE_STATUS_INTACT`; an edit since leaves
+     * it `SIGNATURE_STATUS_EDITED`). A client opened with an account signs each record it creates in such a collection;
+     * without one the create fails with `ERROR_CODE_INVALID`. Null when this device doesn't hold the record. Local: no
+     * keys, no network.
+     */
+    public suspend fun verifyRecord(space: ByteString, collection: String, id: ByteString): RecordSignature? {
+        val request = verifyRecordRequest {
+            this.space = space
+            this.collection = collection
+            this.id = id
+        }
+        val reply = VerifyRecordReply.parseFrom(call(Method.METHOD_VERIFY_RECORD, request))
+        return if (reply.hasSignature()) reply.signature else null
     }
 
     /**

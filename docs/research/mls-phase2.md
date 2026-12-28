@@ -160,3 +160,219 @@ mls-rs on aws-lc-rs avoids a second crypto stack, which `deny.toml` now guards a
    key log; the change set and data envelope don't change.
 4. SDK: MLS spaces behind the `mls` feature; C ABI and bindings unchanged, since apps don't see group keys.
 5. Simulation and benchmarks green, then the switch (§3.7).
+
+## 7. Key-log integration (#186, library-agnostic)
+
+Status: built, without an MLS library (the library spike is separate). The owner's decisions are in #186:
+leaves are devices; a space switches to MLS on its own above about 200 members, with an app setting to turn the
+switch off; post-quantum: if the chosen library has no PQ hybrid suite, MLS runs on `0x0003` with a scheduled
+phase-1 rotation about weekly. Nothing here runs until an MLS implementation is compiled in.
+
+### 7.1 Switching (`SetGroupKeys`)
+
+- A membership entry `SetGroupKeys { keys }` (`GroupKeys::Hpke` or `GroupKeys::Mls { suite }`, the RFC 9420
+  ciphersuite), by an admin. The next entry must be the same admin's `Rotate`: its epoch is the first under the new
+  keys, so keys change how they travel only at an epoch boundary (`Log::group_keys_at`).
+- Switching to MLS: the space must have no parent (an MLS space must switch back before it goes under one), and the
+  batch carries the first epoch's MLS commit (it creates the group) and the welcome. Switching back to phase 1 is the
+  same entry with `Hpke`, and that epoch's key is wrapped as in phase 1.
+- In an MLS space **any member may `Rotate`**: the epoch's key comes from its commit, so a rotation hands out no
+  keys. This covers a member adding its own new device and an accepted invitee joining by an external commit.
+
+### 7.2 Key events (`KeyPayload::Mls`)
+
+One new key payload, `MlsEvent { space, epoch, kind, message, author, sig }`, signed by the posting account's
+identity under purpose `mls-event` (the kind is signed, so one kind can't pass as another). `message` is the MLS
+bytes, opaque to teisync and the server. Kinds:
+
+| Kind | What | Server checks (no MLS parsing) |
+|---|---|---|
+| `Commit { external, prev }` | starts space epoch `epoch` | the log's newest epoch is MLS, `epoch` is it, its `Rotate` is in the same batch and signed by the event's author, one commit per epoch |
+| `Welcome { to }` | for joining devices of `to` (`None`: every member, at the switch) | signed by the epoch's committer; `to` is a member or invitee by the log; delivered to that account only |
+| `GroupInfo` | for external joins | signed by the epoch's committer, for the newest epoch; the newest is read with `key_event_last` |
+| `KeyPackage` (added in §8) | a device's key package, so any member can add it | from a member of the log (not an invitee: it can't be added before it accepts), at most one per author per batch, in a phase-1 or MLS space; not tied to an epoch's committer; key-event kind 11 |
+
+A batch that starts an epoch in an MLS space carries that epoch's commit, or, from an admin, its wraps (a phase-1
+rotation), never both; the first MLS epoch always has its commit. In MLS epochs only an admin's wraps count (history
+hand-outs). Welcomes and the group info come in the batch of their epoch's commit: one group info per epoch, one
+welcome per account (or one for everyone). MLS events may be up to 64 KiB (an update path at 12,500 leaves is about
+2 KB classic, 30 KB with a PQ hybrid suite) and 256 KiB per post together; others stay at 3 KiB, checked by the
+payload's tag before anything is read, and a post holds 3 MiB at most. Pulls page by `pull_bytes` as well as rows. The server stores them under new key-event kinds 8 (commit), 9 (welcome) and
+10 (group info) in the existing `key_events` table: no migration.
+
+MLS epochs map one to one onto space epochs; a phase-1 rotation of an MLS space is a space epoch with no MLS epoch.
+
+### 7.3 Log ↔ MLS checks (`mls::check_commit`)
+
+The MLS library sits behind `trait MlsGroup { leaves, inspect_commit, apply_commit, export_secret }`; leaves are
+`(account, device)` read from the device certificate in the credential. Before a device applies a commit:
+
+- its signer started the epoch (`Log::rotator`), and the MLS sender is a device of that account;
+- the sender's account is a member by the log; a regular commit's sender is a leaf of the group and a certified,
+  not revoked, device;
+- an **external commit** adds only its sender's own certified device (and may remove only its own stale leaf), and
+  only for an account the log already names as a member (an accepted invite or a membership): a server that
+  publishes a group info can't add anyone;
+- every added leaf is a certified device of a member; every removed leaf is of an account that left, a device no
+  longer certified (revoked), or the committer's own account's;
+- afterwards every leaf is a certified, not revoked, device of a member: a `Remove` whose commit keeps the account's
+  devices is refused, and so is any commit that keeps a device revoked since the last one.
+
+A device that joins from a welcome checks the group's leaves the same way (`mls::check_leaves`).
+
+### 7.4 Epoch keys and history
+
+`EK[n] = HKDF-SHA256(salt = EK[a].subkey("mls"), ikm = MLS-Exporter("teisync/v1/epoch", space ‖ n, 32),
+info = "teisync/v1/epoch" ‖ space ‖ n)`, where `a` is the space's newest phase-1 epoch before `n` (the last epoch
+before the switch, or the latest scheduled post-quantum rotation). This differs from §3.1 (exporter only) on
+purpose: with `0x0003`, someone who records today and later breaks X25519 learns the exporter output, but not the
+anchor, which went out in hybrid wraps. The weekly phase-1 rotation then really caps how long MLS epochs rest on the
+classic suite alone, in the spirit of draft-ietf-mls-combiner. A joining account needs the anchor: the admin who adds
+or invites it wraps the anchor to it (one hybrid wrap, as an add does today), and its account's later devices get
+it like any wrap.
+
+History: a commit may carry `prev`, a `ChainLink`: the previous epoch's key sealed under the new epoch key's `prev`
+subkey (XChaCha20-Poly1305, associated data `teisync/v1/prev ‖ space ‖ n ‖ prev`). The switch's commit links the
+first MLS epoch to the last phase-1 epoch. A commit that adds an account without history, and an external commit
+(its author lacks the previous key), carry none; an admin can still hand out old keys with wraps.
+
+### 7.5 Policy
+
+`GroupKeysPolicy { auto_mls, mls_threshold: 200, pq_rotation: 7 days }` (`auto_mls` off by default until the owner
+signs off the wire additions of §8; apps turn it on) (client crate; `Config::group_keys`
+in the SDK): an admin's device switches a space with more members than the threshold and no parent, and starts a
+phase-1 rotation of an MLS space when the newest phase-1 epoch is older than `pq_rotation`. Both are off while
+`group_keys::MLS_SUITE` is `None`, i.e. until the library's feature sets it.
+
+### 7.6 Still open
+
+(As of #427. §8 covers the library, its state, the device side, the tree's channel, the policy's wiring and the
+benchmark; §8.7 says what is still open.)
+
+- The library (spike), its persistence of group state, and the code that builds commits, welcomes and group infos.
+- The ratchet tree: a joiner needs it, and at 12,500 leaves with device certificates as credentials it is several
+  MB, far over 64 KiB. It needs its own delivery (a blob, or rebuilt from the log), decided with the library.
+- Device-side processing of `KeyPayload::Mls` (devices skip it today), the anchor wrap on adds, the time of the last
+  phase-1 epoch for the scheduled rotation, and the wiring of `GroupKeysPolicy` into the background key task.
+- The app setting through the C ABI and the Swift and Kotlin wrappers (a client.v1 `OpenRequest` field).
+- Simulation with MLS and phase-1 spaces side by side, and the commit benchmark (§5).
+
+## 8. mls-rs integration (#186)
+
+Status: built behind the `mls` feature of `teisync-crypto` (on in the SDK's defaults, so in the C ABI and the mobile
+libraries). The automatic switch (`GroupKeysPolicy::auto_mls`) is off by default until the owner signs off the wire
+additions below: with it off no space moves to MLS and no device posts a key package to a phase-1 space. The owner's decisions after the spike: mls-rs on aws-lc-rs, suite `0x0003` for each change, plus the
+scheduled phase-1 rotation (§7.4, §7.5) as the post-quantum anchor.
+
+### 8.1 What runs where
+
+- **`teisync_crypto::mls_rs`**: `MlsDevice` (a device as an MLS client) and `RsGroup` (the `MlsGroup` of §7.3). A
+  leaf's credential is a format-1 certificate of the device by its account (a basic credential holding
+  `DeviceCert::to_bytes`; format 1 leaves out the ML-KEM key, 1.2 KB a leaf), its signature key the device signing
+  key. The identity check verifies the certificate and that it certifies the leaf's key. Commits are plaintext, always
+  with an update path; welcomes and group infos leave the tree out. mls-rs is built without its `rfc_compliant` set
+  (no private messages, PSKs, by-reference proposals or prior epochs) and without `tree_index` (see 8.4).
+  `inspect_commit` processes the commit on a copy of the group and reads its applied proposals; `apply_commit` takes
+  the copy. A commit that removes the device leaves it without the new epoch.
+- **`teisync_client` (`mls` feature)**: the keyring keeps one group per MLS space and applies every commit of the key
+  log through `mls::apply_commit`. Each new epoch of an MLS space this device starts carries its commit (removals of
+  accounts that left, of devices no longer certified, and of this account's devices it didn't keep at its last
+  revocation; additions of waiting key packages), unless it is an admin's phase-1 rotation: the scheduled
+  post-quantum one, or an invitation without history (whose key the invitee then holds as its anchor, with no
+  history). Any member's device may commit, so a revocation by a non-admin works as in phase 1.
+- **The SDK's background task** posts this device's key packages, fetches the trees it needs to join, uploads the
+  trees of the epochs it committed, and, on an admin's device, switches a space above the threshold and runs the
+  scheduled phase-1 rotation (the timer starts when a device first sees the newest phase-1 epoch); any device in the
+  group adds waiting devices (an admin's any account's, others their own account's) and warms its block of the tree.
+
+### 8.2 Key packages (new key-event kind)
+
+Adds need each device's key package, which no earlier design named. A device posts one (`MlsKind::KeyPackage`,
+signed by its account) in each space it belongs in the group of and isn't: an MLS space, or a phase-1 space the policy
+would switch (more members than the threshold). Every device keeps the packages of member devices not in the group
+yet (stored apart by account and device, removed once the device is in), so whoever commits next adds them; a
+package counts only for a device its own account certified in the space when it arrives. The server stores them as
+key-event kind 11 for everyone, from their own account only (never relayed), and at most 4 per active device of the
+account within 30 days (every member downloads each one): a burst is refused, a device that posts again now and then
+never is. A device whose package no commit took within 16
+epochs joins by an external commit instead.
+
+### 8.3 The ratchet tree's channel
+
+A joiner needs the tree of its welcome's epoch; at 12,500 leaves it is 4.3 MB (format-1 certificates as credentials),
+far over a key event. The committer of each MLS epoch stores it on the server after its commit lands:
+`PUT /v1/spaces/{space}/mls/tree/{epoch}` (raw bytes, up to 24 MiB). The server checks, without reading MLS, that
+the poster started that MLS epoch (its `Rotate`) and is a member, and keeps the newest 16 epochs' trees per space
+(table `mls_trees`, migrations 0050 Postgres/SQLite and 0046 MySQL). The gateway checks the poster before it reads
+the body. Members and invitees read it with `GET`. A
+welcome whose tree isn't there yet waits (a 404 means "not yet", for up to 10 minutes and until the server would have
+pruned it); one whose tree
+doesn't fit, or a group that fell out of step, is replaced by an external commit from the newest group info no commit
+superseded (a phase-1 epoch may have come after it) and its tree, tried once per group info. The external joiner posts
+the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
+in its key store until the upload went through (it survives a restart), and uploads it right after the commit's post.
+A device takes only a welcome that names its own key package, and only the first.
+
+The cost moves to the committer's upload (4.3 MB at 12,500 leaves, about 100 KB at the 200-member switch). Uploading
+only what changed (pages, below) is the obvious next step.
+
+### 8.4 State on the device
+
+The group's state goes to the key store without its tree, sealed under the account's vault key: about 1 KB without
+`tree_index` (2.2 MB with it at 12,500 leaves, spike §5). The tree is stored in pages of 32 nodes, and a commit
+rewrites only the pages whose bytes changed. Key packages of others, chain links, a waiting welcome and the commits
+queued behind it, and this device's own key-package secret (sealed) are rows of the same table (`_ts_key_mls`).
+
+### 8.5 The switch and the cold tree
+
+The switch's first commit (and each later add commit) adds as many key packages as keep the commit and its welcome
+under the 64 KiB key-event limit (at most 100), halving until they fit; the rest come in later commits. Right after
+it the tree is cold: a commit from another device encrypts to about every leaf (1 MB at 12,500 leaves). The
+warm-up: in each block of 64 leaves the device holding the first occupied leaf sends one empty commit when the block's
+root node is blank (or carries more than half a block of unmerged leaves). That fills the block's path, after which
+any commit encrypts to its own block's leaves and about one node per level. At the 200-member switch (about 500
+leaves) that is about 8 commits; at 12,500 leaves about 200, spread over the devices that come online.
+
+### 8.6 Measurements
+
+`cargo bench -p teisync-bench --bench mls` (Apple M5 Pro, release, 12,500 leaves of 5,000 accounts; other builds
+were running on the machine):
+
+| | |
+|---|---|
+| Remove commit of one account's 3 devices, warm tree | 10.8 ms to build, 4.5 KiB |
+| Same, cold (straight after the bulk add) | 1,002 KiB, fan-out 12,499 |
+| Processing it on another device (copy, check, apply) | 11.5 ms |
+| Key store after it: state / pages rewritten / whole tree | 1.0 KiB / 67 KiB / 4,322 KiB in 782 pages |
+| Group info; an empty update commit | 0.2 KiB; 4.5 KiB |
+| Bulk add of 12,499 devices (the switch, in one commit) | 2.2 s |
+| A welcome join of the whole tree (14 joins with their warm-up commits) | about 5 s each |
+
+The #186 target (an add or remove commit under 1 s on the poster) holds with a wide margin on a warm tree, also at
+the roughly 4x of a mid-range phone.
+
+### 8.7 Still open
+
+- **Simulation** with MLS and phase-1 spaces side by side (§5): the client tests run the whole flow (switch, joins,
+  removal, a non-admin's revocation, the post-quantum rotation, an add under the new anchor, a restart, an external
+  join) on real keyrings, but not under the simulator's faults.
+- **Joining is slow at 12,500 leaves** (about 5 s on the Mac): mls-rs checks the whole tree without `tree_index`.
+- **Revocation is visible only to the revoking account's devices.** What is done without a wire change: a device a
+  commit removed while its account stayed (revoked) never joins again by itself (no key package, no external join);
+  every device bars a leaf removed while its account stayed from coming back (by an external commit or anyone's add);
+  the revoking account's devices treat the devices it revoked as uncertified, and devices it links later stay in. What
+  remains: a revoked device that still holds the account's root key and runs other code can post a key package under a
+  new device id (a new certificate), which an admin's device adds; and its forged external commit, though no honest
+  device derives a key under it, leaves the honest devices out of step until they join again. Publishing revocations
+  in the key log (a wire addition, an owner decision) would close both.
+- **A key package's signature** is checked only when a commit adds it; one that fails is left out of the commit and
+  dropped (its certificate, suite and lifetime are checked when it arrives). The server caps packages per account,
+  not per device (it doesn't read them); devices keep the newest per device.
+- **Old builds and offline devices**: a member device without the `mls` feature, or one that never posts a key
+  package, can't read the space's MLS epochs until it is added; the switch doesn't wait for every device.
+- The committer's own pending commit lives in memory: a restart between posting and the key log's echo leaves the
+  device to join again by an external commit.
+- Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
+- The app's opt-out through the C ABI and the Swift and Kotlin wrappers (a client.v1 `OpenRequest` field, which needs
+  the owner's sign-off); Rust apps set it with `Config::group_keys`.
+- iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.

@@ -23,9 +23,9 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, CollectionId, DeviceId, FieldTag, Hlc, RecordId, SpaceId, Stamp, Value};
-use teisync_merge::{FieldState, MergeKind, Op, Record};
+use teisync_merge::{FieldState, MergeKind, Op, Record, SetElement};
 use teisync_schema::{Collection, CollectionKind, HISTORY_PER_RECORD, Schema};
 
 use crate::authors::{Author, Authors};
@@ -146,6 +146,50 @@ struct Diff {
     fields: Vec<(FieldTag, Value, Value)>,
 }
 
+/// Joins `diff`, what ops of `change` applied later did to a record (design §4.3), to the entry the change already
+/// has. The record is noted as it is now, after the changes since this one: a field a later change also wrote would
+/// show that change's value as before (or after), so it's left out; the entry keeps what it said of its fields.
+fn add_to_entry(
+    conn: &Connection,
+    (space, coll, id): (SpaceId, CollectionId, RecordId),
+    (change, stamp): (ChangeId, Stamp),
+    diff: &mut Diff,
+) -> Result<(), StoreError> {
+    let s = space.as_bytes().as_slice();
+    let later: Vec<Vec<u8>> = {
+        let mut st = conn.prepare_cached(
+            "SELECT diff FROM _ts_history WHERE space = ?1 AND coll = ?2 AND id = ?3 \
+             AND (hlc > ?4 OR (hlc = ?4 AND change_id > ?5))",
+        )?;
+        let at = i64::try_from(stamp.hlc.as_u64()).unwrap_or(i64::MAX);
+        st.query_map(params![s, coll.0, id.as_bytes(), at, change.as_bytes()], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut since: Vec<FieldTag> = Vec::new();
+    for d in later {
+        since.extend(dec::<Diff>(&d)?.fields.into_iter().map(|(t, ..)| t));
+    }
+    diff.fields.retain(|(t, ..)| !since.contains(t));
+    let had: Option<Vec<u8>> = conn
+        .row(
+            "SELECT diff FROM _ts_history WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change_id = ?4",
+            params![s, coll.0, id.as_bytes(), change.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(had) = had {
+        let had: Diff = dec(&had)?;
+        diff.created |= had.created;
+        diff.deleted = diff.deleted.or(had.deleted);
+        for (tag, was, now) in had.fields {
+            diff.fields.retain(|(t, ..)| *t != tag);
+            diff.fields.push((tag, was, now));
+        }
+        diff.fields.sort_by_key(|(t, ..)| *t);
+    }
+    Ok(())
+}
+
 /// When a deleted record leaves Trash for good under `c`'s `retention_days`; `None` when it never does.
 pub(crate) fn expires_ms(c: &Collection, rec: &Record) -> Option<u64> {
     (c.expires_trash() && rec.is_deleted())
@@ -175,13 +219,21 @@ pub(crate) struct Before {
     confirmed: bool,
     /// Replaces the entries written with the change on this device.
     replaces: bool,
+    /// Adds to the change's entries already here: ops of it applied later (an earlier build couldn't).
+    adds: bool,
     recs: BTreeMap<(CollectionId, RecordId), Option<Record>>,
 }
 
 impl Before {
     /// For a change the server delivered or confirmed; `own` when this device wrote it.
     pub(crate) fn confirmed(own: bool) -> Self {
-        Self { confirmed: true, replaces: own, recs: BTreeMap::new() }
+        Self { confirmed: true, replaces: own, adds: false, recs: BTreeMap::new() }
+    }
+
+    /// For ops of a confirmed change that apply later than the rest of it (design §4.3: an earlier build couldn't):
+    /// what they change goes into the change's entries, which keep what the change did before.
+    pub(crate) fn replayed() -> Self {
+        Self { confirmed: true, replaces: false, adds: true, recs: BTreeMap::new() }
     }
 
     fn load(
@@ -269,6 +321,9 @@ impl Before {
                 let have: Vec<FieldTag> = diff.fields.iter().map(|(t, ..)| *t).collect();
                 diff.fields.extend(k.fields.into_iter().filter(|(t, ..)| !have.contains(t)));
                 diff.fields.sort_by_key(|(t, ..)| *t);
+            }
+            if self.adds && !(diff.fields.is_empty() && !diff.created && diff.deleted.is_none()) {
+                add_to_entry(conn, (space, coll, id), (change, stamp), &mut diff)?;
             }
             if !diff.created && diff.deleted.is_none() && diff.fields.is_empty() {
                 continue;
@@ -397,6 +452,27 @@ impl Store {
             .ok_or_else(|| StoreError::Unknown { what: "collection", name: coll.into() })
     }
 
+    /// Calls `each` with every file reference the history of `space` holds (each change's values before and after),
+    /// so a file an undo or restore can put back is kept with the space.
+    pub fn history_file_refs(
+        &self,
+        space: SpaceId,
+        each: &mut dyn FnMut(&teisync_foundation::BlobRefBytes),
+    ) -> Result<(), StoreError> {
+        let mut st = self.conn.prepare_cached("SELECT diff FROM _ts_history WHERE space = ?1")?;
+        for diff in st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))? {
+            let diff: Diff = dec(&diff?)?;
+            for (_, before, after) in &diff.fields {
+                for v in [before, after] {
+                    if let Value::Blob(b) = v {
+                        each(b);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A record's history, newest first: each change that altered it within its collection's `history_days`, this
     /// device's and others', with who wrote it and each field from what to what, as this device saw it. Empty when
     /// the collection keeps none. [`StoreError::Unknown`] for a name that isn't a table collection.
@@ -516,6 +592,9 @@ impl Store {
                         Step::SetRemove(e) => w.set_remove(coll, *id, field, e.clone())?,
                         Step::Put(k, v) => w.put(coll, *id, field, k, v.clone())?,
                         Step::Del(k) => w.del_key(coll, *id, field, k)?,
+                        Step::MapAdd(k, n) => w.map_add(coll, *id, field, k, *n)?,
+                        Step::MapSetAdd(k, e) => w.map_set_add(coll, *id, field, k, e.clone())?,
+                        Step::MapSetRemove(k, e) => w.map_set_remove(coll, *id, field, k, e.clone())?,
                     },
                 }
                 done += 1;
@@ -638,7 +717,7 @@ fn plan_record(
             skipped.push(skip(Some(&f.name), SkipReason::ChangedSince));
             continue;
         }
-        if f.merge == MergeKind::Counter && seen.counted_back {
+        if matches!(f.merge, MergeKind::Counter | MergeKind::MapCounter) && seen.counted_back {
             skipped.push(skip(Some(&f.name), SkipReason::ChangedSince));
             continue;
         }
@@ -671,6 +750,9 @@ enum Step {
     SetRemove(Value),
     Put(String, Value),
     Del(String),
+    MapAdd(String, i64),
+    MapSetAdd(String, Value),
+    MapSetRemove(String, Value),
 }
 
 /// The ops that take a field from `after` back to `before`, given what it holds now.
@@ -690,7 +772,8 @@ fn register_stamp(state: Option<&FieldState>) -> Option<Stamp> {
 
 /// What takes a field back from `after` to `before`, given its state now: a counter by the opposite add; a set by
 /// element, each while it is as the change left it (an element the change added, while no one else added it since);
-/// a map by key and a register while they still hold the write of `change`, stamped `stamp`.
+/// a map by key and a register while they still hold the write of `change`, stamped `stamp`. A `map<counter>` and a
+/// `map<set>` go back key by key, each as a counter or a set.
 fn field_back(
     kind: MergeKind,
     before: &Value,
@@ -709,31 +792,35 @@ fn field_back(
             }
         }
         MergeKind::Set => {
-            let items = |v: &Value| if let Value::List(l) = v { l.clone() } else { Vec::new() };
-            let (b, a) = (items(before), items(after));
             let elems = match state {
                 Some(FieldState::Set(m)) => Some(m),
                 _ => None,
             };
-            let elem = |e: &Value| elems.and_then(|m| m.get(&e.canonical())).filter(|el| !el.adds.is_empty());
-            for e in a.iter().filter(|e| !b.contains(e)) {
-                // Added by the change: it goes while that add is the only one.
-                match elem(e) {
-                    Some(el) if el.adds.iter().all(|c| *c == change) => back.ops.push(Step::SetRemove(e.clone())),
-                    _ => back.partial = true,
-                }
-            }
-            for e in b.iter().filter(|e| !a.contains(e)) {
-                // Removed by the change: it comes back while no one added it again.
-                if elem(e).is_some() {
-                    back.partial = true;
-                } else {
-                    back.ops.push(Step::SetAdd(e.clone()));
+            set_back(before, after, elems, change, &mut back, Step::SetAdd, Step::SetRemove);
+        }
+        MergeKind::MapCounter => {
+            let (b, a) = (entries(before), entries(after));
+            let n = |v: Option<&Value>| if let Some(Value::I64(n)) = v { *n } else { 0 };
+            for k in b.keys().chain(a.keys()).collect::<std::collections::BTreeSet<_>>() {
+                let delta = n(b.get(k)).saturating_sub(n(a.get(k)));
+                if delta != 0 {
+                    back.ops.push(Step::MapAdd(k.clone(), delta));
                 }
             }
         }
+        MergeKind::MapSet => {
+            let (b, a) = (entries(before), entries(after));
+            for k in b.keys().chain(a.keys()).collect::<std::collections::BTreeSet<_>>() {
+                let elems = match state {
+                    Some(FieldState::MapSet(m)) => m.get(k),
+                    _ => None,
+                };
+                let (bk, ak) = (b.get(k).unwrap_or(&Value::Null), a.get(k).unwrap_or(&Value::Null));
+                let (add, remove) = (|e| Step::MapSetAdd(k.clone(), e), |e| Step::MapSetRemove(k.clone(), e));
+                set_back(bk, ak, elems, change, &mut back, add, remove);
+            }
+        }
         MergeKind::Map => {
-            let entries = |v: &Value| if let Value::Map(m) = v { m.clone() } else { BTreeMap::new() };
             let (b, a) = (entries(before), entries(after));
             let keys = match state {
                 Some(FieldState::Map(m)) => Some(m),
@@ -761,4 +848,39 @@ fn field_back(
         }
     }
     back
+}
+
+/// A map value's entries (none for anything else).
+fn entries(v: &Value) -> BTreeMap<String, Value> {
+    if let Value::Map(m) = v { m.clone() } else { BTreeMap::new() }
+}
+
+/// What takes a set's elements from `after` back to `before` (a `set`, or one key of a `map<set>`), given its elements
+/// now: an element the change added goes while that add is the only one; one it removed comes back while no one added
+/// it again.
+fn set_back(
+    before: &Value,
+    after: &Value,
+    elems: Option<&BTreeMap<Vec<u8>, SetElement>>,
+    change: ChangeId,
+    back: &mut Back,
+    add: impl Fn(Value) -> Step,
+    remove: impl Fn(Value) -> Step,
+) {
+    let items = |v: &Value| if let Value::List(l) = v { l.clone() } else { Vec::new() };
+    let (b, a) = (items(before), items(after));
+    let elem = |e: &Value| elems.and_then(|m| m.get(&e.canonical())).filter(|el| !el.adds.is_empty());
+    for e in a.iter().filter(|e| !b.contains(e)) {
+        match elem(e) {
+            Some(el) if el.adds.iter().all(|c| *c == change) => back.ops.push(remove(e.clone())),
+            _ => back.partial = true,
+        }
+    }
+    for e in b.iter().filter(|e| !a.contains(e)) {
+        if elem(e).is_some() {
+            back.partial = true;
+        } else {
+            back.ops.push(add(e.clone()));
+        }
+    }
 }

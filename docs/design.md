@@ -26,7 +26,7 @@ until 1.0. Only the **[frozen]** decisions get full care up front.
 | Live | A change on one online device visible on another in < 1 s p95 |
 | Private when asked | Any space can be end-to-end encrypted; the server then stores and orders ciphertext only |
 | Cheap and battery-kind | An idle device sends only a heartbeat on an open socket; pushes coalesced; no polling; zstd |
-| Small and fast | Client library under 4 MB compressed per platform (Android: 4.25 MB); 100 MB database opens in < 150 ms |
+| Small and fast | Client library under 4 MB compressed per platform (Android: 4.5 MB); 100 MB database opens in < 150 ms |
 | Compatible | Current protocol and the two before it; old clients never erase fields they don't know |
 | Configurable | Modes, merge kinds, load, files, keys, recovery, databases, auth: configuration, not forks |
 | Everywhere | iOS, iPadOS, macOS, Android, Windows, Linux, browser, Node/Deno/Bun; watches through their phone |
@@ -124,6 +124,8 @@ apply changes in, which is what lets a server that can't read the data still ord
 | `set` | `add(e)`, `remove(e, observed)` | OR-set: an add wins over a concurrent remove. Removed adds are remembered, so an add arriving after its remove stays removed |
 | `map` | `put(k, v)`, `del(k)` | LWW per key |
 | `map<max>` / `map<min>` | `put(k, v)` | Per key, the larger or smaller value, compared as `max` and `min` compare (read receipts, each member's best). Keys are put, never deleted. Same op and state encoding as `map` |
+| `map<counter>` | `add(k, delta)` | Per key a `counter` (votes per option): each change counted once per key as the sum of everything it gave the key (a create's value, adds); the latest 64 changes per key keep their own delta, older ones fold into the key's total, so the state grows with keys × 64. Keys are never removed: see below |
+| `map<set>` | `add(k, e)`, `remove(k, e, observed)` | Per key an OR-set, as `set` merges (reactions: the accounts per emoji). A key whose set is empty doesn't show. Keys are never removed: see below |
 | `order` | `set(pos)` | Fractional index, LWW; ties broken by record id |
 | `ref` | `set(id)` | LWW; dangling references tolerated and flagged. `strict = true`: in readable and server spaces the server refuses a write pointing it at no live record (`missing_ref`) |
 | `immutable` | `init(v)` | Set once at create: the earliest stamp wins (two devices creating one derived-id record agree) |
@@ -145,15 +147,25 @@ servers on older schemas converge with newer ones, and every existing kind's beh
 field state on the wire and in storage, and every existing kind's behaviour and bytes are unchanged. A device whose
 schema doesn't have the field keeps its state as it does any unknown tag's.
 
+`map<counter>` (a `map<i64>`) and `map<set>` (a `map<set<…>>`) add an op each (`MapAdd`; `MapSetAdd` and
+`MapSetRemove`: `OpMsg` fields 20–22) and a field state each (`MapCounter` and `MapSet`: `FieldStateMsg` fields 8
+and 9), which hold the existing `Counter` and `Set` states keyed by map key. As with `map<max>`, keys are never
+deleted. A create's value is a map of i64 (each key's delta) or a map of lists (each element added by the create). A
+key never written reads as absent: 0 for a counter, an empty set. Devices and servers released before this skip the
+ops and pass both ops and states through (§4.3), and a field's kind can't be switched to or from these (breaking in
+`teisync schema check`). Existing kinds and their bytes are unchanged.
+
 **Strict refs** (`strict = true` on a ref field, #158) merge exactly as `ref`; only acceptance changes. In a readable
 or server space the server refuses a create or set (from a device or the backend) that points a strict ref at no live
 record of its target collection: `invalid`, with a message starting `missing_ref`. A target created earlier in the
 same push, or by the change itself, counts; one in Trash doesn't; null always goes through. Deleting a record strict
 refs point at is allowed, and those references dangle as any `ref` may: when a delete and a new reference race, the
-server's order decides which is refused. The server can't read private spaces, so there a strict ref is a `ref` (and a
-strict ref can't be `server_encrypt`ed: the server checks it in clear). Moving records to another space (leaving with
-one's records) leaves out strict refs to records that stay behind. No kind, op or encoding is added; existing kinds
-are unchanged.
+server's order decides which is refused. A change a device pushes again after a server restore (§6.5) isn't checked:
+the server took it once, before the restore, and its target's change may come back after it. The device says which
+changes those are, so a writer can skip the check by claiming a re-push: a strict ref is no access rule (#445). The
+server can't read private spaces, so there a strict ref is a `ref` (and a strict ref can't be `server_encrypt`ed: the
+server checks it in clear). Moving records to another space (leaving with one's records) leaves out strict refs to
+records that stay behind. No kind, op or encoding is added; existing kinds are unchanged.
 
 **Resettable `max` and `min`** (`resettable = true` on a `max` or `min` field, #158) add an op and a field state.
 Every write is a `Reset` op carrying a generation and a value, and once one has written the field its state is
@@ -211,6 +223,8 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
    | Text{rec, tag, update} | Delete{rec} | Restore{rec} | Move{rec, to_space}
    | KvPut{coll, key, v, expires_at} | KvDel{coll, key} | DeleteSeries{coll, parent}
    | Reset{rec, tag, generation, v}                          // resettable max/min (§4.2): proto field 17
+   | MapAdd{rec, tag, k, delta} | MapSetAdd{rec, tag, k, e}
+   | MapSetRemove{rec, tag, k, e, observed}                  // map<counter>, map<set> (§4.2): proto fields 20–22
 Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}   // series: proto fields 4–6
 ```
 
@@ -321,6 +335,7 @@ created  = { tag = 6, type = "i64", merge = "immutable", exposed = "day_bucket" 
 review   = { tag = 9, type = "text", visibility = "roles:[1]" }  # field visibility: admins only (§6.3.2)
 file     = { tag = 7, type = "blob", upload = "sealed", variants = { thumb = { max = 256, format = "webp" } }, max_bytes = 26214400, types = ["image/*", "application/pdf"], retain = "365d" }  # variants, upload policy and retention (§9)
 seal     = { tag = 8, type = "bytes", franking = true }  # message franking commitment (§7.6), one per table
+# with `signed = true` on the collection: sig = { tag = 14, type = "bytes", signature = true }  # its creator's signature (§7.8)
 pages    = { tag = 10, type = "i64", aliases = ["page_count"] }  # renamed: the old name stays an alias (§5.2)
 mood     = { tag = 11, type = "text", deprecated = "use rating" }    # still syncs; generated writes are deprecated
 lat      = { tag = 12, type = "f64", merge_group = "place" }  # fields that change together merge as one write (§4.2)
@@ -590,7 +605,7 @@ since the server opens old values by it.
 | S→C | `Welcome` | chosen version, server time, `backend_epoch`, limits, spaces and roles; for the account feed, each space's heads, the next cursor, whether the list is partial, spaces left and a digest of the whole list (§6.3) |
 | C→S | `Subscribe` / `Unsubscribe` | stream name, parameters, priority, TTL; for sync rules, the positions held per bucket |
 | S→C | `StreamStatus` | resolved spaces and buckets per stream (and its `since` window), or an error |
-| C→S | `Push` | change sets, ordered per space |
+| C→S | `Push` | change sets, ordered per space, and how many of them, first, go again after a restore (§6.5) |
 | S→C | `PushResult` | per change: `accepted{seq}`, `rewritten{seq, ops}`, `duplicate{seq}` or `rejected{code, retryable}` |
 | S→C | `Changes` | space or bucket, `from..to`, change sets (envelope and ciphertext in private spaces) |
 | S→C | `SnapshotPage` | bootstrap page: snapshot seq, page token, records, the change each latest kv key keeps, `has_more`; for sync rules, a bucket's rows (§6.3.1) |
@@ -970,10 +985,21 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     sequence in the space may too within 14 days of the restore. Its commit clears the mark. Changes at or below the stored seq are
     answered `duplicate`, by change id while the dedupe row is there and by device seq after.
   - **Device:** keeps each own change set the server accepted for 14 days, at most 32 MiB of them, newest first
-    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and notes the
-    epoch from every `Welcome`. When it changes, the device:
+    (`_ts_acked`; the outbox copy, so with the ops of restricted collections; trimmed once an hour), and an empty
+    copy of each one the server refused for good, which took its turn in the device sequence: a server restored
+    from before the refusal waits for that turn, and the empty copy takes it again ("Couldn't sync" keeps the change
+    as the refusal listed it, and nothing is undone or applied again, whatever the restored server answers). It
+    notes the epoch from every `Welcome`. When it changes, the device:
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
-      it reads. They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
+      it reads. A push says how many of its changes, from the first, go again (`Push.again`): those queued, and
+      those of its outbox it pushed before the restore with no answer back (the old server may have taken them; one
+      answered as refused for now wasn't taken, and an outbox change from before this was noted counts as pushed).
+      The server doesn't refuse those for a strict ref at no live record (`missing_ref`, §4.2): it took them once,
+      and devices push again each on its own, so a reference may come back before its target, or the target not at
+      all. Every other check holds, and a new write is still checked. The device's count decides, since a server
+      can't always tell it was restored (a backup from before any device sequence, with its epoch row deleted). So a
+      writer can skip the check by claiming a re-push: a strict ref keeps honest devices consistent and is no access
+      rule, as a member may also delete its target (#445). They are not "pending" to the app (`Store::pending`), which already saw them sync; the push queue
       is `Store::pending_within`. The server answers `duplicate` for those it still has and takes the rest back;
       private ones are sealed again with the current key (the server checks the writer's signature, not the epoch);
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
@@ -981,12 +1007,16 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
       each add once and a delete it saw stays. `first_wins` claims go pending first and take the seq the new log
       gives their change, applied before or not. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
-      and changes nothing: it has no counter in it. Below the restored server's floor the space comes as a snapshot,
-      which replaces the confirmed state: the space then forgets which changes it applied (`_ts_restored`), so what
-      other devices push again applies once more on top, and its own queued changes show on top of the snapshot
-      until the server takes them (an accepted one goes into the confirmed state, a `duplicate` is in it already);
-    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it; read from the
-      log, they stay in the confirmed state, where the server accepted them once. A mutation the server re-runs
+      and changes nothing: it has no counter in it. Changes held in quarantine came at the old log's seqs and are let
+      go of: the log read again brings each the restored server has at its new seq (opened at the old one, a change
+      would move the applied seq past what the read hasn't brought yet). Below the restored server's floor the space
+      comes as a snapshot, which replaces the confirmed state: the space then forgets which changes it applied
+      (`_ts_restored`), so what other devices push again applies once more on top, and its own queued changes show
+      on top of the snapshot until the server takes them (an accepted one goes into the confirmed state, a
+      `duplicate` is in it already);
+    - a refused re-push is listed in "Couldn't sync". After a snapshot its effects leave with it (and only an
+      empty copy is kept, for its turn); read from the log, they stay in the confirmed state, where the server
+      accepted them once, and the whole change stays kept, so a later restore takes it back too. A mutation the server re-runs
       with other ops has those ops applied on top.
   - **Limits:** a change the server accepted after the restore point is lost if no device holds it any more: a
     device offline longer than 14 days across a restore, one past its 32 MiB, one that was wiped, and the server's
@@ -1055,12 +1085,14 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
       leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
       a refused key pull ends that.
-    - What goes back after the entries: each device's certificate and the certificates it verified of accounts the
-      log names, the key of each epoch as wrapped to its account, and from an admin's or the rotator's device the
-      current epoch's key wrapped to every member (and, from the device that posted the entries, the history keys of
-      the accounts they added). The server takes another account's certificate from an active member for an account
-      the log names. Relays go in batches of 100 entries; a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked
-      against its signer's card and identity changes as on the server now.
+    - What goes back after the entries: each device's certificate (posted once the read settles, not while it
+      reads, nor while events the device posted are still on their way to it: each post is an entry every device
+      reads through) and the certificates it verified of accounts the log names, the key of each epoch as wrapped to
+      its account, and from an admin's or the rotator's device the current epoch's key wrapped to every member (and,
+      from the device that posted the entries, the history keys of the accounts they added). The server takes another
+      account's certificate from an active member for an account the log names. Relays go in batches of 100 entries;
+      a relayed `SetBox`, `BindPq`, `Repin` or `Attach` is checked against its signer's card and identity changes as
+      on the server now.
     - **Limits:** what no remaining device verified stays lost: entries and wraps only a gone device held, the
       history keys of an account added after the restore point when the device that posts its addition back may not
       wrap them, and the account box (outside the key log). An entry whose check needs a card or identity change the
@@ -1415,7 +1447,8 @@ spaces use the same envelope without encryption, still signed.
     hybrid wrap can't be turned into a classic one: the signature covers the format, and the combined key needs
     the ML-KEM secret. Limits: the server can serve an older format-1 card of an account, or withhold a `BindPq`
     from a member that wraps, which then wraps classic; once the binding is in the log that wrap is refused, so
-    this costs availability, not secrecy. Device links (§7.4) still seal the ARK with classic HPKE (follow-up).
+    this costs availability, not secrecy. Device links and recovery contacts' answers (§7.4) seal to the new
+    device's ML-KEM key too (#129).
   - **Sizes.** ML-KEM-768 public key 1184 B, ciphertext 1088 B. A wrap of a 32-byte key: 113 B classic, 1203 B
     hybrid. A signed epoch wrap: about 260 B classic, 1350 B hybrid, so 1090 B more per member per epoch; an
     account box grant 1090 B more per device; a card 129 B in format 1, 1323 B in format 2; a device certificate
@@ -1591,6 +1624,27 @@ spaces use the same envelope without encryption, still signed.
   membership log and member devices' keys. The host supplies the ARK at open; it is never stored.
 - Phase 2 adds MLS (OpenMLS) for large or chatty groups, by deriving epoch keys from the MLS exporter. **No data
   migration**: only how keys reach devices changes.
+- **Group keys** (#186, phase 2 groundwork; details in `docs/research/mls-phase2.md` §7). A membership entry
+  `SetGroupKeys { keys: hpke | mls(suite) }` by an admin, followed by that admin's `Rotate`, switches how the space's
+  keys travel from that epoch on; switching back is the same entry and a phase-1 rotation. In an MLS space any member
+  may `Rotate`, and the epoch's key comes from the MLS commit posted with it, a new key event (`KeyPayload::Mls`: a
+  commit, a welcome or a group info, MLS bytes opaque to the server, signed by the posting account under
+  `mls-event`). `EK[n]` there is `HKDF(salt = EK[a].subkey("mls"), ikm = MLS-Exporter("teisync/v1/epoch",
+  space_id ‖ n, 32), info = "teisync/v1/epoch" ‖ space_id ‖ n)`, with `EK[a]` the space's newest phase-1 epoch key
+  before `n` (an admin's phase-1 rotation of an MLS space, with hybrid wraps, renews it). Members check every commit
+  against the log: the membership log leads and MLS follows. *Compatibility:* additive (a new entry, a new key event,
+  one HKDF purpose); a space that never switches writes the bytes it wrote before, and a version from before this
+  can't read the log of a space that switched.
+- **MLS on devices** (#186; `docs/research/mls-phase2.md` §8). The group runs on mls-rs with the classic suite
+  `0x0003`, plus the scheduled phase-1 rotation (every 7 days by default) as the post-quantum anchor. Leaves are
+  devices: a leaf's credential is a format-1 certificate of the device by its account. A device posts a key package
+  (`KeyPayload::Mls`, kind `KeyPackage`, signed by its account; from a member, in a phase-1 space about to switch
+  or an MLS space it isn't in yet), so whoever commits next can add it. The ratchet tree travels apart from
+  the key log: the epoch's committer stores it on the server (`PUT /v1/spaces/{space}/mls/tree/{epoch}`; the server
+  checks only that the poster started that MLS epoch, and keeps the newest 16), and a joiner fetches the tree of its
+  welcome's epoch (`GET`); a device whose tree is gone joins by an external commit from the newest group info.
+  *Compatibility:* additive (a key event kind, two HTTP routes, a server table); without the `mls` feature nothing
+  changes.
 
 ### 7.4 Recovery
 
@@ -1632,17 +1686,30 @@ code.
 **Link from a trusted device** is relayed live rather than stored. Both devices sign in as the account; the server
 relays and checks each step, and never sees a key (`/v1/links`, bearer token).
 
-1. The new device N makes a fresh X25519 box key and a 32-byte nonce, and opens a request: a random 16-byte id, its
-   public key and a commitment `H("teisync/v1/link-commit" ‖ id ‖ pub_N ‖ nonce_N)`. It shows the payload
-   `teisync-link:1:<id>:<pub_N>` as a QR code.
+1. The new device N makes a fresh X25519 box key with its ML-KEM-768 key (from the same seed, as a device's DBK)
+   and a 32-byte nonce, and opens a request: a random 16-byte id, both public keys and a commitment
+   `H("teisync/v2/link-commit" ‖ id ‖ pub_N ‖ H(pq_N) ‖ nonce_N)`. It shows the payload
+   `teisync-link:2:<id>:<pub_N>:<H(pq_N)>` as a QR code.
 2. A trusted device T (one holding the ARK) lists open requests or scans the QR code, and posts a nonce of its own.
+   A scanned payload must name the keys the server lists.
 3. N reveals its nonce. The server checks it against the commitment, and so does T; a wrong one ends the request.
-4. Both show six digits from `H("teisync/v1/link-code" ‖ H(id ‖ pub_N ‖ nonce_N ‖ nonce_T))`, and the user confirms on
-   T that they match.
-5. T posts an answer: the ARK HPKE-sealed to `pub_N`, with the transcript hash as context, and signed by the AIK. The
-   server takes it only when the signature is the account's pinned identity's, for that request's transcript.
+4. Both show six digits from `H("teisync/v1/link-code" ‖ H("teisync/v2/link" ‖ id ‖ pub_N ‖ H(pq_N) ‖ nonce_N ‖
+   nonce_T))`, and the user confirms on T that they match.
+5. T posts an answer (format 2): the ARK in a hybrid wrap (§7.3) to `pub_N` and `pq_N`, purpose `device-link`, with
+   the transcript hash as context, signed by the AIK under `device-link-v2`. The server takes it only when the
+   signature is the account's pinned identity's, for that request's transcript, and the wrap is hybrid.
 6. N opens it and derives the account keys. It checks that the AIK they derive signed the answer, and ends the
-   request.
+   request. N refuses a classic answer.
+
+*Format 1.* A device made before #129 sends no ML-KEM key. Its request runs as before: the commitment
+`H("teisync/v1/link-commit" ‖ id ‖ pub_N ‖ nonce_N)`, the payload `teisync-link:1:<id>:<pub_N>`, the code from
+`H("teisync/v1/link" ‖ id ‖ pub_N ‖ nonce_N ‖ nonce_T)`, and an answer HPKE-sealed to `pub_N` and signed under
+`device-link` (format 1, no prefix). A format-2 answer starts with the 8-byte prefix of §7.3. The server stores the
+ML-KEM key with the request (`pq`, 1184 bytes; `null` in a listing without one) and takes answers up to 2 KiB (a
+hybrid one is about 1.4 KB). A server that drops `pq` from the listing changes the transcript, so the codes don't
+match, and N would refuse the classic answer anyway. A trusted device made before #129 can't link a new one: it
+doesn't know the format-2 commitment, so it reports a mismatch; update it first. Servers upgrade before devices
+send `pq` (an older server refuses the field).
 
 Box keys made after a revocation (§7.3) reach N from another device of the account, once N announces itself.
 
@@ -1663,6 +1730,8 @@ The C ABI, Swift and Kotlin have the same methods.
 - **Denial of service.** A token holder can post a nonce first (write-once) and stall a request, or deny it.
 - **Who sees what.** The server sees public keys, nonces and the sealed answer, never a key. N's secrets stay in
   memory and are gone when the request ends.
+- **A recording.** Someone who records the exchange and later breaks X25519 still needs the ML-KEM-768 secret to
+  open the answer (format 2); a format-1 answer, from a device without an ML-KEM key, gives the ARK to them.
 
 **Trusted contacts** split the ARK among 2 to 8 other accounts, any `t` of whom (2 ≤ `t` ≤ `n`) give it back; fewer
 learn nothing about it. Shamir sharing over GF(2⁸) (the AES field) splits the 32 ARK bytes. Each contact's share is a
@@ -1677,16 +1746,20 @@ Getting the ARK back runs the link exchange once per contact, between the owner'
 client C (`/v1/recovery/asks`, each with its own bearer token):
 
 1. N fetches the set and, while on a call with a contact, opens an ask to that contact's AIK: a random id, a fresh
-   box key and the commitment, as in a link.
+   box key with its ML-KEM key, and the commitment, as in a link.
 2. C lists asks to it, posts its nonce, and gets the ask with the owner's set. Only the contact asked may challenge
    and answer, and only the owner may reveal.
 3. N reveals its nonce. The server and C check it against the commitment.
 4. Both show the six-digit code. The owner reads it out on the call, and the contact approves only when it matches
    the code on their own screen.
 5. C opens its share from the set (with the root box key, or a later box key its ring holds). It posts a
-   `ShareAnswer`: the share HPKE-sealed to `pub_N` with purpose `recovery-share-answer` and context
-   `transcript ‖ owner AIK`, signed by C's AIK over the transcript. The server takes it only when that signature is
-   the contact's pinned identity's.
+   `ShareAnswer`: the share in a hybrid wrap to `pub_N` and `pq_N` with purpose `recovery-share-answer` and context
+   `transcript ‖ owner AIK`, signed by C's AIK over the transcript under `recovery-share-answer-v2` (format 2). The
+   server takes it only when that signature is the contact's pinned identity's and the wrap is hybrid. An ask from
+   a device without an ML-KEM key gets a format-1 answer (HPKE, signed under `recovery-share-answer`), as a link
+   does; N refuses a classic answer. As with a trusted device, a contact whose client predates #129 can't answer
+   a new device's ask (it reports a commitment mismatch): the owner asks the contact to update first, or asks
+   another contact.
 6. N opens each answer, checks it came from the contact it asked, and with `t` shares rebuilds the ARK. It keeps the
    ARK only if the AIK it derives is the set's owner.
 
@@ -1791,6 +1864,68 @@ server. Formats: `teisync_crypto::field`. Key backends: `server/fieldkeys`.
 - A key that is missing without a mark is an error, never taken for destroyed: the server was started with the wrong
   directory, or with an old copy of it. A file marks the directory itself, so nothing is made or destroyed in the empty
   mount point of a volume that went away.
+
+### 7.8 Signed records
+
+A record can carry its author's signature for as long as it lives: through snapshots and compaction, a move to
+another space, an export and a local copy. A workshop's service entry still shows who wrote it after the bike is sold
+(#168, Teiride G12). Formats: `teisync_crypto::signed`. On devices: `teisync_client::signed`, `Client::verify_record`.
+
+- **Schema.** A table collection sets `signed = true` and declares one live `bytes` field with `signature = true`
+  (merge `immutable`, the default for it; not `local`, `franking`, `exposed`, `server_encrypt`, in a `merge_group`, or
+  with its own visibility). A signature field is only in a signed collection. Evolution: turning `signed` on or off
+  needs care (`collection_signed_changed`); a field never becomes or stops being the signature in place
+  (`field_signature_changed`, breaking).
+- **Signing.** When a device creates a record of a signed collection, the store signs in the same write and puts the
+  bundle in the signature field, part of the create. No new op, field state or wire variant: it is a `bytes` value.
+  Apps never write that field, in a create or after (`invalid`), and a device without keys (no `Config::account`)
+  can't create there (`invalid`). Copies the store makes (a move's create, an import, a copy to a local space) carry
+  the bundle as it is and sign nothing.
+- **What is signed** (the canonical record): the collection id, the record id, the create's time (its HLC's
+  milliseconds) and, for each field the create wrote that a signature covers, the value the record shows right after
+  the create (a set's elements once, in their canonical order; a counter's total). Each value is its canonical
+  encoding, protobuf `ValueMsg` (maps sorted by key). A signature covers every synced field of the record other than
+  itself, except `local` fields, fields with their own visibility or a restricted `read` group, `server_encrypt` fields
+  and sensitive or secret ones (`c3`, `c4`, §5.1): `Field::signable`. The bundle carries the signed values in clear to
+  every reader of the record and to events for the app's backend, so those would show a reader a value hidden from it,
+  or put a sealed or sensitive value where it may not go. The space is not signed, so a moved record keeps its
+  signature.
+
+  ```
+  body   = postcard { collection u32, record (16), signed_ms u64, fields [(tag u32, ValueMsg bytes)] sorted by tag }
+  sig    = Ed25519(device signing key, "teisync/v1/sig/signed-record" ‖ 0 ‖ body)
+  bundle = "tsr" 0x01 ‖ postcard { body bytes, device certificate bytes (§7.3), sig }
+  ```
+
+  Test vector (`crates/crypto/src/signed.rs`): account root `01 × 32`, device seeds `02 × 32` (signing) and
+  `03 × 32` (box), device `04 × 16` certified at `1700000000000`, record `05 × 16` of collection 7 signed at
+  `1700000000123` with tag 1 = `10 07` and tag 2 = `2a 02 68 69` give
+  `body = 0705050505050505050505050505050505fbd095ffbc31020102100702042a026869` and
+  `sig = 60ca1cba5e657eb41238d3be4c9671010f3b9b25010a3d1b26cea1c1763ce1d36c5c976b830db105e803dc1bea484d2387878c3541f7cff0e4911c13439d480e`.
+- **Later edits** don't sign again. A signature vouches for what its author created. Re-signing would replace the
+  workshop's signature with the owner's, and the server can't refuse edits in private spaces. The check compares the
+  signed values with the record as it is.
+- **Checking** (any device, no key, no network). The certificate in the bundle must verify under the account identity
+  it names, the signature under the certified device key, and the bundle must name this record and collection. Then:
+  `intact` when every signed field still holds its signed value, `edited` (with the changed fields) when one changed,
+  `invalid` when any step fails, and `unsigned` when the collection isn't signed or the record has no bundle (created
+  before the collection was signed, by an app on an older schema, or by the app's backend). Turning signing off
+  retires the signature field (a live one needs `signed = true`). Only `intact` verifies.
+  The result names the device and the account identity that certified it, the time and the signed values. Whether that
+  identity is the workshop is the app's check, against an account card it trusts. A tenant attestation key for verified
+  businesses is #168 part 2.
+- **Only the create writes it.** The signature field must hold the stamp of the record's create; otherwise the check
+  says `invalid`. A writer of the space can't forge another's signature, but a modified client can write the field
+  with an earlier stamp (it merges `immutable`) to take a signature away or put one back: readers then see `invalid`,
+  never `unsigned` or `intact`. One that creates the record again, with an earlier stamp and a bundle of its own over the
+  same values, does read `intact`, but under its own identity: apps trust a signature by whose it is.
+- **Limits.** The server checks nothing: it can't read private spaces, and in readable ones a bundle is a `bytes`
+  value. A bundle is about 1.5 KB plus the signed values, since a certificate carries its ML-KEM key. Revoking the device
+  or moving the account to a new root key later doesn't touch past signatures: a signature says what the device signed
+  at its time. A record two devices create with one derived id keeps the earliest create's bundle (`immutable`), and
+  the other create's values show as `edited` where they won.
+
+---
 
 ## 8. Server
 
@@ -2100,6 +2235,13 @@ destroyed first generation, so a server about to make one loses. Rows are never 
 account either: they are the record that a key is gone. A restored backup may say a destroyed key is in use; the key
 service then says it isn't. `field_keys_shredded` lists the destroyed ones, to destroy again when the key service is
 the one that was restored.
+
+Change bodies and records are stored as postcard of the engine types, so an op or field state that a newer server
+build stored as what it is doesn't decode on an older build: that node reports the row as corrupt. §4.3's "a
+change already in the log with one … is sent on as it is" therefore holds between devices and one server build,
+not across a deployment's nodes: every node of a deployment runs a build that knows an op before devices write it
+([operations](operations.md#upgrades-and-migrations)). A build reads what an earlier build stored as unknown
+(`Op::Unknown`, `FieldState::Unknown`) as the op or state it now knows, as it loads changes and records.
 
 Change capture from an app's existing database (Postgres logical replication, MySQL binlog) comes later, as optional
 `source-*` connectors that turn row events into server mutations.
@@ -2460,6 +2602,9 @@ export class TeisyncEvents {
   | `_ts_history` | per-record diffs of each change, for `history_days` collections |
   | `_ts_series` | series chunks: `(space, collection, parent, chunk number, chunk id)`, first and last key, packed points |
   | `_ts_series_deleted` | series deleted here or by an applied change: a chunk that arrives late stays out |
+  | `_ts_unknown` | ops the confirmed state couldn't take (§4.3): an op of a newer kind, or a write a field state of a newer kind held off, with its change, seq and stamp, how many equal ops come before it in the change (the same in every copy of it the device meets), and its record when this build can tell it, in the order they came. When the store opens with a build that reads something else (`_ts_meta`: the `OpMsg` and `FieldStateMsg` members, a digest of the `.proto` files and the protocol crate's version), those it can now apply apply at their seq, as when they came (history, an evicted record's bookkeeping, `first_wins` losses in `_ts_lost_claim`), and the visible state is rebuilt, so it ends as a device that knew them from the start; the rest stay, and so does a row the build can't read (after a downgrade). A space is replayed whole or not at all: one whose visible state can't be rebuilt, or that hits an error other than a row that doesn't read, is read again at the next open. A read-again op that writes a record no longer here (let go of by rules or a bucket) is dropped unless it makes the record; the history entry of its change gains the fields it wrote that no later change wrote. The first open by a build with these tables notes the records an earlier build kept with unknown states. A page of records from a readable or server space that names the seq it is as of (a snapshot page, a rule bucket's page, a fetch of records let go of for their age) drops those of the records it replaced, up to that seq (the server folded them in); a window names none, so it drops nothing |
+  | `_ts_unknown_state` | records whose confirmed state holds a field state of a newer kind: read again, on that same open, before the ops |
+  | `_ts_unknown_snap` | records such a page replaced while ops of a newer kind (whose record shows only once read) up to its seq waited: such an op isn't applied to them again |
 
 - **Reads:**
   - A typed query plan from the schema: filters, order, limit, joins on `ref`.
@@ -2601,18 +2746,31 @@ export class TeisyncEvents {
   change the server already had comes back with the stream. `wipe()` erases the device's data and keys: every
   table is scrubbed with `secure_delete`, the WAL is truncated, the database files are removed, keys in memory
   are zeroed, and staged and cached files are deleted. The host then removes the account root key from its key
-  store. "Keep a copy" is `copy_to_local` into a local space.
+  store. "Keep a copy" is `copy_to_local` into a local space, then `wipe_keeping_local()`: it erases the same way
+  (synced spaces' records, `sync = false` collections in them too, the outbox, "Couldn't sync", cursors, grants,
+  sealed keys, the device id, other staged and cached files) but keeps the local spaces (records, kv entries,
+  series, history, pins) and the files their records refer to. The database file stays, vacuumed and with its WAL
+  truncated so it holds none of the erased content, under a new device id; search indexes are built again at the
+  next open. Either way the client is spent (it runs on an empty in-memory database): the app drops it and opens a
+  new one, on the same path to find the local spaces; after an error too, opening the path again and wiping again
+  (`retry`: another connection was still reading the database). Apps on the bindings call C ABI `METHOD_WIPE`
+  (450, `keep_local`): it spends the engine as it starts, whatever its outcome, so later calls and streams (a second
+  wipe too) fail with `INVALID`; Swift and Kotlin `wipe(keepLocal:)` close the client. The rest of sign-out and the
+  local spaces are C ABI methods 500 to 507 too (additive): `UNSYNCED` (500), `FLUSH` (501, `timeout_ms`, replies
+  `UnsyncedReply`), `DISCARD_PENDING` (502), `CREATE_LOCAL_SPACE` (503), `LOCAL_SPACES` (504), `DELETE_LOCAL_SPACE`
+  (505), `COPY_TO_LOCAL` (506, a `pending`, `changes` or `space` filter) and `IMPORT_LOCAL` (507); `PENDING` (44)
+  is the bindings' `pending_summary()`. Swift and Kotlin wrap each (`unsynced`, `flush`, `discardPending`,
+  `createLocalSpace`, `localSpaces`, `deleteLocalSpace`, `copyToLocal`, `importLocal`).
 - **A removed device stops for good** (`DeviceRevoked`, #182). When another of the account's devices or the app's
   backend removes a device (§7.3), the server ends its session with an `unauthorized` `Error` marked
   `device_revoked` (sync.proto field 6): at once on an open connection, else at its next handshake, which the
   server refuses whatever token it holds. A device that knows the mark stops syncing for good (its key and file
   tasks too; `start` does nothing) and turns its status to `Revoked` (`SYNC_STATUS_REVOKED`). It keeps its data: the
   device never erases itself on the server's word. The app tells the person and erases when it chooses (`wipe()`,
-  or closing the client and deleting its database files), then removes the account root key and the sign-in from
-  its key store (a client opened again with them would register as a new device). Opened again before that, the
-  device is refused again and reports `Revoked` again, still with its data. A device that predates the mark reads a
-  plain `unauthorized`, as before. Only a session-wide `unauthorized` carries it: an error about one request never
-  stops a device for good.
+  C ABI `METHOD_WIPE`), then removes the account root key and the sign-in from its key store (a client opened
+  again with them would register as a new device). Opened again before that, the device is refused again and
+  reports `Revoked` again, still with its data. A device that predates the mark reads a plain `unauthorized`, as
+  before. Only a session-wide `unauthorized` carries it: an error about one request never stops a device for good.
   `SpaceRevoked` needs nothing new: a space the account lost access to leaves the handshake's or an open
   connection's list of spaces, and the device drops it (above). Clients skip a frame kind newer than they are
   (its body decodes as none) instead of dropping the connection, so later server frames are additive.
@@ -2968,6 +3126,17 @@ lines each.
   change that touches what it reads (or after the stream lagged), with the changes that arrive during a read
   coalesced into one more read; and emits only results that differ from the last. A slow reader gets the newest
   result, not every one in between. Swift returns an `AsyncThrowingStream`, Kotlin a `Flow`.
+- **For app screens:**
+  - `sync_info()` (`SYNC_INFO`): the status, how many local changes and file uploads wait to reach the server, how
+    many changes it refused, and why sync last stopped working (an unreachable server, a refused token, a rate
+    limit) until it is live again. The changes stream sets `outbox` when what waits moves (a write, the server
+    taking or refusing a change, a discard, an upload queued or finished), alone when no data changed;
+    `observeSyncInfo` re-reads on that and on every status.
+  - `conflicts(space, collection, id)` and `conflicted(space, collection)` (`CONFLICTS`, `CONFLICTED`): the open
+    values of `review` fields, for a "pick one" UI; a resolve op settles them. `observeConflicts` keeps a record's
+    current.
+  - Generated records (`teisync-codegen`) have `observe(client, space, id)` and `observeList(client, space)`, the
+    live reads above mapped to the typed model.
 - **Versioning:** one version for every package, released together with trusted publishing and attestations.
 
 ### 11.4 Server and backend SDKs
@@ -2982,6 +3151,11 @@ lines each.
 
 - **Conformance:** YAML scenarios run against a local server through every SDK. This is the parity gate, as in
   teistro-sdk. README examples run as tests.
+  - Built in `crates/conformance`: the scenarios (`scenarios/*.yaml`: a schema, spaces and members, devices signed
+    in as users, and steps that go online and offline, write, undo, and expect what devices read once they
+    converge, Trash, history and lost claims included), a runner, and a local server on SQLite. An SDK takes part
+    through a `Driver` that opens devices; the Rust SDK and the C ABI (`crates/capi/tests/conformance.rs`) run
+    every scenario in CI. Swift and Kotlin drivers are to come (#205).
 - **S0 (with B3):**
   - Write the `client.v1` protos and ABI rules.
   - Build one slice both ways (local RPC and UniFFI 0.33) for Swift and Kotlin, and measure it against the §1

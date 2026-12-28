@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, Points, RecordId, SeriesKey, SpaceId, Stamp, Value};
-use teisync_merge::{FieldState, MergeKind, MutationCall, Op, SeriesChunk};
-use teisync_schema::{Collection, CollectionKind, Schema};
+use teisync_merge::{FieldState, MergeKind, MutationCall, Op, Record, SeriesChunk};
+use teisync_schema::{Collection, CollectionKind, Field, Schema, merge_name};
 
 use crate::store::{CountedIn, apply_visible, load_visible};
 use crate::{ChangeTags, StoreError};
@@ -27,6 +27,8 @@ pub struct Writer<'a> {
     before: crate::history::Before,
     /// Records this transaction wrote merge group fields of, and whether the device held them before it.
     held: BTreeMap<(CollectionId, RecordId), bool>,
+    /// Signs creates in `signed` collections (design §7.8).
+    signer: Option<&'a dyn crate::RecordSigner>,
 }
 
 impl std::fmt::Debug for Writer<'_> {
@@ -43,6 +45,7 @@ impl<'a> Writer<'a> {
         stamp: Stamp,
         change: ChangeId,
         now_ms: u64,
+        signer: Option<&'a dyn crate::RecordSigner>,
     ) -> Self {
         Self {
             conn,
@@ -57,6 +60,7 @@ impl<'a> Writer<'a> {
             now_ms,
             before: crate::history::Before::default(),
             held: BTreeMap::new(),
+            signer,
         }
     }
 
@@ -147,6 +151,20 @@ impl<'a> Writer<'a> {
         Ok(c)
     }
 
+    /// A field's tag for an op only some merge kinds take (`add` a counter, `set_add` a set…): any other field is
+    /// refused here, as every device's merge would drop the op.
+    fn tag_of(c: &Collection, field: &str, op: &str, kinds: &[MergeKind]) -> Result<FieldTag, StoreError> {
+        let tag = Self::tag(c, field)?;
+        match c.merge_kind(tag) {
+            Some(k) if kinds.contains(&k) => Ok(tag),
+            k => Err(StoreError::Invalid(format!(
+                "`{op}` doesn't apply to field `{}.{field}`, which merges as {}",
+                c.name,
+                k.map_or("nothing", merge_name)
+            ))),
+        }
+    }
+
     fn tag(c: &Collection, field: &str) -> Result<FieldTag, StoreError> {
         let f = c
             .field_named(field)
@@ -231,9 +249,58 @@ impl<'a> Writer<'a> {
         fields: impl IntoIterator<Item = (&'f str, Value)>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
+        let mut fields =
+            fields.into_iter().map(|(n, v)| Ok((Self::written(c, n)?, v))).collect::<Result<Vec<_>, StoreError>>()?;
+        if let Some(sig) = c.signature_field() {
+            let bundle = self.sign(c, id, &fields)?;
+            fields.push((sig.tag, Value::Bytes(bundle)));
+        }
+        self.push(Op::Create { coll: cid, rec: id, fields })
+    }
+
+    /// Creates a record copied from elsewhere (an import of an export): its signature, when it has one, comes along
+    /// as it is, and nothing is signed (design §7.8).
+    pub(crate) fn create_copy<'f>(
+        &mut self,
+        coll: &str,
+        id: RecordId,
+        fields: impl IntoIterator<Item = (&'f str, Value)>,
+    ) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
         let fields =
             fields.into_iter().map(|(n, v)| Ok((Self::tag(c, n)?, v))).collect::<Result<Vec<_>, StoreError>>()?;
         self.push(Op::Create { coll: cid, rec: id, fields })
+    }
+
+    /// A field the app writes: not a record's signature, which only the store writes (design §7.8).
+    fn written(c: &Collection, field: &str) -> Result<FieldTag, StoreError> {
+        let tag = Self::tag(c, field)?;
+        if c.field_by_tag(tag).is_some_and(|f| f.signature) {
+            return Err(StoreError::Invalid(format!(
+                "field `{}.{field}` holds the record's signature: the store writes it when this device creates the record",
+                c.name
+            )));
+        }
+        Ok(tag)
+    }
+
+    /// The signature of a record of a `signed` collection this transaction creates with `fields` (design §7.8): over
+    /// the values the record shows after the create, of the fields a signature covers.
+    fn sign(&self, c: &Collection, id: RecordId, fields: &[(FieldTag, Value)]) -> Result<Vec<u8>, StoreError> {
+        let signer = self.signer.ok_or_else(|| {
+            StoreError::Invalid(format!(
+                "collection `{}` is signed: creating its records needs this device's keys (an account)",
+                c.name
+            ))
+        })?;
+        let mut shown = Record::new(c.id, id);
+        let create = Op::Create { coll: c.id, rec: id, fields: fields.to_vec() };
+        shown.apply(&create, self.stamp, self.change, &|t| c.merge_kind(t), c.delete)?;
+        let covered: BTreeSet<FieldTag> =
+            fields.iter().map(|(t, _)| *t).filter(|t| c.field_by_tag(*t).is_some_and(Field::signable)).collect();
+        let values: Vec<(FieldTag, Value)> =
+            covered.into_iter().map(|t| (t, shown.get(t).unwrap_or(Value::Null))).collect();
+        signer.sign(c.id, id, self.stamp.hlc.ms(), &values).map_err(StoreError::Invalid)
     }
 
     /// The id of the one record for `key` in table collection `coll` of this space: [`RecordId::derived`], which
@@ -274,7 +341,7 @@ impl<'a> Writer<'a> {
     /// generation this device shows (a [`Op::Reset`] at that generation), so it loses to a reset it hadn't seen.
     pub fn set(&mut self, coll: &str, rec: RecordId, field: &str, value: impl Into<Value>) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::written(c, field)?;
         if c.field_by_tag(tag).is_some_and(|f| f.resettable) {
             let generation = self.generation(c, rec, tag, field)?;
             return self.push(Op::Reset { coll: cid, rec, tag, generation, value: value.into() });
@@ -323,14 +390,14 @@ impl<'a> Writer<'a> {
         value: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, "resolve", &[MergeKind::Review])?;
         self.push(Op::Resolve { coll: cid, rec, tag, value: value.into() })
     }
 
     /// Adds to a `counter` field.
     pub fn add(&mut self, coll: &str, rec: RecordId, field: &str, delta: i64) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, "add", &[MergeKind::Counter])?;
         self.push(Op::Add { coll: cid, rec, tag, delta })
     }
 
@@ -343,7 +410,7 @@ impl<'a> Writer<'a> {
         elem: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, "set_add", &[MergeKind::Set])?;
         self.push(Op::SetAdd { coll: cid, rec, tag, elem: elem.into() })
     }
 
@@ -356,7 +423,7 @@ impl<'a> Writer<'a> {
         elem: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, "set_remove", &[MergeKind::Set])?;
         let elem = elem.into();
         let observed = match load_visible(self.conn, self.schema, self.space, cid, rec)?
             .and_then(|r| r.fields.get(&tag).cloned())
@@ -369,6 +436,52 @@ impl<'a> Writer<'a> {
         self.push(Op::SetRemove { coll: cid, rec, tag, elem, observed })
     }
 
+    /// Adds to one key of a `map<counter>` field (design §4.2): each key is a counter.
+    pub fn map_add(&mut self, coll: &str, rec: RecordId, field: &str, key: &str, delta: i64) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
+        let tag = Self::tag_of(c, field, "map_add", &[MergeKind::MapCounter])?;
+        self.push(Op::MapAdd { coll: cid, rec, tag, key: key.into(), delta })
+    }
+
+    /// Adds an element to one key of a `map<set>` field (design §4.2): each key is a set.
+    pub fn map_set_add(
+        &mut self,
+        coll: &str,
+        rec: RecordId,
+        field: &str,
+        key: &str,
+        elem: impl Into<Value>,
+    ) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
+        let tag = Self::tag_of(c, field, "map_set_add", &[MergeKind::MapSet])?;
+        self.push(Op::MapSetAdd { coll: cid, rec, tag, key: key.into(), elem: elem.into() })
+    }
+
+    /// Removes an element from one key of a `map<set>` field (the adds this device has seen).
+    pub fn map_set_remove(
+        &mut self,
+        coll: &str,
+        rec: RecordId,
+        field: &str,
+        key: &str,
+        elem: impl Into<Value>,
+    ) -> Result<(), StoreError> {
+        let (c, cid) = self.table(coll)?;
+        let tag = Self::tag_of(c, field, "map_set_remove", &[MergeKind::MapSet])?;
+        let elem = elem.into();
+        let observed = match load_visible(self.conn, self.schema, self.space, cid, rec)?
+            .and_then(|r| r.fields.get(&tag).cloned())
+        {
+            Some(FieldState::MapSet(m)) => m
+                .get(key)
+                .and_then(|elems| elems.get(&elem.canonical()))
+                .map(|e| e.adds.iter().copied().collect())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        self.push(Op::MapSetRemove { coll: cid, rec, tag, key: key.into(), elem, observed })
+    }
+
     /// Puts a key in a `map` field.
     pub fn put(
         &mut self,
@@ -379,7 +492,7 @@ impl<'a> Writer<'a> {
         value: impl Into<Value>,
     ) -> Result<(), StoreError> {
         let (c, cid) = self.table(coll)?;
-        let tag = Self::tag(c, field)?;
+        let tag = Self::tag_of(c, field, "put", &[MergeKind::Map, MergeKind::MapMax, MergeKind::MapMin])?;
         self.push(Op::Put { coll: cid, rec, tag, key: key.into(), value: value.into() })
     }
 
@@ -393,6 +506,7 @@ impl<'a> Writer<'a> {
                 c.name
             )));
         }
+        Self::tag_of(c, field, "del_key", &[MergeKind::Map])?;
         self.push(Op::Del { coll: cid, rec, tag, key: key.into() })
     }
 

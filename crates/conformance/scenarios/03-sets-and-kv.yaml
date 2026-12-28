@@ -1,0 +1,23 @@
+name: Set adds and removes from two devices converge, and kv entries sync
+schema: |
+  version = 1
+  [collections.photo]
+  id = 1
+  fields = { tags = { tag = 1, type = "set<text>" } }
+  [collections.prefs]
+  id = 2
+  kind = "kv"
+spaces:
+  album: { members: [alice] }
+devices: { a: alice, b: alice }
+steps:
+  - online: [a, b]
+  - write: { device: a, space: album, ops: [{ create: { collection: photo, id: p1 } }, { set_add: { collection: photo, id: p1, field: tags, value: beach } }] }
+  - expect: { device: b, space: album, collection: photo, id: p1, fields: { tags: [beach] } }
+  - offline: [a, b]
+  - write: { device: a, space: album, ops: [{ set_add: { collection: photo, id: p1, field: tags, value: sunset } }] }
+  - write: { device: b, space: album, ops: [{ set_remove: { collection: photo, id: p1, field: tags, value: beach } }] }
+  - online: [a, b]
+  - expect: { devices: [a, b], space: album, collection: photo, id: p1, fields: { tags: [sunset] } }
+  - write: { device: a, space: album, ops: [{ kv_put: { collection: prefs, key: theme, value: dark } }] }
+  - expect: { device: b, space: album, collection: prefs, key: theme, value: dark }

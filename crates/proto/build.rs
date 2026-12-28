@@ -65,6 +65,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             known.extern_path(format!(".{PACKAGE}.{name}"), format!("crate::pb::{name}"));
         }
     }
+    // A digest of the protocol files: a build that changes what it reads anywhere in them (a new value kind, a new
+    // field of an op) reads stored unknowns again, not only one that adds an `OpMsg` or `FieldStateMsg` member.
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for path in PROTOS {
+        for b in std::fs::read(path)? {
+            digest = (digest ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    writeln!(tags, "/// A digest (FNV-1a) of the `.proto` files this build was made from.")?;
+    let hex = format!("{digest:016x}");
+    writeln!(
+        tags,
+        "pub(crate) const PROTO_DIGEST: u64 = 0x{}_{}_{}_{};",
+        &hex[0..4],
+        &hex[4..8],
+        &hex[8..12],
+        &hex[12..16]
+    )?;
     std::fs::write(out.join("known").join("tags.rs"), tags)?;
     known.compile_fds(fds)?;
 

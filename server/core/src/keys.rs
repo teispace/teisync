@@ -25,6 +25,14 @@
 //!   server re-pins it to a new card, drops its recovery envelopes and every device, records the change as
 //!   unsigned, and puts a `ResetNotice` in each private space the account is in. Members only show it; an admin
 //!   re-adds the new card.
+//! - **MLS spaces** (#186): a space whose log switched to MLS group keys (`SetGroupKeys`) gets its epoch keys from MLS
+//!   messages in the key log (`KeyPayload::Mls`), opaque here. The server checks what the log says: a commit comes in
+//!   the batch whose `Rotate` its signer posted, a welcome or group info is signed by its epoch's committer, a
+//!   welcome goes to an account the log names, and a new epoch of an MLS space comes with its commit (or, from an
+//!   admin, with its wraps: a phase-1 rotation). A member posts its devices' key packages, one per post,
+//!   in a phase-1 space too. The epoch's committer stores the epoch's ratchet tree for joiners on its own channel
+//!   ([`Server::post_mls_tree`], [`Server::mls_tree`]): at several MB it is far over a key event. Members' devices
+//!   check the MLS contents against the log.
 //! - **Members receive them** in key seq order: at the handshake a `KeyPoke` per space, then `PullKeys`
 //!   ([`Server::pull_keys`]), and live after each post ([`KeyPosted::deliveries`]). Each event names the seq it
 //!   follows for its receiver (`prev`), and an empty event closes every run, so a device can tell a skipped event
@@ -37,20 +45,35 @@ use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload};
 use teisync_crypto::identity::{IdentityChange, RemovalRequest, ResetNotice};
 use teisync_crypto::keys::SignPublic;
 use teisync_crypto::membership::{Action, Log};
+use teisync_crypto::mls::{MAX_MLS_BATCH_BYTES, MAX_MLS_EVENT_BYTES, MAX_MLS_TREE_BYTES, MlsKind};
+
+/// How many MLS key packages an account may post in a space per active device it has within
+/// [`KEY_PACKAGE_WINDOW_MS`] (#186): every member downloads each one.
+pub const KEY_PACKAGES_PER_DEVICE: u64 = 4;
+
+/// The window [`KEY_PACKAGES_PER_DEVICE`] counts in: 30 days.
+pub const KEY_PACKAGE_WINDOW_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 use teisync_storage::{
-    AuditEntry, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, Member, MemberState, NewIdentity, NewKeyEvent,
-    NewSpace, ParentUpdate, RecoveryPut, SpaceMode, StoreError, SyncStore,
+    AuditEntry, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, MLS_TREES_KEPT, Member, MemberState, NewIdentity,
+    NewKeyEvent, NewSpace, ParentUpdate, RecoveryPut, SpaceMode, StoreError, SyncStore,
 };
 
 use crate::{CoreError, ROLE_ADMIN, Server, Session};
 
 /// The most key events in one post.
 pub const MAX_KEY_EVENTS: usize = 1000;
-/// The largest key event, in bytes (so a relayed event fits the bus's inline limit).
+
+/// The store keeps as many epochs' MLS trees as the protocol says.
+const _: () = assert!(MLS_TREES_KEPT == teisync_crypto::mls::MLS_TREES_KEPT);
+/// The largest key event, in bytes (so a relayed event fits the bus's inline limit). MLS events may be larger
+/// (up to `teisync_crypto::mls::MAX_MLS_EVENT_BYTES`, `MAX_MLS_BATCH_BYTES` in one post): they go out as pokes, and
+/// devices pull them.
 pub const MAX_KEY_EVENT_BYTES: usize = 3072;
+/// The most bytes in one post of key events, all kinds together.
+pub const MAX_KEY_BATCH_BYTES: usize = 3 << 20;
 
 /// What a post stored, and what each member's connections must be sent.
 #[derive(Clone, PartialEq, Debug)]
@@ -729,16 +752,21 @@ impl<S: SyncStore> Server<S> {
         if payloads.is_empty() || payloads.len() > MAX_KEY_EVENTS {
             return Err(invalid(format!("send 1 to {MAX_KEY_EVENTS} key events")));
         }
-        if payloads.iter().any(|p| p.len() > MAX_KEY_EVENT_BYTES) {
-            return Err(refused(ErrorKind::TooLarge, "a key event is too large"));
+        // Sizes before anything is read: only an MLS event (told by its tag) may be over the 3 KiB others are held to.
+        let mls = |p: &Vec<u8>| KeyPayload::is_mls_bytes(p);
+        if payloads.iter().any(|p| p.len() > if mls(p) { MAX_MLS_EVENT_BYTES } else { MAX_KEY_EVENT_BYTES })
+            || payloads.iter().map(Vec::len).sum::<usize>() > MAX_KEY_BATCH_BYTES
+            || payloads.iter().filter(|p| mls(p)).map(Vec::len).sum::<usize>() > MAX_MLS_BATCH_BYTES
+        {
+            return Err(refused(ErrorKind::TooLarge, "a key event, or the post, is too large"));
         }
         let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
         if info.mode != SpaceMode::Private {
             return Err(invalid("key events belong to private spaces"));
         }
         let me = self.store.membership(tenant, space, account).await?;
-        // An invited account posts only its answer (and, accepting, its device certificate); the log checks the
-        // answer is its own.
+        // An invited account posts only its answer (and, accepting, its device certificate); the log checks the answer
+        // is its own.
         let invited = me.is_some_and(|m| m.state == MemberState::Invited);
         if !(invited || me.is_some_and(|m| m.state == MemberState::Active)) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
@@ -761,6 +789,16 @@ impl<S: SyncStore> Server<S> {
         let mut policy: Option<(u64, u32)> = None;
         // The seq of the stored policy that was read: the append checks no other came meanwhile.
         let mut policy_after = None;
+        // MLS spaces (#186): the epochs this batch starts (with whether an admin started each), and those whose
+        // commit or wraps it brings.
+        let mut started: Vec<(u32, bool)> = Vec::new();
+        let mut committed = std::collections::BTreeSet::new();
+        let mut wrapped = std::collections::BTreeSet::new();
+        // What the batch's commit brings with it: one group info, and one welcome per account (or one for everyone).
+        let mut infos = std::collections::BTreeSet::new();
+        let mut welcomes = std::collections::BTreeSet::new();
+        // The accounts whose key package the batch brings: one each.
+        let mut packages = std::collections::BTreeSet::new();
         for payload in payloads {
             let p = KeyPayload::from_bytes(&payload).map_err(|_| invalid("a key event can't be read"))?;
             let mut ev = NewKeyEvent {
@@ -772,7 +810,9 @@ impl<S: SyncStore> Server<S> {
                 payload,
                 created_ms: now,
             };
+            // An invitee that accepted earlier in the batch is a member from there on (it may join an MLS group).
             if invited
+                && log.member(&identity).is_none()
                 && !matches!(&p, KeyPayload::Device(_))
                 && !matches!(&p, KeyPayload::Member(e)
                     if matches!(e.action(), Action::Accept | Action::Decline | Action::SetBox { .. })
@@ -871,6 +911,9 @@ impl<S: SyncStore> Server<S> {
                     log.apply(e.clone()).map_err(|e| invalid(format!("membership entry: {e}")))?;
                     ev.member_index = Some(e.index());
                     ev.epoch = log.epoch();
+                    if let Action::Rotate { epoch } = e.action() {
+                        started.push((*epoch, before.member(&e.author()).is_some_and(|m| m.role == ROLE_ADMIN)));
+                    }
                     match e.action() {
                         Action::Attach { parent, .. } => {
                             batch.parent = ParentUpdate::Attach(*parent);
@@ -956,6 +999,14 @@ impl<S: SyncStore> Server<S> {
                             "only an admin or the epoch's rotator hands out keys",
                         ));
                     }
+                    // In an MLS epoch members derive the key; only an admin hands one out (history, or a phase-1
+                    // rotation of the MLS space).
+                    if log.group_keys_at(w.epoch()).is_mls()
+                        && log.member(&identity).is_none_or(|m| m.role != ROLE_ADMIN)
+                    {
+                        return Err(refused(ErrorKind::Forbidden, "only an admin hands out keys in an MLS space"));
+                    }
+                    wrapped.insert(w.epoch());
                     ev.kind = KeyEventKind::Epoch;
                     ev.recipient = Some(self.account_of(tenant, &mut accounts, w.to().0).await?);
                 }
@@ -1011,6 +1062,102 @@ impl<S: SyncStore> Server<S> {
                     policy = Some((p.version(), p.min_rules()));
                     ev.kind = KeyEventKind::Policy;
                 }
+                KeyPayload::Mls(m) => {
+                    m.verify().map_err(|_| invalid("MLS event: the signature doesn't verify"))?;
+                    // A key package only from its own account: a relayed copy could be posted again and again.
+                    if matches!(m.kind(), MlsKind::KeyPackage) && m.author() != identity {
+                        return Err(refused(ErrorKind::Forbidden, "an MLS key package comes from its own account"));
+                    }
+                    // Another account's only as relayed by an active member (design §6.5): after a restore lost it,
+                    // members post back what they verified, checked as its signer's own post.
+                    if m.author() != identity && !me.is_some_and(|m| m.state == MemberState::Active) {
+                        return Err(refused(ErrorKind::Forbidden, "an MLS event signed by another account"));
+                    }
+                    let identity = m.author();
+                    if m.space() != space || m.epoch() > log.epoch() {
+                        return Err(invalid("an MLS event for another space or a future epoch"));
+                    }
+                    // A key package of one of its author's devices, for any member to add the device: from a member
+                    // (an invitee can't be added before it accepts, so it has no use for one: that also keeps
+                    // invitees from filling every member's key log), in a phase-1 space about to switch too, and not
+                    // tied to an epoch's committer.
+                    if matches!(m.kind(), MlsKind::KeyPackage) {
+                        if log.member(&identity).is_none() {
+                            return Err(refused(
+                                ErrorKind::Forbidden,
+                                "an MLS key package from an account the log doesn't name",
+                            ));
+                        }
+                        if !packages.insert(identity.0) {
+                            return Err(invalid("one MLS key package per account in a post"));
+                        }
+                        // Each goes to every member: an account posts at most a few per device it has in a window (a
+                        // device posts one, and another when it expired, wasn't taken, or the device lost its leaf),
+                        // so a flood is refused and a device that posts again now and then never is.
+                        let devices = self.store.account_devices(tenant, account).await?;
+                        let active = devices.iter().filter(|d| d.revoked_ms.is_none()).count().max(1) as u64;
+                        let since = now.saturating_sub(KEY_PACKAGE_WINDOW_MS);
+                        let posted = self
+                            .store
+                            .key_event_count(tenant, space, KeyEventKind::MlsKeyPackage, account, since)
+                            .await?;
+                        if posted >= KEY_PACKAGES_PER_DEVICE * active {
+                            return Err(refused(
+                                ErrorKind::Quota,
+                                "this account posted as many MLS key packages as its devices may in this space",
+                            ));
+                        }
+                        ev.kind = KeyEventKind::MlsKeyPackage;
+                        batch.events.push(ev);
+                        continue;
+                    }
+                    if !log.group_keys_at(m.epoch()).is_mls() {
+                        return Err(invalid("an MLS event for a phase-1 epoch"));
+                    }
+                    // Its epoch's committer signs every other MLS event of the epoch: the commit that starts it, the
+                    // welcomes it sends, and the group info for external joins.
+                    if log.rotator(m.epoch()) != Some(identity) || log.member(&identity).is_none() {
+                        return Err(refused(
+                            ErrorKind::Forbidden,
+                            "only the member that started the epoch commits to it",
+                        ));
+                    }
+                    ev.kind = match m.kind() {
+                        MlsKind::Commit { .. } => {
+                            // In the batch whose `Rotate` started the epoch, once (a second commit would fork it).
+                            if m.epoch() != log.epoch()
+                                || !started.iter().any(|(e, _)| *e == m.epoch())
+                                || !committed.insert(m.epoch())
+                            {
+                                return Err(invalid(
+                                    "an MLS commit comes once, with the rotation that starts its epoch",
+                                ));
+                            }
+                            KeyEventKind::MlsCommit
+                        }
+                        MlsKind::Welcome { to } => {
+                            // With the commit that adds its devices, once per account and epoch.
+                            if !committed.contains(&m.epoch()) || !welcomes.insert((m.epoch(), to.map(|t| t.0))) {
+                                return Err(invalid("an MLS welcome comes with its epoch's commit, once per account"));
+                            }
+                            if let Some(to) = to {
+                                if log.member(to).is_none() && log.invitation(to).is_none() {
+                                    return Err(invalid("an MLS welcome for an account the log doesn't name"));
+                                }
+                                ev.recipient = Some(self.account_of(tenant, &mut accounts, to.0).await?);
+                            }
+                            KeyEventKind::MlsWelcome
+                        }
+                        MlsKind::GroupInfo => {
+                            // With the commit, once: the newest epoch's, which joiners read.
+                            if m.epoch() != log.epoch() || !committed.contains(&m.epoch()) || !infos.insert(m.epoch()) {
+                                return Err(invalid("an MLS group info comes once, with the newest epoch's commit"));
+                            }
+                            KeyEventKind::MlsGroupInfo
+                        }
+                        _ => return Err(invalid("an unknown MLS event")),
+                    };
+                }
                 _ => return Err(invalid("an unknown key event")),
             }
             batch.events.push(ev);
@@ -1018,6 +1165,29 @@ impl<S: SyncStore> Server<S> {
 
         if !unsealed.is_empty() {
             return Err(invalid("a space under a parent needs its new key sealed for the parent's members"));
+        }
+        if log.switching().is_some() {
+            return Err(invalid("a switch of group keys comes with its rotation"));
+        }
+        // A new epoch of an MLS space comes with its commit, or, from an admin, with its wraps (a phase-1 rotation of
+        // the MLS space).
+        for (epoch, admin) in started {
+            let keys = log.group_keys_at(epoch);
+            if !keys.is_mls() {
+                continue;
+            }
+            // The first MLS epoch needs its commit: it makes the group.
+            let first = log.group_keys_switches().iter().any(|(from, _)| *from == epoch);
+            let ok = if committed.contains(&epoch) {
+                !wrapped.contains(&epoch)
+            } else {
+                admin && !first && wrapped.contains(&epoch)
+            };
+            if !ok {
+                return Err(invalid(
+                    "a new epoch of an MLS space comes with its MLS commit, or from an admin with its wraps, not both",
+                ));
+            }
         }
         batch.policy_after = policy_after;
         let moved = match batch.parent {
@@ -1187,6 +1357,94 @@ impl<S: SyncStore> Server<S> {
         Ok(SpaceErased { space, deliveries, members: gone })
     }
 
+    /// Stores the MLS ratchet tree of `space`'s `epoch` for joining devices (#186), replacing one stored for it; the
+    /// space keeps its newest [`MLS_TREES_KEPT`] epochs' trees. Without reading MLS: the tree is 1 to
+    /// [`MAX_MLS_TREE_BYTES`] bytes, `epoch` is an MLS epoch the log has reached, and `account` is a member whose
+    /// identity started it (the committer that built the tree).
+    pub async fn post_mls_tree(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        epoch: u32,
+        tree: Vec<u8>,
+    ) -> Result<(), CoreError> {
+        if tree.is_empty() {
+            return Err(invalid("an empty MLS tree"));
+        }
+        if tree.len() > MAX_MLS_TREE_BYTES {
+            return Err(refused(ErrorKind::TooLarge, format!("an MLS tree is at most {MAX_MLS_TREE_BYTES} bytes")));
+        }
+        self.may_post_mls_tree(tenant, account, space, epoch).await?;
+        Ok(self.store.put_mls_tree(tenant, space, epoch, &tree).await?)
+    }
+
+    /// Whether `account` may store the MLS tree of `space`'s `epoch` ([`Self::post_mls_tree`]): it is an active member
+    /// that started that MLS epoch. The gateway asks before it reads the (up to 24 MiB) body.
+    pub async fn may_post_mls_tree(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        epoch: u32,
+    ) -> Result<(), CoreError> {
+        let (identity, log) = self.mls_tree_log(tenant, account, space, false).await?;
+        if epoch > log.epoch() || !log.group_keys_at(epoch).is_mls() {
+            return Err(invalid("an MLS tree for a future epoch or a phase-1 epoch"));
+        }
+        if log.rotator(epoch) != Some(identity) || log.member(&identity).is_none() {
+            return Err(refused(ErrorKind::Forbidden, "only the member that started the epoch stores its MLS tree"));
+        }
+        Ok(())
+    }
+
+    /// The MLS ratchet tree stored for `space`'s `epoch` (#186), for a member or invitee by the log; `None` when
+    /// none is stored (never posted, or older than the newest [`MLS_TREES_KEPT`] epochs).
+    pub async fn mls_tree(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        epoch: u32,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let (identity, log) = self.mls_tree_log(tenant, account, space, true).await?;
+        if log.member(&identity).is_none() && log.invitation(&identity).is_none() {
+            return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        Ok(self.store.mls_tree(tenant, space, epoch).await?)
+    }
+
+    /// For the MLS tree routes: `space` is a private space with a membership log, `account` an active member (or,
+    /// with `invitee`, an invited one) with a card. Its card's identity and the log.
+    async fn mls_tree_log(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        space: SpaceId,
+        invitee: bool,
+    ) -> Result<(SignPublic, Log), CoreError> {
+        let info = self.store.space(tenant, space).await?.ok_or(StoreError::SpaceNotFound)?;
+        if info.mode != SpaceMode::Private {
+            return Err(invalid("MLS trees belong to private spaces"));
+        }
+        let me = self.store.membership(tenant, space, account).await?;
+        let state = me.map(|m| m.state);
+        if !(state == Some(MemberState::Active) || invitee && state == Some(MemberState::Invited)) {
+            return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        let card = self
+            .store
+            .account_card(tenant, account)
+            .await?
+            .ok_or_else(|| refused(ErrorKind::Forbidden, "this account has no card yet"))?;
+        let card = AccountCard::from_bytes(&card).map_err(|_| CoreError::Refused(ErrorKind::Corrupt, "card".into()))?;
+        let log = self.log_of(tenant, space).await?;
+        if log.is_empty() {
+            return Err(invalid("the space has no membership log yet"));
+        }
+        Ok((card.identity(), log))
+    }
+
     /// The key events after `after` for this session's account, closed by an empty event; a `KeyPoke` follows
     /// when more remain.
     pub async fn pull_keys(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
@@ -1195,8 +1453,20 @@ impl<S: SyncStore> Server<S> {
         if !member.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
         }
-        let page =
+        let mut page =
             self.store.key_events_after(session.tenant, space, session.account, after, self.config.pull_rows).await?;
+        // Pages hold `pull_bytes` at most too (MLS events are up to 64 KiB each), and always at least one event.
+        let mut bytes = 0usize;
+        let budget = self.config.pull_bytes as usize;
+        let cut = page.events.iter().position(|e| {
+            bytes += e.payload.len();
+            bytes > budget
+        });
+        if let Some(cut) = cut.map(|c| c.max(1)).filter(|c| *c < page.events.len()) {
+            page.upto = page.events[cut - 1].seq;
+            page.events.truncate(cut);
+            page.has_more = true;
+        }
         let events = page.events.into_iter().map(|e| (e.seq, e.payload)).collect();
         // More after this page: the head comes first, so the device knows the page's end isn't the log's (a device
         // reading again after a restore judges the server's log only at its head).

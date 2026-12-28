@@ -242,6 +242,80 @@ final class TeisyncTests: XCTestCase {
         XCTAssertThrowsError(try TeisyncClient(schema: schema, path: path))
     }
 
+    func testSignOutKeepsALocalCopyAndDiscardsTheRest() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let account = newSpace()
+        let id = try await client.write(space: account, [.create("note", ["body": .text("draft")])]).created[0]
+        var left = try await client.unsynced()
+        XCTAssertEqual(left.changes, 1)
+        // Never started: the flush moves nothing and returns what is left once the timeout passes.
+        left = try await client.flush(timeout: 0.05)
+        XCTAssertEqual(left.changes, 1)
+        let pending = try await client.pending().map(\.changeID)
+
+        let guest = try await client.createLocalSpace(kind: "guest")
+        let spaces = try await client.localSpaces()
+        XCTAssertEqual(spaces.map(\.space), [guest])
+        XCTAssertEqual(spaces[0].kind, "guest")
+        let copied = try await client.copyToLocal(guest, .pending)
+        XCTAssertEqual(copied, 1)
+
+        try await client.discardPending(pending)
+        left = try await client.unsynced()
+        XCTAssertEqual(left.changes, 0)
+        let discarded = try await client.get(space: account, collection: "note", id: id)
+        XCTAssertNil(discarded)
+        let kept = try await client.get(space: guest, collection: "note", id: id)
+        XCTAssertEqual(kept?.fields["body"]?.textValue, "draft")
+
+        let imported = try await client.importLocal(guest, into: account)
+        XCTAssertEqual(imported.records, 1)
+        try await client.deleteLocalSpace(guest)
+        let none = try await client.localSpaces()
+        XCTAssertTrue(none.isEmpty)
+        do {
+            try await client.deleteLocalSpace(account)
+            XCTFail("a space that syncs isn't local")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+    }
+
+    func testWipeKeepingLocalSpacesThenEverything() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("store.db").path
+        let key = Data(repeating: 3, count: 32)
+        let space = newSpace()
+        let client = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        let device = client.deviceID
+        let id = try await client.write(space: space, [.create("note", ["body": .text("kept")])]).created[0]
+        let zip = dir.appendingPathComponent("space.zip").path
+        _ = try await client.exportSpace(space, to: zip)
+        let local = try await client.importSpace(from: zip).space
+
+        // Keeping the local spaces: the account's data goes, the client closes, the file stays for the next one.
+        try await client.wipe(keepLocal: true)
+        do {
+            _ = try await client.get(space: local, collection: "note", id: id)
+            XCTFail("the client is closed")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        let next = try TeisyncClient(schema: schema, path: path, storeKey: key)
+        XCTAssertNotEqual(next.deviceID, device)
+        let kept = try await next.get(space: local, collection: "note", id: id)
+        XCTAssertEqual(kept?.fields["body"]?.textValue, "kept")
+        let gone = try await next.get(space: space, collection: "note", id: id)
+        XCTAssertNil(gone)
+
+        // A full wipe deletes the database files.
+        try await next.wipe()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    }
+
     func testStreams() async throws {
         let client = try TeisyncClient(schema: schema)
         var status = try client.status().makeAsyncIterator()
@@ -867,6 +941,42 @@ final class TeisyncTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testSignedRecordsVerify() async throws {
+        let signed = """
+        version = 1
+        [collections.service]
+        id = 1
+        signed = true
+        fields = { work = { tag = 1, type = "text" }, sig = { tag = 9, type = "bytes", signature = true } }
+        """
+        let space = newSpace()
+        let plain = try TeisyncClient(schema: signed)
+        do {
+            _ = try await plain.write(space: space, [.create("service", ["work": .text("new chain")])])
+            XCTFail("signing needs an account")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        plain.close()
+
+        let client = try TeisyncClient(schema: signed, accountRoot: Data(repeating: 9, count: 32))
+        let id = try await client.write(space: space, [.create("service", ["work": .text("new chain")])]).created[0]
+        var sig = try await client.verifyRecord(space: space, collection: "service", id: id)
+        XCTAssertEqual(sig?.status, .intact)
+        XCTAssertEqual(sig?.device, client.deviceID)
+        let card = try await client.accountCard()
+        XCTAssertEqual(sig?.identity, card.identity)
+        XCTAssertEqual(sig?.signed["work"]?.textValue, "new chain")
+
+        _ = try await client.write(space: space, [.set("service", id: id, "work", .text("new chain and tyre"))])
+        sig = try await client.verifyRecord(space: space, collection: "service", id: id)
+        XCTAssertEqual(sig?.status, .edited)
+        XCTAssertEqual(sig?.edited, ["work"])
+        let none = try await client.verifyRecord(space: space, collection: "service", id: newSpace())
+        XCTAssertNil(none)
+        client.close()
+    }
+
     func testInvitationsNeedAnAccountAndAServer() async throws {
         let space = newSpace()
         let plain = try TeisyncClient(schema: schema)
@@ -904,6 +1014,35 @@ final class TeisyncTests: XCTestCase {
         }
         client.close()
         plain.close()
+    }
+
+    func testSyncInfoAndConflicts() async throws {
+        let client = try TeisyncClient(schema: schema)
+        let space = newSpace()
+        var info = try await client.syncInfo()
+        XCTAssertEqual(info.status, .stopped)
+        XCTAssertEqual(info.pending, 0)
+        XCTAssertFalse(info.hasLastError)
+        let reply = try await client.write(space: space, [.create("note", ["body": .text("waiting")])])
+        info = try await client.syncInfo()
+        XCTAssertEqual(info.pending, 1)
+        let open = try await client.conflicts(space: space, collection: "note", id: reply.created[0])
+        XCTAssertTrue(open.isEmpty)
+        let records = try await client.conflicted(space: space, collection: "note")
+        XCTAssertTrue(records.isEmpty)
+        var conflicts = client.observeConflicts(space: space, collection: "note", id: reply.created[0])
+            .makeAsyncIterator()
+        let none = try await conflicts.next()
+        XCTAssertEqual(none?.isEmpty, true)
+
+        // Live: the count now, then again after a write puts another change in the outbox.
+        var infos = client.observeSyncInfo().makeAsyncIterator()
+        let now = try await infos.next()
+        XCTAssertEqual(now?.pending, 1)
+        _ = try await client.write(space: space, [.create("note", ["body": .text("another")])])
+        let next = try await infos.next()
+        XCTAssertEqual(next?.pending, 2)
+        client.close()
     }
 
     func testOutboxAndAttachFromAPath() async throws {

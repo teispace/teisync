@@ -1235,6 +1235,16 @@ pub enum KeyEventKind {
     /// A request to the space's admins to remove an account the app's backend removed or banned, written by the
     /// server (#188).
     Removal,
+    /// An MLS commit that starts an epoch of a space whose keys come from an MLS group (#186). Opaque to the server.
+    MlsCommit,
+    /// An MLS welcome for joining devices: to one account, or to every member. Opaque to the server.
+    MlsWelcome,
+    /// An MLS group info, signed by its epoch's committer, for devices that join by an external commit. Opaque to
+    /// the server; the newest is what a joiner reads.
+    MlsGroupInfo,
+    /// An MLS key package of one of its sender's devices, so that any member can add the device to the group.
+    /// Opaque to the server; for every member.
+    MlsKeyPackage,
 }
 
 impl KeyEventKind {
@@ -1248,6 +1258,10 @@ impl KeyEventKind {
             Self::Reset => 5,
             Self::Policy => 6,
             Self::Removal => 7,
+            Self::MlsCommit => 8,
+            Self::MlsWelcome => 9,
+            Self::MlsGroupInfo => 10,
+            Self::MlsKeyPackage => 11,
         }
     }
 
@@ -1261,6 +1275,10 @@ impl KeyEventKind {
             5 => Some(Self::Reset),
             6 => Some(Self::Policy),
             7 => Some(Self::Removal),
+            8 => Some(Self::MlsCommit),
+            9 => Some(Self::MlsWelcome),
+            10 => Some(Self::MlsGroupInfo),
+            11 => Some(Self::MlsKeyPackage),
             _ => None,
         }
     }
@@ -1402,6 +1420,9 @@ pub struct DeviceLink {
     pub id: [u8; 16],
     /// The new device's box public key.
     pub public: [u8; 32],
+    /// The new device's ML-KEM-768 public key, beside its box key (#129); `None` from a device made before, which
+    /// gets the classic seal.
+    pub pq: Option<Vec<u8>>,
     /// The new device's commitment to its nonce.
     pub commitment: [u8; 32],
     /// When it was made (Unix milliseconds).
@@ -1638,7 +1659,7 @@ pub enum ShareOpen {
 }
 
 impl DeviceLink {
-    /// A link from its stored columns, in table order (for backends).
+    /// A link from its stored columns, in [`crate::row::LINK_COLUMNS`] order (for backends).
     #[allow(clippy::too_many_arguments)] // one per column
     pub fn from_columns(
         id: &[u8],
@@ -1649,6 +1670,7 @@ impl DeviceLink {
         challenge: Option<&[u8]>,
         reveal: Option<&[u8]>,
         answer: Option<Vec<u8>>,
+        pq: Option<Vec<u8>>,
     ) -> Result<Self, crate::StoreError> {
         fn fixed<const N: usize>(b: &[u8], what: &str) -> Result<[u8; N], crate::StoreError> {
             b.try_into().map_err(|_| crate::StoreError::Corrupt(format!("bad link {what}")))
@@ -1656,6 +1678,7 @@ impl DeviceLink {
         Ok(Self {
             id: fixed(id, "id")?,
             public: fixed(public, "public key")?,
+            pq,
             commitment: fixed(commitment, "commitment")?,
             created_ms,
             expires_ms,

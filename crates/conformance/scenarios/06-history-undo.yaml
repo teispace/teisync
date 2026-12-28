@@ -1,0 +1,47 @@
+name: Every device keeps the same history of a record, and an undo on any of them syncs and never overwrites a later edit
+schema: |
+  version = 1
+  [collections.note]
+  id = 1
+  history_days = 30
+  fields = { title = { tag = 1, type = "text" }, body = { tag = 2, type = "text" } }
+spaces:
+  home: { members: [alice] }
+devices: { phone: alice, laptop: alice }
+steps:
+  - online: [phone, laptop]
+  - write: { device: phone, space: home, ops: [{ create: { collection: note, id: n1, fields: { title: draft, body: x } } }] }
+  - write: { device: phone, space: home, ops: [{ set: { collection: note, id: n1, field: title, value: final } }] }
+  - expect:
+      devices: [phone, laptop]
+      space: home
+      collection: note
+      id: n1
+      fields: { title: final, body: x }
+      history: [{ fields: [title] }, { created: true, fields: [title, body] }]
+  # The laptop undoes the phone's edit: the title goes back on both.
+  - undo: { device: laptop, space: home, collection: note, id: n1, entry: 0, undone: true, skipped: [] }
+  - expect:
+      devices: [phone, laptop]
+      space: home
+      collection: note
+      id: n1
+      fields: { title: draft, body: x }
+      history: [{ fields: [title] }, { fields: [title] }, { created: true, fields: [title, body] }]
+  # Undoing a create moves the record to Trash, but not once it changed since.
+  - write: { device: phone, space: home, ops: [{ set: { collection: note, id: n1, field: body, value: y } }] }
+  - expect: { device: laptop, space: home, collection: note, id: n1, fields: { body: y } }
+  - undo:
+      device: laptop
+      space: home
+      collection: note
+      id: n1
+      entry: 3
+      undone: false
+      skipped: [{ reason: changed_since }]
+  - expect: { devices: [phone, laptop], space: home, collection: note, id: n1, deleted: false, fields: { title: draft, body: y } }
+  # A delete undone on the other device is a restore.
+  - write: { device: phone, space: home, ops: [{ delete: { collection: note, id: n1 } }] }
+  - expect: { device: laptop, space: home, collection: note, id: n1, deleted: true }
+  - undo: { device: laptop, space: home, collection: note, id: n1, entry: 0, undone: true }
+  - expect: { devices: [phone, laptop], space: home, collection: note, id: n1, deleted: false, fields: { title: draft, body: y } }

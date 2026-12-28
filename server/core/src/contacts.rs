@@ -13,11 +13,12 @@
 
 use teisync_crypto::contacts::{ContactSet, MAX_CONTACTS, ShareAnswer};
 use teisync_crypto::delivery::AccountCard;
-use teisync_crypto::keys::{BoxPublic, SignPublic};
+use teisync_crypto::keys::SignPublic;
 use teisync_crypto::link::{commitment, transcript_of};
 use teisync_foundation::{AccountId, ErrorKind, TenantId};
 use teisync_storage::{AuditEntry, ContactAsk, DeviceLink, LinkStep, SyncStore};
 
+use crate::link::link_key;
 use crate::{CoreError, Server};
 
 /// The recovery method a contact set is kept under.
@@ -28,8 +29,8 @@ pub const ASK_TTL_MS: i64 = 10 * 60 * 1000;
 pub const MAX_OPEN_ASKS: u32 = MAX_CONTACTS as u32;
 /// The largest contact set: a hybrid wrap of a share per contact, and a signature.
 pub const MAX_CONTACT_SET_BYTES: usize = 16 * 1024;
-/// The largest answer: a sealed share and a signature.
-pub const MAX_ASK_ANSWER_BYTES: usize = 512;
+/// The largest answer: a share sealed with the hybrid KEM (about 1.4 KB), and a signature.
+pub const MAX_ASK_ANSWER_BYTES: usize = 2048;
 
 fn refused(kind: ErrorKind, why: &str) -> CoreError {
     CoreError::Refused(kind, why.to_owned())
@@ -118,7 +119,9 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Opens an ask from a new device of `owner` to the contact whose identity is `contact`: the ask's id, the
-    /// device's box public key and its commitment.
+    /// device's box public key, the ML-KEM-768 key beside it (`None` from a device made before #129, which gets a
+    /// classic answer) and its commitment.
+    #[allow(clippy::too_many_arguments)] // one per field of the ask
     pub async fn ask_open(
         &self,
         tenant: TenantId,
@@ -126,8 +129,10 @@ impl<S: SyncStore> Server<S> {
         contact: [u8; 32],
         id: [u8; 16],
         public: [u8; 32],
+        pq: Option<Vec<u8>>,
         commit: [u8; 32],
     ) -> Result<ContactAsk, CoreError> {
+        link_key(public, pq.as_deref())?;
         let set = self
             .recovery_contacts(tenant, owner)
             .await?
@@ -146,6 +151,7 @@ impl<S: SyncStore> Server<S> {
         let link = DeviceLink {
             id,
             public,
+            pq,
             commitment: commit,
             created_ms: now,
             expires_ms: now.saturating_add(ASK_TTL_MS),
@@ -230,7 +236,7 @@ impl<S: SyncStore> Server<S> {
         nonce: [u8; 32],
     ) -> Result<(), CoreError> {
         let ask = self.ask_on(tenant, owner, id, AskSide::Owner).await?;
-        if commitment(&id, &BoxPublic(ask.link.public), &nonce) != ask.link.commitment {
+        if commitment(&id, &link_key(ask.link.public, ask.link.pq.as_deref())?, &nonce) != ask.link.commitment {
             self.store.ask_delete(tenant, id).await?;
             let detail = serde_json::json!({ "ask": hex(&id) });
             self.audit_contacts(tenant, owner, "recovery.contacts.cancel", detail).await?;
@@ -248,7 +254,7 @@ impl<S: SyncStore> Server<S> {
         answer: &[u8],
     ) -> Result<(), CoreError> {
         if answer.len() > MAX_ASK_ANSWER_BYTES {
-            return Err(refused(ErrorKind::TooLarge, "an answer is at most 512 bytes"));
+            return Err(refused(ErrorKind::TooLarge, "an answer is at most 2048 bytes"));
         }
         let ask = self.ask_on(tenant, contact, id, AskSide::Contact).await?;
         let (Some(challenge), Some(reveal)) = (ask.link.challenge, ask.link.reveal) else {
@@ -264,9 +270,13 @@ impl<S: SyncStore> Server<S> {
             .identity()
             .0;
         let parsed = ShareAnswer::from_bytes(answer).map_err(|_| refused(ErrorKind::Invalid, "a malformed answer"))?;
-        let t = transcript_of(&id, &BoxPublic(ask.link.public), &reveal, &challenge);
+        let key = link_key(ask.link.public, ask.link.pq.as_deref())?;
+        let t = transcript_of(&id, &key, &reveal, &challenge);
         if parsed.contact().0 != identity || parsed.verify(&t).is_err() {
             return Err(refused(ErrorKind::Forbidden, "the answer must be signed by the contact, for this ask"));
+        }
+        if key.pq.is_some() != parsed.is_hybrid() {
+            return Err(refused(ErrorKind::Invalid, "a device that sent an ML-KEM key takes only a hybrid answer"));
         }
         self.ask_step(tenant, id, LinkStep::Answer, answer.to_vec()).await?;
         let detail = serde_json::json!({ "ask": hex(&id), "owner": ask.owner.to_string() });

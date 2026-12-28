@@ -1067,7 +1067,7 @@ fn touched(ops: &[Op]) -> Vec<Target<'_>> {
 fn record_values(schema: Option<&Schema>, records: &[RecordUpsert], key: RecordKey) -> Option<Values> {
     let coll = schema?.by_id(key.coll)?;
     let row = records.iter().find(|r| r.key == key)?;
-    let rec: Record = postcard::from_bytes(&row.body).ok()?;
+    let rec: Record = crate::materialise::stored_record(&row.body)?;
     let (emitted, withheld): (Vec<_>, Vec<_>) = coll.live_fields().into_iter().partition(|f| f.may_emit());
     let fields: Map<String, Json> =
         emitted.into_iter().map(|f| (f.name.clone(), rec.get(f.tag).map_or(Json::Null, |v| value_json(&v)))).collect();

@@ -1280,6 +1280,16 @@ public enum Method
   METHOD_EVICTED(415),
   /**
    * <pre>
+   * VerifyRecordRequest -&gt; VerifyRecordReply. Checks the signature of a record of a `signed` collection (design §7.8,
+   * #168): who signed, when, what, and whether it still verifies. Local: no keys, no network. 420 to 429 are signed
+   * records'.
+   * </pre>
+   *
+   * <code>METHOD_VERIFY_RECORD = 420;</code>
+   */
+  METHOD_VERIFY_RECORD(420),
+  /**
+   * <pre>
    * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
    * server's order, oldest first, so the app can tell the person. Local.
    * </pre>
@@ -1295,6 +1305,112 @@ public enum Method
    * <code>METHOD_DISMISS_LOST_CLAIMS = 431;</code>
    */
   METHOD_DISMISS_LOST_CLAIMS(431),
+  /**
+   * <pre>
+   * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
+   * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
+   * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE = 450;</code>
+   */
+  METHOD_WIPE(450),
+  /**
+   * <pre>
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands, for an offline badge or a settings screen: the status, what
+   * waits to go up, what the server refused, and why sync last stopped working. Local. 480 to 489 are the SDK
+   * ergonomics' (#204).
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 480;</code>
+   */
+  METHOD_SYNC_INFO(480),
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts, for a "pick one" UI. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 481;</code>
+   */
+  METHOD_CONFLICTS(481),
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 482;</code>
+   */
+  METHOD_CONFLICTED(482),
+  /**
+   * <pre>
+   * 500 to 509 are sign-out's and the local spaces' (design §8b).
+   * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet: changes in the outbox and file uploads
+   * waiting to go. Local, offline too.
+   * </pre>
+   *
+   * <code>METHOD_UNSYNCED = 500;</code>
+   */
+  METHOD_UNSYNCED(500),
+  /**
+   * <pre>
+   * FlushRequest -&gt; UnsyncedReply. Pushes what is pending and waits until the server has all of it or the timeout
+   * passes; replies what is left. Needs START (and the network) to empty.
+   * </pre>
+   *
+   * <code>METHOD_FLUSH = 501;</code>
+   */
+  METHOD_FLUSH(501),
+  /**
+   * <pre>
+   * DiscardPendingRequest -&gt; DiscardPendingReply. Drops pending changes (METHOD_PENDING's change ids) and undoes
+   * them on this device, at the person's request. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISCARD_PENDING = 502;</code>
+   */
+  METHOD_DISCARD_PENDING(502),
+  /**
+   * <pre>
+   * CreateLocalSpaceRequest -&gt; CreateLocalSpaceReply. Makes a space that lives only on this device. Local.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_LOCAL_SPACE = 503;</code>
+   */
+  METHOD_CREATE_LOCAL_SPACE(503),
+  /**
+   * <pre>
+   * LocalSpacesRequest -&gt; LocalSpacesReply. The spaces that live only on this device, oldest first. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOCAL_SPACES = 504;</code>
+   */
+  METHOD_LOCAL_SPACES(504),
+  /**
+   * <pre>
+   * DeleteLocalSpaceRequest -&gt; DeleteLocalSpaceReply. Deletes a local space and everything in it. Local.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_LOCAL_SPACE = 505;</code>
+   */
+  METHOD_DELETE_LOCAL_SPACE(505),
+  /**
+   * <pre>
+   * CopyToLocalRequest -&gt; CopyToLocalReply. Copies records and kv entries into a local space: what is pending
+   * (sign-out: "keep a copy"), some pending changes, or a whole space. Local.
+   * </pre>
+   *
+   * <code>METHOD_COPY_TO_LOCAL = 506;</code>
+   */
+  METHOD_COPY_TO_LOCAL(506),
+  /**
+   * <pre>
+   * ImportLocalRequest -&gt; ImportLocalReply. Imports a local space into a synced one (guest data at sign-in): the
+   * writes sync like any other. Local.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_LOCAL = 507;</code>
+   */
+  METHOD_IMPORT_LOCAL(507),
   UNRECOGNIZED(-1),
   ;
 
@@ -2562,6 +2678,16 @@ public enum Method
   public static final int METHOD_EVICTED_VALUE = 415;
   /**
    * <pre>
+   * VerifyRecordRequest -&gt; VerifyRecordReply. Checks the signature of a record of a `signed` collection (design §7.8,
+   * #168): who signed, when, what, and whether it still verifies. Local: no keys, no network. 420 to 429 are signed
+   * records'.
+   * </pre>
+   *
+   * <code>METHOD_VERIFY_RECORD = 420;</code>
+   */
+  public static final int METHOD_VERIFY_RECORD_VALUE = 420;
+  /**
+   * <pre>
    * LostClaimsRequest -&gt; LostClaimsReply. This device's first_wins writes that lost to an earlier one in the
    * server's order, oldest first, so the app can tell the person. Local.
    * </pre>
@@ -2577,6 +2703,112 @@ public enum Method
    * <code>METHOD_DISMISS_LOST_CLAIMS = 431;</code>
    */
   public static final int METHOD_DISMISS_LOST_CLAIMS_VALUE = 431;
+  /**
+   * <pre>
+   * WipeRequest -&gt; WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
+   * of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
+   * fail with INVALID; close it (after an error, open the path again and wipe again). Local.
+   * </pre>
+   *
+   * <code>METHOD_WIPE = 450;</code>
+   */
+  public static final int METHOD_WIPE_VALUE = 450;
+  /**
+   * <pre>
+   * SyncInfoRequest -&gt; SyncInfoReply. Where sync stands, for an offline badge or a settings screen: the status, what
+   * waits to go up, what the server refused, and why sync last stopped working. Local. 480 to 489 are the SDK
+   * ergonomics' (#204).
+   * </pre>
+   *
+   * <code>METHOD_SYNC_INFO = 480;</code>
+   */
+  public static final int METHOD_SYNC_INFO_VALUE = 480;
+  /**
+   * <pre>
+   * ConflictsRequest -&gt; ConflictsReply. A record's open review conflicts, for a "pick one" UI. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTS = 481;</code>
+   */
+  public static final int METHOD_CONFLICTS_VALUE = 481;
+  /**
+   * <pre>
+   * ConflictedRequest -&gt; ConflictedReply. The records of a collection with open review conflicts. Local.
+   * </pre>
+   *
+   * <code>METHOD_CONFLICTED = 482;</code>
+   */
+  public static final int METHOD_CONFLICTED_VALUE = 482;
+  /**
+   * <pre>
+   * 500 to 509 are sign-out's and the local spaces' (design §8b).
+   * UnsyncedRequest -&gt; UnsyncedReply. What hasn't reached the server yet: changes in the outbox and file uploads
+   * waiting to go. Local, offline too.
+   * </pre>
+   *
+   * <code>METHOD_UNSYNCED = 500;</code>
+   */
+  public static final int METHOD_UNSYNCED_VALUE = 500;
+  /**
+   * <pre>
+   * FlushRequest -&gt; UnsyncedReply. Pushes what is pending and waits until the server has all of it or the timeout
+   * passes; replies what is left. Needs START (and the network) to empty.
+   * </pre>
+   *
+   * <code>METHOD_FLUSH = 501;</code>
+   */
+  public static final int METHOD_FLUSH_VALUE = 501;
+  /**
+   * <pre>
+   * DiscardPendingRequest -&gt; DiscardPendingReply. Drops pending changes (METHOD_PENDING's change ids) and undoes
+   * them on this device, at the person's request. Local.
+   * </pre>
+   *
+   * <code>METHOD_DISCARD_PENDING = 502;</code>
+   */
+  public static final int METHOD_DISCARD_PENDING_VALUE = 502;
+  /**
+   * <pre>
+   * CreateLocalSpaceRequest -&gt; CreateLocalSpaceReply. Makes a space that lives only on this device. Local.
+   * </pre>
+   *
+   * <code>METHOD_CREATE_LOCAL_SPACE = 503;</code>
+   */
+  public static final int METHOD_CREATE_LOCAL_SPACE_VALUE = 503;
+  /**
+   * <pre>
+   * LocalSpacesRequest -&gt; LocalSpacesReply. The spaces that live only on this device, oldest first. Local.
+   * </pre>
+   *
+   * <code>METHOD_LOCAL_SPACES = 504;</code>
+   */
+  public static final int METHOD_LOCAL_SPACES_VALUE = 504;
+  /**
+   * <pre>
+   * DeleteLocalSpaceRequest -&gt; DeleteLocalSpaceReply. Deletes a local space and everything in it. Local.
+   * </pre>
+   *
+   * <code>METHOD_DELETE_LOCAL_SPACE = 505;</code>
+   */
+  public static final int METHOD_DELETE_LOCAL_SPACE_VALUE = 505;
+  /**
+   * <pre>
+   * CopyToLocalRequest -&gt; CopyToLocalReply. Copies records and kv entries into a local space: what is pending
+   * (sign-out: "keep a copy"), some pending changes, or a whole space. Local.
+   * </pre>
+   *
+   * <code>METHOD_COPY_TO_LOCAL = 506;</code>
+   */
+  public static final int METHOD_COPY_TO_LOCAL_VALUE = 506;
+  /**
+   * <pre>
+   * ImportLocalRequest -&gt; ImportLocalReply. Imports a local space into a synced one (guest data at sign-in): the
+   * writes sync like any other. Local.
+   * </pre>
+   *
+   * <code>METHOD_IMPORT_LOCAL = 507;</code>
+   */
+  public static final int METHOD_IMPORT_LOCAL_VALUE = 507;
 
 
   @java.lang.Override
@@ -2751,8 +2983,21 @@ public enum Method
       case 413: return METHOD_OFFLOAD;
       case 414: return METHOD_OPEN_RECORD;
       case 415: return METHOD_EVICTED;
+      case 420: return METHOD_VERIFY_RECORD;
       case 430: return METHOD_LOST_CLAIMS;
       case 431: return METHOD_DISMISS_LOST_CLAIMS;
+      case 450: return METHOD_WIPE;
+      case 480: return METHOD_SYNC_INFO;
+      case 481: return METHOD_CONFLICTS;
+      case 482: return METHOD_CONFLICTED;
+      case 500: return METHOD_UNSYNCED;
+      case 501: return METHOD_FLUSH;
+      case 502: return METHOD_DISCARD_PENDING;
+      case 503: return METHOD_CREATE_LOCAL_SPACE;
+      case 504: return METHOD_LOCAL_SPACES;
+      case 505: return METHOD_DELETE_LOCAL_SPACE;
+      case 506: return METHOD_COPY_TO_LOCAL;
+      case 507: return METHOD_IMPORT_LOCAL;
       default: return null;
     }
   }

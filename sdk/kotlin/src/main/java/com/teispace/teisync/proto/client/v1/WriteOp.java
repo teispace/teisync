@@ -5401,6 +5401,1771 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
     }
   }
 
+  public interface MapAddOrBuilder extends
+      // @@protoc_insertion_point(interface_extends:teisync.client.v1.WriteOp.MapAdd)
+      com.google.protobuf.MessageLiteOrBuilder {
+
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    java.lang.String getCollection();
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    com.google.protobuf.ByteString
+        getCollectionBytes();
+
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @return The id.
+     */
+    com.google.protobuf.ByteString getId();
+
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The field.
+     */
+    java.lang.String getField();
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The bytes for field.
+     */
+    com.google.protobuf.ByteString
+        getFieldBytes();
+
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The key.
+     */
+    java.lang.String getKey();
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The bytes for key.
+     */
+    com.google.protobuf.ByteString
+        getKeyBytes();
+
+    /**
+     * <pre>
+     * The amount (may be negative).
+     * </pre>
+     *
+     * <code>sint64 delta = 5;</code>
+     * @return The delta.
+     */
+    long getDelta();
+  }
+  /**
+   * <pre>
+   * Adds to one key of a map&lt;counter&gt; field.
+   * </pre>
+   *
+   * Protobuf type {@code teisync.client.v1.WriteOp.MapAdd}
+   */
+  public  static final class MapAdd extends
+      com.google.protobuf.GeneratedMessageLite<
+          MapAdd, MapAdd.Builder> implements
+      // @@protoc_insertion_point(message_implements:teisync.client.v1.WriteOp.MapAdd)
+      MapAddOrBuilder {
+    private MapAdd() {
+      collection_ = "";
+      id_ = com.google.protobuf.ByteString.EMPTY;
+      field_ = "";
+      key_ = "";
+    }
+    public static final int COLLECTION_FIELD_NUMBER = 1;
+    private java.lang.String collection_;
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    @java.lang.Override
+    public java.lang.String getCollection() {
+      return collection_;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getCollectionBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(collection_);
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The collection to set.
+     */
+    private void setCollection(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      collection_ = value;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     */
+    private void clearCollection() {
+
+      collection_ = getDefaultInstance().getCollection();
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The bytes for collection to set.
+     */
+    private void setCollectionBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      collection_ = value.toStringUtf8();
+
+    }
+
+    public static final int ID_FIELD_NUMBER = 2;
+    private com.google.protobuf.ByteString id_;
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @return The id.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getId() {
+      return id_;
+    }
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @param value The id to set.
+     */
+    private void setId(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      id_ = value;
+    }
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     */
+    private void clearId() {
+
+      id_ = getDefaultInstance().getId();
+    }
+
+    public static final int FIELD_FIELD_NUMBER = 3;
+    private java.lang.String field_;
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The field.
+     */
+    @java.lang.Override
+    public java.lang.String getField() {
+      return field_;
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The bytes for field.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getFieldBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(field_);
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @param value The field to set.
+     */
+    private void setField(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      field_ = value;
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     */
+    private void clearField() {
+
+      field_ = getDefaultInstance().getField();
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @param value The bytes for field to set.
+     */
+    private void setFieldBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      field_ = value.toStringUtf8();
+
+    }
+
+    public static final int KEY_FIELD_NUMBER = 4;
+    private java.lang.String key_;
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The key.
+     */
+    @java.lang.Override
+    public java.lang.String getKey() {
+      return key_;
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The bytes for key.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getKeyBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(key_);
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @param value The key to set.
+     */
+    private void setKey(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      key_ = value;
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     */
+    private void clearKey() {
+
+      key_ = getDefaultInstance().getKey();
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @param value The bytes for key to set.
+     */
+    private void setKeyBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      key_ = value.toStringUtf8();
+
+    }
+
+    public static final int DELTA_FIELD_NUMBER = 5;
+    private long delta_;
+    /**
+     * <pre>
+     * The amount (may be negative).
+     * </pre>
+     *
+     * <code>sint64 delta = 5;</code>
+     * @return The delta.
+     */
+    @java.lang.Override
+    public long getDelta() {
+      return delta_;
+    }
+    /**
+     * <pre>
+     * The amount (may be negative).
+     * </pre>
+     *
+     * <code>sint64 delta = 5;</code>
+     * @param value The delta to set.
+     */
+    private void setDelta(long value) {
+      
+      delta_ = value;
+    }
+    /**
+     * <pre>
+     * The amount (may be negative).
+     * </pre>
+     *
+     * <code>sint64 delta = 5;</code>
+     */
+    private void clearDelta() {
+
+      delta_ = 0L;
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        java.nio.ByteBuffer data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        java.nio.ByteBuffer data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        com.google.protobuf.ByteString data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        com.google.protobuf.ByteString data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(byte[] data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        byte[] data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseDelimitedFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseDelimitedFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        com.google.protobuf.CodedInputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd parseFrom(
+        com.google.protobuf.CodedInputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static Builder newBuilder() {
+      return (Builder) DEFAULT_INSTANCE.createBuilder();
+    }
+    public static Builder newBuilder(com.teispace.teisync.proto.client.v1.WriteOp.MapAdd prototype) {
+      return DEFAULT_INSTANCE.createBuilder(prototype);
+    }
+
+    /**
+     * <pre>
+     * Adds to one key of a map&lt;counter&gt; field.
+     * </pre>
+     *
+     * Protobuf type {@code teisync.client.v1.WriteOp.MapAdd}
+     */
+    public static final class Builder extends
+        com.google.protobuf.GeneratedMessageLite.Builder<
+          com.teispace.teisync.proto.client.v1.WriteOp.MapAdd, Builder> implements
+        // @@protoc_insertion_point(builder_implements:teisync.client.v1.WriteOp.MapAdd)
+        com.teispace.teisync.proto.client.v1.WriteOp.MapAddOrBuilder {
+      // Construct using com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.newBuilder()
+      private Builder() {
+        super(DEFAULT_INSTANCE);
+      }
+
+
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The collection.
+       */
+      @java.lang.Override
+      public java.lang.String getCollection() {
+        return instance.getCollection();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The bytes for collection.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getCollectionBytes() {
+        return instance.getCollectionBytes();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollection(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setCollection(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearCollection() {
+        copyOnWrite();
+        instance.clearCollection();
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The bytes for collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollectionBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setCollectionBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The record (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @return The id.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getId() {
+        return instance.getId();
+      }
+      /**
+       * <pre>
+       * The record (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @param value The id to set.
+       * @return This builder for chaining.
+       */
+      public Builder setId(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setId(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The record (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearId() {
+        copyOnWrite();
+        instance.clearId();
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @return The field.
+       */
+      @java.lang.Override
+      public java.lang.String getField() {
+        return instance.getField();
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @return The bytes for field.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getFieldBytes() {
+        return instance.getFieldBytes();
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @param value The field to set.
+       * @return This builder for chaining.
+       */
+      public Builder setField(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setField(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearField() {
+        copyOnWrite();
+        instance.clearField();
+        return this;
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @param value The bytes for field to set.
+       * @return This builder for chaining.
+       */
+      public Builder setFieldBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setFieldBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @return The key.
+       */
+      @java.lang.Override
+      public java.lang.String getKey() {
+        return instance.getKey();
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @return The bytes for key.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getKeyBytes() {
+        return instance.getKeyBytes();
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @param value The key to set.
+       * @return This builder for chaining.
+       */
+      public Builder setKey(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setKey(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearKey() {
+        copyOnWrite();
+        instance.clearKey();
+        return this;
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @param value The bytes for key to set.
+       * @return This builder for chaining.
+       */
+      public Builder setKeyBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setKeyBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The amount (may be negative).
+       * </pre>
+       *
+       * <code>sint64 delta = 5;</code>
+       * @return The delta.
+       */
+      @java.lang.Override
+      public long getDelta() {
+        return instance.getDelta();
+      }
+      /**
+       * <pre>
+       * The amount (may be negative).
+       * </pre>
+       *
+       * <code>sint64 delta = 5;</code>
+       * @param value The delta to set.
+       * @return This builder for chaining.
+       */
+      public Builder setDelta(long value) {
+        copyOnWrite();
+        instance.setDelta(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The amount (may be negative).
+       * </pre>
+       *
+       * <code>sint64 delta = 5;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearDelta() {
+        copyOnWrite();
+        instance.clearDelta();
+        return this;
+      }
+
+      // @@protoc_insertion_point(builder_scope:teisync.client.v1.WriteOp.MapAdd)
+    }
+    @java.lang.Override
+    @java.lang.SuppressWarnings({"ThrowNull"})
+    protected final java.lang.Object dynamicMethod(
+        com.google.protobuf.GeneratedMessageLite.MethodToInvoke method,
+        java.lang.Object arg0, java.lang.Object arg1) {
+      switch (method) {
+        case NEW_MUTABLE_INSTANCE: {
+          return new com.teispace.teisync.proto.client.v1.WriteOp.MapAdd();
+        }
+        case NEW_BUILDER: {
+          return new Builder();
+        }
+        case BUILD_MESSAGE_INFO: {
+            java.lang.Object[] objects = new java.lang.Object[] {
+              "collection_",
+              "id_",
+              "field_",
+              "key_",
+              "delta_",
+            };
+            java.lang.String info =
+                "\u0000\u0005\u0000\u0000\u0001\u0005\u0005\u0000\u0000\u0000\u0001\u0208\u0002\n" +
+                "\u0003\u0208\u0004\u0208\u0005\u0010";
+            return newMessageInfo(DEFAULT_INSTANCE, info, objects);
+        }
+        case GET_DEFAULT_INSTANCE: {
+          return DEFAULT_INSTANCE;
+        }
+        case GET_PARSER: {
+          com.google.protobuf.Parser<com.teispace.teisync.proto.client.v1.WriteOp.MapAdd> parser = PARSER;
+          if (parser == null) {
+            synchronized (com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.class) {
+              parser = PARSER;
+              if (parser == null) {
+                parser =
+                    new DefaultInstanceBasedParser<com.teispace.teisync.proto.client.v1.WriteOp.MapAdd>(
+                        DEFAULT_INSTANCE);
+                PARSER = parser;
+              }
+            }
+          }
+          return parser;
+        }
+        case GET_MEMOIZED_IS_INITIALIZED: {
+          return (byte) 1;
+        }
+        // SET_MEMOIZED_IS_INITIALIZED is never called for this message.
+        // So it can do anything. Combine with default case for smaller codegen.
+        case SET_MEMOIZED_IS_INITIALIZED:
+      }
+      // Should never happen. Generates tight code to throw an exception.
+      throw null;
+    }
+
+
+    // @@protoc_insertion_point(class_scope:teisync.client.v1.WriteOp.MapAdd)
+    private static final com.teispace.teisync.proto.client.v1.WriteOp.MapAdd DEFAULT_INSTANCE;
+    static {
+      MapAdd defaultInstance = new MapAdd();
+      // New instances are implicitly immutable so no need to make
+      // immutable.
+      DEFAULT_INSTANCE = defaultInstance;
+      com.google.protobuf.GeneratedMessageLite.registerDefaultInstance(
+        MapAdd.class, defaultInstance);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapAdd getDefaultInstance() {
+      return DEFAULT_INSTANCE;
+    }
+
+    private static volatile com.google.protobuf.Parser<MapAdd> PARSER;
+
+    public static com.google.protobuf.Parser<MapAdd> parser() {
+      return DEFAULT_INSTANCE.getParserForType();
+    }
+  }
+
+  public interface MapSetElemOrBuilder extends
+      // @@protoc_insertion_point(interface_extends:teisync.client.v1.WriteOp.MapSetElem)
+      com.google.protobuf.MessageLiteOrBuilder {
+
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    java.lang.String getCollection();
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    com.google.protobuf.ByteString
+        getCollectionBytes();
+
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @return The id.
+     */
+    com.google.protobuf.ByteString getId();
+
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The field.
+     */
+    java.lang.String getField();
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The bytes for field.
+     */
+    com.google.protobuf.ByteString
+        getFieldBytes();
+
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The key.
+     */
+    java.lang.String getKey();
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The bytes for key.
+     */
+    com.google.protobuf.ByteString
+        getKeyBytes();
+
+    /**
+     * <pre>
+     * The element.
+     * </pre>
+     *
+     * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+     * @return Whether the elem field is set.
+     */
+    boolean hasElem();
+    /**
+     * <pre>
+     * The element.
+     * </pre>
+     *
+     * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+     * @return The elem.
+     */
+    com.teispace.teisync.proto.sync.v1.ValueMsg getElem();
+  }
+  /**
+   * <pre>
+   * An element of one key of a map&lt;set&gt; field.
+   * </pre>
+   *
+   * Protobuf type {@code teisync.client.v1.WriteOp.MapSetElem}
+   */
+  public  static final class MapSetElem extends
+      com.google.protobuf.GeneratedMessageLite<
+          MapSetElem, MapSetElem.Builder> implements
+      // @@protoc_insertion_point(message_implements:teisync.client.v1.WriteOp.MapSetElem)
+      MapSetElemOrBuilder {
+    private MapSetElem() {
+      collection_ = "";
+      id_ = com.google.protobuf.ByteString.EMPTY;
+      field_ = "";
+      key_ = "";
+    }
+    private int bitField0_;
+    public static final int COLLECTION_FIELD_NUMBER = 1;
+    private java.lang.String collection_;
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The collection.
+     */
+    @java.lang.Override
+    public java.lang.String getCollection() {
+      return collection_;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @return The bytes for collection.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getCollectionBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(collection_);
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The collection to set.
+     */
+    private void setCollection(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      collection_ = value;
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     */
+    private void clearCollection() {
+
+      collection_ = getDefaultInstance().getCollection();
+    }
+    /**
+     * <pre>
+     * The collection.
+     * </pre>
+     *
+     * <code>string collection = 1;</code>
+     * @param value The bytes for collection to set.
+     */
+    private void setCollectionBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      collection_ = value.toStringUtf8();
+
+    }
+
+    public static final int ID_FIELD_NUMBER = 2;
+    private com.google.protobuf.ByteString id_;
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @return The id.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString getId() {
+      return id_;
+    }
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     * @param value The id to set.
+     */
+    private void setId(com.google.protobuf.ByteString value) {
+      java.util.Objects.requireNonNull(value);
+  
+      id_ = value;
+    }
+    /**
+     * <pre>
+     * The record (16 bytes).
+     * </pre>
+     *
+     * <code>bytes id = 2;</code>
+     */
+    private void clearId() {
+
+      id_ = getDefaultInstance().getId();
+    }
+
+    public static final int FIELD_FIELD_NUMBER = 3;
+    private java.lang.String field_;
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The field.
+     */
+    @java.lang.Override
+    public java.lang.String getField() {
+      return field_;
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @return The bytes for field.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getFieldBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(field_);
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @param value The field to set.
+     */
+    private void setField(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      field_ = value;
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     */
+    private void clearField() {
+
+      field_ = getDefaultInstance().getField();
+    }
+    /**
+     * <pre>
+     * The field.
+     * </pre>
+     *
+     * <code>string field = 3;</code>
+     * @param value The bytes for field to set.
+     */
+    private void setFieldBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      field_ = value.toStringUtf8();
+
+    }
+
+    public static final int KEY_FIELD_NUMBER = 4;
+    private java.lang.String key_;
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The key.
+     */
+    @java.lang.Override
+    public java.lang.String getKey() {
+      return key_;
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @return The bytes for key.
+     */
+    @java.lang.Override
+    public com.google.protobuf.ByteString
+        getKeyBytes() {
+      return com.google.protobuf.ByteString.copyFromUtf8(key_);
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @param value The key to set.
+     */
+    private void setKey(
+        java.lang.String value) {
+      java.util.Objects.requireNonNull(value);
+
+      key_ = value;
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     */
+    private void clearKey() {
+
+      key_ = getDefaultInstance().getKey();
+    }
+    /**
+     * <pre>
+     * The key.
+     * </pre>
+     *
+     * <code>string key = 4;</code>
+     * @param value The bytes for key to set.
+     */
+    private void setKeyBytes(
+        com.google.protobuf.ByteString value) {
+      checkByteStringIsUtf8(value);
+      key_ = value.toStringUtf8();
+
+    }
+
+    public static final int ELEM_FIELD_NUMBER = 5;
+    private com.teispace.teisync.proto.sync.v1.ValueMsg elem_;
+    /**
+     * <pre>
+     * The element.
+     * </pre>
+     *
+     * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+     */
+    @java.lang.Override
+    public boolean hasElem() {
+      return ((bitField0_ & 0x00000001) != 0);
+    }
+    /**
+     * <pre>
+     * The element.
+     * </pre>
+     *
+     * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.sync.v1.ValueMsg getElem() {
+      return elem_ == null ? com.teispace.teisync.proto.sync.v1.ValueMsg.getDefaultInstance() : elem_;
+    }
+    /**
+     * <pre>
+     * The element.
+     * </pre>
+     *
+     * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+     */
+    private void setElem(com.teispace.teisync.proto.sync.v1.ValueMsg value) {
+      java.util.Objects.requireNonNull(value);
+      elem_ = value;
+      bitField0_ |= 0x00000001;
+    }
+    /**
+     * <pre>
+     * The element.
+     * </pre>
+     *
+     * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+     */
+    @java.lang.SuppressWarnings("ReferenceEquality")
+    private void mergeElem(com.teispace.teisync.proto.sync.v1.ValueMsg value) {
+      java.util.Objects.requireNonNull(value);
+      if (elem_ != null &&
+          elem_ != com.teispace.teisync.proto.sync.v1.ValueMsg.getDefaultInstance()) {
+        elem_ =
+          com.teispace.teisync.proto.sync.v1.ValueMsg.newBuilder(elem_).mergeFrom(value).buildPartial();
+      } else {
+        elem_ = value;
+      }
+      bitField0_ |= 0x00000001;
+    }
+    /**
+     * <pre>
+     * The element.
+     * </pre>
+     *
+     * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+     */
+    private void clearElem() {
+      elem_ = null;
+      bitField0_ = (bitField0_ & ~0x00000001);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        java.nio.ByteBuffer data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        java.nio.ByteBuffer data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        com.google.protobuf.ByteString data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        com.google.protobuf.ByteString data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(byte[] data)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        byte[] data,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws com.google.protobuf.InvalidProtocolBufferException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, data, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseDelimitedFrom(java.io.InputStream input)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseDelimitedFrom(
+        java.io.InputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return parseDelimitedFrom(DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        com.google.protobuf.CodedInputStream input)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input);
+    }
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem parseFrom(
+        com.google.protobuf.CodedInputStream input,
+        com.google.protobuf.ExtensionRegistryLite extensionRegistry)
+        throws java.io.IOException {
+      return com.google.protobuf.GeneratedMessageLite.parseFrom(
+          DEFAULT_INSTANCE, input, extensionRegistry);
+    }
+
+    public static Builder newBuilder() {
+      return (Builder) DEFAULT_INSTANCE.createBuilder();
+    }
+    public static Builder newBuilder(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem prototype) {
+      return DEFAULT_INSTANCE.createBuilder(prototype);
+    }
+
+    /**
+     * <pre>
+     * An element of one key of a map&lt;set&gt; field.
+     * </pre>
+     *
+     * Protobuf type {@code teisync.client.v1.WriteOp.MapSetElem}
+     */
+    public static final class Builder extends
+        com.google.protobuf.GeneratedMessageLite.Builder<
+          com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem, Builder> implements
+        // @@protoc_insertion_point(builder_implements:teisync.client.v1.WriteOp.MapSetElem)
+        com.teispace.teisync.proto.client.v1.WriteOp.MapSetElemOrBuilder {
+      // Construct using com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.newBuilder()
+      private Builder() {
+        super(DEFAULT_INSTANCE);
+      }
+
+
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The collection.
+       */
+      @java.lang.Override
+      public java.lang.String getCollection() {
+        return instance.getCollection();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return The bytes for collection.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getCollectionBytes() {
+        return instance.getCollectionBytes();
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollection(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setCollection(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearCollection() {
+        copyOnWrite();
+        instance.clearCollection();
+        return this;
+      }
+      /**
+       * <pre>
+       * The collection.
+       * </pre>
+       *
+       * <code>string collection = 1;</code>
+       * @param value The bytes for collection to set.
+       * @return This builder for chaining.
+       */
+      public Builder setCollectionBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setCollectionBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The record (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @return The id.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString getId() {
+        return instance.getId();
+      }
+      /**
+       * <pre>
+       * The record (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @param value The id to set.
+       * @return This builder for chaining.
+       */
+      public Builder setId(com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setId(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The record (16 bytes).
+       * </pre>
+       *
+       * <code>bytes id = 2;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearId() {
+        copyOnWrite();
+        instance.clearId();
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @return The field.
+       */
+      @java.lang.Override
+      public java.lang.String getField() {
+        return instance.getField();
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @return The bytes for field.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getFieldBytes() {
+        return instance.getFieldBytes();
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @param value The field to set.
+       * @return This builder for chaining.
+       */
+      public Builder setField(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setField(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearField() {
+        copyOnWrite();
+        instance.clearField();
+        return this;
+      }
+      /**
+       * <pre>
+       * The field.
+       * </pre>
+       *
+       * <code>string field = 3;</code>
+       * @param value The bytes for field to set.
+       * @return This builder for chaining.
+       */
+      public Builder setFieldBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setFieldBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @return The key.
+       */
+      @java.lang.Override
+      public java.lang.String getKey() {
+        return instance.getKey();
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @return The bytes for key.
+       */
+      @java.lang.Override
+      public com.google.protobuf.ByteString
+          getKeyBytes() {
+        return instance.getKeyBytes();
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @param value The key to set.
+       * @return This builder for chaining.
+       */
+      public Builder setKey(
+          java.lang.String value) {
+        copyOnWrite();
+        instance.setKey(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @return This builder for chaining.
+       */
+      public Builder clearKey() {
+        copyOnWrite();
+        instance.clearKey();
+        return this;
+      }
+      /**
+       * <pre>
+       * The key.
+       * </pre>
+       *
+       * <code>string key = 4;</code>
+       * @param value The bytes for key to set.
+       * @return This builder for chaining.
+       */
+      public Builder setKeyBytes(
+          com.google.protobuf.ByteString value) {
+        copyOnWrite();
+        instance.setKeyBytes(value);
+        return this;
+      }
+
+      /**
+       * <pre>
+       * The element.
+       * </pre>
+       *
+       * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+       */
+      @java.lang.Override
+      public boolean hasElem() {
+        return instance.hasElem();
+      }
+      /**
+       * <pre>
+       * The element.
+       * </pre>
+       *
+       * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+       */
+      @java.lang.Override
+      public com.teispace.teisync.proto.sync.v1.ValueMsg getElem() {
+        return instance.getElem();
+      }
+      /**
+       * <pre>
+       * The element.
+       * </pre>
+       *
+       * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+       */
+      public Builder setElem(com.teispace.teisync.proto.sync.v1.ValueMsg value) {
+        copyOnWrite();
+        instance.setElem(value);
+        return this;
+        }
+      /**
+       * <pre>
+       * The element.
+       * </pre>
+       *
+       * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+       */
+      public Builder setElem(
+          com.teispace.teisync.proto.sync.v1.ValueMsg.Builder builderForValue) {
+        copyOnWrite();
+        instance.setElem(builderForValue.build());
+        return this;
+      }
+      /**
+       * <pre>
+       * The element.
+       * </pre>
+       *
+       * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+       */
+      public Builder mergeElem(com.teispace.teisync.proto.sync.v1.ValueMsg value) {
+        copyOnWrite();
+        instance.mergeElem(value);
+        return this;
+      }
+      /**
+       * <pre>
+       * The element.
+       * </pre>
+       *
+       * <code>.teisync.sync.v1.ValueMsg elem = 5;</code>
+       */
+      public Builder clearElem() {  copyOnWrite();
+        instance.clearElem();
+        return this;
+      }
+
+      // @@protoc_insertion_point(builder_scope:teisync.client.v1.WriteOp.MapSetElem)
+    }
+    @java.lang.Override
+    @java.lang.SuppressWarnings({"ThrowNull"})
+    protected final java.lang.Object dynamicMethod(
+        com.google.protobuf.GeneratedMessageLite.MethodToInvoke method,
+        java.lang.Object arg0, java.lang.Object arg1) {
+      switch (method) {
+        case NEW_MUTABLE_INSTANCE: {
+          return new com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem();
+        }
+        case NEW_BUILDER: {
+          return new Builder();
+        }
+        case BUILD_MESSAGE_INFO: {
+            java.lang.Object[] objects = new java.lang.Object[] {
+              "bitField0_",
+              "collection_",
+              "id_",
+              "field_",
+              "key_",
+              "elem_",
+            };
+            java.lang.String info =
+                "\u0000\u0005\u0000\u0001\u0001\u0005\u0005\u0000\u0000\u0000\u0001\u0208\u0002\n" +
+                "\u0003\u0208\u0004\u0208\u0005\u1009\u0000";
+            return newMessageInfo(DEFAULT_INSTANCE, info, objects);
+        }
+        case GET_DEFAULT_INSTANCE: {
+          return DEFAULT_INSTANCE;
+        }
+        case GET_PARSER: {
+          com.google.protobuf.Parser<com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem> parser = PARSER;
+          if (parser == null) {
+            synchronized (com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.class) {
+              parser = PARSER;
+              if (parser == null) {
+                parser =
+                    new DefaultInstanceBasedParser<com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem>(
+                        DEFAULT_INSTANCE);
+                PARSER = parser;
+              }
+            }
+          }
+          return parser;
+        }
+        case GET_MEMOIZED_IS_INITIALIZED: {
+          return (byte) 1;
+        }
+        // SET_MEMOIZED_IS_INITIALIZED is never called for this message.
+        // So it can do anything. Combine with default case for smaller codegen.
+        case SET_MEMOIZED_IS_INITIALIZED:
+      }
+      // Should never happen. Generates tight code to throw an exception.
+      throw null;
+    }
+
+
+    // @@protoc_insertion_point(class_scope:teisync.client.v1.WriteOp.MapSetElem)
+    private static final com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem DEFAULT_INSTANCE;
+    static {
+      MapSetElem defaultInstance = new MapSetElem();
+      // New instances are implicitly immutable so no need to make
+      // immutable.
+      DEFAULT_INSTANCE = defaultInstance;
+      com.google.protobuf.GeneratedMessageLite.registerDefaultInstance(
+        MapSetElem.class, defaultInstance);
+    }
+
+    public static com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem getDefaultInstance() {
+      return DEFAULT_INSTANCE;
+    }
+
+    private static volatile com.google.protobuf.Parser<MapSetElem> PARSER;
+
+    public static com.google.protobuf.Parser<MapSetElem> parser() {
+      return DEFAULT_INSTANCE.getParserForType();
+    }
+  }
+
   public interface RecordRefOrBuilder extends
       // @@protoc_insertion_point(interface_extends:teisync.client.v1.WriteOp.RecordRef)
       com.google.protobuf.MessageLiteOrBuilder {
@@ -7696,6 +9461,9 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
     APPEND(13),
     ENSURE(14),
     RESET(15),
+    MAP_ADD(17),
+    MAP_SET_ADD(18),
+    MAP_SET_REMOVE(19),
     OP_NOT_SET(0);
     private final int value;
     private OpCase(int value) {
@@ -7726,6 +9494,9 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
         case 13: return APPEND;
         case 14: return ENSURE;
         case 15: return RESET;
+        case 17: return MAP_ADD;
+        case 18: return MAP_SET_ADD;
+        case 19: return MAP_SET_REMOVE;
         case 0: return OP_NOT_SET;
         default: return null;
       }
@@ -8797,6 +10568,221 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
    */
   private void clearReset() {
     if (opCase_ == 15) {
+      opCase_ = 0;
+      op_ = null;
+    }
+  }
+
+  public static final int MAP_ADD_FIELD_NUMBER = 17;
+  /**
+   * <pre>
+   * (16 is taken by another op: redirect.)
+   * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+   */
+  @java.lang.Override
+  public boolean hasMapAdd() {
+    return opCase_ == 17;
+  }
+  /**
+   * <pre>
+   * (16 is taken by another op: redirect.)
+   * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.WriteOp.MapAdd getMapAdd() {
+    if (opCase_ == 17) {
+       return (com.teispace.teisync.proto.client.v1.WriteOp.MapAdd) op_;
+    }
+    return com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.getDefaultInstance();
+  }
+  /**
+   * <pre>
+   * (16 is taken by another op: redirect.)
+   * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+   */
+  private void setMapAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapAdd value) {
+    java.util.Objects.requireNonNull(value);
+    op_ = value;
+    opCase_ = 17;
+  }
+  /**
+   * <pre>
+   * (16 is taken by another op: redirect.)
+   * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+   */
+  private void mergeMapAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapAdd value) {
+    java.util.Objects.requireNonNull(value);
+    if (opCase_ == 17 &&
+        op_ != com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.getDefaultInstance()) {
+      op_ = com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.newBuilder((com.teispace.teisync.proto.client.v1.WriteOp.MapAdd) op_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      op_ = value;
+    }
+    opCase_ = 17;
+  }
+  /**
+   * <pre>
+   * (16 is taken by another op: redirect.)
+   * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+   */
+  private void clearMapAdd() {
+    if (opCase_ == 17) {
+      opCase_ = 0;
+      op_ = null;
+    }
+  }
+
+  public static final int MAP_SET_ADD_FIELD_NUMBER = 18;
+  /**
+   * <pre>
+   * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+   */
+  @java.lang.Override
+  public boolean hasMapSetAdd() {
+    return opCase_ == 18;
+  }
+  /**
+   * <pre>
+   * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem getMapSetAdd() {
+    if (opCase_ == 18) {
+       return (com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem) op_;
+    }
+    return com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.getDefaultInstance();
+  }
+  /**
+   * <pre>
+   * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+   */
+  private void setMapSetAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+    java.util.Objects.requireNonNull(value);
+    op_ = value;
+    opCase_ = 18;
+  }
+  /**
+   * <pre>
+   * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+   */
+  private void mergeMapSetAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+    java.util.Objects.requireNonNull(value);
+    if (opCase_ == 18 &&
+        op_ != com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.getDefaultInstance()) {
+      op_ = com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.newBuilder((com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem) op_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      op_ = value;
+    }
+    opCase_ = 18;
+  }
+  /**
+   * <pre>
+   * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+   */
+  private void clearMapSetAdd() {
+    if (opCase_ == 18) {
+      opCase_ = 0;
+      op_ = null;
+    }
+  }
+
+  public static final int MAP_SET_REMOVE_FIELD_NUMBER = 19;
+  /**
+   * <pre>
+   * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+   */
+  @java.lang.Override
+  public boolean hasMapSetRemove() {
+    return opCase_ == 19;
+  }
+  /**
+   * <pre>
+   * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+   */
+  @java.lang.Override
+  public com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem getMapSetRemove() {
+    if (opCase_ == 19) {
+       return (com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem) op_;
+    }
+    return com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.getDefaultInstance();
+  }
+  /**
+   * <pre>
+   * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+   */
+  private void setMapSetRemove(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+    java.util.Objects.requireNonNull(value);
+    op_ = value;
+    opCase_ = 19;
+  }
+  /**
+   * <pre>
+   * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+   */
+  private void mergeMapSetRemove(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+    java.util.Objects.requireNonNull(value);
+    if (opCase_ == 19 &&
+        op_ != com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.getDefaultInstance()) {
+      op_ = com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.newBuilder((com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem) op_)
+          .mergeFrom(value).buildPartial();
+    } else {
+      op_ = value;
+    }
+    opCase_ = 19;
+  }
+  /**
+   * <pre>
+   * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+   */
+  private void clearMapSetRemove() {
+    if (opCase_ == 19) {
       opCase_ = 0;
       op_ = null;
     }
@@ -10001,6 +11987,228 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
       return this;
     }
 
+    /**
+     * <pre>
+     * (16 is taken by another op: redirect.)
+     * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+     */
+    @java.lang.Override
+    public boolean hasMapAdd() {
+      return instance.hasMapAdd();
+    }
+    /**
+     * <pre>
+     * (16 is taken by another op: redirect.)
+     * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.WriteOp.MapAdd getMapAdd() {
+      return instance.getMapAdd();
+    }
+    /**
+     * <pre>
+     * (16 is taken by another op: redirect.)
+     * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+     */
+    public Builder setMapAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapAdd value) {
+      copyOnWrite();
+      instance.setMapAdd(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * (16 is taken by another op: redirect.)
+     * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+     */
+    public Builder setMapAdd(
+        com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.Builder builderForValue) {
+      copyOnWrite();
+      instance.setMapAdd(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * (16 is taken by another op: redirect.)
+     * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+     */
+    public Builder mergeMapAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapAdd value) {
+      copyOnWrite();
+      instance.mergeMapAdd(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * (16 is taken by another op: redirect.)
+     * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+     */
+    public Builder clearMapAdd() {
+      copyOnWrite();
+      instance.clearMapAdd();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+     */
+    @java.lang.Override
+    public boolean hasMapSetAdd() {
+      return instance.hasMapSetAdd();
+    }
+    /**
+     * <pre>
+     * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem getMapSetAdd() {
+      return instance.getMapSetAdd();
+    }
+    /**
+     * <pre>
+     * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+     */
+    public Builder setMapSetAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+      copyOnWrite();
+      instance.setMapSetAdd(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+     */
+    public Builder setMapSetAdd(
+        com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.Builder builderForValue) {
+      copyOnWrite();
+      instance.setMapSetAdd(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+     */
+    public Builder mergeMapSetAdd(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+      copyOnWrite();
+      instance.mergeMapSetAdd(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+     */
+    public Builder clearMapSetAdd() {
+      copyOnWrite();
+      instance.clearMapSetAdd();
+      return this;
+    }
+
+    /**
+     * <pre>
+     * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+     */
+    @java.lang.Override
+    public boolean hasMapSetRemove() {
+      return instance.hasMapSetRemove();
+    }
+    /**
+     * <pre>
+     * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+     */
+    @java.lang.Override
+    public com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem getMapSetRemove() {
+      return instance.getMapSetRemove();
+    }
+    /**
+     * <pre>
+     * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+     */
+    public Builder setMapSetRemove(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+      copyOnWrite();
+      instance.setMapSetRemove(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+     */
+    public Builder setMapSetRemove(
+        com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.Builder builderForValue) {
+      copyOnWrite();
+      instance.setMapSetRemove(builderForValue.build());
+      return this;
+    }
+    /**
+     * <pre>
+     * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+     */
+    public Builder mergeMapSetRemove(com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem value) {
+      copyOnWrite();
+      instance.mergeMapSetRemove(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+     * </pre>
+     *
+     * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+     */
+    public Builder clearMapSetRemove() {
+      copyOnWrite();
+      instance.clearMapSetRemove();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.WriteOp)
   }
   @java.lang.Override
@@ -10034,11 +12242,15 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue) {
             com.teispace.teisync.proto.client.v1.WriteOp.Append.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Ensure.class,
             com.teispace.teisync.proto.client.v1.WriteOp.Set.class,
+            com.teispace.teisync.proto.client.v1.WriteOp.MapAdd.class,
+            com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.class,
+            com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem.class,
           };
           java.lang.String info =
-              "\u0000\u000f\u0001\u0000\u0001\u000f\u000f\u0000\u0000\u0000\u0001<\u0000\u0002<" +
+              "\u0000\u0012\u0001\u0000\u0001\u0013\u0012\u0000\u0000\u0000\u0001<\u0000\u0002<" +
               "\u0000\u0003<\u0000\u0004<\u0000\u0005<\u0000\u0006<\u0000\u0007<\u0000\b<\u0000" +
-              "\t<\u0000\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000\u000e<\u0000\u000f<\u0000";
+              "\t<\u0000\n<\u0000\u000b<\u0000\f<\u0000\r<\u0000\u000e<\u0000\u000f<\u0000\u0011" +
+              "<\u0000\u0012<\u0000\u0013<\u0000";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

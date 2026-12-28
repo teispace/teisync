@@ -148,6 +148,29 @@ fn field_ops(f: &Field, upper: &str, attr: &str, out: &mut String) {
                 );
             }
         }
+        Writes::MapCounter => op(
+            format!("Adds [delta] (may be negative) to [key] of `{name}`."),
+            format!("add{upper}({id}, key: String, delta: Long)"),
+            format!("TeisyncOps.mapAdd(COLLECTION, id, \"{name}\", key, delta)"),
+        ),
+        Writes::MapSet => {
+            // Each key's set: the element is the set's.
+            let inner = match &elem {
+                FieldType::Set(t) => (**t).clone(),
+                t => t.clone(),
+            };
+            let (t, e) = (ty(&inner), encode(&inner, "element", 0));
+            op(
+                format!("Adds an element to [key] of `{name}`."),
+                format!("add{upper}({id}, key: String, element: {t})"),
+                format!("TeisyncOps.mapSetAdd(COLLECTION, id, \"{name}\", key, {e})"),
+            );
+            op(
+                format!("Removes an element from [key] of `{name}`."),
+                format!("remove{upper}({id}, key: String, element: {t})"),
+                format!("TeisyncOps.mapSetRemove(COLLECTION, id, \"{name}\", key, {e})"),
+            );
+        }
     }
 }
 
@@ -236,6 +259,24 @@ fn record(r: &Record, out: &mut String) {
         /** The `{coll}` records in a space, oldest first; [trash] lists deleted ones instead. */
         public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<{name}> =
             client.list(space, COLLECTION, trash).map(::fromRow)
+
+        /**
+         * A `{coll}` record, live: [get] now, then again each time a change touches the collection in the space and
+         * the record is different ([TeisyncClient.observe]).
+         */
+        public fun observe(client: TeisyncClient, space: ByteString, id: ByteString): kotlinx.coroutines.flow.Flow<{name}?> =
+            client.observe(setOf(COLLECTION), space) {{ get(client, space, id) }}
+
+        /**
+         * The `{coll}` records in a space, live: [list] now, then again each time a change touches them and the list
+         * is different ([TeisyncClient.observe]).
+         */
+        public fun observeList(
+            client: TeisyncClient,
+            space: ByteString,
+            trash: Boolean = false,
+        ): kotlinx.coroutines.flow.Flow<List<{name}>> =
+            client.observe(setOf(COLLECTION), space) {{ list(client, space, trash) }}
     }}
 }}
 "

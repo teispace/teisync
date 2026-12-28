@@ -42,7 +42,7 @@ use teisync_crypto::delivery::{AccountBox, AccountCard, KeyPayload, SignedWrap, 
 use teisync_crypto::identity::{IdentityLink, RemovalRequest, ResetNotice, chain_from_bytes, chain_to_bytes};
 use teisync_crypto::invite::{InviteClaim, InviteCode, InviteId, Offer};
 use teisync_crypto::keys::{AccountKeys, BoxKeys, BoxPublic, DeviceCert, DeviceKeys, EpochKey, Secret, SignPublic};
-use teisync_crypto::membership::{Action, Entry, Log, Member, ROLE_ADMIN};
+use teisync_crypto::membership::{Action, Entry, GroupKeys, Log, Member, ROLE_ADMIN};
 use teisync_crypto::notice::{NoticeKey, SealPurpose, notice_header, open_notice, seal_notice};
 use teisync_crypto::policy::{Policy, PolicyTerms};
 use teisync_crypto::wrap::Recipient;
@@ -51,6 +51,7 @@ use teisync_schema::Schema;
 use teisync_store::{KeyringUpdate, Store, StoreError};
 use zeroize::Zeroizing;
 
+use crate::group_keys::{GroupKeysPolicy, MLS_SUITE};
 use crate::policy::{MAX_POLICY_BATCH, SpacePolicy};
 use crate::resync::{CaughtUp, Phase, Resync};
 use crate::seal::{Keyring, Writers};
@@ -209,6 +210,11 @@ pub struct StoreKeyring {
     /// The keyring moved to another root key ([`StoreKeyring::adopt_identity`]): it takes no more key events, and
     /// the client opens again with the new key.
     retired: AtomicBool,
+    /// When a space's keys move to an MLS group, and how often an MLS space gets a post-quantum rotation (#186).
+    group_keys: RwLock<GroupKeysPolicy>,
+    /// This device's MLS groups (#186).
+    #[cfg(feature = "mls")]
+    pub(crate) mls: crate::mls::MlsState,
 }
 
 impl std::fmt::Debug for StoreKeyring {
@@ -290,7 +296,7 @@ fn spaces_from(b: &[u8]) -> Result<BTreeSet<SpaceId>, KeysError> {
     Ok(chunks.iter().map(|c| SpaceId::from_bytes(*c)).collect())
 }
 
-fn epoch_ctx(space: SpaceId, epoch: u32) -> Vec<u8> {
+pub(crate) fn epoch_ctx(space: SpaceId, epoch: u32) -> Vec<u8> {
     [space.as_bytes().as_slice(), &epoch.to_be_bytes()].concat()
 }
 
@@ -301,6 +307,7 @@ fn secret32(b: &[u8]) -> Result<Secret, KeysError> {
 impl StoreKeyring {
     /// Opens the keyring of `store` for `account` (whose root key the host keeps). Makes this device's keys on
     /// first use. Fails with [`KeysError::OtherAccount`] when the database was keyed by another account.
+    #[allow(clippy::too_many_lines)] // one read per kind of kept state
     pub fn open(store: &mut Store, account: Arc<AccountKeys>) -> Result<Self, KeysError> {
         let vault = account.vault().clone();
         let device_id = store.device_id();
@@ -389,14 +396,22 @@ impl StoreKeyring {
         }
         (st.received, st.wraps_due, st.set_aside) = (kept(RECEIVED)?, kept(WRAPS_DUE)?, kept(SET_ASIDE)?);
         st.top_up = !st.boxes.is_empty();
-        Ok(Self {
+        #[cfg(feature = "mls")]
+        let logs = st.logs.clone();
+        let ring = Self {
             account,
             schema: store.shared_schema(),
             device: Arc::new(device),
             device_id,
             state: RwLock::new(st),
             retired: AtomicBool::new(false),
-        })
+            group_keys: RwLock::new(GroupKeysPolicy::default()),
+            #[cfg(feature = "mls")]
+            mls: crate::mls::MlsState::default(),
+        };
+        #[cfg(feature = "mls")]
+        ring.mls_load(store, &logs)?;
+        Ok(ring)
     }
 
     /// The rules policies taken, and the kinds of the spaces with a log (design §7.3).
@@ -428,6 +443,8 @@ impl StoreKeyring {
     pub fn forget(&self) {
         // Even past a panic elsewhere: the keys must go.
         *self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner) = State::default();
+        #[cfg(feature = "mls")]
+        self.mls_forget();
     }
 
     /// The account's keys.
@@ -677,6 +694,9 @@ impl StoreKeyring {
     /// it, then post [`Self::rekey_events`] in each space. Until those land, epoch keys are still wrapped to the
     /// old box.
     pub fn rotate_box(&self, store: &mut Store, devices: &[(DeviceId, Recipient)]) -> Result<AccountBox, KeysError> {
+        // In MLS spaces the devices left out lose their leaves at the next commit (`rekey_events`).
+        #[cfg(feature = "mls")]
+        self.mls_keep_devices(store, &devices.iter().map(|(d, _)| *d).collect::<Vec<_>>())?;
         let mut boxes = self.boxes();
         boxes.push(BoxKeys::generate()?);
         self.save_boxes(store, &boxes)?;
@@ -795,6 +815,18 @@ impl StoreKeyring {
     /// wraps are left to an admin when this account is only in the parent. `None` when that needs the parent's
     /// current key and this device doesn't have it.
     fn start_epoch(&self, space: SpaceId, log: &mut Log) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        self.start_epoch_with(space, log, false)
+    }
+
+    /// [`Self::start_epoch`]; in an MLS space the epoch carries this device's commit, unless `phase1` (a scheduled
+    /// post-quantum rotation, or an invitation without history, by an admin): its key is wrapped to every member and
+    /// becomes the anchor of the MLS epochs after it (#186).
+    pub(crate) fn start_epoch_with(
+        &self,
+        space: SpaceId,
+        log: &mut Log,
+        phase1: bool,
+    ) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
         let epoch = log.epoch().max(self.read(|s| current_epoch(s, space)).flatten().unwrap_or(0)) + 1;
         let under = match log.parent() {
             None => None,
@@ -808,14 +840,33 @@ impl StoreKeyring {
             .map_or(Action::Rotate { epoch }, |parent| Action::Follow { epoch, parent_epoch: parent.epoch });
         let entry = log.sign(&self.account, action)?;
         log.apply(entry.clone())?;
-        let key = EpochKey::generate(space, epoch)?;
         let mut out = vec![KeyPayload::Member(entry).to_bytes()?];
-        if let Some(parent) = &under {
-            out.push(KeyPayload::Child(ChildWrap::new(&self.account, &key, parent)?).to_bytes()?);
+        let me = self.account.identity_public();
+        #[cfg_attr(not(feature = "mls"), allow(unused_mut))]
+        let mut key = None;
+        if log.group_keys().is_mls() && under.is_none() && !phase1 {
+            #[cfg(feature = "mls")]
+            if let Some(c) = self.mls_epoch_events(space, log)? {
+                out.extend(c.events);
+                key = Some(c.key);
+            }
+            // Without a commit only an admin starts the epoch, as a phase-1 rotation.
+            if key.is_none() && log.member(&me).is_none_or(|m| m.role != ROLE_ADMIN) {
+                return Err(KeysError::Membership("this device can't commit to the space's MLS group (yet)"));
+            }
         }
-        if log.member(&self.account.identity_public()).is_some() {
-            out.extend(self.wrap_to_all(log, &key)?);
-        }
+        let key = if let Some(k) = key {
+            k
+        } else {
+            let key = EpochKey::generate(space, epoch)?;
+            if let Some(parent) = &under {
+                out.push(KeyPayload::Child(ChildWrap::new(&self.account, &key, parent)?).to_bytes()?);
+            }
+            if log.member(&me).is_some() {
+                out.extend(self.wrap_to_all(log, &key)?);
+            }
+            key
+        };
         // An admin signs the new epoch's rules policy with it, so the server enforces it from the start (design §7.3).
         // Only where a policy is held already: a server from before policies refuses the whole batch over one.
         let policy = self.read(|s| {
@@ -1174,7 +1225,12 @@ impl StoreKeyring {
 
     /// Spaces this account is a member of where this device's certificate hasn't come back yet: send
     /// [`StoreKeyring::device_event`] to each, so members can check what it seals. A space it is in only through the
-    /// parent counts too.
+    /// parent counts too. Not while this device can't tell yet whether it is there, as posting it on every pass
+    /// adds an entry each time that every device has to read through, and the device may never catch up (#423):
+    /// - a space reading its key log again after a restore (it seals nothing there meanwhile); its certificate goes
+    ///   once the read settles ([`Self::recert_spaces`]);
+    /// - a space where events this device posted are still on their way to it ([`Self::holding`]), its certificate
+    ///   among them, maybe.
     pub fn unannounced(&self) -> Vec<SpaceId> {
         let me = self.account.identity_public();
         self.read(|s| {
@@ -1184,7 +1240,11 @@ impl StoreKeyring {
                     // In it through the parent too: the space's members from outside the parent, and those it gets
                     // later (a buyer), know this device only from a certificate in the space itself.
                     let here = log.member(&me).is_some() || self.parent_log(s, log).is_some();
+                    let cursor = s.cursors.get(*space).copied().unwrap_or(Seq::ZERO);
+                    let holding = s.holds.get(*space).is_some_and(|&upto| cursor < upto);
                     here && !s.devices.contains_key(&(**space, self.device_id))
+                        && !s.resync.contains_key(*space)
+                        && !holding
                 })
                 .map(|(space, _)| *space)
                 .collect()
@@ -1275,7 +1335,9 @@ impl StoreKeyring {
         // the invitee gets no earlier one, so it opens nothing written before.
         let mut log = log;
         let mut out = self.entries_for(&mut log, entry, card)?;
-        out.extend(self.start_epoch(space, &mut log)?.ok_or(KeysError::Membership(
+        // In an MLS space that is a phase-1 epoch: the invitee gets its key, which anchors the MLS epochs after it.
+        let phase1 = log.group_keys().is_mls();
+        out.extend(self.start_epoch_with(space, &mut log, phase1)?.ok_or(KeysError::Membership(
             "an invitation without history starts an epoch, which needs a device that is in the parent space",
         ))?);
         Ok(out)
@@ -2184,6 +2246,24 @@ impl StoreKeyring {
         Ok(())
     }
 
+    /// Sets when spaces switch to MLS and how often MLS spaces get a post-quantum rotation (#186). Nothing switches
+    /// until an MLS implementation is compiled in.
+    pub fn set_group_keys_policy(&self, policy: GroupKeysPolicy) {
+        *self.group_keys.write().unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// How this device's account switches spaces between phase 1 and MLS ([`Self::set_group_keys_policy`]).
+    pub fn group_keys_policy(&self) -> GroupKeysPolicy {
+        *self.group_keys.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The group keys this device (an admin's) should switch `space` to by its policy, if any. Always `None` while no
+    /// MLS implementation is compiled in.
+    pub fn group_keys_due(&self, space: SpaceId) -> Option<GroupKeys> {
+        let log = self.log(space)?;
+        self.group_keys_policy().switch_due(&log, &self.account.identity_public(), MLS_SUITE)
+    }
+
     /// The spaces where a new epoch is due that this device can start: post [`Self::rotate_events`] to each. Until one
     /// lands, nothing new is sealed there. Due: a member left (or was removed), or the space is under an earlier epoch
     /// of its parent than the parent's newest.
@@ -2195,6 +2275,12 @@ impl StoreKeyring {
     fn rotation_due(&self, space: SpaceId) -> bool {
         let me = self.account.identity_public();
         let Some(log) = self.log(space) else { return false };
+        // In an MLS space a member that isn't an admin starts an epoch only with an MLS commit, which needs an MLS
+        // implementation; an admin's device may rotate in phase 1 (its wraps) either way.
+        let admin = log.member(&me).is_some_and(|m| m.role == ROLE_ADMIN);
+        if log.group_keys().is_mls() && MLS_SUITE.is_none() && !admin {
+            return false;
+        }
         let Some(parent) = log.parent() else { return log.pending_rotation() && log.member(&me).is_some() };
         // Its epochs go under the parent's newest, so only a device that holds that key can start one.
         let Some(key) = self.newest_key(parent) else { return false };
@@ -2388,10 +2474,14 @@ impl StoreKeyring {
                 let log = st.logs.get(&space)?;
                 // An invitee takes its keys before it accepts; the server sends it the space only once it does.
                 let earlier = st.previous.iter().find(|a| a.identity_public() == w.to());
+                // In an MLS epoch members derive the key; only an admin hands one out (history, or a phase-1 rotation
+                // of the MLS space), as the server checks.
+                let admin = log.member(&w.author()).is_some_and(|m| m.role == ROLE_ADMIN);
                 if w.space() != space
                     || (w.to() != self.account.identity_public() && earlier.is_none())
                     || !log.may_wrap(&w.author(), w.epoch())
                     || w.epoch() > log.epoch()
+                    || log.group_keys_at(w.epoch()).is_mls() && !admin
                 {
                     return None;
                 }
@@ -2438,6 +2528,80 @@ impl StoreKeyring {
             }
             _ => None,
         }
+    }
+
+    /// This device's keys.
+    #[cfg(feature = "mls")]
+    pub(crate) fn device_keys_ref(&self) -> Arc<DeviceKeys> {
+        self.device.clone()
+    }
+
+    /// The account that certified `device` in `space`, by the certificates taken.
+    #[cfg(feature = "mls")]
+    pub(crate) fn device_certified_by(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic> {
+        self.read(|s| s.certified_by.get(&(space, device)).copied()).flatten()
+    }
+
+    /// The account that certified each device of `space`, by the certificates taken.
+    #[cfg(feature = "mls")]
+    pub(crate) fn certified_by_of(&self, space: SpaceId) -> BTreeMap<DeviceId, SignPublic> {
+        self.read(|s| {
+            s.certified_by
+                .range((space, DeviceId::from_bytes([0; 16]))..)
+                .take_while(|((sp, _), _)| *sp == space)
+                .map(|((_, d), a)| (*d, *a))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The keys of `space` this device holds for epochs before `below`, oldest first.
+    #[cfg(feature = "mls")]
+    pub(crate) fn held_keys(&self, space: SpaceId, below: u32) -> Vec<EpochKey> {
+        self.read(|s| s.epochs.range((space, 0)..(space, below)).map(|(_, k)| k.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Whether this device holds `space`'s key of `epoch`.
+    #[cfg(feature = "mls")]
+    pub(crate) fn epoch_key_held(&self, space: SpaceId, epoch: u32) -> bool {
+        self.read(|s| s.epochs.contains_key(&(space, epoch))).unwrap_or(false)
+    }
+
+    /// Keeps an epoch key this device derived or opened (outside the event that brought it).
+    #[cfg(feature = "mls")]
+    pub(crate) fn store_epoch_key(&self, store: &mut Store, key: &EpochKey) -> Result<(), StoreError> {
+        if self.epoch_key_held(key.space, key.epoch) {
+            return Ok(());
+        }
+        let Some(sealed) = self.seal_epoch(key) else { return Ok(()) };
+        store.keyring_update(
+            key.space,
+            &KeyringUpdate { private: true, epoch: Some((key.epoch, sealed)), ..KeyringUpdate::default() },
+        )?;
+        self.write(|s| {
+            s.private.insert(key.space);
+            s.epochs.insert((key.space, key.epoch), key.clone());
+        });
+        Ok(())
+    }
+
+    /// `key` sealed for the store.
+    #[cfg(feature = "mls")]
+    pub(crate) fn sealed_epoch(&self, key: &EpochKey) -> Option<Vec<u8>> {
+        self.seal_epoch(key)
+    }
+
+    /// The membership logs of the private spaces.
+    #[cfg(feature = "mls")]
+    pub(crate) fn private_logs(&self) -> Vec<(SpaceId, Log)> {
+        self.read(|s| s.logs.iter().map(|(k, v)| (*k, v.clone())).collect()).unwrap_or_default()
+    }
+
+    /// Whether this device's certificate is in `space`'s key log.
+    #[cfg(feature = "mls")]
+    pub(crate) fn device_announced(&self, space: SpaceId) -> bool {
+        let me = self.account.identity_public();
+        self.read(|s| s.certified_by.get(&(space, self.device_id)) == Some(&me)).unwrap_or(false)
     }
 
     /// `key` sealed under the vault key, for the store.
@@ -2555,7 +2719,7 @@ enum Step {
     Done(u32, u64),
 }
 
-enum Applied {
+pub(crate) enum Applied {
     Member(u64, Vec<u8>, Log),
     Device(DeviceId, SignPublic, SignPublic),
     /// The key sealed for the store, and the key.
@@ -2804,6 +2968,10 @@ impl Keyring for StoreKeyring {
                 .then(|| Applied::Claim([&(at as u64).to_be_bytes()[..], payload].concat()))
         } else {
             match KeyPayload::from_bytes(payload) {
+                #[cfg(feature = "mls")]
+                Ok(KeyPayload::Mls(ev)) => {
+                    self.mls_receive(store, space, ev, || self.read(|s| s.logs.get(&space).cloned()).flatten())?
+                }
                 Ok(p) => self.read(|s| self.check(s, space, p)).flatten(),
                 Err(_) => None,
             }
@@ -3823,6 +3991,78 @@ mod tests {
         assert!(alice.claim_events(space, &claims[0].1).unwrap().is_some(), "bob is invited again");
     }
 
+    /// An MLS space on a device without an MLS implementation (#186): the switch replays, MLS events are skipped, a
+    /// member that isn't an admin starts no epoch (it would need a commit), and only an admin's wraps count; an
+    /// admin's phase-1 rotation still moves the space on after a leave.
+    #[cfg(not(feature = "mls"))]
+    #[test]
+    fn an_mls_space_without_an_mls_implementation_changes_nothing_else() {
+        use teisync_crypto::mls::{MlsEvent, MlsKind};
+        let (mut sa, mut sb, mut sc) = (store(), store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log: Vec<Vec<u8>> = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        for who in [&bob, &carol] {
+            log.extend(alice.add_events(space, &who.card().unwrap(), 2).unwrap());
+            catch_up(&alice, &mut sa, space, &log);
+        }
+        // Even an eager policy switches nothing without an implementation.
+        alice.set_group_keys_policy(crate::group_keys::GroupKeysPolicy::default().with_mls_threshold(0));
+        assert_eq!(alice.group_keys_due(space), None);
+
+        // Alice switches (as a device with MLS would): the entry, its rotation and the group's commit.
+        let mut l = alice.log(space).unwrap();
+        let mls = GroupKeys::Mls { suite: 3 };
+        for a in [Action::SetGroupKeys { keys: mls }, Action::Rotate { epoch: l.epoch() + 1 }] {
+            let e = l.sign(&alice.account, a).unwrap();
+            l.apply(e.clone()).unwrap();
+            log.push(KeyPayload::Member(e).to_bytes().unwrap());
+        }
+        let kind = MlsKind::Commit { external: false, prev: None };
+        let commit = MlsEvent::new(&alice.account, space, l.epoch(), kind, vec![1]).unwrap();
+        log.push(KeyPayload::Mls(commit).to_bytes().unwrap());
+        for (k, st) in [(&alice, &mut sa), (&bob, &mut sb), (&carol, &mut sc)] {
+            catch_up(k, st, space, &log);
+            assert_eq!(k.log(space).unwrap().group_keys(), mls);
+            assert_eq!(k.key_cursor(space).unwrap().0, log.len() as u64, "the commit is skipped, not stuck on");
+        }
+        let mls_epoch = alice.log(space).unwrap().epoch();
+        assert!(alice.epoch(space, mls_epoch).is_none(), "no implementation: no MLS epoch key");
+
+        // Carol leaves. Bob, not an admin, would need a commit to start the next epoch: he doesn't try.
+        log.extend(carol.leave_events(space).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+        assert_eq!(bob.pending_rotations(), Vec::<SpaceId>::new());
+        // A wrap a member that isn't an admin makes for an MLS epoch doesn't count.
+        let mut sneaky = bob.log(space).unwrap();
+        let e = sneaky.sign(&bob.account, Action::Rotate { epoch: sneaky.epoch() + 1 }).unwrap();
+        sneaky.apply(e.clone()).unwrap();
+        let key = EpochKey::generate(space, sneaky.epoch()).unwrap();
+        let to = sneaky.recipient(&alice.account.identity_public()).unwrap();
+        let wrap = SignedWrap::new(&bob.account, &key, alice.account.identity_public(), &to).unwrap();
+        let mut forked = log.clone();
+        forked.extend([KeyPayload::Member(e).to_bytes().unwrap(), KeyPayload::Epoch(wrap).to_bytes().unwrap()]);
+        let mut sx = store();
+        let other = StoreKeyring::open(&mut sx, alice.account.clone()).unwrap();
+        catch_up(&other, &mut sx, space, &forked);
+        assert_eq!(other.log(space).unwrap().epoch(), sneaky.epoch(), "his rotation applies");
+        assert!(other.epoch(space, sneaky.epoch()).is_none(), "only an admin hands out keys in an MLS space");
+
+        // Alice, an admin, moves the space on in phase 1: her wraps reach Bob, not Carol.
+        assert_eq!(alice.pending_rotations(), vec![space]);
+        log.extend(alice.rotate_events(space).unwrap().unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+        let next = bob.log(space).unwrap().epoch();
+        assert!(next > mls_epoch);
+        assert_eq!(bob.epoch(space, next).unwrap().secret(), alice.epoch(space, next).unwrap().secret());
+        assert!(bob.log(space).unwrap().group_keys().is_mls(), "still an MLS space");
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)] // one story: rotate, leave, complete twice at once, hand over, delete
     fn a_member_leaves_and_a_remaining_one_moves_the_space_on() {
@@ -3918,6 +4158,35 @@ mod tests {
         catch_up(&carol, &mut sc, space, &log);
         assert!(carol.log(space).unwrap().deleted());
         assert!(carol.current(space).is_none(), "nothing is sealed in a deleted space");
+    }
+
+    /// A device posts its certificate once and waits for it: not again while what it posted is on its way, nor while
+    /// a restore has it read the key log again (each post is an entry every device reads through, #423).
+    #[test]
+    fn a_device_posts_its_certificate_again_only_once_it_can_tell_it_is_missing() {
+        let (mut sa, mut sb) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut log = alice.create_events(space, 1).unwrap();
+        let at = feed(&alice, &mut sa, space, &log, 0);
+        let add = alice.add_events(space, &bob.card().unwrap(), 2).unwrap();
+        feed(&alice, &mut sa, space, &add, at);
+        log.extend(add);
+        let seq = feed(&bob, &mut sb, space, &log, 0);
+        assert_eq!(bob.unannounced(), vec![space]);
+
+        // Posted; another event came first, so it arrives through the sync connection.
+        bob.hold(&mut sb, space, Seq(seq + 2)).unwrap();
+        assert_eq!(bob.unannounced(), Vec::<SpaceId>::new());
+        // The log went past it without it (refused, say): it is missing.
+        let other = alice.device_event(1).unwrap();
+        feed(&bob, &mut sb, space, &[other.clone(), other], seq);
+        assert_eq!(bob.unannounced(), vec![space]);
+
+        // A restore: the space reads its key log again, and the certificate goes once that settles.
+        assert_eq!(bob.restore(&mut sb).unwrap(), vec![space]);
+        assert_eq!(bob.unannounced(), Vec::<SpaceId>::new());
     }
 
     #[test]

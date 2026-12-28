@@ -324,11 +324,13 @@ fn error_kind(code: i32) -> ErrorKind {
 }
 
 fn params_to_pb(params: BTreeMap<String, Value>) -> BTreeMap<String, pb::ValueMsg> {
-    params.into_iter().map(|(k, v)| (k, v.into())).collect()
+    teisync_foundation::collect_map(params.into_iter().map(|(k, v)| (k, v.into())).collect())
 }
 
 fn params_from_pb(params: BTreeMap<String, pb::ValueMsg>) -> Result<BTreeMap<String, Value>, ProtoError> {
-    params.into_iter().map(|(k, v)| Ok((k, Value::try_from(v)?))).collect()
+    Ok(teisync_foundation::collect_map(
+        params.into_iter().map(|(k, v)| Ok((k, Value::try_from(v)?))).collect::<Result<_, ProtoError>>()?,
+    ))
 }
 
 fn window_to_pb(
@@ -447,10 +449,11 @@ impl ClientCodec {
                 account_feed: account.is_some(),
                 account_cursor: account.unwrap_or_default(),
             }),
-            Outgoing::Push { space, changes } => {
+            Outgoing::Push { space, changes, again } => {
                 let request_id = self.request(About::Push(space));
                 Body::Push(pb::Push {
                     request_id,
+                    again: u32::try_from(again.min(changes.len())).unwrap_or(u32::MAX),
                     changes: changes.into_iter().map(TryInto::try_into).collect::<Result<_, _>>()?,
                 })
             }
@@ -693,7 +696,8 @@ impl ServerCodec {
                     return Err(ProtoError::Missing("one space per push"));
                 }
                 self.requests.insert(About::Push(space), p.request_id);
-                ClientFrame::Msg(Outgoing::Push { space, changes })
+                let again = usize::try_from(p.again).unwrap_or(usize::MAX).min(changes.len());
+                ClientFrame::Msg(Outgoing::Push { space, changes, again })
             }
             Body::Fetch(f) if f.records.is_empty() && is_keys(f.scope.as_ref()) => {
                 let space = space_of(f.scope.as_ref())?;

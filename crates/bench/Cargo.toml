@@ -25,6 +25,7 @@ toml.workspace = true
 criterion.workspace = true
 teisync-blobs.workspace = true
 teisync-client.workspace = true
+teisync-crypto = { workspace = true, features = ["mls"] }
 teisync-proto.workspace = true
 teisync-server-core.workspace = true
 teisync-storage.workspace = true
@@ -62,6 +63,10 @@ harness = false
 
 [[bench]]
 name = "series"
+harness = false
+
+[[bench]]
+name = "mls"
 harness = false
 
 [lints]

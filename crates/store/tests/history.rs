@@ -15,7 +15,7 @@ version = 1
 id = 1
 history_days = 90
 retention_days = 30
-fields = { body = { tag = 1, type = "text" }, tags = { tag = 2, type = "set<text>", merge = "set" }, likes = { tag = 3, type = "i64", merge = "counter" }, best = { tag = 4, type = "i64", merge = "max" }, meta = { tag = 5, type = "map<text>", merge = "map" } }
+fields = { body = { tag = 1, type = "text" }, tags = { tag = 2, type = "set<text>", merge = "set" }, likes = { tag = 3, type = "i64", merge = "counter" }, best = { tag = 4, type = "i64", merge = "max" }, meta = { tag = 5, type = "map<text>", merge = "map" }, votes = { tag = 6, type = "map<i64>", merge = "map<counter>" }, reacts = { tag = 7, type = "map<set<text>>", merge = "map<set>" } }
 [collections.scratch]
 id = 2
 fields = { body = { tag = 1, type = "text" } }
@@ -209,6 +209,34 @@ fn a_set_goes_back_element_by_element() {
     assert!(undone.undone, "x goes");
     assert_eq!(undone.skipped[0].reason, SkipReason::ChangedSince, "y went already");
     assert_eq!(s.get(space, "note", note).unwrap().unwrap().get("tags"), Value::List(vec![]));
+}
+
+/// `map<counter>` and `map<set>` go back key by key: each key's adds by the opposite add, each key's elements as a
+/// set's.
+#[test]
+fn counter_and_set_maps_go_back_key_by_key() {
+    let (mut s, _) = device_at(1_000);
+    let space = SpaceId::new_v7(1);
+    let (note, _) = s.write(space, |w| w.create("note", [("body", "a".into())])).unwrap();
+    s.write(space, |w| w.map_set_add("note", note, "reacts", "up", "bo")).unwrap();
+    let ((), voted) = s
+        .write(space, |w| {
+            w.map_add("note", note, "votes", "yes", 2)?;
+            w.map_add("note", note, "votes", "no", 1)?;
+            w.map_set_add("note", note, "reacts", "up", "ana")?;
+            w.map_set_remove("note", note, "reacts", "up", "bo")?;
+            w.map_set_add("note", note, "reacts", "heart", "cy")
+        })
+        .unwrap();
+    s.write(space, |w| w.map_add("note", note, "votes", "yes", 5)).unwrap();
+    s.write(space, |w| w.map_set_remove("note", note, "reacts", "heart", "cy")).unwrap();
+    let undone = s.undo(voted.unwrap()).unwrap();
+    assert!(undone.undone);
+    assert_eq!(undone.skipped.len(), 1, "cy's ❤️ went already: {:?}", undone.skipped);
+    let rec = s.get(space, "note", note).unwrap().unwrap();
+    let tally = Value::Map([("no".to_owned(), Value::I64(0)), ("yes".to_owned(), Value::I64(5))].into());
+    assert_eq!(rec.get("votes"), tally, "the later add stays");
+    assert_eq!(rec.get("reacts"), Value::Map([("up".to_owned(), Value::List(vec!["bo".into()]))].into()));
 }
 
 #[test]

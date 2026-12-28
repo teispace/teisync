@@ -270,6 +270,7 @@ fn take_back(
 ) -> Result<(ChangeTags, Vec<(CollectionId, RecordId)>), StoreError> {
     let s = space.as_bytes().as_slice();
     let mut back = Vec::with_capacity(records.len());
+    let cover = crate::unknown::SnapshotCover::of(tx, space, as_of)?;
     for r in records {
         let skipped: Option<i64> = tx
             .row(
@@ -291,6 +292,7 @@ fn take_back(
         }
         unmark(tx, space, r.coll, r.id)?;
         save_base(tx, space, r)?;
+        cover.saved(tx, space, (r.coll, r.id), as_of)?;
         if opened {
             tx.exec(
                 "INSERT INTO _ts_listed (space, coll, id, at_ms) VALUES (?1, ?2, ?3, ?4) \

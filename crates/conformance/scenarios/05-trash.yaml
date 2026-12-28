@@ -1,0 +1,23 @@
+name: A delete moves a record to Trash on every device, a restore brings it back, and a delete beats a concurrent edit
+schema: |
+  version = 1
+  [collections.note]
+  id = 1
+  fields = { body = { tag = 1, type = "text" } }
+spaces:
+  home: { members: [alice] }
+devices: { phone: alice, laptop: alice }
+steps:
+  - online: [phone, laptop]
+  - write: { device: phone, space: home, ops: [{ create: { collection: note, id: n1, fields: { body: one } } }, { create: { collection: note, id: n2, fields: { body: two } } }] }
+  - expect: { device: laptop, space: home, collection: note, count: 2, in_trash: 0 }
+  - write: { device: phone, space: home, ops: [{ delete: { collection: note, id: n1 } }] }
+  - expect: { devices: [phone, laptop], space: home, collection: note, id: n1, deleted: true, fields: { body: one }, count: 1, in_trash: 1 }
+  - write: { device: laptop, space: home, ops: [{ restore: { collection: note, id: n1 } }] }
+  - expect: { devices: [phone, laptop], space: home, collection: note, id: n1, deleted: false, fields: { body: one }, count: 2, in_trash: 0 }
+  # Offline, one device deletes a record while the other edits it: it stays deleted, with the edit underneath.
+  - offline: [phone, laptop]
+  - write: { device: phone, space: home, ops: [{ delete: { collection: note, id: n2 } }] }
+  - write: { device: laptop, space: home, ops: [{ set: { collection: note, id: n2, field: body, value: edited } }] }
+  - online: [phone, laptop]
+  - expect: { devices: [phone, laptop], space: home, collection: note, id: n2, deleted: true, fields: { body: edited }, count: 1, in_trash: 1 }

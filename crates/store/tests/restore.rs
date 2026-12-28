@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_foundation::{Clock, Seq, SpaceId, Value};
+use teisync_foundation::{ChangeId, Clock, Seq, SpaceId, Value};
 use teisync_merge::Record;
 use teisync_schema::Schema;
-use teisync_store::{ACKED_RETAIN_MS, SnapshotTook, Store};
+use teisync_store::{ACKED_RETAIN_MS, Quarantined, SnapshotTook, Store};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -65,6 +65,31 @@ fn a_new_backend_epoch_queues_recent_changes_again() {
     assert_eq!(s.list(space, "note", false).unwrap().len(), 4, "nothing undone");
     let pending: Vec<_> = s.pending(space, 10).unwrap().into_iter().map(|cs| cs.change_id).collect();
     assert_eq!(pending, vec![waiting.unwrap()]);
+}
+
+/// A change held in quarantine (it couldn't open yet) came at the old log's seq. After a restore the space reads the
+/// restored log from 0, so it is let go of: opened later at its old seq, it would move the applied seq past changes
+/// the read hasn't brought yet, and the device would never apply them (#423). The read brings it again if the
+/// restored server has it.
+#[test]
+fn a_new_backend_epoch_lets_go_of_changes_held_from_the_old_log() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let held = Quarantined {
+        space,
+        seq: Seq(9),
+        change_id: ChangeId::from_bytes([7; 16]),
+        reason: "no key for epoch 0".into(),
+        body: vec![1, 2, 3],
+    };
+    s.apply_remote_quarantining(space, &[], &[held]).unwrap();
+    assert_eq!((s.quarantined().unwrap().len(), s.applied_seq(space).unwrap()), (1, Seq(9)));
+
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    assert_eq!(s.quarantined().unwrap(), Vec::<Quarantined>::new());
+    assert_eq!(s.applied_seq(space).unwrap(), Seq::ZERO, "read again from the start");
 }
 
 const COUNTED: &str = r#"
@@ -131,4 +156,106 @@ fn a_snapshot_read_after_a_restore_keeps_queued_changes_and_counts_once() {
     assert_eq!(shown(&s), kept, "counted once each");
     s.apply_remote(space, &[(Seq(2), cs_b), (Seq(3), cs_c)]).unwrap();
     assert_eq!(shown(&s), all, "c applies again, b isn't counted twice");
+}
+
+/// A change the server refused for good took its turn in the device sequence. A server restored from before the
+/// refusal forgets it and waits for that turn, so an empty copy goes again after a restore, between the accepted
+/// changes kept around it, and takes it once more. "Couldn't sync" keeps the change as the refusal listed it, and
+/// its effects stay undone whatever the restored server answers.
+#[test]
+fn a_change_refused_before_a_restore_takes_its_turn_again() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let mut ids = Vec::new();
+    for body in ["first", "refused", "third"] {
+        let ((), change) = s.write(space, |w| w.create("note", [("body", body.into())]).map(|_| ())).unwrap();
+        ids.push(change.unwrap());
+    }
+    s.ack(ids[0], Seq(1)).unwrap();
+    s.reject(ids[1], "invalid", "missing_ref: note.pin points at nothing").unwrap();
+    s.ack(ids[2], Seq(2)).unwrap();
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 2, "the refused create is undone");
+    let listed = s.couldnt_sync().unwrap();
+
+    for (epoch, refused_again) in [([2; 16], false), ([3; 16], true)] {
+        assert!(s.note_backend_epoch(epoch).unwrap());
+        let queue = s.pending_within(space, 10, usize::MAX).unwrap();
+        assert_eq!(queue.iter().map(|cs| cs.change_id).collect::<Vec<_>>(), ids, "in device sequence order");
+        assert!(queue[1].ops.is_empty() && queue[1].mutation.is_none(), "only its turn goes again");
+        assert!(s.pending(space, 10).unwrap().is_empty(), "nothing the app hasn't seen sync");
+        s.ack(ids[0], Seq(1)).unwrap();
+        if refused_again {
+            // A server that still remembers the refusal answers with its code alone.
+            s.reject(ids[1], "invalid", "invalid").unwrap();
+        } else {
+            s.ack(ids[1], Seq(2)).unwrap();
+        }
+        s.ack(ids[2], Seq(3)).unwrap();
+        assert_eq!(s.repush_count().unwrap(), 0);
+        assert_eq!(s.couldnt_sync().unwrap(), listed, "listed as the refusal listed it");
+        assert_eq!(s.list(space, "note", false).unwrap().len(), 2, "its effects stay undone");
+    }
+}
+
+/// A change the server accepted, then refused when pushed again after a restore while its effects are still in the
+/// confirmed state (read from the log, no snapshot since), stays shown. So it stays kept whole: a second restore,
+/// from before it, pushes the whole change again (where its target is live, the server takes it), not just its
+/// turn, which would leave the device with values no server has.
+#[test]
+fn a_change_refused_on_a_push_again_but_still_shown_goes_again_whole() {
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(!s.note_backend_epoch([1; 16]).unwrap());
+    let ((), c) = s.write(space, |w| w.create("note", [("body", "kept".into())]).map(|_| ())).unwrap();
+    let c = c.unwrap();
+    s.ack(c, Seq(1)).unwrap();
+
+    // The first restore lost it, and the restored server refuses it now: it stays shown, where it was accepted.
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    s.reject(c, "invalid", "missing_ref: note.pin points at nothing").unwrap();
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 1, "still shown");
+
+    // A second restore, from before it: the whole change goes again, and the server takes it.
+    assert!(s.note_backend_epoch([3; 16]).unwrap());
+    let queue = s.pending_within(space, 10, usize::MAX).unwrap();
+    assert_eq!(queue.iter().map(|cs| cs.change_id).collect::<Vec<_>>(), vec![c]);
+    assert!(!queue[0].ops.is_empty(), "the whole change, not only its turn");
+    s.ack(c, Seq(1)).unwrap();
+    assert_eq!(s.repush_count().unwrap(), 0);
+    assert_eq!(s.list(space, "note", false).unwrap().len(), 1);
+}
+
+/// A store from before the outbox noted what went up: its outbox changes may have gone up already with no answer
+/// back, so after a restore they go again as changes the old server may have taken (#445). A change pushed and
+/// answered as not taken doesn't.
+#[test]
+fn outbox_changes_from_before_the_upgrade_count_as_sent() {
+    let path = std::env::temp_dir().join(format!("teisync-sent-{}.db", ChangeId::new_random()));
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let space = SpaceId::new_v7(1);
+    let (old, answered) = {
+        let mut s = Store::open(&path, schema.clone(), wall.clone()).unwrap();
+        assert!(!s.note_backend_epoch([1; 16]).unwrap());
+        let ((), old) = s.write(space, |w| w.create("note", [("body", "old".into())]).map(|_| ())).unwrap();
+        let ((), answered) = s.write(space, |w| w.create("note", [("body", "answered".into())]).map(|_| ())).unwrap();
+        (old.unwrap(), answered.unwrap())
+    };
+    // The outbox as a store from before the column had it.
+    rusqlite::Connection::open(&path).unwrap().execute("ALTER TABLE _ts_outbox DROP COLUMN sent", []).unwrap();
+    let mut s = Store::open(&path, schema, wall).unwrap();
+    // One of them is answered as not taken (refused for now) on this server.
+    s.not_taken(&[answered]).unwrap();
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    assert!(s.pushed_again(old).unwrap(), "may have gone up before");
+    assert!(!s.pushed_again(answered).unwrap(), "answered as not taken");
+    drop(s);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
 }

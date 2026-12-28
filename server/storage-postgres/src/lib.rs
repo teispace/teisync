@@ -27,14 +27,14 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, MutationSwitch, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate,
-    PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES,
-    ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
-    expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MutationSwitch, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
+    SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -85,7 +85,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0041_account_feed.sql"),
     include_str!("migrations/0043_restore_marks.sql"),
     include_str!("migrations/0044_mutation_switches.sql"),
-    include_str!("migrations/0046_change_months.sql"),
+    include_str!("migrations/0047_link_pq_keys.sql"),
+    include_str!("migrations/0050_mls_trees.sql"),
+    include_str!("migrations/0052_change_months.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -2329,8 +2331,8 @@ impl SyncStore for PgStore {
                 return Ok(false);
             }
             tx.execute(
-                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms, pq)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                 &[
                     &tb,
                     &ab,
@@ -2339,6 +2341,7 @@ impl SyncStore for PgStore {
                     &&link.commitment[..],
                     &link.created_ms,
                     &link.expires_ms,
+                    &link.pq.as_deref(),
                 ],
             )
             .await
@@ -2460,8 +2463,8 @@ impl SyncStore for PgStore {
             let n = tx
                 .execute(
                     "INSERT INTO contact_asks
-                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                     (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms, pq)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
                     &[
                         &tb,
                         &&l.id[..],
@@ -2471,6 +2474,7 @@ impl SyncStore for PgStore {
                         &&l.commitment[..],
                         &l.created_ms,
                         &l.expires_ms,
+                        &l.pq.as_deref(),
                     ],
                 )
                 .await
@@ -3322,6 +3326,27 @@ impl SyncStore for PgStore {
         row.as_ref().map(row::key_event).transpose()
     }
 
+    async fn key_event_count(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+        since_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "SELECT count(*)::bigint FROM key_events
+                 WHERE tenant_id = $1 AND space_id = $2 AND kind = $3 AND sender = $4 AND created_ms >= $5",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &kind.code(), &&sender.as_bytes()[..], &since_ms],
+            )
+            .await
+            .pg()?;
+        let n: i64 = row.get(0);
+        Ok(n.max(0) as u64)
+    }
+
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         let client = self.client().await?;
         Columns::seq(
@@ -3334,6 +3359,41 @@ impl SyncStore for PgStore {
                 .pg()?,
             0,
         )
+    }
+
+    async fn put_mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32, tree: &[u8]) -> Result<(), StoreError> {
+        retried("put_mls_tree", || async {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let (tb, sb, e) = (&t.as_bytes()[..], &s.as_bytes()[..], i64::from(epoch));
+            tx.execute(
+                "INSERT INTO mls_trees (tenant_id, space_id, epoch, tree) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (tenant_id, space_id, epoch) DO UPDATE SET tree = excluded.tree",
+                &[&tb, &sb, &e, &tree],
+            )
+            .await
+            .pg()?;
+            tx.execute(
+                "DELETE FROM mls_trees WHERE tenant_id = $1 AND space_id = $2 AND epoch <= $3",
+                &[&tb, &sb, &(e - i64::from(MLS_TREES_KEPT))],
+            )
+            .await
+            .pg()?;
+            tx.commit().await.pg()
+        })
+        .await
+    }
+
+    async fn mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32) -> Result<Option<Vec<u8>>, StoreError> {
+        let client = self.client().await?;
+        Ok(client
+            .query_opt(
+                "SELECT tree FROM mls_trees WHERE tenant_id = $1 AND space_id = $2 AND epoch = $3",
+                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(epoch)],
+            )
+            .await
+            .pg()?
+            .map(|r| r.get(0)))
     }
 
     async fn device_revoke(

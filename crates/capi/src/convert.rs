@@ -8,7 +8,7 @@ use teisync::{
 };
 use teisync_client_proto::ValueMsg;
 use teisync_client_proto::pb::{self, write_op};
-use teisync_foundation::ErrorKind;
+use teisync_foundation::{ErrorKind, collect_map};
 use teisync_merge::ChangeSet;
 
 /// A failed call's reply.
@@ -85,7 +85,7 @@ pub(crate) fn role(role: i32) -> Result<u16, Fail> {
 
 /// Values by name, such as a subscription's parameters.
 pub(crate) fn params(map: BTreeMap<String, ValueMsg>) -> Result<BTreeMap<String, Value>, Fail> {
-    map.into_iter().map(|(k, v)| Ok((k, value(Some(v))?))).collect()
+    Ok(collect_map(map.into_iter().map(|(k, v)| Ok((k, value(Some(v))?))).collect::<Result<_, Fail>>()?))
 }
 
 /// A value; an absent message is `Null`.
@@ -105,6 +105,9 @@ pub(crate) enum Op {
     SetRemove { coll: String, id: RecordId, field: String, elem: Value },
     Put { coll: String, id: RecordId, field: String, key: String, value: Value },
     Del { coll: String, id: RecordId, field: String, key: String },
+    MapAdd { coll: String, id: RecordId, field: String, key: String, delta: i64 },
+    MapSetAdd { coll: String, id: RecordId, field: String, key: String, elem: Value },
+    MapSetRemove { coll: String, id: RecordId, field: String, key: String, elem: Value },
     Delete { coll: String, id: RecordId },
     Restore { coll: String, id: RecordId },
     KvPut { coll: String, key: Vec<u8>, value: Value, expires_at: Option<u64> },
@@ -142,6 +145,23 @@ impl TryFrom<pb::WriteOp> for Op {
                 Self::Put { id: record(&p.id)?, value: value(p.value)?, coll: p.collection, field: p.field, key: p.key }
             }
             W::Del(d) => Self::Del { id: record(&d.id)?, coll: d.collection, field: d.field, key: d.key },
+            W::MapAdd(a) => {
+                Self::MapAdd { id: record(&a.id)?, delta: a.delta, coll: a.collection, field: a.field, key: a.key }
+            }
+            W::MapSetAdd(e) => Self::MapSetAdd {
+                id: record(&e.id)?,
+                elem: value(e.elem)?,
+                coll: e.collection,
+                field: e.field,
+                key: e.key,
+            },
+            W::MapSetRemove(e) => Self::MapSetRemove {
+                id: record(&e.id)?,
+                elem: value(e.elem)?,
+                coll: e.collection,
+                field: e.field,
+                key: e.key,
+            },
             W::Delete(r) => Self::Delete { id: record(&r.id)?, coll: r.collection },
             W::Restore(r) => Self::Restore { id: record(&r.id)?, coll: r.collection },
             W::KvPut(k) => {
@@ -167,7 +187,7 @@ pub(crate) fn row(r: Row) -> pb::Row {
         space: r.space.as_bytes().to_vec(),
         id: r.id.as_bytes().to_vec(),
         deleted: r.deleted,
-        fields: r.fields.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        fields: collect_map(r.fields.into_iter().map(|(k, v)| (k, v.into())).collect()),
         created_hlc: r.created.map_or(0, |s| s.hlc.as_u64()),
         updated_hlc: r.updated.hlc.as_u64(),
         created_by: r.created_by.map(|a| a.to_bytes()).unwrap_or_default(),
@@ -227,7 +247,7 @@ pub(crate) fn window(w: Window) -> pb::Window {
     pb::Window {
         id: w.id,
         stream: w.stream,
-        params: w.params.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        params: collect_map(w.params.into_iter().map(|(k, v)| (k, v.into())).collect()),
         space: w.space.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
         list_version: w.list_version,
         updated_ms: w.updated_ms,
@@ -311,6 +331,7 @@ pub(crate) fn changes(schema: &Schema, tags: &ChangeTags) -> pb::ChangesItem {
         lagged: false,
         left_spaces: tags.left.iter().map(|s| s.as_bytes().to_vec()).collect(),
         lost_claims: tags.lost_claims.iter().map(|c| c.as_bytes().to_vec()).collect(),
+        outbox: tags.outbox,
     }
 }
 
@@ -431,5 +452,27 @@ pub(crate) fn local_change(schema: &Schema, c: &ChangeSet) -> pb::LocalChange {
         }),
         records,
         kv,
+    }
+}
+
+/// A record's signature for the wire (design §7.8).
+pub(crate) fn record_signature(s: teisync::RecordSignature) -> pb::RecordSignature {
+    use teisync::SignatureStatus as S;
+    let status = match s.status {
+        S::Unsigned => pb::SignatureStatus::Unsigned,
+        S::Intact => pb::SignatureStatus::Intact,
+        S::Edited => pb::SignatureStatus::Edited,
+        S::Invalid => pb::SignatureStatus::Invalid,
+        // A status this binding doesn't know yet.
+        _ => pb::SignatureStatus::Unspecified,
+    };
+    pb::RecordSignature {
+        status: status.into(),
+        device: s.device.map(|d| d.as_bytes().to_vec()).unwrap_or_default(),
+        identity: s.identity.map(|k| k.0.to_vec()).unwrap_or_default(),
+        signed_ms: s.signed_ms,
+        signed: collect_map(s.signed.into_iter().map(|(k, v)| (k, v.into())).collect()),
+        edited: s.edited,
+        problem: s.problem.unwrap_or_default().into(),
     }
 }

@@ -431,6 +431,7 @@ impl Checker<'_> {
         self.kv_log(at, o, n);
         self.parent(at, o, n);
         self.sync(at, o, n);
+        self.signed(at, o, n);
         self.subject(at, o, n);
         self.visibility(at, o, n, None);
         self.fields(o, n);
@@ -806,6 +807,20 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether a collection's records are signed (design §7.8).
+    fn signed(&mut self, at: &str, o: &Collection, n: &Collection) {
+        if o.signed != n.signed {
+            self.care(
+                Verdict::NeedsCare,
+                "collection_signed_changed",
+                at,
+                format!("signed {} -> {}", o.signed, n.signed),
+                "Records keep the signatures they have. Turned on, records created before, and by apps still on the \
+                 old schema, verify as unsigned; turned off, devices on the new schema stop signing.",
+            );
+        }
+    }
+
     /// What a field is: its type, merge kind, and whether it syncs or holds the franking commitment.
     fn identity(&mut self, at: &str, of: &Field, nf: &Field) {
         if !same_type(self.old, self.new, &of.ty, &nf.ty) {
@@ -855,6 +870,16 @@ impl Checker<'_> {
                 format!("franking {} -> {}", of.franking, nf.franking),
                 "Apps already installed carry the franking commitment in their sealed changes, or don't, as their \
                  schema says. Add or retire a franking field instead.",
+            );
+        }
+        if of.signature != nf.signature {
+            self.care(
+                Verdict::Breaking,
+                "field_signature_changed",
+                at,
+                format!("signature {} -> {}", of.signature, nf.signature),
+                "Stored values are signatures, or app data, as the old schema says. Add or retire a signature field \
+                 instead.",
             );
         }
     }

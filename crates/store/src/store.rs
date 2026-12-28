@@ -14,6 +14,7 @@ use teisync_schema::{CollectionKind, Schema, sqlite};
 use crate::codec::{dec, enc, to_column};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
+use crate::unknown::Place;
 use crate::write::Writer;
 use crate::{StoreError, StoreKey, cipher, engine, local, recent, series};
 
@@ -48,6 +49,8 @@ pub struct Store {
     pub(crate) wall: Arc<dyn Clock>,
     listeners: Vec<Listener>,
     pub(crate) window_ttl_ms: u64,
+    /// Signs creates in `signed` collections (design §7.8), when the client gave it this device's keys.
+    pub(crate) signer: Option<Arc<dyn crate::RecordSigner>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -83,10 +86,12 @@ impl Store {
         Self::with_connection(Connection::open_in_memory()?, schema, wall)
     }
 
-    fn with_connection(conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
+    fn with_connection(mut conn: Connection, schema: Arc<Schema>, wall: Arc<dyn Clock>) -> Result<Self, StoreError> {
         conn.set_prepared_statement_cache_capacity(crate::sql::CACHE_CAPACITY);
         crate::fts::register(&conn)?;
         engine::prepare(&conn, &schema)?;
+        // What an earlier build stored as unknown and this one knows applies now (design §4.3).
+        crate::unknown::replay(&mut conn, &schema, wall.now_ms())?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
             DeviceId::from_slice(&b).ok_or_else(|| StoreError::Corrupt("device id".into()))?
         } else {
@@ -99,7 +104,16 @@ impl Store {
             None => HlcClock::new(),
         };
         crate::history::prune(&conn, &schema, wall.now_ms())?;
-        let mut store = Self { conn, schema, device, clock, wall, listeners: Vec::new(), window_ttl_ms: WINDOW_TTL_MS };
+        let mut store = Self {
+            conn,
+            schema,
+            device,
+            clock,
+            wall,
+            listeners: Vec::new(),
+            window_ttl_ms: WINDOW_TTL_MS,
+            signer: None,
+        };
         store.follow_visibility()?;
         Ok(store)
     }
@@ -282,9 +296,9 @@ impl Store {
         let stamp = Stamp::new(hlc, self.device);
         let change = ChangeId::new_random();
         let tx = self.conn.transaction()?;
-        let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall);
+        let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall, self.signer.as_deref());
         let out = f(&mut w)?;
-        let (mut ops, mut mutation, tags, before) = w.finish()?;
+        let (mut ops, mut mutation, mut tags, before) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
@@ -355,6 +369,7 @@ impl Store {
         )?;
         save_clock(&tx, &self.clock)?;
         tx.commit()?;
+        tags.outbox = true;
         self.notify(&tags);
         Ok((out, Some(change)))
     }
@@ -501,6 +516,7 @@ impl Store {
             crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
             crate::left::synced_after_all(&tx, change, space)?;
             tx.commit()?;
+            self.notify(&ChangeTags { outbox: true, ..ChangeTags::default() });
             return Ok(());
         }
         // In a space that syncs by rules, and for a restricted collection anywhere (design §6.3.2), what this device
@@ -527,8 +543,9 @@ impl Store {
     /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
-        let Some((cs, tags)) = unpend(&tx, &self.schema, change, false)? else {
-            let tags = crate::restore::repush_refused(&tx, &self.schema, change, code, message)?;
+        let Some((cs, mut tags)) = unpend(&tx, &self.schema, change, false)? else {
+            let mut tags = crate::restore::repush_refused(&tx, &self.schema, change, code, message)?;
+            tags.outbox = true;
             tx.commit()?;
             self.notify(&tags);
             return Ok(tags);
@@ -541,7 +558,12 @@ impl Store {
                 params![change.as_bytes(), cs.space_id.as_bytes(), code, message, enc(&cs)?],
             )?;
         }
+        // The refusal took the change's turn in the device sequence. A server restored from before it forgets
+        // that, so an empty copy is kept like an accepted change and goes again after a restore, taking the turn
+        // once more: without it the restored server would wait for that turn for ever (design §6.5).
+        crate::restore::keep_acked(&tx, cs.space_id, &emptied(&cs), self.wall.now_ms())?;
         tx.commit()?;
+        tags.outbox = true;
         self.notify(&tags);
         Ok(tags)
     }
@@ -568,12 +590,13 @@ impl Store {
         // Its history entry is redone from what the server made of it.
         let mut before = crate::history::Before::confirmed(true);
         let claims = crate::claims::Watch::before(&tx, &self.schema, space, &cs.ops)?;
-        for op in &cs.ops {
+        let all: Vec<&Op> = cs.ops.iter().collect();
+        for (idx, op) in cs.ops.iter().enumerate() {
             if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)? {
                 continue;
             }
             before.note(&tx, &self.schema, space, op)?;
-            apply_base(&tx, &self.schema, space, op, (seq, stamp), cs.change_id, &mut counted)?;
+            apply_base(&tx, &self.schema, space, op, (seq, stamp), (cs.change_id, Place::In(&all, idx)), &mut counted)?;
         }
         before.record(&tx, &self.schema, space, change, stamp, self.wall.now_ms())?;
         claims.after(&tx, space, &cs, (true, false), self.wall.now_ms(), &mut tags)?;
@@ -581,6 +604,7 @@ impl Store {
         mark_applied(&tx, space, change, seq, false, again)?;
         touched.extend(cs.ops);
         tags.merge(rebuild(&tx, &self.schema, space, &touched)?);
+        tags.outbox = true;
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)
@@ -633,6 +657,14 @@ impl Store {
         rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
     }
 
+    /// How many local changes wait to reach the server (as many as [`Store::pending_count`]), and how many it
+    /// refused (as many as [`Store::couldnt_sync`] lists).
+    pub fn sync_counts(&self) -> Result<(u64, u64), StoreError> {
+        let pending = u64::try_from(self.pending_count()?).unwrap_or(u64::MAX);
+        let refused = self.conn.row("SELECT count(*) FROM _ts_couldnt_sync", [], |r| r.get::<_, i64>(0))?;
+        Ok((pending, u64::try_from(refused).unwrap_or(0)))
+    }
+
     /// Changes the server refused: (change, code, message).
     pub fn couldnt_sync(&self) -> Result<Vec<(ChangeSet, String, String)>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body, code, message FROM _ts_couldnt_sync")?;
@@ -678,11 +710,7 @@ impl Store {
         tx.commit()?;
         // Copies the scrubbed pages back and empties the log, so neither file keeps old content.
         self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        let mut fresh = Self::with_connection(Connection::open_in_memory()?, self.schema.clone(), self.wall.clone())?;
-        fresh.listeners = std::mem::take(&mut self.listeners);
-        fresh.window_ttl_ms = self.window_ttl_ms;
-        let old = std::mem::replace(self, fresh);
-        old.conn.close().map_err(|(_, e)| e)?;
+        self.retire()?;
         if let Some(p) = path {
             for suffix in ["", "-wal", "-shm", "-journal"] {
                 let mut f = p.clone().into_os_string();
@@ -693,6 +721,17 @@ impl Store {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Closes the database and goes on with a fresh in-memory one with a new device id (after a wipe), so a late
+    /// call writes nothing to the file.
+    pub(crate) fn retire(&mut self) -> Result<(), StoreError> {
+        let mut fresh = Self::with_connection(Connection::open_in_memory()?, self.schema.clone(), self.wall.clone())?;
+        fresh.listeners = std::mem::take(&mut self.listeners);
+        fresh.window_ttl_ms = self.window_ttl_ms;
+        let old = std::mem::replace(self, fresh);
+        old.conn.close().map_err(|(_, e)| e)?;
         Ok(())
     }
 }
@@ -851,6 +890,7 @@ pub(crate) fn apply_one(
     // This device wrote it: its history entry, written with it, is redone (also for one going again).
     let ours = mine.is_some();
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    tags.outbox |= own;
     if let Some((_, sent)) = &mine {
         // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).
         crate::restore::keep_acked(conn, space, sent, now_ms)?;
@@ -880,13 +920,14 @@ pub(crate) fn apply_one(
     let mut before = crate::history::Before::confirmed(ours);
     // The `first_wins` fields it claims (design §4.2), as the server's order decided them so far.
     let claims = crate::claims::Watch::before(conn, schema, space, cs.ops.iter().chain(&hidden))?;
-    for op in cs.ops.iter().chain(&hidden) {
+    let all: Vec<&Op> = cs.ops.iter().chain(&hidden).collect();
+    for (idx, op) in all.iter().copied().enumerate() {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
         if recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
         }
         before.note(conn, schema, space, op)?;
-        apply_base(conn, schema, space, op, (seq, stamp), cs.change_id, &mut base)?;
+        apply_base(conn, schema, space, op, (seq, stamp), (cs.change_id, Place::In(&all, idx)), &mut base)?;
         if !own {
             apply_visible(conn, schema, space, op, (Some(seq), stamp), cs.change_id, &mut tags, &mut visible)?;
         }
@@ -909,16 +950,20 @@ pub(crate) fn apply_one(
 pub(crate) type CountedIn = BTreeMap<(CollectionId, RecordId), Counted>;
 
 /// Every device skips an op that can't apply in the same way, so a refused op isn't an error here.
-/// `at`: the seq the server gave the change, and its stamp.
+/// `at`: the seq the server gave the change, and its stamp. `(change, place)`: the change and where the op is in it.
 pub(crate) fn apply_base(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     op: &Op,
     (seq, stamp): (Seq, Stamp),
-    change: ChangeId,
+    (change, place): (ChangeId, crate::unknown::Place<'_>),
     counted: &mut CountedIn,
 ) -> Result<(), StoreError> {
+    // An op of a newer kind: skipped, and kept for a build that knows it (design §4.3).
+    if op.is_unknown() {
+        return crate::unknown::note_op(conn, space, (change, place.k()), (seq, stamp), op);
+    }
     // Series chunks have one copy, visible from the start (see `series`); the tags go with the visible apply.
     if series::apply(conn, schema, space, op, &mut ChangeTags::default())? {
         return Ok(());
@@ -935,6 +980,10 @@ pub(crate) fn apply_base(
                 return Ok(());
             }
             let mut rec = load_base(conn, space, coll, id)?.unwrap_or_else(|| Record::new(coll, id));
+            // A write a field state of a newer kind holds off, kept like an unknown op.
+            if let Some(held) = rec.blocked(op) {
+                crate::unknown::note_op(conn, space, (change, place.k()), (seq, stamp), &held)?;
+            }
             let (kind_of, policy) = kinds(schema, coll);
             let counted = counted.entry((coll, id)).or_default();
             let _ = rec.apply_op(op, stamp, change, Some(seq), &kind_of, policy, counted);
@@ -1057,6 +1106,9 @@ pub(crate) fn save_base(conn: &Connection, space: SpaceId, rec: &Record) -> Resu
         "INSERT OR REPLACE INTO _ts_base (space, coll, id, state) VALUES (?1, ?2, ?3, ?4)",
         params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?],
     )?;
+    if rec.holds_unknown() {
+        crate::unknown::note_record(conn, space, rec)?;
+    }
     Ok(())
 }
 
@@ -1240,7 +1292,7 @@ pub(crate) fn rebuild(
 }
 
 /// A space's mode from the last handshake's grants, if this device has one.
-fn grant_mode(conn: &Connection, space: SpaceId) -> Result<Option<SpaceMode>, StoreError> {
+pub(crate) fn grant_mode(conn: &Connection, space: SpaceId) -> Result<Option<SpaceMode>, StoreError> {
     let mode: Option<i16> =
         conn.row("SELECT mode FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0)).optional()?;
     Ok(mode.and_then(SpaceMode::from_code))

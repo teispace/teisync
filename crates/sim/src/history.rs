@@ -7,7 +7,9 @@
 //! `teisync_merge`: the highest stamp for `lww` (the first write when one change writes a field twice), the lowest
 //! for `immutable`, the largest value for `max`, the sum of every contribution for `counter`, an observed-remove set
 //! from the removes' observed adds, the highest stamp per key for `map` (the last write within a change) and for kv
-//! entries (the first), the largest (smallest) integer per key for `map<max>` (`map<min>`), the delete register, and who created and last wrote each record. Then:
+//! entries (the first), the largest (smallest) integer per key for `map<max>` (`map<min>`), a counter and an
+//! observed-remove set per key for `map<counter>` and `map<set>`, the delete register, and who created and last wrote
+//! each record. Then:
 //!
 //! - **no accepted write lost, no phantom value:** the converged state equals that model, field by field, so a write
 //!   the server acknowledged that went missing, one counted twice, or a value nobody wrote all show up;
@@ -49,6 +51,10 @@ struct Want {
     sets: BTreeMap<FieldTag, SetWant>,
     /// `map`: per key, the winning stamp and value (`None`: deleted).
     maps: BTreeMap<FieldTag, BTreeMap<String, (Stamp, Option<Value>)>>,
+    /// `map<counter>`: per key, the sum of every change's contributions.
+    map_counters: BTreeMap<FieldTag, BTreeMap<String, i64>>,
+    /// `map<set>`: per key, a set's elements.
+    map_sets: BTreeMap<FieldTag, BTreeMap<String, SetWant>>,
 }
 
 /// A kv key's winning write.
@@ -78,6 +84,9 @@ pub(crate) struct History {
     /// Whether the server was restored from a backup: the restored server orders what it lost anew, so a
     /// `first_wins` claim's seq (and its winner) may change once, as devices read the new log.
     restored: bool,
+    /// Changes the server refused for good. A device pushes an empty copy of one again after a restore, to take its
+    /// turn in its sequence: in the log it is empty.
+    refused: BTreeSet<ChangeId>,
 }
 
 impl History {
@@ -88,6 +97,7 @@ impl History {
             seen: (0..devices).map(|_| Seen::default()).collect(),
             reads: 0,
             restored: false,
+            refused: BTreeSet::new(),
         }
     }
 
@@ -103,6 +113,40 @@ impl History {
             return Err(format!("change {id} committed twice (dev{other} and dev{dev})"));
         }
         Ok(())
+    }
+
+    /// The server refused device `dev`'s change `change` for good (a strict ref at no live record): the device undoes
+    /// its effects, so what it read of the records the change wrote may go back. Their reads start over.
+    pub(crate) fn refused(&mut self, dev: usize, change: ChangeId) {
+        self.refused.insert(change);
+        let Some((_, cs)) = self.changes.get(&change) else { return };
+        let space = cs.space_id;
+        let touched: BTreeSet<(CollectionId, RecordId)> =
+            cs.ops.iter().filter_map(|op| op.record().map(|r| (op.collection(), r))).collect();
+        let keys: BTreeSet<(u32, &[u8])> = cs
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } => Some((coll.0, key.as_slice())),
+                _ => None,
+            })
+            .collect();
+        let seen = &mut self.seen[dev];
+        seen.records.retain(|(s, c, r), _| *s != space || !touched.contains(&(*c, *r)));
+        seen.kv.retain(|(s, c, k), _| *s != space || !keys.contains(&(*c, k.as_slice())));
+    }
+
+    /// Whether change `change` points a strict ref at a record (null clears one and is never refused).
+    pub(crate) fn points_strict_ref(&self, change: ChangeId) -> bool {
+        let Some((_, cs)) = self.changes.get(&change) else { return false };
+        let strict = |coll: CollectionId, tag: FieldTag| {
+            self.schema.by_id(coll).and_then(|c| c.field_by_tag(tag)).is_some_and(|f| f.strict)
+        };
+        cs.ops.iter().any(|op| match op {
+            Op::Create { coll, fields, .. } => fields.iter().any(|(t, v)| strict(*coll, *t) && !v.is_null()),
+            Op::Set { coll, tag, value, .. } => strict(*coll, *tag) && !value.is_null(),
+            _ => false,
+        })
     }
 
     fn kind(&self, coll: CollectionId, tag: FieldTag) -> MergeKind {
@@ -219,17 +263,12 @@ impl History {
                 ) if b < a => {
                     return Err(format!("field {} went from stamp {a:?} to {b:?}", tag.0));
                 }
-                (_, FieldState::Set(a), FieldState::Set(b)) => {
-                    for (e, old_e) in a {
-                        let Some(new_e) = b.get(e) else {
-                            return Err(format!("set field {} forgot an element", tag.0));
-                        };
-                        // Removes only grow, and an add once seen is either still there or removed since.
-                        if !old_e.removed.is_subset(&new_e.removed)
-                            || old_e.adds.iter().any(|c| !new_e.adds.contains(c) && !new_e.removed.contains(c))
-                        {
-                            return Err(format!("set field {} forgot an add or a remove it had seen", tag.0));
-                        }
+                (_, FieldState::Set(a), FieldState::Set(b)) => set_forward(a, b, *tag)?,
+                (_, FieldState::MapSet(a), FieldState::MapSet(b)) => {
+                    let empty = BTreeMap::new();
+                    for (key, old_elems) in a {
+                        set_forward(old_elems, b.get(key).unwrap_or(&empty), *tag)
+                            .map_err(|e| format!("{e} (key {key:?})"))?;
                     }
                 }
                 (kind @ (MergeKind::MapMax | MergeKind::MapMin), FieldState::Map(a), FieldState::Map(b)) => {
@@ -351,7 +390,9 @@ impl History {
         let mut records: BTreeMap<(CollectionId, RecordId), Want> = BTreeMap::new();
         let mut kv: BTreeMap<(u32, Vec<u8>), KvWant> = BTreeMap::new();
         for (id, (_, cs)) in &self.changes {
-            let Some(&seq) = logged.get(id).filter(|_| cs.space_id == space) else { continue };
+            let Some(&seq) = logged.get(id).filter(|_| cs.space_id == space && !self.refused.contains(id)) else {
+                continue;
+            };
             let stamp = Stamp::new(cs.hlc, cs.device_id);
             // A counter counts a change once, as the sum of what it gave the field.
             for op in &cs.ops {
@@ -392,6 +433,20 @@ impl History {
             }
             Op::Add { tag, delta, .. } => {
                 *w.counters.entry(*tag).or_default() += delta;
+                edit(w);
+            }
+            Op::MapAdd { tag, key, delta, .. } => {
+                *w.map_counters.entry(*tag).or_default().entry(key.clone()).or_default() += delta;
+                edit(w);
+            }
+            Op::MapSetAdd { tag, key, elem, .. } => {
+                let keyed = w.map_sets.entry(*tag).or_default().entry(key.clone()).or_default();
+                keyed.entry(elem.canonical()).or_default().0.insert(change);
+                edit(w);
+            }
+            Op::MapSetRemove { tag, key, elem, observed, .. } => {
+                let keyed = w.map_sets.entry(*tag).or_default().entry(key.clone()).or_default();
+                keyed.entry(elem.canonical()).or_default().1.extend(observed.iter().copied());
                 edit(w);
             }
             Op::Reset { tag, generation, value, .. } => {
@@ -446,6 +501,27 @@ impl History {
             },
             MergeKind::FirstWins => {}
             MergeKind::Counter => *w.counters.entry(tag).or_default() += int(value).unwrap_or(0),
+            MergeKind::MapCounter => {
+                if let Value::Map(kv) = value {
+                    let m = w.map_counters.entry(tag).or_default();
+                    for (k, v) in kv {
+                        *m.entry(k.clone()).or_default() += int(v).unwrap_or(0);
+                    }
+                }
+            }
+            MergeKind::MapSet => {
+                if let Value::Map(kv) = value {
+                    let m = w.map_sets.entry(tag).or_default();
+                    for (k, v) in kv {
+                        let keyed = m.entry(k.clone()).or_default();
+                        if let Value::List(items) = v {
+                            for e in items {
+                                keyed.entry(e.canonical()).or_default().0.insert(change);
+                            }
+                        }
+                    }
+                }
+            }
             MergeKind::Max | MergeKind::Min if self.resettable(coll, tag) => self.rank(w, coll, tag, 0, value),
             MergeKind::Max | MergeKind::Min => {
                 let max = self.kind(coll, tag) == MergeKind::Max;
@@ -544,6 +620,7 @@ impl History {
         tags.extend(w.registers.keys().chain(w.extremes.keys()).chain(w.ranked.keys()).chain(w.counters.keys()));
         tags.extend(w.claims.keys());
         tags.extend(w.sets.keys().chain(w.maps.keys()));
+        tags.extend(w.map_counters.keys().chain(w.map_sets.keys()));
         for tag in tags {
             let have = r.fields.get(&tag);
             let ok = match self.kind(r.coll, tag) {
@@ -569,23 +646,30 @@ impl History {
                     (Some(FieldState::Register { value, .. }), None) => int(value).is_none(),
                     _ => false,
                 },
-                MergeKind::Set => {
-                    let want = w.sets.get(&tag);
-                    match have {
-                        Some(FieldState::Set(m)) => {
-                            let empty = BTreeMap::new();
-                            let want = want.unwrap_or(&empty);
-                            m.len() == want.len()
-                                && want.iter().all(|(e, (adds, removed))| {
-                                    m.get(e).is_some_and(|el| {
-                                        el.removed == *removed && el.adds == adds.difference(removed).copied().collect()
-                                    })
-                                })
-                        }
-                        None => want.is_none_or(BTreeMap::is_empty),
-                        _ => false,
+                MergeKind::Set => match have {
+                    Some(FieldState::Set(m)) => set_is(m, w.sets.get(&tag)),
+                    None => w.sets.get(&tag).is_none_or(BTreeMap::is_empty),
+                    _ => false,
+                },
+                MergeKind::MapCounter => match (have, w.map_counters.get(&tag)) {
+                    (Some(FieldState::MapCounter(m)), want) => {
+                        let empty = BTreeMap::new();
+                        let want = want.unwrap_or(&empty);
+                        m.len() == want.len() && want.iter().all(|(k, v)| m.get(k).is_some_and(|t| t.value() == *v))
                     }
-                }
+                    (None, want) => want.is_none_or(BTreeMap::is_empty),
+                    _ => false,
+                },
+                MergeKind::MapSet => match (have, w.map_sets.get(&tag)) {
+                    (Some(FieldState::MapSet(m)), want) => {
+                        let empty = BTreeMap::new();
+                        let want = want.unwrap_or(&empty);
+                        m.len() == want.len()
+                            && want.iter().all(|(k, elems)| m.get(k).is_some_and(|h| set_is(h, Some(elems))))
+                    }
+                    (None, want) => want.is_none_or(BTreeMap::is_empty),
+                    _ => false,
+                },
                 MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin => match (have, w.maps.get(&tag)) {
                     (Some(FieldState::Map(m)), Some(want)) => m == want,
                     (Some(FieldState::Map(m)), None) => m.is_empty(),
@@ -642,6 +726,8 @@ impl History {
             MergeKind::Set => format!("{:?}", w.sets.get(&tag)),
             MergeKind::Map | MergeKind::MapMax | MergeKind::MapMin => format!("{:?}", w.maps.get(&tag)),
             MergeKind::FirstWins => format!("the claim (seq, value) {:?}", w.claims.get(&tag)),
+            MergeKind::MapCounter => format!("sums per key {:?}", w.map_counters.get(&tag)),
+            MergeKind::MapSet => format!("sets per key {:?}", w.map_sets.get(&tag)),
             _ => format!("{:?}", w.registers.get(&tag)),
         }
     }
@@ -675,6 +761,35 @@ fn claim_forward(old: &FieldState, new: &FieldState, tag: FieldTag) -> R<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// A set's elements once seen stay: removes only grow, and an add once seen is either still there or removed since.
+fn set_forward(
+    a: &BTreeMap<Vec<u8>, teisync_merge::SetElement>,
+    b: &BTreeMap<Vec<u8>, teisync_merge::SetElement>,
+    tag: FieldTag,
+) -> R<()> {
+    for (e, old_e) in a {
+        let Some(new_e) = b.get(e) else {
+            return Err(format!("set field {} forgot an element", tag.0));
+        };
+        if !old_e.removed.is_subset(&new_e.removed)
+            || old_e.adds.iter().any(|c| !new_e.adds.contains(c) && !new_e.removed.contains(c))
+        {
+            return Err(format!("set field {} forgot an add or a remove it had seen", tag.0));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a set's elements are what the history says: each element's adds no remove observed, and its removes.
+fn set_is(m: &BTreeMap<Vec<u8>, teisync_merge::SetElement>, want: Option<&SetWant>) -> bool {
+    let empty = BTreeMap::new();
+    let want = want.unwrap_or(&empty);
+    m.len() == want.len()
+        && want.iter().all(|(e, (adds, removed))| {
+            m.get(e).is_some_and(|el| el.removed == *removed && el.adds == adds.difference(removed).copied().collect())
+        })
 }
 
 fn int(v: &Value) -> Option<i64> {
@@ -846,6 +961,20 @@ mod tests {
         assert!(h.check_space(space(), &logged(&all), &[NOTE], &lost, None).is_err());
         h.read(0, space(), &good.values().cloned().collect::<Vec<_>>(), &[], &[NOTE]).unwrap();
         assert!(h.read(0, space(), &lost.values().cloned().collect::<Vec<_>>(), &[], &[NOTE]).is_err());
+    }
+
+    /// A change the server refused counts for nothing, even once its empty copy is in the log (pushed again after a
+    /// restore to take its turn); and the device that undid it may read its records going back.
+    #[test]
+    fn a_refused_change_counts_for_nothing() {
+        let all = changes();
+        let mut h = committed(&all);
+        let undone = merged(&h, &all[..2]);
+        h.read(0, space(), &merged(&h, &all).into_values().collect::<Vec<_>>(), &[], &[NOTE]).unwrap();
+        assert!(h.check_space(space(), &logged(&all), &[NOTE], &undone, None).is_err());
+        h.refused(0, all[2].change_id);
+        h.check_space(space(), &logged(&all), &[NOTE], &undone, None).unwrap();
+        h.read(0, space(), &undone.into_values().collect::<Vec<_>>(), &[], &[NOTE]).unwrap();
     }
 
     #[test]

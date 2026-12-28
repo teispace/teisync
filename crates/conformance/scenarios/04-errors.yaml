@@ -1,0 +1,14 @@
+name: Writes the schema doesn't allow fail locally with stable kinds and change nothing
+schema: |
+  version = 1
+  [collections.note]
+  id = 1
+  fields = { body = { tag = 1, type = "text" } }
+spaces:
+  home: { members: [alice] }
+devices: { a: alice }
+steps:
+  - write: { device: a, space: home, ops: [{ create: { collection: nope, id: x } }], error: not_found }
+  - write: { device: a, space: home, ops: [{ create: { collection: note, id: n1, fields: { missing: 1 } } }], error: not_found }
+  - write: { device: a, space: home, ops: [{ create: { collection: note, id: n2, fields: { body: x } } }, { add: { collection: note, id: n2, field: body, delta: 1 } }], error: invalid }
+  - expect: { device: a, space: home, collection: note, count: 0 }

@@ -7,6 +7,8 @@
 //!   [`pq`] once the recipient published an ML-KEM key.
 //! - [`child`]: the epoch keys of a space with a parent, wrapped once under the parent's epoch key.
 //! - [`membership`]: the signed, ordered membership log of a space.
+//! - [`mls`]: large private groups (phase 2): MLS messages in the key log, their checks against the membership log,
+//!   and epoch keys from an MLS group's exporter, with the MLS library behind a trait.
 //! - [`delivery`]: account cards, key events between devices, and secrets sealed at rest on a device.
 //! - [`recovery`]: recovery codes as envelopes around the account root key.
 //! - [`contacts`]: recovery contacts: the root key split among trusted accounts (Shamir), given back by a threshold.
@@ -18,6 +20,8 @@
 //! - `share` (feature `share`): share links, snapshots sealed under a secret kept in the link's URL fragment, and
 //!   the copies of live messages sealed for a link's holders.
 //! - [`share_proof`]: the proof a link's holder gives that it opened the link, to follow its live part.
+//! - `mls_spike` (features `mls-spike`, `mls-spike-pq`): the MLS library spike of #186 (mls-rs), measurements only, not an API.
+//! - [`signed`]: signed records: a device's signature over what a record's create wrote, kept in the record.
 //!
 //! Every HKDF `info` and AEAD associated data starts with `teisync/v1/<purpose>` (`teisync/v2/` for what only the
 //! hybrid format uses). Secrets are zeroised on drop and never printed.
@@ -35,6 +39,12 @@ pub mod invite;
 pub mod keys;
 pub mod link;
 pub mod membership;
+pub mod mls;
+#[cfg(feature = "mls")]
+pub mod mls_rs;
+#[cfg(feature = "mls-spike")]
+#[doc(hidden)]
+pub mod mls_spike;
 pub mod notice;
 pub mod policy;
 pub mod pq;
@@ -44,6 +54,7 @@ pub mod sealed;
 #[cfg(feature = "share")]
 pub mod share;
 pub mod share_proof;
+pub mod signed;
 pub mod wrap;
 
 pub use error::CryptoError;

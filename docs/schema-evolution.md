@@ -12,8 +12,8 @@ release by release. The rules themselves are in [design §5.2](design.md#52-sche
   (`upgrade_required`), so every node runs the new schema before any app built with it ships. Raise `version` with
   every change.
 - **Additive is safe.** New collections, fields, indexes and channels need nothing special.
-- **What a field is can't change in place.** A new type, merge kind, `local`, `franking` or encryption key means a new
-  field beside the old one, filled from it (a backfill), with the old one deprecated and then retired.
+- **What a field is can't change in place.** A new type, merge kind, `local`, `franking`, `signature` or encryption
+  key means a new field beside the old one, filled from it (a backfill), with the old one deprecated and then retired.
 - **Names can change through aliases.** A renamed field keeps its old name in `aliases`. Backends and devices may
   still write by it, and devices rename the column. What the server sends out (events, the read API, exports) uses
   the new name from the deploy on.

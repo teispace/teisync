@@ -51,6 +51,10 @@ public data class Todo(
     public val readUpTo: Map<String, Long>?,
     /** `best_streak`: i64, merged max, resettable. */
     public val bestStreak: Long?,
+    /** `tallies`: map<i64>, merged map<counter>. */
+    public val tallies: Map<String, Long>?,
+    /** `reactions`: map<set<uuid>>, merged map<set>. */
+    public val reactions: Map<String, List<ByteString>>?,
 ) {
     /** `estimate`, the old name of `estimate_hours`. */
     @Deprecated("Renamed to estimateHours", ReplaceWith("estimateHours"))
@@ -82,6 +86,8 @@ public data class Todo(
                 grid = TeisyncRecordValue.field(row, "grid", { v0 -> TeisyncRecordValue.list(v0, { v1 -> TeisyncRecordValue.list(v1, TeisyncRecordValue::int) }) }),
                 readUpTo = TeisyncRecordValue.field(row, "read_up_to", { v0 -> TeisyncRecordValue.map(v0, TeisyncRecordValue::int) }),
                 bestStreak = TeisyncRecordValue.field(row, "best_streak", TeisyncRecordValue::int),
+                tallies = TeisyncRecordValue.field(row, "tallies", { v0 -> TeisyncRecordValue.map(v0, TeisyncRecordValue::int) }),
+                reactions = TeisyncRecordValue.field(row, "reactions", { v0 -> TeisyncRecordValue.map(v0, { v1 -> TeisyncRecordValue.list(v1, TeisyncRecordValue::uuid) }) }),
             )
 
         /**
@@ -105,6 +111,8 @@ public data class Todo(
             grid: List<List<Long>>? = null,
             readUpTo: Map<String, Long>? = null,
             bestStreak: Long? = null,
+            tallies: Map<String, Long>? = null,
+            reactions: Map<String, List<ByteString>>? = null,
         ): TeisyncWriteOp {
             val _fields = LinkedHashMap<String, TeisyncValue>()
             if (title != null) _fields["title"] = TeisyncValues.text(title)
@@ -122,6 +130,8 @@ public data class Todo(
             if (grid != null) _fields["grid"] = TeisyncValues.list(grid.map { e0 -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.int(e1) }) })
             if (readUpTo != null) _fields["read_up_to"] = TeisyncValues.map(readUpTo.mapValues { (_, e0) -> TeisyncValues.int(e0) })
             if (bestStreak != null) _fields["best_streak"] = TeisyncValues.int(bestStreak)
+            if (tallies != null) _fields["tallies"] = TeisyncValues.map(tallies.mapValues { (_, e0) -> TeisyncValues.int(e0) })
+            if (reactions != null) _fields["reactions"] = TeisyncValues.map(reactions.mapValues { (_, e0) -> TeisyncValues.list(e0.map { e1 -> TeisyncValues.uuid(e1) }) })
             return TeisyncOps.create(COLLECTION, _fields, id)
         }
 
@@ -207,6 +217,18 @@ public data class Todo(
         public fun resetBestStreak(id: ByteString, value: Long?): TeisyncWriteOp =
             TeisyncOps.reset(COLLECTION, id, "best_streak", if (value == null) TeisyncValues.NULL else TeisyncValues.int(value))
 
+        /** Adds [delta] (may be negative) to [key] of `tallies`. */
+        public fun addTallies(id: ByteString, key: String, delta: Long): TeisyncWriteOp =
+            TeisyncOps.mapAdd(COLLECTION, id, "tallies", key, delta)
+
+        /** Adds an element to [key] of `reactions`. */
+        public fun addReactions(id: ByteString, key: String, element: ByteString): TeisyncWriteOp =
+            TeisyncOps.mapSetAdd(COLLECTION, id, "reactions", key, TeisyncValues.uuid(element))
+
+        /** Removes an element from [key] of `reactions`. */
+        public fun removeReactions(id: ByteString, key: String, element: ByteString): TeisyncWriteOp =
+            TeisyncOps.mapSetRemove(COLLECTION, id, "reactions", key, TeisyncValues.uuid(element))
+
         /** Moves a record to Trash. */
         public fun delete(id: ByteString): TeisyncWriteOp = TeisyncOps.delete(COLLECTION, id)
 
@@ -220,6 +242,24 @@ public data class Todo(
         /** The `todo` records in a space, oldest first; [trash] lists deleted ones instead. */
         public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<Todo> =
             client.list(space, COLLECTION, trash).map(::fromRow)
+
+        /**
+         * A `todo` record, live: [get] now, then again each time a change touches the collection in the space and
+         * the record is different ([TeisyncClient.observe]).
+         */
+        public fun observe(client: TeisyncClient, space: ByteString, id: ByteString): kotlinx.coroutines.flow.Flow<Todo?> =
+            client.observe(setOf(COLLECTION), space) { get(client, space, id) }
+
+        /**
+         * The `todo` records in a space, live: [list] now, then again each time a change touches them and the list
+         * is different ([TeisyncClient.observe]).
+         */
+        public fun observeList(
+            client: TeisyncClient,
+            space: ByteString,
+            trash: Boolean = false,
+        ): kotlinx.coroutines.flow.Flow<List<Todo>> =
+            client.observe(setOf(COLLECTION), space) { list(client, space, trash) }
     }
 }
 
@@ -296,5 +336,23 @@ public data class UserProfile(
         /** The `user_profile` records in a space, oldest first; [trash] lists deleted ones instead. */
         public suspend fun list(client: TeisyncClient, space: ByteString, trash: Boolean = false): List<UserProfile> =
             client.list(space, COLLECTION, trash).map(::fromRow)
+
+        /**
+         * A `user_profile` record, live: [get] now, then again each time a change touches the collection in the space and
+         * the record is different ([TeisyncClient.observe]).
+         */
+        public fun observe(client: TeisyncClient, space: ByteString, id: ByteString): kotlinx.coroutines.flow.Flow<UserProfile?> =
+            client.observe(setOf(COLLECTION), space) { get(client, space, id) }
+
+        /**
+         * The `user_profile` records in a space, live: [list] now, then again each time a change touches them and the list
+         * is different ([TeisyncClient.observe]).
+         */
+        public fun observeList(
+            client: TeisyncClient,
+            space: ByteString,
+            trash: Boolean = false,
+        ): kotlinx.coroutines.flow.Flow<List<UserProfile>> =
+            client.observe(setOf(COLLECTION), space) { list(client, space, trash) }
     }
 }

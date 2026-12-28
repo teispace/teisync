@@ -127,6 +127,21 @@ const ENGINE_DDL: &[&str] = &[
     // kv entries: visible and confirmed state.
     "CREATE TABLE IF NOT EXISTS _ts_kv (space BLOB NOT NULL, coll INTEGER NOT NULL, key BLOB NOT NULL, \
      entry BLOB NOT NULL, base BLOB, PRIMARY KEY (space, coll, key)) WITHOUT ROWID",
+    // Ops the confirmed state couldn't take, kept for a build that can (design §4.3): an op of a newer kind, or a
+    // write a field state of a newer kind held off, with the change, seq and stamp, in the order they came, and the
+    // record when this build can tell it (NULL for an op of a newer kind). `k` counts the equal ops before it in the
+    // change, so equal ops stay apart and a change met again (whatever copy of it) notes nothing twice.
+    "CREATE TABLE IF NOT EXISTS _ts_unknown (n INTEGER PRIMARY KEY, space BLOB NOT NULL, change_id BLOB NOT NULL, \
+     k INTEGER NOT NULL, seq INTEGER NOT NULL, hlc INTEGER NOT NULL, device BLOB NOT NULL, coll INTEGER, id BLOB, \
+     op BLOB NOT NULL, UNIQUE (change_id, op, k))",
+    "CREATE INDEX IF NOT EXISTS _ts_unknown_rec ON _ts_unknown (space, coll, id)",
+    // Records whose confirmed state holds a field state of a newer kind.
+    "CREATE TABLE IF NOT EXISTS _ts_unknown_state (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // Records a snapshot of a readable or server space replaced while ops of a newer kind up to its seq were kept:
+    // such an op, once read, isn't applied to them again (the server folded it in).
+    "CREATE TABLE IF NOT EXISTS _ts_unknown_snap (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     upto INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     // Changes already applied (dedupe), with their server seq.
     "CREATE TABLE IF NOT EXISTS _ts_applied (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      seq INTEGER NOT NULL) WITHOUT ROWID",
@@ -151,6 +166,10 @@ const ENGINE_DDL: &[&str] = &[
     // A member device's signing key and the account that certified it (NULL: stored before it was kept).
     "CREATE TABLE IF NOT EXISTS _ts_key_device (space BLOB NOT NULL, device BLOB NOT NULL, sign BLOB NOT NULL, \
      account BLOB, PRIMARY KEY (space, device)) WITHOUT ROWID",
+    // A space's MLS group on this device (#186), by kind: its state (sealed by the caller), its ratchet tree in pages
+    // (public), key packages members posted (public), this device's own key package secret (sealed), bookkeeping.
+    "CREATE TABLE IF NOT EXISTS _ts_key_mls (space BLOB NOT NULL, kind INTEGER NOT NULL, id BLOB NOT NULL, \
+     bytes BLOB NOT NULL, PRIMARY KEY (space, kind, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_franking (space BLOB NOT NULL, id BLOB NOT NULL, commitment BLOB NOT NULL, \
      tag BLOB NOT NULL, PRIMARY KEY (space, id)) WITHOUT ROWID",
     // The account each device that wrote a record here writes for, in readable and server spaces (design §14.1,
@@ -161,8 +180,17 @@ const ENGINE_DDL: &[&str] = &[
 
 /// Columns added to engine tables after they first shipped: (table, column, type). A database made before gets
 /// them when it opens; rows it holds read NULL there.
+/// What a column of [`ENGINE_COLUMNS`] holds for the rows there when it is added.
+const ENGINE_BACKFILL: &[(&str, &str, &str)] = &[
+    // Outbox changes from before: they may have gone up already, with no answer back (#445).
+    ("_ts_outbox", "sent", "UPDATE _ts_outbox SET sent = 1"),
+];
+
 const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_key_device", "account", "BLOB"),
+    // An outbox change's pushes: NULL never pushed; 1 pushed to this server; 2 pushed before a server restore, so
+    // the old server may have taken it without its answer coming back (design §6.5, #445).
+    ("_ts_outbox", "sent", "INTEGER"),
     // The blob field a queued upload is for and its media type (design §9, upload policies).
     ("_ts_blob", "field", "TEXT"),
     ("_ts_blob", "media_type", "TEXT"),
@@ -202,6 +230,11 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
     for (table, column, ty) in ENGINE_COLUMNS {
         if !columns(&tx, table)?.iter().any(|c| c == column) {
             tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
+            for (t, c, fill) in ENGINE_BACKFILL {
+                if t == table && c == column {
+                    tx.execute(fill, [])?;
+                }
+            }
         }
     }
     for c in schema.collections.values() {

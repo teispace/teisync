@@ -945,8 +945,27 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         timed("key_event_last", self.0.key_event_last(t, s, kind, epoch)).await
     }
 
+    async fn key_event_count(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+        since_ms: i64,
+    ) -> Result<u64, StoreError> {
+        timed("key_event_count", self.0.key_event_count(t, s, kind, sender, since_ms)).await
+    }
+
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         timed("key_head", self.0.key_head(t, s)).await
+    }
+
+    async fn put_mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32, tree: &[u8]) -> Result<(), StoreError> {
+        timed("put_mls_tree", self.0.put_mls_tree(t, s, epoch, tree)).await
+    }
+
+    async fn mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32) -> Result<Option<Vec<u8>>, StoreError> {
+        timed("mls_tree", self.0.mls_tree(t, s, epoch)).await
     }
 
     async fn space_blob_bytes(&self, t: TenantId, s: SpaceId) -> Result<u64, StoreError> {

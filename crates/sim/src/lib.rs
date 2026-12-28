@@ -22,7 +22,8 @@
 //!
 //! After the chaos the network heals and the run checks:
 //! - **no lost writes:** every change the server acknowledged is in its log, and every change a device committed
-//!   reached the log (none was refused or dropped);
+//!   reached the log (none was refused or dropped, but for a strict ref the server refused with `missing_ref`
+//!   because its note was in Trash or never created: that change goes to "Couldn't sync" and is undone);
 //! - **convergence:** each device's stored state equals a fresh device that only read the server's log, and the
 //!   server's materialised records in readable spaces; in the private space every device holds the same state and
 //!   the server only ever held ciphertext;
@@ -52,7 +53,8 @@
 //! the newer one with a new epoch (`SyncStore::new_epoch`, or the epoch row deleted for `migrate` to find, by
 //! turns), so the writes it acknowledged since the backup are gone from it. Devices see the new epoch, push again the
 //! change sets they kept and read every space again, and post again the private space's key events they signed:
-//! the checks above hold all the same. A restore that would lose a revocation (the account box) is skipped.
+//! the checks above hold all the same. A restore that would lose a revocation (the account box), or the second
+//! account's addition to the private space, is skipped.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -77,7 +79,9 @@ mod history;
 
 use history::History;
 
-/// The app schema the simulated devices use: one of each common merge kind, and a kv collection.
+/// The app schema the simulated devices use: a note with a field of each merge kind (`lww`, `max`, `min`, `counter`,
+/// `set`, `map`, `map<max>`, `map<min>`, `map<counter>`, `map<set>`, `immutable`, resettable `max` and `min`,
+/// `first_wins`, `ref` and a strict `ref`, design §4.2), a merge group, and a kv collection.
 pub const SCHEMA: &str = r#"
 version = 1
 [collections.note]
@@ -96,6 +100,13 @@ lon   = { tag = 8, type = "f64", merge_group = "position" }
 seen  = { tag = 9, type = "map<i64>", merge = "map<max>" }
 best  = { tag = 10, type = "i64", merge = "max", resettable = true }
 claim = { tag = 11, type = "text", merge = "first_wins" }
+votes = { tag = 12, type = "map<i64>", merge = "map<counter>" }
+reacts = { tag = 13, type = "map<set<text>>", merge = "map<set>" }
+low   = { tag = 14, type = "i64", merge = "min" }
+first = { tag = 15, type = "map<i64>", merge = "map<min>" }
+worst = { tag = 16, type = "i64", merge = "min", resettable = true }
+pin   = { tag = 17, type = "ref<note>", strict = true }
+link  = { tag = 18, type = "ref<note>" }
 [collections.prefs]
 id = 2
 kind = "kv"
@@ -291,6 +302,8 @@ pub struct Report {
     pub restores: u64,
     /// Device reads the history checked (a record or kv entry, each time a device's state was read).
     pub reads: u64,
+    /// Changes the server refused for good with `missing_ref`: a strict ref at no live note (design §4.2).
+    pub missing_refs: u64,
 }
 
 /// A failed run: what broke, and the last things that happened.
@@ -419,6 +432,13 @@ struct Device {
     committed: BTreeSet<ChangeId>,
     /// Changes the server told this device it holds.
     acked: BTreeSet<ChangeId>,
+    /// Changes this device pushes again after the last restore that it hasn't seen the restored server hold yet: what
+    /// it kept to push again, and what waits in its outbox, which the old server may have taken (and other devices
+    /// read) without its answer reaching the device.
+    owed: BTreeSet<ChangeId>,
+    /// Changes the server refused for good with `missing_ref`: a strict ref at a note in Trash or never created
+    /// (design §4.2). They go to "Couldn't sync" and their effects are undone.
+    refused: BTreeSet<ChangeId>,
     /// The device id (kept across restarts by the database).
     id: teisync_foundation::DeviceId,
 }
@@ -477,6 +497,8 @@ struct Backup {
     path: PathBuf,
     revoked: Option<usize>,
     box_pending: bool,
+    /// Whether the second account was in the private space yet.
+    second_added: bool,
 }
 
 /// At most this many restores in a run.
@@ -717,6 +739,8 @@ impl Sim {
             next_tick: 0,
             committed: BTreeSet::new(),
             acked: BTreeSet::new(),
+            owed: BTreeSet::new(),
+            refused: BTreeSet::new(),
             id,
         })
     }
@@ -782,6 +806,9 @@ impl Sim {
             if changed {
                 self.event(i, Event::KeysChanged)?;
             }
+        } else if let Some(&last) = posted.seqs.last() {
+            // As the SDK does: they come through the sync connection, and the device holds what waits on them.
+            d.ring.hold(&mut d.store, space, last).map_err(err("hold"))?;
         }
         self.relay_keys(&posted)?;
         Ok(false)
@@ -982,10 +1009,29 @@ impl Sim {
                     match o {
                         PushOutcome::Accepted(_) | PushOutcome::Rewritten(..) => {
                             self.devs[i].acked.insert(*change);
+                            self.devs[i].owed.remove(change);
                         }
                         PushOutcome::Duplicate(_) => {
                             self.devs[i].acked.insert(*change);
+                            self.devs[i].owed.remove(change);
                             self.report.duplicates += 1;
+                        }
+                        // A strict ref at a note in Trash or never created: refused, as design §4.2 says. A push
+                        // sent again after its answer was lost gets the refusal the server remembered, which keeps
+                        // the code only.
+                        PushOutcome::Rejected {
+                            retryable: false,
+                            kind: teisync_foundation::ErrorKind::Invalid,
+                            message,
+                        } if message.starts_with("missing_ref")
+                            || (message == "invalid" && self.history.points_strict_ref(*change)) =>
+                        {
+                            self.log(format!("dev{i}: change {change} refused: {message}"));
+                            if self.devs[i].refused.insert(*change) {
+                                self.report.missing_refs += 1;
+                            }
+                            self.devs[i].owed.remove(change);
+                            self.history.refused(i, *change);
                         }
                         PushOutcome::Rejected { retryable: false, kind, message } => {
                             return Err(format!(
@@ -1252,6 +1298,11 @@ impl Sim {
             }
             self.devs[i].online = false;
             self.reset(i, "revoked")?;
+            // The gateway ends the device's sessions at once (`DeviceRemoved`): what it sent that hasn't reached the
+            // server yet never counts.
+            for c in self.conns.values_mut().filter(|c| c.dev == i) {
+                c.up.frames.clear();
+            }
             let server = self.server.as_ref().ok_or("no server")?;
             self.rt.block_on(server.revoke_device(self.tenant, account, self.devs[i].id)).map_err(err("revoke"))?;
             self.revocation.device = Some(i);
@@ -1318,6 +1369,7 @@ impl Sim {
     }
 
     /// One random local transaction on device `i`.
+    #[allow(clippy::too_many_lines)] // one arm per kind of write, so every merge kind is in one place
     fn write(&mut self, i: usize) -> R<()> {
         if Some(i) == self.revocation.device {
             return Ok(());
@@ -1356,6 +1408,13 @@ impl Sim {
                 d.store.get(space, "note", rec).is_ok_and(|row| row.is_some())
             })
             .collect();
+        // Notes the device shows live (not in Trash): what it points a strict ref at.
+        let live: Vec<bool> = (0..6u8)
+            .map(|n| {
+                let rec = RecordId::derived(space, schema_coll, &[n]);
+                d.store.get(space, "note", rec).is_ok_and(|row| row.is_some_and(|r| !r.deleted))
+            })
+            .collect();
         let ((), change) = d
             .store
             .write(space, |w| {
@@ -1372,6 +1431,23 @@ impl Sim {
                         // A first_wins claim now and then (a null claims nothing).
                         1 if v % 5 == 0 => w.set("note", rec, "claim", format!("c{}", v % 7))?,
                         1 if v % 5 == 1 => w.set("note", rec, "claim", Value::Null)?,
+                        // A strict ref at a note the device shows live (the server refuses it, `missing_ref`,
+                        // when a delete got there first); now and then at one nobody created (always refused in
+                        // readable spaces), or cleared; or a plain ref, which may dangle.
+                        1 if v % 5 == 2 => {
+                            let n = (v / 5) % 8;
+                            let pin = match live.get(n as usize) {
+                                Some(true) | None => {
+                                    Value::Uuid(*RecordId::derived(space, schema_coll, &[n as u8]).as_bytes())
+                                }
+                                Some(false) => Value::Null,
+                            };
+                            w.set("note", rec, "pin", pin)?;
+                        }
+                        1 if v % 5 == 3 => {
+                            let to = RecordId::derived(space, schema_coll, &[((v / 5) % 7) as u8]);
+                            w.set("note", rec, "link", Value::Uuid(*to.as_bytes()))?;
+                        }
                         1 => w.set("note", rec, "title", word.as_str())?,
                         // Half of a merge group on a note the device holds (the store writes the other half with
                         // it), or the whole group.
@@ -1385,12 +1461,27 @@ impl Sim {
                         // reset past it.
                         3 if *held && v % 4 == 0 => w.reset("note", rec, "best", (v % 10) as i64)?,
                         3 if *held && v % 4 == 1 => w.set("note", rec, "best", (v % 100) as i64)?,
+                        // A resettable min, likewise; a plain min.
+                        3 if *held && v % 8 == 2 => w.reset("note", rec, "worst", (v % 100) as i64)?,
+                        3 if *held && v % 8 == 6 => w.set("note", rec, "worst", (v % 10) as i64)?,
+                        3 if v % 4 == 3 => w.set("note", rec, "low", (v as i64) - 500)?,
                         3 => w.set("note", rec, "odo", (v as i64) - 100)?,
+                        // Now and then a key of a `map<counter>` or a `map<set>` instead of the plain kind.
+                        4 if v % 3 == 0 => {
+                            w.map_add("note", rec, "votes", &format!("k{}", (v / 3) % 3), (v % 7) as i64 - 3)?;
+                        }
                         4 => w.add("note", rec, "stars", (v % 7) as i64 - 3)?,
+                        5 if v % 3 == 0 => {
+                            w.map_set_add("note", rec, "reacts", &format!("k{}", v % 2), format!("t{}", v % 4))?;
+                        }
                         5 => w.set_add("note", rec, "tags", format!("t{}", v % 4))?,
+                        6 if v % 3 == 0 => {
+                            w.map_set_remove("note", rec, "reacts", &format!("k{}", v % 2), format!("t{}", v % 4))?;
+                        }
                         6 => w.set_remove("note", rec, "tags", format!("t{}", v % 4))?,
                         7 if v % 2 == 0 => w.put("note", rec, "meta", &format!("k{}", v % 3), (v % 50) as i64)?,
-                        7 => w.put("note", rec, "seen", &format!("k{}", v % 3), (v % 50) as i64)?,
+                        7 if v % 4 == 1 => w.put("note", rec, "seen", &format!("k{}", v % 3), (v % 50) as i64)?,
+                        7 => w.put("note", rec, "first", &format!("k{}", v % 3), (v % 50) as i64)?,
                         8 => w.delete("note", rec)?,
                         9 => w.restore("note", rec)?,
                         _ => {
@@ -1624,6 +1715,8 @@ impl Sim {
         }
         fresh.committed = std::mem::take(&mut old.committed);
         fresh.acked = std::mem::take(&mut old.acked);
+        fresh.owed = std::mem::take(&mut old.owed);
+        fresh.refused = std::mem::take(&mut old.refused);
         fresh.online = old.online;
         // The old store and engine are dropped here, as when the app is killed.
         self.devs[i] = fresh;
@@ -1661,13 +1754,24 @@ impl Sim {
             conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(err("busy timeout"))?;
             let to = path.to_str().ok_or("backup path")?;
             conn.execute("VACUUM INTO ?1", [to]).map_err(err("backup"))?;
-            self.backup =
-                Some(Backup { path, revoked: self.revocation.device, box_pending: self.revocation.box_pending });
+            self.backup = Some(Backup {
+                path,
+                revoked: self.revocation.device,
+                box_pending: self.revocation.box_pending,
+                second_added: self.second_added,
+            });
             self.log("server backed up");
             return Ok(());
         };
         if b.revoked != self.revocation.device || b.box_pending != self.revocation.box_pending {
             self.log("restore skipped: it would lose a revocation");
+            return Ok(());
+        }
+        // Nor one that would lose the second account's addition to the private space: memberships that began after
+        // the restore point are lost like other writes (design §6.5), and the second account's devices drop the space
+        // once the restored server refuses them, with what they wrote there.
+        if b.second_added != self.second_added {
+            self.log("restore skipped: it would lose the second account's addition");
             return Ok(());
         }
         self.crash_server()?;
@@ -1690,18 +1794,38 @@ impl Sim {
         };
         self.db = db;
         self.resyncing = (0..self.devs.len()).filter(|i| Some(*i) != self.revocation.device).collect();
+        for i in self.resyncing.clone() {
+            self.devs[i].owed = self.will_push_again(i)?;
+        }
         self.log(format!("server restored from its backup ({how})"));
         Ok(())
     }
 
-    /// Lets go of the devices that are live again after a restore with nothing left to push again.
+    /// Lets go of the devices that are live again after a restore with nothing left to push again: what they kept to
+    /// push again, and every change they made before it, which the old server may have taken (and other devices
+    /// read) while its answer never reached them, so it waits in their outbox.
     fn resynced(&mut self) -> R<()> {
+        if self.server.is_none() {
+            return Ok(());
+        }
         let mut done = Vec::new();
-        for &i in &self.resyncing {
+        let mut logged: Option<BTreeSet<ChangeId>> = None;
+        for i in self.resyncing.clone() {
             let d = &self.devs[i];
-            if d.engine.status() == teisync_client::SyncStatus::Live
-                && d.store.repush_count().map_err(err("repush"))? == 0
+            if d.engine.status() != teisync_client::SyncStatus::Live
+                || d.store.repush_count().map_err(err("repush"))? != 0
             {
+                continue;
+            }
+            // The device may learn that the restored server holds one from the log it reads again, not an answer.
+            if !d.owed.is_empty() {
+                if logged.is_none() {
+                    logged = Some(self.logged()?);
+                }
+                let logged = logged.as_ref().ok_or("logged")?;
+                self.devs[i].owed.retain(|c| !logged.contains(c));
+            }
+            if self.devs[i].owed.is_empty() {
                 done.push(i);
             }
         }
@@ -1709,6 +1833,42 @@ impl Sim {
             self.resyncing.remove(&i);
         }
         Ok(())
+    }
+
+    /// What device `i` pushes once it sees a restore's new epoch: its outbox, and the accepted changes it kept for
+    /// [`teisync_store::ACKED_RETAIN_MS`] (`_ts_acked`, within its byte budget) or still has queued from a restore
+    /// before. One accepted longer ago is past what a restore takes back (design §6.5), so nothing waits on it.
+    fn will_push_again(&self, i: usize) -> R<BTreeSet<ChangeId>> {
+        let d = &self.devs[i];
+        let since = d.store_now(&self.clock).saturating_sub(teisync_store::ACKED_RETAIN_MS);
+        let since = Value::I64(i64::try_from(since).unwrap_or(i64::MAX));
+        let mut out = BTreeSet::new();
+        for (sql, args) in [
+            ("SELECT change_id FROM _ts_outbox", vec![]),
+            ("SELECT change_id FROM _ts_acked WHERE acked_ms >= ?1", vec![since]),
+            ("SELECT change_id FROM _ts_repush", vec![]),
+        ] {
+            for row in d.store.query(sql, &args).map_err(err("kept changes"))? {
+                if let Some(Value::Bytes(b)) = row.first() {
+                    out.extend(ChangeId::from_slice(b));
+                }
+            }
+        }
+        // As the history knows its changes.
+        out.retain(|c| d.committed.contains(c));
+        Ok(out)
+    }
+
+    /// Every change in the server's logs.
+    fn logged(&self) -> R<BTreeSet<ChangeId>> {
+        let mut spaces = vec![self.shared, self.board];
+        spaces.extend(self.personal.iter().copied());
+        spaces.extend(self.private);
+        let mut out = BTreeSet::new();
+        for s in spaces {
+            out.extend(self.server_log(s)?.into_iter().map(|c| c.change_id));
+        }
+        Ok(out)
     }
 
     fn step(&mut self) -> R<()> {
@@ -1834,7 +1994,10 @@ impl Sim {
             if d.conn.is_none() || d.engine.status() != teisync_client::SyncStatus::Live {
                 return Ok(false);
             }
-            if !d.ring.unannounced().is_empty() || d.ring.settling() {
+            // A certificate this device posted may still be on its way to it: `unannounced` doesn't ask for it again
+            // meanwhile, so the hold counts here.
+            if !d.ring.unannounced().is_empty() || d.ring.settling() || self.private.is_some_and(|p| d.ring.holding(p))
+            {
                 return Ok(false);
             }
             for s in self.spaces_of(i) {
@@ -1994,18 +2157,24 @@ impl Sim {
         self.report.logged = logged.len() as u64;
         self.check_history(&spaces)?;
         for (i, d) in self.devs.iter().enumerate() {
-            if let Some(c) = d.acked.iter().find(|c| !logged.contains(c)) {
+            // A change the server refused with `missing_ref` after a restore (which orders what it lost anew) was
+            // acknowledged by the server before it.
+            if let Some(c) = d.acked.iter().find(|c| !logged.contains(c) && !d.refused.contains(c)) {
                 return Err(format!("dev{i}: change {c} was acknowledged but is not in the server's log"));
             }
             // A revoked device's unsent writes are lost with it.
             if Some(i) == self.revocation.device {
                 continue;
             }
-            if let Some(c) = d.committed.iter().find(|c| !logged.contains(c)) {
+            if let Some(c) = d.committed.iter().find(|c| !logged.contains(c) && !d.refused.contains(c)) {
                 return Err(format!("dev{i}: change {c} was committed locally but never reached the server"));
             }
             if let Ok(cs) = d.store.couldnt_sync()
-                && let Some((cs, code, msg)) = cs.first()
+                && let Some((cs, code, msg)) = cs.iter().find(|(cs, code, msg)| {
+                    !(d.refused.contains(&cs.change_id)
+                        && code == "invalid"
+                        && (msg.starts_with("missing_ref") || msg == "invalid"))
+                })
             {
                 return Err(format!("dev{i}: change {} couldn't sync: {code} {msg}", cs.change_id));
             }

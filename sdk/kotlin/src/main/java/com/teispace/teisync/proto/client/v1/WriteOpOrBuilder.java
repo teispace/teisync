@@ -297,5 +297,64 @@ public interface WriteOpOrBuilder extends
    */
   com.teispace.teisync.proto.client.v1.WriteOp.Set getReset();
 
+  /**
+   * <pre>
+   * (16 is taken by another op: redirect.)
+   * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+   * @return Whether the mapAdd field is set.
+   */
+  boolean hasMapAdd();
+  /**
+   * <pre>
+   * (16 is taken by another op: redirect.)
+   * Adds to one key of a map&lt;counter&gt; field: each key is a counter.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapAdd map_add = 17;</code>
+   * @return The mapAdd.
+   */
+  com.teispace.teisync.proto.client.v1.WriteOp.MapAdd getMapAdd();
+
+  /**
+   * <pre>
+   * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+   * @return Whether the mapSetAdd field is set.
+   */
+  boolean hasMapSetAdd();
+  /**
+   * <pre>
+   * Adds an element to one key of a map&lt;set&gt; field: each key is a set.
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_add = 18;</code>
+   * @return The mapSetAdd.
+   */
+  com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem getMapSetAdd();
+
+  /**
+   * <pre>
+   * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+   * @return Whether the mapSetRemove field is set.
+   */
+  boolean hasMapSetRemove();
+  /**
+   * <pre>
+   * Removes an element from one key of a map&lt;set&gt; field (the adds this device has seen).
+   * </pre>
+   *
+   * <code>.teisync.client.v1.WriteOp.MapSetElem map_set_remove = 19;</code>
+   * @return The mapSetRemove.
+   */
+  com.teispace.teisync.proto.client.v1.WriteOp.MapSetElem getMapSetRemove();
+
   public com.teispace.teisync.proto.client.v1.WriteOp.OpCase getOpCase();
 }

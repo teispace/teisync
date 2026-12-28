@@ -1,0 +1,36 @@
+# Signing comes on with a new signature field (design §7.8); an existing field never becomes the signature.
+=== old
+version = 1
+[collections.service]
+id = 1
+fields = { work = { tag = 1, type = "text" } }
+[collections.receipt]
+id = 2
+fields = { total = { tag = 1, type = "i64" }, proof = { tag = 2, type = "bytes", merge = "immutable" } }
+=== new
+version = 2
+[collections.service]
+id = 1
+signed = true
+fields = { work = { tag = 1, type = "text" }, sig = { tag = 2, type = "bytes", signature = true } }
+[collections.receipt]
+id = 2
+signed = true
+fields = { total = { tag = 1, type = "i64" }, proof = { tag = 2, type = "bytes", signature = true } }
+=== report
+schema 1 -> 2: 1 breaking, 2 needing care, 1 compatible
+
+breaking [field_signature_changed] receipt.proof: signature false -> true
+  Stored values are signatures, or app data, as the old schema says. Add or retire a signature field instead.
+
+needs care [collection_signed_changed] collection service: signed false -> true
+  Records keep the signatures they have. Turned on, records created before, and by apps still on the old schema, verify as unsigned; turned off, devices on the new schema stop signing.
+
+needs care [collection_signed_changed] collection receipt: signed false -> true
+  Records keep the signatures they have. Turned on, records created before, and by apps still on the old schema, verify as unsigned; turned off, devices on the new schema stop signing.
+
+compatible [field_added] service.sig: added (tag 2, bytes)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

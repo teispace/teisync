@@ -1,0 +1,2 @@
+change: §1: the Android client library's budget is 4.5 MB compressed (was 4.25 MB); iOS and the other platforms stay under 4 MB. `size_android_arm64` in `crates/bench/budgets.toml` follows, with its baseline moved to main's measurement of 2026-12-24 (4.18 MB, run 51566056953)
+why: Owner's decision of 2026-12-25 (#186): room for Redirect (#415) and MLS on mls-rs (about +0.2 MB), with separate work to shrink the library

@@ -196,3 +196,42 @@ async fn a_local_copy_never_takes_a_synced_files_bytes() {
     drop(client);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A wipe that keeps the local spaces (#169, sign-out keeping guest data): the account's records, keys and files go,
+/// the local spaces and their files stay for the next client opened on the same path, under a new device id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wipe_keeping_local_spaces_keeps_them_and_their_files() {
+    let dir = scratch();
+    let c = open(&dir);
+    let device = c.read(|s| Ok(s.device_id())).unwrap();
+    let account = SpaceId::new_v7(1);
+    let theirs = c.attach(account, b"account photo", FileMode::Sealed, "image/jpeg", None).unwrap();
+    let (synced, _) =
+        c.write(account, |w| w.create("note", [("title", "synced".into()), ("photo", theirs.clone())])).unwrap();
+    let guest = c.create_local_space("guest").unwrap();
+    let mine = c.attach(guest, b"guest photo", FileMode::Sealed, "image/jpeg", None).unwrap();
+    let (note, _) = c.write(guest, |w| w.create("note", [("title", "kept".into()), ("photo", mine.clone())])).unwrap();
+    let staged = |v: &Value| {
+        let Value::Blob(b) = v else { panic!("not a file") };
+        dir.join("files").join("up").join(teisync_blobs::BlobRef::from_bytes(b).unwrap().blob_id.to_hex())
+    };
+    assert!(staged(&theirs).exists() && staged(&mine).exists());
+
+    c.wipe_keeping_local().unwrap();
+    assert!(!staged(&theirs).exists(), "the account's staged upload is gone");
+    assert!(staged(&mine).exists(), "the local space's file stays");
+    // The client is spent: it reads an empty in-memory database.
+    assert!(c.read(|s| s.get(guest, "note", note)).unwrap().is_none());
+    drop(c);
+
+    let c = open(&dir);
+    assert_ne!(c.read(|s| Ok(s.device_id())).unwrap(), device, "a new device id");
+    assert_eq!(c.local_spaces().unwrap().iter().map(|l| l.space).collect::<Vec<_>>(), vec![guest]);
+    assert_eq!(c.read(|s| s.get(guest, "note", note)).unwrap().unwrap().get("title"), Value::from("kept"));
+    assert_eq!(c.fetch(&mine).await.unwrap(), b"guest photo");
+    assert!(c.read(|s| s.get(account, "note", synced)).unwrap().is_none());
+    assert!(c.unsynced().unwrap().is_empty(), "nothing of the account is left to upload");
+    assert_eq!(c.upload_state(&theirs).unwrap(), None);
+    drop(c);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

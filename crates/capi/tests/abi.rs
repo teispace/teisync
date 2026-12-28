@@ -27,7 +27,7 @@ const SCHEMA: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, best = { tag = 3, type = "i64", merge = "max", resettable = true } }
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" }, best = { tag = 3, type = "i64", merge = "max", resettable = true }, votes = { tag = 4, type = "map<i64>", merge = "map<counter>" }, reacts = { tag = 5, type = "map<set<text>>", merge = "map<set>" } }
 fts = ["body"]
 history_days = 90
 [collections.prefs]
@@ -311,6 +311,52 @@ fn reset_starts_a_max_over() {
     }
     let wrong = e.call::<pb::WriteReply>(Method::Write, &field(write_op::Op::Reset, "likes", 1));
     assert_eq!(wrong.unwrap_err().code(), ErrorCode::Invalid);
+}
+
+/// `map<counter>` and `map<set>` (design §4.2): `map_add`, `map_set_add` and `map_set_remove` write one key; a plain
+/// `add` doesn't fit a `map<counter>`.
+#[test]
+fn counter_and_set_maps_take_their_ops() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let id = e.create(space, "hi");
+    let write = |op: write_op::Op| -> Result<pb::WriteReply, _> {
+        e.call(
+            Method::Write,
+            &pb::WriteRequest {
+                space: space.as_bytes().to_vec(),
+                ops: vec![pb::WriteOp { op: Some(op) }],
+                mutation: None,
+            },
+        )
+    };
+    let add = |key: &str, delta| {
+        write_op::Op::MapAdd(write_op::MapAdd {
+            collection: "note".into(),
+            id: id.clone(),
+            field: "votes".into(),
+            key: key.into(),
+            delta,
+        })
+    };
+    let elem = |key: &str, v: &str| write_op::MapSetElem {
+        collection: "note".into(),
+        id: id.clone(),
+        field: "reacts".into(),
+        key: key.into(),
+        elem: Some(Value::from(v).into()),
+    };
+    write(add("yes", 2)).unwrap();
+    write(add("yes", 1)).unwrap();
+    write(write_op::Op::MapSetAdd(elem("up", "ana"))).unwrap();
+    write(write_op::Op::MapSetAdd(elem("up", "bo"))).unwrap();
+    write(write_op::Op::MapSetRemove(elem("up", "ana"))).unwrap();
+    let row = e.get(space, &id).unwrap();
+    assert_eq!(text(&row, "votes"), Value::Map([("yes".to_owned(), Value::I64(3))].into()));
+    assert_eq!(text(&row, "reacts"), Value::Map([("up".to_owned(), Value::List(vec!["bo".into()]))].into()));
+    let plain =
+        write_op::Op::Add(write_op::Add { collection: "note".into(), id: id.clone(), field: "votes".into(), delta: 1 });
+    assert_eq!(write(plain).unwrap_err().code(), ErrorCode::Invalid);
 }
 
 /// Lost `first_wins` claims (design §4.2): none offline (no claim is decided before the server orders it); dismissing
@@ -972,6 +1018,62 @@ fn ephemeral_grants_and_recovery_codes_locally() {
     assert_eq!(heard.next().0, TsyncStatus::Cancelled);
 }
 
+/// Signed records (#168, design §7.8): an engine with an account signs its creates in a `signed` collection, and
+/// VERIFY_RECORD names the signer and says whether the record still verifies; without an account such a create fails.
+#[test]
+fn a_signed_record_verifies_through_the_abi() {
+    let schema = r#"
+version = 1
+[collections.service]
+id = 1
+signed = true
+fields = { work = { tag = 1, type = "text" }, sig = { tag = 9, type = "bytes", signature = true } }
+"#;
+    let space = SpaceId::new_v7(1);
+    let write = |e: &Engine, op: write_op::Op| {
+        let req = pb::WriteRequest {
+            space: space.as_bytes().to_vec(),
+            ops: vec![pb::WriteOp { op: Some(op) }],
+            mutation: None,
+        };
+        e.call::<pb::WriteReply>(Method::Write, &req)
+    };
+    let create = || {
+        write_op::Op::Create(write_op::Create {
+            collection: "service".into(),
+            id: vec![],
+            fields: [("work".to_owned(), Value::from("new chain").into())].into(),
+        })
+    };
+    let plain = Engine::open(&pb::OpenRequest { schema: schema.into(), ..Default::default() }).unwrap().0;
+    assert_eq!(write(&plain, create()).unwrap_err().code(), ErrorCode::Invalid, "signing needs an account");
+
+    let req = pb::OpenRequest { schema: schema.into(), account_root: vec![9; 32], ..Default::default() };
+    let (e, opened) = Engine::open(&req).unwrap();
+    let id = write(&e, create()).unwrap().created.remove(0);
+    let verify = |id: Vec<u8>| {
+        let req = pb::VerifyRecordRequest { space: space.as_bytes().to_vec(), collection: "service".into(), id };
+        e.call::<pb::VerifyRecordReply>(Method::VerifyRecord, &req).unwrap().signature
+    };
+    let sig = verify(id.clone()).unwrap();
+    assert_eq!(sig.status(), pb::SignatureStatus::Intact);
+    let card = e.call::<pb::AccountCardReply>(Method::AccountCard, &pb::AccountCardRequest::default()).unwrap();
+    assert_eq!((sig.device, sig.identity), (opened.device_id, card.identity));
+    assert_eq!(sig.signed.get("work").cloned().map(|v| Value::try_from(v).unwrap()), Some(Value::from("new chain")));
+    assert!(sig.edited.is_empty() && sig.problem.is_empty() && sig.signed_ms > 0);
+
+    let edit = write_op::Op::Set(write_op::Set {
+        collection: "service".into(),
+        id: id.clone(),
+        field: "work".into(),
+        value: Some(Value::from("new chain and tyre").into()),
+    });
+    write(&e, edit).unwrap();
+    let sig = verify(id).unwrap();
+    assert_eq!((sig.status(), sig.edited), (pb::SignatureStatus::Edited, vec!["work".to_owned()]));
+    assert_eq!(verify(SpaceId::new_v7(2).as_bytes().to_vec()), None, "no such record");
+}
+
 #[test]
 fn invitations_say_what_they_need() {
     let e = Engine::local();
@@ -1173,6 +1275,147 @@ fn export_a_space_and_import_it_into_a_local_one() {
     assert_eq!(e.call::<pb::ImportSpaceReply>(Method::ImportSpace, &req).unwrap_err().code(), ErrorCode::Invalid);
     let req = pb::ImportSpaceRequest { path: dir.join("nope.zip").display().to_string() };
     assert_eq!(e.call::<pb::ImportSpaceReply>(Method::ImportSpace, &req).unwrap_err().code(), ErrorCode::Io);
+    drop(e);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sign-out through the C ABI (design §8b, #213): what is unsynced, a flush that can't move it offline, a copy kept
+/// in a local space, discarding the rest, then the local space imported back and deleted.
+#[test]
+fn sign_out_keeps_a_local_copy_and_discards_the_rest() {
+    use pb::copy_to_local_request::What;
+
+    let e = Engine::local();
+    let account = SpaceId::new_v7(1);
+    let one = e.create(account, "one");
+    let two = e.create(account, "two");
+    let unsynced: pb::UnsyncedReply = e.call(Method::Unsynced, &pb::UnsyncedRequest {}).unwrap();
+    assert_eq!((unsynced.changes, unsynced.uploads), (2, 0));
+    // Offline (never started): nothing moves, and what is left comes back once the timeout passes.
+    let left: pb::UnsyncedReply = e.call(Method::Flush, &pb::FlushRequest { timeout_ms: 50 }).unwrap();
+    assert_eq!((left.changes, left.uploads), (2, 0));
+    let pending: pb::PendingReply = e.call(Method::Pending, &pb::PendingRequest::default()).unwrap();
+    let ids: Vec<Vec<u8>> = pending.changes.iter().map(|c| c.change_id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+
+    // A local space to keep a copy in.
+    let made: pb::CreateLocalSpaceReply =
+        e.call(Method::CreateLocalSpace, &pb::CreateLocalSpaceRequest { kind: "guest".into() }).unwrap();
+    let guest = SpaceId::from_slice(&made.space).unwrap();
+    let listed: pb::LocalSpacesReply = e.call(Method::LocalSpaces, &pb::LocalSpacesRequest {}).unwrap();
+    assert_eq!(listed.spaces.len(), 1);
+    assert_eq!((listed.spaces[0].space.as_slice(), listed.spaces[0].kind.as_str()), (made.space.as_slice(), "guest"));
+    assert!(listed.spaces[0].created_ms > 0);
+
+    let copy = |what| pb::CopyToLocalRequest { target: made.space.clone(), what: Some(what) };
+    let some = copy(What::Changes(pb::CopyChanges { changes: vec![ids[1].clone()] }));
+    let copied: pb::CopyToLocalReply = e.call(Method::CopyToLocal, &some).unwrap();
+    assert_eq!(copied.copied, 1);
+    assert!(e.get(guest, &one).is_none());
+    assert_eq!(text(&e.get(guest, &two).unwrap(), "body"), Value::from("two"));
+    let copied: pb::CopyToLocalReply = e.call(Method::CopyToLocal, &copy(What::Pending(pb::CopyPending {}))).unwrap();
+    assert_eq!(copied.copied, 2);
+    assert_eq!(text(&e.get(guest, &one).unwrap(), "body"), Value::from("one"));
+    // Nothing said what to copy; a target that syncs.
+    let none = pb::CopyToLocalRequest { target: made.space.clone(), what: None };
+    assert_eq!(e.call::<pb::CopyToLocalReply>(Method::CopyToLocal, &none).unwrap_err().code(), ErrorCode::Invalid);
+    let synced =
+        pb::CopyToLocalRequest { target: account.as_bytes().to_vec(), what: Some(What::Space(made.space.clone())) };
+    assert_eq!(e.call::<pb::CopyToLocalReply>(Method::CopyToLocal, &synced).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Discard: the account's records go back to what the server had (nothing); the copy stays.
+    let bad = pb::DiscardPendingRequest { changes: vec![vec![1, 2, 3]] };
+    assert_eq!(e.call::<pb::DiscardPendingReply>(Method::DiscardPending, &bad).unwrap_err().code(), ErrorCode::Invalid);
+    let _: pb::DiscardPendingReply =
+        e.call(Method::DiscardPending, &pb::DiscardPendingRequest { changes: ids }).unwrap();
+    let unsynced: pb::UnsyncedReply = e.call(Method::Unsynced, &pb::UnsyncedRequest {}).unwrap();
+    assert_eq!((unsynced.changes, unsynced.uploads), (0, 0));
+    let left: pb::UnsyncedReply = e.call(Method::Flush, &pb::FlushRequest { timeout_ms: u64::MAX }).unwrap();
+    assert_eq!((left.changes, left.uploads), (0, 0), "nothing to wait for, whatever the timeout");
+    assert!(e.get(account, &one).is_none() && e.get(account, &two).is_none());
+    assert!(e.get(guest, &one).is_some() && e.get(guest, &two).is_some());
+
+    // Signed in again: the copy goes into the account's space and syncs, once.
+    let import = pb::ImportLocalRequest { from: made.space.clone(), into: account.as_bytes().to_vec() };
+    let imported: pb::ImportLocalReply = e.call(Method::ImportLocal, &import).unwrap();
+    assert_eq!((imported.records, imported.entries, imported.chunks), (2, 0, 0));
+    assert_eq!(imported.duplicates, vec![]);
+    assert_eq!(text(&e.get(account, &two).unwrap(), "body"), Value::from("two"));
+    let unsynced: pb::UnsyncedReply = e.call(Method::Unsynced, &pb::UnsyncedRequest {}).unwrap();
+    assert!(unsynced.changes > 0);
+    let again: pb::ImportLocalReply = e.call(Method::ImportLocal, &import).unwrap();
+    assert_eq!(again.records, 0, "idempotent");
+
+    let gone = pb::DeleteLocalSpaceRequest { space: made.space.clone() };
+    let _: pb::DeleteLocalSpaceReply = e.call(Method::DeleteLocalSpace, &gone).unwrap();
+    let listed: pb::LocalSpacesReply = e.call(Method::LocalSpaces, &pb::LocalSpacesRequest {}).unwrap();
+    assert_eq!(listed.spaces, vec![]);
+    assert!(e.get(guest, &one).is_none());
+    let synced = pb::DeleteLocalSpaceRequest { space: account.as_bytes().to_vec() };
+    let err = e.call::<pb::DeleteLocalSpaceReply>(Method::DeleteLocalSpace, &synced).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+}
+
+/// `METHOD_WIPE` (design §8b, sign-out and a removed device): keeping the local spaces leaves them in the file for
+/// the next engine, under a new device id; a full wipe removes the file. Either way the engine is spent.
+#[test]
+fn wipe_keeping_local_spaces_then_everything() {
+    let dir = std::env::temp_dir().join(format!("teisync-capi-wipe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("device.db");
+    let open = || {
+        let req = pb::OpenRequest { schema: SCHEMA.into(), path: db.display().to_string(), ..Default::default() };
+        Engine::open(&req).unwrap()
+    };
+    let (e, first) = open();
+    let account = SpaceId::new_v7(1);
+    let id = e.create(account, "kept words");
+    let path = dir.join("space.zip").display().to_string();
+    let req = pb::ExportSpaceRequest { space: account.as_bytes().to_vec(), path: path.clone() };
+    let _: pb::ExportSpaceReply = e.call(Method::ExportSpace, &req).unwrap();
+    let back: pb::ImportSpaceReply = e.call(Method::ImportSpace, &pb::ImportSpaceRequest { path }).unwrap();
+    let local = SpaceId::from_slice(&back.space).unwrap();
+    let gone = e.create(account, "account words");
+    let bad = pb::WipeRequest { keep_local: true }.encode_to_vec().into_iter().chain([0xff]).collect::<Vec<_>>();
+    let ctx = Ctx::new();
+    let call = unsafe { tsync_v1_call(e.0, Method::Wipe as u32, bad.as_ptr(), bad.len(), Some(on_event), ctx.raw()) };
+    assert_ne!(call, 0);
+    assert_eq!(ctx.next().0, TsyncStatus::Error, "a request that doesn't decode wipes nothing");
+    assert!(e.get(account, &id).is_some());
+
+    let _: pb::WipeReply = e.call(Method::Wipe, &pb::WipeRequest { keep_local: true }).unwrap();
+    // Spent: every later call and stream is refused.
+    let refused = e.call::<pb::GetReply>(
+        Method::Get,
+        &pb::GetRequest { space: local.as_bytes().to_vec(), collection: "note".into(), id: id.clone() },
+    );
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Invalid);
+    let again = e.call::<pb::WipeReply>(Method::Wipe, &pb::WipeRequest::default());
+    assert_eq!(again.unwrap_err().code(), ErrorCode::Invalid);
+    let ctx = Ctx::new();
+    let s = e.stream(Method::Status, &ctx);
+    e.credit(s, 1);
+    let (status, bytes) = ctx.next();
+    assert_eq!(status, TsyncStatus::Error);
+    assert_eq!(pb::Error::decode(bytes.as_slice()).unwrap().code(), ErrorCode::Invalid);
+    drop(e);
+    assert!(db.exists(), "the file stays for the local spaces");
+
+    // The next engine on the same path finds the local space, its search index built again, and nothing else.
+    let (e, second) = open();
+    assert_ne!(second.device_id, first.device_id, "a new device id");
+    assert_eq!(text(&e.get(local, &id).unwrap(), "body"), Value::from("kept words"));
+    assert!(e.get(account, &id).is_none() && e.get(account, &gone).is_none());
+    let search = |text: &str| {
+        let req = pb::SearchRequest { collection: "note".into(), text: text.into(), ..Default::default() };
+        e.call::<pb::SearchReply>(Method::Search, &req).unwrap().hits
+    };
+    assert_eq!(search("kept").len(), 1);
+    assert_eq!(search("account"), vec![]);
+
+    // A full wipe removes the database files.
+    let _: pb::WipeReply = e.call(Method::Wipe, &pb::WipeRequest::default()).unwrap();
+    assert!(!db.exists());
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1473,4 +1716,27 @@ fields = { photo = { tag = 1, type = "blob", variants = { thumb = { max = 32, fo
     }
     drop(e);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sync_info_and_conflicts_through_the_abi() {
+    let e = Engine::local();
+    let space = SpaceId::new_v7(1);
+    let info: pb::SyncInfoReply = e.call(Method::SyncInfo, &pb::SyncInfoRequest {}).unwrap();
+    assert_eq!(
+        (info.status(), info.pending, info.uploads, info.couldnt_sync, info.last_error),
+        (pb::SyncStatus::Stopped, 0, 0, 0, None)
+    );
+    let id = e.create(space, "hi");
+    let info: pb::SyncInfoReply = e.call(Method::SyncInfo, &pb::SyncInfoRequest {}).unwrap();
+    assert_eq!(info.pending, 1);
+
+    let req = pb::ConflictsRequest { space: space.as_bytes().to_vec(), collection: "note".into(), id };
+    let c: pb::ConflictsReply = e.call(Method::Conflicts, &req).unwrap();
+    assert_eq!(c.conflicts, vec![]);
+    let req = pb::ConflictedRequest { space: space.as_bytes().to_vec(), collection: "note".into() };
+    let c: pb::ConflictedReply = e.call(Method::Conflicted, &req).unwrap();
+    assert_eq!(c.ids, Vec::<Vec<u8>>::new());
+    let bad = pb::ConflictedRequest { space: space.as_bytes().to_vec(), collection: "nope".into() };
+    assert!(e.call::<pb::ConflictedReply>(Method::Conflicted, &bad).is_err());
 }

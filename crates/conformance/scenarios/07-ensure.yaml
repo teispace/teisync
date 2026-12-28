@@ -1,0 +1,32 @@
+name: The one record for a key gets the same derived id on every device, and devices that ensure it offline converge to one
+schema: |
+  version = 1
+  [collections.settings]
+  id = 1
+  fields = { theme = { tag = 1, type = "text" }, opens = { tag = 2, type = "i64", merge = "counter" } }
+spaces:
+  home: { members: [alice] }
+devices: { phone: alice, laptop: alice }
+steps:
+  - online: [phone, laptop]
+  - offline: [phone, laptop]
+  - write:
+      device: phone
+      space: home
+      ops:
+        - { ensure: { collection: settings, key: main, id: s, fields: { theme: light } } }
+        - { add: { collection: settings, id: s, field: opens, delta: 1 } }
+  - write:
+      device: laptop
+      space: home
+      ops:
+        - { ensure: { collection: settings, key: main, id: s, fields: { theme: light } } }
+        - { add: { collection: settings, id: s, field: opens, delta: 1 } }
+  - expect: { device: phone, space: home, collection: settings, id: s, fields: { theme: light, opens: 1 }, count: 1 }
+  - online: [phone, laptop]
+  - expect: { devices: [phone, laptop], space: home, collection: settings, id: s, fields: { theme: light, opens: 2 }, count: 1 }
+  # Ensuring it again leaves the record and its later edits as they are.
+  - write: { device: phone, space: home, ops: [{ set: { collection: settings, id: s, field: theme, value: dark } }] }
+  - expect: { device: laptop, space: home, collection: settings, id: s, fields: { theme: dark } }
+  - write: { device: laptop, space: home, ops: [{ ensure: { collection: settings, key: main, id: s, fields: { theme: light } } }] }
+  - expect: { devices: [phone, laptop], space: home, collection: settings, id: s, fields: { theme: dark, opens: 2 }, count: 1 }

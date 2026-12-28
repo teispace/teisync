@@ -1961,6 +1961,203 @@
         ]
       }
     },
+    "/v1/spaces/{space}/mls/tree/{epoch}": {
+      "get": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Reads an MLS epoch's ratchet tree.",
+        "description": "`GET /v1/spaces/{space}/mls/tree/{epoch}`: the MLS ratchet tree stored for an epoch of the space (#186), raw, for\na member or invitee by the space's log (404 when none is stored: never posted, or older than the newest 16\nepochs).",
+        "operationId": "getMlsTree",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "epoch",
+            "in": "path",
+            "description": "The space epoch",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tree",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "Not a member or invitee of the space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space, or no tree stored for the epoch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "keys"
+        ],
+        "summary": "Stores an MLS epoch's ratchet tree.",
+        "description": "`PUT /v1/spaces/{space}/mls/tree/{epoch}`: stores the MLS ratchet tree of an MLS space's epoch for joining\ndevices (#186), replacing one stored for it; the space keeps its newest 16 epochs' trees. Only the member whose\n`Rotate` started the epoch stores it. The body is the tree's raw bytes, up to 24 MiB.",
+        "operationId": "putMlsTree",
+        "parameters": [
+          {
+            "name": "space",
+            "in": "path",
+            "description": "The space id (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "epoch",
+            "in": "path",
+            "description": "The space epoch, an MLS epoch the log reached",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The MLS ratchet tree, opaque to the server",
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored"
+          },
+          "400": {
+            "description": "A phase-1 or future epoch, an empty tree, or not a private space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The caller didn't start the epoch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such space",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Over 24 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "security": [
+          {
+            "device": []
+          }
+        ]
+      }
+    },
     "/v1/accounts/{account}/card": {
       "get": {
         "tags": [
@@ -13024,6 +13221,13 @@
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
           },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none."
+          },
           "commitment": {
             "type": "string",
             "description": "The commitment to the new device's nonce: 32 bytes of hex."
@@ -13122,6 +13326,13 @@
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
           },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), for a hybrid answer (#129); absent from a\ndevice made before, which gets a classic one."
+          },
           "commitment": {
             "type": "string",
             "description": "The commitment to the new device's nonce: 32 bytes of hex."
@@ -13161,6 +13372,13 @@
           "public": {
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
+          },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none."
           },
           "created_ms": {
             "type": "integer",
@@ -14246,6 +14464,13 @@
             "type": "string",
             "description": "The owner's new device's public key: 32 bytes of hex."
           },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner's new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none."
+          },
           "commitment": {
             "type": "string",
             "description": "The commitment to the owner's nonce: 32 bytes of hex."
@@ -14355,6 +14580,13 @@
           "public": {
             "type": "string",
             "description": "The new device's public key: 32 bytes of hex."
+          },
+          "pq": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new device's ML-KEM-768 public key (1184 bytes of hex), for a hybrid answer (#129); absent from a\ndevice made before, which gets a classic one."
           },
           "commitment": {
             "type": "string",
@@ -14948,7 +15180,7 @@
         "properties": {
           "op": {
             "type": "string",
-            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `delete` or `restore`."
+            "description": "`create`, `set`, `add` (a counter), `set_add`, `reset` (a resettable `max` or `min`), `map_add` (a key of a\n`map<counter>`), `map_set_add` (an element to a key of a `map<set>`), `delete` or `restore`."
           },
           "collection": {
             "type": "string",
@@ -14970,10 +15202,17 @@
               "string",
               "null"
             ],
-            "description": "With `set`, `add`, `set_add` and `reset`: the field's name."
+            "description": "With `set`, `add`, `set_add`, `reset`, `map_add` and `map_set_add`: the field's name."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `map_add` and `map_set_add`: the map's key."
           },
           "value": {
-            "description": "With `set` and `reset`: the new value; with `set_add`: the element to add."
+            "description": "With `set` and `reset`: the new value; with `set_add` and `map_set_add`: the element to add."
           },
           "delta": {
             "type": [
@@ -14981,7 +15220,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "With `add`: how much to add to the counter."
+            "description": "With `add` and `map_add`: how much to add to the counter (or the key's)."
           },
           "generation": {
             "type": [

@@ -18,7 +18,6 @@
 
 use teisync_client::{Incoming, SnapshotPos};
 use teisync_foundation::{CollectionId, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId};
-use teisync_merge::Record;
 use teisync_storage::{KvLatestRow, Limit, SpaceInfo, SpaceMode, SyncStore};
 
 use crate::{CoreError, Server, Session, decode_body, kv_latest};
@@ -121,7 +120,7 @@ impl<S: SyncStore> Server<S> {
                 let page = self.store.trash_page(tenant, space.id, c.id, after, TRASH_PAGE).await?;
                 for row in &page {
                     // A body that doesn't read stays (a snapshot reports it); the rest of the pass goes on.
-                    let Ok(rec) = postcard::from_bytes::<Record>(&row.body) else { continue };
+                    let Some(rec) = crate::materialise::stored_record(&row.body) else { continue };
                     if rec.deleted.0 && rec.deleted.1.hlc < before && due.len() < max as usize {
                         due.push((row.key, row.seq));
                     }
@@ -235,7 +234,7 @@ impl<S: SyncStore> Server<S> {
                 let mut records = page
                     .records
                     .iter()
-                    .map(|r| postcard::from_bytes::<Record>(&r.body).map_err(|_| CoreError::Corrupt(r.seq)))
+                    .map(|r| crate::materialise::stored_record(&r.body).ok_or(CoreError::Corrupt(r.seq)))
                     .collect::<Result<Vec<_>, _>>()?;
                 self.open_records(tenant, space.id, &mut records).await?;
                 (page.as_of, page.next, records, Vec::new())

@@ -10,6 +10,7 @@ mod codec;
 mod convert;
 mod error;
 mod passthrough;
+mod reread;
 mod sealed;
 
 pub use codec::{COMPRESS_ABOVE, MAX_FRAME_BYTES, ZSTD_LEVEL, decode_frame, encode_frame};
@@ -18,6 +19,7 @@ pub use convert::{
     months_from_ext, series_ext, series_from_ext,
 };
 pub use error::ProtoError;
+pub use reread::{known_members, reread_change, reread_op, reread_record, reread_state};
 
 /// The generated `teisync.sync.v1` types.
 #[allow(

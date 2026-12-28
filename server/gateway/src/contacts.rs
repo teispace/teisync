@@ -5,8 +5,9 @@
 //! - `PUT /v1/recovery/contacts` `{"contacts"}`: keeps the caller's contact set, signed by its identity (204).
 //! - `GET /v1/recovery/contacts`: the caller's contact set, `{"contacts"}` (404 when none).
 //! - `DELETE /v1/recovery/contacts`: forgets it (204; 404 when none).
-//! - `POST /v1/recovery/asks` `{"id", "contact", "public", "commitment"}`: the owner's new device asks the contact
-//!   whose identity is `contact` for its share (201 `{"expires_ms"}`; 403 `quota` past eight open).
+//! - `POST /v1/recovery/asks` `{"id", "contact", "public", "pq", "commitment"}`: the owner's new device asks the
+//!   contact whose identity is `contact` for its share, `pq` its ML-KEM-768 key (optional: a device made before #129
+//!   sends none and gets a classic answer) (201 `{"expires_ms"}`; 403 `quota` past eight open).
 //! - `GET /v1/recovery/asks`: the open asks the caller is the owner or the contact of, oldest first: `{"asks":
 //!   [{"id", "side", "owner", "contact", "created_ms", "expires_ms", "challenged", "answered"}]}` (`side`: `owner`
 //!   or `contact`, the caller's).
@@ -57,6 +58,10 @@ struct AskIn {
     contact: String,
     /// The new device's public key: 32 bytes of hex.
     public: String,
+    /// The new device's ML-KEM-768 public key (1184 bytes of hex), for a hybrid answer (#129); absent from a
+    /// device made before, which gets a classic one.
+    #[serde(default)]
+    pq: Option<String>,
     /// The commitment to the new device's nonce: 32 bytes of hex.
     commitment: String,
 }
@@ -137,6 +142,8 @@ struct RecoveryAsk {
     contact: String,
     /// The owner's new device's public key: 32 bytes of hex.
     public: String,
+    /// The owner's new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none.
+    pq: Option<String>,
     /// The commitment to the owner's nonce: 32 bytes of hex.
     commitment: String,
     /// When it was opened (Unix milliseconds).
@@ -195,6 +202,7 @@ fn ask_json(a: &ContactAsk) -> serde_json::Value {
         "owner": a.owner.to_string(),
         "contact": a.contact.to_string(),
         "public": hex(&l.public),
+        "pq": l.pq.as_deref().map(hex),
         "commitment": hex(&l.commitment),
         "created_ms": l.created_ms,
         "expires_ms": l.expires_ms,
@@ -332,7 +340,10 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     else {
         return fail(StatusCode::BAD_REQUEST, "contact, public and commitment are 32 bytes of hex");
     };
-    match gw.server.ask_open(p.tenant, p.account, contact, id, public, commit).await {
+    let Ok(pq) = body.pq.as_deref().map(|h| unhex_vec(h).ok_or(())).transpose() else {
+        return fail(StatusCode::BAD_REQUEST, "pq must be hex");
+    };
+    match gw.server.ask_open(p.tenant, p.account, contact, id, public, pq, commit).await {
         Ok(a) => (StatusCode::CREATED, Json(serde_json::json!({ "expires_ms": a.link.expires_ms }))).into_response(),
         Err(e) => contacts_refusal(&e),
     }

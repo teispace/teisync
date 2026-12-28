@@ -1,0 +1,44 @@
+name: Map keys merge one by one, map<max> keeps each key's largest value, and kv entries are deleted everywhere
+schema: |
+  version = 1
+  [collections.profile]
+  id = 1
+  fields = { meta = { tag = 1, type = "map<text>", merge = "map" }, best = { tag = 2, type = "map<i64>", merge = "map<max>" } }
+  [collections.prefs]
+  id = 2
+  kind = "kv"
+spaces:
+  home: { members: [alice, bob] }
+devices: { a: alice, b: bob }
+steps:
+  - online: [a, b]
+  - write:
+      device: a
+      space: home
+      ops:
+        - { create: { collection: profile, id: p1 } }
+        - { put: { collection: profile, id: p1, field: meta, key: color, value: red } }
+        - { put: { collection: profile, id: p1, field: best, key: alice, value: 10 } }
+  - expect: { device: b, space: home, collection: profile, id: p1, fields: { meta: { color: red }, best: { alice: 10 } } }
+  - offline: [a, b]
+  - write:
+      device: a
+      space: home
+      ops:
+        - { put: { collection: profile, id: p1, field: meta, key: size, value: L } }
+        - { put: { collection: profile, id: p1, field: best, key: alice, value: 5 } }
+  - write:
+      device: b
+      space: home
+      ops:
+        - { del_key: { collection: profile, id: p1, field: meta, key: color } }
+        - { put: { collection: profile, id: p1, field: best, key: alice, value: 12 } }
+        - { put: { collection: profile, id: p1, field: best, key: bob, value: 3 } }
+  - online: [a, b]
+  - expect: { devices: [a, b], space: home, collection: profile, id: p1, fields: { meta: { size: L }, best: { alice: 12, bob: 3 } } }
+  # A map<max> key is only put, never deleted.
+  - write: { device: a, space: home, ops: [{ del_key: { collection: profile, id: p1, field: best, key: bob } }], error: invalid }
+  - write: { device: a, space: home, ops: [{ kv_put: { collection: prefs, key: theme, value: dark } }] }
+  - expect: { device: b, space: home, collection: prefs, key: theme, value: dark }
+  - write: { device: b, space: home, ops: [{ kv_del: { collection: prefs, key: theme } }] }
+  - expect: { devices: [a, b], space: home, collection: prefs, key: theme, value: null }

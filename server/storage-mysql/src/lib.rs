@@ -31,14 +31,14 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, Member, MemberState, MutationSwitch, NewIdentity, NewOutboxEvent,
-    NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState, ParentUpdate,
-    PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES,
-    ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareGate,
-    ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
-    expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MutationSwitch, NewIdentity,
+    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
+    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
+    SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
+    ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
+    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
+    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
+    SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -82,7 +82,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0037_account_feed.sql"),
     include_str!("migrations/0039_restore_marks.sql"),
     include_str!("migrations/0040_mutation_switches.sql"),
-    include_str!("migrations/0042_change_months.sql"),
+    include_str!("migrations/0043_link_pq_keys.sql"),
+    include_str!("migrations/0046_mls_trees.sql"),
+    include_str!("migrations/0048_change_months.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -2674,9 +2676,18 @@ impl SyncStore for MyStore {
                 return Ok(false);
             }
             tx.exec_drop(
-                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (tb, ab, b(&link.id), b(&link.public), b(&link.commitment), int(link.created_ms), int(link.expires_ms)),
+                "INSERT INTO device_links (tenant_id, account_id, link_id, public, commitment, created_ms, expires_ms, pq)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tb,
+                    ab,
+                    b(&link.id),
+                    b(&link.public),
+                    b(&link.commitment),
+                    int(link.created_ms),
+                    int(link.expires_ms),
+                    link.pq.as_deref().map(b),
+                ),
             )
             .await
             .my()?;
@@ -2794,8 +2805,8 @@ impl SyncStore for MyStore {
             let l = &ask.link;
             tx.exec_drop(
                 "INSERT IGNORE INTO contact_asks
-                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 (tenant_id, link_id, account_id, contact_id, public, commitment, created_ms, expires_ms, pq)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tb,
                     b(&l.id),
@@ -2805,6 +2816,7 @@ impl SyncStore for MyStore {
                     b(&l.commitment),
                     int(l.created_ms),
                     int(l.expires_ms),
+                    l.pq.as_deref().map(b),
                 ),
             )
             .await
@@ -3318,9 +3330,62 @@ impl SyncStore for MyStore {
         rows.first().map(row::key_event).transpose()
     }
 
+    async fn key_event_count(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        kind: KeyEventKind,
+        sender: AccountId,
+        since_ms: i64,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.conn().await?;
+        let n: Option<i64> = c
+            .exec_first(
+                "SELECT count(*) FROM key_events
+                 WHERE tenant_id = ? AND space_id = ? AND kind = ? AND sender = ? AND created_ms >= ?",
+                vec![b(t.as_bytes()), b(s.as_bytes()), int(kind.code()), b(sender.as_bytes()), int(since_ms)],
+            )
+            .await
+            .my()?;
+        #[allow(clippy::cast_sign_loss)]
+        Ok(n.unwrap_or(0).max(0) as u64)
+    }
+
     async fn key_head(&self, t: TenantId, s: SpaceId) -> Result<Seq, StoreError> {
         #[allow(clippy::cast_sign_loss)]
         Ok(Seq(key_head(&mut self.conn().await?, t, s).await? as u64))
+    }
+
+    async fn put_mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32, tree: &[u8]) -> Result<(), StoreError> {
+        retried("put_mls_tree", || async {
+            let mut tx = self.write_tx().await?;
+            let (tb, sb, e) = (b(t.as_bytes()), b(s.as_bytes()), i64::from(epoch));
+            tx.exec_drop(
+                "INSERT INTO mls_trees (tenant_id, space_id, epoch, tree) VALUES (?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE tree = new.tree",
+                (tb.clone(), sb.clone(), e, Value::Bytes(tree.to_vec())),
+            )
+            .await
+            .my()?;
+            tx.exec_drop(
+                "DELETE FROM mls_trees WHERE tenant_id = ? AND space_id = ? AND epoch <= ?",
+                (tb, sb, e - i64::from(MLS_TREES_KEPT)),
+            )
+            .await
+            .my()?;
+            tx.commit().await.my()
+        })
+        .await
+    }
+
+    async fn mls_tree(&self, t: TenantId, s: SpaceId, epoch: u32) -> Result<Option<Vec<u8>>, StoreError> {
+        let mut c = self.conn().await?;
+        c.exec_first(
+            "SELECT tree FROM mls_trees WHERE tenant_id = ? AND space_id = ? AND epoch = ?",
+            (b(t.as_bytes()), b(s.as_bytes()), i64::from(epoch)),
+        )
+        .await
+        .my()
     }
 
     async fn device_revoke(

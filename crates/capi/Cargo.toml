@@ -39,6 +39,7 @@ jsonwebtoken.workspace = true
 serde_json.workspace = true
 teisync-auth.workspace = true
 teisync-bus.workspace = true
+teisync-conformance = { path = "../conformance" }
 teisync-gateway.workspace = true
 teisync-schema.workspace = true
 teisync-server-core.workspace = true

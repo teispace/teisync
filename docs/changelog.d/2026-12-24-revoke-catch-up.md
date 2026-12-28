@@ -1,0 +1,2 @@
+change: §7.3: removing a device rekeys each private space on the log's new head when another member's change, or another device of the account rekeying for the same removal, got there first, instead of returning a 409 and leaving the rest to the background task
+why: A device removed right after another (or while a second device of the account noticed the first removal) failed with "the membership log moved on"; membership changes already caught up this way (#149)

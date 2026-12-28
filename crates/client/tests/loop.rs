@@ -82,7 +82,7 @@ impl Server {
                 }
                 (out, vec![])
             }
-            Outgoing::Push { space, changes } => {
+            Outgoing::Push { space, changes, .. } => {
                 let log = self.logs.entry(space).or_default();
                 let mut results = Vec::new();
                 for env in changes {
@@ -778,6 +778,167 @@ fn a_rule_space_syncs_through_bucket_pages_only() {
     assert_eq!(store.list(team, "task", false).unwrap().len(), 0);
 }
 
+/// Own writes in a space that syncs by rules stay until a stream status lets go of those no subscription holds, so
+/// the device reads its subscriptions again once its push queue drains. A queue whose last batch the server only
+/// refused for good (a strict ref at a record in Trash) drains too: the device still reads them again, or an own
+/// write acknowledged earlier stays for ever.
+#[test]
+fn a_push_queue_that_ends_in_a_refusal_still_reads_the_subscriptions_again() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(RULES).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock))).unwrap();
+    let mut engine = SyncEngine::new(9);
+    let team = SpaceId::new_v7(1);
+    let id = store.subscribe("mine", &BTreeMap::new()).unwrap();
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    let welcome = Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![teisync_foundation::SpaceGrant { kind: "team".into(), ..grant(team) }],
+        feed: None,
+        backend_epoch: [0; 16],
+    };
+    engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
+    // The subscription has read its bucket in the space.
+    let bucket = teisync_foundation::BucketId([3; 16]);
+    let upto = teisync_foundation::BucketPos::at(Seq(1));
+    let after = teisync_foundation::BucketPos::START;
+    let page = Incoming::Rows {
+        id,
+        space: team,
+        bucket,
+        after,
+        upto,
+        records: vec![],
+        removed: vec![],
+        reset: false,
+        more: false,
+    };
+    engine.handle(&mut store, 1_000, Event::Received(page)).unwrap();
+    let status = Incoming::StreamStatus { id, buckets: vec![(team, bucket)], since: None };
+    engine.handle(&mut store, 1_000, Event::Received(status)).unwrap();
+
+    // Two writes go up in one push: the server takes the first and asks for the second again (so many per push).
+    let mut changes = Vec::new();
+    for title in ["taken", "refused"] {
+        let ((), c) = store.write(team, |w| w.create("task", [("title", title.into())]).map(|_| ())).unwrap();
+        changes.push(c.unwrap());
+    }
+    let pushed = |acts: &[Action]| {
+        acts.iter().any(|a| matches!(a, Action::Send(Outgoing::Push { space, .. }) if *space == team))
+    };
+    let subscribed = |acts: &[Action]| acts.iter().any(|a| matches!(a, Action::Send(Outgoing::Subscribe { .. })));
+    assert!(pushed(&engine.handle(&mut store, 1_001, Event::LocalWrite(team)).unwrap()));
+    let later = PushOutcome::Rejected { kind: ErrorKind::Quota, message: "at most 1".into(), retryable: true };
+    let results = vec![(changes[0], PushOutcome::Accepted(Seq(1))), (changes[1], later)];
+    let acts =
+        engine.handle(&mut store, 1_002, Event::Received(Incoming::PushResult { space: team, results })).unwrap();
+    assert!(pushed(&acts) && !subscribed(&acts), "the second goes up again at once; the queue hasn't drained");
+    assert!(store.holds_own(team).unwrap());
+
+    // The server refuses it for good: the queue has drained, and the subscriptions are read again.
+    let refused =
+        PushOutcome::Rejected { kind: ErrorKind::Invalid, message: "missing_ref: …".into(), retryable: false };
+    let results = vec![(changes[1], refused)];
+    let acts =
+        engine.handle(&mut store, 1_003, Event::Received(Incoming::PushResult { space: team, results })).unwrap();
+    assert!(subscribed(&acts), "{acts:?}");
+    assert_eq!(store.couldnt_sync().unwrap().len(), 1);
+}
+
+/// After a server restore (design §6.5) the changes going again lead the push and the push says how many they are,
+/// so the restored server knows them from new writes (#445): those it took before, and those pushed before it whose
+/// answer never came (it may have taken them).
+#[test]
+fn a_push_after_a_restore_says_which_changes_go_again() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock))).unwrap();
+    let mut engine = SyncEngine::new(9);
+    let space = SpaceId::new_v7(1);
+    let welcome = |epoch: u8| Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(space)],
+        feed: None,
+        backend_epoch: [epoch; 16],
+    };
+    let push = |acts: &[Action]| {
+        acts.iter().find_map(|a| match a {
+            Action::Send(Outgoing::Push { changes, again, .. }) => Some((changes.len(), *again)),
+            _ => None,
+        })
+    };
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    engine.handle(&mut store, 1_000, Event::Received(welcome(1))).unwrap();
+    let ((), taken) = store.write(space, |w| w.create("note", [("body", "taken".into())]).map(|_| ())).unwrap();
+    let acts = engine.handle(&mut store, 1_001, Event::LocalWrite(space)).unwrap();
+    assert_eq!(push(&acts), Some((1, 0)), "a new write");
+    let results = vec![(taken.unwrap(), PushOutcome::Accepted(Seq(1)))];
+    engine.handle(&mut store, 1_002, Event::Received(Incoming::PushResult { space, results })).unwrap();
+
+    // Another goes up and its answer is lost: the server may have taken it.
+    store.write(space, |w| w.create("note", [("body", "unanswered".into())]).map(|_| ())).unwrap();
+    let acts = engine.handle(&mut store, 1_003, Event::LocalWrite(space)).unwrap();
+    assert_eq!(push(&acts), Some((1, 0)));
+
+    // Offline, a new write; back on a restored server, the taken change and the unanswered one go again ahead of
+    // it.
+    engine.handle(&mut store, 1_004, Event::Disconnected).unwrap();
+    store.write(space, |w| w.create("note", [("body", "new".into())]).map(|_| ())).unwrap();
+    engine.handle(&mut store, 60_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 60_001, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 60_002, Event::Received(welcome(2))).unwrap();
+    assert_eq!(push(&acts), Some((3, 2)), "{acts:?}");
+
+    // Pushed to the restored server and unanswered again, the new write stays a new write.
+    engine.handle(&mut store, 60_003, Event::Disconnected).unwrap();
+    engine.handle(&mut store, 120_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 120_001, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 120_002, Event::Received(welcome(2))).unwrap();
+    assert_eq!(push(&acts), Some((3, 2)), "{acts:?}");
+}
+
+/// A change the server answered as not taken (refused for now) didn't go into its log on that push: after a restore
+/// it goes up as a new write, not as one going again (#445).
+#[test]
+fn a_change_refused_for_now_does_not_go_again_after_a_restore() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(Wall(clock))).unwrap();
+    let mut engine = SyncEngine::new(9);
+    let space = SpaceId::new_v7(1);
+    let welcome = |epoch: u8| Incoming::Welcome {
+        server_ms: 1_000,
+        account: teisync_foundation::AccountId::from_bytes([1; 16]),
+        spaces: vec![grant(space)],
+        feed: None,
+        backend_epoch: [epoch; 16],
+    };
+    let push = |acts: &[Action]| {
+        acts.iter().find_map(|a| match a {
+            Action::Send(Outgoing::Push { changes, again, .. }) => Some((changes.len(), *again)),
+            _ => None,
+        })
+    };
+    engine.handle(&mut store, 1_000, Event::Start).unwrap();
+    engine.handle(&mut store, 1_000, Event::Connected).unwrap();
+    engine.handle(&mut store, 1_000, Event::Received(welcome(1))).unwrap();
+    let ((), c) = store.write(space, |w| w.create("note", [("body", "later".into())]).map(|_| ())).unwrap();
+    assert_eq!(push(&engine.handle(&mut store, 1_001, Event::LocalWrite(space)).unwrap()), Some((1, 0)));
+    let later = PushOutcome::Rejected { kind: ErrorKind::Quota, message: "slow down".into(), retryable: true };
+    let results = vec![(c.unwrap(), later)];
+    engine.handle(&mut store, 1_002, Event::Received(Incoming::PushResult { space, results })).unwrap();
+
+    engine.handle(&mut store, 1_003, Event::Disconnected).unwrap();
+    engine.handle(&mut store, 60_000, Event::Tick).unwrap();
+    engine.handle(&mut store, 60_001, Event::Connected).unwrap();
+    let acts = engine.handle(&mut store, 60_002, Event::Received(welcome(2))).unwrap();
+    assert_eq!(push(&acts), Some((1, 0)), "{acts:?}");
+}
+
 /// Local-only data (#169) never appears in a push: not a `sync = false` collection, not a local space.
 #[test]
 fn local_data_never_goes_up() {
@@ -1172,7 +1333,7 @@ fn a_space_the_account_lost_is_dropped_and_read_from_the_start_when_back() {
     // Its turn goes up empty, so the server's device sequence for the space has no gap; and subscriptions are asked
     // for again, since the server counts what they held there as still on the device.
     match &sent(&acts)[..] {
-        [Outgoing::Push { space, changes }, Outgoing::Subscribe { id, .. }] => {
+        [Outgoing::Push { space, changes, .. }, Outgoing::Subscribe { id, .. }] => {
             assert_eq!((*space, *id), (home, feed));
             assert!(matches!(&changes[..], [Envelope::Plain(cs)] if cs.change_id == mine && cs.ops.is_empty()));
         }
@@ -1274,4 +1435,32 @@ fn a_cursor_the_server_rejects_or_a_list_that_doesnt_add_up_brings_the_whole_lis
         assert!(devs[1].store.account_cursor().unwrap().is_some());
         assert_eq!(devs[1].store.applied_seq(space).unwrap(), Seq(1));
     }
+}
+
+#[test]
+fn the_last_session_error_stays_until_a_handshake_succeeds() {
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let mut server = Server::default();
+    let mut devs = vec![device(&clock, 3)];
+    act(&mut devs, &mut server, 0, Event::Start, 1_000);
+    assert_eq!(devs[0].engine.last_error(), None);
+
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "draining".into(), about: None, retry_after_ms: 500 };
+    let d = &mut devs[0];
+    d.engine.handle(&mut d.store, 1_001, Event::Received(busy)).unwrap();
+    assert_eq!(d.engine.last_error(), Some((ErrorKind::Retry, "draining")));
+    assert_eq!(d.engine.status(), SyncStatus::Offline);
+    let (errors, handshakes) = (d.engine.error_seq(), d.engine.handshakes());
+    assert_eq!(handshakes, 1);
+
+    act(&mut devs, &mut server, 0, Event::Tick, 60_000);
+    assert_eq!(devs[0].engine.status(), SyncStatus::Live);
+    assert_eq!(devs[0].engine.last_error(), None);
+    assert_eq!(devs[0].engine.handshakes(), handshakes + 1);
+
+    // The same error again counts again, so a host copying it can tell.
+    let d = &mut devs[0];
+    let busy = Incoming::Error { kind: ErrorKind::Retry, message: "draining".into(), about: None, retry_after_ms: 500 };
+    d.engine.handle(&mut d.store, 60_001, Event::Received(busy)).unwrap();
+    assert_eq!(d.engine.error_seq(), errors + 1);
 }

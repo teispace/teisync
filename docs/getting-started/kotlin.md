@@ -76,6 +76,10 @@ sample itself isn't compiled in CI; if it disagrees with the tests, the tests ar
 
 - Keep the token fresh with `setToken` when your identity provider refreshes it.
 - `status()` is a `Flow` of the sync status (stopped, offline, connecting, live) for an offline banner.
+  `observeSyncInfo()` adds what waits to reach the server (`pending`, `uploads`), what it refused (`couldntSync`)
+  and why sync last stopped (`lastError`), for a badge or a settings row.
+- `observeConflicts(space, collection, id)` lists a record's `review` fields with values waiting to be picked;
+  settle one with a resolve op.
 - A private space needs the account root key, kept in the Android Keystore and passed as `accountRoot` at every open
   ([Private spaces and keys](../concepts/private-spaces.md)).
 - `close()` ends the engine; calls and flows in flight end with a `CancellationException`.

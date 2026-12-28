@@ -632,6 +632,76 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun signOutKeepsALocalCopyAndDiscardsTheRest() = test {
+        TeisyncClient(schema).use { client ->
+            val account = newSpace()
+            val draft = Ops.create("note", mapOf("body" to Values.text("draft")))
+            val id = client.write(account, listOf(draft)).getCreated(0)
+            assertEquals(1L, client.unsynced().changes)
+            // Never started: the flush moves nothing and returns what is left once the timeout passes.
+            assertEquals(1L, client.flush(timeoutMs = 50).changes)
+            val pending = client.pending().map { it.changeId }
+
+            val guest = client.createLocalSpace("guest")
+            val spaces = client.localSpaces()
+            assertEquals(listOf(guest), spaces.map { it.space })
+            assertEquals("guest", spaces[0].kind)
+            assertEquals(1L, client.copyToLocal(guest, CopyToLocal.Pending))
+
+            client.discardPending(pending)
+            assertEquals(0L, client.unsynced().changes)
+            assertNull(client.get(account, "note", id))
+            assertEquals("draft", client.get(guest, "note", id)?.fieldsMap?.get("body")?.textValue)
+
+            assertEquals(1L, client.importLocal(guest, account).records)
+            client.deleteLocalSpace(guest)
+            assertTrue(client.localSpaces().isEmpty())
+            try {
+                client.deleteLocalSpace(account)
+                fail("a space that syncs isn't local")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+        }
+    }
+
+    @Test
+    fun wipeKeepingLocalSpacesThenEverything() = test {
+        val dir = createTempDirectory("teisync-wipe").toFile()
+        try {
+            val path = File(dir, "store.db").path
+            val key = ByteString.copyFrom(ByteArray(32) { 3 })
+            val space = newSpace()
+            val client = TeisyncClient(schema, path = path, storeKey = key)
+            val device = client.deviceId
+            val id = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("kept"))))).getCreated(0)
+            val zip = File(dir, "space.zip").path
+            client.exportSpace(space, zip)
+            val local = client.importSpace(zip).space
+
+            // Keeping the local spaces: the account's data goes, the client closes, the file stays for the next one.
+            client.wipe(keepLocal = true)
+            try {
+                client.get(local, "note", id)
+                fail("the client is closed")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+            assertTrue(File(path).exists())
+            val next = TeisyncClient(schema, path = path, storeKey = key)
+            assertNotEquals(device, next.deviceId)
+            assertEquals("kept", next.get(local, "note", id)?.fieldsMap?.get("body")?.textValue)
+            assertNull(next.get(space, "note", id))
+
+            // A full wipe deletes the database files.
+            next.wipe()
+            assertFalse(File(path).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun accountsAndDerivedIds() = test {
         TeisyncClient(schema, accountRoot = ByteString.copyFrom(ByteArray(32) { 7 })).use { client ->
             val card = client.accountCard()
@@ -908,6 +978,34 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun signedRecordsVerify() = test {
+        val signed = """
+            version = 1
+            [collections.service]
+            id = 1
+            signed = true
+            fields = { work = { tag = 1, type = "text" }, sig = { tag = 9, type = "bytes", signature = true } }
+        """.trimIndent()
+        val space = newSpace()
+        val entry = listOf(Ops.create("service", mapOf("work" to Values.text("new chain"))))
+        TeisyncClient(signed).use { client -> assertInvalid { client.write(space, entry) } }
+        TeisyncClient(signed, accountRoot = ByteString.copyFrom(ByteArray(32) { 9 })).use { client ->
+            val id = client.write(space, entry).getCreated(0)
+            var sig = client.verifyRecord(space, "service", id)!!
+            assertEquals(SignatureStatus.SIGNATURE_STATUS_INTACT, sig.status)
+            assertEquals(client.deviceId, sig.device)
+            assertEquals(client.accountCard().identity, sig.identity)
+            assertEquals("new chain", sig.signedMap["work"]?.textValue)
+
+            client.write(space, listOf(Ops.set("service", id, "work", Values.text("new chain and tyre"))))
+            sig = client.verifyRecord(space, "service", id)!!
+            assertEquals(SignatureStatus.SIGNATURE_STATUS_EDITED, sig.status)
+            assertEquals(listOf("work"), sig.editedList)
+            assertNull(client.verifyRecord(space, "service", newSpace()))
+        }
+    }
+
+    @Test
     fun invitationsNeedAnAccountAndAServer() = test {
         val space = newSpace()
         TeisyncClient(schema).use { assertInvalid { it.invitations() } }
@@ -926,6 +1024,31 @@ class TeisyncClientTest {
             assertInvalid { client.invites(space) }
             assertInvalid { client.revokeInvite(space, ByteString.copyFrom(ByteArray(16) { 1 })) }
             assertInvalid { client.redeemInvite("0000-0000-0000-0000") }
+        }
+    }
+
+    @Test
+    fun syncInfoAndConflicts() = test {
+        TeisyncClient(schema).use { client ->
+            val space = newSpace()
+            var info = client.syncInfo()
+            assertEquals(SyncStatus.SYNC_STATUS_STOPPED, info.status)
+            assertEquals(0L, info.pending)
+            assertFalse(info.hasLastError())
+            val reply = client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("waiting")))))
+            info = client.syncInfo()
+            assertEquals(1L, info.pending)
+            assertTrue(client.conflicts(space, "note", reply.getCreated(0)).isEmpty())
+            assertTrue(client.conflicted(space, "note").isEmpty())
+            assertTrue(client.observeConflicts(space, "note", reply.getCreated(0)).first().isEmpty())
+
+            // Live: the count now, then again after a write puts another change in the outbox.
+            val infos = Channel<SyncInfo>(Channel.UNLIMITED)
+            val job = launch { client.observeSyncInfo().collect { infos.send(it) } }
+            assertEquals(1L, withTimeout(5_000) { infos.receive() }.pending)
+            client.write(space, listOf(Ops.create("note", mapOf("body" to Values.text("another")))))
+            assertEquals(2L, withTimeout(5_000) { infos.receive() }.pending)
+            job.cancel()
         }
     }
 

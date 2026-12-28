@@ -28,6 +28,12 @@
 //! only from an admin (`HandOut`). `Detach` takes the space out again, and waits for a rotation as a `Leave` does:
 //! the parent's members hold the current key.
 //!
+//! **Group keys.** A space's epoch keys reach its members one of two ways ([`GroupKeys`]): HPKE wraps to every member
+//! account (phase 1, the default), or an MLS group whose leaves are the members' devices (phase 2,
+//! [`crate::mls`]). An admin switches with `SetGroupKeys`, which takes effect at the `Rotate` that must follow it, so a
+//! space changes how keys travel only at a new epoch. In an MLS space any member may start an epoch: its key comes
+//! from the MLS commit that goes with the `Rotate`, so nobody wraps anything.
+//!
 //! **Deleting.** An admin closes the log with a `Delete` entry: nothing applies after it. The server erases the
 //! space when it takes one; members that see it know the delete was an admin's, not the server's.
 
@@ -45,6 +51,29 @@ use crate::wrap::Recipient;
 
 /// The role that may change membership. Other role numbers are declared per space kind by the app.
 pub const ROLE_ADMIN: u16 = 1;
+
+/// How a space's epoch keys reach its members (design §7.3; `docs/research/mls-phase2.md` §3.7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum GroupKeys {
+    /// Phase 1: each epoch key is HPKE-wrapped (hybrid once the recipient published an ML-KEM key) to every member
+    /// account. Every space starts here.
+    #[default]
+    Hpke,
+    /// Phase 2: an MLS group (RFC 9420) whose leaves are the members' devices; each epoch's key comes from the MLS
+    /// exporter ([`crate::mls::epoch_key`]).
+    Mls {
+        /// The MLS ciphersuite (RFC 9420 §17.1), such as `0x0003`.
+        suite: u16,
+    },
+}
+
+impl GroupKeys {
+    /// Whether keys come from an MLS group.
+    pub fn is_mls(self) -> bool {
+        matches!(self, Self::Mls { .. })
+    }
+}
 
 /// One membership change.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -148,6 +177,13 @@ pub enum Action {
     HandOut {
         /// The newest epoch handed out.
         epoch: u32,
+    },
+    /// An admin changes how the space's epoch keys reach its members, from the next epoch on: the next entry must be
+    /// the same admin's `Rotate`, whose epoch is the first under `keys`. Switching to MLS needs a space without a
+    /// parent; switching back is a phase-1 rotation.
+    SetGroupKeys {
+        /// How keys travel from the next epoch on.
+        keys: GroupKeys,
     },
 }
 
@@ -258,6 +294,10 @@ pub struct Log {
     starters: BTreeMap<u32, Starter>,
     /// Epochs a member of the parent started and no admin handed out to the space's own members yet.
     owed: BTreeSet<u32>,
+    /// How keys travel, by the first epoch each applies from, oldest first (empty: phase 1 throughout).
+    group_keys: Vec<(u32, GroupKeys)>,
+    /// A `SetGroupKeys` waiting for its `Rotate`, and the admin that signed it.
+    switch: Option<(GroupKeys, SignPublic)>,
 }
 
 impl Log {
@@ -325,8 +365,13 @@ impl Log {
         } else if own_box || own_pq {
             author_is_member || self.invited.contains_key(&b.author.0)
         } else if matches!(b.action, Action::Rotate { .. }) {
-            // After a leave or a removal any remaining member may start the next epoch.
-            author_is_admin || after_own_box || self.pending && author_is_member
+            if let Some((_, by)) = self.switch {
+                // A switch of group keys takes effect at its own admin's rotation.
+                return by == b.author;
+            }
+            // After a leave or a removal any remaining member may start the next epoch. In an MLS space any member
+            // may: the epoch's key comes from its MLS commit, not from wraps it hands out.
+            author_is_admin || after_own_box || author_is_member && (self.pending || self.group_keys().is_mls())
         } else if matches!(b.action, Action::Follow { .. }) {
             // A member of the parent may start one too, and only the parent's log says who is ([`Log::starter`]).
             true
@@ -376,7 +421,13 @@ impl Log {
         if !self.keeps_an_admin(b) {
             return Err(CryptoError::Chain("a space needs an admin"));
         }
+        if self.switch.is_some() && !matches!(b.action, Action::Rotate { .. }) {
+            return Err(CryptoError::Chain("a switch of group keys comes with its rotation"));
+        }
         self.check_parent(&b.action)?;
+        if let Action::SetGroupKeys { keys } = &b.action {
+            self.check_group_keys(*keys)?;
+        }
         match &b.action {
             Action::Add { account, boxk, role } => {
                 self.invited.remove(&account.0);
@@ -425,7 +476,11 @@ impl Log {
                 self.epoch = *epoch;
                 self.rotators.insert(*epoch, b.author);
                 self.pending = false;
+                if let Some((keys, _)) = self.switch.take() {
+                    self.group_keys.push((*epoch, keys));
+                }
             }
+            Action::SetGroupKeys { keys } => self.switch = Some((*keys, b.author)),
             Action::SetBox { boxk } => {
                 if let Some(m) = self.members.get_mut(&b.author.0) {
                     m.boxk = *boxk;
@@ -496,6 +551,17 @@ impl Log {
         }
     }
 
+    /// Whether the space may switch to `keys` at its next epoch ([`Action::SetGroupKeys`]).
+    fn check_group_keys(&self, keys: GroupKeys) -> Result<(), CryptoError> {
+        if keys == self.group_keys() {
+            return Err(CryptoError::Chain("the space uses those group keys already"));
+        }
+        if keys.is_mls() && self.parent.is_some() {
+            return Err(CryptoError::Chain("a space under a parent takes its keys through the parent"));
+        }
+        Ok(())
+    }
+
     /// What an action needs of the space's parent.
     fn check_parent(&self, action: &Action) -> Result<(), CryptoError> {
         let refuse = |why| Err(CryptoError::Chain(why));
@@ -506,6 +572,9 @@ impl Log {
                 refuse("a space can't be its own parent")
             }
             (Action::Attach { .. }, None) if self.pending => refuse("a new epoch is due first"),
+            (Action::Attach { .. }, None) if self.group_keys().is_mls() => {
+                refuse("an MLS space switches back to phase 1 before it goes under a parent")
+            }
             (Action::Detach | Action::Follow { .. }, None) => refuse("the space has no parent"),
             (Action::Rotate { .. }, Some(_)) => refuse("a space with a parent starts epochs under the parent's"),
             (Action::Follow { epoch, .. }, _) if *epoch <= self.epoch => refuse("epoch must increase"),
@@ -552,6 +621,11 @@ impl Log {
         }
         self.pq.remove(&from.0);
         Ok(())
+    }
+
+    /// The space (`None` for a log that was never started).
+    pub fn space(&self) -> Option<SpaceId> {
+        self.space
     }
 
     /// Current members by identity key.
@@ -645,6 +719,26 @@ impl Log {
     /// (`HandOut`), oldest first.
     pub fn owed(&self) -> impl Iterator<Item = u32> + '_ {
         self.owed.iter().copied()
+    }
+
+    /// How the current epoch's key reached the members (and every later one's will, until a switch).
+    pub fn group_keys(&self) -> GroupKeys {
+        self.group_keys.last().map_or(GroupKeys::Hpke, |(_, k)| *k)
+    }
+
+    /// How the key of `epoch` reached the members.
+    pub fn group_keys_at(&self, epoch: u32) -> GroupKeys {
+        self.group_keys.iter().rev().find(|(from, _)| *from <= epoch).map_or(GroupKeys::Hpke, |(_, k)| *k)
+    }
+
+    /// The group keys a `SetGroupKeys` switches to at the next `Rotate`, while that rotation hasn't come.
+    pub fn switching(&self) -> Option<GroupKeys> {
+        self.switch.map(|(k, _)| k)
+    }
+
+    /// The first epoch of each switch of group keys, oldest first, with what it switched to.
+    pub fn group_keys_switches(&self) -> &[(u32, GroupKeys)] {
+        &self.group_keys
     }
 
     /// Who started `epoch` with a `Rotate` (`None` for epoch 0, or an epoch the log hasn't reached).
@@ -1187,5 +1281,53 @@ mod tests {
         step(&mut log, &shop, Action::Rotate { epoch: 3 }).unwrap();
         assert!(!log.was_under(3, family, 5) && log.parents_since(3).count() == 0);
         assert_eq!(Log::replay(space, log.entries().to_vec()).unwrap().under, log.under);
+    }
+
+    #[test]
+    fn group_keys_switch_at_a_rotation_both_ways() {
+        let space = SpaceId::new_v7(9);
+        let alice = AccountKeys::generate().unwrap();
+        let bob = AccountKeys::generate().unwrap();
+        let mls = GroupKeys::Mls { suite: 3 };
+        let mut log = Log::genesis(space, &alice).unwrap();
+        let step = |log: &mut Log, who: &AccountKeys, a: Action| log.apply(log.sign(who, a).unwrap());
+        let add = Action::Add { account: bob.identity_public(), boxk: bob.box_public(), role: 2 };
+        step(&mut log, &alice, add).unwrap();
+        assert_eq!((log.group_keys(), log.switching()), (GroupKeys::Hpke, None));
+        // Only an admin switches; switching to what the space uses already is refused.
+        assert!(step(&mut log, &bob, Action::SetGroupKeys { keys: mls }).is_err());
+        assert!(step(&mut log, &alice, Action::SetGroupKeys { keys: GroupKeys::Hpke }).is_err());
+        // A member that isn't an admin can't start a phase-1 epoch.
+        assert!(step(&mut log, &bob, Action::Rotate { epoch: 1 }).is_err());
+        step(&mut log, &alice, Action::SetGroupKeys { keys: mls }).unwrap();
+        assert_eq!((log.group_keys(), log.switching()), (GroupKeys::Hpke, Some(mls)));
+        // Nothing but the switching admin's rotation comes next.
+        let set_role = Action::SetRole { account: bob.identity_public(), role: 3 };
+        assert_eq!(
+            step(&mut log, &alice, set_role),
+            Err(CryptoError::Chain("a switch of group keys comes with its rotation"))
+        );
+        assert!(step(&mut log, &bob, Action::Rotate { epoch: 1 }).is_err());
+        step(&mut log, &alice, Action::Rotate { epoch: 1 }).unwrap();
+        assert_eq!((log.group_keys(), log.group_keys_at(0), log.group_keys_at(1)), (mls, GroupKeys::Hpke, mls));
+        // In an MLS space any member starts an epoch (its key comes from its commit), and it can't go under a parent.
+        step(&mut log, &bob, Action::Rotate { epoch: 2 }).unwrap();
+        let attach = Action::Attach { parent: SpaceId::new_v7(10), parent_epoch: 0 };
+        assert!(step(&mut log, &alice, attach.clone()).is_err());
+        // Switching back is a phase-1 rotation.
+        step(&mut log, &alice, Action::SetGroupKeys { keys: GroupKeys::Hpke }).unwrap();
+        step(&mut log, &alice, Action::Rotate { epoch: 3 }).unwrap();
+        assert_eq!(
+            (log.group_keys(), log.group_keys_at(2), log.group_keys_at(3)),
+            (GroupKeys::Hpke, mls, GroupKeys::Hpke)
+        );
+        assert_eq!(log.group_keys_switches(), &[(1, mls), (3, GroupKeys::Hpke)]);
+        assert!(step(&mut log, &bob, Action::Rotate { epoch: 4 }).is_err(), "phase 1 again: admins rotate");
+        step(&mut log, &alice, attach).unwrap();
+        // A space under a parent doesn't switch to MLS.
+        assert!(step(&mut log, &alice, Action::SetGroupKeys { keys: mls }).is_err());
+        // A replay gives the same answers.
+        let again = Log::replay(space, log.entries().to_vec()).unwrap();
+        assert_eq!(again.group_keys_switches(), log.group_keys_switches());
     }
 }

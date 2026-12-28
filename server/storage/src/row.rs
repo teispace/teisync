@@ -274,7 +274,7 @@ pub fn support_request<B>(r: &impl Columns<B>) -> Result<SupportRequest, StoreEr
 }
 
 /// The columns [`link`] reads, in its order.
-pub const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer";
+pub const LINK_COLUMNS: &str = "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer, pq";
 
 /// A device link from a row of [`LINK_COLUMNS`].
 pub fn link<B>(r: &impl Columns<B>) -> Result<DeviceLink, StoreError> {
@@ -287,19 +287,20 @@ pub fn link<B>(r: &impl Columns<B>) -> Result<DeviceLink, StoreError> {
         r.opt_bytes(5)?.as_deref(),
         r.opt_bytes(6)?.as_deref(),
         r.opt_bytes(7)?,
+        r.opt_bytes(8)?,
     )
 }
 
 /// The columns [`contact_ask`] reads: a link's, then the owner and the contact.
 pub const ASK_COLUMNS: &str =
-    "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer, account_id, contact_id";
+    "link_id, public, commitment, created_ms, expires_ms, challenge, reveal, answer, pq, account_id, contact_id";
 
 /// A recovery contact's ask from a row of [`ASK_COLUMNS`].
 pub fn contact_ask<B>(r: &impl Columns<B>) -> Result<ContactAsk, StoreError> {
     Ok(ContactAsk {
         link: link(r)?,
-        owner: r.id(8, AccountId::from_slice, "account id")?,
-        contact: r.id(9, AccountId::from_slice, "account id")?,
+        owner: r.id(9, AccountId::from_slice, "account id")?,
+        contact: r.id(10, AccountId::from_slice, "account id")?,
     })
 }
 

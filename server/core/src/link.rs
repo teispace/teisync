@@ -6,7 +6,8 @@
 
 use teisync_crypto::delivery::AccountCard;
 use teisync_crypto::keys::BoxPublic;
-use teisync_crypto::link::{LinkAnswer, commitment, transcript_of};
+use teisync_crypto::link::{LinkAnswer, LinkKey, commitment, transcript_of};
+use teisync_crypto::pq::PqPublic;
 use teisync_foundation::{AccountId, ErrorKind, TenantId};
 use teisync_storage::{AuditEntry, DeviceLink, LinkStep, SyncStore};
 
@@ -16,8 +17,18 @@ use crate::{CoreError, Server};
 pub const LINK_TTL_MS: i64 = 5 * 60 * 1000;
 /// The most link requests an account has open at once.
 pub const MAX_OPEN_LINKS: u32 = 3;
-/// The largest answer: a sealed root key and a signature.
-pub const MAX_LINK_ANSWER_BYTES: usize = 512;
+/// The largest answer: a root key sealed with the hybrid KEM (about 1.4 KB), and a signature.
+pub const MAX_LINK_ANSWER_BYTES: usize = 2048;
+
+/// The new device's keys as a link or an ask stored them: its box key, and the ML-KEM-768 key beside it when it
+/// sent one (#129).
+pub(crate) fn link_key(public: [u8; 32], pq: Option<&[u8]>) -> Result<LinkKey, CoreError> {
+    let pq = pq
+        .map(PqPublic::from_bytes)
+        .transpose()
+        .map_err(|_| refused(ErrorKind::Invalid, "pq is an ML-KEM-768 public key (1184 bytes)"))?;
+    Ok(LinkKey { public: BoxPublic(public), pq })
+}
 
 fn refused(kind: ErrorKind, why: &str) -> CoreError {
     CoreError::Refused(kind, why.to_owned())
@@ -55,15 +66,18 @@ impl<S: SyncStore> Server<S> {
         Ok(())
     }
 
-    /// Opens a link request from a new device of `account`: its id, box public key and commitment.
+    /// Opens a link request from a new device of `account`: its id, box public key, the ML-KEM-768 key beside it
+    /// (`None` from a device made before #129, which gets the classic seal) and commitment.
     pub async fn link_open(
         &self,
         tenant: TenantId,
         account: AccountId,
         id: [u8; 16],
         public: [u8; 32],
+        pq: Option<Vec<u8>>,
         commit: [u8; 32],
     ) -> Result<DeviceLink, CoreError> {
+        link_key(public, pq.as_deref())?;
         if self.store.account_card(tenant, account).await?.is_none() {
             return Err(refused(ErrorKind::NotFound, "the account has no device to link from"));
         }
@@ -71,6 +85,7 @@ impl<S: SyncStore> Server<S> {
         let link = DeviceLink {
             id,
             public,
+            pq,
             commitment: commit,
             created_ms: now,
             expires_ms: now.saturating_add(LINK_TTL_MS),
@@ -135,7 +150,7 @@ impl<S: SyncStore> Server<S> {
         nonce: [u8; 32],
     ) -> Result<(), CoreError> {
         let link = self.link(tenant, account, id).await?;
-        if commitment(&id, &BoxPublic(link.public), &nonce) != link.commitment {
+        if commitment(&id, &link_key(link.public, link.pq.as_deref())?, &nonce) != link.commitment {
             self.store.link_delete(tenant, account, id).await?;
             self.audit_link(tenant, account, "device.link.cancel", &id).await?;
             return Err(refused(ErrorKind::Invalid, "the nonce doesn't match the commitment"));
@@ -152,7 +167,7 @@ impl<S: SyncStore> Server<S> {
         answer: &[u8],
     ) -> Result<(), CoreError> {
         if answer.len() > MAX_LINK_ANSWER_BYTES {
-            return Err(refused(ErrorKind::TooLarge, "a link answer is at most 512 bytes"));
+            return Err(refused(ErrorKind::TooLarge, "a link answer is at most 2048 bytes"));
         }
         let link = self.link(tenant, account, id).await?;
         let (Some(challenge), Some(reveal)) = (link.challenge, link.reveal) else {
@@ -167,9 +182,13 @@ impl<S: SyncStore> Server<S> {
             .map_err(|_| refused(ErrorKind::Internal, "the account's stored card doesn't read"))?
             .identity();
         let parsed = LinkAnswer::from_bytes(answer).map_err(|_| refused(ErrorKind::Invalid, "a malformed answer"))?;
-        let t = transcript_of(&id, &BoxPublic(link.public), &reveal, &challenge);
+        let key = link_key(link.public, link.pq.as_deref())?;
+        let t = transcript_of(&id, &key, &reveal, &challenge);
         if parsed.identity() != identity || parsed.verify(&t).is_err() {
             return Err(refused(ErrorKind::Forbidden, "the answer must be signed by the account, for this request"));
+        }
+        if key.pq.is_some() != parsed.is_hybrid() {
+            return Err(refused(ErrorKind::Invalid, "a device that sent an ML-KEM key takes only a hybrid answer"));
         }
         self.step(tenant, account, id, LinkStep::Answer, answer.to_vec()).await?;
         self.audit_link(tenant, account, "device.link.approve", &id).await

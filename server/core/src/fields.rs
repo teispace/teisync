@@ -649,7 +649,7 @@ impl<S: SyncStore> Server<S> {
         for (key, row) in wanted.into_iter().zip(rows) {
             let (Some(row), Some(coll)) = (row, schema.by_id(key.coll)) else { continue };
             // One that doesn't decode is the push's to report.
-            let Ok(mut rec) = postcard::from_bytes::<Record>(&row.body) else { continue };
+            let Some(mut rec) = crate::materialise::stored_record(&row.body) else { continue };
             if let Some(id) = stored_subject(coll, tenant, &mut rec) {
                 subjects.insert(key, id);
             }

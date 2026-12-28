@@ -1,10 +1,11 @@
 //! Linking a new device from a trusted one over HTTP (design §7.4), with the account's bearer token on both
 //! devices. The server relays and checks; it never sees a key. Ids, keys and nonces are hex.
 //!
-//! - `POST /v1/links` `{"id", "public", "commitment"}`: the new device opens a request (201 `{"expires_ms"}`; 403
+//! - `POST /v1/links` `{"id", "public", "pq", "commitment"}`: the new device opens a request, `pq` its ML-KEM-768
+//!   key (optional: a device made before #129 sends none and gets a classic answer) (201 `{"expires_ms"}`; 403
 //!   `quota` past three open; 404 when the account has no device yet).
-//! - `GET /v1/links`: the account's open requests, oldest first: `{"links": [{"id", "public", "created_ms",
-//!   "expires_ms", "challenged"}]}`.
+//! - `GET /v1/links`: the account's open requests, oldest first: `{"links": [{"id", "public", "pq", "created_ms",
+//!   "expires_ms", "challenged"}]}` (`pq` `null` when the new device sent none).
 //! - `GET /v1/links/{id}`: one request with the steps taken: `challenge`, `reveal`, `answer` (each `null` until set).
 //! - `PUT /v1/links/{id}/challenge` `{"nonce"}`: the trusted device's nonce (204; 409 when one was set).
 //! - `PUT /v1/links/{id}/reveal` `{"nonce"}`: the new device's nonce, checked against its commitment (204; 400 and
@@ -40,6 +41,10 @@ struct OpenIn {
     id: String,
     /// The new device's public key: 32 bytes of hex.
     public: String,
+    /// The new device's ML-KEM-768 public key (1184 bytes of hex), for a hybrid answer (#129); absent from a
+    /// device made before, which gets a classic one.
+    #[serde(default)]
+    pq: Option<String>,
     /// The commitment to the new device's nonce: 32 bytes of hex.
     commitment: String,
 }
@@ -86,6 +91,8 @@ struct LinkSummary {
     id: String,
     /// The new device's public key: 32 bytes of hex.
     public: String,
+    /// The new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none.
+    pq: Option<String>,
     /// When it was opened (Unix milliseconds).
     created_ms: i64,
     /// When it lapses (Unix milliseconds).
@@ -102,6 +109,8 @@ struct Link {
     id: String,
     /// The new device's public key: 32 bytes of hex.
     public: String,
+    /// The new device's ML-KEM-768 public key (1184 bytes of hex), `null` when it sent none.
+    pq: Option<String>,
     /// The commitment to the new device's nonce: 32 bytes of hex.
     commitment: String,
     /// When it was opened (Unix milliseconds).
@@ -145,6 +154,7 @@ fn link_json(l: &DeviceLink) -> serde_json::Value {
     serde_json::json!({
         "id": hex(&l.id),
         "public": hex(&l.public),
+        "pq": l.pq.as_deref().map(hex),
         "commitment": hex(&l.commitment),
         "created_ms": l.created_ms,
         "expires_ms": l.expires_ms,
@@ -202,7 +212,10 @@ async fn open<S: SyncStore, A: Authenticator, B: Bus>(
     let (Some(public), Some(commit)) = (unhex::<32>(&body.public), unhex::<32>(&body.commitment)) else {
         return fail(StatusCode::BAD_REQUEST, "public and commitment are 32 bytes of hex");
     };
-    match gw.server.link_open(p.tenant, p.account, id, public, commit).await {
+    let Ok(pq) = body.pq.as_deref().map(|h| unhex_vec(h).ok_or(())).transpose() else {
+        return fail(StatusCode::BAD_REQUEST, "pq must be hex");
+    };
+    match gw.server.link_open(p.tenant, p.account, id, public, pq, commit).await {
         Ok(l) => (StatusCode::CREATED, Json(serde_json::json!({ "expires_ms": l.expires_ms }))).into_response(),
         Err(e) => links_refusal(&e),
     }
@@ -232,6 +245,7 @@ async fn list<S: SyncStore, A: Authenticator, B: Bus>(
                     serde_json::json!({
                         "id": hex(&l.id),
                         "public": hex(&l.public),
+                        "pq": l.pq.as_deref().map(hex),
                         "created_ms": l.created_ms,
                         "expires_ms": l.expires_ms,
                         "challenged": l.challenge.is_some(),

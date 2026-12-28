@@ -202,7 +202,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
             .kv_page(self.tenant, self.space.id, coll, after, Limit { rows: PAGE, bytes: LOG_BYTES })
             .await?;
         for c in &page.changes {
-            let cs: ChangeSet = postcard::from_bytes(&c.body).map_err(|_| CoreError::Corrupt(c.seq))?;
+            let cs: ChangeSet = crate::materialise::stored_change(&c.body).ok_or(CoreError::Corrupt(c.seq))?;
             self.fold(&cs);
         }
         Ok(match page.next {
@@ -217,7 +217,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
         let page = self.server.store.changes_after(t, s, after, Limit { rows: PAGE, bytes: LOG_BYTES }).await?;
         let mut last = after;
         for c in page.changes.iter().take_while(|c| c.seq <= head) {
-            let cs: ChangeSet = postcard::from_bytes(&c.body).map_err(|_| CoreError::Corrupt(c.seq))?;
+            let cs: ChangeSet = crate::materialise::stored_change(&c.body).ok_or(CoreError::Corrupt(c.seq))?;
             self.fold(&cs);
             last = c.seq;
         }
@@ -314,7 +314,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
         let fields: Vec<_> = c.live_fields().into_iter().filter(|f| f.may_export()).collect();
         let mut recs = Vec::with_capacity(page.records.len());
         for row in &page.records {
-            let mut rec: Record = postcard::from_bytes(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
+            let mut rec: Record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
             self.server.open_records(self.tenant, self.space.id, std::slice::from_mut(&mut rec)).await?;
             recs.push(rec);
         }

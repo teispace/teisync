@@ -4,6 +4,35 @@ What changes between two commits for whoever runs the server and whoever builds 
 upgrade itself (back up, roll the nodes, roll back) are in [Running in production § Upgrades and
 migrations](operations.md#upgrades-and-migrations).
 
+## After `teiride-r1-2026-12-24`
+
+What changes after the first tag for apps (`03a8153d`). Sections are added as pull requests land; the next tag
+closes the list.
+
+### Linking a new device needs updated trusted devices (#129)
+
+Device links and recovery contacts' answers are now sealed to the new device's ML-KEM key as well as its X25519 key
+(design §7.3), with no fallback to the classic method. A device or recovery contact still on an older build can't
+seal to a new device: it must update before it can approve a link or answer a recovery request. Ship the app
+update before asking users to link new devices; devices already linked keep working.
+
+### New ops: upgrade every server node before apps write them (#158)
+
+A server build that adds an op or field state (resettable `max` and `min`, `first_wins`, and later ones) must be on
+every node before an app build that writes the new op ships. A node on the older build reports the changes and
+records a newer node stored with it as corrupt, and refuses pushes that carry it (retryable), so roll all nodes
+first, as [Running in production § Upgrades and migrations](operations.md#upgrades-and-migrations) says. Devices on
+older app builds are fine: from this build on they keep the ops they can't read and apply them after their own
+update (#424).
+
+### Sign-out and local spaces on Swift and Kotlin (#213)
+
+Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:
+`unsynced`, `flush`, `discardPending`, `createLocalSpace`, `localSpaces`, `deleteLocalSpace`, `copyToLocal` and
+`importLocal` (C ABI 500 to 507). Sign-out: `flush` for a few seconds; if anything is left, list it (`pending`) and
+let the person sync, discard (`discardPending`, after `copyToLocal(…, pending)` to keep a copy) or stay signed in;
+then `wipe(keepLocal:)`.
+
 ## From `c9a1225a` to `f314dee3`
 
 `c9a1225a` (#363, 22 December 2026) is the commit apps pinned before the first tag; `f314dee3` (#373) is the
@@ -130,6 +159,7 @@ New, for an app to take up when it wants:
 | Query pages (#379) | `Client::subscribe_page`, `Window::next_cursor` | `SubscribeRequest.limit`, `cursor` | `subscribePage` |
 
 New in the schema: merge groups (#367), `map<max>` and `map<min>` (#370), strict refs (#374), resettable `max` and
-`min` (`resettable = true`, #158), `first_wins` (#158). A schema that uses them needs app builds on the new SDK;
-`teisync schema check` in the app's CI says so. Lost `first_wins` claims: `lost_claims` and `dismiss_lost_claims`
-(C ABI 430, 431; Swift and Kotlin `lostClaims`, `dismissLostClaims`).
+`min` (`resettable = true`, #158), `first_wins` (#158), `map<counter>` and `map<set>` (#158; C ABI `WriteOp`
+`map_add`, `map_set_add`, `map_set_remove`; Swift and Kotlin `mapAdd`, `mapSetAdd`, `mapSetRemove`). A schema that
+uses them needs app builds on the new SDK; `teisync schema check` in the app's CI says so. Lost `first_wins` claims:
+`lost_claims` and `dismiss_lost_claims` (C ABI 430, 431; Swift and Kotlin `lostClaims`, `dismissLostClaims`).

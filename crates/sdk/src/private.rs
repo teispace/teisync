@@ -405,7 +405,8 @@ impl Keys {
             Ok(_) | Err(Error::Server { status: 404, .. }) => {}
             Err(e) => return Err(e),
         }
-        self.rekey(true).await
+        let _one = self.rekeying.lock().await;
+        self.rekey_locked(true, true).await
     }
 
     /// Moves the account to a new root key ("lock everything", design §7.3): makes it, hands it to the devices in
@@ -490,11 +491,13 @@ impl Keys {
     /// whose log names an older one. With `rotate` false, only finishes what is pending.
     pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
         let _one = self.rekeying.lock().await;
-        self.rekey_locked(rotate).await
+        self.rekey_locked(rotate, false).await
     }
 
-    /// [`Keys::rekey`], with `rekeying` held by the caller.
-    async fn rekey_locked(&self, rotate: bool) -> Result<(), Error> {
+    /// [`Keys::rekey`], with `rekeying` held by the caller. With `catch_up` (a revoke the app asked for), a space
+    /// whose log moved on first is rekeyed again on the new head ([`Keys::rekey_space`]); otherwise a conflict is
+    /// tried again by the background task once its keys synced.
+    async fn rekey_locked(&self, rotate: bool, catch_up: bool) -> Result<(), Error> {
         if rotate {
             self.sync_box().await?;
         }
@@ -514,16 +517,63 @@ impl Keys {
             self.publish_or_adopt(&ab).await?;
         }
         let mut first = None;
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
         for space in self.ring.stale_spaces() {
-            let Some(rekey) = self.ring.rekey_events(space)? else { continue };
-            let mut events = self.ring.missing_certs(space, &certs)?;
-            events.extend(rekey);
-            // A conflict (another member changed the log first) is tried again once its keys synced.
-            if let Err(e) = self.post(space, events).await {
+            let posted = if catch_up {
+                self.rekey_space(space, &certs, deadline).await
+            } else {
+                match self.rekey_events(space, &certs)? {
+                    Some(events) => self.post(space, events).await,
+                    None => continue,
+                }
+            };
+            if let Err(e) = posted {
                 first.get_or_insert(e);
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// The events that move `space` to a new epoch, with the device certificates its log lacks: `None` when it
+    /// needs none.
+    fn rekey_events(&self, space: SpaceId, certs: &[DeviceCert]) -> Result<Option<Vec<Vec<u8>>>, Error> {
+        let Some(rekey) = self.ring.rekey_events(space)? else { return Ok(None) };
+        let mut events = self.ring.missing_certs(space, certs)?;
+        events.extend(rekey);
+        Ok(Some(events))
+    }
+
+    /// Rekeys `space`, and when its log moved on first (409: another member's change, or another device of this
+    /// account rekeying for the same removal) waits for this space's log to move here and builds the rekey again on
+    /// the new head. Each try waits for this space's log to move first (events of other spaces don't count), so a
+    /// rekey of many events another device posted is followed event by event without running out of tries; the
+    /// `deadline` shared by every space of one revoke bounds it, so the whole revoke waits at most [`CATCH_UP`].
+    async fn rekey_space(
+        &self,
+        space: SpaceId,
+        certs: &[DeviceCert],
+        deadline: tokio::time::Instant,
+    ) -> Result<(), Error> {
+        loop {
+            self.settled_by(space, deadline).await;
+            // Watched from before the attempt, so events that land while it runs count.
+            let mut moved = self.received.subscribe();
+            let before = self.ring.key_cursor(space);
+            let Some(events) = self.rekey_events(space, certs)? else { return Ok(()) };
+            match self.post(space, events).await {
+                Err(e @ Error::Server { status: 409, .. }) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    while self.ring.key_cursor(space) == before {
+                        if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                            return Err(e);
+                        }
+                    }
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Publishes a box key made here. When another device of the account published one of the same or a later
@@ -577,7 +627,7 @@ impl Keys {
             Some(_) => false,
         };
         if stale {
-            self.rekey_locked(true).await?;
+            self.rekey_locked(true, false).await?;
         }
         Ok(true)
     }
@@ -763,7 +813,13 @@ impl Keys {
                 Err(e) => return Err(e),
             }
         }
-        self.resume_starts().await
+        // MLS work never holds up the rest: its failures come back after the spaces' starts resumed.
+        #[cfg(feature = "mls")]
+        let mls = self.mls().await;
+        self.resume_starts().await?;
+        #[cfg(feature = "mls")]
+        mls?;
+        Ok(())
     }
 
     /// Removals and demotions an admin's device makes: accounts the app's backend removed or banned, and, on a
@@ -878,7 +934,11 @@ impl Keys {
     /// built before then would miss them: an add after a remove would wrap the epochs before the remove's
     /// rotation, and the new member couldn't read what is sealed with the new one.
     async fn settled(&self, space: SpaceId) {
-        let deadline = tokio::time::Instant::now() + CATCH_UP;
+        self.settled_by(space, tokio::time::Instant::now() + CATCH_UP).await;
+    }
+
+    /// [`Keys::settled`] until `deadline`.
+    async fn settled_by(&self, space: SpaceId, deadline: tokio::time::Instant) {
         loop {
             let mut moved = self.received.subscribe();
             if !self.ring.holding(space) {
@@ -887,6 +947,136 @@ impl Keys {
             if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
                 return;
             }
+        }
+    }
+
+    /// The MLS side of the background task (#186): this device's key packages, the ratchet trees it waits for to
+    /// join (or to join again by an external commit) and the ones it owes the server, an admin's switch of a big
+    /// space to MLS and its scheduled post-quantum rotation, and the commits that add waiting devices or warm the tree.
+    /// Another device may post first: a conflict waits for the next pass, after the log synced. A failure in one space
+    /// doesn't stop the others; the first one is returned at the end (the task backs off and tries again).
+    #[cfg(feature = "mls")]
+    async fn mls(&self) -> Result<(), Error> {
+        let mut first: Option<Error> = None;
+        let mut keep = |r: Result<(), Error>| {
+            if let Err(e) = r {
+                first.get_or_insert(e);
+            }
+        };
+        let packages = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.mls_key_package_events(&mut store).map_err(Error::Keys)
+        };
+        let packages = match packages {
+            Ok(p) => p,
+            Err(e) => {
+                keep(Err(e));
+                Vec::new()
+            }
+        };
+        for (space, event) in packages {
+            keep(
+                async {
+                    if posted(self.post(space, vec![event]).await)? {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_key_package_posted(&mut store, space)?;
+                    }
+                    Ok(())
+                }
+                .await,
+            );
+        }
+        keep(self.mls_upload(None).await);
+        for (space, epoch) in self.ring.mls_trees_wanted() {
+            keep(
+                async {
+                    let tree = self.mls_tree(space, epoch).await?;
+                    let events = {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
+                    };
+                    // An external commit the server refuses is dropped here, not tried again from the same group info.
+                    if let Some(events) = events
+                        && !posted(self.post(space, events).await)?
+                    {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_external_failed(&mut store, space)?;
+                    }
+                    Ok(())
+                }
+                .await,
+            );
+        }
+        let now = self.clock.now_ms();
+        for space in self.ring.admin_spaces() {
+            keep(
+                async {
+                    if let Some(events) = self.ring.switch_events(space).map_err(Error::Keys)? {
+                        posted(self.post(space, events).await)?;
+                        return Ok(());
+                    }
+                    let pq = {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.pq_rotation_events(&mut store, space, now).map_err(Error::Keys)?
+                    };
+                    if let Some(events) = pq {
+                        posted(self.post(space, events).await)?;
+                    }
+                    Ok(())
+                }
+                .await,
+            );
+        }
+        for space in self.ring.mls_spaces() {
+            keep(
+                async {
+                    if let Some(events) = self.ring.mls_commit_events(space).map_err(Error::Keys)? {
+                        posted(self.post(space, events).await)?;
+                    }
+                    Ok(())
+                }
+                .await,
+            );
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Uploads the ratchet trees this device owes the server for the epochs it committed (of `space`, or all). A tree
+    /// the server refuses for good (403, 404, 400, 413: no longer the epoch's committer, the space gone) is dropped;
+    /// anything else is tried again on the next pass.
+    #[cfg(feature = "mls")]
+    async fn mls_upload(&self, space: Option<SpaceId>) -> Result<(), Error> {
+        for (sp, epoch) in self.ring.mls_uploads().into_iter().filter(|(s, _)| space.is_none_or(|x| x == *s)) {
+            let tree = {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.mls_tree_bytes(&store, sp, epoch)?
+            };
+            if let Some(tree) = tree {
+                let url = format!("{}/v1/spaces/{sp}/mls/tree/{epoch}", self.url);
+                let r = self.http.put(url).bearer_auth(self.token()).body(tree).send().await;
+                let status = r.map_err(|e| Error::Network(e.to_string()))?.status().as_u16();
+                if !matches!(status, 200..=299 | 400 | 403 | 404 | 413) {
+                    return Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None });
+                }
+            }
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.mls_tree_uploaded(&mut store, sp, epoch)?;
+        }
+        Ok(())
+    }
+
+    /// The ratchet tree of `space`'s MLS group at `epoch`, as its committer left it on the server: `None` when the
+    /// server has none (404: not uploaded yet, or pruned) or won't give it (403). Other failures are errors, so the
+    /// next pass asks again.
+    #[cfg(feature = "mls")]
+    async fn mls_tree(&self, space: SpaceId, epoch: u32) -> Result<Option<Vec<u8>>, Error> {
+        self.ensure_registered().await?;
+        let url = format!("{}/v1/spaces/{space}/mls/tree/{epoch}", self.url);
+        let r = self.http.get(url).bearer_auth(self.token()).send().await.map_err(|e| Error::Network(e.to_string()))?;
+        match r.status().as_u16() {
+            200 => Ok(Some(r.bytes().await.map_err(|e| Error::Network(e.to_string()))?.to_vec())),
+            403 | 404 => Ok(None),
+            status => Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None }),
         }
     }
 
@@ -922,6 +1112,10 @@ impl Keys {
             let _ = self.cmds.send(Cmd::KeysChanged);
             self.changed.notify_one();
         }
+        // A commit of this device's that applied here: its epoch's tree goes to the server now, before joiners ask for
+        // it. A failure is tried again on the next pass of the background task.
+        #[cfg(feature = "mls")]
+        let _ = self.mls_upload(Some(space)).await;
         Ok(())
     }
 
@@ -1144,6 +1338,17 @@ impl Keys {
 }
 
 /// The wait after `failures` failed passes in a row: [`RETRY`], doubling up to [`RETRY_MAX`].
+/// Whether a key post went through (`false`: refused for good, 400, 403 or 413, or the log moved on, 409: the next
+/// pass builds it again). Anything else (401, 408, 429, 5xx, the network) is an error, so the pass retries it as it is.
+#[cfg(feature = "mls")]
+fn posted(r: Result<(), Error>) -> Result<bool, Error> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(Error::Server { status: 400 | 403 | 409 | 413, .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn retry_after(failures: u32) -> Duration {
     RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(RETRY_MAX)
 }
@@ -1377,6 +1582,19 @@ mod tests {
         // The client is gone: the task ends instead of sleeping on.
         drop(keys);
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+    }
+
+    #[cfg(feature = "mls")]
+    #[test]
+    fn only_refusals_for_good_count_as_posted_or_not() {
+        let server = |status| Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None });
+        assert!(super::posted(Ok(())).unwrap());
+        for status in [400, 403, 409, 413] {
+            assert!(!super::posted(server(status)).unwrap(), "{status}");
+        }
+        for status in [401, 404, 408, 429, 500, 503] {
+            assert!(super::posted(server(status)).is_err(), "{status}: tried again");
+        }
     }
 
     #[test]

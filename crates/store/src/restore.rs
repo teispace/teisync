@@ -85,11 +85,17 @@ impl Store {
             for t in ["_ts_boot", "_ts_boot_seen"] {
                 tx.exec(&format!("DELETE FROM {t}"), [])?;
             }
+            // Changes held for a key or certificate are the old log's, at its seqs: opened later, one would move the
+            // applied seq of the log read again past changes it hasn't brought yet, which the device then never
+            // applies (#423). The log read again brings each the restored server has once more, at its seq there.
+            tx.exec("DELETE FROM _ts_quarantine", [])?;
             tx.exec(
                 "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
                  SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
                 [since],
-            )?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
+            )?;
+            // Pushed before the restore with no answer back: the old server may have taken them (#445).
+            tx.exec("UPDATE _ts_outbox SET sent = 2 WHERE sent IS NOT NULL", [])?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
             // they go pending until the log read again gives them their seqs anew (design §4.2).
             crate::claims::unsequence(&tx, &self.schema)?;
         }
@@ -112,6 +118,38 @@ impl Store {
     /// The keyring read private spaces' key logs again after the restore.
     pub fn key_restore_done(&mut self) -> Result<(), StoreError> {
         self.conn.exec("DELETE FROM _ts_meta WHERE k = ?1", [KEYS_DUE])?;
+        Ok(())
+    }
+
+    /// Whether `change` goes again after a server restore: the server took it before the restore (it is queued to
+    /// go again), or may have (it was pushed before the restore and no answer came back).
+    pub fn pushed_again(&self, change: ChangeId) -> Result<bool, StoreError> {
+        Ok(self.conn.row(
+            "SELECT EXISTS (SELECT 1 FROM _ts_repush WHERE change_id = ?1) \
+             OR EXISTS (SELECT 1 FROM _ts_outbox WHERE change_id = ?1 AND sent = 2)",
+            [change.as_bytes()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The server answered `changes` as not taken (refused for now, or not reached in its push): the old server didn't
+    /// take them on this push, so they don't count as going again after a restore unless they went before one.
+    pub fn not_taken(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
+        let mut st = self.conn.prepare_cached("UPDATE _ts_outbox SET sent = NULL WHERE change_id = ?1 AND sent = 1")?;
+        for c in changes {
+            st.execute([c.as_bytes()])?;
+        }
+        Ok(())
+    }
+
+    /// The engine pushed `changes`: once a server restore is noticed, those still in the outbox with no answer back
+    /// go again as changes the old server may have taken ([`Store::pushed_again`]).
+    pub fn pushed(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
+        let mut st =
+            self.conn.prepare_cached("UPDATE _ts_outbox SET sent = 1 WHERE change_id = ?1 AND sent IS NULL")?;
+        for c in changes {
+            st.execute([c.as_bytes()])?;
+        }
         Ok(())
     }
 
@@ -192,6 +230,11 @@ pub(crate) fn repush_taken(
     now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    // An empty copy of a change refused before: the server took its turn, and there is nothing to apply (the log
+    // brings the empty change like another device's).
+    if crate::store::is_discarded(&cs) && ops.is_none() {
+        return Ok(ChangeTags::default());
+    }
     let mut touched = cs.ops.clone();
     let apply = match ops {
         Some(ops) => ops,
@@ -201,7 +244,8 @@ pub(crate) fn repush_taken(
     let (stamp, mut counted, mut tags) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new(), ChangeTags::default());
     let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
     let claims = crate::claims::Watch::before(conn, schema, space, &apply)?;
-    for op in &apply {
+    let all: Vec<&Op> = apply.iter().collect();
+    for (idx, op) in apply.iter().enumerate() {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
         if crate::recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
@@ -209,7 +253,15 @@ pub(crate) fn repush_taken(
         if let Some(b) = before.as_mut() {
             b.note(conn, schema, space, op)?;
         }
-        apply_base(conn, schema, space, op, (seq, stamp), change, &mut counted)?;
+        apply_base(
+            conn,
+            schema,
+            space,
+            op,
+            (seq, stamp),
+            (change, crate::unknown::Place::In(&all, idx)),
+            &mut counted,
+        )?;
     }
     if let Some(b) = before {
         b.record(conn, schema, space, change, stamp, now_ms)?;
@@ -242,13 +294,25 @@ pub(crate) fn repush_refused(
     message: &str,
 ) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    // An empty copy of a change refused before only takes its turn again: "Couldn't sync" keeps the change as the
+    // first refusal listed it, and there is nothing to undo.
+    if crate::store::is_discarded(&cs) {
+        return Ok(ChangeTags::default());
+    }
     conn.exec(
         "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![change.as_bytes(), space.as_bytes(), code, message, enc(&cs)?],
     )?;
+    // Its effects stay in the confirmed state, where the server accepted it once: the whole change stays kept, so
+    // another restore (from before this one) takes it back too.
     if applied {
         return Ok(ChangeTags::default());
     }
+    // Undone now, it goes again after another restore only to take its turn.
+    conn.exec(
+        "UPDATE _ts_acked SET body = ?2 WHERE change_id = ?1",
+        params![change.as_bytes(), enc(&crate::store::emptied(&cs))?],
+    )?;
     crate::history::forget_change(conn, change)?;
     rebuild(conn, schema, space, &cs.ops)
 }

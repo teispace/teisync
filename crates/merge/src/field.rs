@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use teisync_foundation::{ChangeId, Seq, Stamp, Value};
+use teisync_foundation::{ChangeId, Seq, Stamp, Value, collect_map};
 
 /// How concurrent writes to a field combine. Declared per field in the schema; never changed in place.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -40,6 +40,12 @@ pub enum MergeKind {
     /// order devices apply changes in. A write still pending ranks after every sequenced one, so it is tentative
     /// until the server orders it. A null claims nothing.
     FirstWins,
+    /// A map whose keys are each a `counter` (`map<counter>`: votes per option, a tally per member): each change's
+    /// delta to a key counts once. Keys are added to, never deleted.
+    MapCounter,
+    /// A map whose keys are each an observed-remove `set` (`map<set>`: reactions, the accounts per emoji). Keys are
+    /// never deleted; a key whose set is empty doesn't show.
+    MapSet,
 }
 
 /// A field's merged state: enough to merge any later write without the history.
@@ -97,6 +103,11 @@ pub enum FieldState {
         /// The change that claimed it.
         change: ChangeId,
     },
+    /// `map<counter>`: each key's counter. Each keeps its own [`COUNTER_RECENT`] latest deltas, so the state grows
+    /// with the keys. (After `Claim` so the device store's encoding of earlier states doesn't move.)
+    MapCounter(BTreeMap<String, Tally>),
+    /// `map<set>`: each key's set, its elements keyed by their canonical encoding as in [`FieldState::Set`].
+    MapSet(BTreeMap<String, BTreeMap<Vec<u8>, SetElement>>),
 }
 
 /// How many of a counter's latest changes keep their own delta. Older ones fold into the total, so a counter's
@@ -194,7 +205,7 @@ fn normalized(v: &Value) -> Value {
         Value::F64(f) if f.is_nan() => Value::F64(f64::NAN),
         Value::F64(f) if *f == 0.0 => Value::F64(0.0),
         Value::List(items) => Value::List(items.iter().map(normalized).collect()),
-        Value::Map(m) => Value::Map(m.iter().map(|(k, v)| (k.clone(), normalized(v))).collect()),
+        Value::Map(m) => Value::Map(collect_map(m.iter().map(|(k, v)| (k.clone(), normalized(v))).collect())),
         v => v.clone(),
     }
 }
@@ -242,7 +253,21 @@ impl FieldState {
             | Self::Claim { value, .. } => value.clone(),
             Self::Counter(t) => Value::I64(t.value()),
             Self::Set(m) => Value::List(m.values().filter(|e| e.present()).map(|e| e.value.clone()).collect()),
-            Self::Map(m) => Value::Map(m.iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect()),
+            Self::Map(m) => {
+                Value::Map(collect_map(m.iter().filter_map(|(k, (_, v))| v.clone().map(|v| (k.clone(), v))).collect()))
+            }
+            Self::MapCounter(m) => {
+                Value::Map(collect_map(m.iter().map(|(k, t)| (k.clone(), Value::I64(t.value()))).collect()))
+            }
+            Self::MapSet(m) => Value::Map(collect_map(
+                m.iter()
+                    .filter_map(|(k, elems)| {
+                        let live: Vec<Value> =
+                            elems.values().filter(|e| e.present()).map(|e| e.value.clone()).collect();
+                        (!live.is_empty()).then(|| (k.clone(), Value::List(live)))
+                    })
+                    .collect(),
+            )),
             Self::Unknown(_) => Value::Null,
         }
     }

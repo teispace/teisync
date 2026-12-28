@@ -1,0 +1,26 @@
+# Typed maps (design §4.2): `map<counter>` and `map<set>` are merge kinds of their own, written by their own ops, so
+# turning a map into one is breaking; a new one is compatible.
+=== old
+version = 1
+[collections.poll]
+id = 1
+[collections.poll.fields]
+votes = { tag = 1, type = "map<i64>" }
+=== new
+version = 2
+[collections.poll]
+id = 1
+[collections.poll.fields]
+votes = { tag = 1, type = "map<i64>", merge = "map<counter>" }
+reactions = { tag = 2, type = "map<set<uuid>>", merge = "map<set>" }
+=== report
+schema 1 -> 2: 1 breaking, 0 needing care, 1 compatible
+
+breaking [field_merge_changed] poll.votes: merge map -> map<counter>
+  Devices on either schema would merge concurrent writes differently and diverge. Add a field with a new tag, fill it from this one (a backfill: through the admin API in readable and server spaces, by the app in private ones), and retire this one.
+
+compatible [field_added] poll.reactions: added (tag 2, map<set<uuid>>)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

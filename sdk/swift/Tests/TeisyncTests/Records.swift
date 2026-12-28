@@ -44,6 +44,10 @@ public struct Todo: Sendable, Equatable {
     public var readUpTo: [String: Int64]?
     /// `best_streak`: i64, merged max, resettable.
     public var bestStreak: Int64?
+    /// `tallies`: map<i64>, merged map<counter>.
+    public var tallies: [String: Int64]?
+    /// `reactions`: map<set<uuid>>, merged map<set>.
+    public var reactions: [String: [Foundation.Data]]?
     /// `estimate`, the old name of `estimate_hours`.
     @available(*, deprecated, renamed: "estimateHours")
     public var estimate: Double? {
@@ -71,6 +75,8 @@ public struct Todo: Sendable, Equatable {
         grid = try Teisync.RecordValue.field(row, "grid", { try Teisync.RecordValue.list($0, { try Teisync.RecordValue.list($0, Teisync.RecordValue.int) }) })
         readUpTo = try Teisync.RecordValue.field(row, "read_up_to", { try Teisync.RecordValue.map($0, Teisync.RecordValue.int) })
         bestStreak = try Teisync.RecordValue.field(row, "best_streak", Teisync.RecordValue.int)
+        tallies = try Teisync.RecordValue.field(row, "tallies", { try Teisync.RecordValue.map($0, Teisync.RecordValue.int) })
+        reactions = try Teisync.RecordValue.field(row, "reactions", { try Teisync.RecordValue.map($0, { try Teisync.RecordValue.list($0, Teisync.RecordValue.uuid) }) })
     }
 
     /// Creates a `todo` record (a new id unless `id` is given; it comes back in `WriteReply.created`).
@@ -91,7 +97,9 @@ public struct Todo: Sendable, Equatable {
         extra: Teisync.Value? = nil,
         grid: [[Int64]]? = nil,
         readUpTo: [String: Int64]? = nil,
-        bestStreak: Int64? = nil
+        bestStreak: Int64? = nil,
+        tallies: [String: Int64]? = nil,
+        reactions: [String: [Foundation.Data]]? = nil
     ) -> Teisync.WriteOp {
         var _fields: [String: Teisync.Value] = [:]
         if let title { _fields["title"] = Teisync.Value.text(title) }
@@ -109,6 +117,8 @@ public struct Todo: Sendable, Equatable {
         if let grid { _fields["grid"] = Teisync.Value.list(grid.map { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.int(e1) }) }) }
         if let readUpTo { _fields["read_up_to"] = Teisync.Value.map(readUpTo.mapValues { e0 in Teisync.Value.int(e0) }) }
         if let bestStreak { _fields["best_streak"] = Teisync.Value.int(bestStreak) }
+        if let tallies { _fields["tallies"] = Teisync.Value.map(tallies.mapValues { e0 in Teisync.Value.int(e0) }) }
+        if let reactions { _fields["reactions"] = Teisync.Value.map(reactions.mapValues { e0 in Teisync.Value.list(e0.map { e1 in Teisync.Value.uuid(e1) }) }) }
         return Teisync.WriteOp.create(Self.collection, id: id, _fields)
     }
 
@@ -214,6 +224,21 @@ public struct Todo: Sendable, Equatable {
         Teisync.WriteOp.reset(Self.collection, id: id, "best_streak", value.map { e0 in Teisync.Value.int(e0) } ?? Teisync.Value.null)
     }
 
+    /// Adds `delta` (may be negative) to `key` of `tallies`.
+    public static func addTallies(_ id: Foundation.Data, key: String, _ delta: Int64) -> Teisync.WriteOp {
+        Teisync.WriteOp.mapAdd(Self.collection, id: id, "tallies", key: key, delta)
+    }
+
+    /// Adds an element to `key` of `reactions`.
+    public static func addReactions(_ id: Foundation.Data, key: String, _ element: Foundation.Data) -> Teisync.WriteOp {
+        Teisync.WriteOp.mapSetAdd(Self.collection, id: id, "reactions", key: key, Teisync.Value.uuid(element))
+    }
+
+    /// Removes an element from `key` of `reactions`.
+    public static func removeReactions(_ id: Foundation.Data, key: String, _ element: Foundation.Data) -> Teisync.WriteOp {
+        Teisync.WriteOp.mapSetRemove(Self.collection, id: id, "reactions", key: key, Teisync.Value.uuid(element))
+    }
+
     /// Moves a record to Trash.
     public static func delete(_ id: Foundation.Data) -> Teisync.WriteOp {
         Teisync.WriteOp.delete(Self.collection, id: id)
@@ -237,6 +262,24 @@ public struct Todo: Sendable, Equatable {
         _ client: Teisync.TeisyncClient, space: Foundation.Data, trash: Bool = false
     ) async throws -> [Self] {
         try await client.list(space: space, collection: Self.collection, trash: trash).map { try Self($0) }
+    }
+
+    /// A `todo` record, live: `get` now, then again each time a change touches the collection in the space and the
+    /// record is different (`TeisyncClient.observe`).
+    public static func observe(
+        _ client: Teisync.TeisyncClient, space: Foundation.Data, id: Foundation.Data
+    ) -> Swift.AsyncThrowingStream<Self?, Swift.Error> {
+        client.observe(collections: [Self.collection], space: space) { try await get(client, space: space, id: id) }
+    }
+
+    /// The `todo` records in a space, live: `list` now, then again each time a change touches them and the list is
+    /// different (`TeisyncClient.observe`).
+    public static func observeList(
+        _ client: Teisync.TeisyncClient, space: Foundation.Data, trash: Bool = false
+    ) -> Swift.AsyncThrowingStream<[Self], Swift.Error> {
+        client.observe(collections: [Self.collection], space: space) {
+            try await list(client, space: space, trash: trash)
+        }
     }
 }
 
@@ -323,5 +366,23 @@ public struct UserProfile: Sendable, Equatable {
         _ client: Teisync.TeisyncClient, space: Foundation.Data, trash: Bool = false
     ) async throws -> [Self] {
         try await client.list(space: space, collection: Self.collection, trash: trash).map { try Self($0) }
+    }
+
+    /// A `user_profile` record, live: `get` now, then again each time a change touches the collection in the space and the
+    /// record is different (`TeisyncClient.observe`).
+    public static func observe(
+        _ client: Teisync.TeisyncClient, space: Foundation.Data, id: Foundation.Data
+    ) -> Swift.AsyncThrowingStream<Self?, Swift.Error> {
+        client.observe(collections: [Self.collection], space: space) { try await get(client, space: space, id: id) }
+    }
+
+    /// The `user_profile` records in a space, live: `list` now, then again each time a change touches them and the list is
+    /// different (`TeisyncClient.observe`).
+    public static func observeList(
+        _ client: Teisync.TeisyncClient, space: Foundation.Data, trash: Bool = false
+    ) -> Swift.AsyncThrowingStream<[Self], Swift.Error> {
+        client.observe(collections: [Self.collection], space: space) {
+            try await list(client, space: space, trash: trash)
+        }
     }
 }

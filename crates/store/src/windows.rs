@@ -270,6 +270,8 @@ impl Store {
             return Ok(ChangeTags::default());
         }
         let keys: Vec<_> = records.iter().map(|r| (r.coll, r.id)).collect();
+        // A window names no seq its records are as of, so the ops noted for them stay: applied again, they change
+        // nothing a state-based merge didn't already hold, as for a log change that arrives after the window.
         for r in records {
             save_base(&tx, space, r)?;
         }

@@ -19,12 +19,13 @@ use std::time::Duration;
 use serde_json::json;
 use teisync_crypto::contacts::{ContactSet, Share, ShareAnswer, rebuild};
 use teisync_crypto::delivery::AccountCard;
-use teisync_crypto::keys::{AccountKeys, BoxPublic, SignPublic};
-use teisync_crypto::link::{LinkId, LinkSecret, code, commitment};
+use teisync_crypto::keys::{AccountKeys, SignPublic};
+use teisync_crypto::link::{LinkId, LinkKey, LinkSecret, code, commitment};
 use teisync_foundation::AccountId;
 
 use crate::Error;
 use crate::http::{hex, json, unhex};
+use crate::link::{key_json, listed_key};
 
 /// How often a device asks whether the other side has taken its step.
 const POLL: Duration = Duration::from_millis(500);
@@ -158,10 +159,12 @@ impl ContactRecovery {
             return Err(Error::NotConfigured("not one of the account's recovery contacts"));
         }
         let secret = LinkSecret::generate().map_err(crypto)?;
+        let (public, pq) = key_json(&secret);
         let body = json!({
             "id": hex(&secret.id()),
             "contact": hex(&contact.0),
-            "public": hex(&secret.public().0),
+            "public": public,
+            "pq": pq,
             "commitment": hex(&secret.commitment()),
         });
         let url = format!("{}/v1/recovery/asks", self.api.url);
@@ -252,7 +255,7 @@ pub struct PendingAsk {
 pub struct AskApproval {
     id: LinkId,
     set: ContactSet,
-    public: BoxPublic,
+    key: LinkKey,
     n_nonce: [u8; 32],
     c_nonce: [u8; 32],
     code: String,
@@ -349,7 +352,7 @@ impl crate::private::Keys {
         let id = ask_id(id)?;
         let api = self.contacts_api();
         let ask = api.get(&id).await?;
-        let public = field32(&ask, "public").map(BoxPublic).ok_or_else(|| bad("the server sent no public key"))?;
+        let key = listed_key(&ask)?;
         let commit = field32(&ask, "commitment").ok_or_else(|| bad("the server sent no commitment"))?;
         let set =
             ask.get("contacts").and_then(|c| c.as_str()).and_then(unhex).ok_or_else(|| bad("no contacts sent"))?;
@@ -361,11 +364,11 @@ impl crate::private::Keys {
         api.put(&id, "challenge", json!({ "nonce": hex(&c_nonce) })).await?;
         let n_nonce = api.wait(&id, |a| field32(a, "reveal")).await?;
         // The server checked the reveal too; this device checks it itself.
-        if commitment(&id, &public, &n_nonce) != commit {
+        if commitment(&id, &key, &n_nonce) != commit {
             return Err(bad("the asking device's nonce doesn't match its commitment"));
         }
-        let code = code(&id, &public, &n_nonce, &c_nonce);
-        Ok(AskApproval { id, set, public, n_nonce, c_nonce, code })
+        let code = code(&id, &key, &n_nonce, &c_nonce);
+        Ok(AskApproval { id, set, key, n_nonce, c_nonce, code })
     }
 
     pub(crate) async fn recovery_ask_approve(&self, approval: &AskApproval) -> Result<(), Error> {
@@ -382,7 +385,7 @@ impl crate::private::Keys {
             None => return Err(bad("this account isn't one of the asking account's contacts")),
         }
         .map_err(crypto)?;
-        let answer = ShareAnswer::new(account, &a.set, &share, &a.id, a.public, &a.n_nonce, &a.c_nonce)
+        let answer = ShareAnswer::new(account, &a.set, &share, &a.id, &a.key, &a.n_nonce, &a.c_nonce)
             .and_then(|x| x.to_bytes())
             .map_err(crypto)?;
         self.contacts_api().put(&a.id, "answer", json!({ "answer": hex(&answer) })).await

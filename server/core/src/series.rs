@@ -225,6 +225,6 @@ impl<S: SyncStore> Server<S> {
                 Err(e) => return Err(e.into()),
             };
         let Some(c) = got.into_iter().next().filter(|c| c.seq == row.change) else { return Ok(None) };
-        postcard::from_bytes(&c.body).map(Some).map_err(|_| CoreError::Corrupt(c.seq))
+        crate::materialise::stored_change(&c.body).map(Some).ok_or(CoreError::Corrupt(c.seq))
     }
 }

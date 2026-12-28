@@ -193,8 +193,8 @@ impl Store {
 
 /// The ops that bring `to`'s copy of a record (if any) up to `mine`: a create when it has none. Otherwise, after an
 /// earlier move cut short or a record moved there before: a restore when it is in Trash, the values it lacks or
-/// holds older, and for each counter the difference, so edits made in the source meanwhile come along and nothing
-/// counts twice. A register written in the source with a stamp older than the target's copy loses, as any write
+/// holds older, and for each counter (and each key of a `map<counter>`) the difference, so edits made in the source
+/// meanwhile come along and nothing counts twice. A `map<set>` gets the elements it lacks, as a `set` does. A register written in the source with a stamp older than the target's copy loses, as any write
 /// would.
 fn move_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
     let Some(theirs) = theirs else { return merge_ops(c, mine, None) };
@@ -207,11 +207,24 @@ fn move_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
     }
     ops.extend(merge_ops(c, mine, Some(&live)));
     for (&tag, state) in &mine.fields {
-        if let (FieldState::Counter(m), Some(FieldState::Counter(t))) = (state, live.fields.get(&tag)) {
-            let delta = m.value().saturating_sub(t.value());
-            if delta != 0 {
-                ops.push(Op::Add { coll, rec, tag, delta });
+        match (state, live.fields.get(&tag)) {
+            (FieldState::Counter(m), Some(FieldState::Counter(t))) => {
+                let delta = m.value().saturating_sub(t.value());
+                if delta != 0 {
+                    ops.push(Op::Add { coll, rec, tag, delta });
+                }
             }
+            // Each key of a `map<counter>` both hold, likewise (`merge_ops` sends the keys the target lacks).
+            (FieldState::MapCounter(m), Some(FieldState::MapCounter(t))) => {
+                for (key, mt) in m {
+                    let Some(tt) = t.get(key) else { continue };
+                    let delta = mt.value().saturating_sub(tt.value());
+                    if delta != 0 {
+                        ops.push(Op::MapAdd { coll, rec, tag, key: key.clone(), delta });
+                    }
+                }
+            }
+            _ => {}
         }
     }
     ops

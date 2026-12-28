@@ -42,6 +42,8 @@ pub(crate) fn spawn(
         let _ = fetch_due(&http, ring.as_deref(), &store).await;
         loop {
             match changes.recv().await {
+                // Only the outbox moved: no data to look at.
+                Ok(t) if t.outbox_only() => continue,
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return,
             }
@@ -157,7 +159,9 @@ async fn ask_server(http: &Http, space: SpaceId, ask: &pb::Fetch) -> Result<pb::
         return Err(Error::Network("the server refused the fetch".into()));
     }
     let bytes = r.bytes().await.map_err(|e| Error::Network(e.to_string()))?;
-    pb::SnapshotPage::decode(bytes).map_err(|_| bad("no SnapshotPage"))
+    // From a slice, as every other message is decoded: from `Bytes` prost would compile its whole decoder again for
+    // that buffer type (about 30 KB of the mobile libraries), and the fields are copied out either way.
+    pb::SnapshotPage::decode(bytes.as_ref()).map_err(|_| bad("no SnapshotPage"))
 }
 
 /// [`fetch`] in a private space: asks for the sealed changes of the months `keys` were made in (their UUIDv7 ids; a

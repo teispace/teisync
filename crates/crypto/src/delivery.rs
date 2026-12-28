@@ -540,7 +540,13 @@ pub enum KeyPayload {
     Child(ChildWrap),
     /// The space's rules policy for one epoch, signed by an admin (design §7.3): public, the server enforces it.
     Policy(crate::policy::Policy),
+    /// An MLS commit, welcome or group info of a space whose keys come from an MLS group ([`crate::mls`]). The MLS
+    /// bytes are opaque to the server; who signed it, its epoch and its kind are not.
+    Mls(crate::mls::MlsEvent),
 }
+
+/// The wire tag of [`KeyPayload::Mls`] (its place in `PayloadWire`, one postcard varint byte).
+const MLS_TAG: u8 = 7;
 
 /// How a [`KeyPayload`] is encoded: format-1 kinds keep their tags, format 2 adds new ones.
 #[derive(Serialize, Deserialize)]
@@ -552,6 +558,7 @@ enum PayloadWire {
     EpochV2(WrapV2),
     Child(ChildWrap),
     Policy(crate::policy::Policy),
+    Mls(crate::mls::MlsEvent),
 }
 
 impl KeyPayload {
@@ -569,8 +576,15 @@ impl KeyPayload {
             },
             Self::Child(w) => PayloadWire::Child(w.clone()),
             Self::Policy(p) => PayloadWire::Policy(p.clone()),
+            Self::Mls(m) => PayloadWire::Mls(m.clone()),
         };
         bytes_of(&wire, "key event")
+    }
+
+    /// Whether `b` is the bytes of a [`KeyPayload::Mls`], by its tag alone (nothing else is read): what a server
+    /// checks before it reads an event larger than other events may be.
+    pub fn is_mls_bytes(b: &[u8]) -> bool {
+        b.first() == Some(&MLS_TAG)
     }
 
     /// Reads [`KeyPayload::to_bytes`] (signatures are not checked here).
@@ -584,6 +598,7 @@ impl KeyPayload {
             PayloadWire::EpochV2(w) => Self::Epoch(SignedWrap::from_v2(w)),
             PayloadWire::Child(w) => Self::Child(w),
             PayloadWire::Policy(p) => Self::Policy(p),
+            PayloadWire::Mls(m) => Self::Mls(m),
         })
     }
 
@@ -593,6 +608,7 @@ impl KeyPayload {
             Self::Epoch(w) => w.epoch(),
             Self::Child(w) => w.epoch(),
             Self::Policy(p) => p.epoch(),
+            Self::Mls(m) => m.epoch(),
             Self::Member(_) | Self::Device(_) => 0,
         }
     }

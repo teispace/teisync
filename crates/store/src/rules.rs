@@ -103,8 +103,11 @@ impl Store {
             return Ok(None);
         }
         let keys: Vec<(CollectionId, RecordId)> = records.iter().map(|r| (r.coll, r.id)).collect();
+        // The records are as the server holds them at `upto` or later.
+        let cover = crate::unknown::SnapshotCover::of(&tx, space, upto.seq)?;
         for r in records {
             save_base(&tx, space, r)?;
+            cover.saved(&tx, space, (r.coll, r.id), upto.seq)?;
         }
         let pending = pending_of(&tx, space)?;
         let mut tags = rebuild_records(&tx, &self.schema, space, &pending, keys.iter().copied())?;
