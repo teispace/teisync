@@ -40,8 +40,10 @@ impl<'s> StrictRefs<'s> {
     }
 
     /// Whether every strict ref `cs` writes points at a live record once the changes admitted before it and `cs`
-    /// itself are in. Nothing changes until [`StrictRefs::admit`].
-    pub(crate) fn check(&self, cs: &ChangeSet) -> Result<Admitted, String> {
+    /// itself are in. Nothing changes until [`StrictRefs::admit`]. `taken_before`: a change pushed again after a
+    /// server restore that the server took before it (#445): its refs aren't checked (they may dangle, as after a
+    /// delete), and what it does to targets still counts for the changes after it.
+    pub(crate) fn check(&self, cs: &ChangeSet, taken_before: bool) -> Result<Admitted, String> {
         let mut next: BTreeMap<RecordKey, Record> = cs
             .ops
             .iter()
@@ -49,6 +51,9 @@ impl<'s> StrictRefs<'s> {
             .filter_map(|k| self.records.get(&k).map(|r| (k, r.clone().unwrap_or_else(|| Record::new(k.coll, k.rec)))))
             .collect();
         apply(self.schema, &mut next, cs, None);
+        if taken_before {
+            return Ok(Admitted(next));
+        }
         for op in &cs.ops {
             for (field, key) in targets(self.schema, op) {
                 let live = next

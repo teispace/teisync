@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{RecordId, SpaceId, Stamp, Value};
+use teisync_foundation::{RecordId, SpaceId, Stamp, Value, collect_map};
 use teisync_merge::{KvEntry, Record};
 use teisync_schema::{Collection, CollectionKind, sqlite};
 
@@ -36,7 +36,9 @@ pub struct Row {
 
 impl Row {
     fn from_record(space: SpaceId, c: &Collection, r: &Record, authors: &mut Authors<'_>) -> Result<Self, StoreError> {
-        let fields = c.live_fields().into_iter().filter_map(|f| r.get(f.tag).map(|v| (f.name.clone(), v))).collect();
+        let fields = collect_map(
+            c.live_fields().into_iter().filter_map(|f| r.get(f.tag).map(|v| (f.name.clone(), v))).collect(),
+        );
         let (created_by, updated_by) = authors.of_record(space, r)?;
         Ok(Self {
             space,

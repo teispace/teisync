@@ -15,6 +15,7 @@ mod authors;
 mod cipher;
 mod claims;
 mod codec;
+mod conflicts;
 mod engine;
 mod error;
 mod export;
@@ -47,6 +48,7 @@ mod write;
 pub use authors::Author;
 pub use cipher::StoreKey;
 pub use claims::LostClaim;
+pub use conflicts::Conflict;
 pub use error::StoreError;
 pub use export::{ExportCounts, FileIn, FileOut};
 pub use files::{
@@ -58,7 +60,7 @@ pub use fts::{SEARCH_DEFAULT_LIMIT, SEARCH_MAX_LIMIT, SNIPPET_MAX_TOKENS, Search
 pub use grants::{FeedApplied, FeedList};
 pub use history::{FieldChange, HistoryEntry, SkipReason, TrashItem, UndoSkip, Undone};
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
-pub use keys::{DeviceRow, KeyringRows, KeyringUpdate};
+pub use keys::{DeviceRow, KeyringRows, KeyringUpdate, MlsRow, MlsWrite};
 pub use leave::{LEAVE_CHUNK, LEAVE_MUTATION, RecordRef};
 pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};

@@ -308,7 +308,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall, self.signer.as_deref());
         let out = f(&mut w)?;
-        let (mut ops, mut mutation, tags, before) = w.finish()?;
+        let (mut ops, mut mutation, mut tags, before) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {
             return Ok((out, None));
         }
@@ -384,6 +384,7 @@ impl Store {
         )?;
         save_clock(&tx, &self.clock)?;
         tx.commit()?;
+        tags.outbox = true;
         self.notify(&tags);
         Ok((out, Some(change)))
     }
@@ -500,6 +501,7 @@ impl Store {
             crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
             crate::left::synced_after_all(&tx, change, space)?;
             tx.commit()?;
+            self.notify(&ChangeTags { outbox: true, ..ChangeTags::default() });
             return Ok(());
         }
         // In a space that syncs by rules, and for a restricted collection anywhere (design §6.3.2), what this device
@@ -524,8 +526,9 @@ impl Store {
     /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
-        let Some((cs, tags)) = unpend(&tx, &self.schema, change, false)? else {
-            let tags = crate::restore::repush_refused(&tx, &self.schema, change, code, message)?;
+        let Some((cs, mut tags)) = unpend(&tx, &self.schema, change, false)? else {
+            let mut tags = crate::restore::repush_refused(&tx, &self.schema, change, code, message)?;
+            tags.outbox = true;
             tx.commit()?;
             self.notify(&tags);
             return Ok(tags);
@@ -538,7 +541,12 @@ impl Store {
                 params![change.as_bytes(), cs.space_id.as_bytes(), code, message, enc(&cs)?],
             )?;
         }
+        // The refusal took the change's turn in the device sequence. A server restored from before it forgets
+        // that, so an empty copy is kept like an accepted change and goes again after a restore, taking the turn
+        // once more: without it the restored server would wait for that turn for ever (design §6.5).
+        crate::restore::keep_acked(&tx, cs.space_id, &emptied(&cs), self.wall.now_ms())?;
         tx.commit()?;
+        tags.outbox = true;
         self.notify(&tags);
         Ok(tags)
     }
@@ -579,6 +587,7 @@ impl Store {
         mark_applied(&tx, space, change, seq, false, again)?;
         touched.extend(cs.ops);
         tags.merge(rebuild(&tx, &self.schema, space, &touched)?);
+        tags.outbox = true;
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)
@@ -629,6 +638,14 @@ impl Store {
         let mut st = self.conn.prepare_cached("SELECT space FROM _ts_outbox UNION SELECT space FROM _ts_repush")?;
         let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
         rows.map(|b| SpaceId::from_slice(&b?).ok_or_else(|| StoreError::Corrupt("space id".into()))).collect()
+    }
+
+    /// How many local changes wait to reach the server (as many as [`Store::pending_count`]), and how many it
+    /// refused (as many as [`Store::couldnt_sync`] lists).
+    pub fn sync_counts(&self) -> Result<(u64, u64), StoreError> {
+        let pending = u64::try_from(self.pending_count()?).unwrap_or(u64::MAX);
+        let refused = self.conn.row("SELECT count(*) FROM _ts_couldnt_sync", [], |r| r.get::<_, i64>(0))?;
+        Ok((pending, u64::try_from(refused).unwrap_or(0)))
     }
 
     /// Changes the server refused: (change, code, message).
@@ -856,6 +873,7 @@ pub(crate) fn apply_one(
     // This device wrote it: its history entry, written with it, is redone (also for one going again).
     let ours = mine.is_some();
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
+    tags.outbox |= own;
     if let Some((_, sent)) = &mine {
         // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).
         crate::restore::keep_acked(conn, space, sent, now_ms)?;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{
-    AccountId, CollectionId, ErrorKind, FieldTag, RecordId, SpaceId, SystemClock, TenantId, Value,
+    AccountId, Clock, CollectionId, ErrorKind, FieldTag, RecordId, SpaceId, SystemClock, TenantId, Value,
 };
 use teisync_merge::Op;
 use teisync_schema::Schema;
@@ -130,4 +130,198 @@ async fn a_strict_ref_points_at_a_live_record() {
         p.push(suffix);
         let _ = std::fs::remove_file(p);
     }
+}
+
+async fn open_server(path: &std::path::Path, schema: &Arc<Schema>) -> Server<SqliteStore> {
+    let store = SqliteStore::open(path).await.unwrap();
+    store.migrate().await.unwrap();
+    Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock))
+}
+
+fn remove_db(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.to_path_buf().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Pushes `dev`'s queue as its engine does: the changes going again after a restore first, flagged as such.
+async fn push_queue(
+    server: &Server<SqliteStore>,
+    session: &Session,
+    dev: &mut Store,
+    space: SpaceId,
+) -> Vec<PushOutcome> {
+    let queue: Vec<Envelope> =
+        dev.pending_within(space, 100, usize::MAX).unwrap().into_iter().map(Envelope::Plain).collect();
+    let again = queue.iter().take_while(|e| dev.pushed_again(e.change_id()).unwrap()).count();
+    let msg = Outgoing::Push { space, changes: queue.clone(), again };
+    let (_, pushed) = server.handle(session, msg).await.unwrap();
+    let got = outcomes(&pushed.unwrap());
+    for (e, o) in queue.iter().zip(&got) {
+        match o {
+            PushOutcome::Accepted(seq) => dev.ack(e.change_id(), *seq).unwrap(),
+            PushOutcome::Rejected { retryable: false, kind, message } => {
+                dev.reject(e.change_id(), kind.code(), message).unwrap();
+            }
+            _ => {}
+        }
+    }
+    got
+}
+
+/// After a server restore (design §6.5), a strict ref the server took before it goes again and is taken again,
+/// though its target's change hasn't come back yet (#445): it was valid once, and may dangle as after a delete.
+/// A new write pointing at the missing target is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_ref_pushed_again_after_a_restore_is_taken_again() {
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let before = std::env::temp_dir().join(format!("teisync-strict-refs-{}.db", uuid::Uuid::new_v4()));
+    let after = std::env::temp_dir().join(format!("teisync-strict-refs-{}.db", uuid::Uuid::new_v4()));
+    let (tenant, account) = (TenantId::new_random(), AccountId::new_random());
+    let space = SpaceId::new_v7(1);
+    let ns = || NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "events".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_WRITER, state: MemberState::Active }],
+    };
+    let id = |r: RecordId| Value::Uuid(*r.as_bytes());
+    let old = open_server(&before, &schema).await;
+    old.store().create_space(tenant, ns()).await.unwrap();
+    let epoch = old.store().backend_epoch().await.unwrap();
+    let mut host = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let mut guest = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    for dev in [&mut host, &mut guest] {
+        assert!(!dev.note_backend_epoch(epoch.0).unwrap());
+    }
+    let hello = |dev: &Store| Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
+    let (host_old, _) = old.hello(tenant, account, &hello(&host)).await.unwrap();
+    let (guest_old, _) = old.hello(tenant, account, &hello(&guest)).await.unwrap();
+
+    // The host makes an event, the guest answers it: both taken.
+    let party = host.write(space, |w| w.create("event", [("name", Value::from("party"))])).unwrap().0;
+    assert!(accepted(&push_queue(&old, &host_old, &mut host, space).await));
+    let answer = guest.write(space, |w| w.create("rsvp", [("event", id(party))])).unwrap().0;
+    assert!(accepted(&push_queue(&old, &guest_old, &mut guest, space).await));
+    // A new write at nothing is refused, as ever.
+    let nowhere = RecordId::new_v7(2);
+    guest.write(space, |w| w.create("rsvp", [("event", id(nowhere))])).unwrap();
+    assert!(missing_ref(&push_queue(&old, &guest_old, &mut guest, space).await[0]));
+
+    // The server is restored from before both: the guest's answer comes back first, and is taken again.
+    let new = open_server(&after, &schema).await;
+    new.store().create_space(tenant, ns()).await.unwrap();
+    let restored = new.store().new_epoch(i64::try_from(SystemClock.now_ms()).unwrap()).await.unwrap();
+    for dev in [&mut host, &mut guest] {
+        assert!(dev.note_backend_epoch(restored.0).unwrap());
+    }
+    let (guest_new, _) = new.hello(tenant, account, &hello(&guest)).await.unwrap();
+    let (host_new, _) = new.hello(tenant, account, &hello(&host)).await.unwrap();
+    // A new write of the guest's at the event, which the restored server doesn't hold yet: refused.
+    guest.write(space, |w| w.create("rsvp", [("event", id(party))])).unwrap();
+    let got = push_queue(&new, &guest_new, &mut guest, space).await;
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(matches!(got[0], PushOutcome::Accepted(_)), "the answer, pushed again: {got:?}");
+    assert!(matches!(got[1], PushOutcome::Accepted(_)), "the refused one's turn: {got:?}");
+    assert!(missing_ref(&got[2]), "the new write: {got:?}");
+    assert!(guest.get(space, "rsvp", answer).unwrap().is_some_and(|r| !r.deleted));
+    // The host's event comes back after it.
+    assert!(accepted(&push_queue(&new, &host_new, &mut host, space).await));
+
+    remove_db(&before);
+    remove_db(&after);
+}
+
+/// Pushes that wait for the space together share a commit (design §4.5): each push's own count of changes going
+/// again exempts those changes only, whatever else its group holds or refuses (#445).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn pushes_grouped_together_each_exempt_only_their_own_changes() {
+    use teisync_foundation::{ChangeId, DeviceSeq, Hlc, Seq};
+    let path = std::env::temp_dir().join(format!("teisync-strict-refs-{}.db", uuid::Uuid::new_v4()));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let server = Arc::new(open_server(&path, &schema).await);
+    let tenant = TenantId::new_random();
+    let accounts: Vec<AccountId> = (0..16).map(|_| AccountId::new_random()).collect();
+    let space = SpaceId::new_v7(1);
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "events".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: accounts[1..]
+            .iter()
+            .map(|&account| Member { account, role: ROLE_WRITER, state: MemberState::Active })
+            .collect(),
+    };
+    server.store().create_space(tenant, ns).await.unwrap();
+    // Account 0 isn't a member: its pushes are refused whole, before any strict ref is looked at.
+    let mut sessions = Vec::new();
+    for &account in &accounts {
+        let hello = Outgoing::Hello {
+            device: teisync_foundation::DeviceId::new_random(),
+            schema: 1,
+            cursors: vec![],
+            account: None,
+        };
+        sessions.push(server.hello(tenant, account, &hello).await.unwrap().0);
+    }
+    let nowhere = RecordId::new_v7(9);
+    let rsvp = move |device, seq| {
+        Envelope::Plain(teisync_merge::ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: space,
+            device_id: device,
+            device_seq: DeviceSeq(seq),
+            base_seq: Seq::ZERO,
+            hlc: Hlc::new(SystemClock.now_ms(), 0),
+            schema: 1,
+            mutation: None,
+            ops: vec![Op::Create {
+                coll: RSVP,
+                rec: RecordId::new_v7(seq),
+                fields: vec![(FieldTag(1), Value::Uuid(*nowhere.as_bytes()))],
+            }],
+        })
+    };
+    // Every device pushes three rsvps at a missing event, four times at once with the others: the first one or
+    // two go again (odd devices), or none (even devices).
+    let mut tasks = Vec::new();
+    for (i, session) in sessions.iter().cloned().enumerate() {
+        let server = server.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut out = Vec::new();
+            for p in 0..4u64 {
+                let changes: Vec<Envelope> = (1..=3).map(|k| rsvp(session.device, p * 3 + k)).collect();
+                let again = if i % 2 == 1 { 1 + (p as usize % 2) } else { 0 };
+                let pushed = server.push_again(&session, space, changes, again).await.unwrap();
+                out.push((i, again, pushed));
+            }
+            out
+        }));
+    }
+    let mut grouped = 0;
+    for t in tasks {
+        for (i, again, pushed) in t.await.unwrap() {
+            grouped += usize::from(pushed.group > 1);
+            for (k, o) in outcomes(&pushed).iter().enumerate() {
+                match o {
+                    PushOutcome::Rejected { kind: ErrorKind::Forbidden, .. } if i == 0 => {}
+                    PushOutcome::Accepted(_) if i > 0 && k < again => {}
+                    o if i > 0 && k >= again && missing_ref(o) => {}
+                    o => panic!("device {i}, change {k} (again {again}): {o:?}"),
+                }
+            }
+        }
+    }
+    assert!(grouped > 0, "some pushes shared a commit");
+    remove_db(&path);
 }

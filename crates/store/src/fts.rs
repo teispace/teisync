@@ -139,8 +139,9 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
         }
         out
     };
-    let wanted: BTreeMap<u32, (&Collection, String)> =
-        schema.collections.values().filter_map(|c| Some((c.id.0, (c, spec(c)?)))).collect();
+    let wanted: BTreeMap<u32, (&Collection, String)> = teisync_foundation::collect_map(
+        schema.collections.values().filter_map(|c| Some((c.id.0, (c, spec(c)?)))).collect(),
+    );
     for (id, spec) in &built {
         if wanted.get(id).is_none_or(|(_, s)| s.as_bytes() != spec.as_slice()) {
             drop_index(conn, *id)?;

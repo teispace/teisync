@@ -40,6 +40,8 @@ pub mod keys;
 pub mod link;
 pub mod membership;
 pub mod mls;
+#[cfg(feature = "mls")]
+pub mod mls_rs;
 #[cfg(feature = "mls-spike")]
 #[doc(hidden)]
 pub mod mls_spike;

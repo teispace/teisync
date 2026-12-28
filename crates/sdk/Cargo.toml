@@ -10,12 +10,12 @@ keywords = ["sync", "local-first", "offline", "sqlite", "crdt"]
 categories = ["database", "asynchronous"]
 
 [features]
-default = ["bundled-sqlite", "ws", "files", "private", "export", "share"]
+default = ["bundled-sqlite", "ws", "files", "private", "export", "share", "mls"]
 ## SQLite compiled in. Turn it off on platforms where the app already links the system SQLite (iOS and macOS apps
 ## using Core Data, GRDB or SQLite.swift): the device store then uses that one.
 bundled-sqlite = ["teisync-store/bundled"]
 ## A built-in WebSocket transport (rustls, webpki roots).
-ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:rustls"]
+ws = ["dep:tokio-tungstenite", "dep:tokio-rustls", "dep:tokio-util", "tokio/net", "dep:futures-util", "dep:rustls", "dep:webpki-roots"]
 ## The server's HTTP API (reqwest, rustls with aws-lc-rs), shared by files and private spaces.
 http = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:serde", "dep:serde_json", "dep:base64"]
 ## Files: attach, upload in the background, fetch.
@@ -29,6 +29,9 @@ private = ["http"]
 export = ["files", "dep:zip", "dep:flate2"]
 ## Share links: read-only snapshots opened in a browser without an account, the key in the URL fragment.
 share = ["private", "dep:base64", "teisync-crypto/share"]
+## Large private groups (#186): a private space switches its keys to an MLS group (mls-rs on aws-lc-rs) above the
+## member threshold of `Config::group_keys`. On iOS the build needs `bindgen-cli` on the path (aws-lc-sys).
+mls = ["private", "teisync-client/mls"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -58,7 +61,8 @@ sha2 = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 # Only to give zip's deflate a backend (flate2 has none without a feature).
 flate2 = { workspace = true, optional = true }
-tokio-tungstenite = { workspace = true, optional = true, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { workspace = true, optional = true, features = ["handshake"] }
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 teisync-server-core.workspace = true
