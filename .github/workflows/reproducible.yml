@@ -3,6 +3,11 @@ name: reproducible
 # Builds the server twice, on two runners that share nothing (no cache, different checkout paths), from the same
 # commit and the same pinned base images, as the release workflow builds it, and compares the results byte for byte:
 # the binary, the release archive, and the image's layers and config (docs/supply-chain.md, "Reproducible builds").
+#
+# The mobile libraries the same way, with the release scripts: the Android libraries (libteisync_jni.so) and the
+# XCFramework's static libraries (libteisync_capi.a). Both copies use the runner image's NDK and Xcode and the same
+# stable Rust, so this checks that the build itself is deterministic (no paths, times or ordering in the output), not
+# that those toolchains are pinned. The Apple build runs weekly and on demand only: macOS runners are scarce.
 on:
   # Weekly, so a change in a base image or the toolchain that breaks reproducibility shows up between releases.
   schedule:
@@ -12,6 +17,9 @@ on:
     paths:
       - "Dockerfile"
       - "rust-toolchain.toml"
+      - "sdk/mobile-cflags.sh"
+      - "sdk/kotlin/scripts/build-android.sh"
+      - "sdk/swift/scripts/build-xcframework.sh"
       - ".github/workflows/reproducible.yml"
 
 concurrency:
@@ -93,19 +101,104 @@ jobs:
           path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}/out/teisync-server
           retention-days: 3
 
+  # The Android libraries, as sdk/kotlin/scripts/release.sh builds them (release-small, arm64-v8a and x86_64). The
+  # second copy also puts the target directory outside the checkout.
+  android:
+    strategy:
+      matrix:
+        copy: [first, second]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-ndk@4.1.2
+      - name: Build as the release does
+        working-directory: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+        env:
+          COPY: ${{ matrix.copy }}
+        run: |
+          [[ "$COPY" == second ]] && export CARGO_TARGET_DIR="$RUNNER_TEMP/target-elsewhere"
+          PROFILE=release-small ABIS="arm64-v8a x86_64" ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" \
+            sdk/kotlin/scripts/build-android.sh
+          {
+            echo "toolchain $(rustc -V) NDK $(basename "$ANDROID_NDK_LATEST_HOME")"
+            (cd sdk/kotlin/src/main/jniLibs && sha256sum -- */libteisync_jni.so)
+          } | tee "$RUNNER_TEMP/digests.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-android-${{ matrix.copy }}
+          path: ${{ runner.temp }}/digests.txt
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-${{ matrix.copy }}
+          path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}/sdk/kotlin/src/main/jniLibs/
+          retention-days: 3
+
+  # The XCFramework's static libraries, as sdk/swift/scripts/release.sh builds them (release-small; iOS, the iOS
+  # simulator and macOS).
+  swift:
+    if: github.event_name != 'pull_request'
+    strategy:
+      matrix:
+        copy: [first, second]
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          path: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+      - name: Build as the release does
+        working-directory: ${{ matrix.copy == 'first' && 'teisync' || 'elsewhere/teisync-copy' }}
+        env:
+          COPY: ${{ matrix.copy }}
+        run: |
+          [[ "$COPY" == second ]] && export CARGO_TARGET_DIR="$RUNNER_TEMP/target-elsewhere"
+          PROFILE=release-small sdk/swift/scripts/build-xcframework.sh
+          {
+            echo "toolchain $(rustc -V) $(xcodebuild -version | tr '\n' ' ')"
+            (cd sdk/swift/build/CTeisync.xcframework && find . -name '*.a' | sort | xargs shasum -a 256 --)
+          } | tee "$RUNNER_TEMP/digests.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-swift-${{ matrix.copy }}
+          path: ${{ runner.temp }}/digests.txt
+          retention-days: 7
+
   compare:
-    needs: build
+    needs: [build, android, swift]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: digests-*
-      - run: |
-          if diff -u digests-first/digests.txt digests-second/digests.txt; then
-            echo "The server binary, its archive and the image are byte for byte the same in both builds." \
-              | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::the two builds differ (above); docs/supply-chain.md says how to look inside"
-            exit 1
-          fi
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          [[ " $RESULTS " != *" failure "* ]] || { echo "::error::a build failed ($RESULTS)"; exit 1; }
+          status=0
+          # The server's digests-first and digests-second; the mobile libraries' digests-<kind>-first and -second.
+          for first in digests-first digests-*-first; do
+            [[ -d "$first" ]] || continue
+            second="${first%-first}-second"
+            what="${first#digests-}"; what="${what%first}"; what="${what%-}"
+            if diff -u "$first/digests.txt" "$second/digests.txt"; then
+              echo "${what:-server}: byte for byte the same in both builds." | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::${what:-server}: the two builds differ (above); docs/supply-chain.md says how to look inside"
+              status=1
+            fi
+          done
+          exit "$status"

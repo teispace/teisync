@@ -66,12 +66,28 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          # Set the repository variable REQUIRE_SIGNED_TAGS to true to stop a release whose tag GitHub can't verify.
+          REQUIRE_SIGNED_TAGS: ${{ vars.REQUIRE_SIGNED_TAGS }}
         run: |
           version="$(sdk/scripts/version.sh)"
           publish=false
           if [[ "$EVENT" == push && "$REF" == refs/tags/v* ]]; then
             [[ "$REF_NAME" == "v$version" ]] || { echo "::error::tag $REF_NAME but Cargo.toml says $version"; exit 1; }
             grep -q -F "## [$version]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no $version section"; exit 1; }
+            # Release tags are signed (docs/releasing.md, "Signed tags"): GitHub verifies the signature against the
+            # tagger's keys on their account. A warning, or an error with REQUIRE_SIGNED_TAGS.
+            tag_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$REF_NAME" --jq 'select(.object.type == "tag") | .object.sha')"
+            verified=false
+            [[ -z "$tag_sha" ]] || verified="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq .verification.verified)"
+            if [[ "$verified" != true ]]; then
+              if [[ "$REQUIRE_SIGNED_TAGS" == true ]]; then
+                echo "::error::$REF_NAME has no signature GitHub verifies"
+                exit 1
+              fi
+              echo "::warning::$REF_NAME has no signature GitHub verifies"
+            fi
+            echo "tag signature verified: $verified" >>"$GITHUB_STEP_SUMMARY"
             publish=true
           fi
           prerelease=false
@@ -176,7 +192,7 @@ jobs:
         with:
           persist-credentials: false
       # MLS (#186): aws-lc-sys has no pre-generated `all-bindings` for the iOS targets; its build script runs bindgen.
-      - run: cargo install --locked bindgen-cli
+      - run: cargo install --locked bindgen-cli@0.73.2
       - run: SOURCES_PATH=Sources/Teisync sdk/swift/scripts/release.sh "$VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -205,9 +221,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-disabled: true # a release builds from scratch
+      # bindgen for MLS (#186): aws-lc-sys has no pre-generated `all-bindings` for x86_64-linux-android.
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
-          tool: cargo-ndk@4.1.2
+          tool: cargo-ndk@4.1.2,bindgen-cli@0.73.2
       - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sdk/kotlin/scripts/release.sh "$VERSION"
       # What `publish-maven` does on a tag, signed with a throwaway key and not uploaded.
       - name: Maven Central bundle (dry run)
@@ -594,7 +611,8 @@ jobs:
         with:
           repository: teispace/teisync-swift
           path: teisync-swift
-          ssh-key: ${{ secrets.SWIFT_DEPLOY_KEY }}
+          # The push below needs the key in this checkout; no artifact is uploaded from it.
+          ssh-key: ${{ secrets.SWIFT_DEPLOY_KEY }} # zizmor: ignore[artipacked]
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.key.outputs.ready == 'true'
         with:

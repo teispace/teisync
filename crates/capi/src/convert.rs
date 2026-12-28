@@ -8,7 +8,7 @@ use teisync::{
 };
 use teisync_client_proto::ValueMsg;
 use teisync_client_proto::pb::{self, write_op};
-use teisync_foundation::ErrorKind;
+use teisync_foundation::{ErrorKind, collect_map};
 use teisync_merge::ChangeSet;
 
 /// A failed call's reply.
@@ -85,7 +85,7 @@ pub(crate) fn role(role: i32) -> Result<u16, Fail> {
 
 /// Values by name, such as a subscription's parameters.
 pub(crate) fn params(map: BTreeMap<String, ValueMsg>) -> Result<BTreeMap<String, Value>, Fail> {
-    map.into_iter().map(|(k, v)| Ok((k, value(Some(v))?))).collect()
+    Ok(collect_map(map.into_iter().map(|(k, v)| Ok((k, value(Some(v))?))).collect::<Result<_, Fail>>()?))
 }
 
 /// A value; an absent message is `Null`.
@@ -187,7 +187,7 @@ pub(crate) fn row(r: Row) -> pb::Row {
         space: r.space.as_bytes().to_vec(),
         id: r.id.as_bytes().to_vec(),
         deleted: r.deleted,
-        fields: r.fields.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        fields: collect_map(r.fields.into_iter().map(|(k, v)| (k, v.into())).collect()),
         created_hlc: r.created.map_or(0, |s| s.hlc.as_u64()),
         updated_hlc: r.updated.hlc.as_u64(),
         created_by: r.created_by.map(|a| a.to_bytes()).unwrap_or_default(),
@@ -247,7 +247,7 @@ pub(crate) fn window(w: Window) -> pb::Window {
     pb::Window {
         id: w.id,
         stream: w.stream,
-        params: w.params.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        params: collect_map(w.params.into_iter().map(|(k, v)| (k, v.into())).collect()),
         space: w.space.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
         list_version: w.list_version,
         updated_ms: w.updated_ms,
@@ -470,7 +470,7 @@ pub(crate) fn record_signature(s: teisync::RecordSignature) -> pb::RecordSignatu
         device: s.device.map(|d| d.as_bytes().to_vec()).unwrap_or_default(),
         identity: s.identity.map(|k| k.0.to_vec()).unwrap_or_default(),
         signed_ms: s.signed_ms,
-        signed: s.signed.into_iter().map(|(k, v)| (k, v.into())).collect(),
+        signed: collect_map(s.signed.into_iter().map(|(k, v)| (k, v.into())).collect()),
         edited: s.edited,
         problem: s.problem.unwrap_or_default().into(),
     }

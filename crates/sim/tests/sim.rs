@@ -96,6 +96,7 @@ fn seeds_converge_without_losing_writes() {
                             t.crashes_after_commit += r.crashes_after_commit;
                             t.restores += r.restores;
                             t.reads += r.reads;
+                            t.missing_refs += r.missing_refs;
                         }
                         Err(f) => failures.lock().unwrap().push(f.to_string()),
                     }
@@ -105,7 +106,7 @@ fn seeds_converge_without_losing_writes() {
     });
     let t = totals.into_inner().unwrap();
     eprintln!(
-        "{} seeds: {} writes ({} private, {} undos, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, slowest settle {} ms",
+        "{} seeds: {} writes ({} private, {} undos, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, {} strict refs refused (missing_ref), slowest settle {} ms",
         seeds.len(),
         t.writes,
         t.private_writes,
@@ -126,6 +127,7 @@ fn seeds_converge_without_losing_writes() {
         t.crashes_after_commit,
         t.restores,
         t.reads,
+        t.missing_refs,
         t.settle_ms
     );
     let failures = failures.into_inner().unwrap();
