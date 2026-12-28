@@ -50,7 +50,7 @@ pub const ACCOUNT_TABLES: [&str; 18] = [
 ];
 /// The tables keyed by `(tenant_id, space_id)` that hold a space's data; [`SyncStore::space_delete`] deletes its
 /// rows from each (`spaces` last).
-pub const SPACE_TABLES: [&str; 23] = [
+pub const SPACE_TABLES: [&str; 24] = [
     "changes",
     "series",
     "series_deleted",
@@ -73,11 +73,16 @@ pub const SPACE_TABLES: [&str; 23] = [
     "scheduled_notify",
     "membership_feeds",
     "space_authors",
+    "mls_trees",
     "spaces",
 ];
+/// How many of a space's newest epochs' MLS ratchet trees [`SyncStore::put_mls_tree`] keeps (#186): the same as
+/// `teisync_crypto::mls::MLS_TREES_KEPT`.
+pub const MLS_TREES_KEPT: u32 = 16;
 /// The tables that grow with use, which [`SyncStore::storage_size`] reports on: the change logs, the materialised
-/// records, series chunks, sync-rule buckets, the key logs and the event outbox.
-pub const SIZED_TABLES: [&str; 6] = ["changes", "records", "series", "bucket_rows", "key_events", "outbox"];
+/// records, series chunks, sync-rule buckets, the key logs, the event outbox and MLS spaces' ratchet trees.
+pub const SIZED_TABLES: [&str; 7] =
+    ["changes", "records", "series", "bucket_rows", "key_events", "outbox", "mls_trees"];
 pub use types::{
     AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketPos, BucketRead, BucketRow,

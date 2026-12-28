@@ -1,0 +1,7 @@
+# zizmor (the `workflows` job in ci.yml): static checks of the GitHub Actions workflows (docs/supply-chain.md).
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Every action, GitHub's own included, by the full commit SHA, with the release it is in a comment.
+        "*": hash-pin

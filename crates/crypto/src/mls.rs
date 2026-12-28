@@ -46,6 +46,15 @@ pub const MAX_MLS_EVENT_BYTES: usize = 64 * 1024;
 /// The most bytes of MLS key events in one batch (a commit, its welcomes and its group info).
 pub const MAX_MLS_BATCH_BYTES: usize = 256 * 1024;
 
+/// The largest ratchet tree the server keeps for joiners (`PUT /v1/spaces/{space}/mls/tree`). A tree of 12,500 device
+/// leaves is about 2.4 MB with the classic suite (17 MB with a post-quantum one), far over a key event's 64 KiB, so it
+/// travels on its own channel.
+pub const MAX_MLS_TREE_BYTES: usize = 24 * 1024 * 1024;
+
+/// How many of a space's newest epochs' ratchet trees the server keeps: a device welcomed at an older epoch joins by
+/// an external commit from the newest group info and tree instead.
+pub const MLS_TREES_KEPT: u32 = 16;
+
 /// One leaf of a space's MLS group: a device of a member account (leaves are devices, research §3.2). The
 /// leaf's credential is the device's certificate; the [`MlsGroup`] implementation reads it into this.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -108,6 +117,11 @@ pub enum MlsKind {
     },
     /// The group info of the epoch, signed by its committer, for external joins.
     GroupInfo,
+    /// A key package of one of the author's devices (`message` is the MLS `KeyPackage`; its credential is the
+    /// device's certificate), so that any member can add the device to the group. Posted by a member or invitee in
+    /// a phase-1 space about to switch or in an MLS space the device isn't in yet; `epoch` is the log's newest when it
+    /// was posted. Not tied to an epoch's committer.
+    KeyPackage,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

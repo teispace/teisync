@@ -1279,6 +1279,83 @@ fn export_a_space_and_import_it_into_a_local_one() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Sign-out through the C ABI (design §8b, #213): what is unsynced, a flush that can't move it offline, a copy kept
+/// in a local space, discarding the rest, then the local space imported back and deleted.
+#[test]
+fn sign_out_keeps_a_local_copy_and_discards_the_rest() {
+    use pb::copy_to_local_request::What;
+
+    let e = Engine::local();
+    let account = SpaceId::new_v7(1);
+    let one = e.create(account, "one");
+    let two = e.create(account, "two");
+    let unsynced: pb::UnsyncedReply = e.call(Method::Unsynced, &pb::UnsyncedRequest {}).unwrap();
+    assert_eq!((unsynced.changes, unsynced.uploads), (2, 0));
+    // Offline (never started): nothing moves, and what is left comes back once the timeout passes.
+    let left: pb::UnsyncedReply = e.call(Method::Flush, &pb::FlushRequest { timeout_ms: 50 }).unwrap();
+    assert_eq!((left.changes, left.uploads), (2, 0));
+    let pending: pb::PendingReply = e.call(Method::Pending, &pb::PendingRequest::default()).unwrap();
+    let ids: Vec<Vec<u8>> = pending.changes.iter().map(|c| c.change_id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+
+    // A local space to keep a copy in.
+    let made: pb::CreateLocalSpaceReply =
+        e.call(Method::CreateLocalSpace, &pb::CreateLocalSpaceRequest { kind: "guest".into() }).unwrap();
+    let guest = SpaceId::from_slice(&made.space).unwrap();
+    let listed: pb::LocalSpacesReply = e.call(Method::LocalSpaces, &pb::LocalSpacesRequest {}).unwrap();
+    assert_eq!(listed.spaces.len(), 1);
+    assert_eq!((listed.spaces[0].space.as_slice(), listed.spaces[0].kind.as_str()), (made.space.as_slice(), "guest"));
+    assert!(listed.spaces[0].created_ms > 0);
+
+    let copy = |what| pb::CopyToLocalRequest { target: made.space.clone(), what: Some(what) };
+    let some = copy(What::Changes(pb::CopyChanges { changes: vec![ids[1].clone()] }));
+    let copied: pb::CopyToLocalReply = e.call(Method::CopyToLocal, &some).unwrap();
+    assert_eq!(copied.copied, 1);
+    assert!(e.get(guest, &one).is_none());
+    assert_eq!(text(&e.get(guest, &two).unwrap(), "body"), Value::from("two"));
+    let copied: pb::CopyToLocalReply = e.call(Method::CopyToLocal, &copy(What::Pending(pb::CopyPending {}))).unwrap();
+    assert_eq!(copied.copied, 2);
+    assert_eq!(text(&e.get(guest, &one).unwrap(), "body"), Value::from("one"));
+    // Nothing said what to copy; a target that syncs.
+    let none = pb::CopyToLocalRequest { target: made.space.clone(), what: None };
+    assert_eq!(e.call::<pb::CopyToLocalReply>(Method::CopyToLocal, &none).unwrap_err().code(), ErrorCode::Invalid);
+    let synced =
+        pb::CopyToLocalRequest { target: account.as_bytes().to_vec(), what: Some(What::Space(made.space.clone())) };
+    assert_eq!(e.call::<pb::CopyToLocalReply>(Method::CopyToLocal, &synced).unwrap_err().code(), ErrorCode::Invalid);
+
+    // Discard: the account's records go back to what the server had (nothing); the copy stays.
+    let bad = pb::DiscardPendingRequest { changes: vec![vec![1, 2, 3]] };
+    assert_eq!(e.call::<pb::DiscardPendingReply>(Method::DiscardPending, &bad).unwrap_err().code(), ErrorCode::Invalid);
+    let _: pb::DiscardPendingReply =
+        e.call(Method::DiscardPending, &pb::DiscardPendingRequest { changes: ids }).unwrap();
+    let unsynced: pb::UnsyncedReply = e.call(Method::Unsynced, &pb::UnsyncedRequest {}).unwrap();
+    assert_eq!((unsynced.changes, unsynced.uploads), (0, 0));
+    let left: pb::UnsyncedReply = e.call(Method::Flush, &pb::FlushRequest { timeout_ms: u64::MAX }).unwrap();
+    assert_eq!((left.changes, left.uploads), (0, 0), "nothing to wait for, whatever the timeout");
+    assert!(e.get(account, &one).is_none() && e.get(account, &two).is_none());
+    assert!(e.get(guest, &one).is_some() && e.get(guest, &two).is_some());
+
+    // Signed in again: the copy goes into the account's space and syncs, once.
+    let import = pb::ImportLocalRequest { from: made.space.clone(), into: account.as_bytes().to_vec() };
+    let imported: pb::ImportLocalReply = e.call(Method::ImportLocal, &import).unwrap();
+    assert_eq!((imported.records, imported.entries, imported.chunks), (2, 0, 0));
+    assert_eq!(imported.duplicates, vec![]);
+    assert_eq!(text(&e.get(account, &two).unwrap(), "body"), Value::from("two"));
+    let unsynced: pb::UnsyncedReply = e.call(Method::Unsynced, &pb::UnsyncedRequest {}).unwrap();
+    assert!(unsynced.changes > 0);
+    let again: pb::ImportLocalReply = e.call(Method::ImportLocal, &import).unwrap();
+    assert_eq!(again.records, 0, "idempotent");
+
+    let gone = pb::DeleteLocalSpaceRequest { space: made.space.clone() };
+    let _: pb::DeleteLocalSpaceReply = e.call(Method::DeleteLocalSpace, &gone).unwrap();
+    let listed: pb::LocalSpacesReply = e.call(Method::LocalSpaces, &pb::LocalSpacesRequest {}).unwrap();
+    assert_eq!(listed.spaces, vec![]);
+    assert!(e.get(guest, &one).is_none());
+    let synced = pb::DeleteLocalSpaceRequest { space: account.as_bytes().to_vec() };
+    let err = e.call::<pb::DeleteLocalSpaceReply>(Method::DeleteLocalSpace, &synced).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Invalid);
+}
+
 /// `METHOD_WIPE` (design §8b, sign-out and a removed device): keeping the local spaces leaves them in the file for
 /// the next engine, under a new device id; a full wipe removes the file. Either way the engine is spent.
 #[test]

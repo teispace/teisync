@@ -97,7 +97,7 @@ fn push(space: SpaceId, device: DeviceId, seq: u64) -> Outgoing {
             fields: vec![(FieldTag(1), Value::Text(format!("note {seq}")))],
         }],
     };
-    Outgoing::Push { space, changes: vec![Envelope::Plain(change)] }
+    Outgoing::Push { space, changes: vec![Envelope::Plain(change)], again: 0 }
 }
 
 /// One connection: says hello, then pushes every `every` and waits for each answer (honest), or pushes without

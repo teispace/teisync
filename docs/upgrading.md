@@ -25,6 +25,14 @@ first, as [Running in production § Upgrades and migrations](operations.md#upgra
 older app builds are fine: from this build on they keep the ops they can't read and apply them after their own
 update (#424).
 
+### Sign-out and local spaces on Swift and Kotlin (#213)
+
+Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:
+`unsynced`, `flush`, `discardPending`, `createLocalSpace`, `localSpaces`, `deleteLocalSpace`, `copyToLocal` and
+`importLocal` (C ABI 500 to 507). Sign-out: `flush` for a few seconds; if anything is left, list it (`pending`) and
+let the person sync, discard (`discardPending`, after `copyToLocal(…, pending)` to keep a copy) or stay signed in;
+then `wipe(keepLocal:)`.
+
 ## From `c9a1225a` to `f314dee3`
 
 `c9a1225a` (#363, 22 December 2026) is the commit apps pinned before the first tag; `f314dee3` (#373) is the

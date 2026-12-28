@@ -632,6 +632,40 @@ class TeisyncClientTest {
     }
 
     @Test
+    fun signOutKeepsALocalCopyAndDiscardsTheRest() = test {
+        TeisyncClient(schema).use { client ->
+            val account = newSpace()
+            val draft = Ops.create("note", mapOf("body" to Values.text("draft")))
+            val id = client.write(account, listOf(draft)).getCreated(0)
+            assertEquals(1L, client.unsynced().changes)
+            // Never started: the flush moves nothing and returns what is left once the timeout passes.
+            assertEquals(1L, client.flush(timeoutMs = 50).changes)
+            val pending = client.pending().map { it.changeId }
+
+            val guest = client.createLocalSpace("guest")
+            val spaces = client.localSpaces()
+            assertEquals(listOf(guest), spaces.map { it.space })
+            assertEquals("guest", spaces[0].kind)
+            assertEquals(1L, client.copyToLocal(guest, CopyToLocal.Pending))
+
+            client.discardPending(pending)
+            assertEquals(0L, client.unsynced().changes)
+            assertNull(client.get(account, "note", id))
+            assertEquals("draft", client.get(guest, "note", id)?.fieldsMap?.get("body")?.textValue)
+
+            assertEquals(1L, client.importLocal(guest, account).records)
+            client.deleteLocalSpace(guest)
+            assertTrue(client.localSpaces().isEmpty())
+            try {
+                client.deleteLocalSpace(account)
+                fail("a space that syncs isn't local")
+            } catch (e: TeisyncException) {
+                assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
+            }
+        }
+    }
+
+    @Test
     fun wipeKeepingLocalSpacesThenEverything() = test {
         val dir = createTempDirectory("teisync-wipe").toFile()
         try {
