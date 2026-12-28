@@ -1,0 +1,17 @@
+# Keeps the GitHub Actions pinned by commit SHA (#189) current: one grouped pull request a week, each pin moved to
+# the commit of the action's newest release with the version in its trailing comment. Review it like any change to
+# CI; the `workflows` job (zizmor) checks every pin stays a full SHA.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+    labels: ["area/quality"]
+    open-pull-requests-limit: 5

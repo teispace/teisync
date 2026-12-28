@@ -523,6 +523,10 @@ impl Store {
                 params![change.as_bytes(), cs.space_id.as_bytes(), code, message, enc(&cs)?],
             )?;
         }
+        // The refusal took the change's turn in the device sequence. A server restored from before it forgets
+        // that, so an empty copy is kept like an accepted change and goes again after a restore, taking the turn
+        // once more: without it the restored server would wait for that turn for ever (design §6.5).
+        crate::restore::keep_acked(&tx, cs.space_id, &emptied(&cs), self.wall.now_ms())?;
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)

@@ -173,7 +173,9 @@ pub(crate) fn to_json(v: &Value) -> serde_json::Value {
         Value::Bytes(b) | Value::Blob(teisync_foundation::BlobRefBytes(b)) => J::String(hex(b)),
         Value::Uuid(u) => J::String(hex(u)),
         Value::List(items) => J::Array(items.iter().map(to_json).collect()),
-        Value::Map(m) => J::Object(m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()),
+        Value::Map(m) => {
+            J::Object(teisync_foundation::collect_map(m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect()))
+        }
     }
 }
 

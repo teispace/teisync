@@ -68,7 +68,7 @@ impl RecordSignature {
             device: check.signer.map(|s| s.device),
             identity: check.signer.map(|s| s.identity),
             signed_ms: check.signed_ms,
-            signed: check.signed.into_iter().map(|(t, v)| (name(t), v)).collect(),
+            signed: teisync_foundation::collect_map(check.signed.into_iter().map(|(t, v)| (name(t), v)).collect()),
             edited: check.edited.into_iter().map(name).collect(),
             problem: check.problem,
         }
