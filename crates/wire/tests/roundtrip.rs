@@ -113,6 +113,22 @@ fn the_account_feed_survives_the_wire() {
     assert_eq!(to_client(&mut c, &mut s, welcome.clone()), welcome);
 }
 
+/// A push says how many of its changes, from the first, go again after a server restore (design §6.5, #445): never
+/// more than the push holds.
+#[test]
+fn a_push_carries_how_many_go_again() {
+    let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
+    let space = SpaceId::new_v7(1);
+    let hello = Outgoing::Hello { device: DeviceId::new_random(), schema: 3, cursors: vec![], account: None };
+    to_server(&mut c, &mut s, hello);
+    let cs = change(space);
+    let again = Outgoing::Push { space, changes: vec![Envelope::Plain(cs.clone())], again: 1 };
+    assert_eq!(to_server(&mut c, &mut s, again.clone()), ClientFrame::Msg(again));
+    let past = Outgoing::Push { space, changes: vec![Envelope::Plain(cs)], again: 5 };
+    let ClientFrame::Msg(Outgoing::Push { again, .. }) = to_server(&mut c, &mut s, past) else { panic!() };
+    assert_eq!(again, 1);
+}
+
 #[test]
 fn every_message_survives_the_wire() {
     let (mut c, mut s) = (ClientCodec::new("token", "test/1"), ServerCodec::new());
@@ -142,7 +158,7 @@ fn every_message_survives_the_wire() {
     assert_eq!(c.backend_epoch(), [9; 16]);
 
     let cs = change(space);
-    let push = Outgoing::Push { space, changes: vec![Envelope::Plain(cs.clone())] };
+    let push = Outgoing::Push { space, changes: vec![Envelope::Plain(cs.clone())], again: 0 };
     assert_eq!(to_server(&mut c, &mut s, push.clone()), ClientFrame::Msg(push));
     let result = Incoming::PushResult {
         space,
@@ -302,7 +318,7 @@ fn sealed_changes_survive_the_wire_and_open() {
     assert_eq!(inner.header.collection, keys.current(space).unwrap().blind("note"));
 
     // Up as a push and down as a change run, byte for byte the same envelope.
-    let push = Outgoing::Push { space, changes: vec![sealed.clone()] };
+    let push = Outgoing::Push { space, changes: vec![sealed.clone()], again: 0 };
     assert_eq!(to_server(&mut c, &mut s, push.clone()), ClientFrame::Msg(push));
     let down = Incoming::Changes { space, after: Seq(0), changes: vec![(Seq(1), sealed.clone())] };
     let got = to_client(&mut c, &mut s, down.clone());

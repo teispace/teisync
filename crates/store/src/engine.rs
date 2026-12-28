@@ -167,8 +167,17 @@ const ENGINE_DDL: &[&str] = &[
 
 /// Columns added to engine tables after they first shipped: (table, column, type). A database made before gets
 /// them when it opens; rows it holds read NULL there.
+/// What a column of [`ENGINE_COLUMNS`] holds for the rows there when it is added.
+const ENGINE_BACKFILL: &[(&str, &str, &str)] = &[
+    // Outbox changes from before: they may have gone up already, with no answer back (#445).
+    ("_ts_outbox", "sent", "UPDATE _ts_outbox SET sent = 1"),
+];
+
 const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_key_device", "account", "BLOB"),
+    // An outbox change's pushes: NULL never pushed; 1 pushed to this server; 2 pushed before a server restore, so
+    // the old server may have taken it without its answer coming back (design §6.5, #445).
+    ("_ts_outbox", "sent", "INTEGER"),
     // The blob field a queued upload is for and its media type (design §9, upload policies).
     ("_ts_blob", "field", "TEXT"),
     ("_ts_blob", "media_type", "TEXT"),
@@ -205,6 +214,11 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
     for (table, column, ty) in ENGINE_COLUMNS {
         if !columns(&tx, table)?.iter().any(|c| c == column) {
             tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
+            for (t, c, fill) in ENGINE_BACKFILL {
+                if t == table && c == column {
+                    tx.execute(fill, [])?;
+                }
+            }
         }
     }
     for c in schema.collections.values() {

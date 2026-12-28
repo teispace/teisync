@@ -227,3 +227,35 @@ fn a_change_refused_on_a_push_again_but_still_shown_goes_again_whole() {
     assert_eq!(s.repush_count().unwrap(), 0);
     assert_eq!(s.list(space, "note", false).unwrap().len(), 1);
 }
+
+/// A store from before the outbox noted what went up: its outbox changes may have gone up already with no answer
+/// back, so after a restore they go again as changes the old server may have taken (#445). A change pushed and
+/// answered as not taken doesn't.
+#[test]
+fn outbox_changes_from_before_the_upgrade_count_as_sent() {
+    let path = std::env::temp_dir().join(format!("teisync-sent-{}.db", ChangeId::new_random()));
+    let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let space = SpaceId::new_v7(1);
+    let (old, answered) = {
+        let mut s = Store::open(&path, schema.clone(), wall.clone()).unwrap();
+        assert!(!s.note_backend_epoch([1; 16]).unwrap());
+        let ((), old) = s.write(space, |w| w.create("note", [("body", "old".into())]).map(|_| ())).unwrap();
+        let ((), answered) = s.write(space, |w| w.create("note", [("body", "answered".into())]).map(|_| ())).unwrap();
+        (old.unwrap(), answered.unwrap())
+    };
+    // The outbox as a store from before the column had it.
+    rusqlite::Connection::open(&path).unwrap().execute("ALTER TABLE _ts_outbox DROP COLUMN sent", []).unwrap();
+    let mut s = Store::open(&path, schema, wall).unwrap();
+    // One of them is answered as not taken (refused for now) on this server.
+    s.not_taken(&[answered]).unwrap();
+    assert!(s.note_backend_epoch([2; 16]).unwrap());
+    assert!(s.pushed_again(old).unwrap(), "may have gone up before");
+    assert!(!s.pushed_again(answered).unwrap(), "answered as not taken");
+    drop(s);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}

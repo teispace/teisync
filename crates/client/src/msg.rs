@@ -121,6 +121,9 @@ pub enum Outgoing {
         space: SpaceId,
         /// The change sets.
         changes: Vec<Envelope>,
+        /// How many of `changes`, from the first, go again after a server restore (design §6.5): the server took
+        /// them once before it. A restored server doesn't refuse them for a strict ref at no live record.
+        again: usize,
     },
     /// Asks for a space's changes after `after` (a gap or a poke).
     Pull {
