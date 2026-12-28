@@ -1,0 +1,532 @@
+# Teiride's synced data (teisync schema, hub docs/04-architecture/teisync.md): the rider's own records, which follow
+# them to every phone. What is left out, and why, is listed at the end of this file.
+#
+# Records are keyed by the phone tables' `uid` (a UUID). References hold the other record's uid. teisync keeps
+# deletes (Trash) and change times itself, so `id`, `uid`, `updated_at` and `deleted_at` are not fields.
+# Field names match shared/schema.sql and shared/migrations; a `_id` reference drops the suffix (`vehicle_id` is
+# `vehicle`). Tags and collection ids are never reused: retire a field, don't delete it.
+#
+# Money is an `i64` in the currency's minor units (`*_minor`: paisa, cents) with the record's ISO 4217 `currency`
+# (#447, D-052); never an `f64`.
+#
+# Merges: last writer wins per field unless the field says otherwise. Readings that only grow (odometers, last seen,
+# last activity) keep the highest value, so a stale phone can't lower them; creation times can't change. The odometer
+# carries its correction time ahead of the km, so a rider's correction still goes through (#640); a service item's last
+# service carries its reset time the same way (#693).
+version = 1
+
+[collections.vehicle]
+id = 1
+[collections.vehicle.fields]
+model_key      = { tag = 1, type = "text" }
+name           = { tag = 2, type = "text" }
+nickname       = { tag = 3, type = "text" }
+accent_hex     = { tag = 4, type = "text" }
+tank_l         = { tag = 6, type = "f64" }
+reg_number     = { tag = 7, type = "text" }
+kind           = { tag = 8, type = "text" }
+fuel_type      = { tag = 9, type = "text" }
+brand          = { tag = 10, type = "text" }
+model_year     = { tag = 11, type = "i64" }
+vin            = { tag = 12, type = "text" }
+battery_kwh    = { tag = 13, type = "f64" }
+status         = { tag = 14, type = "text" }
+owner_rider    = { tag = 15, type = "ref<rider>" }
+purchased_on   = { tag = 16, type = "i64" }
+sold_on        = { tag = 18, type = "i64" }
+notes          = { tag = 20, type = "text" }
+engine_cc      = { tag = 21, type = "i64" }   # vehicle_extra
+province       = { tag = 22, type = "text" }  # vehicle_extra
+extra          = { tag = 23, type = "text" }  # vehicle_extra, JSON
+created_at     = { tag = 24, type = "i64", merge = "immutable" }
+icon           = { tag = 25, type = "text" }        # VehicleIcon raw value
+family         = { tag = 26, type = "ref<family>" }
+photo_file     = { tag = 27, type = "blob" }        # the circle photo, a teisync file (#306)
+purchase_price_minor = { tag = 28, type = "i64" }  # minor units of `currency` (#447)
+sold_price_minor     = { tag = 29, type = "i64" }
+currency       = { tag = 30, type = "text" }       # ISO 4217, for both prices
+# The odometer with its correction (#640): correction second << 32 | round(km × 10). The highest wins, so within one
+# correction a stale phone can't lower it, and a deliberate correction (a typo, a replaced meter) wins everywhere.
+odometer       = { tag = 31, type = "i64", merge = "max" }
+# Retired: 5 odometer_km (f64 max: a typo upward could never be corrected, #640); 17 purchase_price, 19 sold_price
+# (f64 major units, before #447).
+
+[collections.fuel_log]
+id = 2
+[collections.fuel_log.fields]
+vehicle      = { tag = 1, type = "ref<vehicle>" }
+date         = { tag = 2, type = "i64" }
+odometer_km  = { tag = 3, type = "f64" }
+liters       = { tag = 4, type = "f64" }
+full_tank    = { tag = 7, type = "bool" }
+station      = { tag = 8, type = "text" }
+notes        = { tag = 9, type = "text" }
+rider        = { tag = 10, type = "ref<rider>" }
+grade        = { tag = 11, type = "text" }
+soc_start    = { tag = 12, type = "f64" }
+soc_end      = { tag = 13, type = "f64" }
+charge_place = { tag = 14, type = "text" }
+price_per_l_minor = { tag = 15, type = "i64" }   # per litre (per kWh for a charge), minor units of `currency`
+total_cost_minor  = { tag = 16, type = "i64" }   # what was paid, minor units; the unit price is derived
+currency          = { tag = 17, type = "text" }  # ISO 4217
+# Retired: 5 price_per_l, 6 total_cost (f64 major units, before #447).
+
+[collections.service_item]
+id = 3
+[collections.service_item.fields]
+vehicle       = { tag = 1, type = "ref<vehicle>" }
+key           = { tag = 2, type = "text" }
+title         = { tag = 3, type = "text" }
+interval_km   = { tag = 4, type = "f64" }
+interval_days = { tag = 5, type = "i64" }
+# The last service with its reset (#693): reset second << 32 | round(km × 10), and reset second << 32 | the date in
+# seconds (0: never). The highest wins, so two phones logging services keep the later one, and deleting a service
+# (a later reset second) puts the item back on every phone.
+last_mark     = { tag = 8, type = "i64", merge = "max" }
+last_on       = { tag = 9, type = "i64", merge = "max" }
+# Retired: 6 last_km, 7 last_date (f64/i64 max: a deleted service could never put an item back, #693).
+
+[collections.service_log]
+id = 4
+[collections.service_log.fields]
+vehicle     = { tag = 1, type = "ref<vehicle>" }
+date        = { tag = 2, type = "i64" }
+odometer_km = { tag = 3, type = "f64" }
+title       = { tag = 4, type = "text" }
+workshop    = { tag = 6, type = "text" }
+notes       = { tag = 7, type = "text" }
+rider       = { tag = 8, type = "ref<rider>" }
+rating      = { tag = 9, type = "i64" }
+cost_minor  = { tag = 10, type = "i64" }   # minor units of `currency`
+currency    = { tag = 11, type = "text" }  # ISO 4217
+# Retired: 5 cost (f64 major units, before #447).
+
+[collections.document]
+id = 5
+[collections.document.fields]
+vehicle    = { tag = 1, type = "ref<vehicle>" }
+kind       = { tag = 2, type = "text" }
+title      = { tag = 3, type = "text" }
+number     = { tag = 4, type = "text" }
+expires_on = { tag = 5, type = "i64" }
+notes      = { tag = 6, type = "text" }
+issued_on  = { tag = 7, type = "i64" }
+details    = { tag = 8, type = "text" }  # JSON by kind
+
+# A photo of a paper (front, back, a page), a teisync file sealed end to end (#306). A paper has any number; they go
+# to Trash with it. Replaces the photos that stayed on the phone they were taken on (doc-<id>-*.jpg).
+[collections.document_photo]
+id = 28
+[collections.document_photo.fields]
+document   = { tag = 1, type = "ref<document>", merge = "immutable" }
+file       = { tag = 2, type = "blob" }
+created_at = { tag = 3, type = "i64", merge = "immutable" }
+
+[collections.expense]
+id = 6
+[collections.expense.fields]
+vehicle     = { tag = 1, type = "ref<vehicle>" }
+date        = { tag = 2, type = "i64" }
+kind        = { tag = 3, type = "text" }
+title       = { tag = 4, type = "text" }
+odometer_km = { tag = 6, type = "f64" }
+note        = { tag = 7, type = "text" }
+rider       = { tag = 8, type = "ref<rider>" }
+created_at  = { tag = 9, type = "i64", merge = "immutable" }
+amount_minor = { tag = 10, type = "i64" }  # minor units of `currency`
+currency    = { tag = 11, type = "text" }  # ISO 4217
+# Retired: 5 amount (f64 major units, before #447).
+
+# --- The family and its riders (migration 006) ---
+
+[collections.family]
+id = 7
+[collections.family.fields]
+name       = { tag = 1, type = "text" }
+created_at = { tag = 2, type = "i64", merge = "immutable" }
+
+[collections.rider]
+id = 8
+[collections.rider.fields]
+family             = { tag = 1, type = "ref<family>" }
+role               = { tag = 2, type = "text" }   # owner|admin|rider|learner|viewer
+name               = { tag = 3, type = "text" }
+color_hex          = { tag = 4, type = "text" }
+avatar             = { tag = 5, type = "text" }
+phone              = { tag = 6, type = "text" }
+licence_number     = { tag = 7, type = "text" }
+licence_class      = { tag = 8, type = "text" }
+licence_expires_on = { tag = 9, type = "i64" }
+blood_group        = { tag = 10, type = "text" }
+emergency_name     = { tag = 11, type = "text" }
+emergency_phone    = { tag = 12, type = "text" }
+notes              = { tag = 13, type = "text" }
+speed_alert_kmh    = { tag = 14, type = "f64" }
+curfew_start_min   = { tag = 15, type = "i64" }
+curfew_end_min     = { tag = 16, type = "i64" }
+checkin_name       = { tag = 17, type = "text" }
+checkin_phone      = { tag = 18, type = "text" }
+prefs              = { tag = 19, type = "text" }  # JSON
+archived           = { tag = 20, type = "bool" }
+created_at         = { tag = 21, type = "i64", merge = "immutable" }
+
+# Who may ride a vehicle besides its owner. Give it the uid `derive_uid("vehicle_rider", "<vehicle uid>:<rider uid>")`,
+# so the same pair added on two phones is one record.
+[collections.vehicle_rider]
+id = 9
+[collections.vehicle_rider.fields]
+vehicle    = { tag = 1, type = "ref<vehicle>", merge = "immutable" }
+rider      = { tag = 2, type = "ref<rider>", merge = "immutable" }
+created_at = { tag = 3, type = "i64", merge = "immutable" }
+
+# --- Rides (schema.sql, migrations 003, 006, 007, 008) ---
+
+# A ride's summary. Trimming or splitting a ride rewrites its times and totals, so they are last-writer-wins, not max.
+# `metrics` holds ride_metric's rows (key → value); each key merges on its own.
+[collections.ride]
+id = 10
+[collections.ride.fields]
+vehicle          = { tag = 1, type = "ref<vehicle>" }
+rider            = { tag = 2, type = "ref<rider>" }
+started_at       = { tag = 3, type = "i64" }
+ended_at         = { tag = 4, type = "i64" }
+distance_m       = { tag = 5, type = "f64" }
+moving_s         = { tag = 6, type = "f64" }
+max_speed_kmh    = { tag = 7, type = "f64" }
+elevation_gain_m = { tag = 8, type = "f64" }
+title            = { tag = 9, type = "text" }
+notes            = { tag = 10, type = "text" }
+purpose          = { tag = 11, type = "text" }   # personal|business|delivery
+metrics          = { tag = 12, type = "map<f64>" }
+[collections.ride.indexes]
+by_start = ["started_at"]
+
+# A ride's points (ride_point) as the ride's series (#267): chunks of six integers a point (teiride_sync::track),
+# appended every few minutes while riding, read by time range, deleted with the ride. Written and read only through
+# `append_ride_points`, `ride_points_page` and `delete_ride_points`. Id 11 was the earlier table form (retired).
+[collections.ride_track]
+id = 24
+kind = "append"
+parent = "ride"
+
+# A ride's time series (#461): every value that changes while riding besides the fix (lean, g, the bike's signals,
+# the phone's battery, pauses, events), change-based, as chunks of three integers a sample (teiride_sync::series;
+# kinds and units: shared/ride-series.md). Appended with the track, read by time range, deleted with the ride. Written
+# and read only through `append_ride_series`, `ride_series_page` and `delete_ride_series`.
+[collections.ride_series]
+id = 34
+kind = "append"
+parent = "ride"
+
+# Weather samples taken while riding. lat/lon are the coarse cell asked for, never the rider's fix. A sample taken
+# without signal is filled in later (backfilled). Give it the uid `derive_uid("ride_weather", "<ride uid>:<t>")`.
+[collections.ride_weather]
+id = 12
+[collections.ride_weather.fields]
+ride         = { tag = 1, type = "ref<ride>", merge = "immutable" }
+t            = { tag = 2, type = "f64", merge = "immutable" }
+lat          = { tag = 3, type = "f64" }
+lon          = { tag = 4, type = "f64" }
+temp_c       = { tag = 5, type = "f64" }
+feels_c      = { tag = 6, type = "f64" }
+code         = { tag = 7, type = "i64" }
+wind_kmh     = { tag = 8, type = "f64" }
+wind_deg     = { tag = 9, type = "f64" }
+precip_mm    = { tag = 10, type = "f64" }
+cloud_pct    = { tag = 11, type = "f64" }
+humidity_pct = { tag = 12, type = "f64" }
+pressure_hpa = { tag = 13, type = "f64" }
+backfilled   = { tag = 14, type = "bool" }
+[collections.ride_weather.indexes]
+by_ride = ["ride"]
+
+# Several rides made into one film. `rides` is TripKit's encoding ("7,3:skip,9:0.25-0.5") with ride uids in place of
+# the phone's row ids.
+[collections.trip]
+id = 13
+[collections.trip.fields]
+name       = { tag = 1, type = "text" }
+rides      = { tag = 2, type = "text" }
+cover_ride = { tag = 3, type = "ref<ride>" }
+weighting  = { tag = 4, type = "text" }
+created_at = { tag = 5, type = "i64", merge = "immutable" }
+
+# --- Garage care and money (migration 007) ---
+
+[collections.odometer_reading]
+id = 14
+[collections.odometer_reading.fields]
+vehicle    = { tag = 1, type = "ref<vehicle>" }
+date       = { tag = 2, type = "i64" }
+km         = { tag = 3, type = "f64" }
+hours      = { tag = 4, type = "f64" }
+source     = { tag = 5, type = "text" }   # manual|photo|console|gps
+note       = { tag = 6, type = "text" }
+created_at = { tag = 7, type = "i64", merge = "immutable" }
+
+[collections.vehicle_part]
+id = 15
+[collections.vehicle_part.fields]
+vehicle        = { tag = 1, type = "ref<vehicle>" }
+kind           = { tag = 2, type = "text" }
+title          = { tag = 3, type = "text" }
+brand          = { tag = 4, type = "text" }
+spec           = { tag = 5, type = "text" }
+status         = { tag = 6, type = "text" }   # fitted|removed|stock
+quantity       = { tag = 7, type = "f64" }
+fitted_on      = { tag = 9, type = "i64" }
+fitted_km      = { tag = 10, type = "f64" }
+life_km        = { tag = 11, type = "f64" }
+life_days      = { tag = 12, type = "i64" }
+removed_on     = { tag = 13, type = "i64" }
+removed_km     = { tag = 14, type = "f64" }
+warranty_until = { tag = 15, type = "i64" }
+warranty_km    = { tag = 16, type = "f64" }
+weight_kg      = { tag = 17, type = "f64" }
+checks         = { tag = 18, type = "text" }  # JSON [{t, km, value, note}]
+notes          = { tag = 19, type = "text" }
+created_at     = { tag = 20, type = "i64", merge = "immutable" }
+cost_minor     = { tag = 21, type = "i64" }   # minor units of `currency`
+currency       = { tag = 22, type = "text" }  # ISO 4217
+# Retired: 8 cost (f64 major units, before #447).
+
+[collections.workshop]
+id = 16
+[collections.workshop.fields]
+name       = { tag = 1, type = "text" }
+phone      = { tag = 2, type = "text" }
+address    = { tag = 3, type = "text" }
+lat        = { tag = 4, type = "f64" }
+lon        = { tag = 5, type = "f64" }
+rating     = { tag = 6, type = "i64" }
+favourite  = { tag = 7, type = "bool" }
+notes      = { tag = 8, type = "text" }
+created_at = { tag = 9, type = "i64", merge = "immutable" }
+
+[collections.claim]
+id = 17
+[collections.claim.fields]
+vehicle        = { tag = 1, type = "ref<vehicle>" }
+document       = { tag = 2, type = "ref<document>" }
+kind           = { tag = 3, type = "text" }   # warranty|insurance
+title          = { tag = 4, type = "text" }
+reference      = { tag = 5, type = "text" }
+filed_on       = { tag = 6, type = "i64" }
+status         = { tag = 7, type = "text" }   # open|approved|rejected|settled
+closed_on      = { tag = 10, type = "i64" }
+notes          = { tag = 11, type = "text" }
+created_at     = { tag = 12, type = "i64", merge = "immutable" }
+amount_claimed_minor = { tag = 13, type = "i64" }  # minor units of `currency`
+amount_settled_minor = { tag = 14, type = "i64" }
+currency       = { tag = 15, type = "text" }       # ISO 4217, for both amounts
+# Retired: 8 amount_claimed, 9 amount_settled (f64 major units, before #447).
+
+[collections.budget]
+id = 18
+[collections.budget.fields]
+vehicle        = { tag = 1, type = "ref<vehicle>" }   # none: every vehicle
+category       = { tag = 2, type = "text" }
+created_at     = { tag = 4, type = "i64", merge = "immutable" }
+monthly_amount_minor = { tag = 5, type = "i64" }  # minor units of `currency`
+currency       = { tag = 6, type = "text" }       # ISO 4217
+# Retired: 3 monthly_amount (f64 major units, before #447).
+
+[collections.checklist_run]
+id = 19
+[collections.checklist_run.fields]
+vehicle    = { tag = 1, type = "ref<vehicle>" }
+kind       = { tag = 2, type = "text" }
+done_at    = { tag = 3, type = "i64" }
+items      = { tag = 4, type = "text" }   # JSON array of ticked item ids
+note       = { tag = 5, type = "text" }
+created_at = { tag = 6, type = "i64", merge = "immutable" }
+
+[collections.earning]
+id = 20
+[collections.earning.fields]
+vehicle    = { tag = 1, type = "ref<vehicle>" }
+rider      = { tag = 2, type = "ref<rider>" }
+date       = { tag = 3, type = "i64" }
+platform   = { tag = 5, type = "text" }
+trips      = { tag = 6, type = "i64" }
+km         = { tag = 7, type = "f64" }
+hours      = { tag = 8, type = "f64" }
+note       = { tag = 9, type = "text" }
+created_at = { tag = 10, type = "i64", merge = "immutable" }
+amount_minor = { tag = 11, type = "i64" }  # minor units of `currency`
+currency   = { tag = 12, type = "text" }   # ISO 4217
+# Retired: 4 amount (f64 major units, before #447).
+
+# --- Vehicle links (migration 002) ---
+
+# So a second phone knows which console the bike has. The OS pairing stays per phone: `device_id` is the peripheral
+# id (iOS) or MAC (Android) the first phone saw, only a hint elsewhere; `driver` and `device_name` carry over.
+[collections.vehicle_link]
+id = 21
+[collections.vehicle_link.fields]
+vehicle       = { tag = 1, type = "ref<vehicle>" }
+driver        = { tag = 2, type = "text" }
+device_id     = { tag = 3, type = "text" }
+device_name   = { tag = 4, type = "text" }
+service_uuids = { tag = 5, type = "text" }
+auto_connect  = { tag = 6, type = "bool" }
+auto_ride     = { tag = 7, type = "bool" }
+last_seen     = { tag = 8, type = "i64", merge = "max" }
+created_at    = { tag = 9, type = "i64", merge = "immutable" }
+
+# --- AI chats (migration 005; synced and end-to-end encrypted: hub cloud-sync §1, private-data §7) ---
+
+[collections.ai_conversation]
+id = 22
+load = "lazy"
+[collections.ai_conversation.fields]
+title      = { tag = 1, type = "text" }
+created_at = { tag = 2, type = "i64", merge = "immutable" }
+updated_at = { tag = 3, type = "i64", merge = "max" }   # the newest message, which orders the list
+
+[collections.ai_message]
+id = 23
+load = "lazy"
+[collections.ai_message.fields]
+conversation = { tag = 1, type = "ref<ai_conversation>", merge = "immutable" }
+role         = { tag = 2, type = "text", merge = "immutable" }   # user|assistant|tool
+content      = { tag = 3, type = "text" }
+tool_name    = { tag = 4, type = "text" }
+tool_json    = { tag = 5, type = "text" }
+created_at   = { tag = 6, type = "i64", merge = "immutable" }
+[collections.ai_message.indexes]
+by_conversation = ["conversation", "created_at"]
+
+# --- Family spaces (#286): a private (end-to-end encrypted) teisync space of kind "family" ---
+# The rider's pointer to their family space, in the personal space, so every phone of the account finds it. One
+# record, its uid derived from "family".
+[collections.family_space]
+id = 25
+[collections.family_space.fields]
+space = { tag = 1, type = "text" }   # the family space's id (a UUID)
+
+# In the family space: each member's own entry, written by the member when it joins and prefilled by the admin who
+# invites. The space's signed membership log decides who is in; this only names them. uid derived from the identity.
+[collections.space_member]
+id = 26
+privacy = "private"   # always end-to-end encrypted, even if its space were ever readable (teiride-backend#80)
+[collections.space_member.fields]
+identity = { tag = 1, type = "text", merge = "immutable" }   # the account identity key, 64 hex characters
+account  = { tag = 2, type = "text" }   # the teisync account id (a UUID): the relay's recipient id
+usr      = { tag = 3, type = "text" }   # the backend account (`usr_…`)
+name     = { tag = 4, type = "text" }
+
+# In the family space: one record per SOS or crash alert, its uid derived from the ref. Other phones listen for the
+# end, to end their SOS Live Activity or Live Update.
+[collections.sos]
+id = 27
+privacy = "private"   # where and when a rider asked for help: never readable by the server (teiride-backend#80)
+retention_days = 30   # an ended alert's history, once teisync enforces per-collection retention
+[collections.sos.fields]
+ref        = { tag = 1, type = "text", merge = "immutable" }
+kind       = { tag = 2, type = "text", merge = "immutable" }   # sos|crash
+by         = { tag = 3, type = "text", merge = "immutable" }   # the rider's teisync account id
+started_at = { tag = 4, type = "i64", merge = "immutable" }    # Unix milliseconds
+ended_at   = { tag = 5, type = "i64", merge = "max" }
+
+# --- The rider's medical ID, SOS contacts and settings (#410; core/crates/sync/src/rider.rs) ---
+# The phones keep their copy sealed (the Keychain, the Android Keystore: #408) or in preferences; these records carry
+# it to the rider's other phones, end to end encrypted. Written and read through the rider calls, which hold the rules.
+
+# The medical ID: one record, its uid derived from "medical". Never deleted: clearing it empties its fields.
+[collections.medical_id]
+id = 29
+privacy = "private"   # health data: never readable by the server
+[collections.medical_id.fields]
+rider_name  = { tag = 1, type = "text" }   # the name on the emergency card
+blood_group = { tag = 2, type = "text" }
+allergies   = { tag = 3, type = "text" }
+conditions  = { tag = 4, type = "text" }
+medications = { tag = 5, type = "text" }
+insurer     = { tag = 6, type = "text" }
+policy      = { tag = 7, type = "text" }
+organ_donor = { tag = 8, type = "bool" }
+
+# One SOS contact (up to five), keyed by the contact's id; `position` orders the list.
+[collections.sos_contact]
+id = 30
+privacy = "private"   # other people's phone numbers
+[collections.sos_contact.fields]
+name     = { tag = 1, type = "text" }
+phone    = { tag = 2, type = "text" }
+channels = { tag = 3, type = "text" }   # "sms,call,whatsapp"
+position = { tag = 4, type = "i64" }
+
+# A rider setting that follows the rider (rider.rs SYNCED_SETTINGS), its uid derived from the key. Last writer wins
+# per key. Settings tied to one phone (notifications, sensors, network, AI keys, this phone's ids) never come here.
+[collections.setting]
+id = 31
+[collections.setting.fields]
+key        = { tag = 1, type = "text", merge = "immutable" }
+value      = { tag = 2, type = "text" }                  # JSON, normalized to the key's kind
+updated_at = { tag = 3, type = "i64", merge = "max" }
+
+# --- Saved places and their lists (#411; core/crates/sync/src/places.rs) ---
+# The phones keep the book (iOS `nav.places`, Android `places_v2`); these records carry it to the rider's other phones,
+# end to end encrypted. Written and read through the places calls, which hold the rules. A deleted place or list goes
+# to Trash. Where the rider saves things is personal location data: never readable by the server.
+
+# One saved place, keyed by its uid. A moved pin writes lat, lon and detail together, so one phone's move wins whole.
+[collections.saved_place]
+id = 32
+privacy = "private"   # where the rider lives, works and goes
+[collections.saved_place.fields]
+role       = { tag = 1, type = "text" }                   # home, work, school or custom; one each of the first three
+name       = { tag = 2, type = "text" }
+detail     = { tag = 3, type = "text" }                   # the address line
+lat        = { tag = 4, type = "f64" }
+lon        = { tag = 5, type = "f64" }
+icon       = { tag = 6, type = "text" }                   # PlaceIcon key; none wears the role's
+color      = { tag = 7, type = "text" }                   # stored hex
+notes      = { tag = 8, type = "text" }
+lists      = { tag = 9, type = "map<bool>" }              # list uid -> true, so lists merge per list
+sort       = { tag = 10, type = "i64" }                   # the rider's order
+quick      = { tag = 11, type = "bool" }                  # a chip on Home
+created_at = { tag = 12, type = "i64", merge = "immutable" }
+updated_at = { tag = 13, type = "i64", merge = "max" }
+
+# One list of places ("Weekend rides"), keyed by its uid.
+[collections.place_list]
+id = 33
+privacy = "private"
+[collections.place_list.fields]
+name       = { tag = 1, type = "text" }
+color      = { tag = 2, type = "text" }
+sort       = { tag = 3, type = "i64" }
+updated_at = { tag = 4, type = "i64", merge = "max" }
+
+# --- Live location (#964; core/crates/sync/src/live.rs) ---
+# In the family space: who may open a rider's live position now. One record per (sharer, person, lane), its uid derived
+# from them. The positions themselves go over `channels.live`, sealed with the grant's key, and are never stored.
+[collections.live_grant]
+id = 35
+privacy = "private"   # who shares with whom: never readable by the server
+retention_days = 7    # an ended grant holds nothing; it goes once teisync enforces per-collection retention
+[collections.live_grant.fields]
+by    = { tag = 1, type = "text", merge = "immutable" }   # the sharer's teisync account id
+to    = { tag = 2, type = "text", merge = "immutable" }   # the person's account identity key, 64 hex characters
+lane  = { tag = 3, type = "text", merge = "immutable" }   # sos|ride
+grant = { tag = 4, type = "text" }   # JSON: share, generation, key sealed to `to`, times. Empty: ended
+
+# Live positions: sealed with the grant's key, then with the space's. Passed on to connected phones, never stored.
+[channels.live]
+max_bytes = 256
+per_second = 2
+ttl_ms = 600000
+
+# Left out, on purpose:
+# - ble_capture: raw console traffic for learning new brands. Large, for debugging, and it leaves the phone only when
+#   the rider uploads it (hub cloud-sync §5).
+# - vehicle.ble_address: this phone's radio, meaningless on another.
+# - saved_place photo: the place photo's file name on this phone; it stays on the phone.
+# - vehicle.photo: the photo's file name on this phone. The photo itself syncs as vehicle.photo_file (#306).
+# - family.remote_id, rider.remote_id: backend ids from before teisync; spaces and accounts replace them.
+# - Settings tied to one phone (notification switches, sensor calibration, network choices, AI keys and provider,
+#   this phone's row ids), check-ins (a timer running on this phone) and reminders (made from the garage, which
+#   syncs): rider.rs SYNCED_SETTINGS lists the settings that do sync.
+# - Settings that follow the rider (shared/settings-map.json): not in schema.sql; a kv collection later.

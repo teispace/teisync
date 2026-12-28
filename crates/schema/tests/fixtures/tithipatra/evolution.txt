@@ -1,0 +1,10 @@
+schema 1 -> 1: 1 breaking, 0 needing care, 1 compatible
+
+breaking [version_not_raised] schema: version 1 unchanged
+  The version is how a server tells an app built with a newer schema from one built with this one. Raise it with every change.
+
+compatible [collection_added] collection holiday_profile: added (table, id 2)
+
+rollout:
+1. (deploy) Deploy the new schema to every server node before releasing apps built with it: a node refuses a device whose schema version is newer than its own (`upgrade_required`), and that device stops syncing until it is let in.
+2. (after) Release the apps built with the new schema.

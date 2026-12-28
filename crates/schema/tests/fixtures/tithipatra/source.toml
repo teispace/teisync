@@ -1,0 +1,6 @@
+# Where schema.json and released.json come from: the app's file at the commit that last changed it, and at the change
+# before (scripts/app-schemas.sh writes this file).
+repository = "teispace/tithipatra-core"
+path = "crates/model/schema.json"
+commit = "3e339ca26379f539a01fb98f423d97226960c35a"
+released_commit = "1a34359ec448ae9081d0f91417297c18fe327516"

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "collections": {
+    "arranged": {
+      "id": 1,
+      "fields": {
+        "registry": { "tag": 1, "type": "text", "merge": "immutable", "max": 32 },
+        "entry": { "tag": 2, "type": "text", "merge": "immutable", "max": 64 },
+        "position": { "tag": 3, "type": "text", "merge": "order", "max": 64 },
+        "shown": { "tag": 4, "type": "bool" },
+        "options": { "tag": 5, "type": "map<any>" }
+      },
+      "indexes": { "by_registry": ["registry", "position"] }
+    }
+  }
+}

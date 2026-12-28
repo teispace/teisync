@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "collections": {
+    "arranged": {
+      "id": 1,
+      "fields": {
+        "registry": { "tag": 1, "type": "text", "merge": "immutable", "max": 32 },
+        "entry": { "tag": 2, "type": "text", "merge": "immutable", "max": 64 },
+        "position": { "tag": 3, "type": "text", "merge": "order", "max": 64 },
+        "shown": { "tag": 4, "type": "bool" },
+        "options": { "tag": 5, "type": "map<any>" }
+      },
+      "indexes": { "by_registry": ["registry", "position"] }
+    },
+    "holidayProfile": {
+      "id": 2,
+      "fields": {
+        "government": { "tag": 1, "type": "bool" },
+        "school": { "tag": 2, "type": "bool" },
+        "women": { "tag": 3, "type": "bool" },
+        "communities": { "tag": 4, "type": "set<text>", "max": 16 }
+      }
+    }
+  }
+}
