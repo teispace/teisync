@@ -37,13 +37,21 @@ fn noise(seed: u64, len: usize) -> String {
         .collect()
 }
 
+/// Bytes the server counts for a space. Reads every page: tests share one database on Postgres and MySQL, so the
+/// tenant can hold more spaces than one page.
 async fn space_bytes(addr: &str, space: SpaceId) -> u64 {
-    let (status, body) = http(addr, "GET", &format!("/v1/admin/spaces?tenant={TENANT}&limit=100"), ADMIN, "").await;
-    assert_eq!(status, 200, "{body}");
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let id = space.to_string();
-    let s = v["spaces"].as_array().unwrap().iter().find(|s| s["id"] == id.as_str()).unwrap();
-    s["bytes"].as_u64().unwrap()
+    let mut after = String::new();
+    loop {
+        let path = format!("/v1/admin/spaces?tenant={TENANT}&limit=1000{after}");
+        let (status, body) = http(addr, "GET", &path, ADMIN, "").await;
+        assert_eq!(status, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if let Some(s) = v["spaces"].as_array().unwrap().iter().find(|s| s["id"] == id.as_str()) {
+            return s["bytes"].as_u64().unwrap();
+        }
+        after = format!("&after={}", v["next"].as_str().unwrap());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

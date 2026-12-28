@@ -204,3 +204,24 @@ fn queued_uploads_count_until_done() {
     s.upload_done(blob).unwrap();
     assert_eq!(s.pending_uploads().unwrap(), 0);
 }
+
+/// A device handing its account over (#126) closes its outbox: a write that would sync is refused and changes nothing,
+/// a local space still takes writes, and once opened again writes sync as before.
+#[test]
+fn a_closed_outbox_refuses_writes_that_would_sync() {
+    let mut s = device();
+    let account = SpaceId::new_v7(1);
+    let local = s.create_local_space("guest").unwrap();
+    s.close_outbox(true);
+    let refused = s.write(account, |w| w.create("task", [("name", "lost".into())]));
+    assert!(matches!(refused, Err(teisync_store::StoreError::Invalid(_))), "{refused:?}");
+    assert_eq!(s.pending_count().unwrap(), 0);
+    assert_eq!(s.list(account, "task", false).unwrap().len(), 0, "nothing applied");
+    let (kept, change) = s.write(local, |w| w.create("task", [("name", "kept".into())])).unwrap();
+    assert_eq!(change, None, "local-only");
+    assert!(s.get(local, "task", kept).unwrap().is_some());
+    s.close_outbox(false);
+    let (_, change) = s.write(account, |w| w.create("task", [("name", "synced".into())])).unwrap();
+    assert!(change.is_some());
+    assert_eq!(s.pending_count().unwrap(), 1);
+}

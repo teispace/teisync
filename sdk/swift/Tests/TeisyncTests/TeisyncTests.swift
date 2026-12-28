@@ -199,6 +199,16 @@ final class TeisyncTests: XCTestCase {
         XCTAssertThrowsError(try TeisyncClient(schema: "not = [valid")) { e in
             XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
         }
+        // Handing the account over (#126) needs a link this client approved, and a wait of 0 or more.
+        let refusals: [(String, TimeInterval, ErrorCode)] = [("00", 0, .notFound), ("00", -1, .invalid), ("00", .nan, .invalid)]
+        for (id, wait, code) in refusals {
+            do {
+                _ = try await client.handOver(linkId: id, wait: wait)
+                XCTFail("expected an error")
+            } catch let e as TeisyncError {
+                XCTAssertEqual(e.code, code)
+            }
+        }
         // Leaving with one's records (#156) needs another space, and an account the server has named.
         let space = newSpace()
         for to in [space, newSpace()] {

@@ -258,6 +258,15 @@ class TeisyncClientTest {
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
+            // Handing the account over (#126) needs a link this client approved, and a wait of 0 or more.
+            for ((wait, code) in listOf(0L to ErrorCode.ERROR_CODE_NOT_FOUND, -1L to ErrorCode.ERROR_CODE_INVALID)) {
+                try {
+                    client.handOver("00", wait)
+                    fail("expected an error")
+                } catch (e: TeisyncException) {
+                    assertEquals(code, e.code)
+                }
+            }
         }
         try {
             TeisyncClient("not = [valid")
