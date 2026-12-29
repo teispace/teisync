@@ -1420,6 +1420,16 @@ public enum Method
    * <code>METHOD_IMPORT_LOCAL = 507;</code>
    */
   METHOD_IMPORT_LOCAL(507),
+  /**
+   * <pre>
+   * HandOverRequest -&gt; HandOverReply. Moving to a new phone (design §7.4): after METHOD_LINK_APPROVE, waits for the
+   * new device to sign in, makes sure it can open the account's box key, and removes this device from the account.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_HAND_OVER = 510;</code>
+   */
+  METHOD_HAND_OVER(510),
   UNRECOGNIZED(-1),
   ;
 
@@ -2827,6 +2837,16 @@ public enum Method
    * <code>METHOD_IMPORT_LOCAL = 507;</code>
    */
   public static final int METHOD_IMPORT_LOCAL_VALUE = 507;
+  /**
+   * <pre>
+   * HandOverRequest -&gt; HandOverReply. Moving to a new phone (design §7.4): after METHOD_LINK_APPROVE, waits for the
+   * new device to sign in, makes sure it can open the account's box key, and removes this device from the account.
+   * Needs the network.
+   * </pre>
+   *
+   * <code>METHOD_HAND_OVER = 510;</code>
+   */
+  public static final int METHOD_HAND_OVER_VALUE = 510;
 
 
   @java.lang.Override
@@ -3017,6 +3037,7 @@ public enum Method
       case 505: return METHOD_DELETE_LOCAL_SPACE;
       case 506: return METHOD_COPY_TO_LOCAL;
       case 507: return METHOD_IMPORT_LOCAL;
+      case 510: return METHOD_HAND_OVER;
       default: return null;
     }
   }

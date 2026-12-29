@@ -100,6 +100,55 @@ pub struct AccountDevice {
     pub(crate) to: Recipient,
 }
 
+/// How long [`Keys::hand_over`] at least watches for the new device to move the account's keys on.
+const REKEY_SEEN: Duration = Duration::from_secs(10);
+
+/// A finished hand-over ([`Client::hand_over`](crate::Client::hand_over)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HandedOver {
+    /// The new device.
+    pub device: DeviceId,
+    /// Whether this device saw the new one move the account's keys on (a box key this one has no grant for), or there
+    /// was nothing sealed to move them for yet (no private space, and no box key but the one the root key derives).
+    /// `false`: the new device does so once it hears of the removal; keep it online and signed in until then.
+    pub rekeyed: bool,
+}
+
+/// This device's outbox, closed while it hands its account over: opened again when dropped, unless the hand-over
+/// went through ([`OutboxClosed::keep`]).
+struct OutboxClosed<'a> {
+    store: &'a Mutex<Store>,
+    keep: bool,
+}
+
+impl<'a> OutboxClosed<'a> {
+    /// Checks the outbox is empty and closes it under one lock: a write lands before (and is seen) or is refused.
+    fn close(store: &'a Mutex<Store>) -> Result<Self, Error> {
+        let mut s = store.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.pending_count()? > 0 || s.pending_uploads()? > 0 {
+            return Err(Error::NotConfigured(
+                "changes or uploads haven't reached the server yet: flush them, or discard them, first",
+            ));
+        }
+        s.close_outbox(true);
+        Ok(Self { store, keep: false })
+    }
+
+    /// Keeps the outbox closed for good (the device left its account).
+    fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for OutboxClosed<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.store.lock().unwrap_or_else(PoisonError::into_inner).close_outbox(false);
+        }
+    }
+}
+
 /// An invite code an admin made ([`Client::create_invite`](crate::Client::create_invite)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatedInvite {
@@ -409,6 +458,92 @@ impl Keys {
         self.rekey_locked(true, true).await
     }
 
+    /// Hands the account over to the device a link approved here (the new phone), then removes this one (design
+    /// §7.4, moving to a new phone). From the start until it fails, or for good once it succeeded, this device's
+    /// outbox is closed (`Store::close_outbox`), so nothing written after the check that it is empty is lost.
+    /// Waits up to `wait` for the one active device of the account that wasn't listed when this device began
+    /// answering the link (`before`), makes sure it can open the account's current box (grants it one now when it
+    /// has none), removes this device on the server and retires this client. The removal reaches the account's other
+    /// connections (the server closes them, reason `devices`), and the new device moves the account's keys on
+    /// ([`Keys::drop_removed`]); this watches for that too, within what is left of `wait` (at least [`REKEY_SEEN`]),
+    /// and says whether it saw it.
+    pub(crate) async fn hand_over(&self, before: &[DeviceId], wait: Duration) -> Result<HandedOver, Error> {
+        let me = self.ring.device_id();
+        let deadline = tokio::time::Instant::now() + wait;
+        let closed = OutboxClosed::close(&self.store)?;
+        self.ensure_registered().await?;
+        let mut pause = Duration::from_millis(100);
+        let (to, active) = loop {
+            let active = self.active_boxes().await?;
+            let joined: Vec<DeviceId> =
+                active.iter().map(|(d, _)| *d).filter(|d| *d != me && !before.contains(d)).collect();
+            match joined.as_slice() {
+                [one] => break (*one, active),
+                [] => {}
+                _ => {
+                    return Err(Error::NotConfigured(
+                        "more than one device joined the account since this link began: revoke the one that isn't \
+                         the new phone, or revoke this one from the new phone",
+                    ));
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::NotConfigured("the new device hasn't signed in with the account's keys yet"));
+            }
+            tokio::time::sleep(pause.min(deadline - now)).await;
+            pause = (pause * 2).min(Duration::from_secs(1));
+        };
+        {
+            let _one = self.rekeying.lock().await;
+            // A box key made here that the server doesn't have yet goes first: the new device's grant is in it.
+            if self.ring.box_pending() {
+                let ab = self.ring.account_box(&active)?.ok_or(Error::NotConfigured("no box key"))?;
+                self.publish_or_adopt(&ab).await?;
+            }
+            self.sync_box().await?;
+            if let Some(current) = self.fetch_box().await? {
+                let pq = active.iter().find(|(d, _)| *d == to).is_some_and(|(_, r)| r.pq.is_some());
+                let granted = current.hybrid_for(to).is_some_and(|hybrid| hybrid || !pq);
+                if !granted {
+                    if current.generation() != self.ring.box_generation() {
+                        return Err(Error::NotConfigured(
+                            "this device isn't on the account's newest box key: it can't hand it over",
+                        ));
+                    }
+                    let ab = self.ring.account_box(&active)?.ok_or(Error::NotConfigured("no box key"))?;
+                    self.publish_box(&ab).await?;
+                }
+            }
+            // No box on the server: every device of the account derives it from the root key, the new one too.
+        }
+        // Nothing sealed is at stake yet (no private space, the box still the one the root key derives): the new
+        // device moves the keys on once there is (as `drop_removed` does), and there is nothing to watch for now.
+        let nothing_sealed = self.ring.box_generation() == 0 && !self.ring.in_private_space();
+        let url = format!("{}/v1/devices/{me}", self.url);
+        match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
+            // 404: removed already (an earlier try that lost its answer).
+            Ok(_) | Err(Error::Server { status: 404, .. }) => {}
+            Err(e) => return Err(e),
+        }
+        // Removed: the outbox stays closed for good.
+        closed.keep();
+        self.retired.store(true, Ordering::Relaxed);
+        self.set_on(false);
+        let until = deadline.max(tokio::time::Instant::now() + REKEY_SEEN);
+        let mut rekeyed = nothing_sealed;
+        loop {
+            // The box the new device moved to has no grant for this one (there was no box before, or it had one).
+            rekeyed = rekeyed || matches!(self.fetch_box().await, Ok(Some(ab)) if ab.hybrid_for(me).is_none());
+            let now = tokio::time::Instant::now();
+            if rekeyed || now >= until {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200).min(until - now)).await;
+        }
+        Ok(HandedOver { device: to, rekeyed })
+    }
+
     /// Moves the account to a new root key ("lock everything", design §7.3): makes it, hands it to the devices in
     /// `keep` (active devices of the account, sealed to each one's own box key), has the server re-pin the account
     /// to the new identity (every other device is removed, every recovery envelope deleted), and moves this
@@ -616,7 +751,14 @@ impl Keys {
         if removed.is_empty() {
             return Ok(true);
         }
-        let stale = match self.fetch_box().await? {
+        let mut current = self.fetch_box().await?;
+        // A newer box than this device's: take its grant first (a device that handed the account over to this one
+        // granted it just before it left, say), so the check below sees the box the removed device was on.
+        if current.as_ref().is_some_and(|c| c.generation() > self.ring.box_generation()) {
+            self.sync_box().await?;
+            current = self.fetch_box().await?;
+        }
+        let stale = match current {
             // No random box yet: every device, the removed one too, derives the box key from the root key.
             None => self.ring.box_generation() == 0,
             Some(current) if current.generation() == self.ring.box_generation() => {
