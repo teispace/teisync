@@ -93,6 +93,51 @@ fn restricted_records_stay_only_while_held_even_in_a_space_synced_in_full() {
     assert!(!s.holds_own(space).unwrap());
 }
 
+/// The answer to a push was lost: the server's row, cut to what this reader sees, comes before the change is
+/// confirmed (`duplicate`, or the log bringing it back without its restricted ops). The hidden field stays out (#443).
+#[test]
+fn a_field_the_reader_cant_see_stays_out_when_its_own_change_is_confirmed_after_the_row() {
+    let schema = SCHEMA.replace(
+        "total = { tag = 2, type = \"i64\" }",
+        "total = { tag = 2, type = \"i64\" }, margin = { tag = 3, type = \"i64\", visibility = \"roles:[1]\" }",
+    );
+    let bucket = BucketId([7; 16]);
+    for by_log in [false, true] {
+        let wall = Arc::new(Wall(AtomicU64::new(1_000)));
+        let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(&schema).unwrap()), wall).unwrap();
+        let space = SpaceId::new_v7(1);
+        let (mode, status) = (SpaceMode::Readable, SpaceStatus::Active);
+        let g = SpaceGrant { space, kind: "home".into(), mode, status, role: 2, parent: None };
+        s.set_grants(AccountId::new_random(), &[g]).unwrap();
+        let sub = s.subscriptions().unwrap()[0].id;
+        let margin = |s: &Store| s.list(space, "order", false).unwrap()[0].get("margin");
+
+        let (o, change) =
+            s.write(space, |w| w.create("order", [("total", Value::I64(5)), ("margin", Value::I64(2))])).unwrap();
+        let pushed = s.pending(space, 1).unwrap().remove(0);
+        // The server's row, as this reader sees it: with the change's stamp, without the margin.
+        let mut row = Record::new(ORDER, o);
+        let create = Op::Create { coll: ORDER, rec: o, fields: vec![(FieldTag(2), Value::I64(5))] };
+        let stamp = Stamp::new(pushed.hlc, pushed.device_id);
+        row.apply(&create, stamp, pushed.change_id, &|_| None, DeletePolicy::DeleteWins).unwrap();
+        s.apply_rows(sub, space, bucket, BucketPos::START, BucketPos::at(Seq(4)), &[row], &[], false).unwrap();
+        assert_eq!(margin(&s), Value::I64(2), "still waiting here: the write shows");
+
+        if by_log {
+            s.apply_remote(space, &[(Seq(3), teisync_merge::ChangeSet { ops: Vec::new(), ..pushed })]).unwrap();
+        } else {
+            s.ack_duplicate(change.unwrap(), Seq(3)).unwrap();
+        }
+        assert_eq!(ids(&s, space, "order"), vec![o]);
+        assert_eq!(margin(&s), Value::Null, "by_log {by_log}");
+
+        // A change taken after what the subscription read shows whole until its row comes.
+        let ((), change) = s.write(space, |w| w.set("order", o, "margin", Value::I64(9))).unwrap();
+        s.ack(change.unwrap(), Seq(5)).unwrap();
+        assert_eq!(margin(&s), Value::I64(9));
+    }
+}
+
 /// A window lists records only for the window TTL. In a space that syncs in full the log keeps them after that,
 /// but not a restricted collection's: the log never carries it, so with no subscription holding it, it goes.
 #[test]
