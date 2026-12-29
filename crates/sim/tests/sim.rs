@@ -153,6 +153,17 @@ fn restore_seeds_of_423() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Seeds that failed in the nightly run (#443): the answer to a push was lost, the server's row came with an order's
+/// margin cut out (writers don't see it), and the change confirmed after it (`duplicate`) put the margin back.
+#[test]
+fn cut_field_seeds_of_443() {
+    let failures: Vec<String> = std::thread::scope(|s| {
+        let runs = [2_004_601, 2_202_298].map(|seed| s.spawn(move || teisync_sim::run_seed(seed)));
+        runs.into_iter().filter_map(|r| r.join().unwrap().err()).map(|f| f.to_string()).collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A seed replays: the same schedule gives the same counts (writes, frames, cuts, restarts, settle time).
 #[test]
 fn a_seed_replays() {
