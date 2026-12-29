@@ -5,7 +5,7 @@
 //! `_ts_fts_<id>_ids` (the FTS rowid of each record by space and id). Triggers on `c_<name>` keep both in step with
 //! the table in the same transaction, so every path that changes what a record shows updates the index: local
 //! writes, remote applies, snapshots, window and rule evictions, purges of a left space, visibility drops. A record
-//! in Trash (`_deleted`) or gone has no entry. The index holds what the table holds: fields the server withholds
+//! in Trash (`_deleted`), redirected to another (`_redirect`, design §4.3) or gone has no entry. The index holds what the table holds: fields the server withholds
 //! from this account never reach the device, and `local` fields (which never leave it) are indexed like any other.
 //!
 //! Next to the fields, columns `kd` and `kl` hold the search keys of their Devanagari and Latin words
@@ -32,7 +32,7 @@ use crate::sql::Cached;
 use crate::{Store, StoreError};
 
 /// Bumped when the index layout or what goes into it changes: every index is built again.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// The SQL function the triggers fill columns `kd` and `kl` with: the search keys of the words of its text arguments
 /// (after the first) in the script its first names (`'d'` Devanagari, `'l'` Latin).
@@ -217,22 +217,24 @@ fn build(conn: &Connection, c: &Collection, spec: &str) -> Result<(), StoreError
              DELETE FROM {i} WHERE space = {row}._space AND id = {row}.id;"
         )
     };
-    // Indexes the record `new` holds, unless it is in Trash.
+    // Indexes the record `new` holds, unless it is in Trash or redirected.
     let reindex = format!(
-        "INSERT INTO {i} (space, id) SELECT new._space, new.id WHERE new._deleted = 0; \
-         INSERT INTO {f} (rowid, {cols}, kd, kl) SELECT rid, {} FROM {i} WHERE new._deleted = 0 AND space = new._space \
-         AND id = new.id;",
+        "INSERT INTO {i} (space, id) SELECT new._space, new.id WHERE new._deleted = 0 AND new._redirect IS NULL; \
+         INSERT INTO {f} (rowid, {cols}, kd, kl) SELECT rid, {} FROM {i} WHERE new._deleted = 0 \
+         AND new._redirect IS NULL AND space = new._space AND id = new.id;",
         fields("new")
     );
-    let watched =
-        ["_space", "id", "_deleted"].into_iter().map(str::to_owned).chain(c.fts.iter().map(|n| sqlite::quote(n)));
+    let watched = ["_space", "id", "_deleted", "_redirect"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(c.fts.iter().map(|n| sqlite::quote(n)));
     conn.execute_batch(&format!(
         "CREATE VIRTUAL TABLE {f} USING fts5({cols}, kd, kl, tokenize = \"{TOKENIZE}\"); \
          INSERT INTO {f} ({f}, rank) VALUES ('rank', 'bm25({weights}, {KEY_WEIGHT}, {KEY_WEIGHT})'); \
          CREATE TABLE {i} (rid INTEGER PRIMARY KEY, space BLOB NOT NULL, id BLOB NOT NULL, UNIQUE (space, id)); \
-         INSERT INTO {i} (space, id) SELECT _space, id FROM {t} WHERE _deleted = 0; \
+         INSERT INTO {i} (space, id) SELECT _space, id FROM {t} WHERE _deleted = 0 AND _redirect IS NULL; \
          INSERT INTO {f} (rowid, {cols}, kd, kl) SELECT x.rid, {} FROM {t} r JOIN {i} x ON x.space = r._space \
-           AND x.id = r.id WHERE r._deleted = 0; \
+           AND x.id = r.id WHERE r._deleted = 0 AND r._redirect IS NULL; \
          CREATE TRIGGER _ts_fts_{cid}_ai AFTER INSERT ON {t} BEGIN {} {reindex} END; \
          CREATE TRIGGER _ts_fts_{cid}_ad AFTER DELETE ON {t} BEGIN {} END; \
          CREATE TRIGGER _ts_fts_{cid}_au AFTER UPDATE OF {} ON {t} BEGIN {} {reindex} END;",

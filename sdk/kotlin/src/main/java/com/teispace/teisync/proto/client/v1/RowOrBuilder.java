@@ -136,4 +136,14 @@ com.teispace.teisync.proto.sync.v1.ValueMsg defaultValue);
    * @return The updatedBy.
    */
   com.google.protobuf.ByteString getUpdatedBy();
+
+  /**
+   * <pre>
+   * The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+   * </pre>
+   *
+   * <code>bytes redirected_from = 9;</code>
+   * @return The redirectedFrom.
+   */
+  com.google.protobuf.ByteString getRedirectedFrom();
 }

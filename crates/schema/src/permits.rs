@@ -97,7 +97,9 @@ impl Act {
             Op::Delete { .. } | Op::Restore { .. } | Op::Move { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } => {
                 (Self::Delete, None)
             }
-            // `KvPut`, and an op this build doesn't know: it changes something, an update.
+            // `KvPut`, a redirect (it marks the record a duplicate, design §4.3: an update of it as a whole, which
+            // `KindRules::permits` checks as a delete too), and an op this build doesn't know: it changes something, an
+            // update.
             _ => (Self::Update, None),
         }
     }
@@ -261,6 +263,11 @@ impl<'a> KindRules<'a> {
                 }
             }
             return Ok(());
+        }
+        // A redirect hides its record for good (design §4.3): it needs `delete` as well as `update`.
+        if let Op::Redirect { .. } = op {
+            check(coll, role, Act::Update, None, &input)?;
+            return check(coll, role, Act::Delete, None, &input);
         }
         let (act, tag) = Act::of(op);
         check(coll, role, act, tag, &input)
@@ -553,6 +560,24 @@ max_speed = { tag = 2, type = "i64" }
         assert!(w.permits_all(2, &[create.clone(), create], &|_, _| false).is_err());
     }
 
+    /// Design §4.3: a redirect hides its record for good, so it needs both `update` and `delete`.
+    #[test]
+    fn a_redirect_needs_update_and_delete() {
+        let s = Schema::from_toml(
+            "version = 1\n[collections.bike]\nid = 1\naccess = { update = [1, 2], delete = [1] }\n\
+             [collections.bike.fields]\nname = { tag = 1, type = \"text\" }\n\
+             [collections.car]\nid = 2\naccess = { update = [1], delete = [1, 2] }\n\
+             [collections.car.fields]\nname = { tag = 1, type = \"text\" }",
+        )
+        .unwrap();
+        let w = s.kind_rules(None);
+        let (rec, to) = (RecordId::from_bytes([2; 16]), RecordId::from_bytes([1; 16]));
+        let redirect = |coll| [Op::Redirect { coll: CollectionId(coll), rec, to }];
+        assert!(w.permits_all(1, &redirect(1), &|_, _| true).is_ok(), "update and delete");
+        assert_eq!(w.permits_all(2, &redirect(1), &|_, _| true).unwrap_err(), "this role can't delete in bike");
+        assert_eq!(w.permits_all(2, &redirect(2), &|_, _| true).unwrap_err(), "this role can't update in car");
+    }
+
     #[test]
     fn a_role_change_that_takes_a_right_away_narrows() {
         let s = Schema::from_toml(SCHEMA).unwrap();
@@ -617,5 +642,7 @@ max_speed = { tag = 2, type = "i64" }
         assert_eq!(Act::of(&Op::KvPut { coll: c, key: vec![1], value: Value::Null, expires_at: None }).0, Act::Update);
         assert_eq!(Act::of(&Op::Restore { coll: c, rec: r }).0, Act::Delete);
         assert_eq!(Act::of(&Op::DeleteSeries { coll: c, parent: r }).0, Act::Delete);
+        let to = RecordId::from_bytes([0; 16]);
+        assert_eq!(Act::of(&Op::Redirect { coll: c, rec: r, to }), (Act::Update, None), "an update of the loser");
     }
 }

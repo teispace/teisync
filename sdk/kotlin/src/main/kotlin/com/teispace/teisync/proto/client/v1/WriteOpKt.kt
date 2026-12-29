@@ -578,7 +578,42 @@ public object WriteOpKt {
 
     /**
      * ```
-     * (16 is taken by another op: redirect.)
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Redirect redirect = 16;`
+     */
+    public var redirect: com.teispace.teisync.proto.client.v1.WriteOp.Redirect
+      @kotlin.jvm.JvmName("getRedirect")
+        get() = _builder.redirect
+      @kotlin.jvm.JvmName("setRedirect")
+        set(value) {
+        _builder.redirect = value
+      }
+    /**
+     * ```
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Redirect redirect = 16;`
+     */
+    public fun clearRedirect() {
+      _builder.clearRedirect()
+    }
+    /**
+     * ```
+     * Marks a record a duplicate of a record with a smaller id (design §4.3).
+     * ```
+     *
+     * `.teisync.client.v1.WriteOp.Redirect redirect = 16;`
+     * @return Whether the redirect field is set.
+     */
+    public fun hasRedirect(): kotlin.Boolean {
+      return _builder.hasRedirect()
+    }
+
+    /**
+     * ```
      * Adds to one key of a map<counter> field: each key is a counter.
      * ```
      *
@@ -593,7 +628,6 @@ public object WriteOpKt {
       }
     /**
      * ```
-     * (16 is taken by another op: redirect.)
      * Adds to one key of a map<counter> field: each key is a counter.
      * ```
      *
@@ -604,7 +638,6 @@ public object WriteOpKt {
     }
     /**
      * ```
-     * (16 is taken by another op: redirect.)
      * Adds to one key of a map<counter> field: each key is a counter.
      * ```
      *
@@ -1019,6 +1052,112 @@ public object WriteOpKt {
         .clear() {
            _builder.clearFields()
          }
+    }
+  }
+  @kotlin.jvm.JvmName("-initializeredirect")
+  public inline fun redirect(block: com.teispace.teisync.proto.client.v1.WriteOpKt.RedirectKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Redirect =
+    com.teispace.teisync.proto.client.v1.WriteOpKt.RedirectKt.Dsl._create(com.teispace.teisync.proto.client.v1.WriteOp.Redirect.newBuilder()).apply { block() }._build()
+  /**
+   * ```
+   * Marks record `id` a duplicate of record `to` in the same table collection (design §4.3): reads of `id` answer
+   * with `to`, lists and searches leave `id` out, and references to it resolve to `to` (METHOD_RESOLVE). `to` must be
+   * the smaller id (a larger one is refused); when several redirects name targets for one record, the smallest wins.
+   * The duplicate's fields stay as they were and aren't merged: copy what should survive into `to` in the same write.
+   * A redirect isn't undone.
+   * ```
+   *
+   * Protobuf type `teisync.client.v1.WriteOp.Redirect`
+   */
+  public object RedirectKt {
+    @kotlin.OptIn(com.google.protobuf.kotlin.OnlyForUseByGeneratedProtoCode::class)
+    @com.google.protobuf.kotlin.ProtoDslMarker
+    public class Dsl private constructor(
+      private val _builder: com.teispace.teisync.proto.client.v1.WriteOp.Redirect.Builder
+    ) {
+      public companion object {
+        @kotlin.jvm.JvmSynthetic
+    @kotlin.PublishedApi
+        internal fun _create(builder: com.teispace.teisync.proto.client.v1.WriteOp.Redirect.Builder): Dsl = Dsl(builder)
+      }
+
+      @kotlin.jvm.JvmSynthetic
+  @kotlin.PublishedApi
+      internal fun _build(): com.teispace.teisync.proto.client.v1.WriteOp.Redirect = _builder.build()
+
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public var collection: kotlin.String
+        @kotlin.jvm.JvmName("getCollection")
+          get() = _builder.collection
+        @kotlin.jvm.JvmName("setCollection")
+          set(value) {
+          _builder.collection = value
+        }
+      /**
+       * ```
+       * The collection.
+       * ```
+       *
+       * `string collection = 1;`
+       */
+      public fun clearCollection() {
+        _builder.clearCollection()
+      }
+
+      /**
+       * ```
+       * The duplicate (16 bytes).
+       * ```
+       *
+       * `bytes id = 2;`
+       */
+      public var id: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getId")
+          get() = _builder.id
+        @kotlin.jvm.JvmName("setId")
+          set(value) {
+          _builder.id = value
+        }
+      /**
+       * ```
+       * The duplicate (16 bytes).
+       * ```
+       *
+       * `bytes id = 2;`
+       */
+      public fun clearId() {
+        _builder.clearId()
+      }
+
+      /**
+       * ```
+       * The record that stands for it (16 bytes), smaller than `id`.
+       * ```
+       *
+       * `bytes to = 3;`
+       */
+      public var to: com.google.protobuf.ByteString
+        @kotlin.jvm.JvmName("getTo")
+          get() = _builder.to
+        @kotlin.jvm.JvmName("setTo")
+          set(value) {
+          _builder.to = value
+        }
+      /**
+       * ```
+       * The record that stands for it (16 bytes), smaller than `id`.
+       * ```
+       *
+       * `bytes to = 3;`
+       */
+      public fun clearTo() {
+        _builder.clearTo()
+      }
     }
   }
   @kotlin.jvm.JvmName("-initializeset")
@@ -2508,6 +2647,9 @@ public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Create.copy(block
 public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Ensure.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.EnsureKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Ensure =
   `com.teispace.teisync.proto.client.v1`.WriteOpKt.EnsureKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
+public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Redirect.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.RedirectKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Redirect =
+  `com.teispace.teisync.proto.client.v1`.WriteOpKt.RedirectKt.Dsl._create(this.toBuilder()).apply { block() }._build()
+
 public inline fun com.teispace.teisync.proto.client.v1.WriteOp.Set.copy(block: `com.teispace.teisync.proto.client.v1`.WriteOpKt.SetKt.Dsl.() -> kotlin.Unit): com.teispace.teisync.proto.client.v1.WriteOp.Set =
   `com.teispace.teisync.proto.client.v1`.WriteOpKt.SetKt.Dsl._create(this.toBuilder()).apply { block() }._build()
 
@@ -2600,6 +2742,9 @@ public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.ensureOrNull: c
 
 public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.resetOrNull: com.teispace.teisync.proto.client.v1.WriteOp.Set?
   get() = if (hasReset()) getReset() else null
+
+public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.redirectOrNull: com.teispace.teisync.proto.client.v1.WriteOp.Redirect?
+  get() = if (hasRedirect()) getRedirect() else null
 
 public val com.teispace.teisync.proto.client.v1.WriteOpOrBuilder.mapAddOrNull: com.teispace.teisync.proto.client.v1.WriteOp.MapAdd?
   get() = if (hasMapAdd()) getMapAdd() else null

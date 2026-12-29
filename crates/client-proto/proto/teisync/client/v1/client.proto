@@ -376,6 +376,9 @@ enum Method {
   METHOD_LOST_CLAIMS = 430;
   // DismissLostClaimsRequest -> DismissLostClaimsReply. Takes changes off METHOD_LOST_CLAIMS. Local.
   METHOD_DISMISS_LOST_CLAIMS = 431;
+  // ResolveRequest -> ResolveReply. The id that stands for a record (design §4.3): where its redirects lead among the
+  // records this device holds, or the id itself. Local.
+  METHOD_RESOLVE = 440;
   // WipeRequest -> WipeReply. Erases what this device holds for the account (sign-out, a removed device), or all
   // of it but the local spaces. The engine is spent once it starts, whatever its outcome: later calls and streams
   // fail with INVALID; close it (after an error, open the path again and wipe again). Local.
@@ -410,6 +413,10 @@ enum Method {
   // ImportLocalRequest -> ImportLocalReply. Imports a local space into a synced one (guest data at sign-in): the
   // writes sync like any other. Local.
   METHOD_IMPORT_LOCAL = 507;
+  // HandOverRequest -> HandOverReply. Moving to a new phone (design §7.4): after METHOD_LINK_APPROVE, waits for the
+  // new device to sign in, makes sure it can open the account's box key, and removes this device from the account.
+  // Needs the network.
+  METHOD_HAND_OVER = 510;
 }
 
 // Stable error codes. The numbers match teisync.sync.v1.ErrorCode and teisync_foundation::ErrorKind::code.
@@ -576,7 +583,8 @@ message WriteOp {
     // Resets a resettable max or min field (`resettable = true`) to the value: it beats every value written before
     // it, larger or not. A set of such a field writes at the generation this device shows.
     Set reset = 15;
-    // (16 is taken by another op: redirect.)
+    // Marks a record a duplicate of a record with a smaller id (design §4.3).
+    Redirect redirect = 16;
     // Adds to one key of a map<counter> field: each key is a counter.
     MapAdd map_add = 17;
     // Adds an element to one key of a map<set> field: each key is a set.
@@ -606,6 +614,20 @@ message WriteOp {
     bytes key = 2;
     // Field values by name, written only when the record is created.
     map<string, teisync.sync.v1.ValueMsg> fields = 3;
+  }
+
+  // Marks record `id` a duplicate of record `to` in the same table collection (design §4.3): reads of `id` answer
+  // with `to`, lists and searches leave `id` out, and references to it resolve to `to` (METHOD_RESOLVE). `to` must be
+  // the smaller id (a larger one is refused); when several redirects name targets for one record, the smallest wins.
+  // The duplicate's fields stay as they were and aren't merged: copy what should survive into `to` in the same write.
+  // A redirect isn't undone.
+  message Redirect {
+    // The collection.
+    string collection = 1;
+    // The duplicate (16 bytes).
+    bytes id = 2;
+    // The record that stands for it (16 bytes), smaller than `id`.
+    bytes to = 3;
   }
 
   // Writes a field.
@@ -763,6 +785,8 @@ message Row {
   bytes created_by = 7;
   // The account of its newest write (the last writer), the same way.
   bytes updated_by = 8;
+  // The id asked for (16 bytes), when it was redirected to this record (design §4.3); empty otherwise.
+  bytes redirected_from = 9;
 }
 
 // Reads one record (also when in Trash).
@@ -2400,6 +2424,33 @@ message LocalDuplicate {
   bytes existing = 3;
 }
 
+// Moves the account to the new phone a link this device approved, and takes this device out of it: waits for the new
+// device to sign in with the keys (the one device that joined since LINK_BEGIN), grants it the account's current box
+// key when it has none (so it reads every private space's history), then removes this device on the server; the new
+// device moves the account's keys on. Refused (INVALID) for a link begun but not approved, while changes or uploads
+// haven't reached the server (flush or discard them first), when more than one device joined since LINK_BEGIN
+// (revoke the one that isn't the new phone), and when the new device doesn't sign in within wait_ms (this device
+// stays in the account; call it again). From the start until it fails, or for good once it succeeded, writes that
+// would sync are refused. On success sync stops and this engine does no more key work: wipe it (METHOD_WIPE) and
+// remove the account root key and the sign-in from the platform key store.
+message HandOverRequest {
+  // LinkBeginReply.id of a link this device approved (METHOD_LINK_APPROVE).
+  string id = 1;
+  // How long to wait for the new device to sign in, in milliseconds.
+  uint64 wait_ms = 2;
+}
+
+// Handed over.
+message HandOverReply {
+  // The new device (16 bytes).
+  bytes device = 1;
+  // Whether this device saw the new one move the account's keys on (a box key this one has no grant for), within
+  // what was left of wait_ms (at least 10 s), or there was nothing sealed to move them for yet (no private space, no
+  // box key but the root key's). false: the new device does so once it hears of the removal; keep it online and
+  // signed in until then.
+  bool rekeyed = 2;
+}
+
 // Opens a space that sleeps: archived spaces aren't pulled until they move, so call this when the person opens one.
 message WakeSpaceRequest {
   // The space (16 bytes).
@@ -3838,4 +3889,20 @@ message ConflictedRequest {
 // Their ids (16 bytes each), oldest first; records in Trash are left out.
 message ConflictedReply {
   repeated bytes ids = 1;
+}
+
+// The id that stands for a record (design §4.3).
+message ResolveRequest {
+  // The space (16 bytes).
+  bytes space = 1;
+  // A table collection.
+  string collection = 2;
+  // The record (16 bytes).
+  bytes id = 3;
+}
+
+// Where the record's redirects lead among the records this device holds, or its own id.
+message ResolveReply {
+  // The id (16 bytes).
+  bytes id = 1;
 }

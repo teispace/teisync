@@ -348,8 +348,12 @@ impl<S: SyncStore> ExportLines<'_, S> {
                 "type": "record", "collection": c.name, "id": rec.id.to_string(),
                 "deleted": rec.is_deleted(), "fields": values,
             });
-            // The accounts that created and last wrote it, when known (design §14.1, G1), as a device writes them.
+            // The accounts that created and last wrote it, when known (design §14.1, G1), and the record that stands
+            // for it (design §4.3), as a device writes them.
             if let Some(o) = l.as_object_mut() {
+                if let Some(to) = rec.redirect {
+                    o.insert("redirect_to".into(), to.to_string().into());
+                }
                 if let Some(a) = rec.created.and_then(|s| authors.get(&s.device)) {
                     o.insert("created_by".into(), a.to_string().into());
                 }

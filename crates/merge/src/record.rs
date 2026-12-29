@@ -8,6 +8,10 @@ use teisync_foundation::{ChangeId, CollectionId, FieldTag, RecordId, Seq, SpaceI
 use crate::change::{ChangeSet, Op};
 use crate::field::{FieldState, MergeKind, SetElement, Tally, extreme_wins};
 
+/// The most redirects a read follows from one record to the one that stands for it (design §4.3). Each step goes to a
+/// smaller id, so a chain always ends; this only bounds the work.
+pub const MAX_REDIRECT_HOPS: usize = 16;
+
 /// What happens when an edit and a delete are concurrent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum DeletePolicy {
@@ -34,6 +38,9 @@ pub enum ApplyError {
     /// Not built into this version (collaborative text without the `text` feature).
     #[error("op not supported by this build")]
     Unsupported,
+    /// A redirect to an id that isn't smaller than the record's own (design §4.3).
+    #[error("a redirect points to a smaller id")]
+    RedirectNotSmaller,
 }
 
 /// The counter fields one change has already counted on one record while its ops apply one at a time
@@ -81,6 +88,22 @@ pub struct Record {
     pub moved_to: Option<SpaceId>,
     /// Field states by tag, including tags this schema doesn't know (kept and passed through).
     pub fields: BTreeMap<FieldTag, FieldState>,
+    /// The record that stands for this one, when a redirect made it a duplicate (design §4.3): a register that keeps
+    /// the smallest target any redirect named, so concurrent redirects agree in any order. Always smaller than `id`.
+    /// Stored state from before redirects reads `None`.
+    #[serde(default, deserialize_with = "trailing_option")]
+    pub redirect: Option<RecordId>,
+}
+
+/// Reads an optional field added at the end of a stored struct: state encoded before the field existed ends before
+/// it (postcard has no field names), and reads `None`.
+#[allow(clippy::unnecessary_wraps)] // serde's `deserialize_with` signature
+fn trailing_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(d).unwrap_or(None))
 }
 
 impl Record {
@@ -94,6 +117,7 @@ impl Record {
             deleted: (false, Stamp::default()),
             moved_to: None,
             fields: BTreeMap::new(),
+            redirect: None,
         }
     }
 
@@ -220,6 +244,7 @@ impl Record {
     /// them, from the first to the last ([`Counted`]). `seq`: where the server put the change in its order, `None`
     /// while it is pending on this device (only `first_wins` fields read it).
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)] // one arm per op
     pub fn apply_op(
         &mut self,
         op: &Op,
@@ -232,6 +257,11 @@ impl Record {
     ) -> Result<(), ApplyError> {
         if op.collection() != self.coll || op.record() != Some(self.id) {
             return Err(ApplyError::WrongRecord);
+        }
+        if let Op::Redirect { to, .. } = op
+            && *to >= self.id
+        {
+            return Err(ApplyError::RedirectNotSmaller);
         }
         let kind = |t: FieldTag| kind_of(t).unwrap_or(MergeKind::Lww);
         self.updated = self.updated.max(stamp);
@@ -322,6 +352,7 @@ impl Record {
             Op::Delete { .. } => self.set_deleted(true, stamp, None),
             Op::Restore { .. } => self.set_deleted(false, stamp, None),
             Op::Move { to_space, .. } => self.set_deleted(true, stamp, Some(*to_space)),
+            Op::Redirect { to, .. } => self.redirect = Some(self.redirect.map_or(*to, |r| r.min(*to))),
             Op::KvPut { .. } | Op::KvDel { .. } | Op::DeleteSeries { .. } | Op::Unknown { .. } => {
                 return Err(ApplyError::WrongRecord);
             }
@@ -1025,6 +1056,69 @@ mod tests {
             assert_eq!(r.fields.get(&tag), Some(&state), "tag {tag:?}");
             assert_eq!(r.get(tag), Some(Value::Null));
         }
+    }
+
+    #[test]
+    fn concurrent_redirects_keep_the_smallest_target_in_any_order() {
+        let (a, b, c) = (RecordId::from_bytes([1; 16]), RecordId::from_bytes([2; 16]), RecordId::from_bytes([9; 16]));
+        let create = change(1, 10, vec![Op::Create { coll: C, rec: c, fields: vec![(TITLE, "bike".into())] }]);
+        let to_b = change(2, 20, vec![Op::Redirect { coll: C, rec: c, to: b }]);
+        let to_a = change(3, 15, vec![Op::Redirect { coll: C, rec: c, to: a }]);
+        let edit = change(1, 30, vec![s_op(c, TITLE, "late".into())]);
+        let all = [&create, &to_b, &to_a, &edit, &to_b];
+        let want = apply_all(c, &all, DeletePolicy::DeleteWins);
+        assert_eq!(want.redirect, Some(a), "the smallest target, whatever the stamps");
+        assert_eq!(want.get(TITLE), Some("late".into()), "a late write lands on the loser, kept");
+        for order in permutations(&all) {
+            assert_eq!(apply_all(c, &order, DeletePolicy::DeleteWins), want);
+        }
+    }
+
+    #[test]
+    fn a_redirect_only_points_down() {
+        let (small, big) = (RecordId::from_bytes([1; 16]), RecordId::from_bytes([2; 16]));
+        for to in [big, small] {
+            let mut r = Record::new(C, small);
+            let up = Op::Redirect { coll: C, rec: small, to };
+            assert_eq!(
+                r.apply(&up, Stamp::default(), ChangeId::nil(), &kinds, DeletePolicy::DeleteWins),
+                Err(ApplyError::RedirectNotSmaller)
+            );
+            assert_eq!(r, Record::new(C, small), "a refused redirect changes nothing");
+        }
+    }
+
+    #[test]
+    fn state_stored_before_redirects_reads_without_one() {
+        // The layout before `redirect` was added, encoded the same way (postcard).
+        #[derive(serde::Serialize)]
+        struct Before {
+            coll: CollectionId,
+            id: RecordId,
+            created: Option<Stamp>,
+            updated: Stamp,
+            deleted: (bool, Stamp),
+            moved_to: Option<SpaceId>,
+            fields: BTreeMap<FieldTag, FieldState>,
+        }
+        let id = RecordId::from_bytes([7; 16]);
+        let mut fields = BTreeMap::new();
+        fields.insert(TITLE, FieldState::set(None, MergeKind::Lww, "a".into(), Stamp::default()).unwrap());
+        let old = Before {
+            coll: C,
+            id,
+            created: Some(Stamp::default()),
+            updated: Stamp::default(),
+            deleted: (true, Stamp::default()),
+            moved_to: None,
+            fields: fields.clone(),
+        };
+        let r: Record = postcard::from_bytes(&postcard::to_stdvec(&old).unwrap()).unwrap();
+        assert_eq!((r.redirect, r.fields, r.deleted.0), (None, fields, true));
+        let mut now = Record::new(C, id);
+        now.redirect = Some(RecordId::from_bytes([1; 16]));
+        let back: Record = postcard::from_bytes(&postcard::to_stdvec(&now).unwrap()).unwrap();
+        assert_eq!(back, now, "a redirect is kept");
     }
 
     #[test]

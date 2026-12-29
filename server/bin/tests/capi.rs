@@ -587,6 +587,73 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     drop(server);
 }
 
+/// Moving to a new phone through the C ABI (#126): the old device links the new one, then hands the account over
+/// (`METHOD_HAND_OVER`) and is removed; the engine forgets the approval once it is used.
+#[test]
+fn the_c_abi_hands_the_account_to_a_new_phone() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(common::start(SCHEMA));
+    let addr = server.addr.clone();
+    let open = |name: &str, root: Option<Vec<u8>>| {
+        Engine::open(&pb::OpenRequest {
+            schema: SCHEMA.into(),
+            path: server.dir.join(format!("{name}.db")).display().to_string(),
+            token: token("dave"),
+            server_url: format!("ws://{addr}/v1/sync"),
+            api_url: format!("http://{addr}"),
+            account_root: root.unwrap_or_default(),
+            ..Default::default()
+        })
+    };
+    let old = open("dave-old", Some(vec![0xd1; 32]));
+    let _: pb::StartReply = old.ok(Method::Start, &pb::StartRequest {});
+    let ask = open("dave-asking", None);
+    let req = pb::LinkRequestRequest { token: token("dave"), url: String::new() };
+    let mut asked = None;
+    eventually("the account's card is published", || {
+        match ask.call::<pb::LinkRequestReply>(Method::LinkRequest, &req) {
+            Ok(reply) => {
+                asked = Some(reply);
+                true
+            }
+            Err(e) if e.code() == ErrorCode::NotFound => false,
+            Err(e) => panic!("LinkRequest: {e:?}"),
+        }
+    });
+    let asked = asked.unwrap();
+    let shown = ask.begin(Method::LinkCode, &pb::LinkCodeRequest { id: asked.id.clone() });
+    let begun = old.ok::<pb::LinkBeginReply>(Method::LinkBegin, &pb::LinkBeginRequest { request: asked.payload });
+    assert_eq!(shown.recv_timeout(Duration::from_secs(30)).unwrap().0, TsyncStatus::Ok);
+    let finished = ask.begin(Method::LinkFinish, &pb::LinkFinishRequest { id: asked.id });
+    // A link only begun hands nothing over.
+    let begun_only = pb::HandOverRequest { id: begun.id.clone(), wait_ms: 0 };
+    let refused = old.call::<pb::HandOverReply>(Method::HandOver, &begun_only);
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::Invalid);
+    let _: pb::LinkApproveReply = old.ok(Method::LinkApprove, &pb::LinkApproveRequest { id: begun.id.clone() });
+    let (status, out) = finished.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(status, TsyncStatus::Ok);
+    let root = pb::LinkFinishReply::decode(out.as_slice()).unwrap().account_root;
+
+    // Only a link this engine approved hands over.
+    let unknown = pb::HandOverRequest { id: "00".repeat(16), wait_ms: 0 };
+    assert_eq!(old.call::<pb::HandOverReply>(Method::HandOver, &unknown).unwrap_err().code(), ErrorCode::NotFound);
+
+    // The new phone signs in with the keys; the old one hands over and is removed.
+    let new = open("dave-new", Some(root));
+    let _: pb::StartReply = new.ok(Method::Start, &pb::StartRequest {});
+    let hand_over = pb::HandOverRequest { id: begun.id, wait_ms: 10_000 };
+    let out = old.ok::<pb::HandOverReply>(Method::HandOver, &hand_over);
+    assert_eq!(out.device, new.1, "the new phone");
+    assert!(out.rekeyed, "nothing sealed yet: no keys to move");
+    let devices = new.ok::<pb::DevicesReply>(Method::Devices, &pb::DevicesRequest {}).devices;
+    assert!(devices.iter().any(|d| d.device == old.1 && d.revoked_ms.is_some()), "the old phone is removed");
+    assert!(devices.iter().any(|d| d.device == new.1 && d.revoked_ms.is_none()));
+    let again = old.call::<pb::HandOverReply>(Method::HandOver, &hand_over);
+    assert_eq!(again.unwrap_err().code(), ErrorCode::NotFound, "the engine forgot the approval");
+    drop((old, ask, new));
+    drop(server);
+}
+
 #[test]
 fn the_c_abi_links_a_new_device_and_revokes_one() {
     let rt = tokio::runtime::Runtime::new().unwrap();

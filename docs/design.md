@@ -223,6 +223,7 @@ Op = Create{coll, rec, fields} | Set{rec, tag, v} | Add{rec, tag, delta} | SetAd
    | Text{rec, tag, update} | Delete{rec} | Restore{rec} | Move{rec, to_space}
    | KvPut{coll, key, v, expires_at} | KvDel{coll, key} | DeleteSeries{coll, parent}
    | Reset{rec, tag, generation, v}                          // resettable max/min (§4.2): proto field 17
+   | Redirect{coll, rec, to}   // a duplicate points to the record that stands for it (below): proto field 18
    | MapAdd{rec, tag, k, delta} | MapSetAdd{rec, tag, k, e}
    | MapSetRemove{rec, tag, k, e, observed}                  // map<counter>, map<set> (§4.2): proto fields 20–22
 Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}   // series: proto fields 4–6
@@ -252,6 +253,18 @@ Append.chunk = items [Value] | series {parent RecordId, seq u64, points bytes}  
   without it where a collection is restricted (it can't tell what the op reads). A build that adds an op or state
   re-reads the unknowns it stored, which hold the whole encoding. Devices released before this still refuse such
   a change.
+- **Redirect** (`OpMsg` field 18, #159): marks record `rec` a duplicate of record `to` in the same space and
+  collection (a table collection), such as one bike two devices created offline under different ids. `to` must be
+  the smaller id: readable and server spaces refuse anything else (`invalid`), and every apply skips it. A record
+  keeps the smallest target any redirect named (`RecordMsg.redirect_to`, field 9), so concurrent redirects agree in
+  any order, with no stamps; a redirect isn't undone. Chains step down, so they end; reads follow at most 16 hops.
+  Stored refs are never rewritten: reads resolve them. A device's `get` of a duplicate answers with the record its
+  redirects lead to, marked `redirected_from`; lists and search leave duplicates out; `_redirect` on its table lets
+  app SQL join through `COALESCE(_redirect, id)`. The server keeps `redirect_to` on materialised records: its read
+  API and search leave duplicates out, a fetch by id brings the records a duplicate's redirects lead to, and a strict
+  ref to a duplicate counts when the record it resolves to is live. The duplicate's fields aren't merged into the
+  target: it is kept as it was, readable as it is, and a late write to it lands there. Writing one needs both the
+  `update` and the `delete` permit on `rec` (it hides the record for good).
 
 ### 4.4 Device-side writes and the outbox **[frozen: durability]**
 
@@ -412,7 +425,8 @@ collection's for its fields; the lists narrow the kind's `write_roles`, which st
 list that isn't given lets every writing role, an empty one nobody. `Create` and `Append` create (a `Create`'s
 grouped fields need the group's `create` too), except that a `Create` of a record that is already there writes over
 it, so each of its fields needs `update` instead; `Set`, `Resolve`, `Add`, set, map and text ops and `KvPut` update;
-`Delete`, `Restore`, `Move` out and `DeleteSeries` delete. A collection with `edit_restores` takes no `delete` list
+`Delete`, `Restore`, `Move` out and `DeleteSeries` delete; `Redirect` needs both. A collection with `edit_restores`
+takes no `delete` list
 (any edit restores there). A change is refused whole (`forbidden`) unless one role its author holds may make every
 op. `read` in a table is `visibility = "roles:[…]"` on the collection or the group's fields (§6.3.2). File uploads
 take the kind's `write_roles` as changes do.
@@ -1712,6 +1726,23 @@ doesn't know the format-2 commitment, so it reports a mismatch; update it first.
 send `pq` (an older server refuses the field).
 
 Box keys made after a revocation (§7.3) reach N from another device of the account, once N announces itself.
+
+**Moving to a new phone** (#126) is a link followed by a hand-over, with no new wire message. When T begins answering
+a request it notes the account's active devices (N can't register before it has the keys). After approving, T calls
+`Client::hand_over(approval, wait)`. It refuses an approval only begun. It closes T's outbox, after checking under the
+same lock that it is empty, so nothing written later is lost: writes that would sync are refused until the hand-over
+fails, or for good. It waits for the one active device of the account that T didn't note (N signing in), and refuses
+rather than guess when more than one joined (another device recovered meanwhile: the user revokes the one that isn't
+N). It grants N the account box's current key when the box on the server has no grant for N yet, so N reads every
+space's history even when the box moved after a revocation. Then it removes T itself (`DELETE /v1/devices/{T}`) and
+stops. The server closes the account's other connections (`devices`), so N moves the account's keys on as after any
+removal (§7.3, "a device removed by someone else"); a remaining device that sees a newer box than its own takes its
+grant before it checks. T watches for the new box without a grant for it and reports whether it saw it. The app wipes
+T. The link names N's ephemeral link key, not its device, so T tells N from another device of the account only by when
+it joined; binding the link to N's device key would change the link. With the old phone lost, the new one gets the ARK
+from a recovery code, a passkey or recovery contacts and revokes the lost phone (`Client::revoke_device`); with all of
+them gone too, "start fresh" (§7.3) is the last resort. The C ABI has `METHOD_HAND_OVER` (510); Swift and Kotlin have
+`handOver`.
 
 Each step is written once and in order. A request lapses after five minutes, an account has at most three open, and
 the request, the approval and every cancel go to the audit log (`device.link.request`, `.approve`, `.cancel`).

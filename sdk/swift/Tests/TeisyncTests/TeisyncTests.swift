@@ -199,6 +199,16 @@ final class TeisyncTests: XCTestCase {
         XCTAssertThrowsError(try TeisyncClient(schema: "not = [valid")) { e in
             XCTAssertEqual((e as? TeisyncError)?.code, .invalid)
         }
+        // Handing the account over (#126) needs a link this client approved, and a wait of 0 or more.
+        let refusals: [(String, TimeInterval, ErrorCode)] = [("00", 0, .notFound), ("00", -1, .invalid), ("00", .nan, .invalid)]
+        for (id, wait, code) in refusals {
+            do {
+                _ = try await client.handOver(linkId: id, wait: wait)
+                XCTFail("expected an error")
+            } catch let e as TeisyncError {
+                XCTAssertEqual(e.code, code)
+            }
+        }
         // Leaving with one's records (#156) needs another space, and an account the server has named.
         let space = newSpace()
         for to in [space, newSpace()] {
@@ -732,6 +742,23 @@ final class TeisyncTests: XCTestCase {
         XCTAssertEqual(again.created, [settings])
         let row = try await client.get(space: space, collection: "note", id: settings)
         XCTAssertEqual(row?.fields["body"]?.textValue, "edited")
+        // A duplicate redirected to the smaller id reads as that record; a redirect to a larger id is refused.
+        let ids = try await client.write(space: space, [
+            .create("note", ["body": .text("one")]), .create("note", ["body": .text("two")]),
+        ]).created
+        let (small, big) = ids[0].lexicographicallyPrecedes(ids[1]) ? (ids[0], ids[1]) : (ids[1], ids[0])
+        do {
+            _ = try await client.write(space: space, [.redirect("note", id: small, to: big)])
+            XCTFail("a redirect points to a smaller id")
+        } catch let e as TeisyncError {
+            XCTAssertEqual(e.code, .invalid)
+        }
+        _ = try await client.write(space: space, [.redirect("note", id: big, to: small)])
+        let resolved = try await client.resolve(space: space, collection: "note", id: big)
+        XCTAssertEqual(resolved, small)
+        let winner = try await client.get(space: space, collection: "note", id: big)
+        XCTAssertEqual(winner?.id, small)
+        XCTAssertEqual(winner?.redirectedFrom, big)
         client.close()
     }
 

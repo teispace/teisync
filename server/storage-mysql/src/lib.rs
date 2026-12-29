@@ -84,6 +84,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0040_mutation_switches.sql"),
     include_str!("migrations/0043_link_pq_keys.sql"),
     include_str!("migrations/0046_mls_trees.sql"),
+    include_str!("migrations/0047_record_redirects.sql"),
     include_str!("migrations/0048_change_months.sql"),
 ];
 
@@ -734,7 +735,7 @@ async fn read_records<Q: Queryable>(
     let mut found: HashMap<RecordKey, RecordRow> = HashMap::with_capacity(keys.len());
     for chunk in keys.chunks(CHUNK) {
         let sql = format!(
-            "SELECT coll, rec, seq, deleted, body FROM records
+            "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
              WHERE tenant_id = ? AND space_id = ? AND (coll, rec) IN ({})",
             marks(chunk.len(), 2)
         );
@@ -1247,7 +1248,7 @@ impl SyncStore for MyStore {
         let limit = limit.max(1);
         let rows: Vec<Row> = tx
             .exec(
-                "SELECT coll, rec, seq, deleted, body FROM records
+                "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? ORDER BY rec LIMIT ?",
                 (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(i64::from(limit) + 1)),
             )
@@ -4752,7 +4753,7 @@ impl SyncStore for MyStore {
             .map_or((&[], &[], &[]), |(t, s, r)| (&t.as_bytes()[..], &s.as_bytes()[..], &r.as_bytes()[..]));
         let rows: Vec<Row> = conn
             .exec(
-                "SELECT coll, rec, seq, deleted, body, tenant_id, space_id FROM records
+                "SELECT coll, rec, seq, deleted, body, redirect_to, tenant_id, space_id FROM records
                  WHERE coll = ? AND (tenant_id, space_id, rec) > (?, ?, ?)
                  ORDER BY tenant_id, space_id, rec LIMIT ?",
                 (int(coll.0), b(at), b(asp), b(ar), int(limit.max(1))),
@@ -4762,8 +4763,8 @@ impl SyncStore for MyStore {
         rows.iter()
             .map(|r| {
                 Ok(ScannedRecord {
-                    tenant: Columns::id(r, 5, TenantId::from_slice, "tenant id")?,
-                    space: Columns::id(r, 6, SpaceId::from_slice, "space id")?,
+                    tenant: Columns::id(r, 6, TenantId::from_slice, "tenant id")?,
+                    space: Columns::id(r, 7, SpaceId::from_slice, "space id")?,
                     row: row::record_at(r, 0)?,
                 })
             })
@@ -5010,7 +5011,7 @@ impl SyncStore for MyStore {
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
         let rows: Vec<Row> = tx
             .exec(
-                "SELECT coll, rec, seq, deleted, body FROM records
+                "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? AND deleted ORDER BY rec LIMIT ?",
                 (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(limit.max(1))),
             )
@@ -5354,7 +5355,7 @@ impl MyWrite {
         .await?;
         // The last upsert per key wins.
         let recs: BTreeMap<RecordKey, _> = batch.records.iter().map(|r| (r.key, r)).collect();
-        let record_rows: Vec<[Value; 7]> = recs
+        let record_rows: Vec<[Value; 8]> = recs
             .iter()
             .map(|(k, r)| {
                 [
@@ -5364,14 +5365,16 @@ impl MyWrite {
                     b(k.rec.as_bytes()),
                     Value::from(r.deleted),
                     b(&r.body),
+                    r.redirect_to.map_or(Value::NULL, |id| b(id.as_bytes())),
                     u(plan.head.0),
                 ]
             })
             .collect();
         insert_rows(
             tx,
-            "INSERT INTO records (tenant_id, space_id, coll, rec, deleted, body, seq) VALUES",
-            "AS new ON DUPLICATE KEY UPDATE seq = new.seq, deleted = new.deleted, body = new.body",
+            "INSERT INTO records (tenant_id, space_id, coll, rec, deleted, body, redirect_to, seq) VALUES",
+            "AS new ON DUPLICATE KEY UPDATE seq = new.seq, deleted = new.deleted, body = new.body, \
+             redirect_to = new.redirect_to",
             record_rows,
         )
         .await?;

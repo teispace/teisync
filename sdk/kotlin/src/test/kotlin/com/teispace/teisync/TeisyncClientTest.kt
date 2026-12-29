@@ -258,6 +258,15 @@ class TeisyncClientTest {
             } catch (e: TeisyncException) {
                 assertEquals(ErrorCode.ERROR_CODE_INVALID, e.code)
             }
+            // Handing the account over (#126) needs a link this client approved, and a wait of 0 or more.
+            for ((wait, code) in listOf(0L to ErrorCode.ERROR_CODE_NOT_FOUND, -1L to ErrorCode.ERROR_CODE_INVALID)) {
+                try {
+                    client.handOver("00", wait)
+                    fail("expected an error")
+                } catch (e: TeisyncException) {
+                    assertEquals(code, e.code)
+                }
+            }
         }
         try {
             TeisyncClient("not = [valid")
@@ -846,6 +855,19 @@ class TeisyncClientTest {
             val again = client.write(space, listOf(Ops.ensure("note", key, mapOf("body" to Values.text("second")))))
             assertEquals(listOf(settings), again.createdList)
             assertEquals("edited", client.get(space, "note", settings)?.fieldsMap?.get("body")?.textValue)
+            // A duplicate redirected to the smaller id reads as that record; a redirect to a larger id is refused.
+            val two = listOf(
+                Ops.create("note", mapOf("body" to Values.text("one"))),
+                Ops.create("note", mapOf("body" to Values.text("two"))),
+            )
+            val ids = client.write(space, two).createdList
+            val (small, big) = ids.sortedWith(ByteString.unsignedLexicographicalComparator())
+            assertInvalid { client.write(space, listOf(Ops.redirect("note", small, big))) }
+            client.write(space, listOf(Ops.redirect("note", big, small)))
+            assertEquals(small, client.resolve(space, "note", big))
+            val winner = client.get(space, "note", big)
+            assertEquals(small, winner?.id)
+            assertEquals(big, winner?.redirectedFrom)
             // Leaving with one's records (#156) needs another space, and an account the server has named.
             assertInvalid { client.leaveWith(space, space, 0) }
             assertInvalid { client.leaveWith(space, newSpace(), 0) }

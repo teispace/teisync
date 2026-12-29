@@ -5,6 +5,7 @@
 //! [`LinkRequest::finish`] returns the account keys. On a trusted device, [`crate::Client::link_requests`] lists open
 //! requests, [`crate::Client::link_begin`] answers one and returns the code to compare, and after the user confirms
 //! the codes match, [`crate::Client::link_approve`] hands over the keys. The server relays and never sees a key.
+//! Moving to a new phone, the old one then leaves the account with [`crate::Client::hand_over`].
 
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use serde_json::json;
 use teisync_crypto::keys::{AccountKeys, BoxPublic};
 use teisync_crypto::link::{LinkAnswer, LinkId, LinkKey, LinkSecret, PAYLOAD_SCHEME, code, commitment, parse_payload};
 use teisync_crypto::pq::PqPublic;
+use teisync_foundation::DeviceId;
 
 use crate::Error;
 use crate::http::{hex, json, unhex};
@@ -189,6 +191,11 @@ pub struct LinkApproval {
     n_nonce: [u8; 32],
     t_nonce: [u8; 32],
     code: String,
+    /// The account's active devices when this device began answering: the new device holds no key yet, so it
+    /// registers only after, and [`crate::Client::hand_over`] knows it from every device listed here.
+    pub(crate) before: Vec<DeviceId>,
+    /// Set once [`crate::Client::link_approve`] handed the keys over: only then may this device hand the account over.
+    approved: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for LinkApproval {
@@ -206,6 +213,11 @@ impl LinkApproval {
     /// The six digits the new device shows too. Approve only when the user confirms they match.
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    /// Whether this device approved it ([`crate::Client::link_approve`] succeeded).
+    pub fn approved(&self) -> bool {
+        self.approved.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -242,6 +254,8 @@ impl crate::private::Keys {
         let api = self.api();
         let link = api.get(&id).await?;
         let key = listed_key(&link)?;
+        // Before the challenge: the new device can't register until it has the keys.
+        let before = self.devices().await?.into_iter().filter(|d| d.revoked_ms.is_none()).map(|d| d.device).collect();
         let commit = field32(&link, "commitment").ok_or_else(|| bad("the server sent no commitment"))?;
         // A scanned payload names the keys: the listing must carry the same ones (an ML-KEM key it named, too).
         if scanned.is_some_and(|s| !s.matches(&key)) {
@@ -258,7 +272,15 @@ impl crate::private::Keys {
             return Err(bad("the new device's nonce doesn't match its commitment"));
         }
         let code = code(&id, &key, &n_nonce, &t_nonce);
-        Ok(LinkApproval { id, key, n_nonce, t_nonce, code })
+        Ok(LinkApproval {
+            id,
+            key,
+            n_nonce,
+            t_nonce,
+            code,
+            before,
+            approved: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     pub(crate) async fn link_approve(&self, approval: &LinkApproval) -> Result<(), Error> {
@@ -266,7 +288,9 @@ impl crate::private::Keys {
         let answer = LinkAnswer::new(self.ring.account(), &a.id, &a.key, &a.n_nonce, &a.t_nonce)
             .and_then(|x| x.to_bytes())
             .map_err(|e| Error::Keys(teisync_client::KeysError::Crypto(e)))?;
-        self.api().put(&a.id, "answer", json!({ "answer": hex(&answer) })).await
+        self.api().put(&a.id, "answer", json!({ "answer": hex(&answer) })).await?;
+        a.approved.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub(crate) async fn link_deny(&self, id: &str) -> Result<(), Error> {

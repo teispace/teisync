@@ -74,6 +74,21 @@ public object Ops {
             }
         }
 
+    /**
+     * Marks record [id] a duplicate of record [to] (design §4.3): reads of [id] answer with [to], lists and searches
+     * leave [id] out, and references to it resolve to [to] ([TeisyncClient.resolve]). [to] must be the smaller id;
+     * when several redirects name targets for one record, the smallest wins. [id]'s fields aren't merged: copy what
+     * should survive into [to] in the same write. A redirect isn't undone.
+     */
+    public fun redirect(collection: String, id: ByteString, to: ByteString): WriteOp =
+        writeOp {
+            redirect = WriteOpKt.redirect {
+                this.collection = collection
+                this.id = id
+                this.to = to
+            }
+        }
+
     /** Writes a field. */
     public fun set(collection: String, id: ByteString, field: String, value: Value): WriteOp =
         writeOp { set = setMessage(collection, id, field, value) }
