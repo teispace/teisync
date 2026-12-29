@@ -434,3 +434,46 @@ async fn the_committer_stores_the_ratchet_tree() {
     assert_eq!(get(&s, &alice, 2 + MLS_TREES_KEPT).await.unwrap(), Some(vec![18; 10]));
     let _ = std::fs::remove_file(&path);
 }
+
+/// Revoked devices in the log (#186): an account publishes only devices the server revoked for it, and only in an MLS
+/// space; a relayed entry is held to the same check.
+#[tokio::test]
+async fn an_account_publishes_only_devices_it_revoked() {
+    let (server, tenant, path) = server().await;
+    let alice = register(&server, tenant).await;
+    let bob = register(&server, tenant).await;
+    let (phone, tablet) = (DeviceId::new_random(), DeviceId::new_random());
+    for d in [phone, tablet] {
+        let cert = bob.keys.certify(d, &DeviceKeys::generate().unwrap().public(), 1);
+        server.register_device(tenant, bob.account, None, &cert.to_bytes().unwrap()).await.unwrap();
+    }
+    assert!(server.revoke_device(tenant, bob.account, phone).await.unwrap());
+    let mut s = club(server, tenant, &alice, &bob).await;
+    let revoke = |devices: Vec<DeviceId>| Action::RevokeDevices { devices };
+
+    // Not in a phase-1 space (the log refuses it).
+    let mut log = s.log.clone();
+    assert!(log.apply(log.sign(&bob.keys, revoke(vec![phone])).unwrap()).is_err());
+    switch(&mut s, &alice, 2).await;
+
+    // Not a device the account still has: a revoked device that can still sign in can't put the others out.
+    let mut log = s.log.clone();
+    let active = vec![Fixture::entry(&mut log, &bob, revoke(vec![phone, tablet]))];
+    assert_eq!(refused(s.post(&bob, log, active.clone()).await), ErrorKind::Forbidden);
+    // Nor relayed by another member (signed with a stolen root key, say): the same check, for the signer's account.
+    assert_eq!(refused(s.post(&alice, s.log.clone(), active).await), ErrorKind::Forbidden, "relayed");
+    // Nor a device the server never knew for the account: only devices it revoked.
+    let mut log = s.log.clone();
+    let unknown = vec![Fixture::entry(&mut log, &bob, revoke(vec![DeviceId::new_random()]))];
+    assert_eq!(refused(s.post(&bob, log, unknown).await), ErrorKind::Forbidden);
+    // The revoked one, with the commit that takes it out: the log owes that epoch.
+    let mut log = s.log.clone();
+    let entry = Fixture::entry(&mut log, &bob, revoke(vec![phone]));
+    assert!(log.pending_rotation());
+    let batch = vec![entry.clone(), Fixture::entry(&mut log, &bob, Action::Rotate { epoch: 3 }), s.commit(&bob, 3)];
+    s.post(&bob, log, batch).await.unwrap();
+    assert!(s.log.device_revoked(&bob.keys.identity_public(), phone));
+    // A relay of it (a restore lost it) goes by the log alone, at its index: here the log moved on.
+    assert_eq!(refused(s.post(&alice, s.log.clone(), vec![entry]).await), ErrorKind::Conflict);
+    let _ = std::fs::remove_file(&path);
+}

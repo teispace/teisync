@@ -713,6 +713,64 @@ public  final class OpenRequest extends
     storeKey_ = getDefaultInstance().getStoreKey();
   }
 
+  public static final int AUTO_MLS_FIELD_NUMBER = 12;
+  private boolean autoMls_;
+  /**
+   * <pre>
+   * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+   * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+   * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+   * </pre>
+   *
+   * <code>optional bool auto_mls = 12;</code>
+   * @return Whether the autoMls field is set.
+   */
+  @java.lang.Override
+  public boolean hasAutoMls() {
+    return ((bitField0_ & 0x00000004) != 0);
+  }
+  /**
+   * <pre>
+   * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+   * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+   * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+   * </pre>
+   *
+   * <code>optional bool auto_mls = 12;</code>
+   * @return The autoMls.
+   */
+  @java.lang.Override
+  public boolean getAutoMls() {
+    return autoMls_;
+  }
+  /**
+   * <pre>
+   * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+   * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+   * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+   * </pre>
+   *
+   * <code>optional bool auto_mls = 12;</code>
+   * @param value The autoMls to set.
+   */
+  private void setAutoMls(boolean value) {
+    bitField0_ |= 0x00000004;
+    autoMls_ = value;
+  }
+  /**
+   * <pre>
+   * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+   * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+   * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+   * </pre>
+   *
+   * <code>optional bool auto_mls = 12;</code>
+   */
+  private void clearAutoMls() {
+    bitField0_ = (bitField0_ & ~0x00000004);
+    autoMls_ = false;
+  }
+
   public static com.teispace.teisync.proto.client.v1.OpenRequest parseFrom(
       java.nio.ByteBuffer data)
       throws com.google.protobuf.InvalidProtocolBufferException {
@@ -1522,6 +1580,66 @@ public  final class OpenRequest extends
       return this;
     }
 
+    /**
+     * <pre>
+     * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+     * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+     * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+     * </pre>
+     *
+     * <code>optional bool auto_mls = 12;</code>
+     * @return Whether the autoMls field is set.
+     */
+    @java.lang.Override
+    public boolean hasAutoMls() {
+      return instance.hasAutoMls();
+    }
+    /**
+     * <pre>
+     * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+     * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+     * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+     * </pre>
+     *
+     * <code>optional bool auto_mls = 12;</code>
+     * @return The autoMls.
+     */
+    @java.lang.Override
+    public boolean getAutoMls() {
+      return instance.getAutoMls();
+    }
+    /**
+     * <pre>
+     * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+     * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+     * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+     * </pre>
+     *
+     * <code>optional bool auto_mls = 12;</code>
+     * @param value The autoMls to set.
+     * @return This builder for chaining.
+     */
+    public Builder setAutoMls(boolean value) {
+      copyOnWrite();
+      instance.setAutoMls(value);
+      return this;
+    }
+    /**
+     * <pre>
+     * The automatic switch of private spaces to MLS group keys (#186). Absent leaves the engine's default: off, so no
+     * space moves to MLS on its own. True lets an admin's device switch a private space it administers to MLS group
+     * keys on its own once it has more than 200 members; false keeps every space on its phase-1 keys.
+     * </pre>
+     *
+     * <code>optional bool auto_mls = 12;</code>
+     * @return This builder for chaining.
+     */
+    public Builder clearAutoMls() {
+      copyOnWrite();
+      instance.clearAutoMls();
+      return this;
+    }
+
     // @@protoc_insertion_point(builder_scope:teisync.client.v1.OpenRequest)
   }
   @java.lang.Override
@@ -1550,11 +1668,12 @@ public  final class OpenRequest extends
             "accountRoot_",
             "windowTtlMs_",
             "storeKey_",
+            "autoMls_",
           };
           java.lang.String info =
-              "\u0000\u000b\u0000\u0001\u0001\u000b\u000b\u0000\u0000\u0000\u0001\u0208\u0002\f" +
-              "\u0003\u0208\u0004\u0208\u0005\u0208\u0006\u0208\u0007\u0208\b\u1009\u0000\t\n\n" +
-              "\u1003\u0001\u000b\n";
+              "\u0000\f\u0000\u0001\u0001\f\f\u0000\u0000\u0000\u0001\u0208\u0002\f\u0003\u0208" +
+              "\u0004\u0208\u0005\u0208\u0006\u0208\u0007\u0208\b\u1009\u0000\t\n\n\u1003\u0001" +
+              "\u000b\n\f\u1007\u0002";
           return newMessageInfo(DEFAULT_INSTANCE, info, objects);
       }
       case GET_DEFAULT_INSTANCE: {

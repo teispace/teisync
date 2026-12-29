@@ -34,13 +34,17 @@
 //! space changes how keys travel only at a new epoch. In an MLS space any member may start an epoch: its key comes
 //! from the MLS commit that goes with the `Rotate`, so nobody wraps anything.
 //!
+//! **Revoked devices.** In an MLS space an account names the devices it revoked with `RevokeDevices`: from there on no
+//! member's device takes them as leaves of the group ([`Log::device_revoked`]; [`crate::mls::check_commit`]), and the
+//! log owes a new epoch.
+//!
 //! **Deleting.** An admin closes the log with a `Delete` entry: nothing applies after it. The server erases the
 //! space when it takes one; members that see it know the delete was an admin's, not the server's.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use teisync_foundation::SpaceId;
+use teisync_foundation::{DeviceId, SpaceId};
 
 use crate::CryptoError;
 use crate::identity::{IdentityLink, check_chain};
@@ -185,7 +189,19 @@ pub enum Action {
         /// How keys travel from the next epoch on.
         keys: GroupKeys,
     },
+    /// The author (a member) publishes devices of its own account that it revoked (#186), in a space whose keys come
+    /// from an MLS group: from here on no member's device takes them as leaves of the group, so every commit after
+    /// it removes them and none adds them back (by an add or an external commit). A device revoked here stays revoked
+    /// (the server doesn't register a revoked device again); the space owes a new epoch, as after a leave.
+    RevokeDevices {
+        /// The devices, at most [`MAX_REVOKED_DEVICES`], none revoked here before.
+        devices: Vec<DeviceId>,
+    },
 }
+
+/// The most devices one [`Action::RevokeDevices`] names (16 bytes each: the entry stays well under a key event's
+/// 3 KiB). An account that revoked more posts several.
+pub const MAX_REVOKED_DEVICES: usize = 32;
 
 /// Who started an epoch, and under which epoch of which parent ([`Log::starter`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -298,6 +314,8 @@ pub struct Log {
     group_keys: Vec<(u32, GroupKeys)>,
     /// A `SetGroupKeys` waiting for its `Rotate`, and the admin that signed it.
     switch: Option<(GroupKeys, SignPublic)>,
+    /// Devices each account revoked (`RevokeDevices`), by identity: never leaves of the space's MLS group again.
+    revoked: BTreeMap<[u8; 32], BTreeSet<DeviceId>>,
 }
 
 impl Log {
@@ -342,6 +360,7 @@ impl Log {
             matches!(&b.action, Action::Add { account, role, .. } if *account == b.author && *role == ROLE_ADMIN);
         let answer = matches!(b.action, Action::Accept | Action::Decline);
         let own_box = matches!(b.action, Action::SetBox { .. });
+        let revoke = matches!(b.action, Action::RevokeDevices { .. });
         let own_pq = matches!(&b.action, Action::BindPq { account, .. } if *account == b.author);
         // Checked in `apply`: the chain names who moves.
         let repin = matches!(b.action, Action::Repin { .. });
@@ -364,6 +383,8 @@ impl Log {
             self.invited.contains_key(&b.author.0)
         } else if own_box || own_pq {
             author_is_member || self.invited.contains_key(&b.author.0)
+        } else if revoke {
+            author_is_member
         } else if matches!(b.action, Action::Rotate { .. }) {
             if let Some((_, by)) = self.switch {
                 // A switch of group keys takes effect at its own admin's rotation.
@@ -428,6 +449,9 @@ impl Log {
         if let Action::SetGroupKeys { keys } = &b.action {
             self.check_group_keys(*keys)?;
         }
+        if let Action::RevokeDevices { devices } = &b.action {
+            self.check_revoke(&b.author, devices)?;
+        }
         match &b.action {
             Action::Add { account, boxk, role } => {
                 self.invited.remove(&account.0);
@@ -481,6 +505,12 @@ impl Log {
                 }
             }
             Action::SetGroupKeys { keys } => self.switch = Some((*keys, b.author)),
+            Action::RevokeDevices { devices } => {
+                self.revoked.entry(b.author.0).or_default().extend(devices.iter().copied());
+                // The revoked devices hold the current epoch's key (their leaves are in the group): the next epoch,
+                // which any member may start, leaves them out.
+                self.pending = true;
+            }
             Action::SetBox { boxk } => {
                 if let Some(m) = self.members.get_mut(&b.author.0) {
                     m.boxk = *boxk;
@@ -562,6 +592,24 @@ impl Log {
         Ok(())
     }
 
+    /// Whether `author` may revoke `devices` ([`Action::RevokeDevices`]): only in an MLS space (a phase-1 space leaves a
+    /// revoked device out by the account's new box key, and builds without MLS can't read the entry), between 1 and
+    /// [`MAX_REVOKED_DEVICES`] devices, each once and none revoked before.
+    fn check_revoke(&self, author: &SignPublic, devices: &[DeviceId]) -> Result<(), CryptoError> {
+        if !self.group_keys().is_mls() {
+            return Err(CryptoError::Chain("devices are revoked in the log of an MLS space only"));
+        }
+        if devices.is_empty() || devices.len() > MAX_REVOKED_DEVICES {
+            return Err(CryptoError::Chain("a revocation names 1 to 32 devices"));
+        }
+        let held = self.revoked.get(&author.0);
+        let mut seen = BTreeSet::new();
+        if devices.iter().any(|d| !seen.insert(*d) || held.is_some_and(|h| h.contains(d))) {
+            return Err(CryptoError::Chain("a device named twice, or revoked already"));
+        }
+        Ok(())
+    }
+
     /// What an action needs of the space's parent.
     fn check_parent(&self, action: &Action) -> Result<(), CryptoError> {
         let refuse = |why| Err(CryptoError::Chain(why));
@@ -620,7 +668,22 @@ impl Log {
             return Err(CryptoError::Chain("the identity links don't start at a member"));
         }
         self.pq.remove(&from.0);
+        // The account's devices keep their ids under the new identity: what it revoked stays revoked.
+        if let Some(r) = self.revoked.remove(&from.0) {
+            self.revoked.entry(to.0).or_default().extend(r);
+        }
         Ok(())
+    }
+
+    /// Whether `account` revoked `device` in this log ([`Action::RevokeDevices`]): it is no leaf of the space's MLS
+    /// group from there on.
+    pub fn device_revoked(&self, account: &SignPublic, device: DeviceId) -> bool {
+        self.revoked.get(&account.0).is_some_and(|r| r.contains(&device))
+    }
+
+    /// The devices `account` revoked in this log.
+    pub fn revoked_devices(&self, account: &SignPublic) -> impl Iterator<Item = DeviceId> + '_ {
+        self.revoked.get(&account.0).into_iter().flatten().copied()
     }
 
     /// The space (`None` for a log that was never started).

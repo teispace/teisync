@@ -48,7 +48,9 @@ type Event = (TsyncStatus, Vec<u8>);
 /// The callback every test uses: copies the bytes and sends them to the test thread.
 unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *const u8, len: usize) {
     let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data, len) }.to_vec() };
-    let tx = unsafe { &*ctx.cast::<Sender<Event>>() };
+    // Its own handle on the channel: the test may free `ctx`, and the channel with it, once it has the last event,
+    // while `send` is still at work here.
+    let tx = unsafe { &*ctx.cast::<Sender<Event>>() }.clone();
     let _ = tx.send((status, bytes));
 }
 
@@ -793,6 +795,19 @@ fn files_and_private_spaces_say_when_they_are_not_configured() {
     );
     let files = Some(pb::FilesConfig { url: String::new(), dir: "/tmp/x".into() });
     assert_eq!(bad(pb::OpenRequest { schema: SCHEMA.into(), files, ..Default::default() }), ErrorCode::Invalid);
+}
+
+#[test]
+fn auto_mls_is_an_open_option() {
+    // Absent, on or off, with an account (whose keyring takes the policy) or without: every open succeeds.
+    for auto_mls in [None, Some(true), Some(false)] {
+        for account_root in [vec![], vec![9; 32]] {
+            let req = pb::OpenRequest { schema: SCHEMA.into(), account_root, auto_mls, ..Default::default() };
+            let (e, _) = Engine::open(&req).unwrap();
+            let spaces = e.call::<pb::SpacesReply>(Method::Spaces, &pb::SpacesRequest {}).unwrap();
+            assert_eq!(spaces.spaces.len(), 0);
+        }
+    }
 }
 
 #[test]
