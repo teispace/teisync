@@ -141,7 +141,8 @@ async fn sync_info_counts_what_waits_and_says_why_sync_stopped() {
     }
     client.start();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while client.sync_info().unwrap().last_error.is_none() {
+        // The error is noted a moment before the status turns.
+        while client.sync_info().map(|i| i.last_error.is_none() || i.status != SyncStatus::Offline).unwrap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
