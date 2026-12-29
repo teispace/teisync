@@ -6,7 +6,8 @@
 //!  {"op": "add", "collection": "post", "id": "0193…", "field": "likes", "delta": 1},
 //!  {"op": "set_add", "collection": "post", "id": "0193…", "field": "tags", "value": "work"},
 //!  {"op": "delete", "collection": "post", "id": "0193…"},
-//!  {"op": "restore", "collection": "post", "id": "0193…"}]
+//!  {"op": "restore", "collection": "post", "id": "0193…"},
+//!  {"op": "redirect", "collection": "post", "id": "0193…", "to": "0192…"}]
 //! ```
 //!
 //! Values follow the field's type: UUID text for ids and references, base64 is not used (bytes are arrays of
@@ -187,6 +188,10 @@ fn parse_ops(schema: &Schema, list: &[Json]) -> Result<Vec<Op>, (ErrorKind, Stri
                 }
                 "delete" => Op::Delete { coll: c, rec },
                 "restore" => Op::Restore { coll: c, rec },
+                "redirect" => {
+                    let to: RecordId = str_of(o, "to")?.parse().map_err(|_| bad("bad record id in \"to\""))?;
+                    Op::Redirect { coll: c, rec, to }
+                }
                 other => return Err(bad(format!("unknown op {other}"))),
             })
         })
@@ -245,13 +250,15 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
             {"op": "create", "collection": "post", "id": id, "fields": {"body": "hi"}},
             {"op": "add", "collection": "post", "id": id, "field": "likes", "delta": 2},
             {"op": "set_add", "collection": "post", "id": id, "field": "tags", "value": "work"},
-            {"op": "delete", "collection": "post", "id": id}
+            {"op": "delete", "collection": "post", "id": id},
+            {"op": "redirect", "collection": "post", "id": id, "to": "0193a1b2-0000-7000-8000-000000000000"}
         ]);
         let ops = ops_from_json(&schema, &j).unwrap();
         assert!(matches!(&ops[0], Op::Create { fields, .. } if fields == &vec![(FieldTag(3), Value::from("hi"))]));
         assert!(matches!(ops[1], Op::Add { tag: FieldTag(1), delta: 2, .. }));
         assert!(matches!(&ops[2], Op::SetAdd { elem: Value::Text(t), .. } if t == "work"));
         assert!(matches!(ops[3], Op::Delete { .. }));
+        assert!(matches!(ops[4], Op::Redirect { to, .. } if to.as_bytes()[15] == 0));
 
         let v = Value::List(vec![Value::Null, Value::F64(f64::NAN), Value::Bytes(vec![1, 2]), Value::Uuid([0; 16])]);
         assert_eq!(value_json(&v), serde_json::json!([null, null, [1, 2], "00000000-0000-0000-0000-000000000000"]));
@@ -273,6 +280,7 @@ fields = { likes = { tag = 1, type = "i64", merge = "counter" }, tags = { tag = 
             serde_json::json!([{"op": "set", "collection": "post", "id": id, "field": "body", "value": 3}]),
             serde_json::json!([{"op": "set", "collection": "post", "id": "x", "field": "body", "value": "x"}]),
             serde_json::json!([{"op": "zap", "collection": "post", "id": id}]),
+            serde_json::json!([{"op": "redirect", "collection": "post", "id": id}]),
             serde_json::json!({"op": "delete"}),
         ] {
             assert!(ops_from_json(&schema, &bad).is_err(), "{bad}");

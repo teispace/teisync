@@ -155,7 +155,10 @@ pub fn check_parent(space: SpaceId, parent: Option<&SpaceInfo>, is_parent: bool)
     }
 }
 
-/// A record from columns `at..at + 5`: collection id, record id, seq, deleted, body.
+/// The columns [`record_at`] reads, in its order.
+pub const RECORD_COLUMNS: &str = "coll, rec, seq, deleted, body, redirect_to";
+
+/// A record from columns `at..at + 6`: collection id, record id, seq, deleted, body, redirect target.
 pub fn record_at<B>(r: &impl Columns<B>, at: usize) -> Result<RecordRow, StoreError> {
     Ok(RecordRow {
         key: RecordKey {
@@ -165,6 +168,10 @@ pub fn record_at<B>(r: &impl Columns<B>, at: usize) -> Result<RecordRow, StoreEr
         seq: r.seq(at + 2)?,
         deleted: r.bool(at + 3)?,
         body: r.bytes(at + 4)?,
+        redirect_to: r
+            .opt_bytes(at + 5)?
+            .map(|b| RecordId::from_slice(&b).ok_or_else(|| corrupt("redirect target")))
+            .transpose()?,
     })
 }
 
@@ -540,10 +547,15 @@ mod tests {
         assert!(member_at(&Row(vec![V::B(vec![1; 15]), V::I(2), V::I(1)]), 0).is_err(), "short account id");
         assert!(member_at(&Row(vec![V::B(vec![1; 16]), V::I(1 << 20), V::I(1)]), 0).is_err(), "role past u16");
 
-        let r =
-            record_at(&Row(vec![V::I(4), V::B(vec![9; 16]), V::I(11), V::I(1), V::B(b"body".to_vec())]), 0).unwrap();
+        let row = |to: V| Row(vec![V::I(4), V::B(vec![9; 16]), V::I(11), V::I(1), V::B(b"body".to_vec()), to]);
+        let r = record_at(&row(V::Null), 0).unwrap();
         assert_eq!((r.key.coll, r.seq, r.deleted, r.body.as_slice()), (CollectionId(4), Seq(11), true, &b"body"[..]));
-        assert!(record_at(&Row(vec![V::I(-1), V::B(vec![9; 16]), V::I(1), V::I(0), V::B(vec![])]), 0).is_err());
+        assert_eq!(r.redirect_to, None);
+        assert_eq!(record_at(&row(V::B(vec![1; 16])), 0).unwrap().redirect_to, Some(RecordId::from_bytes([1; 16])));
+        assert!(record_at(&row(V::B(vec![1; 3])), 0).is_err(), "short redirect target");
+        assert!(
+            record_at(&Row(vec![V::I(-1), V::B(vec![9; 16]), V::I(1), V::I(0), V::B(vec![]), V::Null]), 0).is_err()
+        );
 
         assert_eq!(session_owner(&[5; 16], None).unwrap(), (AccountId::from_bytes([5; 16]), None));
         assert!(session_owner(&[5; 16], Some(&[1; 3])).is_err(), "short device id");

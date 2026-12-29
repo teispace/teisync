@@ -195,6 +195,7 @@ impl TryFrom<Op> for OpMsg {
                 elem: Some(elem.into()),
                 observed: observed.iter().map(|c| c.as_bytes().to_vec()).collect(),
             }),
+            Op::Redirect { coll, rec, to } => P::Redirect(op_msg::Redirect { coll: coll.0, rec: r(rec), to: r(to) }),
             // Passed on as it came; bytes that don't read back as an unknown op would change what it is.
             Op::Unknown { bytes } => {
                 let back =
@@ -213,6 +214,7 @@ impl TryFrom<Op> for OpMsg {
 impl TryFrom<OpMsg> for Op {
     type Error = ProtoError;
 
+    #[allow(clippy::too_many_lines)] // one arm per op
     fn try_from(m: OpMsg) -> Result<Self, ProtoError> {
         use op_msg::Op as P;
         let c = CollectionId;
@@ -310,6 +312,11 @@ impl TryFrom<OpMsg> for Op {
                 value: value("Reset.value", o.value)?,
             },
             op @ (P::MapAdd(_) | P::MapSetAdd(_) | P::MapSetRemove(_)) => keyed(op)?,
+            P::Redirect(o) => Self::Redirect {
+                coll: c(o.coll),
+                rec: record_id("Redirect.rec", &o.rec)?,
+                to: record_id("Redirect.to", &o.to)?,
+            },
         })
     }
 }
@@ -614,6 +621,7 @@ impl From<Record> for RecordMsg {
             deleted_stamp: Some(r.deleted.1.into()),
             moved_to: r.moved_to.map(|s| s.as_bytes().to_vec()).unwrap_or_default(),
             fields: r.fields.into_iter().map(|(t, f)| (t.0, f.into())).collect(),
+            redirect_to: r.redirect.map(|id| id.as_bytes().to_vec()).unwrap_or_default(),
         }
     }
 }
@@ -638,6 +646,11 @@ impl TryFrom<RecordMsg> for Record {
                 .into_iter()
                 .map(|(t, f)| Ok((FieldTag(t), f.try_into()?)))
                 .collect::<Result<_, ProtoError>>()?,
+            redirect: if m.redirect_to.is_empty() {
+                None
+            } else {
+                Some(record_id("RecordMsg.redirect_to", &m.redirect_to)?)
+            },
         })
     }
 }

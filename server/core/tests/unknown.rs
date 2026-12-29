@@ -107,9 +107,12 @@ impl World {
         let key = RecordKey { coll: rec.coll, rec: rec.id };
         let body = postcard::to_stdvec(rec).unwrap();
         let w = self.server.store().begin_write(self.tenant, self.space).await.unwrap();
-        w.commit(CommitBatch { records: vec![RecordUpsert { key, deleted: false, body }], ..CommitBatch::default() })
-            .await
-            .unwrap();
+        w.commit(CommitBatch {
+            records: vec![RecordUpsert { key, deleted: false, body, redirect_to: None }],
+            ..CommitBatch::default()
+        })
+        .await
+        .unwrap();
     }
 
     /// Logs `cs` as it is: what a server took and stored.

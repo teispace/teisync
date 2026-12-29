@@ -522,6 +522,22 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    /// Marks record `rec` a duplicate of record `to` in the same collection (two devices created one bike offline
+    /// under different ids, design §4.3): reads of `rec` answer with `to` from then on, lists and searches leave `rec`
+    /// out, and references to it resolve to `to` ([`crate::Store::resolve`]). `to` must be the smaller id, so every
+    /// device and the server pick the same survivor whichever duplicate they see first; when several redirects name
+    /// targets for one record, the smallest wins. `rec`'s fields stay as they were and aren't merged: copy what should
+    /// survive into `to` in the same write. A redirect isn't undone; make a new record instead.
+    pub fn redirect(&mut self, coll: &str, rec: RecordId, to: RecordId) -> Result<(), StoreError> {
+        let (_, cid) = self.table(coll)?;
+        if to >= rec {
+            return Err(StoreError::Invalid(format!(
+                "a redirect points to a smaller id: {to} is not smaller than {rec}"
+            )));
+        }
+        self.push(Op::Redirect { coll: cid, rec, to })
+    }
+
     /// Brings a deleted record back. [`StoreError::Expired`] when it is past its collection's `retention_days` in
     /// Trash (design §6.5): it left Trash for good, and the server would refuse the restore.
     pub fn restore(&mut self, coll: &str, rec: RecordId) -> Result<(), StoreError> {

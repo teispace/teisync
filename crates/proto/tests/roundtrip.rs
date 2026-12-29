@@ -77,6 +77,7 @@ fn every_op() -> Vec<Op> {
             elem: Value::Uuid([4; 16]),
             observed: vec![ChangeId::from_bytes([2; 16])],
         },
+        Op::Redirect { coll, rec, to: RecordId::from_bytes([1; 16]) },
     ]
 }
 
@@ -206,6 +207,7 @@ fn record_state_round_trips() {
         deleted: (true, st(5, 2)),
         moved_to: Some(SpaceId::from_bytes([3; 16])),
         fields,
+        redirect: Some(RecordId::from_bytes([2; 16])),
     };
     let bytes = RecordMsg::from(rec.clone()).encode_to_vec();
     assert_eq!(Record::try_from(RecordMsg::decode(bytes.as_slice()).unwrap()).unwrap(), rec);

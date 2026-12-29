@@ -154,6 +154,13 @@ message OpMsg {
     uint64 generation = 4;
     ValueMsg value = 5;
   }
+  // Points a duplicate record at the one that stands for it, in the same space and collection (design §4.3). `to`
+  // (16 bytes) is smaller than `rec`; a redirect to a larger id is refused.
+  message Redirect {
+    uint32 coll = 1;
+    bytes rec = 2;
+    bytes to = 3;
+  }
   // Adds to one key of a map<counter> field (design §4.2): each key is a counter.
   message MapAdd {
     uint32 coll = 1;
@@ -199,7 +206,8 @@ message OpMsg {
     KvDel kv_del = 15;
     DeleteSeries delete_series = 16;
     Reset reset = 17;
-    // 18 and 19 are taken by other ops (Redirect, Copy).
+    Redirect redirect = 18;
+    // 19 is reserved for Copy.
     MapAdd map_add = 20;
     MapSetAdd map_set_add = 21;
     MapSetRemove map_set_remove = 22;
@@ -427,4 +435,6 @@ message RecordMsg {
   bytes moved_to = 7;
   // Field states by tag, including tags this schema doesn't know.
   map<uint32, FieldStateMsg> fields = 8;
+  // The record that stands for it, when a redirect made it a duplicate (16 bytes, or empty; design §4.3).
+  bytes redirect_to = 9;
 }

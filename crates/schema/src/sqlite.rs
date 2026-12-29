@@ -1,8 +1,9 @@
 //! Device tables for a schema (design §8b).
 //!
 //! Each `table` collection becomes a real SQLite table `c_<name>`: an `id` key, the header columns, `_meta` (the full merge
-//! state, including fields from newer schemas), and one typed column per live field so apps
-//! can index and query them. Lists, sets, maps and `any` are stored as JSON text so SQLite's JSON functions work
+//! state, including fields from newer schemas), `_redirect` (the record that stands for this one when a redirect made
+//! it a duplicate, design §4.3: apps join through `COALESCE(_redirect, id)`), and one typed column per live field so
+//! apps can index and query them. Lists, sets, maps and `any` are stored as JSON text so SQLite's JSON functions work
 //! on them. `append` collections become `c_<name>` with one row per chunk, except those with a parent: their series
 //! chunks live in the store's `_ts_series` table. `kv` collections share the store's `_ts_kv` table. Neither needs
 //! DDL here.
@@ -36,7 +37,7 @@ pub fn column_type(ty: &FieldType) -> &'static str {
 pub fn collection_ddl(c: &Collection) -> Vec<String> {
     let t = table_name(c);
     let header = "id BLOB NOT NULL, _space BLOB NOT NULL, _deleted INTEGER NOT NULL DEFAULT 0, \
-                  _created_hlc INTEGER, _updated_hlc INTEGER, _meta BLOB";
+                  _created_hlc INTEGER, _updated_hlc INTEGER, _meta BLOB, _redirect BLOB";
     // A record that moves keeps its id, so the key is (space, id); `__id` finds a record by id alone.
     let key = "PRIMARY KEY (_space, id)";
     match c.kind {
