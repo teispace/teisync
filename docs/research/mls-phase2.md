@@ -377,12 +377,11 @@ the roughly 4x of a mid-range phone.
   not per device (it doesn't read them); devices keep the newest per device.
 - **Old builds and offline devices**: a member device without the `mls` feature, or one that never posts a key
   package, can't read the space's MLS epochs until it is added; the switch doesn't wait for every device.
-- The committer's own pending commit lives in memory: a restart between posting and the key log's echo leaves the
-  device to join again by an external commit. The epoch's tree then never reaches the server, so when that device
-  was the group's only member device, nobody can join or commit again (the simulation skips such restarts for now).
-- The same happens when the server took the post but its answer was lost: the device doesn't know its events are on
-  their way, so the next try builds another commit, which replaces the pending one. Keeping the pending commit in the
-  key store until the log brings it back (or another at its epoch) would close both.
+- A device keeps each commit it posts in its key store until the key log settles the epoch: the group's next state and
+  the tree pages it changes. A restart, or a post whose answer was lost and that the device tries again, so doesn't
+  lose the commit the log took (its device alone can upload the epoch's tree). Once the server took one it refuses the
+  others for that epoch, so tries whose outcome isn't known pile up only while it doesn't answer: the SDK posts another
+  only when it does, and a device keeps at most eight, the first always. The simulation does both.
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.
 

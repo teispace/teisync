@@ -288,6 +288,10 @@ pub struct Report {
     pub mls_writes: u64,
     /// MLS commits the devices posted (the switch, adds, warm-ups, removals and external joins).
     pub mls_commits: u64,
+    /// Answers to posted key events that got lost: the server took them, and the device posts again.
+    pub lost_key_answers: u64,
+    /// Device restarts while key events the device posted to the MLS space were on their way back.
+    pub mls_restarts: u64,
     /// The MLS space's epoch at the end.
     pub mls_epoch: u64,
     /// Of those, undos of a change in a note's history (#172).
@@ -510,6 +514,8 @@ pub struct Sim {
     /// Draws for partitions, stalls, clock jumps and crashes after a commit: a stream of their own, so the rest of
     /// a seed's schedule stays what it was until the first of them.
     faults: Rng,
+    /// Draws for lost answers to key events: a stream of their own too.
+    answers: Rng,
     /// The devices a partition cut off, and when it heals.
     partition: Option<(u64, Vec<usize>)>,
     history: History,
@@ -633,6 +639,7 @@ impl Sim {
             report: Report::default(),
             healing: false,
             faults: Rng::new(cfg.seed ^ 0xfa17_0206_0000_0002),
+            answers: Rng::new(cfg.seed ^ 0xa115_3e12_0000_0443),
             partition: None,
             history: History::new(schema_for_history, cfg.devices),
             backup: None,
@@ -873,6 +880,10 @@ impl Sim {
     fn post_keys_answered(&mut self, i: usize, space: SpaceId, events: &[Vec<u8>]) -> R<Option<bool>> {
         let Some(server) = &self.server else { return Ok(None) };
         let account = self.accounts[self.devs[i].account].0;
+        let d = &mut self.devs[i];
+        if !d.ring.mls_keep(&mut d.store, space, events).map_err(err("keep commits"))? {
+            return Err(format!("dev{i} posts a commit it no longer has the group of"));
+        }
         let posted: KeyPosted = match self.rt.block_on(server.post_keys(self.tenant, account, space, events.to_vec())) {
             Ok(p) => p,
             // A stale log (another post got there first) or a busy server: the caller tries again later.
@@ -884,10 +895,22 @@ impl Sim {
                         | teisync_foundation::ErrorKind::Retry
                         | teisync_foundation::ErrorKind::Io
                 );
+                let conflict = e.kind() == teisync_foundation::ErrorKind::Conflict;
+                if !later || conflict {
+                    let d = &mut self.devs[i];
+                    d.ring.mls_refused(&mut d.store, space, events, conflict).map_err(err("refused commits"))?;
+                }
                 return Ok(if later { None } else { Some(false) });
             }
         };
         self.log(format!("dev{i} posted {} key events to {space}: {}", posted.seqs.len(), describe(events)));
+        // The answer is lost: the device doesn't know the server took them, and tries again until they come back.
+        if !self.healing && self.answers.chance(0.15) {
+            self.report.lost_key_answers += 1;
+            self.log(format!("dev{i} lost the answer to its key events"));
+            self.relay_keys(&posted)?;
+            return Ok(None);
+        }
         let first = posted.seqs.first().copied().unwrap_or(Seq::ZERO);
         let d = &mut self.devs[i];
         if first.0 > 0 && d.ring.key_cursor(space) == Some(Seq(first.0 - 1)) {
@@ -1445,7 +1468,7 @@ impl Sim {
                     self.report.mls_commits += u64::from(posted == Some(true));
                     if posted == Some(false) {
                         let d = &mut self.devs[i];
-                        d.ring.mls_external_failed(&mut d.store, s).map_err(err("external failed"))?;
+                        d.ring.mls_external_failed(&mut d.store, s, epoch).map_err(err("external failed"))?;
                     }
                 }
             }
@@ -1905,16 +1928,8 @@ impl Sim {
     }
 
     fn restart_device(&mut self, i: usize) -> R<()> {
-        // Not while an MLS commit this device posted is on its way back: its pending commit lives in memory only, and
-        // a device that loses it can't apply its own commit (still open for #186: a restart then leaves the epoch
-        // without a ratchet tree on the server, and a group whose only member device it was can't go on).
-        if let Some(m) = self.mls
-            && self.devs[i].ring.holding(m)
-        {
-            self.log(format!("dev{i} restart skipped: its MLS commit is on its way"));
-            return Ok(());
-        }
         self.report.device_restarts += 1;
+        self.report.mls_restarts += u64::from(self.mls.is_some_and(|m| self.devs[i].ring.holding(m)));
         if let Some(id) = self.devs[i].conn.take() {
             self.drop_conn(id);
         }

@@ -1160,7 +1160,7 @@ impl Keys {
                         && !posted(self.post(space, events).await)?
                     {
                         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                        self.ring.mls_external_failed(&mut store, space)?;
+                        self.ring.mls_external_failed(&mut store, space, epoch)?;
                     }
                     Ok(())
                 }
@@ -1244,9 +1244,46 @@ impl Keys {
     /// them back too; the copy is skipped).
     pub(crate) async fn post(&self, space: SpaceId, events: Vec<Vec<u8>>) -> Result<(), Error> {
         self.ensure_registered().await?;
+        // Whether the server took this device's last MLS commit isn't known: it has to answer before another goes, so
+        // tries don't pile up (and push that one out) while it doesn't. If it took the last one, it refuses this one.
+        #[cfg(feature = "mls")]
+        {
+            let last = {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.mls_unsettled(&mut store, space, &events)?
+            };
+            if let Some(epoch) = last {
+                self.mls_tree(space, epoch).await?;
+            }
+        }
         let body = json!({ "events": events.iter().map(|e| hex(e)).collect::<Vec<_>>() });
         let url = format!("{}/v1/spaces/{space}/keys", self.url);
-        let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        // Stored before they go: the server may take them though the answer is lost, or this process ends first.
+        #[cfg(feature = "mls")]
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.ring.mls_keep(&mut store, space, &events)? {
+                // Built too long ago to post: the caller builds them again, as after a conflict.
+                return Err(Error::Server {
+                    status: 409,
+                    message: "newer commits of this device took these key events' place".into(),
+                    kind: Some(ErrorKind::Conflict),
+                    retry_after_ms: None,
+                });
+            }
+        }
+        let sent = self.http.post(url).bearer_auth(self.token()).json(&body).send().await;
+        #[cfg(feature = "mls")]
+        let unsent = sent.as_ref().is_err_and(|e| e.is_connect() || e.is_builder());
+        let answer = json(sent).await;
+        // Refused, or never sent: the server has no commit of them. (After a timeout or a 5xx it may.)
+        #[cfg(feature = "mls")]
+        if unsent || matches!(&answer, Err(Error::Server { status: 400..=407 | 409..=499, .. })) {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            let conflict = matches!(&answer, Err(Error::Server { status: 409, .. }));
+            self.ring.mls_refused(&mut store, space, &events, conflict)?;
+        }
+        let out = answer?;
         let seqs: Vec<u64> = out
             .get("seqs")
             .and_then(|s| s.as_array())
@@ -1631,6 +1668,73 @@ mod tests {
 
     fn conflict() -> Error {
         Error::Server { status: 409, message: "the membership log moved on".into(), kind: None, retry_after_ms: None }
+    }
+
+    /// Reads one HTTP request and returns its body.
+    #[cfg(feature = "mls")]
+    async fn request_body(s: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let (mut got, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+            let length = head.to_lowercase().lines().find_map(|l| Some(l.strip_prefix("content-length: ")?.to_owned()));
+            if n == 0 || body.len() >= length.map_or(0, |l| l.parse().unwrap()) {
+                return body.to_owned();
+            }
+        }
+    }
+
+    /// An MLS commit's answer was lost: while the server doesn't answer nothing else is posted; once it does, the next
+    /// try goes out (refused, as the server took the first), and the device takes the commit the log has.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_commit_whose_answer_was_lost_is_taken_from_the_log() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (keys, _) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        keys.url = format!("http://{}", listener.local_addr().unwrap());
+        *keys.registered.lock().await = true;
+        keys.ring.set_group_keys_policy(
+            teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0),
+        );
+        let space = SpaceId::new_v7(1);
+        let take = |keys: &Keys, events: &[Vec<u8>]| {
+            let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+            for (i, e) in events.iter().enumerate() {
+                let mut store = keys.store.lock().unwrap();
+                keys.ring.receive(&mut store, space, Seq(at + i as u64 + 1), e).unwrap();
+            }
+        };
+        take(&keys, &keys.ring.create_events(space, 1).unwrap());
+        let server = tokio::spawn(async move {
+            let mut posts = 0;
+            // The post is taken and its connection breaks before the answer; so does the next request. Then the server
+            // has no tree of that epoch, and refuses the next post.
+            for answer in [None, None, Some("404 Not Found"), Some("409 Conflict")] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                posts += u32::from(!request_body(&mut s).await.is_empty());
+                if let Some(status) = answer {
+                    let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}");
+                    s.write_all(head.as_bytes()).await.unwrap();
+                }
+            }
+            posts
+        });
+        let first = keys.ring.switch_events(space).unwrap().unwrap();
+        assert!(matches!(keys.post(space, first.clone()).await, Err(Error::Network(_))));
+        let other = keys.ring.switch_events(space).unwrap().unwrap();
+        assert!(matches!(keys.post(space, other).await, Err(Error::Network(_))));
+        let other = keys.ring.switch_events(space).unwrap().unwrap();
+        assert!(matches!(keys.post(space, other).await, Err(Error::Server { status: 409, .. })));
+        assert_eq!(server.await.unwrap(), 2, "nothing was posted while the server didn't answer");
+        take(&keys, &first);
+        let n = keys.ring.log(space).unwrap().epoch();
+        assert!(keys.ring.current(space).is_some_and(|k| k.epoch == n), "it holds the key of the commit taken");
+        assert_eq!(keys.ring.mls_uploads(), vec![(space, n)]);
     }
 
     #[tokio::test(start_paused = true)]
