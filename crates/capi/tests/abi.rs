@@ -48,7 +48,9 @@ type Event = (TsyncStatus, Vec<u8>);
 /// The callback every test uses: copies the bytes and sends them to the test thread.
 unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *const u8, len: usize) {
     let bytes = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(data, len) }.to_vec() };
-    let tx = unsafe { &*ctx.cast::<Sender<Event>>() };
+    // Its own handle on the channel: the test may free `ctx`, and the channel with it, once it has the last event,
+    // while `send` is still at work here.
+    let tx = unsafe { &*ctx.cast::<Sender<Event>>() }.clone();
     let _ = tx.send((status, bytes));
 }
 
