@@ -982,6 +982,7 @@ impl StoreKeyring {
     /// device, and the epoch's key: `None` when this device can't (it isn't in the group, or its group is behind).
     pub(crate) fn mls_epoch_events(&self, space: SpaceId, log: &Log) -> Result<Option<EpochCommit>, KeysError> {
         let epoch = log.epoch();
+        let holding = self.holding(space);
         let certified = self.commit_fn(space, log);
         let prev_key = self.held_keys(space, epoch).into_iter().next_back();
         // The previous epoch's key first: without it, its commit (or its wraps) hasn't come here yet, though its
@@ -992,6 +993,12 @@ impl StoreKeyring {
         let mut inner = self.mls.lock();
         let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
         let Some(anchor) = self.mls_anchor(space, epoch, &sp.meta.committed) else { return Ok(None) };
+        // The group keeps one pending commit: built while this device's last one is on its way back, a new one would
+        // replace the commit the log kept. This device then can't apply it, nobody else has the tree to join with, and
+        // the space is left without a key. (Other events of this device on their way, a policy say, don't matter.)
+        if holding && sp.pending.is_some() {
+            return Ok(None);
+        }
         let SpaceMls { group, packages, meta, pending, dropped, .. } = sp;
         let Some(group) = group.as_mut().filter(|_| meta.current()) else { return Ok(None) };
         // Out: accounts that left, devices no longer certified or revoked in the log, and this account's own revoked
@@ -1573,6 +1580,79 @@ mod tests {
                 d.ring.mls.lock().spaces.get(&space).is_some_and(|sp| sp.packages.values().any(|p| *p == kp.message));
             assert!(!held, "no member keeps the revoked phone's new key package");
         }
+    }
+
+    /// Alice's laptop and phone and Bob's device in an MLS space, before Alice revokes the phone.
+    fn revoking() -> (World, Dev, Dev) {
+        let (alice, bob) = (Arc::new(AccountKeys::generate().unwrap()), Arc::new(AccountKeys::generate().unwrap()));
+        let (mut a1, mut a2, mut b1) = (dev(&alice), dev(&alice), dev(&bob));
+        let space = SpaceId::new_v7(9);
+        let mut w = World { space, trees: BTreeMap::new(), log: a1.ring.create_events(space, 1).unwrap() };
+        w.catch_up(&mut a1);
+        let add = a1.ring.add_events(space, &b1.ring.card().unwrap(), 2).unwrap();
+        w.post(&mut [&mut a1], add);
+        for d in [&mut a2, &mut b1] {
+            w.log.push(d.ring.device_event(1).unwrap());
+        }
+        for d in [&mut a1, &mut a2, &mut b1] {
+            w.catch_up(d);
+        }
+        post_packages(&mut w, &mut [&mut a2, &mut b1]);
+        w.catch_up(&mut a1);
+        let switch = a1.ring.switch_events(space).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut a2, &mut b1], switch);
+        w.fetch(&mut [&mut a2, &mut b1]);
+        let n = a1.ring.log(space).unwrap().epoch();
+        assert!(key(&b1, space, n).is_some());
+        a1.ring.note_revoked(&mut a1.store, &[a2.store.device_id()]).unwrap();
+        a1.ring.rotate_box(&mut a1.store, &[]).unwrap();
+        (w, a1, b1)
+    }
+
+    /// #443, simulation seeds 488 and 993: the rekey's `RevokeDevices` came back before its commit, the background
+    /// task saw an epoch due and built another commit, and the group lost the one the log had.
+    #[test]
+    fn a_rekey_on_its_way_back_keeps_its_commit() {
+        let (mut w, mut a1, mut b1) = revoking();
+        let space = w.space;
+        let bob = b1.ring.card().unwrap().identity();
+        // Posted while the connection is down: the events come back one by one.
+        let rekey = a1.ring.rekey_events(space).unwrap().unwrap();
+        let at = a1.ring.key_cursor(space).unwrap().0;
+        w.log.extend(rekey);
+        a1.ring.hold(&mut a1.store, space, Seq(w.log.len() as u64)).unwrap();
+        let mut due = false;
+        for (i, e) in w.log.clone().iter().enumerate().skip(at as usize) {
+            due |= a1.ring.pending_rotations().contains(&space);
+            assert!(a1.ring.rotate_events(space).unwrap().is_none(), "the rekey on its way starts the epoch");
+            // Neither does a change the app makes meanwhile (the server refuses it: the log moved on) replace it.
+            let _ = a1.ring.remove_events(space, bob);
+            a1.ring.receive(&mut a1.store, space, Seq(i as u64 + 1), e).unwrap();
+        }
+        assert!(due, "an epoch was due while the rekey came back");
+        let n = a1.ring.log(space).unwrap().epoch();
+        assert!(key(&a1, space, n).is_some(), "the device applied its own commit");
+        assert!(!a1.ring.holding(space) && a1.ring.current(space).is_some_and(|k| k.epoch == n));
+        w.catch_up(&mut a1);
+        assert!(w.trees.contains_key(&n), "joiners get the epoch's tree");
+        w.catch_up(&mut b1);
+        assert_eq!(key(&b1, space, n), key(&a1, space, n));
+    }
+
+    /// Waiting for another kind of event of its own (a certificate, a policy), a device still commits: a removal goes
+    /// out with an MLS commit, not with a key wrapped to every member.
+    #[test]
+    fn a_removal_commits_while_another_kind_of_event_is_on_its_way() {
+        let (w, mut a1, b1) = revoking();
+        let space = w.space;
+        let bob = b1.ring.card().unwrap().identity();
+        let seq = a1.ring.key_cursor(space).unwrap().0;
+        a1.ring.hold(&mut a1.store, space, Seq(seq + 1)).unwrap();
+        let removal = a1.ring.remove_events(space, bob).unwrap();
+        assert!(removal.iter().any(|e| matches!(
+            KeyPayload::from_bytes(e),
+            Ok(KeyPayload::Mls(ev)) if matches!(ev.kind(), MlsKind::Commit { .. })
+        )));
     }
 
     #[test]

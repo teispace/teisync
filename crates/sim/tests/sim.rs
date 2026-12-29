@@ -164,6 +164,18 @@ fn cut_field_seeds_of_443() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Seeds where a space switched to MLS ended with no device holding its newest epoch's key (#443): while the rekey
+/// after a revocation came back to the device that posted it, that device built another commit, which replaced the one
+/// the log had.
+#[test]
+fn lost_commit_seeds_of_443() {
+    let failures: Vec<String> = std::thread::scope(|s| {
+        let runs = [488, 993].map(|seed| s.spawn(move || teisync_sim::run_seed(seed)));
+        runs.into_iter().filter_map(|r| r.join().unwrap().err()).map(|f| f.to_string()).collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A seed replays: the same schedule gives the same counts (writes, frames, cuts, restarts, settle time).
 #[test]
 fn a_seed_replays() {
