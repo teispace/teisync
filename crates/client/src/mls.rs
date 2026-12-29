@@ -981,13 +981,8 @@ impl StoreKeyring {
     /// The MLS events that start space epoch `epoch` (whose `Rotate` is in `log` already) with a commit from this
     /// device, and the epoch's key: `None` when this device can't (it isn't in the group, or its group is behind).
     pub(crate) fn mls_epoch_events(&self, space: SpaceId, log: &Log) -> Result<Option<EpochCommit>, KeysError> {
-        // The group keeps one pending commit: built while this device's last one is on its way back, a new one would
-        // replace the commit the log kept. This device then can't apply it, nobody else has the tree to join with, and
-        // the space is left without a key.
-        if self.holding(space) {
-            return Ok(None);
-        }
         let epoch = log.epoch();
+        let holding = self.holding(space);
         let certified = self.commit_fn(space, log);
         let prev_key = self.held_keys(space, epoch).into_iter().next_back();
         // The previous epoch's key first: without it, its commit (or its wraps) hasn't come here yet, though its
@@ -998,6 +993,12 @@ impl StoreKeyring {
         let mut inner = self.mls.lock();
         let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
         let Some(anchor) = self.mls_anchor(space, epoch, &sp.meta.committed) else { return Ok(None) };
+        // The group keeps one pending commit: built while this device's last one is on its way back, a new one would
+        // replace the commit the log kept. This device then can't apply it, nobody else has the tree to join with, and
+        // the space is left without a key. (Other events of this device on their way, a policy say, don't matter.)
+        if holding && sp.pending.is_some() {
+            return Ok(None);
+        }
         let SpaceMls { group, packages, meta, pending, dropped, .. } = sp;
         let Some(group) = group.as_mut().filter(|_| meta.current()) else { return Ok(None) };
         // Out: accounts that left, devices no longer certified or revoked in the log, and this account's own revoked
@@ -1636,6 +1637,22 @@ mod tests {
         assert!(w.trees.contains_key(&n), "joiners get the epoch's tree");
         w.catch_up(&mut b1);
         assert_eq!(key(&b1, space, n), key(&a1, space, n));
+    }
+
+    /// Waiting for another kind of event of its own (a certificate, a policy), a device still commits: a removal goes
+    /// out with an MLS commit, not with a key wrapped to every member.
+    #[test]
+    fn a_removal_commits_while_another_kind_of_event_is_on_its_way() {
+        let (w, mut a1, b1) = revoking();
+        let space = w.space;
+        let bob = b1.ring.card().unwrap().identity();
+        let seq = a1.ring.key_cursor(space).unwrap().0;
+        a1.ring.hold(&mut a1.store, space, Seq(seq + 1)).unwrap();
+        let removal = a1.ring.remove_events(space, bob).unwrap();
+        assert!(removal.iter().any(|e| matches!(
+            KeyPayload::from_bytes(e),
+            Ok(KeyPayload::Mls(ev)) if matches!(ev.kind(), MlsKind::Commit { .. })
+        )));
     }
 
     #[test]
