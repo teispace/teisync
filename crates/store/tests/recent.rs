@@ -1046,9 +1046,11 @@ fn own_changes_going_again_that_the_log_brings_before_their_ack_show_once() {
         let again = again_from(head + 1, &log[101..]);
         let own: Vec<ChangeId> = again.iter().map(|(_, c)| c.change_id).collect();
         s.pushed(&own).unwrap();
-        for entry in &again {
+        for (entry, there) in again.iter().zip(all - 19..) {
             s.apply_remote(space, std::slice::from_ref(entry)).unwrap();
-            assert!((shown..=all).contains(&liked(&s, space, id)), "{} at {:?}", liked(&s, space, id), entry.0);
+            // Those the log hasn't brought yet may be missing, now that it may hold them, but only where it took others.
+            let shown = liked(&s, space, id);
+            assert!(shown == all || (more > 0 && (there..all).contains(&shown)), "{shown} of {all} at {:?}", entry.0);
         }
         assert_eq!(liked(&s, space, id), all, "the log brought them");
         for (seq, c) in &again {
