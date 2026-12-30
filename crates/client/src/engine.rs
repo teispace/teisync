@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
-use teisync_store::{FeedList, Franked, Quarantined, SnapshotTook, Store, StoreError};
+use teisync_store::{Contents, FeedList, Franked, Opened, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
-use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open, seal};
+use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open_private, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -751,11 +751,15 @@ impl SyncEngine {
             (Vec::new(), Vec::new())
         } else {
             let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
-            let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
-            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
-            let (opened, held, franked) = self.open_run(space, &writers, kv.into_iter());
-            store.put_franking(space, &franked)?;
-            (opened, held)
+            let run = {
+                let there = |c, r, by: &Contents<'_>, made| store.was_there(space, c, r, by, made).unwrap_or(true);
+                let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
+                self.open_run(space, &writers, kv.into_iter())
+            };
+            store.put_franking(space, &run.franks)?;
+            // A page of a readable or server space holds plain changes, one of a private space sealed ones.
+            let opened = run.opened.into_iter().map(|(seq, o)| (seq, o.change));
+            (run.plain.into_iter().chain(opened).collect(), run.held)
         };
         let (a, n) = (after.encode(), next.encode());
         match store.apply_snapshot_page(space, upto, after.is_start(), &a, &n, records, &opened, &held, more)? {
@@ -991,13 +995,7 @@ impl SyncEngine {
                     // A gap: ask for what's missing; this run will come again.
                     self.pull(space, have, out);
                 } else {
-                    let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
-                    let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
-                    let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
-                    let (opened, held, franked) =
-                        self.open_run(space, &writers, changes.into_iter().filter(|(s, _)| *s > have));
-                    store.apply_remote_quarantining(space, &opened, &held)?;
-                    store.put_franking(space, &franked)?;
+                    self.apply_run(store, space, changes.into_iter().filter(|(s, _)| *s > have).collect())?;
                     self.pulling.remove(&space);
                 }
             }
@@ -1032,28 +1030,49 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Opens a run of a space's changes; what doesn't open goes to quarantine and the run goes on. Also returns
-    /// the franking the server stamped on the messages that opened.
-    fn open_run(
-        &self,
-        space: SpaceId,
-        writers: &dyn Writers,
-        changes: impl Iterator<Item = (Seq, Envelope)>,
-    ) -> (Vec<(Seq, ChangeSet)>, Vec<Quarantined>, Vec<Franked>) {
+    /// Opens a run of a space's changes and applies what opened; what doesn't goes to quarantine.
+    fn apply_run(&self, store: &mut Store, space: SpaceId, changes: Vec<(Seq, Envelope)>) -> Result<(), StoreError> {
+        let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
+        let run = {
+            let there = |c, r, by: &Contents<'_>, made| store.was_there(space, c, r, by, made).unwrap_or(true);
+            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
+            self.open_run(space, &writers, changes.into_iter())
+        };
+        self.take_run(store, space, &run)
+    }
+
+    /// Applies an opened run, and puts what didn't open in quarantine.
+    fn take_run(&self, store: &mut Store, space: SpaceId, run: &Run) -> Result<(), StoreError> {
+        if self.keyring.is_private(space) {
+            store.apply_remote_months(space, &run.opened, &run.held)?;
+        } else {
+            store.apply_remote_quarantining(space, &run.plain, &run.held)?;
+        }
+        store.put_franking(space, &run.franks)
+    }
+
+    /// Opens a run of a space's changes; what doesn't open goes to quarantine and the run goes on.
+    fn open_run(&self, space: SpaceId, writers: &dyn Writers, changes: impl Iterator<Item = (Seq, Envelope)>) -> Run {
         let keys = self.keyring.as_ref();
         let private = keys.is_private(space);
-        let (mut opened, mut held, mut franks) = (Vec::new(), Vec::new(), Vec::new());
+        let mut run = Run::default();
         for (seq, env) in changes {
             let res = match env {
-                Envelope::Plain(cs) if !private => Ok((cs, None)),
-                env => open(space, &env, keys, writers).map(|cs| (cs, franked(&env))).map_err(|e| (e, env)),
+                Envelope::Plain(cs) if !private => {
+                    run.plain.push((seq, cs));
+                    continue;
+                }
+                env => match open_private(space, &env, keys, writers) {
+                    Ok(opened) => Ok((opened, franked(&env))),
+                    Err(e) => Err((e, env)),
+                },
             };
             match res {
-                Ok((cs, f)) => {
-                    franks.extend(f);
-                    opened.push((seq, cs));
+                Ok((opened, frank)) => {
+                    run.franks.extend(frank);
+                    run.opened.push((seq, opened));
                 }
-                Err((e, env)) => held.push(Quarantined {
+                Err((e, env)) => run.held.push(Quarantined {
                     space,
                     seq,
                     change_id: env.change_id(),
@@ -1062,33 +1081,32 @@ impl SyncEngine {
                 }),
             }
         }
-        (opened, held, franks)
+        run
     }
 
-    /// Applies the quarantined changes that open now.
+    /// Applies the quarantined changes that open now: each space's are a run, judged together in log order. The rest
+    /// stay as they are.
     fn reopen_quarantined(&self, store: &mut Store) -> Result<(), StoreError> {
-        type Opened = (Vec<(Seq, ChangeSet)>, Vec<Franked>);
-        let mut by_space: BTreeMap<SpaceId, Opened> = BTreeMap::new();
         let schema = store.shared_schema();
-        let mut kinds: BTreeMap<SpaceId, Option<String>> = BTreeMap::new();
+        let mut runs: Vec<(SpaceId, Vec<(Seq, Envelope)>)> = Vec::new();
         for q in store.quarantined()? {
-            let kind = match kinds.entry(q.space) {
-                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::btree_map::Entry::Vacant(v) => v.insert(store.space_kind(q.space)?),
-            };
-            let synced = |c, r| store.holds_synced(q.space, c, r).unwrap_or(true);
-            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
-            if let Ok(env) = Envelope::from_bytes(&q.body)
-                && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &writers)
-            {
-                let (changes, franks) = by_space.entry(q.space).or_default();
-                changes.push((q.seq, cs));
-                franks.extend(franked(&env));
+            let Ok(env) = Envelope::from_bytes(&q.body) else { continue };
+            match runs.last_mut() {
+                Some((space, run)) if *space == q.space => run.push((q.seq, env)),
+                _ => runs.push((q.space, vec![(q.seq, env)])),
             }
         }
-        for (space, (changes, franks)) in by_space {
-            store.apply_remote(space, &changes)?;
-            store.put_franking(space, &franks)?;
+        for (space, changes) in runs {
+            let kind = store.space_kind(space)?;
+            let mut run = {
+                let there = |c, r, by: &Contents<'_>, made| store.was_there(space, c, r, by, made).unwrap_or(true);
+                let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
+                self.open_run(space, &writers, changes.into_iter())
+            };
+            run.held.clear();
+            if !run.opened.is_empty() {
+                self.take_run(store, space, &run)?;
+            }
         }
         Ok(())
     }
@@ -1305,6 +1323,19 @@ impl SyncEngine {
             out.push(Action::Status(s));
         }
     }
+}
+
+/// A run of a space's changes, opened in log order.
+#[derive(Default)]
+struct Run {
+    /// The changes of a readable or server space.
+    plain: Vec<(Seq, ChangeSet)>,
+    /// Those of a private space that opened.
+    opened: Vec<(Seq, Opened)>,
+    /// What didn't open.
+    held: Vec<Quarantined>,
+    /// The franking the server stamped on the messages that opened.
+    franks: Vec<Franked>,
 }
 
 /// The grants of a `Welcome` taken: the spaces dropped, the whole list when the account feed sent only part of it,

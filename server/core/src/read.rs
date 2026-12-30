@@ -16,7 +16,7 @@ use teisync_foundation::SeriesKey;
 use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
 use teisync_merge::{ChangeSet, MAX_REDIRECT_HOPS, Record};
 use teisync_schema::{Collection, Privacy, Schema};
-use teisync_storage::{Member, MemberState, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore};
+use teisync_storage::{Member, MemberState, MonthsBehind, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore};
 
 use crate::json::value_json;
 use crate::{CoreError, Server};
@@ -32,6 +32,40 @@ const SCAN_PAGES: usize = 10;
 
 /// The most records one fetch by id names ([`Server::fetch_records`]).
 pub const MAX_FETCH: usize = 100;
+
+/// The most month buckets one fetch of a private space's changes names ([`Server::fetch_months`]).
+pub const MAX_FETCH_MONTHS: usize = 100;
+
+/// The most changes one page of [`Server::fetch_months`] holds, and its size when the caller doesn't say.
+pub const MAX_MONTH_PAGE: u32 = 500;
+
+/// The most bytes of changes one page of [`Server::fetch_months`], or one step of [`Server::backfill_months`], holds
+/// (one change at the least).
+const MONTH_PAGE_BYTES: u32 = 4 << 20;
+
+/// What a fetch of a private space's changes by month found ([`Server::fetch_months`]).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct FetchedMonths {
+    /// The space's head before the changes were read: every change indexed under the months up to it is in this
+    /// page or a later one.
+    pub as_of: Seq,
+    /// The sealed changes, in log order, with their seqs.
+    pub changes: Vec<(Seq, teisync_client::Envelope)>,
+    /// Whether more follow the last one.
+    pub more: bool,
+}
+
+/// What one step of the months back-fill did ([`Server::backfill_months`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonthsStep {
+    /// The changes read from the log.
+    pub read: u64,
+    /// The index rows added.
+    pub added: u64,
+    /// Where the space's next step starts; `None` when the log is read to its head, or another node moved the mark
+    /// meanwhile (this step then wrote nothing, and that node goes on).
+    pub next: Option<MonthsBehind>,
+}
 
 /// What a fetch by id found ([`Server::fetch_records`]).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -323,6 +357,72 @@ impl<S: SyncStore> Server<S> {
             }
         }
         Ok(out)
+    }
+
+    /// One page of a private space's sealed changes indexed under any of the blinded `months` (design §6.3, §7.2,
+    /// load by recency): a member's device takes back an old record by replaying the changes of the month it was
+    /// made in. After seq
+    /// `after`, at most `limit` (0: [`MAX_MONTH_PAGE`]) and a few MiB. Only an account that may read the space
+    /// ([`Access::can_read`](crate::Access::can_read)); refused for a space that isn't private (its records are
+    /// fetched by id, [`Server::fetch_records`]) and for more than [`MAX_FETCH_MONTHS`] months.
+    pub async fn fetch_months(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        account: AccountId,
+        months: &[[u8; 16]],
+        after: Seq,
+        limit: u32,
+    ) -> Result<FetchedMonths, CoreError> {
+        if months.len() > MAX_FETCH_MONTHS {
+            return Err(refused(ErrorKind::TooLarge, "a fetch names at most 100 month buckets"));
+        }
+        let info =
+            self.store.space(tenant, space).await?.ok_or_else(|| refused(ErrorKind::NotFound, "no such space"))?;
+        let member = self.store.membership(tenant, space, account).await?;
+        if !self.access.can_read(&info, member.as_ref()) {
+            return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
+        }
+        if info.mode != SpaceMode::Private {
+            return Err(refused(ErrorKind::Invalid, "only a private space's changes are fetched by month"));
+        }
+        let rows = if limit == 0 { MAX_MONTH_PAGE } else { limit.min(MAX_MONTH_PAGE) };
+        let limit = teisync_storage::Limit { rows, bytes: MONTH_PAGE_BYTES };
+        let page = self.store.month_changes(tenant, space, months, after, limit).await?;
+        let mut changes = Vec::with_capacity(page.changes.len());
+        for c in page.changes {
+            changes.push((c.seq, crate::decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?));
+        }
+        Ok(FetchedMonths { as_of: page.head, changes, more: page.has_more })
+    }
+
+    /// One step of the months back-fill of a private space (design §6.3, load by recency): reads at most `rows` changes
+    /// (and at most 4 MiB, one change at the least) after its mark ([`MonthsBehind::indexed`]), indexes the ones that carry a months index and have no index rows (a
+    /// node without this build took them), and moves the mark past what it read, in one transaction with the rows. A
+    /// step that is lost leaves the mark where it was, and the next one reads the same changes again.
+    pub async fn backfill_months(
+        &self,
+        tenant: TenantId,
+        behind: &MonthsBehind,
+        rows: u32,
+    ) -> Result<MonthsStep, CoreError> {
+        let space = &behind.space;
+        let after = behind.indexed.max(Seq(space.floor.0.saturating_sub(1)));
+        let limit = teisync_storage::Limit { rows, bytes: MONTH_PAGE_BYTES };
+        let page = self.store.changes_after(tenant, space.id, after, limit).await?;
+        let read = page.changes.len() as u64;
+        // An empty page read to the head: what was left after the mark has gone from the log (a deleted series).
+        let through = page.changes.last().map_or(page.head, |c| c.seq);
+        let rows: Vec<(Seq, [u8; 16])> = page
+            .changes
+            .iter()
+            .filter_map(|c| Some((c.seq, crate::decode_body(space.mode, &c.body)?.months_index().ok()??)))
+            .flat_map(|(seq, months)| months.into_iter().map(move |m| (seq, m)))
+            .collect();
+        let added = self.store.index_months(tenant, behind, through, &rows).await?;
+        let next =
+            (added.is_some() && through < page.head).then(|| MonthsBehind { space: space.clone(), indexed: through });
+        Ok(MonthsStep { read, added: added.unwrap_or(0), next })
     }
 
     /// The checks every read of `space`'s records passes (see [`Server::read_records`]): its info, and for an account

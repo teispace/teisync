@@ -266,6 +266,7 @@ mod tests {
             body: vec![1, 2, 3],
             series: None,
             kv: None,
+            months: Vec::new(),
         })
     }
 
@@ -284,6 +285,7 @@ mod tests {
                 body: vec![0; n as usize],
                 series: None,
                 kv: Some(KvLatest { key: key(k), lapses_ms: Some(ms + 100) }),
+                months: Vec::new(),
             })
         };
         let stored = KvLatestRow { change: Seq(3), stamp: Stamp::new(Hlc::new(20, 0), a), bytes: 9, lapses_ms: None };

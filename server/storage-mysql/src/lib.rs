@@ -31,9 +31,9 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MutationSwitch, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
+    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
     SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
@@ -85,6 +85,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0043_link_pq_keys.sql"),
     include_str!("migrations/0046_mls_trees.sql"),
     include_str!("migrations/0047_record_redirects.sql"),
+    include_str!("migrations/0048_change_months.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -1160,6 +1161,122 @@ impl SyncStore for MyStore {
         }
         let last = changes.last().map_or(after, |c| c.seq);
         Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
+    }
+
+    async fn months_behind(
+        &self,
+        t: TenantId,
+        after: Option<SpaceId>,
+        limit: u32,
+    ) -> Result<Vec<MonthsBehind>, StoreError> {
+        let mut c = self.conn().await?;
+        let after = after.as_ref().map_or(&[][..], |a| &a.as_bytes()[..]);
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes, account_id, months_seq
+                 FROM spaces WHERE tenant_id = ? AND space_id > ? AND mode = ? AND seq > months_seq
+                 ORDER BY space_id LIMIT ?",
+                (b(t.as_bytes()), b(after), SpaceMode::Private.code(), int(limit)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(row::behind_at).collect()
+    }
+
+    async fn index_months(
+        &self,
+        t: TenantId,
+        behind: &MonthsBehind,
+        through: Seq,
+        rows: &[(Seq, [u8; 16])],
+    ) -> Result<Option<u64>, StoreError> {
+        let s = behind.space.id;
+        retried("index_months", || async move {
+            let mut tx = self.write_tx().await?;
+            // The space's row first, as every other write takes it: a series delete holds it while it deletes from
+            // `change_months`, so the rows first would deadlock with it.
+            tx.exec_drop(
+                "UPDATE spaces SET months_seq = ? WHERE tenant_id = ? AND space_id = ? AND months_seq = ?
+                   AND created = ? AND seq >= ?",
+                (
+                    u(through.0),
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    u(behind.indexed.0),
+                    int(behind.space.created_ms),
+                    u(through.0),
+                ),
+            )
+            .await
+            .my()?;
+            if tx.affected_rows() == 0 {
+                tx.rollback().await.my()?;
+                return Ok(None);
+            }
+            let mut added = 0;
+            for chunk in rows.chunks(CHUNK) {
+                let mut p = Vec::with_capacity(chunk.len() * 4);
+                for (seq, month) in chunk {
+                    p.extend([b(t.as_bytes()), b(s.as_bytes()), b(month), u(seq.0)]);
+                }
+                let sql = format!(
+                    "INSERT IGNORE INTO change_months (tenant_id, space_id, month, change_seq) VALUES {}",
+                    marks(chunk.len(), 4)
+                );
+                tx.exec_drop(sql, p).await.my()?;
+                added += tx.affected_rows();
+            }
+            tx.commit().await.my()?;
+            Ok(Some(added))
+        })
+        .await
+    }
+
+    async fn month_changes(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        months: &[[u8; 16]],
+        after: Seq,
+        limit: Limit,
+    ) -> Result<ChangePage, StoreError> {
+        let mut tx = self.read_tx().await?;
+        let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
+        if months.is_empty() {
+            tx.commit().await.my()?;
+            return Ok(ChangePage { changes: Vec::new(), head: info.seq, has_more: false });
+        }
+        let sql = format!(
+            "SELECT c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body FROM changes c
+             WHERE c.tenant_id = ? AND c.space_id = ? AND c.seq IN (SELECT m.change_seq FROM change_months m
+             WHERE m.tenant_id = ? AND m.space_id = ? AND m.change_seq > ? AND m.month IN ({}))
+             ORDER BY c.seq LIMIT ?",
+            vec!["?"; months.len()].join(",")
+        );
+        let mut p = vec![b(t.as_bytes()), b(s.as_bytes()), b(t.as_bytes()), b(s.as_bytes()), u(after.0)];
+        p.extend(months.iter().map(|m| b(m)));
+        p.push(u(u64::from(limit.rows.max(1)) + 1));
+        let rows: Vec<Row> = tx.exec(sql, p).await.my()?;
+        tx.commit().await.my()?;
+        let (mut changes, mut bytes, mut has_more) = (Vec::with_capacity(rows.len()), 0usize, false);
+        for r in &rows {
+            let body: Vec<u8> = get(r, 5)?;
+            bytes += body.len();
+            if changes.len() >= limit.rows.max(1) as usize || (!changes.is_empty() && bytes > limit.bytes as usize) {
+                has_more = true;
+                break;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            changes.push(StoredChange {
+                seq: Columns::seq(r, 0)?,
+                change_id: Columns::id(r, 1, ChangeId::from_slice, "change id")?,
+                device_id: Columns::id(r, 2, DeviceId::from_slice, "device id")?,
+                device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
+                hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
+                body,
+            });
+        }
+        Ok(ChangePage { changes, head: info.seq, has_more })
     }
 
     async fn space_head(&self, t: TenantId, s: SpaceId) -> Result<SpaceHead, StoreError> {
@@ -4913,6 +5030,9 @@ impl SyncStore for MyStore {
             tx.exec_drop("DELETE FROM series WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
                 .await
                 .my()?;
+            tx.exec_drop("DELETE FROM change_months WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
+                .await
+                .my()?;
             tx.exec_drop("DELETE FROM kv_stale WHERE tenant_id = ? AND space_id = ? AND change_seq < ?", key.clone())
                 .await
                 .my()?;
@@ -5189,6 +5309,7 @@ impl MyWrite {
         let mut at = head;
         let mut changes: Vec<[Value; 8]> = Vec::new();
         let mut indexed: Vec<[Value; 7]> = Vec::new();
+        let mut month_rows: Vec<[Value; 4]> = Vec::new();
         let mut dedupe: Vec<[Value; 7]> = Vec::with_capacity(batch.entries.len());
         for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
             let rejected = match (e, seq) {
@@ -5215,6 +5336,7 @@ impl MyWrite {
                             u(ch.body.len() as u64),
                         ]);
                     }
+                    month_rows.extend(ch.months.iter().map(|m| [tb.clone(), sb.clone(), b(m), u(seq.0)]));
                     Value::NULL
                 }
                 (BatchEntry::Reject(r), _) => Value::from(r.code.as_str()),
@@ -5244,6 +5366,13 @@ impl MyWrite {
             "INSERT INTO series (tenant_id, space_id, coll, parent, seq, change_seq, bytes) VALUES",
             "",
             indexed,
+        )
+        .await?;
+        insert_rows(
+            tx,
+            "INSERT IGNORE INTO change_months (tenant_id, space_id, month, change_seq) VALUES",
+            "",
+            month_rows,
         )
         .await?;
         insert_rows(
@@ -5452,6 +5581,16 @@ async fn delete_series(
             format!(
                 "DELETE c FROM changes c JOIN series x
                    ON x.tenant_id = c.tenant_id AND x.space_id = c.space_id AND x.change_seq = c.seq
+                 WHERE x.tenant_id = ? AND x.space_id = ? AND (x.coll, x.parent) IN ({keys})"
+            ),
+            p.clone(),
+        )
+        .await
+        .my()?;
+        tx.exec_drop(
+            format!(
+                "DELETE m FROM change_months m JOIN series x
+                   ON x.tenant_id = m.tenant_id AND x.space_id = m.space_id AND x.change_seq = m.change_seq
                  WHERE x.tenant_id = ? AND x.space_id = ? AND (x.coll, x.parent) IN ({keys})"
             ),
             p.clone(),

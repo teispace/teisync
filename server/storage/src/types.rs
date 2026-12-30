@@ -241,6 +241,15 @@ pub struct SpaceInfo {
     pub account: Option<AccountId>,
 }
 
+/// A private space whose log holds changes the months back-fill hasn't read yet (design §6.3, load by recency).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MonthsBehind {
+    /// The space.
+    pub space: SpaceInfo,
+    /// The back-fill's mark: every change up to it is indexed by month, or carries no months index.
+    pub indexed: Seq,
+}
+
 /// The limits the app's backend set on one space (design §8.3): what its plan allows. An empty value means none
 /// are set and only the server's own `[limits]` apply.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -435,6 +444,10 @@ pub struct NewChange {
     /// When the change writes one key of a kv collection that keeps only its latest entries (design §5): the key and
     /// when its entry lapses. The store keeps the change with the highest stamp per key and drops the others.
     pub kv: Option<KvLatest>,
+    /// The blinded months its records were made in, from a sealed change's months index (design §6.3, §7.2), 16
+    /// bytes each: the store indexes the change under each, so a member's device can take back an old record's
+    /// changes ([`SyncStore::month_changes`](crate::SyncStore::month_changes)). Empty for any other change.
+    pub months: Vec<[u8; 16]>,
 }
 
 /// A key of a kv collection that keeps only its latest entries, as stores index it (design §5): the collection and a

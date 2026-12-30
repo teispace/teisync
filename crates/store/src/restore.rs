@@ -77,6 +77,10 @@ impl Store {
             // The seqs of changes skipped for records evicted by age (load by recency) are of the old log, which
             // may run past the restored one: a fetch is judged against what the device skips from the new log on.
             tx.exec("UPDATE _ts_evicted SET seq = 0", [])?;
+            // Private spaces: the restored log may lack changes the server owed for its old records: it owes each
+            // again once the log read again brings it. What was kept for them stays: this device applied it, as it
+            // keeps what it applied to the records it holds.
+            crate::recent::doubt_owed(&tx)?;
             for t in ["_ts_boot", "_ts_boot_seen"] {
                 tx.exec(&format!("DELETE FROM {t}"), [])?;
             }

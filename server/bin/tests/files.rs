@@ -311,6 +311,12 @@ async fn a_list_shows_thumbnails_without_downloading_the_originals() {
     let dest = dir.join("thumb.webp");
     assert!(b.fetch_variant_to_path(&listed_photo, "thumb", &dest).await.unwrap());
     assert!(!b.fetch_variant_to_path(&listed_photo, "preview", &dir.join("none")).await.unwrap());
+    // Offloading the photo frees its cached thumbnail too (#175), which comes down again when shown.
+    let thumb_bytes = std::fs::metadata(cache.join(refs(&photo_thumb).blob_id.to_hex())).unwrap().len();
+    assert_eq!(b.offload(&listed_photo).unwrap(), thumb_bytes, "the original was never here; its thumbnail goes");
+    assert!(!cached(&photo_thumb) && cached(&cover_thumb));
+    assert!(b.fetch_variant(&listed_photo, "thumb").await.unwrap().is_some());
+    assert!(cached(&photo_thumb));
 
     // Releasing the photo releases its thumbnail too: the account keeps only the cover and its thumbnail.
     let held = |v: &Value| refs(v).size;

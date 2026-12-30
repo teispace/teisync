@@ -10,7 +10,7 @@ use teisync_schema::DEFAULT_WRITE_ROLES;
 use crate::left::{drop_left, pending_in};
 use crate::sql::Cached;
 use crate::store::{meta, set_meta};
-use crate::{ChangeTags, Store, StoreError};
+use crate::{ChangeTags, Contents, Store, StoreError};
 
 impl Store {
     /// Replaces the account and its spaces with what the server granted at the handshake (the account's whole list,
@@ -25,9 +25,14 @@ impl Store {
     pub fn set_grants(&mut self, account: AccountId, grants: &[SpaceGrant]) -> Result<Vec<SpaceId>, StoreError> {
         let now = self.now_ms();
         let tx = self.conn.transaction()?;
+        let fresh = newly_granted(&tx, grants)?;
         let tags = replace_grants(&tx, &self.schema, account, grants, now)?;
         tx.commit()?;
         self.notify(&tags);
+        // Best effort: the grants are in; a pass that fails runs again with the next changes or hourly.
+        if fresh {
+            let _ = self.evict_old();
+        }
         Ok(tags.left.into_iter().collect())
     }
 
@@ -48,6 +53,7 @@ impl Store {
         } else {
             list.grants.to_vec()
         };
+        let fresh = newly_granted(&tx, &whole)?;
         let tags = replace_grants(&tx, &self.schema, account, &whole, now)?;
         for (g, (head, keys)) in list.grants.iter().zip(list.heads) {
             tx.exec(
@@ -64,6 +70,9 @@ impl Store {
         }
         tx.commit()?;
         self.notify(&tags);
+        if fresh {
+            let _ = self.evict_old();
+        }
         Ok(FeedApplied { dropped: tags.left.into_iter().collect(), grants: whole, matches })
     }
 
@@ -110,10 +119,10 @@ impl Store {
     /// Why this account may not push `cs` in a private space (design §14.1 Rules): no server can read it to refuse
     /// it, and members' devices would refuse it (their check is the same), so the engine sends such a change to
     /// "Couldn't sync" (`forbidden`) instead of pushing it. `role`: this account's role by the space's membership log
-    /// (the keyring's), else the one the last handshake listed. A `Create` of a record this device holds as synced,
-    /// or one an earlier change of the push creates (`made`, which this one's creates join), writes over it: an
-    /// update. `None` when it may, and outside private spaces (the server checks those, and its refusal lands in
-    /// "Couldn't sync" the same way).
+    /// (the keyring's), else the one the last handshake listed. A `Create` of a record this device holds as synced
+    /// (unless this change created it, and goes again after a server restore), or of one an earlier change of the
+    /// push creates (`made`, which this one's creates join), writes over it: an update. `None` when it may, and
+    /// outside private spaces (the server checks those, and its refusal lands in "Couldn't sync" the same way).
     pub fn own_write_refusal(
         &self,
         space: SpaceId,
@@ -132,7 +141,8 @@ impl Store {
             return Ok(None);
         }
         let role = role.unwrap_or_else(|| u16::try_from(listed).unwrap_or(u16::MAX));
-        let held = |coll, rec| made.contains(&(coll, rec)) || self.holds_synced(space, coll, rec).unwrap_or(true);
+        let by = Contents::of(cs);
+        let held = |coll, rec| self.was_there(space, coll, rec, &by, made.contains(&(coll, rec))).unwrap_or(true);
         let refused = self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops, &held).err();
         if refused.is_none() {
             made.extend(cs.ops.iter().filter_map(|op| match op {
@@ -146,15 +156,35 @@ impl Store {
     /// Whether this device holds record `rec` of `coll` in `space` as synced (deleted or not): applied from the
     /// space's log, not only written here and pending.
     pub fn holds_synced(&self, space: SpaceId, coll: CollectionId, rec: RecordId) -> Result<bool, StoreError> {
+        // A record evicted for its age (load by recency, design §6.3) is held too: the server has it.
         let row = self
             .conn
             .row(
-                "SELECT 1 FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                "SELECT 1 FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3 UNION ALL \
+                 SELECT 1 FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3 LIMIT 1",
                 params![space.as_bytes(), coll.0, rec.as_bytes()],
                 |_| Ok(()),
             )
             .optional()?;
         Ok(row.is_some())
+    }
+
+    /// Whether record `rec` of `coll` was in `space` before change `by` came, as far as this device knows: it holds
+    /// the record ([`Store::holds_synced`]) and can't tell that `by` created it, or doesn't hold it and `made` says
+    /// that a change before `by` in the same run creates it. The change that created it is judged as a create each
+    /// time it is met (design §6.3): this device's own back from the server, in the log read again after a server
+    /// restore, in the answer that brings an evicted record back. It is known by its whole contents, which its device
+    /// signed, not by its id and stamp. For a record kept without them (from before, or from a snapshot), every
+    /// `Create` is an update.
+    pub fn was_there(
+        &self,
+        space: SpaceId,
+        coll: CollectionId,
+        rec: RecordId,
+        by: &Contents<'_>,
+        made: bool,
+    ) -> Result<bool, StoreError> {
+        crate::recent::was_there(&self.conn, space, coll, rec, by, made)
     }
 
     /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind
@@ -221,6 +251,14 @@ fn replace_grants(
 }
 
 /// The grants held, by kind then id.
+/// Whether `grants` name a space the grants held don't, or in another mode: changes may have arrived for it before
+/// its grant (a member just added gets the space's log and its grant in either order), and load by recency (design
+/// §6.3) evicts only in spaces it knows the mode of, so a pass runs once the grant is there.
+fn newly_granted(conn: &rusqlite::Connection, grants: &[SpaceGrant]) -> Result<bool, StoreError> {
+    let held = read_grants(conn)?;
+    Ok(grants.iter().any(|g| !held.iter().any(|h| h.space == g.space && h.mode == g.mode)))
+}
+
 fn read_grants(conn: &rusqlite::Connection) -> Result<Vec<SpaceGrant>, StoreError> {
     let mut st =
         conn.prepare_cached("SELECT space, kind, mode, status, role, parent FROM _ts_grant ORDER BY kind, space")?;
@@ -430,5 +468,12 @@ mod tests {
         store.apply_remote(private, &[(teisync_foundation::Seq(1), synced)]).unwrap();
         assert!(store.holds_synced(private, CollectionId(1), rec).unwrap());
         assert_eq!(refusal(&store, private, &mine, Some(4)).as_deref(), Some("this role can't update in service"));
+        // The change that created it is still a create when it goes again (after a server restore).
+        let own = RecordId::from_bytes([8; 16]);
+        store.write(private, |w| w.create_with_id("service", own, [("work", "y".into())])).unwrap();
+        let cs = store.pending(private, 10).unwrap().pop().unwrap();
+        store.ack(cs.change_id, teisync_foundation::Seq(2)).unwrap();
+        assert!(store.holds_synced(private, CollectionId(1), own).unwrap());
+        assert_eq!(refusal(&store, private, &cs, Some(4)), None);
     }
 }

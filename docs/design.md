@@ -657,12 +657,84 @@ since the server opens old values by it.
   `POST /v1/spaces/{space}/fetch` (§8.1); an opened record stays for the window TTL. A record stays while it is
   pinned, has a change waiting to upload, is held by a subscription or listed by a window, or has no `by` value.
   - **Where.** Readable and server spaces the device syncs in full (§6.3.1): their server can hand a record back.
-    Not sync-rule spaces (their streams' `since` bounds them), restricted or `privacy = "private"` collections, local
-    spaces, nor, for now, private spaces, which keep every record until the server can serve one by a coarse
-    exposed bucket (#175 part 2).
+    Not sync-rule spaces (their streams' `since` bounds them), restricted or `privacy = "private"` collections of
+    those, nor local spaces. Private spaces too, by the month a record was made in (below).
+  - **Private spaces** (#175 part 2). The server can't read a record there, so it hands back the sealed changes of
+    the month a record was made in, by an opaque bucket, and the device makes the record again from them. A sealed
+    change that touches a record of a collection loading by recency (a chunk or a series delete: its parent) carries
+    a **months index** in its header's `ext[4]` (`MonthsIndexMsg`, §7.2): for each calendar month (UTC, counted from
+    January 1970) of the UUIDv7 ids of the records of such collections it touches, that month blinded with the
+    epoch's `blind` subkey, 16 bytes, ascending; ids that aren't UUIDv7 (derived, imported) add none, and a change over
+    more than 1024 months carries none. Members refuse a bucket that is no month of a record of the body (unless the
+    body holds an op they don't know); a month it leaves out keeps that record whole on every device. The server
+    indexes each change under its buckets (`change_months`, §8.2) and serves them to members from
+    `POST /v1/spaces/{space}/fetch` with `Fetch.month_buckets` (§8.1), in log order and by pages, `snapshot_seq` the
+    head read first. A month's bucket differs in each epoch, so the device asks for a record's month under every
+    epoch it holds a key of (at most 100 buckets a request, in the order of their bytes, the lowest `snapshot_seq` of
+    the requests counting), opens
+    the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
+    opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
+    from scratch, each at the seq the log has it at (`first_wins` fields rank by it) and skipping what every device
+    skips: the record is as one never let go of. A change of an answer that the log here has yet to bring isn't merged,
+    as the log brings it to the record then back. The device keeps which changes it applied to the record that named its
+    month (`_ts_owed`, noted as each applies, in the same transaction; not those that only hold its series' chunks,
+    which a series delete drops, so an answer that leaves such a change out brings the record back without those
+    chunks, and the device doesn't notice)
+    and which one created it: an answer without one of them leaves the record evicted and not due, to be opened again
+    later (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as
+    for readable spaces. More changes, or as many others, don't make up for a missing one. A change is known by a
+    digest of its contents in all of this, never by its id, stamp or seq: those don't say what it holds. The digest is
+    the SHA-256 of the sealed body, the bytes its device signed, as they came, so a device that learns new fields in an
+    upgrade still finds the same one; for the device's own changes it is of the bytes it seals. So a change kept on
+    the device replaces only itself in an answer. Of changes an answer gives under one id, a record takes those the
+    device knows it by, or, of those that only hold chunks of its series, the one that comes first, as the log applies
+    it. A record owed more than 256 changes (16 KB)
+    isn't let go of; one evicted by then is due with each of the rest, all of them owed too, and stays once it is
+    back.
+    An evicted record counts as held when a member judges a change's write rules, except by the change that created
+    it: its marker keeps that change's digest, and only a `Create` of that change is judged as a create, in an answer
+    as in a log read again after a server restore. Any other `Create` writes over the record: an update. Every record
+    held in a private space keeps the change that created it and is judged the same way, whether its collection loads
+    by recency or not; for one held from before devices kept it, or from a snapshot, every `Create` is an update.
+    Changes are judged a run at a time, in log order (a page of the log, an answer, or a space's quarantined changes
+    that open together): a `Create` of a record that an earlier change of the run creates is an update. After a server
+    restore an answer may lack what the restored log does: each change is asked for again once the log read again
+    brings it, except the one that created the record, which always is. The device notes which of them a record came
+    back without; such a change applies to that record when the log brings it (its author pushes it again), though not
+    again to the others it touches, or to the marker (its date, its Trash state) if the record went again. Chunks of the
+    series of a record that came back after a restore, whenever it went, apply too. One the restored log brings
+    without the record's month is kept for the record like any other such change. What was kept for evicted records
+    stays, as a device keeps what it applied to the records it holds; its `first_wins` claims are pending until the
+    restored log brings it again. The server never prunes a private space's log (§6.5), so a
+    record's changes stay; and at start and every hour it indexes the changes a node took without indexing them (a
+    node without this build in a rolling deploy, or devices updated before the servers), reading only what each
+    space's log gained since (§8.2): a record whose answer was short comes back once opened after. A record goes only
+    once every change this device applied to it since its create named its month (`_ts_bucketed`): one written by a
+    device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id, stays whole. A change
+    without its month for a record already evicted is kept on the device (`_ts_stash`) and merged in when the record
+    is back, which then stays whole. A private space's snapshot never stores a record as evicted nor drops a marker. A
+    new device still reads the whole log once. Upgrading servers before the apps avoids short answers until the
+    back-fill runs.
+  - **What the server learns** from the months index, listed in the privacy manifest as the collection's `exposed:
+    blinded_created_month`. Within an epoch it can group the changes that touch records made in the same month, and
+    count them. A bucket doesn't say which month it is, and without the epoch's key nobody can compute it. But the
+    server can often work it out:
+    - **For certain**, when the header names one of those records in the clear beside the bucket: a change that holds or
+      deletes series chunks names their parent in its series index (§7.2), and one that writes a collection's franking
+      field names the record in its franking slot (§7.6), whether or not the server tags that kind of space. A UUIDv7 id
+      carries its time, so its month too.
+    - **Often**, from the times: each change's `hlc` and arrival time are readable beside its buckets, and a record is
+      usually created in the month its id says.
+    From that it can tell which creation months later changes touch. After a rotation the buckets change, so a member
+    removed with it can't compute later ones. A fetch shows which account asks for which buckets, and when. It asks for
+    a month's buckets of several epochs together, which can tie them to each other; it names them in the order of their
+    bytes, not of the calendar. That a change carries the index says it touches a collection that loads by recency. The
+    index itself doesn't show a change's contents, which record it touches, or its collection beyond that and the
+    blinded one in the header; a series index names its parent record and collection, and a franking slot its record.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
-    and runs a full pass at most hourly as changes arrive (records age out without any write) and when it opens.
+    and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
+    a handshake grants a space it didn't hold (its log may have come first).
   - **Merging.** A change to an evicted record is not applied: the server holds it, and the fetch brings the
     record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
     device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
@@ -678,10 +750,19 @@ since the server opens old values by it.
     window, widens it or dates by another field; a space whose fetch fails waits for the next change, the others go
     on. A whole record that arrives otherwise (a snapshot, a window, a bucket) is an ordinary record again. Only a
     series' chunks leave a fetch's changes. Search (§14.2 B6) follows by its triggers.
-  - **Storage.** What stays of an evicted record is its marker (about 60 bytes) and the ids of the changes it
-    applied (`_ts_applied`, kept for every change). A simulated five-year account (a ride a day with a 300-point
-    track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after five, against 0.82 MB and
-    3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB.
+  - **A schema that changes `load`** (dropped, added, another window or `by`): the device runs a full pass when it
+    opens with it. A record is evicted while it has its marker, whatever the schema says by then: changes to it wait as
+    above until it is back, so it never shows in part. Without `load` a device seals no months index, so in a private
+    space others keep such a change for a record they evicted, and hold whole one they still have; it forgets which
+    changes to the records it holds the server can hand back, so they stay whole if a later schema has `load` again, as
+    do the private records a device held before the collection had `load`. An evicted record of a collection the
+    schema no longer has isn't asked for; its marker waits for a schema that has the collection.
+  - **Storage.** What stays of an evicted record is its marker (about 60 bytes, about 25 more in a private space)
+    and the ids of the changes it applied (`_ts_applied`, kept for every change). A simulated five-year account (a
+    ride a day with a 300-point track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after
+    five, against 0.82 MB and 3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB. The same
+    account in a private space uses the same, and opening a four-year-old ride there downloads its month: about 30
+    rides' changes and tracks.
 - **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays the same size with hundreds
   of them, and archived spaces sleep.
   - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status or
@@ -1268,7 +1349,7 @@ SealedChange
   header (cleartext, authenticated): v, suite, space_id, epoch, change_id, device_id, device_seq, hlc,
          collection (blinded: HMAC(space key, name)[..16]), prev_hash (per-device hash chain),
          exposed (opt-in metadata), size_class, ext (map<u32, bytes>: ext[1] = franking (§7.6),
-         ext[2] = the series index, ext[3] = the kv index)
+         ext[2] = the series index, ext[3] = the kv index, ext[4] = the blinded months index)
   nonce 24 B
   ciphertext = XChaCha20-Poly1305(change key, nonce, pad(zstd(ChangeSet body)), aad = header)
   sig = Ed25519(device key, header ‖ nonce ‖ ciphertext)
@@ -1276,9 +1357,11 @@ SealedChange
 ```
 
 The server verifies the signature and membership without any key, then stores and orders the ciphertext. Record ids,
-values and mutation names stay inside the ciphertext. The one exception is the **series index** (`SeriesIndexMsg` in
-`ext[2]`, only when the change touches series): the series a change holds chunks of (collection id, parent id, first
-chunk number) and the series it deletes. The server needs it to drop a deleted series' chunks and refuse late ones
+values and mutation names stay inside the ciphertext, with two exceptions. The **franking slot** (`ext[1]`, only when
+the change writes a collection's franking field, §7.6) names the franked record, beside the sender's commitment. The
+**series index** (`SeriesIndexMsg` in `ext[2]`, only when the change touches series) names the series a change holds
+chunks of (collection id, parent id, first chunk number) and the series it deletes. The server needs it to drop a
+deleted series' chunks and refuse late ones
 (§9b). It is authenticated with the header, and every member checks it against the decrypted body and refuses a
 change whose index disagrees, so a device can't hide chunks from a delete or delete what it didn't name. It shows
 the server which parent ids have series and how many chunks, not what is in them. The **kv index** (`KvIndexMsg` in
@@ -1290,8 +1373,14 @@ may keep one older change per epoch until its TTL (devices merge by stamp). As w
 on it before any member opens the change: a writer whose index names a key its body doesn't write can have the
 server drop that key's change. Members then refuse the change and know which device sent it. Any writer of the space
 can replace a key by writing it, so this gives a writer nothing new except getting past a collection's write rule,
-which in private spaces devices check. Readable spaces use the same envelope
-without encryption, still signed.
+which in private spaces devices check. The **months index** (`MonthsIndexMsg` in `ext[4]`, only when the change
+touches a record of a collection that loads by recency, §6.3) lists, for each creation month of the UUIDv7 ids of the
+records of those collections the change touches, `HMAC(blind subkey, "teisync/v1/month" ‖ month (4, BE))[..16]`
+with the epoch's `blind` subkey (the kv index's key, no new key): the server groups a month's changes. The bucket
+doesn't reveal the month, but the server can often infer it from the times of the changes under it (§6.3); members
+refuse a bucket that is no month of the body's records. Buckets are per epoch, like the kv index's blinded keys: a
+rotation blinds anew, and a member asks for a month under every epoch it holds a key of. Readable spaces use the same
+envelope without encryption, still signed.
 
 ### 7.3 Membership and rotation
 
@@ -2104,7 +2193,13 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     most 100 records, answered with a protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash
     included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
     before they were read, and in `kv_changes` the changes holding the chunks of the series they own. The members'
-    route's checks and refusals; devices take back what they evicted for its age with it.
+    route's checks and refusals; devices take back what they evicted for its age with it. In a private space it
+    takes `month_buckets` instead of records (at most 100, each 16 bytes: a month blinded with an epoch's key, as in
+    a sealed header's months index, §7.2) and answers with one page of the sealed changes whose months index names one
+    of them, in `SnapshotPage.changes` (field 12) in log order, after the seq in `page_token` (8 bytes, big-endian), at
+    most `limit` (500) and 4 MiB, `has_more` and `next_page_token` for the next page, and `snapshot_seq` the head
+    read first. Only a member who may read the space; records of a private space are refused (409), buckets of
+    another space too (400).
   - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
     `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
     checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
@@ -2180,6 +2275,12 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
     async fn series_chunks(&self, t: TenantId, s: SpaceId, series: SeriesKey, after: Option<(u64, Seq)>, limit: u32)
         -> Result<Vec<SeriesChunkRow>, StoreError>;
+    async fn months_behind(&self, t: TenantId, after: Option<SpaceId>, limit: u32)
+        -> Result<Vec<MonthsBehind>, StoreError>;
+    async fn index_months(&self, t: TenantId, behind: &MonthsBehind, through: Seq, rows: &[(Seq, [u8; 16])])
+        -> Result<Option<u64>, StoreError>;
+    async fn month_changes(&self, t: TenantId, s: SpaceId, months: &[[u8; 16]], after: Seq, limit: Limit)
+        -> Result<ChangePage, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
 }
 pub trait SpaceWrite {
@@ -2231,6 +2332,22 @@ each key's kept change and its index row, below the floor too, with its bytes (a
 digest, a page at a time. `kv_reindex` indexes changes already in the log (a collection switched to `latest`):
 under the space's lock, each becomes its key's kept change when it is still there, isn't a losing head, and its
 stamp beats the indexed one (`reindex_plan`). Deleting a space empties it.
+
+Load by recency in private spaces (§6.3) adds `change_months` (tenant, space, bucket, change seq), filled by a
+commit's `NewChange.months`, and `spaces.months_seq`, the mark of its back-fill: every change up to it is indexed or
+carries no months index. A pass (each node's, at start and every hour) lists the private spaces whose head is past
+their mark (`months_behind`), reads their log from the mark, and `index_months` adds the missing rows and moves the
+mark over what was read, in one transaction. No change is missed:
+
+- Only the back-fill moves the mark, and only over changes it read. A commit leaves it alone, so what a node without
+  this build takes stays above it, for the next pass of any node with it.
+- Seqs are given and committed under the space's row lock, so once a head is read nothing is stored at or below it
+  later, and there is no gap an open transaction could still fill.
+- The mark moves only from the value the pass started at, so a crash leaves it at the last step's end, and of two nodes
+  at one mark one goes on and the other stops. A step reads at most 64 changes and 4 MiB.
+- It is a column of the space's row: any build's delete drops it, a space made anew starts from 0 (a step also checks
+  the space's creation time and head), and a restored backup brings back the mark that goes with its log. A space's
+  mode never changes.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
 the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
@@ -2846,7 +2963,8 @@ BlobRef { blob_id 16 B (random), mode, size, media_type, name?, plain_hash, thum
   client standing in for the platform.
 - **Offload.** `offload(value)` drops this device's cached copy of a file and keeps the ref, and returns the bytes
   freed; `fetch` downloads it again when it is opened. A file still waiting to upload, or one of a local space, is
-  refused, since its staged copy is the only one. A file past its field's `retain` can't come back once offloaded.
+  refused, since its staged copy is the only one. Its variants' cached copies go too (each comes down again when
+  shown), except one this device must keep. A file past its field's `retain` can't come back once offloaded.
 - **Cost on a device.** Sealing streams one 4 MiB chunk at a time: peak memory is about one chunk plus 64 KiB
   buffers (about 11 MB resident for a 256 MiB file, measured), and it costs about 2.5–5 ms of CPU per MiB on an
   Apple M-series core (`sealed_cdc` about twice that). Opening costs about the same as sealing.

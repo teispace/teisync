@@ -52,6 +52,22 @@ const ENGINE_DDL: &[&str] = &[
      by_tag INTEGER NOT NULL, by_ms INTEGER NOT NULL, deleted INTEGER NOT NULL, seq INTEGER NOT NULL, due INTEGER NOT NULL, \
      PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS _ts_evicted_due ON _ts_evicted (due) WHERE due = 1",
+    // Private spaces (load by recency, design §6.3): whether every change this device applied to a record since its
+    // create named its month (`ok` 1), so the server can hand them all back and the record may be evicted; 0 once
+    // one didn't. Those changes of a record that may be evicted or is, by the first 16 bytes of the digest of their
+    // contents (not the one that created it: its `created_by`): a month's answer must hold each. `lost` 1: a server
+    // restore may have lost it, so not until the log brings it again; 2: and the record came back without it, so it
+    // applies to it then (sixteen zero bytes: chunks of its series, which nothing counts). And the changes that didn't
+    // name it that came for a record already evicted, by the digest of their contents, merged in when it is back; `seq`
+    // 0: a server restore took it back, and the log hasn't brought the change again.
+    "CREATE TABLE IF NOT EXISTS _ts_bucketed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     ok INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _ts_owed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     change BLOB NOT NULL, lost INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (space, coll, id, change)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_owed_missing ON _ts_owed (lost) WHERE lost = 2",
+    "CREATE TABLE IF NOT EXISTS _ts_stash (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     digest BLOB NOT NULL, seq INTEGER NOT NULL, change BLOB NOT NULL, PRIMARY KEY (space, coll, id, digest)) \
+     WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
     // behind them is pulled, after a restart too.
@@ -194,6 +210,12 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // restore doesn't undo a newer one (#385). NULL: any write counts.
     ("_ts_evicted", "by_stamp", "BLOB"),
     ("_ts_evicted", "deleted_stamp", "BLOB"),
+    // In a private space, the digest of the contents of the change whose `Create` was a record's first here, carried
+    // to its marker when it is evicted: that change creates the record whenever it is judged again, and any other's
+    // `Create` is an update (design §6.3). NULL: not known (a record from before, or from a snapshot): every `Create`
+    // is an update.
+    ("_ts_base", "created_by", "BLOB"),
+    ("_ts_evicted", "created_by", "BLOB"),
 ];
 
 /// The columns `table` has.

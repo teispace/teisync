@@ -133,8 +133,17 @@ The server and anyone with its database learn:
     the same collection);
   - the padded size class;
   - the series index (which parent ids have series and how many chunks, §7.2);
-  - a franking slot when the space kind franks;
+  - the months index of a change that touches a collection loading by recency (§6.3): a keyed hash, per epoch, of each
+    month the records it touches were made in. It groups the changes of records made in the same month. The hash doesn't
+    reveal the month. The server still knows it for certain when the header names one of those records in the clear, in
+    the series index or the franking slot (a UUIDv7 id carries its time), and can often infer it otherwise from the
+    changes' HLC and arrival times (a record is usually created in the month its id says). So it can tell which creation
+    months later changes touch;
+  - a franking slot, when the change writes a collection's franking field: the record's id and the sender's commitment
+    (§7.6). It is there whatever kinds of space the server is set to tag;
   - any `exposed` fields the schema exposes on purpose.
+- **Fetches of old records** in a private space (load by recency, §6.3): which account asks for which months' hashes,
+  and when. A device asks for a month's hashes of several epochs together, which can tie them to each other.
 - **Files:** chunk counts and padded sizes, and when they are fetched.
 - **Ephemeral, presence and notices:** who is online in which space and when; notice sizes and timing. Payloads in
   private spaces are sealed.
@@ -150,7 +159,8 @@ The server and anyone with its database learn:
   are sealed under the link's live key, which also lives only in the fragment.
 - **Traffic:** IP addresses and timing, as any server does.
 
-It does not learn record ids, values, mutation names, file contents or names, collection names, or any key.
+It does not learn record ids (except the parents a series index names and the records a franking slot names), values,
+mutation names, file contents or names, collection names, or any key.
 
 ## 6. Threats and mitigations, by area
 
@@ -185,6 +195,7 @@ STRIDE letters: **S**poofing, **T**ampering, **R**epudiation, **I**nformation di
 | A writer gets a change in a collection its role may not write past the server | E | The admin-signed rules policy of the change's epoch lists the restricted collections blinded under the epoch, with their roles; the server refuses a sealed change whose header names one its author's role isn't listed for. Devices refuse a header whose collection isn't the first op's, and check every op. Not closed: the header names the first op's collection only, and an epoch started by a member who isn't an admin has no policy until an admin's device signs one (R1) | `server/core/src/lib.rs` `check`, `policies_for`; `crypto/src/policy.rs`; `client/src/seal.rs` `open` |
 | An app on older rules writes, or reads, a private space after the rules tightened (a downgrade) | E/T | The policy carries a minimum rules version (the space kind's `min_rules`): the server holds back sealed changes from sessions on an older schema, and devices on one neither seal nor open there. Devices and the server take a policy only from an admin, with a higher number and a minimum not lower than the one held | `server/core/src/keys.rs` `post_keys`; `client/src/keys.rs` `check`, `min_rules`; `client/src/seal.rs` |
 | Server changes the header (space, device, time) | T | The header is AAD and signed; devices also check the body agrees with the header, the series index and the franking slot | `crates/client/src/seal.rs` `open` |
+| Server leaves changes out when it hands an old record back (load by recency, §6.3) | T | The device keeps a digest of each change it applied to the record and takes no answer without one of them. Not covered: changes that only hold series chunks. An answer without those brings the record back with chunks missing, and the device doesn't notice; it can't add or alter any | `crates/store/src/recent.rs` |
 | Server adds a member to a private space | E | Membership is a hash-chained log signed by admins. The server's member table controls delivery only; an account the log doesn't name gets no epoch key | `membership.rs` |
 | Server rolls back or forks the key log | T | Hash chain and indexes. A fork shows as a conflict on devices that saw the other branch. It is not detected across devices that never compare (R3). A restore (a new backend epoch, which only the server attests) rolls nothing back: devices keep every entry and key they verified, seal nothing below the newest epoch they hold, and seal nothing in the space until the server's log extends theirs again; members relay the entries it lacks (the server takes another account's signed entry from an active member at the next index, and a wrap only from its recipient). A fork keeps the space sealed until the server's branch removes again whom the device saw removed, with an epoch started after, every branch entry was signed with standing the device's own log grants, the branch gives no account another standing than that log does, and box moves (revoked devices) are on it again, with an epoch after (a removed or demoted admin can't sign itself or a puppet back in; a lost demotion is made again by an admin). Until it heals, the space stays locked: it seals nothing, and its writes wait on devices (#184) | `membership.rs`, `crates/client/src/resync.rs`, `post_keys` |
 | Removed member keeps reading | I | Removal starts a new epoch wrapped only to the remaining members | `Keys::change`, `rekey` |

@@ -257,6 +257,7 @@ mod tests {
             body: vec![n as u8],
             series: None,
             kv,
+            months: Vec::new(),
         };
         let key = |k: u8| Some(KvLatest { key: KvKey { coll: CollectionId(5), key: [k; 16] }, lapses_ms: None });
         // 1: a key, 2: plain, 3: another key, 4: plain.

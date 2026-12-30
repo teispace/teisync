@@ -18,7 +18,7 @@ use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
 use teisync_schema::{KindRules, Schema};
-use teisync_store::{Store, StoreError};
+use teisync_store::{Contents, Opened, Store, StoreError};
 
 /// A change set as it travels.
 #[derive(Clone, PartialEq, Debug)]
@@ -86,6 +86,24 @@ impl Envelope {
         match self {
             Self::Plain(_) => Ok(None),
             Self::Sealed(s) => teisync_proto::kv_from_ext(&s.header.ext),
+        }
+    }
+
+    /// The blinded months of a sealed change's records, from its header's months index (load by recency, design
+    /// §6.3, §7.2), as the server indexes it. `None` for plain changes and when the header carries none.
+    pub fn months_index(&self) -> Result<Option<BTreeSet<[u8; 16]>>, ProtoError> {
+        match self {
+            Self::Plain(_) => Ok(None),
+            Self::Sealed(s) => teisync_proto::months_from_ext(&s.header.ext),
+        }
+    }
+
+    /// The epoch a sealed change's months index is blinded under, with its buckets; `None` for plain changes and
+    /// when the header carries none (or one that doesn't read).
+    pub fn months_named(&self) -> Option<(u32, BTreeSet<[u8; 16]>)> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Sealed(s) => Some((s.header.epoch, self.months_index().ok().flatten()?)),
         }
     }
 
@@ -363,8 +381,17 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
                     .filter(|(coll, _)| schema.by_id(*coll).is_some_and(teisync_schema::Collection::latest))
                     .map(|(coll, k)| (teisync_proto::EXT_KV, teisync_proto::kv_ext(coll, key.blind_kv(coll.0, k)))),
             )
+            // The server hands an old record's changes back by the month it was made in (load by recency, §6.3),
+            // blinded for this epoch. The bucket doesn't say the month, but the times beside it often let the server
+            // infer it (§6.3).
+            .chain(
+                teisync_proto::months_ext(
+                    &teisync_store::recent_months(schema, &cs.ops).into_iter().map(|m| key.blind_month(m)).collect(),
+                )
+                .map(|b| (teisync_proto::EXT_MONTHS, b)),
+            )
             .collect(),
-        body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
+        body: &teisync_proto::change_bytes(&cs)?,
     };
     Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
 }
@@ -374,8 +401,8 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
 pub trait Writers {
     /// Whether `role` writes the space at all.
     fn writes(&self, role: u16) -> bool;
-    /// Whether `role` may make every op of `cs` (by default: whether it writes at all).
-    fn permits_all(&self, role: u16, _cs: &ChangeSet) -> bool {
+    /// Whether `role` may make every op of a change (by default: whether it writes at all).
+    fn permits_all(&self, role: u16, _by: &Contents<'_>) -> bool {
         self.writes(role)
     }
     /// Whether ops need checking one by one ([`Writers::permits_all`]).
@@ -419,8 +446,8 @@ impl Writers for KindRules<'_> {
     fn writes(&self, role: u16) -> bool {
         KindRules::writes(self, role)
     }
-    fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
-        KindRules::permits_all(self, role, &cs.ops, &|_, _| false).is_ok()
+    fn permits_all(&self, role: u16, by: &Contents<'_>) -> bool {
+        KindRules::permits_all(self, role, &by.change().ops, &|_, _| false).is_ok()
     }
     fn per_op(&self) -> bool {
         KindRules::per_op(self)
@@ -433,18 +460,23 @@ impl Writers for KindRules<'_> {
     }
 }
 
-/// A space kind's rules over the records a device holds (`held`: those it has applied), and those the changes
-/// opened so far in a run create: a `Create` of one writes over it, an update (design §14.1 Rules).
+/// What says whether a record was there before that change came ([`Store::was_there`]); the last argument: whether a
+/// change opened earlier in the run created it.
+type WasThere<'a> = &'a dyn Fn(CollectionId, RecordId, &Contents<'_>, bool) -> bool;
+
+/// A space kind's rules over the records that were there before each change (`there`: those the device has applied,
+/// unless this change created them), and those the changes opened so far in a run create: a
+/// `Create` of one writes over it, an update (design §14.1 Rules). One of these judges a whole run, in log order.
 pub struct HeldRules<'a> {
     rules: KindRules<'a>,
-    held: &'a dyn Fn(CollectionId, RecordId) -> bool,
+    there: WasThere<'a>,
     made: std::sync::Mutex<BTreeSet<(CollectionId, RecordId)>>,
 }
 
 impl<'a> HeldRules<'a> {
-    /// The rules of a space kind over the records `held` says are there.
-    pub fn new(rules: KindRules<'a>, held: &'a dyn Fn(CollectionId, RecordId) -> bool) -> Self {
-        Self { rules, held, made: std::sync::Mutex::new(BTreeSet::new()) }
+    /// The rules of a space kind over the records `there` says were there before a change.
+    pub fn new(rules: KindRules<'a>, there: WasThere<'a>) -> Self {
+        Self { rules, there, made: std::sync::Mutex::new(BTreeSet::new()) }
     }
 
     fn made(&self) -> std::sync::MutexGuard<'_, BTreeSet<(CollectionId, RecordId)>> {
@@ -462,10 +494,10 @@ impl Writers for HeldRules<'_> {
     fn writes(&self, role: u16) -> bool {
         self.rules.writes(role)
     }
-    fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
+    fn permits_all(&self, role: u16, by: &Contents<'_>) -> bool {
         let made = self.made();
-        let there = |c, r| made.contains(&(c, r)) || (self.held)(c, r);
-        self.rules.permits_all(role, &cs.ops, &there).is_ok()
+        let there = |c, r| (self.there)(c, r, by, made.contains(&(c, r)));
+        self.rules.permits_all(role, &by.change().ops, &there).is_ok()
     }
     fn per_op(&self) -> bool {
         self.rules.per_op()
@@ -496,11 +528,23 @@ pub fn open(
     keys: &dyn Keyring,
     writers: &(impl Writers + ?Sized),
 ) -> Result<ChangeSet, SealError> {
+    match env {
+        Envelope::Plain(_) if keys.is_private(space) => Err(SealError::Mismatch("a plain change in a private space")),
+        Envelope::Plain(cs) => Ok(cs.clone()),
+        Envelope::Sealed(_) => Ok(open_private(space, env, keys, writers)?.change),
+    }
+}
+
+/// [`open`] in a private space, with what the store hears of the change beside its ops: the bytes its device signed,
+/// as they came, and the months its index named.
+pub fn open_private(
+    space: SpaceId,
+    env: &Envelope,
+    keys: &dyn Keyring,
+    writers: &(impl Writers + ?Sized),
+) -> Result<Opened, SealError> {
     let s = match env {
-        Envelope::Plain(_) if keys.is_private(space) => {
-            return Err(SealError::Mismatch("a plain change in a private space"));
-        }
-        Envelope::Plain(cs) => return Ok(cs.clone()),
+        Envelope::Plain(_) => return Err(SealError::Mismatch("a plain change in a private space")),
         Envelope::Sealed(_) if !keys.is_private(space) => {
             return Err(SealError::Mismatch("a sealed change outside a private space"));
         }
@@ -545,6 +589,14 @@ pub fn open(
     {
         return Err(SealError::Mismatch("the sealed body disagrees with its kv index"));
     }
+    // The server hands changes back by their months index: it may name only months of records the body touches (an
+    // op this build doesn't know may touch others). A month it leaves out keeps that record whole on each device.
+    if let Some(buckets) = teisync_proto::months_from_ext(&h.ext)?
+        && !cs.ops.iter().any(Op::is_unknown)
+        && !buckets.is_subset(&cs.created_months().into_iter().map(|m| key.blind_month(m)).collect())
+    {
+        return Err(SealError::Mismatch("the sealed body disagrees with its months index"));
+    }
     // The server tags the franking in the clear: the body must write that commitment to that record.
     if let Some(b) = h.ext.get(&teisync_proto::EXT_FRANKING) {
         let f = Franking::from_bytes(b).ok_or(SealError::Mismatch("a franking slot that doesn't read"))?;
@@ -553,11 +605,27 @@ pub fn open(
         }
     }
     // Every op by one role its author held then: the server can't read the body to check a collection's table.
-    if writers.per_op() && !keys.may_write(space, h.device, h.epoch, &|r| writers.permits_all(r, &cs)) {
+    let mut opened = Opened::new(cs, &body, BTreeSet::new());
+    let (cs, by) = (&opened.change, opened.contents());
+    if writers.per_op() && !keys.may_write(space, h.device, h.epoch, &|r| writers.permits_all(r, &by)) {
         return Err(SealError::NotWriter);
     }
-    writers.opened(&cs);
-    Ok(cs)
+    writers.opened(cs);
+    opened.months = env.months_named().map(|n| named_months(keys, space, &n, cs)).unwrap_or_default();
+    Ok(opened)
+}
+
+/// The months of `cs`'s records its months index named (`named`: [`Envelope::months_named`]), unblinded with the
+/// epoch's key this device holds: the records the server hands back with the change (design §6.3). Empty without the
+/// key.
+pub fn named_months(
+    keys: &dyn Keyring,
+    space: SpaceId,
+    named: &(u32, BTreeSet<[u8; 16]>),
+    cs: &ChangeSet,
+) -> BTreeSet<u32> {
+    let Some(key) = keys.epoch(space, named.0) else { return BTreeSet::new() };
+    cs.created_months().into_iter().filter(|m| named.1.contains(&key.blind_month(*m))).collect()
 }
 
 /// The franked record and commitment a change set writes: its first write of a collection's franking field

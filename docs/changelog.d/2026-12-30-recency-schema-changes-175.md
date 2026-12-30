@@ -1,0 +1,2 @@
+change: §6.3: load by recency when a schema changes `load`: the device runs a full pass when it opens with it; an evicted record stays evicted, and changes to it wait, until it is back whole, whatever the schema says; a private record held while its collection has no `load` stays whole if a later schema has it again; an evicted record of a collection the schema no longer has isn't asked for
+why: a record evicted under an older schema has to come back whole after an app update (#175)

@@ -125,6 +125,7 @@ impl World {
             body: postcard::to_stdvec(cs).unwrap(),
             series: None,
             kv: None,
+            months: Vec::new(),
         };
         let w = self.server.store().begin_write(self.tenant, self.space).await.unwrap();
         w.commit(CommitBatch { entries: vec![BatchEntry::Accept(logged)], ..CommitBatch::default() }).await.unwrap();

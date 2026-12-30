@@ -25,6 +25,14 @@ first, as [Running in production § Upgrades and migrations](operations.md#upgra
 older app builds are fine: from this build on they keep the ops they can't read and apply them after their own
 update (#424).
 
+### Load by recency in private spaces (#175)
+
+Upgrade the servers before shipping an app build whose schema loads a private space's collection by recency: a node on
+the older build stores the changes without indexing their months, and an old record can't be opened from them until a
+newer node's back-fill has read them (at start, then hourly). The first start after the upgrade reads the log of every
+private space once, in the background; later starts read only what is new. The migration (`0052_change_months` on
+Postgres and SQLite, `0048_change_months` on MySQL) adds an empty table and a column with a constant default to `spaces`.
+
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 
 Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:

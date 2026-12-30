@@ -2600,6 +2600,13 @@ impl StoreKeyring {
         self.read(|s| s.epochs.range((space, 0)..(space, below)).map(|(_, k)| k.clone()).collect()).unwrap_or_default()
     }
 
+    /// Every key of `space` this device holds, oldest epoch first: what it can open, also while
+    /// [`Keyring::current`] has none to seal with (a removal or a new epoch's key it waits for).
+    pub fn epoch_keys(&self, space: SpaceId) -> Vec<EpochKey> {
+        self.read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).map(|(_, k)| k.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// Whether this device holds `space`'s key of `epoch`.
     #[cfg(feature = "mls")]
     pub(crate) fn epoch_key_held(&self, space: SpaceId, epoch: u32) -> bool {
@@ -4782,7 +4789,7 @@ title = { tag = 1, type = "text" }
             let env = sealed(i, stores[i], n, ops);
             // The records the case changes are there on Alice's device.
             let seeded: Vec<_> = case.ops.iter().filter_map(|o| o.existing()).map(record_id).collect();
-            let held = |_, r| seeded.contains(&r);
+            let held = |_, r, _: &teisync_store::Contents<'_>, made| made || seeded.contains(&r);
             let got = open(space, &env, &alice, &HeldRules::new(schema.kind_rules(Some(&case.kind)), &held));
             assert_eq!(got.as_ref().err(), (!case.allowed).then_some(&SealError::NotWriter), "{}", case.name);
             // The policy an admin's device signs for the case's kind, as the server applies it to the sealed header

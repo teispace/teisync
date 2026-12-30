@@ -465,6 +465,7 @@ impl ClientCodec {
                     records: Vec::new(),
                     page_token: self.cursor(after),
                     limit: 0,
+                    month_buckets: Vec::new(),
                 })
             }
             Outgoing::PullSnapshot { space, upto, after } => {
@@ -475,6 +476,7 @@ impl ClientCodec {
                     records: Vec::new(),
                     page_token: snapshot_token(upto, after),
                     limit: 0,
+                    month_buckets: Vec::new(),
                 })
             }
             Outgoing::PullKeys { space, after } => {
@@ -485,6 +487,7 @@ impl ClientCodec {
                     records: Vec::new(),
                     page_token: self.cursor(after),
                     limit: 0,
+                    month_buckets: Vec::new(),
                 })
             }
             Outgoing::Ping => Body::Ping(pb::Ping { nonce: 0, time_ms: 0 }),
