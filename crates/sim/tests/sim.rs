@@ -183,6 +183,16 @@ fn lost_commit_seeds_of_443() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Devices out of step with the MLS space's group join it again by external commits (#186). In each of these seeds one
+/// took an older group info for the newest epoch's before, which put the other devices out of step.
+#[test]
+fn devices_out_of_step_join_the_mls_group_again() {
+    for seed in [14, 25, 36, 54, 73, 90, 93, 126] {
+        let r = teisync_sim::run_config(teisync_sim::Config::out_of_step(seed)).unwrap_or_else(|f| panic!("{f}"));
+        assert!(r.mls_joins > 0, "seed {seed}: no device joined by an external commit");
+    }
+}
+
 /// A seed replays: the same schedule gives the same counts (writes, frames, cuts, restarts, settle time).
 #[test]
 fn a_seed_replays() {
