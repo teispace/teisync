@@ -186,6 +186,9 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn registered(&self) -> bool {
         true
     }
+    /// The server says it has no signing key of this device, so a sealed change waits: the host registers it again.
+    /// The default does nothing; a wrapper must pass it on.
+    fn unregistered(&self) {}
     /// A member device's signing key in `space` (from its certificate).
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<SignPublic>;
     /// Whether the account that certified `device` could write `space` under `epoch`: it held a role `roles` takes

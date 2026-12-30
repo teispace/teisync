@@ -1,10 +1,12 @@
 //! A device whose registration is slow, fails or is refused, through the real binary: it connects and registers side by
 //! side and gets a private space's key by sync, so it can write there before the server has its signing key. Those
-//! writes wait and sync once it is registered; its readable spaces don't wait; a refusal shows in `sync_info`.
+//! writes wait and sync once it is registered; its readable spaces don't wait; a refusal shows in `sync_info`. A server
+//! that lost the registration gets it again.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,7 +34,8 @@ enum Registration {
     Answered(u16),
 }
 
-/// The server's HTTP API behind a proxy that holds up registrations as `how` says, and counts those it saw.
+/// The server behind a proxy that holds up registrations as `how` says, and counts those it saw. It stays where it is
+/// when the server starts again on another port.
 struct Proxy {
     addr: String,
     how: Arc<Mutex<Registration>>,
@@ -40,7 +43,7 @@ struct Proxy {
 }
 
 impl Proxy {
-    async fn new(server: String, how: Registration) -> Self {
+    async fn new(server: Arc<Mutex<String>>, how: Registration) -> Self {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let (how, seen) = (Arc::new(Mutex::new(how)), Arc::new(Mutex::new(0)));
@@ -48,14 +51,15 @@ impl Proxy {
         tokio::spawn(async move {
             loop {
                 let (near, _) = l.accept().await.unwrap();
-                tokio::spawn(relay(near, server.clone(), h.clone(), s.clone()));
+                let server = server.lock().unwrap().clone();
+                tokio::spawn(relay(near, server, h.clone(), s.clone()));
             }
         });
         Self { addr, how, seen }
     }
 }
 
-/// One request, one connection.
+/// One request, one connection; a sync connection passes as it is.
 async fn relay(
     mut near: TcpStream,
     server: String,
@@ -91,6 +95,10 @@ async fn relay(
         }
     }
     let mut far = TcpStream::connect(server).await?;
+    if lines.starts_with("GET /v1/sync ") {
+        far.write_all(&req).await?;
+        return tokio::io::copy_bidirectional(&mut near, &mut far).await.map(drop);
+    }
     far.write_all(format!("{lines}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
     far.write_all(&req[head..]).await?;
     tokio::io::copy(&mut far, &mut near).await?;
@@ -125,7 +133,10 @@ fn refusals(c: &Client) -> Vec<(String, String)> {
 /// whose registration goes through a proxy. The second one has the private space's key and has written two notes there
 /// and one in the readable space, before the server has its signing key.
 struct Pair {
-    _server: common::Running,
+    subject: String,
+    server: common::Running,
+    /// Where the proxies find the server.
+    addr: Arc<Mutex<String>>,
     proxy: Proxy,
     first: Client,
     second: Client,
@@ -133,9 +144,14 @@ struct Pair {
     notes: [RecordId; 2],
 }
 
+const PRIVATE: &str = "[personal_space]\nmode = \"private\"";
+
 async fn pair(how: Registration) -> Pair {
-    let opts = common::Options { extra: "[personal_space]\nmode = \"private\"", ..common::Options::default() };
-    let server = common::start_with(SCHEMA, &opts).await;
+    pair_on(how, &common::Options { extra: PRIVATE, ..common::Options::default() }).await
+}
+
+async fn pair_on(how: Registration, opts: &common::Options<'_>) -> Pair {
+    let server = common::start_with(SCHEMA, opts).await;
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let tenant: TenantId = common::TENANT.parse().unwrap();
     let alice = common::subject("alice");
@@ -148,27 +164,28 @@ async fn pair(how: Registration) -> Pair {
     let (status, out) = common::http(&server.addr, "POST", "/v1/admin/spaces", common::ADMIN, &made).await;
     assert_eq!(status, 201, "{out}");
     let readable = serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap();
-    let open = |name: &str, http: &str| {
+    let open = |name: &str, addr: &str| {
         let c = Client::open(
             Config::new(schema.clone())
                 .path(server.dir.join(format!("{name}.db")))
                 .token(common::token(&alice))
                 .account(keys.clone())
-                .server(format!("http://{http}")),
-            WsTransport::new(format!("ws://{}/v1/sync", server.addr)),
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
         )
         .unwrap();
         c.open_private_space(private).unwrap();
         c.start();
         c
     };
-    let first = open("first", &server.addr);
+    let addr = Arc::new(Mutex::new(server.addr.clone()));
+    let first = open("first", &Proxy::new(addr.clone(), Registration::Pass).await.addr);
     eventually("the first device starts the space", &first, || {
         first.private_state(private).unwrap() == PrivateState::Private
     })
     .await;
 
-    let proxy = Proxy::new(server.addr.clone(), how).await;
+    let proxy = Proxy::new(addr.clone(), how).await;
     let second = open("second", &proxy.addr);
     eventually("the second device has the key", &second, || {
         second.private_state(private).unwrap() == PrivateState::Private
@@ -178,7 +195,7 @@ async fn pair(how: Registration) -> Pair {
     let notes = [note(private, "one"), note(private, "two")];
     note(readable, "plain");
     eventually("a readable space doesn't wait", &second, || waiting(&second, readable) == 0).await;
-    Pair { _server: server, proxy, first, second, private, notes }
+    Pair { subject: alice, server, addr, proxy, first, second, private, notes }
 }
 
 impl Pair {
@@ -186,6 +203,24 @@ impl Pair {
     fn waits(&self) {
         assert_eq!(refusals(&self.second), []);
         assert_eq!(waiting(&self.second, self.private), 2);
+    }
+
+    /// Stops the server, changes its files with `f`, and starts it again. The devices keep running.
+    async fn down(&mut self, f: impl FnOnce(&Path)) {
+        assert!(self.server.terminate(Duration::from_secs(10)).await.is_some());
+        f(&self.server.dir);
+        self.server.restart(&ON_FILE).await;
+        self.addr.lock().unwrap().clone_from(&self.server.addr);
+    }
+
+    /// A note the second device writes to the private space now reaches the first one.
+    async fn writes_on(&self, text: &str) {
+        let (note, _) = self.second.write(self.private, |w| w.create("note", [("body", text.into())])).unwrap();
+        eventually("the first device reads the new note", &self.second, || {
+            body(&self.first, self.private, note) == Some(Value::from(text))
+        })
+        .await;
+        self.syncs().await;
     }
 
     async fn syncs(&self) {
@@ -241,5 +276,76 @@ async fn a_refused_registration_is_shown_and_undoes_nothing() {
     })
     .await;
     *p.proxy.how.lock().unwrap() = Registration::Pass;
+    p.syncs().await;
+}
+
+/// The server on a SQLite file of the test's own, which it copies and changes while the server is down.
+const ON_FILE: common::Options<'_> =
+    common::Options { extra: PRIVATE, rust_log: "warn", logs: false, env: &[], pool: None, sqlite: true };
+
+/// The server's SQLite files, copied from `from` to `to`.
+fn copy_db(from: &Path, to: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let (f, t) = (format!("{}{suffix}", from.display()), format!("{}{suffix}", to.display()));
+        let _ = std::fs::remove_file(&t);
+        if Path::new(&f).exists() {
+            std::fs::copy(&f, &t).unwrap();
+        }
+    }
+}
+
+/// The server is put back to a backup from before the device registered. The device never stops: it registers again
+/// when it hears of the new epoch, sends what the restore lost, and syncs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_server_gets_the_registration_it_lost() {
+    let mut p = pair_on(Registration::Answered(503), &ON_FILE).await;
+    p.down(|dir| copy_db(&dir.join("data.db"), &dir.join("backup.db"))).await;
+    *p.proxy.how.lock().unwrap() = Registration::Pass;
+    p.syncs().await;
+    let before = *p.proxy.seen.lock().unwrap();
+
+    p.down(|dir| {
+        copy_db(&dir.join("backup.db"), &dir.join("data.db"));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
+            .arg("new-epoch")
+            .arg(dir.join("teisync.toml"))
+            .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
+            .env("RUST_LOG", "warn")
+            .env_remove("TEISYNC_DATABASE_URL")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    })
+    .await;
+    p.writes_on("after the restore").await;
+    assert!(*p.proxy.seen.lock().unwrap() > before);
+}
+
+/// The server lost the registration and its epoch is the same: its answer to the device's next change says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_the_server_cant_check_registers_the_device_again() {
+    let mut p = pair_on(Registration::Pass, &ON_FILE).await;
+    p.syncs().await;
+    let device = p.second.read(|s| Ok(s.device_id())).unwrap();
+    p.down(|dir| {
+        let db = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+        let gone = db.execute("DELETE FROM devices WHERE device_id = ?1", [device.as_bytes().as_slice()]).unwrap();
+        assert_eq!(gone, 1);
+    })
+    .await;
+    p.writes_on("still here").await;
+}
+
+/// A server that takes every registration and still says it has none: the device doesn't register for each answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_never_has_the_registration_isnt_asked_over_and_over() {
+    // Taken, as the device sees it; the server never hears of it.
+    let p = pair(Registration::Answered(200)).await;
+    // Its changes go up again after 2, 4 and 8 s.
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    p.waits();
+    assert_eq!(*p.proxy.seen.lock().unwrap(), 2, "at the start, and once more when the server said it had none");
+    *p.proxy.how.lock().unwrap() = Registration::Pass;
+    p.second.set_token(common::token(&p.subject));
     p.syncs().await;
 }

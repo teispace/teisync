@@ -234,7 +234,10 @@ pub struct StoreKeyring {
     /// The keyring moved to another root key ([`StoreKeyring::adopt_identity`]): it takes no more key events, and
     /// the client opens again with the new key.
     retired: AtomicBool,
-    /// This device's first registration is on the way: nothing sealed goes up before the server answers it.
+    /// The host registers this device with the server ([`StoreKeyring::await_registration`]).
+    registers: AtomicBool,
+    /// This device's registration is on the way, the first or one the server lost: nothing sealed goes up before the
+    /// server answers it.
     registering: AtomicBool,
     /// When a space's keys move to an MLS group, and how often an MLS space gets a post-quantum rotation (#186).
     group_keys: RwLock<GroupKeysPolicy>,
@@ -429,6 +432,7 @@ impl StoreKeyring {
             device_id,
             state: RwLock::new(st),
             retired: AtomicBool::new(false),
+            registers: AtomicBool::new(false),
             registering: AtomicBool::new(false),
             group_keys: RwLock::new(GroupKeysPolicy::default()),
             #[cfg(feature = "mls")]
@@ -514,7 +518,18 @@ impl StoreKeyring {
     /// This device is about to be registered by its host: unless it was before, nothing it seals goes up until
     /// [`Self::registration_answered`].
     pub fn await_registration(&self) {
+        self.registers.store(true, Ordering::Relaxed);
         self.registering.store(!self.read(|s| s.pq_registered).unwrap_or(false), Ordering::Relaxed);
+    }
+
+    /// The server may have no registration of this device any more (it was restored, or says so): nothing sealed goes
+    /// up until the host registered it again. Returns `false`, and changes nothing, when no host registers it.
+    pub fn registration_lost(&self) -> bool {
+        let registers = self.registers.load(Ordering::Relaxed);
+        if registers {
+            self.registering.store(true, Ordering::Relaxed);
+        }
+        registers
     }
 
     /// The server answered the registration: it took it, or refused it for good (then it judges what is pushed). Returns
