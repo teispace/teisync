@@ -1176,7 +1176,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   (`pull_rows` records, empty collections skipped, tombstones included), each naming the snapshot's seq and the
   next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for the next. The device
   takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
-  that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
+  that doesn't follow on is refused and the snapshot starts over, unless it is of a run that a later one took the place
+  of, which goes on. Changes that arrive meanwhile start no other run. After the last page it drops the records no page
   named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
   pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
   visibility restriction (§6.3.2), which asks for the snapshot itself. kv collections with `log = "latest"` (§5)
