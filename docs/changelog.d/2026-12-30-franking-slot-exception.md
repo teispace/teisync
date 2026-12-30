@@ -1,0 +1,2 @@
+change: §7.2 names both places where a sealed change's header shows a record id: the franking slot (`ext[1]`) and the series index (`ext[2]`). It called the series index the one exception. Wording only, no change to the format
+why: The franking slot has carried the franked record's id since it was added; found while writing down what the months index shows the server (#175; the owner approved the wording on 2026-12-30)

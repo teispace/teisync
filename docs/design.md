@@ -1349,9 +1349,11 @@ SealedChange
 ```
 
 The server verifies the signature and membership without any key, then stores and orders the ciphertext. Record ids,
-values and mutation names stay inside the ciphertext. The one exception is the **series index** (`SeriesIndexMsg` in
-`ext[2]`, only when the change touches series): the series a change holds chunks of (collection id, parent id, first
-chunk number) and the series it deletes. The server needs it to drop a deleted series' chunks and refuse late ones
+values and mutation names stay inside the ciphertext, with two exceptions. The **franking slot** (`ext[1]`, only when
+the change writes a collection's franking field, §7.6) names the franked record, beside the sender's commitment. The
+**series index** (`SeriesIndexMsg` in `ext[2]`, only when the change touches series) names the series a change holds
+chunks of (collection id, parent id, first chunk number) and the series it deletes. The server needs it to drop a
+deleted series' chunks and refuse late ones
 (§9b). It is authenticated with the header, and every member checks it against the decrypted body and refuses a
 change whose index disagrees, so a device can't hide chunks from a delete or delete what it didn't name. It shows
 the server which parent ids have series and how many chunks, not what is in them. The **kv index** (`KvIndexMsg` in
