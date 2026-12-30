@@ -3159,7 +3159,7 @@ impl Keyring for StoreKeyring {
         // The welcome or the group info this device can join the MLS group from: the key task fetches its tree now.
         #[cfg(feature = "mls")]
         if !changed && KeyPayload::is_mls_bytes(payload) {
-            changed = self.mls_trees_wanted().iter().any(|(s, _)| *s == space);
+            changed = self.mls_waits_for_tree(space);
         }
         Ok(changed)
     }

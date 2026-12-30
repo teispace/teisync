@@ -1215,28 +1215,39 @@ impl StoreKeyring {
     /// each from the server and hand it to [`Self::mls_tree`].
     pub fn mls_trees_wanted(&self) -> Vec<(SpaceId, u32)> {
         let inner = self.mls.lock();
-        let mut out: Vec<(SpaceId, u32)> =
-            inner.spaces.iter().filter_map(|(s, sp)| sp.welcome.as_ref().map(|(e, _, _)| (*s, *e))).collect();
-        for (space, sp) in &inner.spaces {
-            // Holding: its external commit is on its way back, say.
-            if sp.welcome.is_some() || sp.meta.removed || self.holding(*space) {
-                continue;
-            }
-            if !(sp.meta.stale || self.mls_lost(*space, sp)) {
-                continue;
-            }
-            // Not from a group info an external join already failed from.
-            if let Some((e, _)) = sp.info
-                && self.log(*space).is_some_and(|l| self.mls_info_newest(*space, sp, &l))
-                && sp.meta.tried != Some(e)
-                && sp.blocked.is_none_or(|b| {
-                    self.log(*space).is_none_or(|l| b != (e, l.len(), self.certified_by_of(*space).len()))
-                })
-            {
-                out.push((*space, e));
-            }
+        inner.spaces.iter().filter_map(|(s, sp)| self.mls_tree_wanted(*s, sp).map(|e| (*s, e))).collect()
+    }
+
+    /// Whether this device waits for a tree of `space` ([`Self::mls_trees_wanted`]).
+    pub(crate) fn mls_waits_for_tree(&self, space: SpaceId) -> bool {
+        self.mls.lock().spaces.get(&space).is_some_and(|sp| self.mls_tree_wanted(space, sp).is_some())
+    }
+
+    fn mls_tree_wanted(&self, space: SpaceId, sp: &SpaceMls) -> Option<u32> {
+        if let Some((e, _, _)) = &sp.welcome {
+            return Some(*e);
         }
-        out
+        // Holding: its external commit is on its way back, say.
+        if self.holding(space) || !(sp.meta.stale || self.mls_lost(space, sp)) {
+            return None;
+        }
+        let log = self.log(space)?;
+        let e = self.mls_joins_from(space, sp, &log)?;
+        // Not from a group info an external join already failed from, nor while a leaf that must go first is there.
+        let blocked = sp.blocked == Some((e, log.len(), self.certified_by_of(space).len()));
+        (sp.meta.tried != Some(e) && !blocked).then_some(e)
+    }
+
+    /// The epoch whose group info this device may join from by an external commit, as `space`'s `log` stands: the
+    /// newest one's, for a member's device, unless the log owes an epoch first. The server gives anyone else no tree.
+    fn mls_joins_from(&self, space: SpaceId, sp: &SpaceMls, log: &Log) -> Option<u32> {
+        let may = !sp.meta.removed
+            && log.member(&self.account().identity_public()).is_some()
+            && log.group_keys().is_mls()
+            && !log.pending_rotation()
+            && !log.deleted()
+            && self.mls_info_newest(space, sp, log);
+        sp.info.as_ref().filter(|_| may).map(|(e, _)| *e)
     }
 
     /// Whether the newest group info here is the one of the group's newest commit, as an external join needs: built from
@@ -1346,16 +1357,9 @@ impl StoreKeyring {
             return Ok(None);
         }
         // An external join, from the newest group info (no commit came after it; a phase-1 epoch may have).
-        let me = self.account().identity_public();
         let Some(log) = log else { return Ok(None) };
         let Some((info_epoch, info)) = sp.info.clone() else { return Ok(None) };
-        if info_epoch != epoch
-            || !self.mls_info_newest(space, sp, &log)
-            || sp.meta.removed
-            || log.member(&me).is_none()
-            || !log.group_keys().is_mls()
-            || log.pending_rotation()
-        {
+        if self.mls_joins_from(space, sp, &log) != Some(epoch) {
             return Ok(None);
         }
         if tree.is_none() {
@@ -3532,5 +3536,64 @@ mod tests {
         let commit = rotate(&a1, space, false);
         w.post(&mut [&mut a1, &mut b1], commit);
         assert_eq!(b1.ring.mls_trees_wanted(), [(space, n + 3)]);
+    }
+
+    /// Half of a rekey is here: the log owes an epoch, so a device out of step can't join and asks for no tree until the
+    /// rest comes.
+    #[test]
+    fn a_device_out_of_step_wants_no_tree_while_an_epoch_is_due() {
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut w, [mut a1, a2, mut b1, _]) = switched(&alice, &bob);
+        let space = w.space;
+        out_of_step(&b1, space);
+        let n = b1.ring.log(space).unwrap().epoch();
+        a1.ring.note_revoked(&mut a1.store, &[a2.store.device_id()]).unwrap();
+        a1.ring.rotate_box(&mut a1.store, &[]).unwrap();
+        w.log.extend(a1.ring.rekey_events(space).unwrap().unwrap());
+        while !b1.ring.log(space).unwrap().pending_rotation() {
+            assert_eq!(b1.ring.mls_trees_wanted(), [(space, n)]);
+            take_next(&w, &mut b1, 1);
+        }
+        assert_eq!(b1.ring.mls_trees_wanted(), []);
+        w.catch_up(&mut b1);
+        assert_eq!(b1.ring.mls_trees_wanted(), [(space, n + 1)]);
+    }
+
+    /// A device out of step whose account leaves or is removed wants no tree: the server gives it none. Added back, it
+    /// joins again.
+    #[test]
+    fn a_device_out_of_step_wants_no_tree_once_its_account_is_out() {
+        for left in [false, true] {
+            let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+            let (mut w, [mut a1, mut a2, mut b1, _]) = switched(&alice, &bob);
+            let space = w.space;
+            let n = a1.ring.log(space).unwrap().epoch();
+            out_of_step(&b1, space);
+            assert_eq!(b1.ring.mls_trees_wanted(), [(space, n)]);
+            let out = if left {
+                b1.ring.leave_events(space).unwrap()
+            } else {
+                a1.ring.remove_events(space, bob.identity_public()).unwrap()
+            };
+            w.post(&mut [&mut a1, &mut a2, &mut b1], out);
+            assert_eq!(b1.ring.mls_trees_wanted(), [], "left: {left}");
+            if left {
+                let rotation = a1.ring.rotate_events(space).unwrap().unwrap();
+                w.post(&mut [&mut a1, &mut a2, &mut b1], rotation);
+                assert_eq!(b1.ring.mls_trees_wanted(), []);
+            }
+            let tree = w.trees[&n].clone();
+            for t in [None, Some(tree.as_slice())] {
+                assert!(b1.ring.mls_tree(&mut b1.store, space, n, t).unwrap().is_none());
+            }
+
+            let add = a1.ring.add_events(space, &b1.ring.card().unwrap(), 2).unwrap();
+            w.post(&mut [&mut a1, &mut a2, &mut b1], add);
+            let join = w.fetch(&mut [&mut b1]);
+            w.post(&mut [&mut a1, &mut a2, &mut b1], join);
+            let e = a1.ring.log(space).unwrap().epoch();
+            assert!(key(&b1, space, e).is_some(), "left: {left}");
+            assert_eq!(key(&b1, space, e), key(&a1, space, e));
+        }
     }
 }

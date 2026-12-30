@@ -1962,6 +1962,21 @@ mod tests {
         }
     }
 
+    /// A device whose account was removed while it was out of step asks for no tree (the server gives it none): its
+    /// passes go well.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_removed_device_out_of_step_doesnt_fail_its_passes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (keys, _, alice, _, space, _, _) = welcomed(url, true).await;
+        let counts = tree_server(listener, Arc::new(Mutex::new(None)), vec![]);
+        let removal = alice.remove_events(space, keys.ring.account().identity_public()).unwrap();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &removal);
+        keys.mls().await.unwrap();
+        assert_eq!((counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed)), (0, 0));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_conflicting_change_is_built_again_once_the_log_moved_here() {
         let (keys, _) = offline_keys();
