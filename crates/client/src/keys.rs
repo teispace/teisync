@@ -420,8 +420,6 @@ impl StoreKeyring {
         }
         (st.received, st.wraps_due, st.set_aside) = (kept(RECEIVED)?, kept(WRAPS_DUE)?, kept(SET_ASIDE)?);
         st.top_up = !st.boxes.is_empty();
-        #[cfg(feature = "mls")]
-        let logs = st.logs.clone();
         let ring = Self {
             account,
             schema: store.shared_schema(),
@@ -434,7 +432,7 @@ impl StoreKeyring {
             mls: crate::mls::MlsState::default(),
         };
         #[cfg(feature = "mls")]
-        ring.mls_load(store, &logs)?;
+        ring.mls_load(store)?;
         Ok(ring)
     }
 
@@ -813,7 +811,7 @@ impl StoreKeyring {
     /// invitee only moves its box.
     pub fn rekey_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
         // Events this device posted haven't come back yet (its last rekey, say): built now, the rekey would start from
-        // a log behind them, and in an MLS space its commit would replace the one on its way.
+        // a log behind them, and the server would refuse it.
         if self.holding(space) {
             return Ok(None);
         }
@@ -2608,22 +2606,15 @@ impl StoreKeyring {
         self.read(|s| s.epochs.contains_key(&(space, epoch))).unwrap_or(false)
     }
 
-    /// Keeps an epoch key this device derived or opened (outside the event that brought it).
+    /// Takes epoch keys of `space` that the store has now (outside the event that brought them).
     #[cfg(feature = "mls")]
-    pub(crate) fn store_epoch_key(&self, store: &mut Store, key: &EpochKey) -> Result<(), StoreError> {
-        if self.epoch_key_held(key.space, key.epoch) {
-            return Ok(());
-        }
-        let Some(sealed) = self.seal_epoch(key) else { return Ok(()) };
-        store.keyring_update(
-            key.space,
-            &KeyringUpdate { private: true, epoch: Some((key.epoch, sealed)), ..KeyringUpdate::default() },
-        )?;
+    pub(crate) fn hold_epoch_keys(&self, space: SpaceId, keys: Vec<EpochKey>) {
         self.write(|s| {
-            s.private.insert(key.space);
-            s.epochs.insert((key.space, key.epoch), key.clone());
+            if !keys.is_empty() {
+                s.private.insert(space);
+            }
+            s.epochs.extend(keys.into_iter().map(|k| ((space, k.epoch), k)));
         });
-        Ok(())
     }
 
     /// `key` sealed for the store.
@@ -3026,6 +3017,11 @@ impl Keyring for StoreKeyring {
             (Some(Applied::Device(..)), Ok(KeyPayload::Device(_))) => true,
             _ => false,
         };
+        // The log moved on: it may show that the server never took a commit this device kept.
+        #[cfg(feature = "mls")]
+        if let Some(Applied::Member(_, _, log)) = &applied {
+            self.mls_settle(store, space, log)?;
+        }
         let mut u = KeyringUpdate { cursor: Some(seq), ..KeyringUpdate::default() };
         match &applied {
             Some(Applied::Member(i, bytes, _)) => {
