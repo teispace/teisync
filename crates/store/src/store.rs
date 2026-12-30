@@ -12,6 +12,7 @@ use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
+use crate::split::{PART_BYTES, Room, op_bytes, split};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::unknown::Place;
@@ -52,7 +53,7 @@ pub struct Store {
     /// Signs creates in `signed` collections (design §7.8), when the client gave it this device's keys.
     pub(crate) signer: Option<Arc<dyn crate::RecordSigner>>,
     /// Writes that would go to the server are refused ([`Store::close_outbox`]).
-    outbox_closed: bool,
+    pub(crate) outbox_closed: bool,
 }
 
 impl std::fmt::Debug for Store {
@@ -399,7 +400,8 @@ impl Store {
     }
 
     /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
-    /// most `records` records each. Writes nothing when they can't be cut into changes a server takes.
+    /// most `records` records and [`PART_BYTES`] each. Writes nothing when they can't be cut into changes a server
+    /// takes; a record too large for a change goes in one of its own, for the server to judge.
     pub(crate) fn write_ops(
         &mut self,
         space: SpaceId,
@@ -408,15 +410,52 @@ impl Store {
         ops: Vec<Op>,
         records: usize,
     ) -> Result<(), StoreError> {
-        // The server can't read a private space, so it checks no refs there.
-        let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
-        for ops in crate::split::split(&self.schema, ops, records, strict)? {
-            self.write(space, |w| {
-                w.mutation(mutation, 1, args.clone());
-                ops.into_iter().try_for_each(|op| w.push_op(op))
-            })?;
+        for ops in self.parts(space, ops, records, PART_BYTES)? {
+            self.write_part(space, mutation, args, ops)?;
         }
         Ok(())
+    }
+
+    /// One change of [`Store::write_ops`].
+    pub(crate) fn write_part(
+        &mut self,
+        space: SpaceId,
+        mutation: &str,
+        args: &teisync_foundation::Value,
+        ops: Vec<Op>,
+    ) -> Result<(), StoreError> {
+        self.write(space, |w| {
+            w.mutation(mutation, 1, args.clone());
+            ops.into_iter().try_for_each(|op| w.push_op(op))
+        })?;
+        Ok(())
+    }
+
+    /// `ops` cut into changes of at most `records` records and `bytes` bytes for `space`.
+    pub(crate) fn parts(
+        &self,
+        space: SpaceId,
+        ops: Vec<Op>,
+        records: usize,
+        bytes: usize,
+    ) -> Result<Vec<Vec<Op>>, StoreError> {
+        // A set of a field in a merge group writes the group's other fields too, as the record shows them.
+        let weigh = |op: &Op| -> Result<usize, StoreError> {
+            let mut n = op_bytes(op)?;
+            if let Op::Set { coll, rec, tag, .. } = op
+                && let Some(group) = self.schema.by_id(*coll).map(|c| c.merge_group(*tag)).filter(|g| !g.is_empty())
+                && let Some(shown) = load_visible(&self.conn, &self.schema, space, *coll, *rec)?
+            {
+                for tag in group.iter().filter(|t| *t != tag) {
+                    let value = shown.get(*tag).unwrap_or(teisync_foundation::Value::Null);
+                    n += op_bytes(&Op::Set { coll: *coll, rec: *rec, tag: *tag, value })?;
+                }
+            }
+            Ok(n)
+        };
+        // The server can't read a private space, so it checks no refs there.
+        let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
+        split(&self.schema, ops, &Room { records, bytes, weigh: &weigh, strict })
     }
 
     /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the
@@ -594,7 +633,10 @@ impl Store {
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 
-    /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
+    /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone. A part
+    /// of a move or an import that was too large goes again in smaller ones instead ([`Store::copy_records`],
+    /// [`Store::import_local`]), as far as records can be parted; so does one whose strict refs point at records of a
+    /// part that went again.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
         let Some((cs, mut tags)) = unpend(&tx, &self.schema, change, false)? else {
@@ -617,6 +659,11 @@ impl Store {
         // once more: without it the restored server would wait for that turn for ever (design §6.5).
         crate::restore::keep_acked(&tx, cs.space_id, &emptied(&cs), self.wall.now_ms())?;
         tx.commit()?;
+        // A part of a move or an import that can go again does, and leaves the list. Until all of it is written the
+        // list has it, so a crash in between loses nothing.
+        if self.write_again(&cs, code).unwrap_or(false) {
+            self.conn.exec("DELETE FROM _ts_couldnt_sync WHERE change_id = ?1", [change.as_bytes()])?;
+        }
         tags.outbox = true;
         self.notify(&tags);
         Ok(tags)
@@ -905,6 +952,13 @@ pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result
     Ok(())
 }
 
+/// Whether `change` is in the confirmed state (as far as [`crate::applied`] keeps count).
+pub(crate) fn is_applied(conn: &Connection, change: ChangeId) -> Result<bool, StoreError> {
+    let seen =
+        conn.row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [change.as_bytes()], |_| Ok(true)).optional()?;
+    Ok(seen.unwrap_or(false))
+}
+
 pub(crate) fn apply_one(
     conn: &Connection,
     schema: &Schema,
@@ -915,11 +969,7 @@ pub(crate) fn apply_one(
     now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
-    let seen: bool = conn
-        .row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(true))
-        .optional()?
-        .unwrap_or(false);
-    if seen {
+    if is_applied(conn, cs.change_id)? {
         for op in &cs.ops {
             recent::seen_again(conn, schema, space, op, seq)?;
         }

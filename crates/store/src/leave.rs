@@ -10,6 +10,10 @@
 //! server to take the copies before the source lets go; a crash between them leaves records in both, and moving
 //! again finishes the job without writing them twice.
 //!
+//! Strict refs (design §4.2) between moved records come along. [`Store::move_chunks`] puts each record in the chunk of
+//! those its refs point at or a later one, and a ref that an earlier build cleared in the copy, since its record came
+//! in a later chunk, is written when the move goes on ([`Store::copy_records`], [`Store::restore_moved_refs`]).
+//!
 //! What moves: live records of table collections and plain append collections that sync, whose `created_by`
 //! ([`crate::Row::created_by`]) is the leaver. Key-value entries have no author and stay, and so do series chunks
 //! (they live in the log of the space they were written in). Only what this device holds can move: in a space that
@@ -17,15 +21,15 @@
 //! file, which only members of a space that holds it can download (design §9), and nothing commits it to the target
 //! yet.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use teisync_foundation::{CollectionId, FieldTag, RecordId, SpaceId, Value};
-use teisync_merge::{FieldState, Op, Record};
+use teisync_foundation::{ChangeId, CollectionId, FieldTag, Hlc, RecordId, SpaceId, Stamp, Value};
+use teisync_merge::{ChangeSet, FieldState, Op, Record};
 use teisync_schema::{Collection, CollectionKind, sqlite};
 
 use crate::authors::{Author, Authors};
 use crate::import::merge_ops;
-use crate::split::strict_target;
+use crate::split::{circles, key, set_stands_in, strict_target};
 use crate::store::load_visible;
 use crate::{Store, StoreError};
 
@@ -60,20 +64,165 @@ impl Store {
         colls.sort_by_key(|c| c.id);
         let mut out = Vec::new();
         for c in colls {
-            let mut st = self.conn.prepare_cached(&format!(
-                "SELECT _meta FROM {} WHERE _space = ?1 AND _deleted = 0 ORDER BY _created_hlc, id",
-                sqlite::table_name(c)
-            ))?;
-            let rows = st.query_map([space.as_bytes()], |r| r.get::<_, Option<Vec<u8>>>(0))?;
-            for meta in rows {
-                let Some(meta) = meta? else { continue };
-                let rec: Record = crate::codec::dec(&meta)?;
+            self.each_record(space, c, false, |rec| {
                 if authors.of_record(space, &rec)?.0 == Some(author) {
                     out.push(RecordRef { collection: c.name.clone(), id: rec.id });
                 }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// Runs `f` on the records of `c` in `space` this device holds, live ones or those in Trash, in creation order.
+    fn each_record(
+        &self,
+        space: SpaceId,
+        c: &Collection,
+        deleted: bool,
+        mut f: impl FnMut(Record) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT _meta FROM {} WHERE _space = ?1 AND _deleted = ?2 ORDER BY _created_hlc, id",
+            sqlite::table_name(c)
+        ))?;
+        let rows = st.query_map((space.as_bytes(), deleted), |r| r.get::<_, Option<Vec<u8>>>(0))?;
+        for meta in rows {
+            if let Some(meta) = meta? {
+                f(crate::codec::dec(&meta)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `records` of `from` in the chunks to move them in, about [`LEAVE_CHUNK`] each: as they are, but each record
+    /// with those its strict refs point at or after them, and records that point at each other in a circle in one
+    /// chunk, however many they are. So [`Store::copy_records`] of one chunk after the other leaves out no strict ref
+    /// to a record that moves. Fails with [`StoreError::Unknown`] for a collection the schema lacks.
+    pub fn move_chunks(&self, from: SpaceId, records: &[RecordRef]) -> Result<Vec<Vec<RecordRef>>, StoreError> {
+        let colls = records.iter().map(|r| self.moving_collection(r)).collect::<Result<Vec<_>, _>>()?;
+        let strict: BTreeMap<CollectionId, Vec<FieldTag>> = colls.iter().map(|c| (c.id, strict_refs(c))).collect();
+        if strict.values().all(Vec::is_empty) {
+            return Ok(records.chunks(LEAVE_CHUNK).map(<[_]>::to_vec).collect());
+        }
+        let at: BTreeMap<(CollectionId, RecordId), usize> =
+            records.iter().zip(&colls).enumerate().map(|(i, (r, c))| ((c.id, r.id), i)).collect();
+        let mut targets = Vec::with_capacity(records.len());
+        for (r, c) in records.iter().zip(&colls) {
+            let tags = strict.get(&c.id).map(Vec::as_slice).unwrap_or_default();
+            let mine = if tags.is_empty() { None } else { load_visible(&self.conn, &self.schema, from, c.id, r.id)? };
+            let target = |tag: &FieldTag| {
+                let value = mine.as_ref()?.get(*tag)?;
+                at.get(&strict_target(&self.schema, c.id, *tag, &value)?).copied()
+            };
+            targets.push(tags.iter().filter_map(target).collect::<Vec<_>>());
+        }
+        let mut out: Vec<Vec<RecordRef>> = Vec::new();
+        for circle in circles(&targets) {
+            let circle: Vec<RecordRef> = circle.into_iter().filter_map(|i| records.get(i).cloned()).collect();
+            match out.last_mut() {
+                Some(last) if last.len() + circle.len() <= LEAVE_CHUNK => last.extend(circle),
+                _ => out.push(circle),
             }
         }
         Ok(out)
+    }
+
+    /// Writes into the copies in `to` the strict refs a move by an earlier build left out of them, for records of
+    /// `author` that have left `from` already: it moved records in the order of their creation, and wrote null for a
+    /// ref to one that came in a later chunk. Only a null the copy was made with is written over, and only when the
+    /// record it pointed at is live in `to`. Returns how many refs it wrote. ([`Store::copy_records`] does the same for
+    /// records still live in `from`.)
+    pub fn restore_moved_refs(&mut self, from: SpaceId, to: SpaceId, author: Author) -> Result<usize, StoreError> {
+        let mut ops = Vec::new();
+        {
+            let mut authors = Authors::new(self)?;
+            for c in self.schema.collections.values().filter(|c| c.sync && !strict_refs(c).is_empty()) {
+                self.each_record(from, c, true, |mine| {
+                    if mine.moved_to != Some(to) || authors.of_record(from, &mine)?.0 != Some(author) {
+                        return Ok(());
+                    }
+                    if let Some(theirs) =
+                        load_visible(&self.conn, &self.schema, to, c.id, mine.id)?.filter(|t| !t.is_deleted())
+                    {
+                        ops.extend(self.hooked(to, lost_refs(c, &mine, &theirs), &BTreeSet::new())?);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let n = ops.len();
+        self.write_ops(to, LEAVE_MUTATION, &Value::from(to.to_string()), ops, LEAVE_CHUNK)?;
+        Ok(n)
+    }
+
+    /// How many copies of a move from `from` to `to` the server refused ([`Store::couldnt_sync`]) and that are still
+    /// missing: a record of the change isn't in `to` with its values in `from`. Once the move went on and wrote them
+    /// again, the earlier refusal is still listed but counts no more.
+    pub fn refused_copies(&self, from: SpaceId, to: SpaceId) -> Result<usize, StoreError> {
+        self.refused_parts(from, to, to)
+    }
+
+    /// How many changes with the tombstones of a move from `from` to `to` ([`Store::mark_moved`]) the server refused
+    /// and that are still missing: a record of the change is live in `from`.
+    pub fn refused_marks(&self, from: SpaceId, to: SpaceId) -> Result<usize, StoreError> {
+        self.refused_parts(from, to, from)
+    }
+
+    fn refused_parts(&self, from: SpaceId, to: SpaceId, space: SpaceId) -> Result<usize, StoreError> {
+        let mut n = 0;
+        for (cs, _, _) in self.couldnt_sync()? {
+            if cs.space_id == space
+                && cs.mutation.as_ref().is_some_and(|m| m.name == LEAVE_MUTATION)
+                && self.still_missing(from, to, &cs)?
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    fn still_missing(&self, from: SpaceId, to: SpaceId, cs: &ChangeSet) -> Result<bool, StoreError> {
+        // One the server refused when it went again after a restore (design §6.5) still shows here.
+        if crate::store::is_applied(&self.conn, cs.change_id)? {
+            return Ok(true);
+        }
+        let stamp = Stamp::new(cs.hlc, cs.device_id);
+        for (coll, rec) in cs.ops.iter().filter_map(key).collect::<BTreeSet<_>>() {
+            let Some(c) = self.schema.by_id(coll) else { return Ok(true) };
+            let mine = load_visible(&self.conn, &self.schema, from, coll, rec)?;
+            if cs.space_id == from {
+                if mine.is_none_or(|m| !m.is_deleted() || wrote(&m, stamp)) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let theirs = load_visible(&self.conn, &self.schema, to, coll, rec)?;
+            let lacks = match (&mine, &theirs) {
+                // Deleted where it was, rather than moved: nothing to bring over.
+                (Some(m), _) if m.is_deleted() && m.moved_to != Some(to) => false,
+                (Some(m), Some(t)) => {
+                    wrote(t, stamp) || (!t.is_deleted() && self.adds(to, c, t, move_ops(c, m, Some(t)))?)
+                }
+                // Moved here from another space, and written again since.
+                (None, Some(t)) => wrote(t, stamp),
+                _ => true,
+            };
+            if lacks {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `ops`, written now, would change what `theirs` in `to` shows.
+    fn adds(&self, to: SpaceId, c: &Collection, theirs: &Record, ops: Vec<Op>) -> Result<bool, StoreError> {
+        let mut after = theirs.clone();
+        let now = Stamp::new(Hlc::from_u64(u64::MAX), self.device_id());
+        for op in self.hooked(to, ops, &BTreeSet::new())? {
+            after.apply(&op, now, ChangeId::new_random(), &|t| c.merge_kind(t), c.delete)?;
+        }
+        Ok(after.redirect != theirs.redirect || after.fields.keys().any(|t| after.get(*t) != theirs.get(*t)))
     }
 
     /// Moves `records` from `from` to `to` (see the module docs): [`Store::copy_records`], then
@@ -87,8 +236,12 @@ impl Store {
 
     /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or
     /// brings `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote.
-    /// Past [`teisync_merge::MAX_CHANGE_OPS`] ops it writes several changes, each record after those its strict refs
-    /// point at. Fails with [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a
+    /// Past [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
+    /// writes several changes, each record after those its strict refs point at. A record too large for a change goes in
+    /// one of its own: a server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone.
+    ///
+    /// A strict ref to a record that is neither among `records` nor live in `to` is left out. Copying in the chunks
+    /// [`Store::move_chunks`] makes leaves out only those to records that stay behind. Fails with [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a
     /// collection the schema lacks, and [`StoreError::TooLarge`], with nothing written, when more records than one
     /// change holds point strict refs at each other in a circle that can't be written in steps.
     pub fn copy_records(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
@@ -98,11 +251,10 @@ impl Store {
         let moving: BTreeSet<(CollectionId, RecordId)> = live.iter().map(|(c, r)| (c.id, r.id)).collect();
         for (c, mine) in live {
             let theirs = load_visible(&self.conn, &self.schema, to, c.id, mine.id)?;
-            let more = move_ops(c, &mine, theirs.as_ref());
+            let more = self.hooked(to, move_ops(c, &mine, theirs.as_ref()), &moving)?;
             n += usize::from(!more.is_empty());
             ops.extend(more);
         }
-        self.unhook_strict_refs(to, &mut ops, &moving)?;
         self.write_ops(to, LEAVE_MUTATION, &Value::from(to.to_string()), ops, usize::MAX)?;
         Ok(n)
     }
@@ -121,22 +273,22 @@ impl Store {
         Ok(n)
     }
 
-    /// Leaves out of the copies strict refs (design §4.2) to records that neither come along nor live in `to`: null
+    /// `ops` without the strict refs (design §4.2) to records that neither come along nor live in `to`: null
     /// in a create, no write in an update. The server of a readable or server space refuses a reference to no live
     /// record, which would stop the move for good.
-    fn unhook_strict_refs(
+    fn hooked(
         &self,
         to: SpaceId,
-        ops: &mut Vec<Op>,
+        ops: Vec<Op>,
         moving: &BTreeSet<(CollectionId, RecordId)>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<Op>, StoreError> {
         let dangles = |coll: CollectionId, tag: FieldTag, value: &Value| -> Result<bool, StoreError> {
             let Some(target) = strict_target(&self.schema, coll, tag, value) else { return Ok(false) };
             Ok(!moving.contains(&target)
                 && load_visible(&self.conn, &self.schema, to, target.0, target.1)?.is_none_or(|r| r.is_deleted()))
         };
         let mut keep = Vec::with_capacity(ops.len());
-        for mut op in ops.drain(..) {
+        for mut op in ops {
             let coll = op.collection();
             match &mut op {
                 Op::Set { tag, value, .. } if dangles(coll, *tag, value)? => continue,
@@ -151,8 +303,15 @@ impl Store {
             }
             keep.push(op);
         }
-        *ops = keep;
-        Ok(())
+        Ok(keep)
+    }
+
+    /// The collection of a record that moves.
+    fn moving_collection(&self, r: &RecordRef) -> Result<&Collection, StoreError> {
+        self.schema
+            .collection(&r.collection)
+            .filter(|c| c.kind != CollectionKind::Kv)
+            .ok_or_else(|| StoreError::Unknown { what: "collection", name: r.collection.clone() })
     }
 
     /// Those of `records` live in `from`, with their collections.
@@ -167,11 +326,7 @@ impl Store {
         }
         let mut out = Vec::new();
         for r in records {
-            let c = self
-                .schema
-                .collection(&r.collection)
-                .filter(|c| c.kind != CollectionKind::Kv)
-                .ok_or_else(|| StoreError::Unknown { what: "collection", name: r.collection.clone() })?;
+            let c = self.moving_collection(r)?;
             if let Some(mine) = load_visible(&self.conn, &self.schema, from, c.id, r.id)?.filter(|m| !m.is_deleted()) {
                 out.push((c, mine));
             }
@@ -195,6 +350,7 @@ fn move_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
         live.deleted.0 = false;
     }
     ops.extend(merge_ops(c, mine, Some(&live)));
+    ops.extend(lost_refs(c, mine, &live));
     for (&tag, state) in &mine.fields {
         match (state, live.fields.get(&tag)) {
             (FieldState::Counter(m), Some(FieldState::Counter(t))) => {
@@ -217,4 +373,42 @@ fn move_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
         }
     }
     ops
+}
+
+/// The strict ref fields of a collection.
+fn strict_refs(c: &Collection) -> Vec<FieldTag> {
+    c.live_fields().into_iter().filter(|f| f.strict).map(|f| f.tag).collect()
+}
+
+/// Sets of the strict refs `mine` has and its copy was made without: null since the copy's create, though `mine` pointed
+/// at a record before that. Someone who cleared the ref since wrote a later null. Only where a set does what the create
+/// would have done.
+fn lost_refs(c: &Collection, mine: &Record, theirs: &Record) -> Vec<Op> {
+    let lost = |tag: &FieldTag| {
+        let Some(FieldState::Register { value: Value::Null, stamp }) = theirs.fields.get(tag) else { return None };
+        let Some(FieldState::Register { value: value @ Value::Uuid(_), stamp: before }) = mine.fields.get(tag) else {
+            return None;
+        };
+        (theirs.created == Some(*stamp) && before <= stamp).then(|| Op::Set {
+            coll: c.id,
+            rec: mine.id,
+            tag: *tag,
+            value: value.clone(),
+        })
+    };
+    strict_refs(c).iter().filter(|tag| set_stands_in(c, **tag)).filter_map(lost).collect()
+}
+
+/// Whether a write at `stamp` shows in `r`: its create, its deletion or the value of a field.
+fn wrote(r: &Record, stamp: Stamp) -> bool {
+    r.created == Some(stamp)
+        || r.deleted == (true, stamp)
+        || r.fields.values().any(|f| match f {
+            FieldState::Register { stamp: at, .. }
+            | FieldState::Review { stamp: at, .. }
+            | FieldState::Ranked { stamp: at, .. }
+            | FieldState::Claim { stamp: at, .. } => *at == stamp,
+            FieldState::Map(keys) => keys.values().any(|(at, _)| *at == stamp),
+            _ => false,
+        })
 }

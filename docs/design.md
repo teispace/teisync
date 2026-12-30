@@ -2184,14 +2184,19 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - Devices show them on rows (C ABI `Row.created_by`, `Row.updated_by`: 16 bytes for an account, 32 for an
     identity) and in export lines; the read API and the server's exports show account ids.
   - **Leaving with one's records** (`Client::leave_with`, C ABI 330). A device operation, not a wire op:
-    - It moves the live records of `from` whose `created_by` is this account to `to`, at most 200 records per
-      change. Each becomes a create with the same id and its values as merged (other members' edits included), and a
-      `Move` tombstone in `from` names `to` (§4.6).
+    - It moves the live records of `from` whose `created_by` is this account to `to`, about 200 records at a time
+      and in changes that fit the server's limits (§8.4). Each becomes a create with the same id and its values as
+      merged (other members' edits included), and a `Move` tombstone in `from` names `to` (§4.6).
+    - A record goes with those its strict refs point at or after them, so refs between moved records come along;
+      only a ref to a record that stays behind is left out (§4.2).
     - Records others created stay, and so do kv entries and series chunks. Only records the device holds move.
     - A record `to` already has gets only the values it lacks and comes out of Trash, so a call cut short finishes
-      on the next one without writing anything twice.
+      on the next one without writing anything twice. That holds for a call an older build began, too: it wrote null
+      for a strict ref to a record of a later change, and the next call writes the ref, unless someone cleared the
+      field in `to` since.
     - The copies go first, and the server takes them, before the tombstones; a refused copy (the leaver may not
-      write `to`) stops it with the records still in `from`. It then leaves `from` when it is private and nothing
+      write `to`, or one record is too large for a change) stops it with the records still in `from`. A refusal stops
+      later calls only while its records are missing in `to`. It then leaves `from` when it is private and nothing
       was refused. A readable space's membership belongs to the app's backend.
     - Files attached to moved records stay held by `from` alone: once out of it, the leaver can't download them until
       `to` holds them, which nothing does yet.
@@ -2546,7 +2551,7 @@ On the device (the engine and the Rust SDK; the bindings sit on top of them):
 | Where | Default | At the bound |
 |---|---|---|
 | One push from the outbox | 100 changes and 1 MiB of stored bodies | The rest wait for the next push; a single larger change goes alone. The batch stays well under the server's frame limit |
-| Ops in one write | 10,000 | The write fails with `too_large` and changes nothing. A move, an import or a copy of more goes as several changes, each record after those its strict refs point at. Records that point at each other in a circle go in one; a circle of more is written in steps where a later set does the same as the create, and refused whole where not (an `immutable` ref, write rules on the collection) |
+| Ops in one write | 10,000 | The write fails with `too_large` and changes nothing. A move, an import or a copy of more, or of more than 1 MiB as sealed, goes as several changes, each record after those its strict refs point at. Records that point at each other in a circle go in one; a circle of more is written in steps where a later set does the same as the create, and refused whole where not (an `immutable` ref, write rules on the collection) |
 | Writes waiting for the background task | one flag per space | Coalesced: "this space has something to push" |
 | Ephemeral messages waiting for the background task | the newest per space and channel, 64 channels | A newer message replaces the waiting one; past 64 channels a message is dropped (it would arrive stale anyway) |
 | A frame waiting for the connection | 30 s | The connection counts as gone; the engine reconnects with backoff |
@@ -2780,9 +2785,14 @@ export class TeisyncEvents {
       elements, and counters the target lacks.
     - kv entries merge by stamp.
     - Series chunks the target lacks are appended in order, one change each.
-    The writes are ordinary changes named `space.import` v1, at most 100 records each (more only for records whose
-    strict refs point at each other). The result lists likely duplicates: target records with the same synced values
-    under another id. A batch move is an import followed by `delete_local_space`.
+    The writes are ordinary changes named `space.import` v1, at most 100 records and 1 MiB each (more only for one
+    record, or records whose strict refs point at each other). The handshake doesn't say how large a change the server
+    takes. So when it refuses a part of an import or a move as `too_large`, the device writes the part's records again
+    in changes half as large, down to one record, and after them those a strict ref made wait (`missing_ref`), unless
+    something else wrote the records since. A record too large by itself is listed in "Couldn't sync" and stays in the
+    local space. The result lists likely duplicates: target records with the same synced values
+    under another id. A batch move is an import followed by `delete_local_space`, once the import has synced: a record
+    the server refused is then only in "Couldn't sync".
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **History, undo and Trash** (#172; C ABI 380 to 382) are device features, so they work offline and in private
   spaces, where the server can't help:

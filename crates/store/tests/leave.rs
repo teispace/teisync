@@ -6,10 +6,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_foundation::{AccountId, Clock, Seq, SpaceId, Value};
+use teisync_foundation::{AccountId, Clock, RecordId, Seq, SpaceId, Value};
 use teisync_merge::{MAX_CHANGE_OPS, Op};
 use teisync_schema::Schema;
-use teisync_store::{Author, LEAVE_MUTATION, RecordRef, Store};
+use teisync_store::{Author, LEAVE_CHUNK, LEAVE_MUTATION, RecordRef, Store};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -268,5 +268,207 @@ fn a_large_copy_or_import_goes_as_several_changes() {
             assert!(matches!(sent[0].ops[0], Op::Create { rec, .. } if rec == refs[99].id));
         }
         assert_eq!(copy(&mut s, &refs), []);
+    }
+}
+
+const LINKED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true } }
+"#;
+
+/// A member of a team space who leaves for a space of their own, with notes that have strict refs.
+fn linked() -> (Store, AccountId, SpaceId, SpaceId) {
+    let schema = Arc::new(Schema::from_toml(LINKED).unwrap());
+    let mut s = Store::open_in_memory(schema, Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap();
+    let alice = AccountId::new_random();
+    s.set_grants(alice, &[]).unwrap();
+    (s, alice, SpaceId::new_v7(1), SpaceId::new_v7(2))
+}
+
+fn at(id: RecordId) -> Value {
+    Value::Uuid(*id.as_bytes())
+}
+
+fn note(id: RecordId) -> RecordRef {
+    RecordRef { collection: "note".into(), id }
+}
+
+/// An app built before moves went in the order of their strict refs wrote null for one to a record of a later change
+/// and was stopped halfway. Going on, the ref is written: into the copy of a record still in the source, and into
+/// the copy of one the source already let go of. A ref cleared in the target since stays cleared.
+#[test]
+fn a_half_done_move_gets_the_strict_refs_it_lost_back() {
+    let (mut s, alice, team, mine) = linked();
+    let (last, _) = s.write(team, |w| w.create("note", [("body", "last".into())])).unwrap();
+    let ids: Vec<_> = (0..3)
+        .map(|_| s.write(team, |w| w.create("note", [("body", "a".into()), ("next", at(last))])).unwrap().0)
+        .collect();
+    // As that app wrote it: the copies with null, and the tombstone of the first two.
+    s.write(mine, |w| {
+        w.mutation(LEAVE_MUTATION, 1, Value::Null);
+        ids.iter().try_for_each(|id| w.create_with_id("note", *id, [("body", "a".into()), ("next", Value::Null)]))
+    })
+    .unwrap();
+    assert_eq!(s.mark_moved(team, mine, &[note(ids[0]), note(ids[1])]).unwrap(), 2);
+    // The person has since pointed the second at nothing on purpose.
+    s.write(mine, |w| w.set("note", ids[1], "next", Value::Null)).unwrap();
+
+    let own = s.records_created_by(team, Author::Account(alice)).unwrap();
+    assert_eq!(own.len(), 2);
+    for chunk in s.move_chunks(team, &own).unwrap() {
+        s.copy_records(team, mine, &chunk).unwrap();
+    }
+    assert_eq!(s.restore_moved_refs(team, mine, Author::Account(alice)).unwrap(), 1);
+    let next = |s: &Store, id| s.get(mine, "note", id).unwrap().unwrap().get("next");
+    assert_eq!([next(&s, ids[0]), next(&s, ids[1]), next(&s, ids[2])], [at(last), Value::Null, at(last)]);
+
+    // Nothing is written twice.
+    let before = s.pending(mine, 100).unwrap();
+    for chunk in s.move_chunks(team, &own).unwrap() {
+        s.copy_records(team, mine, &chunk).unwrap();
+    }
+    assert_eq!(s.restore_moved_refs(team, mine, Author::Account(alice)).unwrap(), 0);
+    assert_eq!(s.pending(mine, 100).unwrap(), before);
+}
+
+/// The chunks of a move: each record in the same one as those its strict refs point at, or a later one; a circle in
+/// one, however many it has; and otherwise in the order they came.
+#[test]
+fn the_chunks_of_a_move_follow_strict_refs() {
+    let (mut s, alice, team, _) = linked();
+    let ids: Vec<_> = (0..900).map(RecordId::new_v7).collect();
+    // The first 300 have none; a chain of 300, each pointing at the next; a circle of 300.
+    let next = |i: usize| match i {
+        0..300 | 599 => Value::Null,
+        899 => at(ids[600]),
+        _ => at(ids[i + 1]),
+    };
+    s.write(team, |w| {
+        ids.iter().enumerate().try_for_each(|(i, id)| w.create_with_id("note", *id, [("next", next(i))]))
+    })
+    .unwrap();
+    let own = s.records_created_by(team, Author::Account(alice)).unwrap();
+    let chunks = s.move_chunks(team, &own).unwrap();
+    assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [LEAVE_CHUNK, LEAVE_CHUNK, LEAVE_CHUNK, 300]);
+    let chunk_of = |id: &RecordId| chunks.iter().position(|c| c.iter().any(|r| r.id == *id)).unwrap();
+    for i in 300..899 {
+        if i != 599 {
+            assert!(chunk_of(&ids[i + 1]) <= chunk_of(&ids[i]), "note {i}");
+        }
+    }
+    assert_eq!(chunks[0], own[..LEAVE_CHUNK]);
+}
+
+/// The copies a stop leaves half written are complete as far as they go, and moving on writes only the rest.
+#[test]
+fn a_move_stopped_between_chunks_goes_on_with_its_strict_refs() {
+    let (mut s, alice, team, mine) = linked();
+    let ids: Vec<_> = (0..500).map(RecordId::new_v7).collect();
+    let next = |i: usize| ids.get(i + 1).map_or(Value::Null, |id| at(*id));
+    s.write(team, |w| {
+        ids.iter().enumerate().try_for_each(|(i, id)| w.create_with_id("note", *id, [("next", next(i))]))
+    })
+    .unwrap();
+    for stop in [1, usize::MAX] {
+        let own = s.records_created_by(team, Author::Account(alice)).unwrap();
+        for chunk in s.move_chunks(team, &own).unwrap().iter().take(stop) {
+            s.copy_records(team, mine, chunk).unwrap();
+        }
+        let copies = s.list(mine, "note", false).unwrap();
+        assert_eq!(copies.len(), if stop == 1 { LEAVE_CHUNK } else { 500 });
+        for row in copies {
+            let i = ids.iter().position(|id| *id == row.id).unwrap();
+            assert_eq!(row.get("next"), next(i), "note {i}, stop {stop}");
+        }
+    }
+    let made: usize = s.pending(mine, 100).unwrap().iter().map(|cs| cs.ops.len()).sum();
+    assert_eq!(made, 500, "one create each");
+}
+
+/// Which refusals of a move still matter: those whose records are missing in the target, or that this device shows
+/// though the server doesn't have them.
+#[test]
+fn a_refused_copy_counts_until_its_records_are_there() {
+    let (mut s, _, team, mine) = linked();
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut make = |s: &mut Store, body: &str| s.write(team, |w| w.create("note", [("body", body.into())])).unwrap().0;
+    let [a, b, c] = ["a", "b", "c"].map(|n| make(&mut s, n));
+    let refuse = |s: &mut Store, space| {
+        let change = s.pending(space, 100).unwrap().last().unwrap().change_id;
+        s.reject(change, "forbidden", "not yet").unwrap();
+    };
+    s.copy_records(team, mine, &[note(a)]).unwrap();
+    refuse(&mut s, mine);
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
+    // Copied again, it counts no more, and neither does the tombstone after its own second try.
+    s.copy_records(team, mine, &[note(a)]).unwrap();
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
+    s.mark_moved(team, mine, &[note(a)]).unwrap();
+    refuse(&mut s, team);
+    assert_eq!((s.refused_copies(team, mine).unwrap(), s.refused_marks(team, mine).unwrap()), (0, 1));
+    s.mark_moved(team, mine, &[note(a)]).unwrap();
+    assert_eq!((s.refused_copies(team, mine).unwrap(), s.refused_marks(team, mine).unwrap()), (0, 0));
+
+    // Marked before its copy was refused: live in neither space, so it counts.
+    s.move_records(team, mine, &[note(b)]).unwrap();
+    refuse(&mut s, mine);
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
+    // Edits of a copy the server refused count too, until they are there.
+    s.write(team, |w| w.restore("note", b)).unwrap();
+    s.copy_records(team, mine, &[note(b)]).unwrap();
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
+    s.write(team, |w| w.set("note", b, "body", "edited")).unwrap();
+    s.copy_records(team, mine, &[note(b)]).unwrap();
+    refuse(&mut s, mine);
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 2, "both changes wrote a record that lacks something");
+    s.copy_records(team, mine, &[note(b)]).unwrap();
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
+
+    // Deleted where it was: nothing to bring over any more.
+    s.copy_records(team, mine, &[note(c)]).unwrap();
+    refuse(&mut s, mine);
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
+    s.write(team, |w| w.delete("note", c)).unwrap();
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
+
+    // Taken once and refused after a server restore: shown here, but the server doesn't have it.
+    let d = make(&mut s, "d");
+    s.copy_records(team, mine, &[note(d)]).unwrap();
+    for (seq, cs) in s.pending(mine, 100).unwrap().iter().enumerate() {
+        s.ack(cs.change_id, Seq(seq as u64 + 1)).unwrap();
+    }
+    s.note_backend_epoch([2; 16]).unwrap();
+    let again = s.pending_within(mine, 100, usize::MAX).unwrap().last().unwrap().change_id;
+    s.reject(again, "forbidden", "no").unwrap();
+    assert!(s.get(mine, "note", d).unwrap().is_some_and(|r| !r.deleted));
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
+}
+
+/// A part refused as too large goes again only while nothing else wrote its records: an edit made since stays.
+#[test]
+fn a_refused_part_does_not_go_again_over_an_edit() {
+    for edited in [false, true] {
+        let (mut s, _, _, mine) = linked();
+        let ids: Vec<_> = (0..4).map(RecordId::new_v7).collect();
+        let (_, change) = s
+            .write(mine, |w| {
+                w.mutation(LEAVE_MUTATION, 1, Value::Null);
+                ids.iter().try_for_each(|id| w.create_with_id("note", *id, [("body", "x".repeat(100).into())]))
+            })
+            .unwrap();
+        if edited {
+            s.write(mine, |w| w.set("note", ids[1], "body", "newer")).unwrap();
+        }
+        s.reject(change.unwrap(), "too_large", "").unwrap();
+        let sent: Vec<_> = s.pending(mine, 100).unwrap().iter().map(|cs| cs.ops.len()).collect();
+        if edited {
+            assert_eq!((sent, s.couldnt_sync().unwrap().len()), (vec![1], 1));
+            assert_eq!(s.get(mine, "note", ids[1]).unwrap().unwrap().get("body"), Value::from("newer"));
+        } else {
+            assert_eq!((sent.iter().sum::<usize>(), s.couldnt_sync().unwrap()), (4, vec![]));
+            assert!(sent.len() >= 2, "{sent:?}");
+        }
     }
 }

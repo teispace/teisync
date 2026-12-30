@@ -40,6 +40,12 @@ it. A change an older app build queued with more is refused by the server for go
 with the reason; the app's other changes go on. A backend write of more is answered `400`. Servers can set another
 limit (`[limits] max_change_ops`), but the SDK keeps to 10,000.
 
+Moves (`leave_with`) and imports of large records no longer end in "Couldn't sync" for being over 1 MiB together: they
+go in changes that fit. Parts an older app build left in the outbox are cut up when the server refuses them. Parts it
+already refused are written by the next `leave_with` or `import_local`, which also gives moved records back the strict
+refs an older build cleared because the record they point at moved in a later change. That needs the source space: once
+an older build has left a private space, or the app has deleted the local one, there is nothing to restore from.
+
 A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
 push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits
 2 seconds first when the answer starts with a change refused for good.

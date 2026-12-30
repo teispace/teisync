@@ -1,0 +1,2 @@
+change: §14.1 G1: leaving a space with one's records moves them in the order of their strict refs, and a call gives back refs an older build cleared; an earlier refusal stops it only while its records are missing. §8b, §8.4: moves and imports go in changes of at most 1 MiB, and a part the server still finds too large goes again in smaller ones
+why: a strict ref to a record of a later change was cleared without a word, and a move or import of large records was refused whole, which stranded them

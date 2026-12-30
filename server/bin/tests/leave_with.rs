@@ -163,3 +163,87 @@ async fn a_member_leaves_with_the_records_it_created() {
     assert!(a.has_key(other).unwrap(), "she is still in it");
     assert_eq!(note(&a, other, stays).map(|n| n.0), Some(false), "and so is her note: the copies came first");
 }
+
+const LINKED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true }, more = { tag = 3, type = "text" } }
+"#;
+
+/// A server, a live client of one account, and two readable spaces that account writes.
+async fn one_member() -> (common::Running, Client, SpaceId, SpaceId) {
+    let server = common::start(LINKED).await;
+    let name = common::subject("alice");
+    let c = Client::open(
+        Config::new(Arc::new(Schema::from_toml(LINKED).unwrap()))
+            .path(server.dir.join("alice.db"))
+            .token(common::token(&name))
+            .server(format!("http://{}", server.addr)),
+        WsTransport::new(format!("ws://{}/v1/sync", server.addr)),
+    )
+    .unwrap();
+    c.start();
+    let (team, mine) = (readable(&server.addr, &[&name]).await, readable(&server.addr, &[&name]).await);
+    live(&c).await;
+    eventually("both spaces are known", || {
+        let known = c.spaces().unwrap();
+        [team, mine].iter().all(|s| known.iter().any(|g| g.space == *s))
+    })
+    .await;
+    (server, c, team, mine)
+}
+
+fn at(id: RecordId) -> Value {
+    Value::Uuid(*id.as_bytes())
+}
+
+/// Strict refs between records that move in different changes: every one is still there afterwards, whichever way it
+/// points, in a circle of more records than one of the changes holds too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strict_refs_across_the_changes_of_a_move_survive() {
+    let (_server, a, team, mine) = one_member().await;
+    // A chain of 450 (each points at the one made after it), then a circle of 250.
+    let ids: Vec<RecordId> = (0..700).map(RecordId::new_v7).collect();
+    let next = |i: usize| match i {
+        449 => None,
+        699 => Some(ids[450]),
+        _ => Some(ids[i + 1]),
+    };
+    a.write(team, |w| {
+        ids.iter()
+            .enumerate()
+            .try_for_each(|(i, id)| w.create_with_id("note", *id, [("next", next(i).map_or(Value::Null, at))]))
+    })
+    .unwrap();
+    let out = a.leave_with(team, mine, Duration::from_secs(30)).await.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (700, 0, 0, false));
+    for (i, id) in ids.iter().enumerate() {
+        let row = a.read(|s| s.get(mine, "note", *id)).unwrap().unwrap();
+        assert_eq!((row.deleted, row.get("next")), (false, next(i).map_or(Value::Null, at)), "note {i}");
+    }
+    assert_eq!(live_notes(&a, team), vec![]);
+}
+
+/// A record too large for one change keeps the member there, with every record; once the person made it smaller, the
+/// same call finishes, though the earlier refusal is still listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_goes_on_after_a_refused_record_is_made_smaller() {
+    let (_server, a, team, mine) = one_member().await;
+    let half = || Value::from("x".repeat(600 << 10));
+    let (big, _) = a.write(team, |w| w.create("note", [("body", half())])).unwrap();
+    a.write(team, |w| w.set("note", big, "more", half())).unwrap();
+    let (small, _) = a.write(team, |w| w.create("note", [("body", "small".into())])).unwrap();
+    for refused in [1, 2] {
+        let out = a.leave_with(team, mine, Duration::from_secs(30)).await.unwrap();
+        assert_eq!((out.moved, out.pending, out.refused, out.left), (0, 0, refused, false));
+        assert_eq!(live_notes(&a, team).len(), 2, "both are still in the team space");
+        assert_eq!(live_notes(&a, mine), [small]);
+    }
+    assert!(a.read(|s| s.couldnt_sync()).unwrap().iter().all(|(_, code, _)| code == "too_large"));
+
+    a.write(team, |w| w.set("note", big, "more", "less")).unwrap();
+    let out = a.leave_with(team, mine, Duration::from_secs(30)).await.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (2, 0, 0, false));
+    assert_eq!((live_notes(&a, team).len(), live_notes(&a, mine).len()), (0, 2));
+}

@@ -1,11 +1,11 @@
 //! Leaving a space with one's own records (#156): the records this account created in a space move to another one,
-//! a chunk at a time ([`teisync_store::LEAVE_CHUNK`] records per change), and once the server has every move, a
+//! a chunk at a time ([`teisync_store::Store::move_chunks`]), and once the server has every move, a
 //! private space is left. See [`teisync_store::Store::move_records`] for what moves and how.
 
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use teisync_store::{Author, LEAVE_CHUNK, LEAVE_MUTATION};
+use teisync_store::Author;
 
 use crate::{Client, Error, SpaceId, Store};
 
@@ -20,8 +20,10 @@ pub struct LeftWith {
     pub moved: usize,
     /// Changes of the two spaces the server didn't have yet when the call stopped waiting.
     pub pending: usize,
-    /// Changes of a move between the two spaces the server refused ([`Store::couldnt_sync`]): while any is there,
-    /// it doesn't leave, since the records it refused would be lost to this account.
+    /// Changes of a move between the two spaces the server refused ([`Store::couldnt_sync`]) and whose records are
+    /// still missing in `to`: while any is there, it doesn't leave, since the records it refused would be lost to this
+    /// account. A record too large for one change is refused as `too_large` and stays in `from`, as all others do:
+    /// make it smaller or delete it, and call again.
     pub refused: usize,
     /// Whether it left the space: a private space, once the server had every move.
     pub left: bool,
@@ -33,7 +35,8 @@ impl Client {
     /// names `to`. Records others created stay, and so do key-value entries and series chunks. Only records this
     /// device holds move. Files attached to moved records stay held by `from` alone (design §9).
     ///
-    /// It writes the copies in `to` first (at most [`LEAVE_CHUNK`] records per change) and waits, up to `timeout` in
+    /// It writes the copies in `to` first, in the order of their strict refs and in changes the server takes
+    /// ([`Store::copy_records`]), and waits, up to `timeout` in
     /// all, for the server to take them; sync must be on ([`Client::start`]). Only then does it write the tombstones
     /// in `from` and wait for those. A move the server refused (`refused`: the leaver may not write `to`, say; see
     /// [`Store::couldnt_sync`]) stops it there, with the records still in `from`. In a private space it then leaves
@@ -60,21 +63,27 @@ impl Client {
         // A timeout too long to add is no deadline.
         let deadline = tokio::time::Instant::now().checked_add(timeout);
         // First the copies in `to`, and the server takes them; only then does `from` let go of the records.
-        for chunk in records.chunks(LEAVE_CHUNK) {
-            self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_records(from, to, chunk)?;
+        // The lock is let go of between chunks.
+        for chunk in self.read(|s| s.move_chunks(from, &records))? {
+            self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_records(from, to, &chunk)?;
+            self.mailbox.wrote(to);
+        }
+        // Records an earlier build moved before the ones they refer to.
+        if self.store.lock().unwrap_or_else(PoisonError::into_inner).restore_moved_refs(from, to, me)? > 0 {
             self.mailbox.wrote(to);
         }
         out.pending = self.drain(to, deadline).await?;
-        out.refused = self.read(|s| refused(s, &[to]))?;
+        out.refused = self.read(|s| s.refused_copies(from, to))?;
         if out.pending > 0 || out.refused > 0 {
             return Ok(out);
         }
-        for chunk in records.chunks(LEAVE_CHUNK) {
+        for chunk in records.chunks(teisync_store::LEAVE_CHUNK) {
             out.moved += self.store.lock().unwrap_or_else(PoisonError::into_inner).mark_moved(from, to, chunk)?;
             self.mailbox.wrote(from);
         }
         out.pending = self.drain(from, deadline).await?;
-        out.refused = self.read(|s| refused(s, &[from, to]))?;
+        out.refused =
+            self.read(|s| Ok::<_, crate::StoreError>(s.refused_copies(from, to)? + s.refused_marks(from, to)?))?;
         // Without private spaces built in, no space here is private.
         #[cfg(feature = "private")]
         if out.pending == 0 && out.refused == 0 && private {
@@ -101,16 +110,6 @@ impl Client {
     fn own_identity(&self) -> Result<Author, Error> {
         Ok(Author::Identity(self.account_card()?.identity().0))
     }
-}
-
-/// How many changes of a move into or out of `spaces` the server refused.
-fn refused(s: &Store, spaces: &[SpaceId]) -> Result<usize, crate::StoreError> {
-    Ok(s.couldnt_sync()?
-        .iter()
-        .filter(|(cs, _, _)| {
-            spaces.contains(&cs.space_id) && cs.mutation.as_ref().is_some_and(|m| m.name == LEAVE_MUTATION)
-        })
-        .count())
 }
 
 /// How many changes of `space` are waiting for the server (counted up to a thousand).

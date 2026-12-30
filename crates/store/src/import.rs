@@ -2,8 +2,8 @@
 //!
 //! Each record merges by id and stamp: a record the target lacks is created; one it has takes only the fields this
 //! device wrote later than the target's (registers and map keys by stamp; set elements and counters it lacks). The
-//! writes go up as ordinary changes named `space.import@1`, at most [`IMPORT_BATCH`] records each (more only when
-//! that many point strict refs at each other), and series chunks one per change (they go alone). A record goes after
+//! writes go up as ordinary changes named `space.import@1`, at most [`IMPORT_BATCH`] records and 1 MiB each (more only
+//! for one record, or when that many point strict refs at each other), and series chunks one per change (they go alone). A record goes after
 //! those its strict refs point at. Importing again writes nothing new: the target already has every value,
 //! with a newer stamp. Records the target holds under another id with the same values come back as likely
 //! duplicates, for the app to merge or keep.
@@ -61,7 +61,9 @@ struct RecordWrites {
 impl Store {
     /// Imports the local space `from` into the synced space `into`, merging by record id and stamp (see the module
     /// docs), and reports likely duplicates. Idempotent: run it again after a crash or to check, and nothing new is
-    /// written. A batch move is this followed by [`Store::delete_local_space`]. Fails with [`StoreError::Invalid`]
+    /// written. A batch move is this followed by [`Store::delete_local_space`], once the changes have synced: a record
+    /// the server refuses (too large for a change, say) is listed in [`Store::couldnt_sync`], and `from` still has it.
+    /// Fails with [`StoreError::Invalid`]
     /// unless `from` is a local space and `into` isn't.
     pub fn import_local(&mut self, from: SpaceId, into: SpaceId) -> Result<Imported, StoreError> {
         if !is_local_space(&self.conn, from)? || is_local_space(&self.conn, into)? {

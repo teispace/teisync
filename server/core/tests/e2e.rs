@@ -698,6 +698,167 @@ async fn an_import_of_several_changes_keeps_strict_refs() {
     assert_eq!(s.list(into, "note", false).unwrap().len(), 150);
 }
 
+/// Notes with a strict ref to another note and a text, which a device writes in small changes of its own.
+const LINKED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true }, more = { tag = 3, type = "text" } }
+"#;
+
+/// Writes `n` notes with `bytes` of text each, one change per note, each pointing at the one after it.
+fn linked_notes(s: &mut Store, space: SpaceId, n: usize, bytes: usize) -> Vec<teisync_foundation::RecordId> {
+    let ids: Vec<_> = (0..n as u64).map(teisync_foundation::RecordId::new_v7).collect();
+    for (i, id) in ids.iter().enumerate().rev() {
+        let next = ids.get(i + 1).map_or(Value::Null, |to| Value::Uuid(*to.as_bytes()));
+        s.write(space, |x| x.create_with_id("note", *id, [("body", "x".repeat(bytes).into()), ("next", next)]))
+            .unwrap();
+    }
+    ids
+}
+
+fn note_refs(ids: &[teisync_foundation::RecordId]) -> Vec<teisync_store::RecordRef> {
+    ids.iter().map(|id| teisync_store::RecordRef { collection: "note".into(), id: *id }).collect()
+}
+
+fn refusals(s: &Store) -> Vec<(String, String)> {
+    s.couldnt_sync().unwrap().into_iter().map(|(_, code, why)| (code, why)).collect()
+}
+
+/// A world with one device, live, and two spaces of its account.
+async fn two_spaces(schema: &str, mode: SpaceMode, max_change_bytes: Option<usize>) -> (World, SpaceId, SpaceId) {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account], schema).await;
+    if let Some(n) = max_change_bytes {
+        let schema = Arc::new(Schema::from_toml(schema).unwrap());
+        let mut config = teisync_server_core::Config::default();
+        config.limits.max_change_bytes = n;
+        w.server =
+            Server::new(w.server.store().clone(), Some(schema), Arc::new(Wall(w.clock.clone()))).with_config(config);
+    }
+    let admin = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+    let (from, to) = (w.space(SpaceMode::Readable, admin()).await, w.space(mode, admin()).await);
+    if mode == SpaceMode::Private {
+        w.private(to, &EpochKey::generate(to, 1).unwrap(), &[true]).await;
+    }
+    w.act(0, Event::Start).await;
+    (w, from, to)
+}
+
+/// Notes that are too much for one change together, though each came in one of its own (the limit is 1 MiB a
+/// change): moved or imported, they go as several, in a readable space and sealed in a private one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_or_an_import_of_large_records_fits_the_byte_limit() {
+    for mode in [SpaceMode::Readable, SpaceMode::Private] {
+        for import in [false, true] {
+            let (mut w, from, to) = two_spaces(LINKED, mode, None).await;
+            let s = &mut w.devs[0].store;
+            let (n, bytes) = if import { (100, 12 << 10) } else { (200, 6 << 10) };
+            let ids = if import {
+                let guest = s.create_local_space("guest").unwrap();
+                let ids = linked_notes(s, guest, n, bytes);
+                assert_eq!(s.import_local(guest, to).unwrap().records, n);
+                ids
+            } else {
+                let ids = linked_notes(s, from, n, bytes);
+                assert_eq!(s.copy_records(from, to, &note_refs(&ids)).unwrap(), n);
+                ids
+            };
+            w.act(0, Event::LocalWrite(to)).await;
+            let s = &w.devs[0].store;
+            assert_eq!(refusals(s), [], "{mode:?}, import {import}");
+            assert_eq!(s.pending(to, 10).unwrap(), vec![]);
+            for (i, id) in ids.iter().enumerate() {
+                let next = ids.get(i + 1).map_or(Value::Null, |to| Value::Uuid(*to.as_bytes()));
+                assert_eq!(s.get(to, "note", *id).unwrap().unwrap().get("next"), next, "note {i}");
+            }
+        }
+    }
+}
+
+/// A sealed change whose header is as large as it gets, naming the month of each of its thousand records, still fits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_part_leaves_room_for_its_header() {
+    const MONTH: u64 = 31 * 24 * 3_600_000;
+    // Loading by recency makes the header name months.
+    let schema = LINKED
+        .replace("id = 1\n", "id = 1\nload = { instant_within = \"30d\", by = \"at\" }\n")
+        .replace("fields = { ", "fields = { at = { tag = 4, type = \"i64\" }, ");
+    let (mut w, from, to) = two_spaces(&schema, SpaceMode::Private, None).await;
+    let s = &mut w.devs[0].store;
+    let ids: Vec<_> = (0..1_024).map(|n| teisync_foundation::RecordId::new_v7(n * MONTH)).collect();
+    let body = || Value::from("x".repeat(900));
+    for ids in ids.chunks(500) {
+        s.write(from, |x| ids.iter().try_for_each(|id| x.create_with_id("note", *id, [("body", body())]))).unwrap();
+    }
+    s.copy_records(from, to, &note_refs(&ids)).unwrap();
+    assert_eq!(s.pending(to, 10).unwrap().len(), 1);
+    w.act(0, Event::LocalWrite(to)).await;
+    assert_eq!(refusals(&w.devs[0].store), []);
+    let bodies = w.stored_bodies(to).await;
+    assert_eq!(bodies.len(), 1);
+    let sealed: teisync_crypto::sealed::SealedChange = postcard::from_bytes(&bodies[0]).unwrap();
+    assert!(sealed.header.ext.values().any(|b| b.len() > 18_000), "it names the months");
+}
+
+/// A record that grew past what one change takes goes alone: the server refuses only that one, which stays where it
+/// was and is listed with `too_large`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_too_large_for_a_change_stays_and_the_others_go() {
+    for import in [false, true] {
+        let (mut w, team, to) = two_spaces(LINKED, SpaceMode::Readable, None).await;
+        let s = &mut w.devs[0].store;
+        let from = if import { s.create_local_space("guest").unwrap() } else { team };
+        let ids = linked_notes(s, from, 5, 600 << 10);
+        // The first (nothing points at it) gets as much again in another field.
+        s.write(from, |x| x.set("note", ids[0], "more", "y".repeat(600 << 10))).unwrap();
+        if import {
+            s.import_local(from, to).unwrap();
+        } else {
+            s.copy_records(from, to, &note_refs(&ids)).unwrap();
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        let refused = s.couldnt_sync().unwrap();
+        assert_eq!(refused.iter().map(|(_, code, _)| code.as_str()).collect::<Vec<_>>(), ["too_large"]);
+        assert_eq!(refused[0].0.ops.iter().filter_map(teisync_merge::Op::record).collect::<Vec<_>>(), [ids[0]]);
+        assert_eq!(s.list(to, "note", false).unwrap().len(), 4, "import {import}");
+        assert_eq!(s.list(from, "note", false).unwrap().len(), 5, "import {import}");
+    }
+}
+
+/// A change an app built before the byte limit counted was refused whole, after the app was updated or against a
+/// server with a smaller limit: its records go again in smaller changes, and one whose strict ref waited for them
+/// goes again after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_the_server_finds_too_large_goes_again_in_smaller_ones() {
+    for (mode, limit) in
+        [(SpaceMode::Readable, None), (SpaceMode::Private, None), (SpaceMode::Readable, Some(64 << 10))]
+    {
+        let (mut w, _, to) = two_spaces(LINKED, mode, limit).await;
+        let s = &mut w.devs[0].store;
+        let ids: Vec<_> = (0..101).map(teisync_foundation::RecordId::new_v7).collect();
+        // As such an app wrote an import: a hundred records in a change, whatever their size.
+        for part in ids.chunks(100) {
+            s.write(to, |x| {
+                x.mutation(teisync_store::IMPORT_MUTATION, 1, Value::Null);
+                part.iter().try_for_each(|id| {
+                    let next = if *id == ids[100] { Value::Uuid(*ids[7].as_bytes()) } else { Value::Null };
+                    x.create_with_id("note", *id, [("body", "x".repeat(12 << 10).into()), ("next", next)])
+                })
+            })
+            .unwrap();
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!(refusals(s), [], "{mode:?}, {limit:?}");
+        assert_eq!(s.pending(to, 10).unwrap(), vec![]);
+        assert_eq!(s.list(to, "note", false).unwrap().len(), 101);
+        let head = w.server.store().space_head(w.tenant, to).await.unwrap().seq;
+        assert!(head.0 >= 3, "{head:?}");
+    }
+}
+
 /// A 1 Hz GPS track from second `t0`: time (ms), latitude and longitude (degrees × 10⁷), altitude (cm) and speed
 /// (cm/s), with a little noise, as a phone records a ride.
 fn track(t0: i64, n: i64) -> teisync_foundation::Points {
