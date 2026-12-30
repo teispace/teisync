@@ -385,7 +385,9 @@ the roughly 4x of a mid-range phone.
   the tree pages it changes. A restart, or a post whose answer was lost and that the device tries again, so doesn't
   lose the commit the log took (its device alone can upload the epoch's tree). Once the server took one it refuses the
   others for that epoch, so tries whose outcome isn't known pile up only while it doesn't answer: the SDK posts another
-  only when it does, and a device keeps at most eight, the first always. The simulation does both.
+  only when it does, and a device keeps at most eight, the first always. The simulation does both. A commit goes once
+  the log has another entry in its place. A device takes its own back by the checks every member makes, and stores the
+  group with the epoch's key in one transaction, for others' commits too.
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.
 

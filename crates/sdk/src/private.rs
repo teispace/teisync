@@ -1749,6 +1749,58 @@ mod tests {
         assert_eq!(keys.ring.mls_uploads(), vec![(space, n)]);
     }
 
+    /// Which answers to a posted MLS commit mean that the server doesn't have it: after a 408 or a 5xx it may, so the
+    /// device keeps the commit and takes it when the log brings it; after a refusal it forgets it, and after a conflict it
+    /// keeps it without waiting for it.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_posted_commit_is_forgotten_only_when_the_server_refused_it() {
+        use tokio::io::AsyncWriteExt;
+        // The answer; whether its outcome stays open; whether the device takes the commit if the log has it.
+        for (status, open, taken) in [
+            ("503 Service Unavailable", true, true),
+            ("500 Internal Server Error", true, true),
+            ("408 Request Timeout", true, true),
+            ("409 Conflict", false, true),
+            ("403 Forbidden", false, false),
+            ("413 Payload Too Large", false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (keys, _) = offline_keys();
+            let mut keys = Arc::into_inner(keys).unwrap();
+            keys.url = format!("http://{}", listener.local_addr().unwrap());
+            *keys.registered.lock().await = true;
+            keys.ring.set_group_keys_policy(
+                teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0),
+            );
+            let space = SpaceId::new_v7(1);
+            let take = |events: &[Vec<u8>]| {
+                let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+                for (i, e) in events.iter().enumerate() {
+                    let mut store = keys.store.lock().unwrap();
+                    keys.ring.receive(&mut store, space, Seq(at + i as u64 + 1), e).unwrap();
+                }
+            };
+            take(&keys.ring.create_events(space, 1).unwrap());
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                request_body(&mut s).await;
+                let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}");
+                s.write_all(head.as_bytes()).await.unwrap();
+            });
+            let switch = keys.ring.switch_events(space).unwrap().unwrap();
+            let answer = keys.post(space, switch.clone()).await;
+            assert!(matches!(answer, Err(Error::Server { status: s, .. }) if status.starts_with(&s.to_string())));
+            server.await.unwrap();
+            let next = keys.ring.switch_events(space).unwrap().unwrap();
+            let unsettled = keys.ring.mls_unsettled(&mut keys.store.lock().unwrap(), space, &next).unwrap();
+            assert_eq!(unsettled.is_some(), open, "{status}");
+            take(&switch);
+            let n = keys.ring.log(space).unwrap().epoch();
+            assert_eq!(keys.ring.current(space).is_some_and(|k| k.epoch == n), taken, "{status}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_conflicting_change_is_built_again_once_the_log_moved_here() {
         let (keys, _) = offline_keys();
