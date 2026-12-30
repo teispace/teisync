@@ -474,7 +474,7 @@ impl Store {
             let _ = self.clock.observe(cs.hlc, wall);
             let missing = match months {
                 _ if !hears => Vec::new(),
-                Some(_) => recent::note(&tx, &self.schema, space, seq, &contents, months, &mut tags)?,
+                Some(_) => recent::note(&tx, &self.schema, space, (seq, false), &contents, months, &mut tags)?,
                 None if !advance => recent::note_own(&tx, &self.schema, space, seq, &contents, &mut tags)?,
                 None => Vec::new(),
             };
@@ -1096,7 +1096,7 @@ pub(crate) fn apply_visible(
 /// Whether an op fits what the schema says of its field beyond the merge kind: a `Reset` writes a resettable field
 /// only (design §4.2), so one aimed at a plain `max` or `min` (which the server refuses) is skipped on every device
 /// alike, in private spaces too.
-fn fits(schema: &Schema, op: &Op) -> bool {
+pub(crate) fn fits(schema: &Schema, op: &Op) -> bool {
     let Op::Reset { coll, tag, .. } = op else { return true };
     schema.by_id(*coll).and_then(|c| c.field_by_tag(*tag)).is_none_or(|f| f.resettable)
 }
