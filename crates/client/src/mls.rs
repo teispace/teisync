@@ -3122,6 +3122,34 @@ mod tests {
         assert_in_step(&mut w, &mut a1, &mut b1, n, "read back");
     }
 
+    /// The store works again before any pass, and the event that failed comes again at once: the space is read back
+    /// first, so the device takes the commit, its own or another device's, with the group it had.
+    #[test]
+    fn a_space_that_could_not_be_read_back_is_read_before_the_event_comes_again() {
+        for own in [false, true] {
+            let bob = Arc::new(AccountKeys::generate().unwrap());
+            let (mut w, mut a1, mut b1, disk) = with_store_on_disk(&bob);
+            let space = w.space;
+            w.fetch(&mut [&mut b1]);
+            let n = b1.ring.log(space).unwrap().epoch();
+            let commit = rotate(if own { &b1 } else { &a1 }, space, false);
+            if own {
+                assert!(b1.ring.mls_keep(&mut b1.store, space, &commit).unwrap());
+            }
+            let at = w.log.len();
+            w.log.extend(commit);
+            b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 1), &w.log[at]).unwrap();
+            disk.sql("ALTER TABLE _ts_key_mls RENAME TO away");
+            assert!(b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 2), &w.log[at + 1]).is_err());
+            assert_eq!(b1.ring.mls_spaces(), vec![], "own: {own}");
+            disk.sql("ALTER TABLE away RENAME TO _ts_key_mls");
+            b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 2), &w.log[at + 1]).unwrap();
+            assert_eq!(b1.ring.mls_spaces(), vec![space], "own: {own}");
+            assert!(key(&b1, space, n + 1).is_some(), "own: {own}");
+            assert_in_step(&mut w, &mut a1, &mut b1, n, &format!("own: {own}"));
+        }
+    }
+
     /// A group whose stored state doesn't open is gone, and the device joins again, also after another restart.
     #[test]
     fn a_group_that_does_not_open_is_joined_again() {
