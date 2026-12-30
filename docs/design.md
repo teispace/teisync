@@ -2790,9 +2790,9 @@ export class TeisyncEvents {
     takes. So when it refuses a part of an import or a move as `too_large`, the device writes the part's records again
     in changes half as large, down to one record, and after them those a strict ref made wait (`missing_ref`), unless
     something else wrote the records since. A record too large by itself is listed in "Couldn't sync" and stays in the
-    local space. The result lists likely duplicates: target records with the same synced values
-    under another id. A batch move is an import followed by `delete_local_space`, once the import has synced: a record
-    the server refused is then only in "Couldn't sync".
+    local space. The result lists likely duplicates: target records with the same synced values under another id. A
+    batch move is an import followed by `delete_local_space`, once the import has synced: a record the server refused
+    is then only in "Couldn't sync".
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **History, undo and Trash** (#172; C ABI 380 to 382) are device features, so they work offline and in private
   spaces, where the server can't help:

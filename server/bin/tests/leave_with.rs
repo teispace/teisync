@@ -240,7 +240,7 @@ async fn leaving_goes_on_after_a_refused_record_is_made_smaller() {
         assert_eq!(live_notes(&a, team).len(), 2, "both are still in the team space");
         assert_eq!(live_notes(&a, mine), [small]);
     }
-    assert!(a.read(|s| s.couldnt_sync()).unwrap().iter().all(|(_, code, _)| code == "too_large"));
+    assert!(a.read(teisync::Store::couldnt_sync).unwrap().iter().all(|(_, code, _)| code == "too_large"));
 
     a.write(team, |w| w.set("note", big, "more", "less")).unwrap();
     let out = a.leave_with(team, mine, Duration::from_secs(30)).await.unwrap();

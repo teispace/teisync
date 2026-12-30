@@ -36,13 +36,12 @@ impl Client {
     /// device holds move. Files attached to moved records stay held by `from` alone (design §9).
     ///
     /// It writes the copies in `to` first, in the order of their strict refs and in changes the server takes
-    /// ([`Store::copy_records`]), and waits, up to `timeout` in
-    /// all, for the server to take them; sync must be on ([`Client::start`]). Only then does it write the tombstones
-    /// in `from` and wait for those. A move the server refused (`refused`: the leaver may not write `to`, say; see
-    /// [`Store::couldnt_sync`]) stops it there, with the records still in `from`. In a private space it then leaves
-    /// ([`Client::leave`]); a readable or server space's membership is the app's backend's, so there it stops after
-    /// the moves. When the wait runs out (`pending` above 0), or leaving fails (the last admin hands the role over
-    /// first), call it again: it writes nothing twice.
+    /// ([`Store::copy_records`]), and waits, up to `timeout` in all, for the server to take them; sync must be on
+    /// ([`Client::start`]). Only then does it write the tombstones in `from` and wait for those. A move the server
+    /// refused (`refused`: the leaver may not write `to`, say; see [`Store::couldnt_sync`]) stops it there, with the
+    /// records still in `from`. In a private space it then leaves ([`Client::leave`]); a readable or server space's
+    /// membership is the app's backend's, so there it stops after the moves. When the wait runs out (`pending` above
+    /// 0), or leaving fails (the last admin hands the role over first), call it again: it writes nothing twice.
     ///
     /// The account must be known: in readable and server spaces after the first connection, in private ones from
     /// [`crate::Config::account`].

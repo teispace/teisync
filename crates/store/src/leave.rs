@@ -241,9 +241,10 @@ impl Store {
     /// one of its own: a server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone.
     ///
     /// A strict ref to a record that is neither among `records` nor live in `to` is left out. Copying in the chunks
-    /// [`Store::move_chunks`] makes leaves out only those to records that stay behind. Fails with [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a
-    /// collection the schema lacks, and [`StoreError::TooLarge`], with nothing written, when more records than one
-    /// change holds point strict refs at each other in a circle that can't be written in steps.
+    /// [`Store::move_chunks`] makes leaves out only those to records that stay behind. Fails with
+    /// [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a collection the schema
+    /// lacks, and [`StoreError::TooLarge`], with nothing written, when more records than one change holds point strict
+    /// refs at each other in a circle that can't be written in steps.
     pub fn copy_records(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
         let mut ops = Vec::new();
         let mut n = 0;
@@ -273,9 +274,9 @@ impl Store {
         Ok(n)
     }
 
-    /// `ops` without the strict refs (design §4.2) to records that neither come along nor live in `to`: null
-    /// in a create, no write in an update. The server of a readable or server space refuses a reference to no live
-    /// record, which would stop the move for good.
+    /// `ops` without the strict refs (design §4.2) to records that neither come along nor live in `to`: null in a
+    /// create, no write in an update. The server of a readable or server space refuses a reference to no live record,
+    /// which would stop the move for good.
     fn hooked(
         &self,
         to: SpaceId,
