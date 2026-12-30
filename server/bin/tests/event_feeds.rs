@@ -27,9 +27,9 @@ async fn call(addr: &str, method: &str, path: &str, body: &Value) -> (u16, Value
     (status, if out.is_empty() { Value::Null } else { serde_json::from_str(&out).unwrap_or(Value::String(out)) })
 }
 
-async fn create(addr: &str, kind: &str, member: &str) -> SpaceId {
+async fn create(addr: &str, tenant: &str, kind: &str, member: &str) -> SpaceId {
     let body =
-        json!({ "tenant": TENANT, "kind": kind, "mode": "readable", "members": [{ "subject": member, "role": 1 }] });
+        json!({ "tenant": tenant, "kind": kind, "mode": "readable", "members": [{ "subject": member, "role": 1 }] });
     let (status, out) = call(addr, "POST", "/v1/admin/spaces", &body).await;
     assert_eq!(status, 201, "{out}");
     out["id"].as_str().unwrap().parse().unwrap()
@@ -119,12 +119,12 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
 
     // A device writes three notes.
     let who = common::subject("feeds");
-    let space = create(&addr, "notes", &who).await;
+    let space = create(&addr, TENANT, "notes", &who).await;
     // Feeds of one space: this one, and another.
     let (one, elsewhere) = (format!("one-{run}"), format!("else-{run}"));
     let only = |s: String| json!({ "kind": "pull", "kinds": ["record.*"], "tenant": TENANT, "spaces": [s] });
     assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &only(space.to_string())).await.0, 201);
-    let other = create(&addr, "notes", &who).await;
+    let other = create(&addr, TENANT, "notes", &who).await;
     assert_eq!(
         call(&addr, "PUT", &format!("/v1/admin/events/feeds/{elsewhere}"), &only(other.to_string())).await.0,
         201
@@ -216,7 +216,7 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     assert_eq!(call(&addr, "GET", &format!("/v1/admin/events/{pull}?state=odd"), &Value::Null).await.0, 400);
 
     // The webhook's one event becomes a dead letter, listed with its error, and can be sent again.
-    let d = create(&addr, &dead_kind, &who).await;
+    let d = create(&addr, TENANT, &dead_kind, &who).await;
     let dead_path = format!("/v1/admin/events/{hook}?state=dead");
     let mut dead = Vec::new();
     for _ in 0..200 {
@@ -285,11 +285,16 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
 async fn large_events_are_read_and_leased_to_the_last() {
     // 60 KiB each: an event carries 64 KiB of values at most.
     const EVENTS: usize = 160;
-    let server = common::start(SCHEMA).await;
+    // Its own tenant: the other test pages through a feed of every space of `TENANT`, and they may share a database.
+    let tenant = uuid::Uuid::new_v4().to_string();
+    let extra = format!(
+        "[[tenants]]\nid = \"{tenant}\"\nissuer = \"https://large.test\"\naudiences = [\"teisync\"]\nhs256_dev_secret = \"0123456789abcdef0123456789abcdef\"\n"
+    );
+    let server = common::start_with(SCHEMA, &common::Options { extra: &extra, ..common::Options::default() }).await;
     let addr = server.addr.clone();
-    let space = create(&addr, "notes", &common::subject("large")).await;
+    let space = create(&addr, &tenant, "notes", &common::subject("large")).await;
     let feed = format!("large-{}", uuid::Uuid::new_v4().simple());
-    let spec = json!({ "kind": "pull", "tenant": TENANT, "kinds": ["record.*"], "values": ["note"], "spaces": [space.to_string()] });
+    let spec = json!({ "kind": "pull", "tenant": tenant, "kinds": ["record.*"], "values": ["note"], "spaces": [space.to_string()] });
     let (status, out) = call(&addr, "PUT", &format!("/v1/admin/events/feeds/{feed}"), &spec).await;
     assert_eq!(status, 201, "{out}");
     for from in (0..EVENTS).step_by(10) {
@@ -299,7 +304,7 @@ async fn large_events_are_read_and_leased_to_the_last() {
                     "fields": { "body": "x".repeat(60 << 10) } })
             })
             .collect();
-        let body = json!({ "tenant": TENANT, "ops": ops });
+        let body = json!({ "tenant": tenant, "ops": ops });
         let (status, out) = call(&addr, "POST", &format!("/v1/admin/spaces/{space}/changes"), &body).await;
         assert_eq!(status, 201, "{out}");
     }
