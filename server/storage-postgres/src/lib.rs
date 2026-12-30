@@ -29,12 +29,13 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
-    SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
-    SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordSlot, RecordUpsert, RecoveryPut,
+    RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
+    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan,
+    storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -200,6 +201,25 @@ fn get<'a, T: FromSql<'a>>(row: &'a Row, i: usize) -> Result<T, StoreError> {
     row.try_get(i).pg()
 }
 
+/// `page`, one page's read in `order` (each row's bytes in its column `body`), kept to its first rows whose bodies hold
+/// parameter `bytes` in all, and always its first. The database adds up the lengths, so the other bodies never leave it.
+/// Each row says in `found` how many rows the page has without that limit ([`cut`]).
+fn fitting(page: &str, order: &str, bytes: usize) -> String {
+    format!(
+        "SELECT * FROM (
+             SELECT p.*, count(*) OVER () AS found, row_number() OVER w AS n,
+                    coalesce(sum(octet_length(p.body)) OVER w, 0) AS total
+             FROM ({page}) p WINDOW w AS (ORDER BY {order} ROWS UNBOUNDED PRECEDING)
+         ) q WHERE n = 1 OR total <= ${bytes} ORDER BY n"
+    )
+}
+
+/// Whether the byte limit left rows out of a [`fitting`] page.
+fn cut(rows: &[Row]) -> Result<bool, StoreError> {
+    let Some(r) = rows.first() else { return Ok(false) };
+    Ok(r.try_get::<_, i64>("found").pg()? > rows.len() as i64)
+}
+
 /// This backend's marker for [`Columns`].
 #[derive(Debug)]
 enum Postgres {}
@@ -236,7 +256,8 @@ impl Columns<Postgres> for Row {
 
 /// The pending events of feed `$1` due at `$2` with no earlier pending event of their space that isn't due, at most
 /// `$3`.
-const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = $1 AND o.state = 0 AND o.next_ms <= $2
+const LEASE_DUE: &str =
+    "SELECT o.id, o.payload AS body FROM outbox o WHERE o.feed = $1 AND o.state = 0 AND o.next_ms <= $2
      AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
        AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > $2)
      ORDER BY o.id LIMIT $3";
@@ -1090,34 +1111,19 @@ impl SyncStore for PgStore {
             return Err(StoreError::Pruned { floor: info.floor });
         }
         let stmt = tx
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT seq, change_id, device_id, device_seq, hlc, body FROM changes
                  WHERE tenant_id = $1 AND space_id = $2 AND seq > $3 ORDER BY seq LIMIT $4",
-            )
+                "seq",
+                5,
+            ))
             .await
             .pg()?;
-        let rows = tx
-            .query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(after.0 as i64), &i64::from(limit.rows.max(1))])
-            .await
-            .pg()?;
+        let (rows, bytes) = (i64::from(limit.rows.max(1)), i64::from(limit.bytes));
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let rows = tx.query(&stmt, &[&tb, &sb, &(after.0 as i64), &rows, &bytes]).await.pg()?;
         tx.commit().await.pg()?;
-        let mut changes = Vec::with_capacity(rows.len());
-        let mut bytes = 0usize;
-        for r in &rows {
-            let body: Vec<u8> = get(r, 5)?;
-            bytes += body.len();
-            if !changes.is_empty() && bytes > limit.bytes as usize {
-                break;
-            }
-            changes.push(StoredChange {
-                seq: r.seq(0)?,
-                change_id: r.id(1, ChangeId::from_slice, "change id")?,
-                device_id: r.id(2, DeviceId::from_slice, "device id")?,
-                device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
-                hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
-                body,
-            });
-        }
+        let changes = rows.iter().map(|r| row::change_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
         let last = changes.last().map_or(after, |c| c.seq);
         Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
     }
@@ -1197,35 +1203,24 @@ impl SyncStore for PgStore {
         let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let months: Vec<&[u8]> = months.iter().map(<[u8; 16]>::as_slice).collect();
         let stmt = tx
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body FROM changes c
                  WHERE c.tenant_id = $1 AND c.space_id = $2 AND c.seq IN (SELECT m.change_seq FROM change_months m
                  WHERE m.tenant_id = $1 AND m.space_id = $2 AND m.change_seq > $3 AND m.month = ANY($4::bytea[]))
                  ORDER BY c.seq LIMIT $5",
-            )
+                "seq",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = i64::from(limit.rows.max(1)) + 1;
-        let rows =
-            tx.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &(after.0 as i64), &months, &rows]).await.pg()?;
+        // One row more than asked for says whether any follow.
+        let (tb, sb, max) = (&t.as_bytes()[..], &s.as_bytes()[..], limit.rows.max(1) as usize);
+        let args: [&(dyn ToSql + Sync); 6] =
+            [&tb, &sb, &(after.0 as i64), &months, &(max as i64 + 1), &i64::from(limit.bytes)];
+        let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
-        let (mut changes, mut bytes, mut has_more) = (Vec::with_capacity(rows.len()), 0usize, false);
-        for r in &rows {
-            let body: Vec<u8> = get(r, 5)?;
-            bytes += body.len();
-            if changes.len() >= limit.rows.max(1) as usize || (!changes.is_empty() && bytes > limit.bytes as usize) {
-                has_more = true;
-                break;
-            }
-            changes.push(StoredChange {
-                seq: r.seq(0)?,
-                change_id: r.id(1, ChangeId::from_slice, "change id")?,
-                device_id: r.id(2, DeviceId::from_slice, "device id")?,
-                device_seq: DeviceSeq(get::<i64>(r, 3)? as u64),
-                hlc: Hlc::from_u64(get::<i64>(r, 4)? as u64),
-                body,
-            });
-        }
+        let changes = rows.iter().take(max).map(|r| row::change_at(r, 0)).collect::<Result<_, _>>()?;
+        let has_more = rows.len() > max || cut(&rows)?;
         Ok(ChangePage { changes, head: info.seq, has_more })
     }
 
@@ -1255,28 +1250,26 @@ impl SyncStore for PgStore {
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
         let limit = limit.max(1);
         let stmt = tx
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 ORDER BY rec LIMIT $5",
-            )
+                "rec",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = tx
-            .query(
-                &stmt,
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &(i64::from(limit) + 1)],
-            )
-            .await
-            .pg()?;
+        let args: [&(dyn ToSql + Sync); 6] = [
+            &&t.as_bytes()[..],
+            &&s.as_bytes()[..],
+            &i64::from(coll.0),
+            &after,
+            &(i64::from(limit) + 1),
+            &i64::from(PAGE_BYTES),
+        ];
+        let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
-        let mut records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
-        let next = if records.len() > limit as usize {
-            records.truncate(limit as usize);
-            records.last().map(|r| r.key.rec)
-        } else {
-            None
-        };
-        Ok(SnapshotPage { as_of: info.seq, records, next })
+        let records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<_, _>>()?;
+        Ok(row::snapshot(info.seq, records, limit, cut(&rows)?))
     }
 
     async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
@@ -3315,11 +3308,23 @@ impl SyncStore for PgStore {
         )?;
         let rows = tx
             .query(
-                "SELECT seq, kind, epoch, payload FROM key_events
+                &fitting(
+                    "SELECT seq, kind, epoch, payload AS body FROM key_events
                  WHERE tenant_id = $1 AND space_id = $2 AND seq > $3 AND seq <= $4
                    AND (recipient IS NULL OR recipient = $5)
                  ORDER BY seq LIMIT $6",
-                &[&tb, &sb, &(after.0 as i64), &head, &&a.as_bytes()[..], &(i64::from(limit) + 1)],
+                    "seq",
+                    7,
+                ),
+                &[
+                    &tb,
+                    &sb,
+                    &(after.0 as i64),
+                    &head,
+                    &&a.as_bytes()[..],
+                    &(i64::from(limit) + 1),
+                    &i64::from(PAGE_BYTES),
+                ],
             )
             .await
             .pg()?;
@@ -3327,6 +3332,7 @@ impl SyncStore for PgStore {
         Ok(row::key_page(
             rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
             limit,
+            cut(&rows)?,
             Seq((head as u64).max(after.0)),
         ))
     }
@@ -4057,6 +4063,33 @@ impl SyncStore for PgStore {
         Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
     }
 
+    async fn records_within(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        keys: &[RecordKey],
+        bytes: u32,
+    ) -> Result<Vec<RecordSlot>, StoreError> {
+        let client = self.client().await?;
+        let colls: Vec<i64> = keys.iter().map(|k| i64::from(k.coll.0)).collect();
+        let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
+        let stmt = client
+            .prepare_cached(&fitting(
+                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body, r.redirect_to
+                 FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
+                 JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
+                "coll, rec",
+                5,
+            ))
+            .await
+            .pg()?;
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let rows = client.query(&stmt, &[&tb, &sb, &colls, &ids, &i64::from(bytes)]).await.pg()?;
+        let found = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
+        let upto = if cut(&rows)? { found.last().map(|r| r.key) } else { None };
+        Ok(row::record_slots(keys, found, upto))
+    }
+
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {
         let client = self.client().await?;
         let stmt = client
@@ -4453,11 +4486,14 @@ impl SyncStore for PgStore {
         limit: u32,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
         let client = self.client().await?;
-        let sql = format!(
-            "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE feed = $1 AND state = $2 AND id > $3 ORDER BY id LIMIT $4"
+        // The payload is the last of the columns.
+        let page = format!(
+            "SELECT {OUTBOX_COLUMNS} AS body FROM outbox
+             WHERE feed = $1 AND state = $2 AND id > $3 ORDER BY id LIMIT $4"
         );
-        let stmt = client.prepare_cached(&sql).await.pg()?;
-        let rows = client.query(&stmt, &[&feed.0, &state.code(), &(after.0 as i64), &i64::from(limit)]).await.pg()?;
+        let stmt = client.prepare_cached(&fitting(&page, "id", 5)).await.pg()?;
+        let (limit, bytes) = (i64::from(limit), i64::from(PAGE_BYTES));
+        let rows = client.query(&stmt, &[&feed.0, &state.code(), &(after.0 as i64), &limit, &bytes]).await.pg()?;
         rows.iter().map(row::outbox_event).collect()
     }
 
@@ -4476,11 +4512,14 @@ impl SyncStore for PgStore {
                 return Ok(Vec::new());
             }
             let sql = format!(
-                "UPDATE outbox SET next_ms = $4, attempts = attempts + 1 WHERE id IN ({LEASE_DUE}) RETURNING {OUTBOX_COLUMNS}"
+                "UPDATE outbox SET next_ms = $4, attempts = attempts + 1
+                 WHERE id IN (SELECT due.id FROM ({}) due) RETURNING {OUTBOX_COLUMNS}",
+                fitting(LEASE_DUE, "id", 5)
             );
             let stmt = tx.prepare_cached(&sql).await.pg()?;
             let until = now_ms.saturating_add(lease_ms);
-            let rows = tx.query(&stmt, &[&feed.0, &now_ms, &i64::from(limit), &until]).await.pg()?;
+            let (limit, bytes) = (i64::from(limit), i64::from(PAGE_BYTES));
+            let rows = tx.query(&stmt, &[&feed.0, &now_ms, &limit, &until, &bytes]).await.pg()?;
             tx.commit().await.pg()?;
             let mut out = rows.iter().map(row::outbox_event).collect::<Result<Vec<_>, _>>()?;
             out.sort_unstable_by_key(|e| e.pos);
@@ -4679,16 +4718,20 @@ impl SyncStore for PgStore {
             .key
             .as_ref()
             .map_or((i64::from(u32::MAX) + 1, &[]), |(c, r)| (i64::from(c.0), &r.as_bytes()[..]));
-        let rows_max = read.limit.rows.max(1);
+        let rows_max = read.limit.rows.max(1) as usize;
         let stmt = tx
-            .prepare_cached(
-                "SELECT b.coll, b.rec, b.seq, b.present, b.sort, r.body FROM bucket_rows b
+            .prepare_cached(&fitting(
+                "SELECT b.coll, b.rec, b.seq, b.present, b.sort,
+                        CASE WHEN b.present THEN r.body END AS body
+                 FROM bucket_rows b
                  LEFT JOIN records r ON r.tenant_id = b.tenant_id AND r.space_id = b.space_id
                    AND r.coll = b.coll AND r.rec = b.rec
                  WHERE b.tenant_id = $1 AND b.space_id = $2 AND b.bucket = $3 AND (b.seq, b.coll, b.rec) > ($4, $5, $6)
                    AND (NOT $7 OR (b.present AND ($8::bigint IS NULL OR b.sort >= $8)))
                  ORDER BY b.seq, b.coll, b.rec LIMIT $9",
-            )
+                "seq, coll, rec",
+                10,
+            ))
             .await
             .pg()?;
         let found = tx
@@ -4703,26 +4746,18 @@ impl SyncStore for PgStore {
                     &rec,
                     &read.present_only,
                     &read.min_sort,
-                    &(i64::from(rows_max) + 1),
+                    &(rows_max as i64 + 1),
+                    &i64::from(read.limit.bytes),
                 ],
             )
             .await
             .pg()?;
         tx.commit().await.pg()?;
-        let mut rows = Vec::new();
-        let (mut bytes, mut more) = (0usize, false);
-        for r in &found {
-            if rows.len() == rows_max as usize {
-                more = true;
-                break;
-            }
+        let more = found.len() > rows_max || cut(&found)?;
+        let mut rows = Vec::with_capacity(found.len());
+        for r in found.iter().take(rows_max) {
             let present: bool = get(r, 3)?;
-            let body: Option<Vec<u8>> = if present { get(r, 5)? } else { None };
-            bytes += body.as_ref().map_or(0, Vec::len);
-            if !rows.is_empty() && bytes > read.limit.bytes as usize {
-                more = true;
-                break;
-            }
+            let body: Option<Vec<u8>> = get(r, 5)?;
             let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
             rows.push(BucketRow {
                 key: RecordKey { coll: CollectionId(coll), rec: r.id(1, RecordId::from_slice, "record id")? },
@@ -4750,14 +4785,17 @@ impl SyncStore for PgStore {
             .as_ref()
             .map_or((&[], &[], &[]), |(t, s, r)| (&t.as_bytes()[..], &s.as_bytes()[..], &r.as_bytes()[..]));
         let stmt = client
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to, tenant_id, space_id FROM records
                  WHERE coll = $1 AND (tenant_id, space_id, rec) > ($2, $3, $4)
                  ORDER BY tenant_id, space_id, rec LIMIT $5",
-            )
+                "tenant_id, space_id, rec",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = client.query(&stmt, &[&i64::from(coll.0), &at, &asp, &ar, &i64::from(limit.max(1))]).await.pg()?;
+        let (coll, limit, bytes) = (i64::from(coll.0), i64::from(limit.max(1)), i64::from(PAGE_BYTES));
+        let rows = client.query(&stmt, &[&coll, &at, &asp, &ar, &limit, &bytes]).await.pg()?;
         rows.iter()
             .map(|r| {
                 Ok(ScannedRecord {
@@ -5019,19 +5057,23 @@ impl SyncStore for PgStore {
         read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
         let stmt = tx
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 AND deleted ORDER BY rec LIMIT $5",
-            )
+                "rec",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = tx
-            .query(
-                &stmt,
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &i64::from(limit.max(1))],
-            )
-            .await
-            .pg()?;
+        let args: [&(dyn ToSql + Sync); 6] = [
+            &&t.as_bytes()[..],
+            &&s.as_bytes()[..],
+            &i64::from(coll.0),
+            &after,
+            &i64::from(limit.max(1)),
+            &i64::from(PAGE_BYTES),
+        ];
+        let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
         rows.iter().map(|r| row::record_at(r, 0)).collect()
     }
@@ -5134,49 +5176,37 @@ impl SyncStore for PgStore {
             .pg()?;
         let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |k| &k[..]);
-        let (max_rows, max_bytes) = (limit.rows.max(1), limit.bytes as usize);
+        let max = limit.rows.max(1) as usize;
         let stmt = tx
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT k.kv_key, c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body
                  FROM kv_latest k JOIN changes c
                    ON c.tenant_id = k.tenant_id AND c.space_id = k.space_id AND c.seq = k.change_seq
                  WHERE k.tenant_id = $1 AND k.space_id = $2 AND k.coll = $3 AND k.kv_key > $4
                  ORDER BY k.kv_key LIMIT $5",
-            )
+                "kv_key",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = tx
-            .query(
-                &stmt,
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &(i64::from(max_rows) + 1)],
-            )
-            .await
-            .pg()?;
+        let args: [&(dyn ToSql + Sync); 6] = [
+            &&t.as_bytes()[..],
+            &&s.as_bytes()[..],
+            &i64::from(coll.0),
+            &after,
+            &(max as i64 + 1),
+            &i64::from(limit.bytes),
+        ];
+        let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
-        let mut changes = Vec::with_capacity(rows.len());
-        let (mut last, mut bytes) = (None, 0usize);
-        for r in &rows {
-            if changes.len() == max_rows as usize {
-                return Ok(KvPage { as_of: info.seq, changes, next: last });
+        let changes = rows.iter().take(max).map(|r| row::change_at(r, 1)).collect::<Result<_, _>>()?;
+        let next = match rows.iter().take(max).next_back() {
+            Some(last) if rows.len() > max || cut(&rows)? => {
+                Some(get::<&[u8]>(last, 0)?.try_into().map_err(|_| corrupt("kv key"))?)
             }
-            let body: Vec<u8> = get(r, 6)?;
-            // A page stops at the byte budget, but always holds one change.
-            if !changes.is_empty() && bytes + body.len() > max_bytes {
-                return Ok(KvPage { as_of: info.seq, changes, next: last });
-            }
-            bytes += body.len();
-            let key: Vec<u8> = get(r, 0)?;
-            last = Some(<[u8; 16]>::try_from(key.as_slice()).map_err(|_| corrupt("kv key"))?);
-            changes.push(StoredChange {
-                seq: r.seq(1)?,
-                change_id: r.id(2, ChangeId::from_slice, "change id")?,
-                device_id: r.id(3, DeviceId::from_slice, "device id")?,
-                device_seq: DeviceSeq(get::<i64>(r, 4)? as u64),
-                hlc: Hlc::from_u64(get::<i64>(r, 5)? as u64),
-                body,
-            });
-        }
-        Ok(KvPage { as_of: info.seq, changes, next: None })
+            _ => None,
+        };
+        Ok(KvPage { as_of: info.seq, changes, next })
     }
 
     async fn kv_reindex(&self, t: TenantId, s: SpaceId, found: &[(KvKey, KvLatestRow)]) -> Result<u64, StoreError> {

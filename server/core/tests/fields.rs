@@ -369,7 +369,7 @@ async fn nothing_encrypted_is_stored_in_clear_and_every_reader_gets_it() {
     let Incoming::Window { records, .. } = &window else { panic!() };
     assert_eq!(records, &vec![got.clone()]);
     let held = teisync_foundation::fingerprint(&postcard_bytes(&got));
-    assert_eq!(listed, vec![held]);
+    assert_eq!(listed.listed, vec![held]);
     let (window, _) = w.server.subscribe(&dev.session, 1, "top", &BTreeMap::new(), &Have::exact([held])).await.unwrap();
     assert!(matches!(&window, Incoming::Window { records, .. } if records.is_empty()), "held already");
 }

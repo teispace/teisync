@@ -26,12 +26,13 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
-    SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
-    StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest,
-    SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordSlot, RecordUpsert, RecoveryPut,
+    RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv,
+    reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -209,6 +210,33 @@ fn all<T>(
     Ok(out)
 }
 
+/// The first rows `stmt` returns for `params`, decoded by `f`: as many as hold `bytes` of bodies (`size` of each), and
+/// always one; and whether that left any out. SQLite finds a row when it is stepped to, so the rest aren't read, as
+/// long as the statement needs no sort.
+fn fitting<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+    bytes: u32,
+    f: impl Fn(&rusqlite::Row<'_>) -> Result<T, StoreError>,
+    size: impl Fn(&T) -> usize,
+) -> Result<(Vec<T>, bool), StoreError> {
+    let (mut out, mut read, mut cut) = (Vec::new(), 0, false);
+    {
+        let mut rows = stmt.query(params).db()?;
+        while let Some(r) = rows.next().db()? {
+            let row = f(r)?;
+            read += size(&row);
+            cut = !out.is_empty() && read > bytes as usize;
+            if cut {
+                break;
+            }
+            out.push(row);
+        }
+    }
+    debug_assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0, "a sort reads every row first");
+    Ok((out, cut))
+}
+
 /// The first row `stmt` returns for `params`, decoded by `f`.
 fn one<T>(
     stmt: &mut rusqlite::Statement<'_>,
@@ -350,15 +378,23 @@ fn blob_bind(conn: &Connection, t: TenantId, blob: [u8; 16], a: AccountId) -> Re
 
 /// The pending events of a feed (`?1`) due at `?2` with no earlier pending event of their space that isn't due,
 /// at most `?3`.
-const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = ?1 AND o.state = 0 AND o.next_ms <= ?2
+const LEASE_DUE: &str =
+    "SELECT o.id, length(o.payload) FROM outbox o WHERE o.feed = ?1 AND o.state = 0 AND o.next_ms <= ?2
      AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
        AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > ?2)
      ORDER BY o.id LIMIT ?3";
 
-/// Reads outbox events: `tail` is the `WHERE` clause and what follows, over `params`.
+/// Reads a page of outbox events: `tail` is the `WHERE` clause and what follows, over `params`.
 fn read_events(conn: &Connection, tail: &str, params: impl rusqlite::Params) -> Result<Vec<OutboxEvent>, StoreError> {
     let sql = format!("SELECT {OUTBOX_COLUMNS} FROM outbox {tail}");
-    all(&mut *conn.prepare_cached(&sql).db()?, params, |r| row::outbox_event(r))
+    let (events, _) = fitting(
+        &mut *conn.prepare_cached(&sql).db()?,
+        params,
+        PAGE_BYTES,
+        |r| row::outbox_event(r),
+        |e| e.payload.len(),
+    )?;
+    Ok(events)
 }
 
 /// Sets the state of pending events of `feed` with `sql` (whose `?1` is the feed and `?2` the position); returns
@@ -749,26 +785,8 @@ impl SyncStore for SqliteStore {
                      WHERE tenant_id = ?1 AND space_id = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4",
                 )
                 .db()?;
-            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), after.0 as i64, limit.rows.max(1)]).db()?;
-            let mut changes = Vec::new();
-            let mut bytes = 0usize;
-            while let Some(r) = rows.next().db()? {
-                let body: Vec<u8> = r.get(5).db()?;
-                bytes += body.len();
-                if !changes.is_empty() && bytes > limit.bytes as usize {
-                    break;
-                }
-                let change_id: Vec<u8> = r.get(1).db()?;
-                let device_id: Vec<u8> = r.get(2).db()?;
-                changes.push(StoredChange {
-                    seq: Seq(r.get::<_, i64>(0).db()? as u64),
-                    change_id: id(&change_id, ChangeId::from_slice, "change id")?,
-                    device_id: id(&device_id, DeviceId::from_slice, "device id")?,
-                    device_seq: DeviceSeq(r.get::<_, i64>(3).db()? as u64),
-                    hlc: Hlc::from_u64(r.get::<_, i64>(4).db()? as u64),
-                    body,
-                });
-            }
+            let p = params![t.as_bytes(), s.as_bytes(), after.0 as i64, limit.rows.max(1)];
+            let (changes, _) = fitting(&mut stmt, p, limit.bytes, |r| row::change_at(r, 0), StoredChange::size)?;
             let last = changes.last().map_or(after, |c| c.seq);
             Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
         })
@@ -856,35 +874,18 @@ impl SyncStore for SqliteStore {
                  ORDER BY c.seq LIMIT ?4"
             );
             let mut stmt = tx.prepare(&sql).db()?;
-            let rows = i64::from(limit.rows.max(1)) + 1;
+            let max = limit.rows.max(1) as usize;
             let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
                 Box::new(t.as_bytes().to_vec()),
                 Box::new(s.as_bytes().to_vec()),
                 Box::new(after.0 as i64),
-                Box::new(rows),
+                Box::new(max as i64 + 1),
             ];
             args.extend(months.iter().map(|m| Box::new(m.to_vec()) as Box<dyn rusqlite::ToSql>));
-            let mut rows = stmt.query(rusqlite::params_from_iter(args.iter())).db()?;
-            let (mut changes, mut bytes, mut has_more) = (Vec::new(), 0usize, false);
-            while let Some(r) = rows.next().db()? {
-                let body: Vec<u8> = r.get(5).db()?;
-                bytes += body.len();
-                if changes.len() >= limit.rows.max(1) as usize || (!changes.is_empty() && bytes > limit.bytes as usize)
-                {
-                    has_more = true;
-                    break;
-                }
-                let change_id: Vec<u8> = r.get(1).db()?;
-                let device_id: Vec<u8> = r.get(2).db()?;
-                changes.push(StoredChange {
-                    seq: Seq(r.get::<_, i64>(0).db()? as u64),
-                    change_id: id(&change_id, ChangeId::from_slice, "change id")?,
-                    device_id: id(&device_id, DeviceId::from_slice, "device id")?,
-                    device_seq: DeviceSeq(r.get::<_, i64>(3).db()? as u64),
-                    hlc: Hlc::from_u64(r.get::<_, i64>(4).db()? as u64),
-                    body,
-                });
-            }
+            let p = rusqlite::params_from_iter(args.iter());
+            let (mut changes, cut) = fitting(&mut stmt, p, limit.bytes, |r| row::change_at(r, 0), StoredChange::size)?;
+            let has_more = cut || changes.len() > max;
+            changes.truncate(max);
             Ok(ChangePage { changes, head: info.seq, has_more })
         })
         .await
@@ -911,24 +912,13 @@ impl SyncStore for SqliteStore {
             let limit = limit.max(1);
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT rec, seq, deleted, body, redirect_to FROM records
+                    "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 ORDER BY rec LIMIT ?5",
                 )
                 .db()?;
-            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(limit) + 1]).db()?;
-            let mut records = Vec::new();
-            while let Some(r) = rows.next().db()? {
-                let rec: Vec<u8> = r.get(0).db()?;
-                let key = RecordKey { coll, rec: id(&rec, RecordId::from_slice, "record id")? };
-                records.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?, r.get(4).db()?));
-            }
-            let next = if records.len() > limit as usize {
-                records.truncate(limit as usize);
-                records.last().map(|r| r.key.rec)
-            } else {
-                None
-            };
-            Ok(SnapshotPage { as_of: info.seq, records, next })
+            let p = params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(limit) + 1];
+            let (records, cut) = fitting(&mut stmt, p, PAGE_BYTES, |r| row::record_at(r, 0), |r| r.body.len())?;
+            Ok(row::snapshot(info.seq, records, limit, cut))
         })
         .await
     }
@@ -3232,6 +3222,44 @@ impl SyncStore for SqliteStore {
         .await
     }
 
+    async fn records_within(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        keys: &[RecordKey],
+        bytes: u32,
+    ) -> Result<Vec<RecordSlot>, StoreError> {
+        let keys = keys.to_vec();
+        call(&self.reader, move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
+                )
+                .db()?;
+            let (mut any, mut read, mut full) = (false, 0, false);
+            let mut out = Vec::with_capacity(keys.len());
+            for key in &keys {
+                if full {
+                    out.push(RecordSlot::Left);
+                    continue;
+                }
+                let p = params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()];
+                out.push(match one(&mut stmt, p, |r| row::record_at(r, 0))? {
+                    None => RecordSlot::Missing,
+                    Some(row) => {
+                        read += row.body.len();
+                        full = any && read > bytes as usize;
+                        any = true;
+                        if full { RecordSlot::Left } else { RecordSlot::Read(row) }
+                    }
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     async fn account_identity(&self, t: TenantId, a: AccountId) -> Result<Option<[u8; 32]>, StoreError> {
         call(&self.reader, move |conn| {
             let k: Option<Vec<u8>> = conn
@@ -3412,7 +3440,7 @@ impl SyncStore for SqliteStore {
                     |r| r.get(0),
                 )
                 .db()?;
-            let events = all(
+            let (events, cut) = fitting(
                 &mut *tx
                     .prepare_cached(
                         "SELECT seq, kind, epoch, payload FROM key_events
@@ -3422,9 +3450,11 @@ impl SyncStore for SqliteStore {
                     )
                     .db()?,
                 params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit) + 1],
+                PAGE_BYTES,
                 |r| row::key_event(r),
+                |e| e.payload.len(),
             )?;
-            Ok(row::key_page(events, limit, Seq((head as u64).max(after.0))))
+            Ok(row::key_page(events, limit, cut, Seq((head as u64).max(after.0))))
         })
         .await
     }
@@ -3920,7 +3950,7 @@ impl SyncStore for SqliteStore {
                 .after
                 .key
                 .map_or((i64::from(u32::MAX) + 1, Vec::new()), |(c, r)| (i64::from(c.0), r.as_bytes().to_vec()));
-            let rows_max = read.limit.rows.max(1);
+            let max = read.limit.rows.max(1) as usize;
             let mut stmt = tx
                 .prepare_cached(
                     "SELECT b.coll, b.rec, b.seq, b.present, b.sort, r.body FROM bucket_rows b
@@ -3932,45 +3962,35 @@ impl SyncStore for SqliteStore {
                      ORDER BY b.seq, b.coll, b.rec LIMIT ?9",
                 )
                 .db()?;
-            let mut q = stmt
-                .query(params![
-                    t.as_bytes(),
-                    s.as_bytes(),
-                    b.0,
-                    read.after.seq.0 as i64,
-                    coll,
-                    rec,
-                    read.present_only,
-                    read.min_sort,
-                    i64::from(rows_max) + 1
-                ])
-                .db()?;
-            let mut rows = Vec::new();
-            let (mut bytes, mut more) = (0usize, false);
-            while let Some(r) = q.next().db()? {
-                if rows.len() == rows_max as usize {
-                    more = true;
-                    break;
-                }
-                let present: bool = r.get(3).db()?;
-                let body: Option<Vec<u8>> = if present { r.get(5).db()? } else { None };
-                bytes += body.as_ref().map_or(0, Vec::len);
-                if !rows.is_empty() && bytes > read.limit.bytes as usize {
-                    more = true;
-                    break;
-                }
-                let rec: Vec<u8> = r.get(1).db()?;
-                rows.push(BucketRow {
+            let p = params![
+                t.as_bytes(),
+                s.as_bytes(),
+                b.0,
+                read.after.seq.0 as i64,
+                coll,
+                rec,
+                read.present_only,
+                read.min_sort,
+                max as i64 + 1
+            ];
+            let in_bucket = |r: &rusqlite::Row<'_>| {
+                let present = r.bool(3)?;
+                let body = if present { r.opt_bytes(5)? } else { None };
+                Ok(BucketRow {
                     key: RecordKey {
-                        coll: CollectionId(r.get::<_, i64>(0).db()? as u32),
-                        rec: id(&rec, RecordId::from_slice, "record id")?,
+                        coll: CollectionId(r.int_as(0, "collection id")?),
+                        rec: Columns::id(r, 1, RecordId::from_slice, "record id")?,
                     },
-                    seq: Seq(r.get::<_, i64>(2).db()? as u64),
-                    present: present && body.is_some(),
-                    sort: r.get(4).db()?,
+                    seq: r.seq(2)?,
+                    present: body.is_some(),
+                    sort: r.opt_int(4)?,
                     body,
-                });
-            }
+                })
+            };
+            let size = |r: &BucketRow| r.body.as_ref().map_or(0, Vec::len);
+            let (mut rows, cut) = fitting(&mut stmt, p, read.limit.bytes, in_bucket, size)?;
+            let more = cut || rows.len() > max;
+            rows.truncate(max);
             Ok(BucketPage { rows, head: info.seq, floor: info.floor, more })
         })
         .await
@@ -3998,25 +4018,23 @@ impl SyncStore for SqliteStore {
             let (at, asp, ar) = after.map_or((Vec::new(), Vec::new(), Vec::new()), |(t, s, r)| {
                 (t.as_bytes().to_vec(), s.as_bytes().to_vec(), r.as_bytes().to_vec())
             });
+            // `+coll`: with it, SQLite sees that the primary key's order is the one asked for, and sorts nothing.
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT tenant_id, space_id, rec, seq, deleted, body, redirect_to FROM records
-                     WHERE coll = ?1 AND (tenant_id, space_id, rec) > (?2, ?3, ?4)
-                     ORDER BY tenant_id, space_id, rec LIMIT ?5",
+                    "SELECT coll, rec, seq, deleted, body, redirect_to, tenant_id, space_id FROM records
+                     WHERE +coll = ?1 AND (tenant_id, space_id, rec) > (?2, ?3, ?4)
+                     ORDER BY tenant_id, space_id, coll, rec LIMIT ?5",
                 )
                 .db()?;
-            let mut q = stmt.query(params![coll.0, at, asp, ar, limit.max(1)]).db()?;
-            let mut out = Vec::new();
-            while let Some(r) = q.next().db()? {
-                let (tb, sb, rb): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0).db()?, r.get(1).db()?, r.get(2).db()?);
-                let key = RecordKey { coll, rec: id(&rb, RecordId::from_slice, "record id")? };
-                out.push(ScannedRecord {
-                    tenant: id(&tb, TenantId::from_slice, "tenant id")?,
-                    space: id(&sb, SpaceId::from_slice, "space id")?,
-                    row: record_row(key, r.get(3).db()?, r.get(4).db()?, r.get(5).db()?, r.get(6).db()?),
-                });
-            }
-            Ok(out)
+            let scanned = |r: &rusqlite::Row<'_>| {
+                Ok(ScannedRecord {
+                    tenant: r.id(6, TenantId::from_slice, "tenant id")?,
+                    space: r.id(7, SpaceId::from_slice, "space id")?,
+                    row: row::record_at(r, 0)?,
+                })
+            };
+            let p = params![coll.0, at, asp, ar, limit.max(1)];
+            Ok(fitting(&mut stmt, p, PAGE_BYTES, scanned, |r| r.row.body.len())?.0)
         })
         .await
     }
@@ -4204,15 +4222,20 @@ impl SyncStore for SqliteStore {
             if known.is_none() {
                 return Ok(Vec::new());
             }
-            let ids: Vec<i64> = tx
+            let due: Vec<(i64, i64)> = tx
                 .prepare_cached(LEASE_DUE)
                 .db()?
-                .query_map(params![feed, now_ms, limit], |r| r.get(0))
+                .query_map(params![feed, now_ms, limit], |r| Ok((r.get(0)?, r.get(1)?)))
                 .db()?
                 .collect::<rusqlite::Result<_>>()
                 .db()?;
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
+            let mut out = Vec::with_capacity(due.len());
+            let mut bytes = 0;
+            for (id, len) in due {
+                bytes += len;
+                if !out.is_empty() && bytes > i64::from(PAGE_BYTES) {
+                    break;
+                }
                 tx.prepare_cached("UPDATE outbox SET next_ms = ?2, attempts = attempts + 1 WHERE id = ?1")
                     .db()?
                     .execute(params![id, now_ms.saturating_add(lease_ms)])
@@ -4494,19 +4517,13 @@ impl SyncStore for SqliteStore {
             let after: &[u8] = after.as_ref().map_or(&[], |r| r.as_bytes());
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT rec, seq, deleted, body, redirect_to FROM records
+                    "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 AND deleted
                      ORDER BY rec LIMIT ?5",
                 )
                 .db()?;
-            let mut rows = stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, limit.max(1)]).db()?;
-            let mut out = Vec::new();
-            while let Some(r) = rows.next().db()? {
-                let rec: Vec<u8> = r.get(0).db()?;
-                let key = RecordKey { coll, rec: id(&rec, RecordId::from_slice, "record id")? };
-                out.push(record_row(key, r.get(1).db()?, r.get(2).db()?, r.get(3).db()?, r.get(4).db()?));
-            }
-            Ok(out)
+            let p = params![t.as_bytes(), s.as_bytes(), coll.0, after, limit.max(1)];
+            Ok(fitting(&mut stmt, p, PAGE_BYTES, |r| row::record_at(r, 0), |r| r.body.len())?.0)
         })
         .await
     }
@@ -4597,7 +4614,7 @@ impl SyncStore for SqliteStore {
             let tx = conn.transaction().db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
             let after: &[u8] = after.as_ref().map_or(&[], |k| k.as_slice());
-            let (max_rows, max_bytes) = (limit.rows.max(1), limit.bytes as usize);
+            let max = limit.rows.max(1) as usize;
             let mut stmt = tx
                 .prepare_cached(
                     "SELECT k.kv_key, c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body
@@ -4607,34 +4624,16 @@ impl SyncStore for SqliteStore {
                      ORDER BY k.kv_key LIMIT ?5",
                 )
                 .db()?;
-            let mut rows =
-                stmt.query(params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(max_rows) + 1]).db()?;
-            let mut changes = Vec::new();
-            let (mut last, mut bytes) = (None, 0usize);
-            while let Some(r) = rows.next().db()? {
-                if changes.len() == max_rows as usize {
-                    return Ok(KvPage { as_of: info.seq, changes, next: last });
-                }
-                let body: Vec<u8> = r.get(6).db()?;
-                // A page stops at the byte budget, but always holds one change.
-                if !changes.is_empty() && bytes + body.len() > max_bytes {
-                    return Ok(KvPage { as_of: info.seq, changes, next: last });
-                }
-                bytes += body.len();
-                let key: Vec<u8> = r.get(0).db()?;
-                last = Some(<[u8; 16]>::try_from(key.as_slice()).map_err(|_| corrupt("kv key"))?);
-                let change_id: Vec<u8> = r.get(2).db()?;
-                let device_id: Vec<u8> = r.get(3).db()?;
-                changes.push(StoredChange {
-                    seq: Seq(r.get::<_, i64>(1).db()? as u64),
-                    change_id: id(&change_id, ChangeId::from_slice, "change id")?,
-                    device_id: id(&device_id, DeviceId::from_slice, "device id")?,
-                    device_seq: DeviceSeq(r.get::<_, i64>(4).db()? as u64),
-                    hlc: Hlc::from_u64(r.get::<_, i64>(5).db()? as u64),
-                    body,
-                });
-            }
-            Ok(KvPage { as_of: info.seq, changes, next: None })
+            let p = params![t.as_bytes(), s.as_bytes(), coll.0, after, max as i64 + 1];
+            let kept = |r: &rusqlite::Row<'_>| {
+                let key = <[u8; 16]>::try_from(r.bytes(0)?).map_err(|_| corrupt("kv key"))?;
+                Ok((key, row::change_at(r, 1)?))
+            };
+            let (mut kept, cut) = fitting(&mut stmt, p, limit.bytes, kept, |(_, c)| c.size())?;
+            let more = cut || kept.len() > max;
+            kept.truncate(max);
+            let next = kept.last().filter(|_| more).map(|(key, _)| *key);
+            Ok(KvPage { as_of: info.seq, changes: kept.into_iter().map(|(_, c)| c).collect(), next })
         })
         .await
     }

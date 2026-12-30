@@ -18,11 +18,11 @@ use crate::types::{
     CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
     KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MonthsBehind,
     MutationSwitch, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm,
-    SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
-    SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecordSlot, RecoveryPut, ScannedRecord, ScheduledNotify,
+    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage,
+    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize,
+    StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -129,7 +129,8 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<SpaceHead, StoreError>> + Send;
 
     /// One page of a collection's materialised records after `after`, by record id. Pages are resumable across
-    /// calls; the device pulls the log after the first page's `as_of` (field merges make re-applying safe).
+    /// calls; the device pulls the log after the first page's `as_of` (field merges make re-applying safe). At most
+    /// `limit` records and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of bodies.
     fn snapshot_page(
         &self,
         tenant: TenantId,
@@ -698,6 +699,16 @@ pub trait SyncStore: Send + Sync + 'static {
         keys: &[RecordKey],
     ) -> impl Future<Output = Result<Vec<Option<RecordRow>>, StoreError>> + Send;
 
+    /// [`SyncStore::records`] as far as `bytes` of bodies go (one record at the least, if any is there): a slot per key,
+    /// [`RecordSlot::Left`] for those to ask for again. `keys` names no record twice.
+    fn records_within(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        keys: &[RecordKey],
+        bytes: u32,
+    ) -> impl Future<Output = Result<Vec<RecordSlot>, StoreError>> + Send;
+
     /// Stores an account's card (its signed box key, design §7.3) next to its pinned identity. Returns `false`
     /// when the account has no pinned identity or another one (register a device first).
     fn account_card_set(
@@ -936,7 +947,7 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<KeyAppend, StoreError>> + Send;
 
     /// The key events after `after` that `account` may see (those for every member and those addressed to it),
-    /// at most `limit`.
+    /// at most `limit` and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of payloads.
     fn key_events_after(
         &self,
         tenant: TenantId,
@@ -1254,7 +1265,8 @@ pub trait SyncStore: Send + Sync + 'static {
     /// Every registered feed, by name.
     fn feeds(&self) -> impl Future<Output = Result<Vec<StoredFeed>, StoreError>> + Send;
 
-    /// Events of `feed` in `state` after `after`, in position order, at most `limit`. Reading changes nothing:
+    /// Events of `feed` in `state` after `after`, in position order, at most `limit` and, past the first,
+    /// [`PAGE_BYTES`](crate::PAGE_BYTES) of payloads, so only an empty page is the end. Reading changes nothing:
     /// pending events stay pending until acknowledged. Positions can become visible out of order across spaces
     /// (see [`OutboxPos`]), so a consumer that reads this way starts again from [`OutboxPos::ZERO`] now and then.
     fn outbox_read(
@@ -1265,7 +1277,8 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<OutboxEvent>, StoreError>> + Send;
 
-    /// Leases up to `limit` due events of `feed` for delivery, in position order: pending events due at `now_ms`
+    /// Leases up to `limit` due events of `feed` (and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of payloads)
+    /// for delivery, in position order: pending events due at `now_ms`
     /// (see [`NewOutboxEvent::at_ms`] and [`SyncStore::outbox_fail`]) with no earlier pending event of the same
     /// space that is not due. Each leased event's attempts go up by one and it is not due again for `lease_ms`, so
     /// concurrent consumers (other nodes) never hold two events of one space at once and a space's events are
@@ -1356,7 +1369,8 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// A page of every tenant's materialised records of collection `coll`, in `(tenant, space, rec)` order after
-    /// `after` (building a new rule's buckets).
+    /// `after` (building a new rule's buckets): at most `limit` and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES)
+    /// of bodies, so only an empty page is the end.
     fn records_scan(
         &self,
         coll: CollectionId,
@@ -1485,7 +1499,8 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// One page of collection `coll`'s Trash in `space`: its tombstones (deleted records) in record id order after
-    /// `after`, at most `limit`. Trash expiry (design §6.5) reads them to find the ones deleted long enough ago.
+    /// `after`, at most `limit` and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of bodies, so only an empty page
+    /// is the end. Trash expiry (design §6.5) reads them to find the ones deleted long enough ago.
     /// [`StoreError::SpaceNotFound`] when absent.
     fn trash_page(
         &self,

@@ -317,7 +317,8 @@ struct FeedEventPage {
 #[derive(utoipa::ToSchema)]
 #[allow(dead_code)] // a description: `lease_events` writes it with `json!`
 struct LeasedEvents {
-    /// The due events, held for `lease_secs`; acknowledge each by `pos`.
+    /// The due events, held for `lease_secs`; acknowledge each by `pos`. Fewer than `limit` doesn't mean that no more
+    /// wait: only an empty list does.
     events: Vec<FeedEvent>,
 }
 
@@ -392,7 +393,7 @@ pub(crate) struct ReadQuery {
 #[serde(deny_unknown_fields)]
 #[schema(as = EventLease)]
 pub(crate) struct LeaseIn {
-    /// The most events leased (default 100, at most 1000).
+    /// The most events leased (default 100, at most 1000); fewer come when they hold 8 MiB.
     limit: Option<u32>,
     /// How long the events stay this consumer's; unacknowledged ones go again after it (default 60).
     lease_secs: Option<u64>,
@@ -871,7 +872,8 @@ async fn delete_feed<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// Reads a feed's events by state, a page at a time.
 ///
-/// Pending events by default; `state=dead` lists its dead letters. Reading doesn't lease or acknowledge.
+/// Pending events by default; `state=dead` lists its dead letters. Reading doesn't lease or acknowledge. A page of large
+/// events may be shorter than `limit`: `next` says whether more follow.
 #[utoipa::path(
     get,
     path = "/v1/admin/events/{feed}",
@@ -902,7 +904,15 @@ async fn read_events<S: SyncStore, A: Authenticator, B: Bus>(
         let limit = q.limit.unwrap_or(DEFAULT_EVENTS).clamp(1, MAX_EVENTS);
         let after = OutboxPos(q.after.unwrap_or(0));
         let events = a.store.outbox_read(&id, state, after, limit).await.map_err(|e| store_fail(&e))?;
-        let next = (events.len() == limit as usize).then(|| events.last().map(|e| e.pos.0)).flatten();
+        let next = match events.last() {
+            Some(last) if events.len() == limit as usize => Some(last.pos.0),
+            // A page of large events may be short of its rows.
+            Some(last) => {
+                let more = a.store.outbox_read(&id, state, last.pos, 1).await.map_err(|e| store_fail(&e))?;
+                (!more.is_empty()).then_some(last.pos.0)
+            }
+            None => None,
+        };
         Ok(Json(json!({ "events": events.iter().map(shown).collect::<Vec<_>>(), "next": next })).into_response())
     };
     result.await.unwrap_or_else(|r| r)
@@ -910,7 +920,8 @@ async fn read_events<S: SyncStore, A: Authenticator, B: Bus>(
 
 /// Leases a pull feed's due events to this consumer.
 ///
-/// They stay this consumer's for `lease_secs`; those not acknowledged by then are due again.
+/// They stay this consumer's for `lease_secs`; those not acknowledged by then are due again. A lease holds 8 MiB of
+/// events at most, so it may return fewer than `limit` while more wait: lease again until it returns none.
 #[utoipa::path(
     post,
     path = "/v1/admin/events/{feed}/lease",

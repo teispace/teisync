@@ -1,0 +1,2 @@
+change: §6.3.1: a live read of a bucket, or an ask, that fails is tried again, and closes the connection with `Retry` when it keeps failing; a device that asks from the start for a bucket its connection was already sent gets a `reset` if the first page can't name what was deleted since
+why: a device kept a partly sent update, or old data, until the next write or reconnect, and a record deleted between two asks from the start

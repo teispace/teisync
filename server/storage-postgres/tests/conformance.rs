@@ -27,6 +27,17 @@ async fn postgres_passes_the_conformance_suite() {
     conformance::run_all(Arc::new(store)).await;
 }
 
+/// A page's byte limit bounds what the database sends for it, counted on the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_sends_only_the_rows_a_page_holds() {
+    let Some(url) = url() else { return };
+    let host = url.rsplit('@').next().and_then(|u| u.split('/').next()).unwrap();
+    let relay = conformance::Relay::to(host);
+    let store = PgStore::connect(&url.replace(host, &relay.addr), 2).unwrap();
+    store.migrate().await.unwrap();
+    conformance::pages_of_large_rows(&store, Some(&relay)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_backend_epoch_survives_reopen() {
     let Some(url) = url() else { return };

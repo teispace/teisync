@@ -16,7 +16,11 @@
     clippy::many_single_char_names
 )]
 
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq,
@@ -24,14 +28,15 @@ use teisync_foundation::{
 };
 
 use crate::{
-    AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
-    ChangePage, CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind,
-    KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, MAX_REFUSAL_MESSAGE, Member, MemberState,
-    MonthsBehind, MutationSwitch, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPick, OutboxPos,
-    OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm,
-    SearchUpsert, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite,
-    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange,
-    SupportRequest, SupportState, SyncStore,
+    AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPage, BucketPos, BucketRead,
+    BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch,
+    KeyEventKind, KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, MAX_REFUSAL_MESSAGE, Member,
+    MemberState, MonthsBehind, MutationSwitch, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace,
+    OutboxEvent, OutboxPick, OutboxPos, OutboxState, PAGE_BYTES, ParentUpdate, RecordKey, RecordRow, RecordSlot,
+    RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation,
+    ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StoreError, StoredChange, StoredFieldKey, SupportChange, SupportRequest, SupportState,
+    SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -104,6 +109,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     space_authors_bind_once(&*store).await;
     series_index_and_delete(&*store).await;
     month_changes_by_month(&*store).await;
+    pages_of_large_rows(&*store, None).await;
     months_mark_moves_once(&*store).await;
     kv_latest_keeps_the_newest_change(&*store).await;
     prune_keeps_the_latest_kv_changes(&*store).await;
@@ -548,6 +554,250 @@ pub async fn changes_after_pages<S: SyncStore>(store: &S) {
     assert_eq!((seqs(&p), p.has_more), (vec![3], true));
     let p = store.changes_after(t, s, Seq(10), Limit::rows(4)).await.unwrap();
     assert!(p.changes.is_empty() && !p.has_more);
+}
+
+/// `size` bytes that don't compress, different for each `n`.
+fn noise(n: u64, size: usize) -> Vec<u8> {
+    let mut x = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let words = std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()
+    });
+    words.flatten().take(size).collect()
+}
+
+/// A TCP relay to a database that counts the bytes the database sends, for [`pages_of_large_rows`]. It runs until the
+/// process ends.
+#[derive(Debug)]
+pub struct Relay {
+    /// Where to connect instead, as `host:port`.
+    pub addr: String,
+    sent: Arc<AtomicU64>,
+}
+
+impl Relay {
+    /// Relays connections to `upstream` (`host:port`).
+    pub fn to(upstream: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (sent, upstream) = (Arc::new(AtomicU64::new(0)), upstream.to_owned());
+        let count = sent.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let (client, server) = (client.unwrap(), TcpStream::connect(&upstream).unwrap());
+                for s in [&client, &server] {
+                    s.set_nodelay(true).unwrap();
+                }
+                let (up, down) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                std::thread::spawn(move || relay(client, up, None));
+                let count = count.clone();
+                std::thread::spawn(move || relay(server, down, Some(&count)));
+            }
+        });
+        Self { addr, sent }
+    }
+
+    /// The bytes the database sent so far.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::SeqCst)
+    }
+}
+
+fn relay(mut from: TcpStream, mut to: TcpStream, count: Option<&AtomicU64>) {
+    let mut buf = vec![0; 64 << 10];
+    while let Ok(n @ 1..) = from.read(&mut buf) {
+        if let Some(c) = count {
+            c.fetch_add(n as u64, Ordering::SeqCst);
+        }
+        if to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
+}
+
+/// What a read answers, having checked that the database sent little more than `bodies` bytes for it.
+async fn reads<T>(
+    relay: Option<&Relay>,
+    read: impl Future<Output = Result<T, StoreError>>,
+    bodies: impl Fn(&T) -> usize,
+) -> T {
+    let before = relay.map_or(0, Relay::sent);
+    let got = read.await.unwrap();
+    if let Some(relay) = relay {
+        let (sent, bodies) = (relay.sent() - before, bodies(&got) as u64);
+        assert!((bodies..bodies + (64 << 10)).contains(&sent), "sent {sent} bytes for {bodies} of bodies");
+    }
+    got
+}
+
+/// Pages of large rows (512 KiB each) end where the byte limit does: the same rows, order and `more` as ever, always
+/// the first row, and nothing of the rows left out is read from the database. `relay`: the one `store` reads through.
+#[allow(clippy::too_many_lines)] // one data set, every read of it
+pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>) {
+    const ROW: usize = 512 << 10;
+    const ROWS: u64 = 24;
+    let (t, s) = fresh(store).await;
+    let (d, coll) = (DeviceId::new_random(), CollectionId(5));
+    let changes: Vec<NewChange> = (1..=ROWS)
+        .map(|n| NewChange {
+            // The newest key first, so key order isn't log order.
+            kv: Some(KvLatest { key: KvKey { coll, key: [(ROWS - n) as u8; 16] }, lapses_ms: None }),
+            months: vec![[(n % 2) as u8; 16]],
+            ..change(d, n, noise(n, ROW))
+        })
+        .collect();
+    commit(store, t, s, accepts(&changes)).await.unwrap();
+    // Two rows fill a page exactly; a byte less leaves one; and the first comes whatever the limit.
+    let limits = [(2 * ROW, 2u64), (2 * ROW - 1, 1), (2 * ROW + 1, 2), (1, 1), (0, 1)];
+    let bodies = |c: &[StoredChange]| c.iter().map(|c| c.body.len()).sum::<usize>();
+    let same = |got: &[StoredChange], want: Vec<u64>| {
+        assert_eq!(got.iter().map(|c| c.seq.0).collect::<Vec<_>>(), want);
+        for c in got {
+            let of = &changes[c.seq.0 as usize - 1];
+            assert_eq!((c.change_id, c.device_id, c.device_seq, c.hlc), (of.change_id, d, of.device_seq, of.hlc));
+            assert!(c.body == of.body, "the body of {:?}", c.seq);
+        }
+    };
+    for (bytes, n) in limits {
+        let limit = Limit { rows: 500, bytes: bytes as u32 };
+        let p = reads(relay, store.changes_after(t, s, Seq(3), limit), |p| bodies(&p.changes)).await;
+        same(&p.changes, (4..4 + n).collect());
+        assert_eq!((p.head, p.has_more), (Seq(ROWS), true));
+        let p = reads(relay, store.month_changes(t, s, &[[1; 16]], Seq(1), limit), |p| bodies(&p.changes)).await;
+        same(&p.changes, (0..n).map(|i| 3 + 2 * i).collect());
+        assert_eq!((p.head, p.has_more), (Seq(ROWS), true));
+        let p = reads(relay, store.kv_page(t, s, coll, Some([1; 16]), limit), |p| bodies(&p.changes)).await;
+        same(&p.changes, (0..n).map(|i| ROWS - 2 - i).collect());
+        assert_eq!((p.as_of, p.next), (Seq(ROWS), Some([1 + n as u8; 16])));
+        // The last rows, over the limit or not, leave nothing after them.
+        let (last, more) = (Seq(ROWS - n), false);
+        let p = store.changes_after(t, s, last, limit).await.unwrap();
+        assert_eq!((p.changes.len() as u64, p.has_more), (n, more));
+        let p = store.month_changes(t, s, &[[0; 16], [1; 16]], last, limit).await.unwrap();
+        assert_eq!((p.changes.len() as u64, p.has_more), (n, more));
+        let p = store.kv_page(t, s, coll, Some([(ROWS - 1 - n) as u8; 16]), limit).await.unwrap();
+        assert_eq!((p.changes.len() as u64, p.next), (n, None));
+    }
+    // Rows and bytes that run out together.
+    let limit = Limit { rows: 2, bytes: 2 * ROW as u32 };
+    let p = reads(relay, store.month_changes(t, s, &[[1; 16]], Seq(0), limit), |p| bodies(&p.changes)).await;
+    assert_eq!((p.changes.len(), p.has_more), (2, true));
+
+    let recs: Vec<RecordId> = (0..ROWS).map(|n| RecordId::from_bytes([n as u8 + 1; 16])).collect();
+    let (rule, bucket) = (*ChangeId::new_random().as_bytes(), BucketId(*ChangeId::new_random().as_bytes()));
+    let key = |n: usize| RecordKey { coll, rec: recs[n] };
+    let batch = CommitBatch {
+        records: (0..recs.len())
+            .map(|n| RecordUpsert { key: key(n), deleted: true, body: noise(n as u64, ROW), redirect_to: None })
+            .collect(),
+        // The third record is out of the bucket: its body isn't read, and doesn't count.
+        buckets: (0..recs.len())
+            .map(|n| BucketUpsert { bucket, rule, key: key(n), present: n != 2, sort: None })
+            .collect(),
+        ..accepts(&[change(d, ROWS + 1, vec![0])])
+    };
+    commit(store, t, s, batch).await.unwrap();
+    for (bytes, n) in limits {
+        let limit = Limit { rows: 500, bytes: bytes as u32 };
+        let after = BucketPos::inside(Seq(ROWS + 1), coll, recs[0]);
+        let read = BucketRead { after, present_only: false, min_sort: None, limit };
+        let size = |p: &BucketPage| p.rows.iter().filter_map(|r| r.body.as_ref()).map(Vec::len).sum();
+        let p = reads(relay, store.bucket_page(t, s, bucket, read), size).await;
+        // Record 1; if it fits, the third too (no body), and record 3 when two bodies fit.
+        let last = if bytes < ROW { 1 } else { 1 + n as usize };
+        let want: Vec<RecordKey> = (1..=last).map(key).collect();
+        assert_eq!((p.rows.iter().map(|r| r.key).collect::<Vec<_>>(), p.more), (want, true));
+        assert!(
+            p.rows[0].body.as_deref() == Some(&noise(1, ROW)[..]) && p.rows.get(1).is_none_or(|r| r.body.is_none())
+        );
+    }
+
+    // Reads without a byte limit of their own hold [`PAGE_BYTES`]: here, 16 rows of the 24.
+    let full = PAGE_BYTES as usize / ROW;
+    let sizes = |r: &[RecordRow]| r.iter().map(|r| r.body.len()).sum::<usize>();
+    let named = |r: &[RecordRow]| r.iter().map(|r| r.key.rec).collect::<Vec<_>>();
+    let p = reads(relay, store.snapshot_page(t, s, coll, None, 500), |p| sizes(&p.records)).await;
+    assert_eq!((named(&p.records), p.as_of, p.next), (recs[..full].to_vec(), Seq(ROWS + 1), Some(recs[full - 1])));
+    assert!(p.records.iter().enumerate().all(|(n, r)| r.body == noise(n as u64, ROW)));
+    let p = reads(relay, store.snapshot_page(t, s, coll, p.next, 500), |p| sizes(&p.records)).await;
+    assert_eq!((named(&p.records), p.next), (recs[full..].to_vec(), None));
+    let p = reads(relay, store.trash_page(t, s, coll, None, 500), |p| sizes(p)).await;
+    assert_eq!(named(&p), recs[..full]);
+    assert_eq!(named(&store.trash_page(t, s, coll, Some(recs[full - 1]), 500).await.unwrap()), recs[full..]);
+    let scan = store.records_scan(coll, Some((t, s, RecordId::nil())), 500);
+    let p = reads(relay, scan, |p| p.iter().map(|r| r.row.body.len()).sum()).await;
+    assert_eq!(p.iter().map(|r| (r.tenant, r.space, r.row.key.rec)).collect::<Vec<_>>(), {
+        recs[..full].iter().map(|r| (t, s, *r)).collect::<Vec<_>>()
+    });
+
+    // By id: a slot per key in the keys' order, until every one is read or known to be missing.
+    let read = |slots: &Vec<RecordSlot>| {
+        slots.iter().map(|s| if let RecordSlot::Read(r) = s { r.body.len() } else { 0 }).sum::<usize>()
+    };
+    let none = RecordKey { coll, rec: RecordId::from_bytes([200; 16]) };
+    let keys = [key(4), none, key(0), key(9), key(2)];
+    for (bytes, n) in limits {
+        let (mut left, mut rounds) = (keys.to_vec(), 0);
+        while !left.is_empty() {
+            let asked = std::mem::take(&mut left);
+            let slots = reads(relay, store.records_within(t, s, &asked, bytes as u32), read).await;
+            assert_eq!(slots.len(), asked.len());
+            assert!(read(&slots) <= n as usize * ROW, "no more than fits");
+            for (k, slot) in asked.iter().zip(slots) {
+                match slot {
+                    RecordSlot::Read(r) => {
+                        let at = recs.iter().position(|rec| *rec == k.rec).unwrap();
+                        assert!(r.key == *k && r.deleted && r.body == noise(at as u64, ROW));
+                    }
+                    RecordSlot::Missing => assert_eq!(*k, none),
+                    RecordSlot::Left => left.push(*k),
+                }
+            }
+            assert!(left.len() < asked.len(), "each round reads something");
+            rounds += 1;
+        }
+        assert!(rounds >= 4 / n, "{rounds} rounds of {n}");
+    }
+    assert_eq!(store.records_within(t, s, &[none], 0).await.unwrap(), [RecordSlot::Missing]);
+    assert_eq!(store.records_within(t, s, &[], 0).await.unwrap(), []);
+
+    // Key events and outbox events.
+    let alice = AccountId::new_random();
+    let payload = |n: usize| noise(n as u64, ROW);
+    let event = |n: usize| NewKeyEvent { payload: payload(n), ..key_event(KeyEventKind::Device, None, None, alice, 1) };
+    let half = |from: usize| KeyBatch { events: (from..from + 10).map(event).collect(), ..KeyBatch::default() };
+    store.key_append(t, s, half(0)).await.unwrap();
+    store.key_append(t, s, half(10)).await.unwrap();
+    let size = |p: &crate::KeyPage| p.events.iter().map(|e| e.payload.len()).sum();
+    let p = reads(relay, store.key_events_after(t, s, alice, Seq::ZERO, 500), size).await;
+    assert_eq!((p.events.len(), p.upto, p.has_more), (full, Seq(full as u64), true));
+    assert!(p.events.iter().enumerate().all(|(n, e)| e.seq == Seq(n as u64 + 1) && e.payload == payload(n)));
+    let p = reads(relay, store.key_events_after(t, s, alice, p.upto, 500), size).await;
+    assert_eq!((p.events.len(), p.upto, p.has_more), (20 - full, Seq(20), false));
+
+    let feed = FeedId(format!("large-{}", ChangeId::new_random()));
+    store.feed_put(&feed, "{}", NOW_MS).await.unwrap();
+    let outbox =
+        (0..20).map(|n| NewOutboxEvent { feed: feed.clone(), at_ms: NOW_MS, entry: None, payload: payload(n) });
+    let batch = CommitBatch { outbox: outbox.collect(), ..accepts(&[change(d, ROWS + 2, vec![0])]) };
+    commit(store, t, s, batch).await.unwrap();
+    let size = |p: &Vec<OutboxEvent>| p.iter().map(|e| e.payload.len()).sum();
+    let pending = |after| store.outbox_read(&feed, OutboxState::Pending, after, 500);
+    let p = reads(relay, pending(OutboxPos::ZERO), size).await;
+    assert_eq!(p.len(), full);
+    assert!(p.iter().enumerate().all(|(n, e)| e.payload == payload(n)));
+    assert_eq!(pending(p[full - 1].pos).await.unwrap().len(), 20 - full);
+    let leased = reads(relay, store.outbox_lease(&feed, NOW_MS, 1000, 500), size).await;
+    assert_eq!(leased.iter().map(|e| (e.pos, e.attempts)).collect::<Vec<_>>(), {
+        p.iter().map(|e| (e.pos, 1)).collect::<Vec<_>>()
+    });
+    // The rest of the space's events wait for these.
+    store.outbox_ack(&feed, &leased.iter().map(|e| e.pos).collect::<Vec<_>>(), NOW_MS).await.unwrap();
+    assert_eq!(store.outbox_lease(&feed, NOW_MS, 1000, 500).await.unwrap().len(), 20 - full);
+    assert!(store.feed_delete(&feed).await.unwrap());
 }
 
 /// Series (design §9b): chunk changes are indexed by series; deleting a series drops its changes from the log and

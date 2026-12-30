@@ -31,7 +31,8 @@ use crate::{CoreError, Server, Session, materialise};
 
 /// The most spaces one subscription reads (spaces of the account that the stream applies to).
 pub const MAX_RULE_SPACES: usize = 64;
-/// Pages per bucket one subscribe answers before the device asks again from where it got to.
+/// Pages of a bucket one answer holds, before the device (or the gateway, for a live update) asks again from where it got
+/// to.
 const PAGES_PER_BUCKET: usize = 4;
 /// Records per page of the startup build.
 const BUILD_PAGE: u32 = 500;
@@ -45,6 +46,41 @@ pub struct RuleAnswer {
     pub msgs: Vec<Incoming>,
     /// The buckets the subscription reads, with the device's position in each after `msgs`.
     pub positions: Vec<(SpaceId, BucketId, BucketPos)>,
+}
+
+impl RuleAnswer {
+    /// Fits a whole answer to a connection that was sent these buckets up to `sent` already, which the device may not
+    /// have had when it asked: it goes on from where it was sent to, rather than from an earlier place it asked from.
+    ///
+    /// Asked for from the start, the answer's first page names no removals, and the device may have records deleted
+    /// since from what it was sent before. If that page reaches commits whose removals `sent` still needs, the bucket
+    /// starts over (`reset`). Otherwise the later pages name them, and the connection goes on from `sent` even when the
+    /// answer went further, so that a log pruned past what it needs still leads to a reset.
+    pub fn after(&mut self, sent: &[(SpaceId, BucketId, BucketPos)]) {
+        for (space, bucket, pos) in &mut self.positions {
+            let Some((_, _, sent)) = sent.iter().find(|(s, b, p)| (s, b) == (&*space, &*bucket) && !p.is_start())
+            else {
+                continue;
+            };
+            let first = self.msgs.iter_mut().find_map(|m| match m {
+                Incoming::Rows { space: s, bucket: b, after, upto, reset, .. } if (&*s, &*b) == (&*space, &*bucket) => {
+                    Some((*after, *upto, reset))
+                }
+                _ => None,
+            });
+            match first {
+                Some((_, _, reset)) if *reset => {}
+                Some((after, upto, reset)) if after.is_start() => {
+                    if upto.seq >= sent.needs_from() {
+                        *reset = true;
+                    } else {
+                        *pos = *sent;
+                    }
+                }
+                _ => *pos = (*pos).max(*sent),
+            }
+        }
+    }
 }
 
 /// Whether `stream` reads `space`: a readable or server space of one of its kinds (any kind when it lists none).
@@ -67,8 +103,9 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Answers a subscription to a sync-rule stream; `None` when the schema has no stream of that name (it may be
-    /// a window). `positions` are the device's; `only` reads that one bucket to the end (a live update) and sends
-    /// no stream status.
+    /// a window). `positions` are the device's; `only` reads that one bucket (a live update) and sends no
+    /// stream status. Either way at most 4 pages of a bucket come: when its last says more follow, the rest is read by
+    /// asking again from the positions answered.
     pub async fn subscribe_rules(
         &self,
         session: &Session,
@@ -137,9 +174,8 @@ impl<S: SyncStore> Server<S> {
                 // it reads this one from the start and drops what that one gave it.
                 None => (BucketPos::START, held.count() > 0),
             };
-            let pages = if only.is_some() { usize::MAX } else { PAGES_PER_BUCKET };
             let read = Read { stream, bucket, reader: reader.unwrap_or(Reader { role: 0, account: session.account }) };
-            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, pages, &mut msgs).await?;
+            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, &mut msgs).await?;
             out.push((info.id, bucket, at));
         }
         if only.is_none() {
@@ -191,7 +227,7 @@ impl<S: SyncStore> Server<S> {
         Ok(Ok(out))
     }
 
-    /// Sends up to `pages` pages of one bucket after `from` (from the start, dropping what the device held there,
+    /// Sends up to [`PAGES_PER_BUCKET`] pages of one bucket after `from` (from the start, dropping what the device held there,
     /// when `reset`); returns the device's position after them.
     #[allow(clippy::too_many_arguments)]
     async fn read_bucket(
@@ -202,17 +238,16 @@ impl<S: SyncStore> Server<S> {
         from: BucketPos,
         reset: bool,
         id: u64,
-        pages: usize,
         out: &mut Vec<Incoming>,
     ) -> Result<BucketPos, CoreError> {
         let Read { stream, bucket, reader } = *read;
         let horizon = stream.since.map(|s| s.horizon(self.clock.now_ms()));
-        let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
+        let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
         // A restricted collection's rows are cut to what the reader sees.
         let coll = self.schema.as_ref().and_then(|s| s.by_id(stream.collection)).filter(|c| c.restricted());
         let (mut pos, mut reset) = (from, reset);
         let mut sent = 0;
-        while sent < pages {
+        while sent < PAGES_PER_BUCKET {
             // From the start there is nothing to drop: only what is in, and in the time window.
             let fresh = pos.is_start();
             let read =
@@ -227,8 +262,12 @@ impl<S: SyncStore> Server<S> {
             let base = if fresh { page.head } else { pos.base };
             let mut records = Vec::new();
             let mut removed = Vec::new();
+            let rows = page.rows.len();
+            let stored = page.rows.iter().filter_map(|r| r.body.as_ref()).map(Vec::len).sum();
             let last = page.rows.last().map(|r| BucketPos::inside(r.seq, r.key.coll, r.key.rec));
-            for row in page.rows {
+            // Where each record sent is among the rows.
+            let mut at = Vec::new();
+            for (i, row) in page.rows.into_iter().enumerate() {
                 let aged = horizon.is_some_and(|h| row.sort.is_none_or(|s| s < h));
                 let rec = match row.body {
                     Some(body) if row.present && !aged => {
@@ -242,7 +281,10 @@ impl<S: SyncStore> Server<S> {
                     _ => None,
                 };
                 match rec {
-                    Some(rec) => records.push(rec),
+                    Some(rec) => {
+                        records.push(rec);
+                        at.push(i);
+                    }
                     None => removed.push((row.key.coll, row.key.rec)),
                 }
             }
@@ -250,7 +292,7 @@ impl<S: SyncStore> Server<S> {
                 Some(l) if page.more => l.based(base),
                 _ => BucketPos::at(page.head).max(BucketPos::at(pos.seq)),
             };
-            out.push(Incoming::Rows {
+            let reply = Incoming::Rows {
                 id,
                 space,
                 bucket,
@@ -260,7 +302,16 @@ impl<S: SyncStore> Server<S> {
                 removed,
                 reset: reset && sent == 0,
                 more: page.more,
-            });
+            };
+            // Larger in a frame than a device takes: read again up to the first record that is past it.
+            if rows > 1
+                && let Some(fit) = crate::fitting(&reply, stored)?
+            {
+                limit.rows = crate::shorter(rows, at.get(fit).copied().unwrap_or(fit));
+                continue;
+            }
+            limit.rows = self.config.pull_rows;
+            out.push(reply);
             sent += 1;
             pos = upto;
             if !page.more {
@@ -284,7 +335,10 @@ impl<S: SyncStore> Server<S> {
             let mut after: Option<(TenantId, SpaceId, RecordId)> = None;
             loop {
                 let page = self.store.records_scan(stream.collection, after, BUILD_PAGE).await?;
-                let full = page.len() == BUILD_PAGE as usize;
+                // A page of large records may be short of its rows: only an empty one is the end.
+                if page.is_empty() {
+                    break;
+                }
                 after = page.last().map(|r| (r.tenant, r.space, r.row.key.rec));
                 let mut rows: BTreeMap<(TenantId, SpaceId), Vec<(BucketUpsert, Seq)>> = BTreeMap::new();
                 for r in page {
@@ -308,9 +362,6 @@ impl<S: SyncStore> Server<S> {
                         Ok(()) | Err(StoreError::SpaceNotFound) => out.rows += rows.len() as u64,
                         Err(e) => return Err(e.into()),
                     }
-                }
-                if !full {
-                    break;
                 }
             }
             let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);
@@ -374,4 +425,50 @@ pub(crate) fn touched(rows: &[BucketUpsert]) -> Vec<BucketId> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use teisync_foundation::CollectionId;
+
+    use super::*;
+
+    /// A second ask from the start, while a first read of the bucket (begun at head 9) is on its way. The answer's first
+    /// page names no removals: past commit 9 it must start over. Otherwise the connection goes on from where it was,
+    /// remembering what the first read still needs, in case the log is pruned past it.
+    #[test]
+    fn a_second_ask_from_the_start_starts_over_only_past_the_first_read() {
+        let (space, bucket) = (SpaceId::new_v7(1), BucketId([1; 16]));
+        let inside = |seq| BucketPos::inside(Seq(seq), CollectionId(1), RecordId::nil());
+        let after = |pages: &[BucketPos], at: BucketPos, sent: BucketPos| {
+            let mut from = BucketPos::START;
+            let page = |&upto: &BucketPos| Incoming::Rows {
+                id: 1,
+                space,
+                bucket,
+                after: std::mem::replace(&mut from, upto),
+                upto,
+                records: Vec::new(),
+                removed: Vec::new(),
+                reset: false,
+                more: true,
+            };
+            let mut a = RuleAnswer { msgs: pages.iter().map(page).collect(), positions: vec![(space, bucket, at)] };
+            a.after(&[(space, bucket, sent)]);
+            let resets = a.msgs.iter().filter(|m| matches!(m, Incoming::Rows { reset: true, .. })).count();
+            (resets, a.positions[0].2)
+        };
+        let sent = inside(6).based(Seq(9));
+        let page = |seq| inside(seq).based(Seq(12));
+        assert_eq!(after(&[page(2), page(4)], page(4), sent), (0, sent));
+        // Its pages went further than the first read had: that one's place still counts.
+        assert_eq!(after(&[page(2), page(8)], page(8), sent), (0, sent));
+        assert_eq!(after(&[page(9), page(11)], page(11), sent), (0, sent));
+        assert_eq!(after(&[page(10), page(11)], page(11), sent), (1, page(11)));
+        // Read to the end at 9, then at 12.
+        let done = BucketPos::at(Seq(9));
+        assert_eq!(after(&[page(4), BucketPos::at(Seq(12))], BucketPos::at(Seq(12)), done), (0, done));
+        assert_eq!(after(&[done], done, done), (0, done));
+        assert_eq!(after(&[BucketPos::at(Seq(12))], BucketPos::at(Seq(12)), done), (1, BucketPos::at(Seq(12))));
+    }
 }

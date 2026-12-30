@@ -1236,11 +1236,14 @@ impl Sim {
                 if c.server_gone {
                     return Ok(());
                 }
-                let answer = self
+                let mut answer = self
                     .rt
                     .block_on(server.subscribe_rules(&session, sub, &stream, &params, &positions, None))
                     .map_err(err("subscribe rules"))?
                     .ok_or("a sync-rule stream")?;
+                if let Some((_, _, sent)) = c.rules.get(&sub) {
+                    answer.after(sent);
+                }
                 c.rules.insert(sub, (stream, params, answer.positions));
                 (answer.msgs, None)
             }
@@ -1319,12 +1322,22 @@ impl Sim {
             let subs: Vec<u64> = c.rules.keys().copied().collect();
             for sub in subs {
                 let Some((stream, params, positions)) = c.rules.get(&sub).cloned() else { continue };
-                for &(s, b, _) in positions.iter().filter(|(s, b, _)| *s == space && buckets.contains(b)) {
+                let mut turns: std::collections::VecDeque<_> = positions
+                    .iter()
+                    .filter(|(s, b, _)| *s == space && buckets.contains(b))
+                    .map(|p| (p.0, p.1))
+                    .collect();
+                while let Some((s, b)) = turns.pop_front() {
+                    let Some((_, _, positions)) = c.rules.get(&sub).cloned() else { break };
                     let answer = self
                         .rt
                         .block_on(server.subscribe_rules(&session, sub, &stream, &params, &positions, Some((s, b))))
                         .map_err(err("bucket poke"))?
                         .ok_or("a sync-rule stream")?;
+                    // More than one read brings: the bucket takes its turn again.
+                    if matches!(answer.msgs.last(), Some(Incoming::Rows { more: true, .. })) {
+                        turns.push_back((s, b));
+                    }
                     if let Some(entry) = c.rules.get_mut(&sub) {
                         for (s, b, pos) in &answer.positions {
                             if let Some(p) = entry.2.iter_mut().find(|(s2, b2, _)| s2 == s && b2 == b) {
