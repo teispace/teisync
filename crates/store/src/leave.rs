@@ -85,14 +85,15 @@ impl Store {
         self.mark_moved(from, to, records)
     }
 
-    /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or
-    /// brings `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote.
-    /// Past [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
-    /// writes several changes, each record after those its strict refs point at. When writing one fails, those before it
-    /// stay written, and calling again writes the rest. A record too large for a change goes in one of its own: a server
-    /// that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone. Fails with [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a
-    /// collection the schema lacks, and [`StoreError::TooLarge`], with nothing written, when more records than one
-    /// change holds point strict refs at each other in a circle that can't be written in steps.
+    /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or brings
+    /// `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote. Past
+    /// [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
+    /// writes several changes, each record after those its strict refs point at. When writing one fails, those before
+    /// it stay written, and calling again writes the rest. A record too large for a change goes in one of its own: a
+    /// server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone. Fails with
+    /// [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a collection the schema
+    /// lacks, and [`StoreError::TooLarge`], with nothing written, when more records than one change holds point strict
+    /// refs at each other in a circle that can't be written in steps.
     pub fn copy_records(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
         let mut ops = Vec::new();
         let mut n = 0;

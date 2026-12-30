@@ -4,9 +4,10 @@
 //!
 //! So what makes records goes first, each after the records its strict refs point at, and records that point at each
 //! other in a circle go in one change. The server follows a target's redirects (design §4.3) to the record they lead
-//! to, so redirects and the records they lead to go before the refs that need them, too. A circle too large for one is opened where a later `Set` does what the create
-//! would have done. Where none does, one of too many ops fails the whole write before any of it is written, and one of
-//! too many bytes goes as it is, as a single record too large for a change does: only the server knows its limit.
+//! to, so redirects and the records they lead to go before the refs that need them, too. A circle too large for one is
+//! opened where a later `Set` does what the create would have done. Where none does, one of too many ops fails the
+//! whole write before any of it is written, and one of too many bytes goes as it is, as a single record too large for a
+//! change does: only the server knows its limit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
