@@ -95,6 +95,32 @@ async fn slow_reader(addr: &str, space: SpaceId, who: &str) -> (u16, TcpStream) 
     (std::str::from_utf8(&head[9..]).unwrap().parse().unwrap(), s)
 }
 
+/// Slow readers of `who`, one after another until one is refused: no other page of its reads fits while they are there.
+async fn fill(addr: &str, space: SpaceId, who: &str) -> Vec<TcpStream> {
+    let mut readers = Vec::new();
+    loop {
+        match slow_reader(addr, space, who).await {
+            (200, reader) => readers.push(reader),
+            (status, _) => {
+                assert_eq!(status, 429);
+                return readers;
+            }
+        }
+    }
+}
+
+/// Polls the async check `f` for up to a minute, on a machine as slow as it likes.
+async fn in_time(f: impl AsyncFn() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        if f().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_readers_fill_their_accounts_share_and_nobody_elses() {
     let server = small("").await;
@@ -105,11 +131,13 @@ async fn slow_readers_fill_their_accounts_share_and_nobody_elses() {
 
     // Many at once, none of which takes its answer: some get one, the rest are told to come back.
     let asked = (0..30).map(|_| slow_reader(&addr, space, &greedy));
-    let readers = futures_util::future::join_all(asked).await;
+    let mut readers = futures_util::future::join_all(asked).await;
     let answered = readers.iter().filter(|(status, _)| *status == 200).count();
     let refused = readers.iter().filter(|(status, _)| *status == 429).count();
     assert_eq!(answered + refused, 30);
     assert!((1..=4).contains(&answered), "{answered} answers of about 8 MiB fit a share of 32 MiB");
+    // However few of them the machine got to in time, the share is full from here on.
+    readers.extend(fill(&addr, space, &greedy).await.into_iter().map(|reader| (200, reader)));
     let now = held(&server).await;
     assert!(now > 0 && now <= SHARE, "{now} held");
     assert!(metric(&server, "teisync_read_refused_total{scope=\"account\"}").await > 0);
@@ -187,8 +215,7 @@ async fn a_device_refused_comes_back_and_loses_nothing() {
     notes(&addr, spaces[0]).await;
 
     // The account's share is taken by readers that don't take their answers.
-    let readers = futures_util::future::join_all((0..6).map(|_| slow_reader(&addr, spaces[0], &user))).await;
-    assert!(held(&server).await > 8 << 20);
+    let readers = fill(&addr, spaces[0], &user).await;
 
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let config = Config::new(schema).token(token(&user)).path(server.dir.join("device.db"));
@@ -200,9 +227,9 @@ async fn a_device_refused_comes_back_and_loses_nothing() {
     let start = Instant::now();
     c.start();
     let refused = async || metric(&server, "teisync_read_refused_total{scope=\"account\"}").await - before;
-    assert!(common::eventually_async(async || refused().await > 0).await, "the device was never refused");
-    tokio::time::sleep(Duration::from_secs(7)).await;
-    // It waits as long as it is asked to (5 s) between tries.
+    assert!(in_time(async || refused().await > 0).await, "the device was never refused");
+    // It waits as long as it is asked to (5 s at least) before it tries again.
+    assert!(in_time(async || refused().await > 1).await, "the device never tried again");
     let tries = refused().await;
     assert!(tries <= 1 + start.elapsed().as_secs() / 5, "{tries} refusals in {:?}", start.elapsed());
 
@@ -211,7 +238,7 @@ async fn a_device_refused_comes_back_and_loses_nothing() {
     tokio::time::timeout(Duration::from_secs(30), live).await.unwrap().unwrap();
     let count = |space| c.read(|s| s.list(space, "note", false)).unwrap().len();
     let whole = || count(spaces[0]) == NOTES + 1 && spaces[2..].iter().all(|s| count(*s) == 1);
-    assert!(common::eventually(whole).await, "every space arrives");
+    assert!(in_time(async || whole()).await, "every space arrives");
     let (_, page) =
         http(&addr, "GET", &format!("/v1/admin/spaces/{}/records/note?tenant={TENANT}", spaces[1]), ADMIN, "").await;
     assert!(page.contains(&mine.to_string()) && page.contains("from the device"), "its own write arrived: {page}");
