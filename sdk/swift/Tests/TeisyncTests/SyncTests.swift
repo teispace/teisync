@@ -134,6 +134,8 @@ final class SyncTests: XCTestCase {
         try await eventually("the session uploads the photo and the engine commits it") {
             try await phone.uploadState(value)?.phase == .done
         }
+        // The engine commits before `reportTransfer` returns, so `onReport` hears of it a moment after the phase shows.
+        try await eventually("every report comes") { reports.states.count == 4 }
         XCTAssertEqual(reports.states.filter { $0 == .done }.count, 1)
         XCTAssertEqual(reports.states.filter { $0 == .pending }.count, 3)
         let again = try await phoneTransfers.handOffUploads()
