@@ -415,7 +415,7 @@ step meanwhile). Now:
   - A device commits only once it holds the previous epoch's key. A `Rotate` can arrive before its commit when a batch is split across pull pages.
   - The admin whose switch lost drops the group it made, so it takes the winner's welcome.
   - An external commit carries a chain link when its author holds the previous epoch's key.
-  - A device out of step posts no external commit while the group still has a leaf the log doesn't keep (a device revoked in a phase-1 epoch): it can't take that leaf out, so every member refused the commit, fell out of step too, and all joined again without end. Any member's device now takes such leaves out (an admin's and the group's first at once, others if they are still there later); the device joins from the group info that comes with it.
+  - A device out of step posts no external commit while the group still has a leaf the log doesn't keep (a device revoked in a phase-1 epoch): it can't take that leaf out, so every member refused the commit, fell out of step too, and all joined again without end. Any member's device now takes such leaves out (an admin's and the group's first at once, the others in turn, seconds later, if they are still there); the device joins from the group info that comes with it.
   - The SDK tells its engine about keys gained when a fetched tree completes a join.
 - **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
   commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps

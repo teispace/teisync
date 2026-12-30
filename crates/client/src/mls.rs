@@ -40,6 +40,9 @@ use zeroize::Zeroizing;
 
 use crate::keys::{Applied, KeysError, StoreKeyring, invited_without_history};
 
+/// How much later the next devices take their turn to take leaves out ([`turn_after`]).
+const TURN_MS: u64 = 5_000;
+
 const STATE: u8 = 1;
 const PAGE: u8 = 2;
 const PACKAGE: u8 = 3;
@@ -151,8 +154,9 @@ struct SpaceMls {
     /// The group info (its epoch) an external join waits on, with the log's length and the number of device
     /// certificates then: by those the group has a leaf that must go first. Tried again once any of them changes.
     blocked: Option<(u32, usize, usize)>,
-    /// The epoch in which this device saw leaves the log doesn't keep, and how many times it left them to others.
-    left_in: (u32, u32),
+    /// The epoch in which this device saw leaves the log doesn't keep, and when its turn comes to take them out (Unix
+    /// milliseconds).
+    turn: Option<(u32, u64)>,
     /// Key packages a commit couldn't add (they fail MLS's checks), to delete from the store.
     dropped: Vec<PackageKey>,
 }
@@ -1123,7 +1127,7 @@ impl StoreKeyring {
     /// The events of a commit this device makes on its own: to add member devices whose key packages wait (its own
     /// account's, or anyone's when it is an admin), to take out devices the log no longer keeps, or to warm its block of the tree ([`RsGroup::warm_up_due`]). A
     /// `Rotate` and the commit; `None` when nothing is due.
-    pub fn mls_commit_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+    pub fn mls_commit_events(&self, space: SpaceId, now_ms: u64) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
         // As for the switch: a commit built while this device's last one is on its way would replace it.
         if self.holding(space) {
             return Ok(None);
@@ -1166,14 +1170,19 @@ impl StoreKeyring {
             });
             // Left in by a phase-1 epoch (an admin's, whose device couldn't commit): until they are out no device can
             // join by an external commit, so any member's device may take them out. Not all at once: an admin's device
-            // and the group's first do at once, eight times as many more each time the leaves are still there.
+            // and the group's first do at once, the others in turn while the leaves are still there. The account that
+            // started the epoch doesn't count as the first: its device is the one that couldn't commit.
             let kept = |l: &Leaf| log.member(&l.account).is_some() && certified(l);
             let removes = !leaves.iter().all(kept) && {
                 let own = group.own_leaf()?;
-                let before = leaves.iter().filter(|l| kept(l)).take_while(|l| **l != own).count();
-                let seen = if sp.left_in.0 == log.epoch() { sp.left_in.1 } else { 0 };
-                sp.left_in = (log.epoch(), seen.saturating_add(1));
-                mine.role == ROLE_ADMIN || before < 8usize.saturating_pow(seen)
+                let stuck = log.rotator(log.epoch());
+                let before =
+                    leaves.iter().take_while(|l| **l != own).filter(|l| kept(l) && Some(l.account) != stuck).count();
+                let wait = if mine.role == ROLE_ADMIN { 0 } else { turn_after(before) };
+                // (A clock set back doesn't make the turn come later than that.)
+                let at = sp.turn.filter(|(e, at)| *e == log.epoch() && *at <= now_ms.saturating_add(wait));
+                let (_, at) = *sp.turn.insert(at.unwrap_or((log.epoch(), now_ms.saturating_add(wait))));
+                at <= now_ms
             };
             adds || removes || group.warm_up_due()
         };
@@ -1186,6 +1195,17 @@ impl StoreKeyring {
         let mut out = vec![KeyPayload::Member(rotate).to_bytes()?];
         out.extend(c.events);
         Ok(Some(out))
+    }
+
+    /// How long from `now_ms` until this device's turn to take leaves the log doesn't keep out of a space's group
+    /// ([`Self::mls_commit_events`]), in milliseconds; `None` when it waits for none.
+    pub fn mls_turn_in(&self, now_ms: u64) -> Option<u64> {
+        let inner = self.mls.lock();
+        let turns = inner.spaces.iter().filter_map(|(space, sp)| {
+            let (epoch, at) = sp.turn?;
+            (at > now_ms && self.log(*space).is_some_and(|l| l.epoch() == epoch)).then(|| at - now_ms)
+        });
+        turns.min()
     }
 
     /// Whether an admin's device owes `space` its scheduled phase-1 (post-quantum) rotation by its policy at `now_ms`:
@@ -1251,6 +1271,13 @@ fn own_message(own: Option<&[u8]>) -> Option<Vec<u8>> {
 fn own_secret(own: &[u8]) -> Option<&[u8]> {
     let (len, rest) = own.split_first_chunk::<8>()?;
     rest.get(usize::try_from(u64::from_be_bytes(*len)).ok()?..)
+}
+
+/// How long a device waits, in milliseconds, before it takes out leaves the log doesn't keep, with `before` devices in
+/// the group ahead of it: the first not at all, then eight times as many every [`TURN_MS`], so a commit that lands
+/// meanwhile spares the rest theirs.
+fn turn_after(before: usize) -> u64 {
+    before.checked_ilog(8).map_or(0, |n| (u64::from(n) + 1) * TURN_MS)
 }
 
 /// A commit for space epoch `epoch` that removes `removes` and adds as many of `adds` as fit a key event, with its
@@ -1503,7 +1530,7 @@ mod tests {
             d1.ring.mls_key_package_posted(&mut d1.store, sp).unwrap();
         }
         w.catch_up(a1);
-        let commit = a1.ring.mls_commit_events(space).unwrap().unwrap();
+        let commit = a1.ring.mls_commit_events(space, 0).unwrap().unwrap();
         w.post(&mut [&mut *a1, &mut *b1, &mut d1], commit);
         w.fetch(&mut [&mut d1]);
         let k5 = key(a1, space, n + 4).unwrap();
@@ -1608,7 +1635,7 @@ mod tests {
         assert!(b1.ring.mls.lock().spaces[&space].meta.current());
 
         // Bob's laptop publishes the revocation in the log, with the commit that takes the phone out.
-        let events = b1.ring.mls_commit_events(space).unwrap().unwrap();
+        let events = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
         let first = KeyPayload::from_bytes(&events[0]).unwrap();
         assert!(
             matches!(&first, KeyPayload::Member(e) if *e.action() == Action::RevokeDevices { devices: vec![phone] }),
@@ -1620,7 +1647,7 @@ mod tests {
         let e = log.epoch();
         assert!(key(&a1, space, e).is_some() && key(&b1, space, e) == key(&a1, space, e));
         assert_eq!(key(&b2, space, e), None, "the phone gets nothing new");
-        assert!(b1.ring.mls_commit_events(space).unwrap().is_none(), "published once");
+        assert!(b1.ring.mls_commit_events(space, 0).unwrap().is_none(), "published once");
         // The phone sees itself revoked in the log: it asks for nothing and posts nothing.
         assert_eq!(b2.ring.mls_trees_wanted(), vec![]);
         assert_eq!(b2.ring.mls_key_package_events(&mut b2.store).unwrap(), vec![]);
@@ -1730,7 +1757,7 @@ mod tests {
             post_packages(&mut w, &mut [&mut b2]);
             w.catch_up(&mut a1);
             w.catch_up(&mut b1);
-            let add = b1.ring.mls_commit_events(space).unwrap().unwrap();
+            let add = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
             w.post(&mut [&mut a1, &mut b1, &mut b2], add);
             w.fetch(&mut [&mut b2]);
             let newest = phase1 + 1;
@@ -1749,6 +1776,39 @@ mod tests {
                 assert_eq!(held, [phase1], "the account invited gets nothing from before");
             }
         }
+    }
+
+    /// In a larger group the devices take turns: whoever comes later waits, and one that waited does commit.
+    #[test]
+    fn devices_take_turns_to_take_a_revoked_one_out() {
+        let waits: Vec<u64> = [0, 1, 7, 8, 63, 64, 12_500].map(turn_after).to_vec();
+        assert_eq!(waits, [0, 1, 1, 2, 2, 3, 5].map(|n| n * TURN_MS));
+
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut w, [mut a1, a2, mut b1, mut b2]) = switched(&alice, &bob);
+        let space = w.space;
+        w.catch_up(&mut b2);
+        w.log.push(b2.ring.device_event(1).unwrap());
+        w.catch_up(&mut b2);
+        post_packages(&mut w, &mut [&mut b2]);
+        w.catch_up(&mut a1);
+        let add = a1.ring.mls_commit_events(space, 0).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut b1, &mut b2], add);
+        w.fetch(&mut [&mut b2]);
+        a1.ring.mls.lock().spaces.get_mut(&space).unwrap().meta.stale = true;
+        a1.ring.note_revoked(&mut a1.store, &[a2.store.device_id()]).unwrap();
+        a1.ring.rotate_box(&mut a1.store, &[]).unwrap();
+        let rekey = a1.ring.rekey_events(space).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut b1, &mut b2], rekey);
+        assert_eq!(b2.ring.mls_turn_in(1_000), None, "it hasn't looked yet");
+        assert!(b2.ring.mls_commit_events(space, 1_000).unwrap().is_none(), "Bob's first device goes first");
+        assert_eq!(b2.ring.mls_turn_in(2_000), Some(TURN_MS - 1_000));
+        assert!(b2.ring.mls_commit_events(space, 2_000).unwrap().is_none(), "looking again doesn't bring it forward");
+        assert!(b2.ring.mls_commit_events(space, 1_000 + TURN_MS).unwrap().is_some());
+        let out = b1.ring.mls_commit_events(space, 1_000).unwrap().unwrap();
+        w.post(&mut [&mut b1, &mut b2], out);
+        assert_eq!(b2.ring.mls_turn_in(2_000), None, "done");
+        assert!(b2.ring.mls_commit_events(space, 1_000 + TURN_MS).unwrap().is_none());
     }
 
     /// Simulation seed 675: an admin's device out of step with the group revokes the account's other device, and so
@@ -1775,10 +1835,9 @@ mod tests {
         assert_eq!(a1.ring.mls_trees_wanted().len(), 1, "the log changed: it looks again");
         assert_eq!(w.fetch(&mut [&mut a1]), Vec::<Vec<u8>>::new());
 
-        // Bob is no admin, and Alice's leaf comes first: he gives her device a chance to.
+        // Bob is no admin, and Alice's leaf comes first; but she started the epoch without a commit, so it's his turn.
         w.catch_up(&mut b1);
-        assert!(b1.ring.mls_commit_events(space).unwrap().is_none());
-        let out = b1.ring.mls_commit_events(space).unwrap().unwrap();
+        let out = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
         w.post(&mut [&mut a1, &mut b1], out);
         let join = w.fetch(&mut [&mut a1]);
         assert_ne!(join, Vec::<Vec<u8>>::new());
@@ -1789,7 +1848,7 @@ mod tests {
         assert_eq!(key(&a1, space, newest), key(&b1, space, newest));
         for d in [&mut a1, &mut b1] {
             assert_eq!(d.ring.mls_trees_wanted(), []);
-            assert!(d.ring.mls_commit_events(space).unwrap().is_none(), "nothing more to do");
+            assert!(d.ring.mls_commit_events(space, 0).unwrap().is_none(), "nothing more to do");
         }
         w.catch_up(&mut a2);
         assert_eq!(key(&a2, space, newest), None, "the revoked device is out");
@@ -1923,7 +1982,7 @@ mod tests {
         w.catch_up(&mut b3);
         post_packages(&mut w, &mut [&mut b3]);
         w.catch_up(&mut b1);
-        let commit = b1.ring.mls_commit_events(space).unwrap().unwrap();
+        let commit = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
         w.post(&mut [&mut a1, &mut b1, &mut b3], commit);
         w.fetch(&mut [&mut b3]);
         let e = a1.ring.log(space).unwrap().epoch();
@@ -1960,7 +2019,7 @@ mod tests {
         for d in [&mut a1, &mut b1, &mut b3] {
             w.catch_up(d);
         }
-        let commit = b1.ring.mls_commit_events(space).unwrap().unwrap();
+        let commit = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
         w.post(&mut [&mut a1, &mut b1, &mut b3, &mut c1], commit);
         let e = a1.ring.log(space).unwrap().epoch();
         assert!(key(&b1, space, e).is_some() && key(&b3, space, e).is_some(), "the commit went through, b3 kept");
@@ -1968,7 +2027,7 @@ mod tests {
         // Her good key package (posted again) gets her in.
         w.log.push(good);
         w.catch_up(&mut b1);
-        let commit = b1.ring.mls_commit_events(space).unwrap().unwrap();
+        let commit = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
         w.post(&mut [&mut a1, &mut b1, &mut b3, &mut c1], commit);
         w.fetch(&mut [&mut c1]);
         let e = a1.ring.log(space).unwrap().epoch();
