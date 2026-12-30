@@ -12,6 +12,7 @@ use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
+use crate::split::{PART_BYTES, Room, split};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::unknown::Place;
@@ -399,7 +400,8 @@ impl Store {
     }
 
     /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
-    /// most `records` records each. Writes nothing when they can't be cut into changes a server takes.
+    /// most `records` records and [`PART_BYTES`] each. Writes nothing when they can't be cut into changes a server
+    /// takes; a record too large for a change goes in one of its own, for the server to judge.
     /// Each change is a transaction of its own: when one fails, those before it stay written.
     pub(crate) fn write_ops(
         &mut self,
@@ -414,7 +416,7 @@ impl Store {
         let redirect = |(coll, rec): (CollectionId, RecordId)| {
             Ok(load_visible(&self.conn, &self.schema, space, coll, rec)?.and_then(|r| r.redirect))
         };
-        for ops in crate::split::split(&self.schema, ops, records, strict.then_some(&redirect))? {
+        for ops in split(&self.schema, ops, Room { records, bytes: PART_BYTES, strict: strict.then_some(&redirect) })? {
             self.write(space, |w| {
                 w.mutation(mutation, 1, args.clone());
                 ops.into_iter().try_for_each(|op| w.push_op(op))

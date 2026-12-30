@@ -2547,7 +2547,7 @@ On the device (the engine and the Rust SDK; the bindings sit on top of them):
 | Where | Default | At the bound |
 |---|---|---|
 | One push from the outbox | 100 changes and 1 MiB of stored bodies | The rest wait for the next push; a single larger change goes alone. The batch stays well under the server's frame limit |
-| Ops in one write | 10,000 | The write fails with `too_large` and changes nothing. A move, an import or a copy of more goes as several changes, each record after those its strict refs lead to, through redirects too (§4.3). If writing one of them fails, those before it stay written, and calling again writes the rest. Records that point at each other in a circle go in one; a circle of more is written in steps where a later set does the same as the create, and refused whole where not (an `immutable` ref, write rules on the collection) |
+| Ops in one write | 10,000 | The write fails with `too_large` and changes nothing. A move, an import or a copy of more, or of more than 1 MiB as sealed, goes as several changes, each record after those its strict refs lead to, through redirects too (§4.3). If writing one of them fails, those before it stay written, and calling again writes the rest. Records that point at each other in a circle go in one; a circle of more is written in steps where a later set does the same as the create, and refused whole where not (an `immutable` ref, write rules on the collection) |
 | Writes waiting for the background task | one flag per space | Coalesced: "this space has something to push" |
 | Ephemeral messages waiting for the background task | the newest per space and channel, 64 channels | A newer message replaces the waiting one; past 64 channels a message is dropped (it would arrive stale anyway) |
 | A frame waiting for the connection | 30 s | The connection counts as gone; the engine reconnects with backoff |
@@ -2781,8 +2781,9 @@ export class TeisyncEvents {
       elements, and counters the target lacks.
     - kv entries merge by stamp.
     - Series chunks the target lacks are appended in order, one change each.
-    The writes are ordinary changes named `space.import` v1, at most 100 records each (more only for records whose
-    strict refs point at each other). The result lists likely duplicates: target records with the same synced values
+    The writes are ordinary changes named `space.import` v1, at most 100 records and 1 MiB each (more only for one
+    record, or records whose strict refs point at each other). A record too large by itself is refused alone, listed
+    in "Couldn't sync". The result lists likely duplicates: target records with the same synced values
     under another id. A batch move is an import followed by `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **History, undo and Trash** (#172; C ABI 380 to 382) are device features, so they work offline and in private

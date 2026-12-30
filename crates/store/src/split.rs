@@ -5,20 +5,51 @@
 //! So what makes records goes first, each after the records its strict refs point at, and records that point at each
 //! other in a circle go in one change. The server follows a target's redirects (design §4.3) to the record they lead
 //! to, so redirects and the records they lead to go before the refs that need them, too. A circle too large for one is opened where a later `Set` does what the create
-//! would have done; where none does, the whole write is refused before any of it is written.
+//! would have done. Where none does, one of too many ops fails the whole write before any of it is written, and one of
+//! too many bytes goes as it is, as a single record too large for a change does: only the server knows its limit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use prost::Message;
 use teisync_foundation::{CollectionId, FieldTag, RecordId, Value};
 use teisync_merge::{MAX_CHANGE_OPS, MAX_REDIRECT_HOPS, MergeKind, Op};
+use teisync_proto::pb;
 use teisync_schema::{Collection, FieldType, Schema};
 
 use crate::StoreError;
+use crate::codec::enc;
 
 type Key = (CollectionId, RecordId);
 
+/// The most bytes of ops ([`op_bytes`]) a change of a copy or an import carries, below the 1 MiB a server takes by
+/// default (`max_change_bytes`; the handshake doesn't say what this one takes). A private space's change is padded to
+/// a multiple of 64 KiB: this keeps the body within fifteen of them, and leaves the sixteenth for the sealed header.
+pub(crate) const PART_BYTES: usize = 15 * (64 << 10) - (2 << 10);
+
+/// What an op takes in the change that carries it: as a private space seals it, which is never less than what a
+/// readable or server space sends.
+fn op_bytes(op: &Op) -> Result<usize, StoreError> {
+    let n = match pb::OpMsg::try_from(op.clone()) {
+        Ok(msg) => msg.encoded_len(),
+        // One the wire can't carry fails where it is sent.
+        Err(_) => enc(op)?.len(),
+    };
+    Ok(1 + prost::length_delimiter_len(n) + n)
+}
+
 /// Where the space holds a record redirected to, if it does.
 type Redirect<'a> = &'a dyn Fn(Key) -> Result<Option<RecordId>, StoreError>;
+
+/// What one change of a copy or an import takes, and what its server checks.
+#[derive(Clone, Copy)]
+pub(crate) struct Room<'a> {
+    /// The most records.
+    pub(crate) records: usize,
+    /// The most bytes, as [`op_bytes`] counts them.
+    pub(crate) bytes: usize,
+    /// The redirects the space holds, when its server checks strict refs.
+    pub(crate) strict: Option<Redirect<'a>>,
+}
 
 /// The record a strict ref field points at with `value`; `None` for any other field, and for null.
 pub(crate) fn strict_target(schema: &Schema, coll: CollectionId, tag: FieldTag, value: &Value) -> Option<Key> {
@@ -27,35 +58,35 @@ pub(crate) fn strict_target(schema: &Schema, coll: CollectionId, tag: FieldTag, 
     Some((schema.collection(target)?.id, RecordId::from_bytes(*id)))
 }
 
-/// The changes `ops` go as: one when they fit, and otherwise several of at most [`MAX_CHANGE_OPS`] ops and `records`
-/// records (more only for a circle of strict refs), in the order to write them. `strict`: the redirects the space holds,
-/// when its server checks strict refs. Fails with [`StoreError::TooLarge`] when no order of changes would pass.
-pub(crate) fn split(
-    schema: &Schema,
-    ops: Vec<Op>,
-    records: usize,
-    strict: Option<Redirect<'_>>,
-) -> Result<Vec<Vec<Op>>, StoreError> {
+/// The changes `ops` go as: one when they fit, and otherwise several of at most [`MAX_CHANGE_OPS`] ops and what `room`
+/// says (more records or bytes only for one record, or a circle of strict refs), in the order to write them. Fails with
+/// [`StoreError::TooLarge`] when no order of changes would pass.
+pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room<'_>) -> Result<Vec<Vec<Op>>, StoreError> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
-    if Part::default().takes(schema, &ops, records) {
-        return Ok(vec![ops]);
+    let all = Part::of(schema, ops)?;
+    if Part::default().takes(&all, room) {
+        return Ok(vec![all.ops]);
     }
     let (mut makes, mut rest): (Vec<Op>, Vec<Op>) =
-        ops.into_iter().partition(|op| makes_record(op) || matches!(op, Op::Redirect { .. }));
-    let led = match strict {
+        all.ops.into_iter().partition(|op| makes_record(op) || matches!(op, Op::Redirect { .. }));
+    let led = match room.strict {
         Some(held) => leads(schema, &makes, held)?,
         None => BTreeMap::new(),
     };
-    let too_large = |circle: &&Vec<usize>| circle.len() > MAX_CHANGE_OPS;
     let mut circles = in_order(schema, &makes, &led);
-    if circles.iter().any(|c| too_large(&c)) {
-        for circle in circles.iter().filter(too_large) {
+    let mut opened = false;
+    for circle in circles.iter().filter(|c| c.len() > 1) {
+        let bytes = circle.iter().filter_map(|i| makes.get(*i)).map(op_bytes).sum::<Result<usize, _>>()?;
+        if circle.len() > MAX_CHANGE_OPS || bytes > room.bytes {
             open(schema, &mut makes, circle, &led, &mut rest);
+            opened = true;
         }
+    }
+    if opened {
         circles = in_order(schema, &makes, &led);
-        if let Some(circle) = circles.iter().find(too_large) {
+        if let Some(circle) = circles.iter().find(|c| c.len() > MAX_CHANGE_OPS) {
             return Err(StoreError::TooLarge(format!(
                 "{} records whose strict refs point at each other; at most {MAX_CHANGE_OPS} go in one write",
                 circle.len()
@@ -70,36 +101,48 @@ pub(crate) fn split(
     let mut out = Vec::new();
     let mut part = Part::default();
     for ops in together.into_iter().chain(rest.into_iter().map(|op| vec![op])) {
-        if !part.takes(schema, &ops, records) && !part.ops.is_empty() {
+        let more = Part::of(schema, ops)?;
+        if !part.takes(&more, room) && !part.ops.is_empty() {
             out.push(std::mem::take(&mut part).ops);
         }
-        part.add(schema, ops);
+        part.add(more);
     }
     out.push(part.ops);
     Ok(out)
 }
 
-/// A change being filled.
+/// A change being filled, or ops that go in one together.
 #[derive(Default)]
 struct Part {
     ops: Vec<Op>,
     /// The ops it can come to once each merge group it writes part of is completed.
     count: usize,
+    bytes: usize,
     records: BTreeSet<Key>,
 }
 
 impl Part {
-    /// Whether `ops` fit in it as well.
-    fn takes(&self, schema: &Schema, ops: &[Op], records: usize) -> bool {
-        let new: BTreeSet<Key> = ops.iter().filter_map(key).filter(|k| !self.records.contains(k)).collect();
-        self.count + ops.iter().map(|op| written(schema, op)).sum::<usize>() <= MAX_CHANGE_OPS
-            && self.records.len() + new.len() <= records
+    fn of(schema: &Schema, ops: Vec<Op>) -> Result<Self, StoreError> {
+        Ok(Self {
+            count: ops.iter().map(|op| written(schema, op)).sum(),
+            bytes: ops.iter().map(op_bytes).sum::<Result<usize, _>>()?,
+            records: ops.iter().filter_map(key).collect(),
+            ops,
+        })
     }
 
-    fn add(&mut self, schema: &Schema, ops: Vec<Op>) {
-        self.count += ops.iter().map(|op| written(schema, op)).sum::<usize>();
-        self.records.extend(ops.iter().filter_map(key));
-        self.ops.extend(ops);
+    /// Whether `more` fits in it as well.
+    fn takes(&self, more: &Self, room: Room<'_>) -> bool {
+        self.count + more.count <= MAX_CHANGE_OPS
+            && self.bytes + more.bytes <= room.bytes
+            && self.records.len() + more.records.difference(&self.records).count() <= room.records
+    }
+
+    fn add(&mut self, more: Self) {
+        self.count += more.count;
+        self.bytes += more.bytes;
+        self.records.extend(more.records);
+        self.ops.extend(more.ops);
     }
 }
 
@@ -293,7 +336,7 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
 
     /// Cuts `ops` for a space that holds no redirects.
     fn cut(schema: &Schema, ops: Vec<Op>, records: usize, strict: bool) -> Result<Vec<Vec<Op>>, StoreError> {
-        split(schema, ops, records, strict.then_some(&|_| Ok(None)))
+        split(schema, ops, Room { records, bytes: usize::MAX, strict: strict.then_some(&|_| Ok(None)) })
     }
 
     fn rec(n: usize) -> RecordId {
@@ -387,6 +430,73 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
         let parts = cut(&s, (0..MAX_CHANGE_OPS).map(set).collect(), usize::MAX, true).unwrap();
         assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [MAX_CHANGE_OPS / 2, MAX_CHANGE_OPS / 2]);
         assert_eq!(cut(&s, vec![], 100, true).unwrap(), Vec::<Vec<Op>>::new());
+    }
+
+    /// Bytes part a copy as ops do: a record by itself however large, a circle whole unless it can be opened.
+    #[test]
+    fn parts_hold_so_many_bytes() {
+        let s = Schema::from_toml(SCHEMA).unwrap();
+        let parts =
+            |ops: Vec<Op>, bytes| split(&s, ops, Room { records: 100, bytes, strict: Some(&|_| Ok(None)) }).unwrap();
+        let one = op_bytes(&creates(1, 1, |_| Some(1))[0]).unwrap();
+        for (bytes, want) in
+            [(10 * one, vec![10]), (4 * one, vec![4, 4, 2]), (4 * one - 1, vec![3, 3, 3, 1]), (1, vec![1; 10])]
+        {
+            let got = parts(creates(1, 10, |_| Some(11)), bytes);
+            assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), want, "{bytes}");
+        }
+        let ring = |coll| creates(coll, 10, |i| Some((i + 1) % 10));
+        let opened = parts(ring(1), 4 * one);
+        assert!(opened.len() > 2, "{opened:?}");
+        assert_eq!(taken(&s, &opened), (true, 10, 10));
+        assert_eq!(parts(ring(2), 4 * one).len(), 1, "a circle that can't be opened goes as it is");
+        // The same circle, closed by redirects the space holds.
+        let held = |(_, id)| Ok((0..10).find(|i| rec(20 + i) == id).map(|i| rec((i + 1) % 10)));
+        let through = creates(1, 10, |i| Some(20 + i));
+        let opened = split(&s, through, Room { records: 100, bytes: 4 * one, strict: Some(&held) }).unwrap();
+        assert!(opened.len() > 2, "{opened:?}");
+    }
+
+    /// An op never takes less room than in the change a readable space sends.
+    #[test]
+    fn an_op_is_weighed_at_least_as_sent() {
+        let (coll, rec, tag) = (CollectionId(1), rec(1), FieldTag(1));
+        let values = [
+            Value::Null,
+            Value::Bool(false),
+            Value::I64(0),
+            Value::I64(i64::MIN),
+            Value::F64(0.0),
+            Value::from(""),
+            Value::from("a"),
+            Value::Bytes(vec![0; 300]),
+            at(1),
+            Value::List(vec![Value::Null; 50]),
+            Value::Map([(String::new(), Value::Null), ("k".into(), Value::I64(-1))].into()),
+        ];
+        let mut ops = vec![
+            Op::Create { coll, rec, fields: values.iter().map(|v| (tag, v.clone())).collect() },
+            Op::Append { coll, rec, items: values.to_vec(), series: None },
+            Op::Add { coll, rec, tag, delta: -1 },
+            Op::MapAdd { coll, rec, tag, key: String::new(), delta: i64::MIN },
+            Op::Delete { coll, rec },
+            Op::Restore { coll, rec },
+            Op::Redirect { coll, rec, to: rec },
+            Op::Move { coll, rec, to_space: teisync_foundation::SpaceId::from_bytes([1; 16]) },
+            Op::KvDel { coll, key: vec![] },
+        ];
+        for v in values {
+            ops.push(Op::Set { coll, rec, tag, value: v.clone() });
+            ops.push(Op::SetAdd { coll, rec, tag, elem: v.clone() });
+            ops.push(Op::MapSetAdd { coll, rec, tag, key: String::new(), elem: v.clone() });
+            ops.push(Op::Put { coll, rec, tag, key: String::new(), value: v.clone() });
+            ops.push(Op::Reset { coll, rec, tag, generation: 1, value: v.clone() });
+            ops.push(Op::KvPut { coll, key: vec![0], value: v, expires_at: Some(1) });
+        }
+        for op in ops {
+            let (weighed, sent) = (op_bytes(&op).unwrap(), enc(&op).unwrap().len());
+            assert!(weighed >= sent, "{weighed} < {sent}: {op:?}");
+        }
     }
 
     /// The records of a space as its server holds them, and whether it takes a change.
@@ -507,12 +617,20 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
             assert!(space.clone().takes(&s, &ops), "round {round}");
 
             let held = |k: Key| Ok(space.records.get(&k).and_then(|r| r.redirect));
-            let parts = split(&s, ops.clone(), 1 + below(3), Some(&held)).unwrap();
+            // A limit of records, or one of bytes that a create or two reach.
+            let (records, bytes) = if below(2) == 0 { (1 + below(3), usize::MAX) } else { (100, 1 + below(120)) };
+            let parts = split(&s, ops.clone(), Room { records, bytes, strict: Some(&held) }).unwrap();
             let mut served = space.clone();
             for part in &parts {
                 assert!(served.takes(&s, part), "round {round}: {part:?} of {parts:?} into {:?}", space.records);
             }
-            assert_eq!(parts.concat().len(), ops.len(), "round {round}");
+            // Every record and every ref, though a circle opened writes some of its refs as sets.
+            let written = |ops: &[Op]| {
+                let mut refs = refs_of(&s, ops);
+                refs.sort_unstable();
+                (refs, ops.iter().filter(|op| !matches!(op, Op::Set { .. })).count())
+            };
+            assert_eq!(written(&parts.concat()), written(&ops), "round {round}");
             cut_up += usize::from(parts.len() > 1);
             refs += refs_of(&s, &ops).len();
         }
