@@ -350,6 +350,9 @@ fn nulls() -> Value {
     Value::List(vec![Value::Null; BODY])
 }
 
+/// How many of them one frame takes.
+const FIT: usize = 4;
+
 /// Whether a device takes `reply`'s frame.
 fn deliverable(reply: &Incoming) -> bool {
     ServerCodec::new().encode(reply.clone(), [0; 16]).unwrap().encoded_len() < MAX_FRAME_BYTES
@@ -378,11 +381,13 @@ async fn no_reply_is_larger_than_a_frame() {
 
     // The log, page by page.
     let (mut after, mut seen) = (Seq::ZERO, 0);
+    let mut pages = Vec::new();
     loop {
         let replies = w.server.pull(&session, w.space, after).await.unwrap();
         assert!(replies.iter().all(deliverable));
         let Some(Incoming::Changes { changes, .. }) = replies.first() else { panic!("no changes") };
         seen += changes.len();
+        pages.push(changes.len());
         after = changes.last().unwrap().0;
         if replies.len() == 1 {
             break;
@@ -391,25 +396,29 @@ async fn no_reply_is_larger_than_a_frame() {
     assert_eq!(seen, 12);
 
     // A snapshot: the records, then the latest entries.
-    let (mut at, mut records, mut entries) = (SnapshotPos::START, Vec::new(), 0);
+    let (mut at, mut records, mut entries, mut first) = (SnapshotPos::START, Vec::new(), 0, 0);
     loop {
         let reply = w.server.pull_snapshot(&session, w.space, after, at).await.unwrap().remove(0);
         assert!(deliverable(&reply));
         let Incoming::Snapshot { records: rows, kv, next, more, .. } = reply else { panic!("no snapshot") };
         records.extend(rows.into_iter().map(|r| r.id));
         entries += kv.len();
+        if first == 0 {
+            first = records.len();
+        }
         at = next;
         if !more {
             break;
         }
     }
     assert_eq!((records, entries), (recs.clone(), 6));
+    assert_eq!((pages[0], first), (FIT, FIT), "as many as fit");
 
     // A bucket.
     let answer = w.server.subscribe_rules(&session, 2, "all_wide", &BTreeMap::new(), &[], None).await.unwrap().unwrap();
     assert!(answer.msgs.iter().all(deliverable));
     let rows = |m: &Incoming| if let Incoming::Rows { records, .. } = m { records.len() } else { 0 };
-    assert!(answer.msgs.iter().map(rows).sum::<usize>() >= 4);
+    assert_eq!(answer.msgs.iter().map(rows).collect::<Vec<_>>(), [FIT, 2, 0]);
     w.close();
 }
 
@@ -421,5 +430,33 @@ async fn a_new_streams_buckets_are_built_from_every_large_record() {
     let server = Server::new(Arc::new(SqliteStore::open(&w.path).await.unwrap()), Some(schema), Arc::new(SystemClock));
     assert_eq!(server.build_rules().await.unwrap().rows, 12);
     drop(server);
+    w.close();
+}
+
+/// A changed bucket is read a few pages at a time, as a subscription is: the answer says that more follow, and the next
+/// one goes on from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_bucket_is_read_a_few_pages_at_a_time() {
+    let w = World::empty(&format!("{SCHEMA}{STREAMS}"), Config { pull_rows: 1, ..Config::default() }).await;
+    let recs: Vec<RecordId> = (1..=10).map(RecordId::new_v7).collect();
+    for &rec in &recs {
+        w.write(Op::Create { coll: WIDE, rec, fields: vec![] }).await;
+    }
+    let session = w.session().await;
+    let none = BTreeMap::new();
+    let first = w.server.subscribe_rules(&session, 1, "all_wide", &none, &[], None).await.unwrap().unwrap();
+    let mut positions = first.positions;
+    let only = Some((positions[0].0, positions[0].1));
+    let mut answers = Vec::new();
+    loop {
+        let next = w.server.subscribe_rules(&session, 1, "all_wide", &none, &positions, only).await.unwrap().unwrap();
+        positions = next.positions;
+        let more = matches!(next.msgs.last(), Some(Incoming::Rows { more: true, .. }));
+        answers.push((next.msgs.len(), more));
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(answers, [(4, true), (2, false)]);
     w.close();
 }

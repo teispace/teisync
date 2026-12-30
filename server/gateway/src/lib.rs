@@ -196,9 +196,10 @@ fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
     Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
 }
 
-/// A connection's sync-rule subscriptions, by id.
+/// A connection's sync-rule subscriptions, by id, and the buckets with more to send than one read brought, each once:
+/// they are read again in turn, between the connection's other work.
 #[derive(Default)]
-struct LiveRules(HashMap<u64, LiveRule>);
+struct LiveRules(HashMap<u64, LiveRule>, VecDeque<RulePoke>);
 
 /// One sync-rule subscription: its stream and parameters, how far the device has been sent each bucket, and the
 /// task following each bucket's topic.
@@ -238,6 +239,7 @@ impl Subs<'_> {
             h.abort();
         }
         self.rules.0.remove(&id);
+        self.rules.1.retain(|p| p.0 != id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
         asks.waiting.retain(|w| w.id != id);
@@ -871,7 +873,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 Some((id, space, bucket)) = rule_rx.recv() => {
-                    // A bucket the device reads changed: send its new rows from where the device got to.
+                    // A bucket the device reads changed: send its new rows from where the device got to. One waiting
+                    // its turn is read to the end anyway.
+                    if rules.1.contains(&(id, space, bucket)) {
+                        continue;
+                    }
+                    if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
+                        return;
+                    }
+                }
+                () = std::future::ready(()), if !rules.1.is_empty() => {
+                    let Some((id, space, bucket)) = rules.1.pop_front() else { continue };
                     if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
                         return;
                     }
@@ -1368,6 +1380,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) -> bool {
+        // The device said what it holds: that is what counts from now on, refused or not.
+        if let Some(w) = windows.0.get_mut(&id) {
+            w.3 = result.as_ref().map(|(_, held)| held.listed.iter().copied().collect()).unwrap_or_default();
+        }
         match result {
             Ok((reply, held)) => {
                 // One refused as too large is followed too: the app may publish a smaller one.
@@ -1375,8 +1391,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     if let Some(c) = &conn.cell {
                         c.window(id, &stream);
                     }
-                    let taken = matches!(reply, Incoming::Window { .. });
-                    self.follow_window(session, id, space, stream, params, (held.listed, taken), windows, win_tx).await;
+                    self.follow_window(session, id, space, stream, params, held.listed, windows, win_tx).await;
                 }
                 conn.send(vec![reply]).await
             }
@@ -1499,8 +1514,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Reads a sync-rule subscription again with the positions this connection sent the device: one bucket to the
-    /// end (`only`, after a poke), or all of them with a new stream status (after joining or leaving a space).
+    /// Reads a sync-rule subscription again with the positions this connection sent the device: a few pages of one
+    /// bucket (`only`, after a poke), which takes its turn again when more follow, or all of them with a new stream status (after joining or leaving a space).
     /// `false` ends the connection.
     async fn reread_rules(
         &self,
@@ -1515,6 +1530,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
         match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
             Ok(Some(mut answer)) => {
+                let more = matches!(answer.msgs.last(), Some(Incoming::Rows { more: true, .. }));
                 if only.is_some() {
                     // A page that says nothing new is noise to the device.
                     let news = |m: &Incoming| match m {
@@ -1525,7 +1541,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     };
                     answer.msgs.retain(news);
                 }
-                self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await
+                let ok = self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await;
+                if let Some((space, bucket)) = only.filter(|_| more) {
+                    rules.1.push_back((id, space, bucket));
+                }
+                ok
             }
             // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
             Ok(None) | Err(_) => true,
@@ -1542,7 +1562,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         rules: &mut LiveRules,
         rule_tx: &mpsc::Sender<RulePoke>,
         id: u64,
-        answer: RuleAnswer,
+        mut answer: RuleAnswer,
         whole: bool,
     ) -> bool {
         let refused = answer.msgs.iter().any(|m| matches!(m, Incoming::StreamError { .. }));
@@ -1587,6 +1607,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 });
                 live.follows.insert((space, bucket), h);
             }
+            // Asked for from behind what this connection was sent already (that was still on its way): later reads go on
+            // from what was sent.
+            for (space, bucket, pos) in &mut answer.positions {
+                let reset = answer.msgs.iter().any(|m| {
+                    matches!(m, Incoming::Rows { space: s, bucket: b, reset: true, .. } if (s, b) == (&*space, &*bucket))
+                });
+                let sent = live.positions.iter().find(|(s, b, _)| (s, b) == (&*space, &*bucket));
+                if let Some((_, _, sent)) = sent.filter(|_| !reset) {
+                    *pos = (*pos).max(*sent);
+                }
+            }
             live.positions = answer.positions;
         } else {
             for (space, bucket, pos) in answer.positions {
@@ -1603,8 +1634,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Follows a window's announcements for subscription `id`, so a new publish reaches the device. `listed` is what
-    /// the device holds of it, and `taken` whether it has the window (refused, it keeps what it held); later lists send
-    /// only what differs from it.
+    /// the device holds of it; later lists send only what differs from it.
     #[allow(clippy::too_many_arguments)]
     async fn follow_window(
         &self,
@@ -1613,16 +1643,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         space: SpaceId,
         stream: String,
         params: BTreeMap<String, Value>,
-        (listed, taken): (Vec<u64>, bool),
+        listed: Vec<u64>,
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) {
-        let listed: HashSet<u64> = listed.into_iter().collect();
-        if let Some(w) = windows.0.get_mut(&id) {
-            // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch).
-            if taken {
-                w.3 = listed;
-            }
+        // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch): followed already.
+        if windows.0.contains_key(&id) {
             return;
         }
         let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, space, &stream)).await else { return };
@@ -1637,7 +1663,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             }
         });
-        windows.0.insert(id, (stream, params, h, listed));
+        windows.0.insert(id, (stream, params, h, listed.into_iter().collect()));
     }
 
     /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.

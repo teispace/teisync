@@ -172,18 +172,19 @@ pub struct WindowHeld {
 /// times, for a list of nulls.
 const SURELY_FITS: usize = teisync_proto::MAX_FRAME_BYTES / 8;
 
-/// Whether a device takes `reply`, whose records and changes are `stored` bytes as stored: the frame's own size, asked
-/// only when it can matter.
-fn fits(reply: &Incoming, stored: usize) -> Result<bool, CoreError> {
+/// How many records or changes of `reply`, in order, a device takes in one frame; `None` when it takes them all. They are
+/// `stored` bytes as stored: the frame's own size is asked only when it can matter.
+fn fitting(reply: &Incoming, stored: usize) -> Result<Option<usize>, CoreError> {
     if stored <= SURELY_FITS {
-        return Ok(true);
+        return Ok(None);
     }
-    teisync_wire::fits_frame(reply).map_err(|_| CoreError::Encode)
+    teisync_wire::fitting(reply).map_err(|_| CoreError::Encode)
 }
 
-/// The rows to read again of a page of `rows` that doesn't fit a frame.
-fn half(rows: usize) -> u32 {
-    u32::try_from(rows / 2).unwrap_or(u32::MAX).max(1)
+/// The rows to read again of a page of `rows` when only its first `fit` go in a frame: fewer than it had, and one at
+/// least.
+fn shorter(rows: usize, fit: usize) -> u32 {
+    u32::try_from(fit.min(rows.saturating_sub(1))).unwrap_or(u32::MAX).max(1)
 }
 
 /// The kind and mode of the personal spaces a server creates.
@@ -962,7 +963,7 @@ impl<S: SyncStore> Server<S> {
         }
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
         let reply = Incoming::Window { id, space, list_version: version, ids, records, checksum, next_cursor };
-        if !fits(&reply, sending)? {
+        if fitting(&reply, sending)?.is_some() {
             return Ok(too_large(held));
         }
         Ok((reply, WindowHeld { space: Some(space), listed }))
@@ -992,9 +993,12 @@ impl<S: SyncStore> Server<S> {
             self.open_changes(session.tenant, space, &mut changes).await?;
             let last = changes.last().map_or(after, |(s, _)| *s);
             let reply = Incoming::Changes { space, after, changes };
-            // Larger in a frame than a device takes: half the page.
-            if page.changes.len() > 1 && !fits(&reply, stored)? {
-                limit.rows = half(page.changes.len());
+            // Larger in a frame than a device takes: read again as far as it takes them.
+            let rows = page.changes.len();
+            if rows > 1
+                && let Some(fit) = fitting(&reply, stored)?
+            {
+                limit.rows = shorter(rows, fit);
                 continue;
             }
             let mut out = vec![reply];

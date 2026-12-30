@@ -4404,6 +4404,7 @@ dependencies = [
  "teisync-server-core",
  "teisync-storage",
  "teisync-storage-sqlite",
+ "teisync-store",
  "teisync-telemetry",
  "teisync-wire",
  "tokio",

@@ -627,6 +627,15 @@ fn a_window_checksum_mismatch_asks_again_exactly_once() {
     // A matching (or absent) checksum asks nothing.
     let acts = d.engine.handle(&mut d.store, 1_003, Event::Received(window(0))).unwrap();
     assert_eq!(resubscribes(&acts), 0);
+
+    // Asked again and refused, that ask is over: the next window that doesn't match is asked for again too.
+    let acts = d.engine.handle(&mut d.store, 1_004, Event::Received(window(42))).unwrap();
+    assert_eq!(resubscribes(&acts), 1);
+    let refused = Incoming::StreamError { id, kind: ErrorKind::TooLarge, message: "too large".into() };
+    let acts = d.engine.handle(&mut d.store, 1_005, Event::Received(refused)).unwrap();
+    assert_eq!(resubscribes(&acts), 0);
+    let acts = d.engine.handle(&mut d.store, 1_006, Event::Received(window(42))).unwrap();
+    assert_eq!(resubscribes(&acts), 1);
 }
 
 #[test]

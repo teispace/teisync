@@ -43,6 +43,7 @@ jsonwebtoken.workspace = true
 teisync.workspace = true
 teisync-merge.workspace = true
 teisync-storage-sqlite.workspace = true
+teisync-store.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 
