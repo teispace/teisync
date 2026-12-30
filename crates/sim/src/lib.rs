@@ -156,6 +156,7 @@ const SECRET: &str = "SECRET-";
 
 /// A run's knobs. [`Config::from_seed`] varies them by seed.
 #[derive(Clone, Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent knobs
 pub struct Config {
     /// The seed.
     pub seed: u64,
@@ -209,9 +210,18 @@ pub struct Config {
     /// Chance per step that the server's database is backed up (when no backup is held) or, once one is, that the
     /// server is restored from it: everything it took since is lost, and the database gets a new epoch.
     pub restore: f64,
+    /// Put devices out of step with the MLS space's group: the first tree a device fetches, its welcome's, often
+    /// doesn't fit, so it joins by an external commit. Such a device never gets the keys of the epochs it missed, so
+    /// nothing is written in that space then.
+    pub out_of_step: bool,
 }
 
 impl Config {
+    /// [`Config::from_seed`] with an MLS space and [`Config::out_of_step`], and no revocation or server restore.
+    pub fn out_of_step(seed: u64) -> Self {
+        Self { private: true, mls: true, out_of_step: true, revoke: false, restore: 0.0, ..Self::from_seed(seed) }
+    }
+
     /// A configuration drawn from `seed`: device count, fault rates and latencies vary run to run.
     pub fn from_seed(seed: u64) -> Self {
         let mut r = Rng::new(seed ^ 0x5eed_c0f1_9a7e_0001);
@@ -241,6 +251,7 @@ impl Config {
             clock_jump: 0.0,
             crash_after_commit: 0.0,
             restore: 0.0,
+            out_of_step: false,
         }
         .with_revoke(&mut r)
         .with_faults(seed)
@@ -292,6 +303,8 @@ pub struct Report {
     pub lost_key_answers: u64,
     /// Device restarts while key events the device posted to the MLS space were on their way back.
     pub mls_restarts: u64,
+    /// External commits the server took: devices that joined the MLS group again by themselves.
+    pub mls_joins: u64,
     /// The MLS space's epoch at the end.
     pub mls_epoch: u64,
     /// Of those, undos of a change in a note's history (#172).
@@ -505,6 +518,8 @@ pub struct Sim {
     /// The private space whose keys come from an MLS group, once created.
     mls: Option<SpaceId>,
     mls_id: SpaceId,
+    /// The epoch of the newest MLS commit the server took.
+    mls_committed: u32,
     /// Whether the second account was added to the private spaces yet.
     second_added: bool,
     revocation: Revocation,
@@ -516,6 +531,8 @@ pub struct Sim {
     faults: Rng,
     /// Draws for lost answers to key events: a stream of their own too.
     answers: Rng,
+    /// Draws for the trees that don't fit ([`Config::out_of_step`]), and the devices that fetched one already.
+    trees: (Rng, BTreeSet<usize>),
     /// The devices a partition cut off, and when it heals.
     partition: Option<(u64, Vec<usize>)>,
     history: History,
@@ -538,6 +555,15 @@ struct Backup {
 const MAX_RESTORES: u64 = 2;
 
 type R<T> = Result<T, String>;
+
+/// The epoch an MLS commit starts; `None` for any other key event.
+fn commit_epoch(event: &[u8]) -> Option<u32> {
+    use teisync_crypto::delivery::KeyPayload;
+    match KeyPayload::from_bytes(event) {
+        Ok(KeyPayload::Mls(m)) if matches!(m.kind(), teisync_crypto::mls::MlsKind::Commit { .. }) => Some(m.epoch()),
+        _ => None,
+    }
+}
 
 /// What key events are, for the trace: each one's kind, and a membership entry's action.
 fn describe(events: &[Vec<u8>]) -> String {
@@ -633,6 +659,7 @@ impl Sim {
                 b[8..].copy_from_slice(&r.next_u64().to_be_bytes());
                 SpaceId::from_bytes(b)
             },
+            mls_committed: 0,
             second_added: false,
             revocation: Revocation::default(),
             trace: VecDeque::new(),
@@ -640,6 +667,7 @@ impl Sim {
             healing: false,
             faults: Rng::new(cfg.seed ^ 0xfa17_0206_0000_0002),
             answers: Rng::new(cfg.seed ^ 0xa115_3e12_0000_0443),
+            trees: (Rng::new(cfg.seed ^ 0x7e11_d0e5_0000_0186), BTreeSet::new()),
             partition: None,
             history: History::new(schema_for_history, cfg.devices),
             backup: None,
@@ -904,6 +932,7 @@ impl Sim {
             }
         };
         self.log(format!("dev{i} posted {} key events to {space}: {}", posted.seqs.len(), describe(events)));
+        self.mls_committed = events.iter().filter_map(|e| commit_epoch(e)).fold(self.mls_committed, u32::max);
         // The answer is lost: the device doesn't know the server took them, and tries again until they come back.
         if !self.healing && self.answers.chance(0.15) {
             self.report.lost_key_answers += 1;
@@ -1455,6 +1484,9 @@ impl Sim {
             for (s, epoch) in self.devs[i].ring.mls_trees_wanted() {
                 let server = self.server.as_ref().ok_or("no server")?;
                 let Ok(tree) = self.rt.block_on(server.mls_tree(self.tenant, account, s, epoch)) else { continue };
+                let spoilt =
+                    self.cfg.out_of_step && tree.is_some() && self.trees.1.insert(i) && self.trees.0.chance(0.6);
+                let tree = if spoilt { Some(b"another group's".to_vec()) } else { tree };
                 let events = {
                     let d = &mut self.devs[i];
                     d.ring.mls_tree(&mut d.store, s, epoch, tree.as_deref()).map_err(err("mls tree"))?
@@ -1464,7 +1496,15 @@ impl Sim {
                     self.event(i, Event::KeysChanged)?;
                 }
                 if let Some(events) = events {
+                    let newest = self.mls_committed;
                     let posted = self.post_keys_answered(i, s, &events)?;
+                    // Built from an older group than the newest commit's, a join puts every other device out of step.
+                    if self.mls_committed > newest && epoch < newest {
+                        return Err(format!(
+                            "dev{i} joined from epoch {epoch}'s group, though {newest}'s came after it"
+                        ));
+                    }
+                    self.report.mls_joins += u64::from(self.mls_committed > newest);
                     self.report.mls_commits += u64::from(posted == Some(true));
                     if posted == Some(false) {
                         let d = &mut self.devs[i];
@@ -1598,7 +1638,8 @@ impl Sim {
         }
         let d = &self.devs[i];
         let mut spaces = vec![self.shared, self.personal[d.account], self.board];
-        spaces.extend(self.privates().into_iter().filter(|p| d.ring.current(*p).is_some()));
+        let dry = self.mls.filter(|_| self.cfg.out_of_step);
+        spaces.extend(self.privates().into_iter().filter(|p| Some(*p) != dry && d.ring.current(*p).is_some()));
         let space = spaces[self.rng.below(spaces.len() as u64) as usize];
         if space == self.board {
             return self.write_task(i);
@@ -2917,7 +2958,12 @@ type RuleSub = (String, BTreeMap<String, Value>, Vec<(SpaceId, BucketId, BucketP
 
 /// Runs one seed with its drawn configuration.
 pub fn run_seed(seed: u64) -> Result<Report, Failure> {
-    let cfg = Config::from_seed(seed);
+    run_config(Config::from_seed(seed))
+}
+
+/// Runs a simulation as `cfg` says.
+pub fn run_config(cfg: Config) -> Result<Report, Failure> {
+    let seed = cfg.seed;
     match Sim::new(cfg) {
         Ok(sim) => sim.run(),
         Err(what) => Err(Failure { seed, what, trace: Vec::new() }),

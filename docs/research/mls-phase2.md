@@ -300,7 +300,8 @@ package counts only for a device its own account certified in the space when it 
 key-event kind 11 for everyone, from their own account only (never relayed), and at most 4 per active device of the
 account within 30 days (every member downloads each one): a burst is refused, a device that posts again now and then
 never is. A device whose package no commit took within 16
-epochs joins by an external commit instead.
+epochs joins by an external commit instead. One that can't (the newest group info never came, or the join from it failed)
+posts a package again, also when its last one is used up or expired, and goes back to waiting for a commit to take it.
 
 ### 8.3 The ratchet tree's channel
 
@@ -313,8 +314,11 @@ the body. Members and invitees read it with `GET`. A
 welcome whose tree isn't there yet waits (a 404 means "not yet", for up to 10 minutes and until the server would have
 pruned it); one whose tree
 doesn't fit, or a group that fell out of step, is replaced by an external commit from the newest group info no commit
-superseded (a phase-1 epoch may have come after it) and its tree, tried once per group info. The external joiner posts
-the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
+superseded (a phase-1 epoch may have come after it) and its tree, until the server refuses that join for good
+(after a conflict it is built again once the log synced: a phase-1 rotation leaves the group info the newest). A missing tree of
+that group info is waited for as long as a welcome's, across restarts; then the device waits for the next one. A device
+whose account isn't a member any more asks for none (the server gives it none), nor does one while the log owes an
+epoch. The external joiner posts the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
 in its key store until the upload went through (it survives a restart), and uploads it right after the commit's post.
 A device takes only a welcome that names its own key package, and only the first.
 
@@ -419,6 +423,7 @@ step meanwhile). Now:
   - The admin whose switch lost drops the group it made, so it takes the winner's welcome.
   - An external commit carries a chain link when its author holds the previous epoch's key.
   - A device out of step posts no external commit while the group still has a leaf the log doesn't keep (a device revoked in a phase-1 epoch): it can't take that leaf out, so every member refused the commit, fell out of step too, and all joined again without end. Any member's device now takes such leaves out (an admin's and the group's first at once, the others in turn, seconds later, if they are still there); the device joins from the group info that comes with it.
+  - Nor does it post one once the log started a newer epoch than the group info's whose commit or key isn't here yet: the `Rotate` comes first, maybe in an earlier page, and a join built from the older group puts every other device out of step. A phase-1 epoch's key without a commit shows that the group stayed as it was. The usual seeds (1–1000) make no external join at all; `Config::out_of_step` puts devices out of step, with nothing written in that space, as such a device never gets the keys of the epochs it missed.
   - The SDK tells its engine about keys gained when a fetched tree completes a join.
 - **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
   commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
