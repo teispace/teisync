@@ -755,12 +755,14 @@ since the server opens old values by it.
       brings past that seq or a later log brings, applies to that record, and to no other it touches. Until the server
       takes it, a change of this device's own that a record came back without shows on top of it. A record the
       restored server didn't have takes its creation when that goes again.
-    - **Own changes going again** (`_ts_repush`). The state may hold one before the server answers for it, and a counter
-      may have forgotten its id. A restored server keeps the seqs of what its backup had, so the state lacks a change
-      whose old seq is past it, or where the restored log has another change; and it lacks one the server took again
-      only after the state was read (the device keeps how far it knew the log as it pushed). Those count on top. While
-      neither is certain, a counter that may have forgotten the change leaves it out, so it can be short, never over,
-      until the log or the server's answer comes.
+    - **Own changes without an answer yet.** The state may hold a change of this device's own before the server answers
+      for it, and a counter may have forgotten its id. For one the server may have taken, the device keeps how far it
+      knew the log as it pushed it (`_ts_outbox.known`): a state as of there or before lacks it. One going again
+      after a restore (`_ts_repush`) is also lacking where its seq in the old log is past the state, or the restored
+      log has another change there: a restored server keeps the seqs of what its backup had. What a state lacks counts
+      on top. While that isn't certain (the state is from further on, is a window's, or a second restore came before
+      the answer), a counter that knows the change or may have forgotten it leaves it out. So of these changes a
+      counter can be short, never over, until the log or the server's answer comes; then it is exact.
     - **When it isn't known** whether the state holds a change this device met (a window names no seq; a database from
       before this was kept), the change applies again: that changes nothing the record holds, except in a counter that
       remembers 64 changes with larger ids and not this one, which leaves it out. So adds that a restore lost can stay

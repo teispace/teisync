@@ -469,6 +469,8 @@ impl Store {
         let any = changes.len() > 0;
         let hears = recent::hears(&tx, &self.schema)?;
         let again = crate::restore::any_queued(&tx, space)?;
+        // Ops whose records are rebuilt once at the end: each rebuild reads the whole queue.
+        let mut redo = Vec::new();
         for (seq, contents, months) in changes {
             let cs = contents.change();
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
@@ -486,11 +488,14 @@ impl Store {
             // Members' devices judge writes in a private space, by which change created each record.
             let creates = recent::creates(&tx, space, &cs.ops)?;
             if advance && again {
-                tags.merge(crate::restore::another_there(&tx, &self.schema, space, seq, cs.change_id)?);
+                crate::restore::another_there(&tx, space, seq, cs.change_id, &mut redo)?;
             }
-            tags.merge(apply_one(&tx, &self.schema, space, seq, cs, (advance, wall))?);
+            tags.merge(apply_one(&tx, &self.schema, space, seq, cs, (advance, wall), &mut redo)?);
             recent::created(&tx, space, &creates, &contents)?;
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
+        }
+        if !redo.is_empty() {
+            tags.merge(rebuild(&tx, &self.schema, space, &redo)?);
         }
         if advance && any {
             // Read from the log after a restore: no snapshot replaces what it applied (design §6.5).
@@ -523,7 +528,7 @@ impl Store {
             return self.ack(change, seq);
         }
         let tx = self.conn.transaction()?;
-        let tags = crate::restore::repush_held(&tx, &self.schema, change)?;
+        let tags = crate::restore::repush_held(&tx, &self.schema, change, seq)?;
         tx.commit()?;
         self.notify(&tags);
         Ok(())
@@ -886,7 +891,7 @@ pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result
     Ok(())
 }
 
-/// Applies the change the log has at `seq`.
+/// Applies the change the log has at `seq`. The caller rebuilds the records of the ops it adds to `redo`.
 pub(crate) fn apply_one(
     conn: &Connection,
     schema: &Schema,
@@ -894,6 +899,7 @@ pub(crate) fn apply_one(
     seq: Seq,
     cs: &ChangeSet,
     (advance, now_ms): (bool, u64),
+    redo: &mut Vec<Op>,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     let met: Option<i64> = conn
@@ -932,6 +938,8 @@ pub(crate) fn apply_one(
     };
     // This device wrote it: its history entry, written with it, is redone (also for one going again).
     let ours = mine.is_some();
+    // Records it didn't count on top of: it counts there now, or is in their state.
+    let left_out = if ours { asof::maybe_holding(conn, space, cs.change_id, &cs.ops)? } else { asof::Records::new() };
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
     tags.outbox |= own;
     if let Some((_, sent)) = &mine {
@@ -980,7 +988,8 @@ pub(crate) fn apply_one(
         }
         before.note(conn, schema, space, op)?;
         apply_base(conn, schema, space, op, (seq, stamp), (cs.change_id, Place::In(&all, idx)), &mut base)?;
-        if !own {
+        // Our own shows already.
+        if !ours {
             apply_visible(conn, schema, space, op, (Some(seq), stamp), cs.change_id, &mut tags, &mut visible)?;
         }
     }
@@ -989,14 +998,19 @@ pub(crate) fn apply_one(
     // as pending there), and a claim it lost is noted.
     let recs = claims.records();
     claims.after(conn, space, cs, (ours, false), now_ms, &mut tags)?;
-    if own && !(recs.is_empty() && ahead.is_empty()) {
-        tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, recs.into_iter().chain(ahead))?);
+    let recs: asof::Records = recs.into_iter().chain(ahead).chain(left_out).collect();
+    if own && !recs.is_empty() {
+        tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, recs)?);
     }
     if let Some(cut) = cut {
         tags.merge(cut.after(conn, schema, space)?);
     }
     let again = crate::applied::again(schema, cs.ops.iter().chain(&hidden));
     mark_applied(conn, space, cs.change_id, seq, advance, again)?;
+    if ours && !own {
+        // It goes again after a server restore, still queued, but no longer on top of the confirmed state.
+        redo.extend(all.into_iter().cloned());
+    }
     Ok(tags)
 }
 

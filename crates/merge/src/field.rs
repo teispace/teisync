@@ -144,9 +144,10 @@ impl Tally {
         true
     }
 
-    /// Whether `change`, not among the recent ones, may be counted already: folded into the total. `false`: it isn't.
-    pub(crate) fn may_have_folded(&self, change: ChangeId) -> bool {
-        self.recent.len() >= COUNTER_RECENT && self.recent.first_key_value().is_some_and(|(oldest, _)| change < *oldest)
+    /// Whether `change` is counted already, or may be: folded into the total. `false`: it isn't.
+    pub(crate) fn may_count(&self, change: ChangeId) -> bool {
+        let folded = |(oldest, _): (&ChangeId, &i64)| self.recent.len() >= COUNTER_RECENT && change < *oldest;
+        self.recent.contains_key(&change) || self.recent.first_key_value().is_some_and(folded)
     }
 
     /// Adds `delta` more to `change`, which this counter already counted (a later contribution of the same change:

@@ -3,7 +3,7 @@
 //! the server holds it, in readable and private spaces.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,7 +90,24 @@ struct Run {
     /// The space came as a snapshot once: the server's log starts above 0, after a restore too, and the device reads
     /// a snapshot first then.
     compacted: bool,
+    /// Every change made, by id.
+    made: BTreeMap<ChangeId, ChangeSet>,
+    /// In a readable space, the changes in the confirmed state of each ride the device holds.
+    held: BTreeMap<RecordId, BTreeSet<ChangeId>>,
     trace: Vec<String>,
+}
+
+/// The likes `cs` adds to ride `id`.
+fn likes(cs: &ChangeSet, id: RecordId) -> i64 {
+    let add = |op: &Op| match op {
+        Op::Add { rec, delta, .. } if *rec == id => *delta,
+        _ => 0,
+    };
+    cs.ops.iter().map(add).sum()
+}
+
+fn touches(cs: &ChangeSet, id: RecordId) -> bool {
+    cs.ops.iter().any(|op| op.record() == Some(id))
 }
 
 impl Run {
@@ -123,6 +140,8 @@ impl Run {
             answers,
             device_seq: 0,
             compacted: false,
+            made: BTreeMap::new(),
+            held: BTreeMap::new(),
             trace,
         }
     }
@@ -155,8 +174,27 @@ impl Run {
         if let Some(n) = self.log.iter().position(|c| c.change_id == cs.change_id) {
             return (Seq(n as u64 + 1), false);
         }
+        self.made.insert(cs.change_id, cs.clone());
         self.log.push(cs);
         (Seq(self.log.len() as u64), true)
+    }
+
+    fn away(&self, id: RecordId) -> bool {
+        self.s.is_evicted(self.space, "ride", id).unwrap()
+    }
+
+    /// The device merged `cs` into the rides it holds.
+    fn merged(&mut self, cs: &ChangeSet) {
+        let here: Vec<RecordId> = Self::rides().filter(|id| touches(cs, *id) && !self.away(*id)).collect();
+        for id in here {
+            self.held.entry(id).or_default().insert(cs.change_id);
+        }
+    }
+
+    /// The device took ride `id` as the server has it with the first `head` changes of its log.
+    fn sent(&mut self, id: RecordId, head: usize) {
+        let of = self.log[..head].iter().filter(|c| touches(c, id)).map(|c| c.change_id).collect();
+        self.held.insert(id, of);
     }
 
     fn op(&mut self, id: RecordId) -> Op {
@@ -191,7 +229,12 @@ impl Run {
             self.s.apply_remote_months(self.space, &page, &[]).unwrap();
         } else {
             let page: Vec<_> = run.map(|n| (Seq(n as u64 + 1), self.log[n].clone())).collect();
+            let there: Vec<RecordId> = Self::rides().filter(|id| !self.away(*id)).collect();
             self.s.apply_remote(self.space, &page).unwrap();
+            for (_, cs) in &page {
+                self.merged(cs);
+            }
+            self.held.retain(|id, _| there.contains(id));
         }
     }
 
@@ -224,7 +267,17 @@ impl Run {
     fn answered(&mut self) {
         if let Some((id, seq, new)) = self.acks.pop_front() {
             self.trace.push(format!("ack {id}"));
-            if new { self.s.ack(id, seq).unwrap() } else { self.s.ack_duplicate(id, seq).unwrap() }
+            // One going again that the server had already is in a state still to come, or in the one it is on top of.
+            let taken = new || self.s.pending(self.space, 1000).unwrap().iter().any(|c| c.change_id == id);
+            if new {
+                self.s.ack(id, seq).unwrap();
+            } else {
+                self.s.ack_duplicate(id, seq).unwrap();
+            }
+            if taken {
+                let cs = self.made[&id].clone();
+                self.merged(&cs);
+            }
         }
     }
 
@@ -255,11 +308,17 @@ impl Run {
             return;
         }
         let (mut records, mut gone) = (Vec::new(), Vec::new());
+        let were: Vec<RecordId> = ids.iter().copied().filter(|id| self.away(*id)).collect();
         for id in ids {
             let r = self.record(id, head);
             if r == Record::new(RIDE, id) { gone.push((RIDE, id)) } else { records.push(r) }
         }
         self.s.fetched(self.space, as_of, &records, &gone, &[], opened).unwrap();
+        for id in were {
+            if !self.away(id) {
+                self.sent(id, head);
+            }
+        }
     }
 
     fn snapshot(&mut self) {
@@ -272,6 +331,9 @@ impl Run {
         let all: Vec<Record> =
             Self::rides().map(|id| self.record(id, self.log.len())).filter(|r| *r != Record::new(RIDE, r.id)).collect();
         self.s.apply_snapshot(self.space, upto, true, b"", b"", &all, false).unwrap();
+        for id in Self::rides().filter(|id| !self.away(*id)).collect::<Vec<_>>() {
+            self.sent(id, self.log.len());
+        }
     }
 
     fn restore(&mut self) {
@@ -340,6 +402,11 @@ impl Run {
             }
             91 => self.snapshot(),
             92 => self.restore(),
+            93 => {
+                // The connection drops, and with it the answers on their way: what they were for is pushed again.
+                self.trace.push("connection dropped".into());
+                self.acks.clear();
+            }
             _ => {
                 if let Some(cs) = self.lost.pop_front() {
                     self.take(cs);
@@ -348,24 +415,28 @@ impl Run {
         }
     }
 
-    /// No ride shows more likes than all there ever were: those in the server's log, those a restore lost, and this
-    /// device's own on their way. One the server took and hasn't answered for may show twice while it is pending.
-    fn never_too_many(&self) {
+    /// A ride the device holds shows no more likes than its confirmed state and this device's changes on their way
+    /// have, each once, and no fewer than that state has. (In a private space, no more than all there ever were.)
+    fn counts_once(&mut self) {
+        let gone: Vec<RecordId> = Self::rides().filter(|id| self.away(*id)).collect();
+        self.held.retain(|id, _| !gone.contains(id));
         let own = self.s.pending_within(self.space, 1000, usize::MAX).unwrap();
-        let pending = self.s.pending(self.space, 1000).unwrap();
-        let mut all: BTreeMap<ChangeId, &ChangeSet> = BTreeMap::new();
-        all.extend(self.log.iter().chain(&self.lost).chain(&own).map(|c| (c.change_id, c)));
+        self.made.extend(own.iter().map(|c| (c.change_id, c.clone())));
         for (id, (_, fields)) in self.shown() {
-            let of = |c: &ChangeSet| -> i64 {
-                let add = |op: &Op| match op {
-                    Op::Add { rec, delta, .. } if *rec == id => *delta,
-                    _ => 0,
-                };
-                c.ops.iter().map(add).sum()
-            };
-            let most: i64 = all.values().copied().chain(&pending).map(of).sum();
+            let sum = |of: &BTreeSet<ChangeId>| of.iter().map(|c| likes(&self.made[c], id)).sum::<i64>();
             let shown = if let Value::I64(n) = fields[2] { n } else { 0 };
-            assert!(shown <= most, "{id} shows {shown} of {most}\n{}", self.trace.join("\n"));
+            let confirmed = match self.held.get(&id) {
+                _ if self.private => BTreeSet::new(),
+                Some(of) => of.clone(),
+                None => panic!("{id} isn't held\n{}", self.trace.join("\n")),
+            };
+            let mut most = confirmed.clone();
+            most.extend(own.iter().map(|c| c.change_id));
+            if self.private {
+                most.extend(self.made.keys());
+            }
+            let range = sum(&confirmed)..=sum(&most);
+            assert!(range.contains(&shown), "{id} shows {shown}, not {range:?}\n{}", self.trace.join("\n"));
         }
     }
 
@@ -382,6 +453,11 @@ impl Run {
         }
         while self.s.applied_seq(self.space).unwrap().0 < self.log.len() as u64 {
             self.pull(50);
+        }
+        // Those here are right without another answer.
+        let server = self.held_by_server();
+        for (id, ride) in self.shown() {
+            assert_eq!(Some(&ride), server.get(&id), "{id}, private: {}\n{}", self.private, self.trace.join("\n"));
         }
         self.answers.clear();
         self.ask(true);
@@ -433,8 +509,8 @@ fn run(seed: u64, private: bool) {
     r.wall.0.store(START + 100 * DAY, Ordering::Relaxed);
     for n in 0..900 {
         r.step();
-        if n % 5 == 0 {
-            r.never_too_many();
+        if n % 3 == 0 {
+            r.counts_once();
         }
     }
     r.settle();

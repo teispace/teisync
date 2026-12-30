@@ -126,15 +126,19 @@ impl Store {
             let wall = self.wall.now_ms();
             let mut seen =
                 tx.prepare_cached("INSERT OR IGNORE INTO _ts_boot_seen (space, coll, id) VALUES (?1, ?2, ?3)")?;
+            let mut redo = Vec::new();
             for (seq, cs) in kv {
                 let _ = self.clock.observe(cs.hlc, wall);
-                tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, (false, wall))?);
+                tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, (false, wall), &mut redo)?);
                 tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
                 for op in &cs.ops {
                     if let Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } = op {
                         seen.execute(params![s, coll.0, key])?;
                     }
                 }
+            }
+            if !redo.is_empty() {
+                tags.merge(rebuild(&tx, &self.schema, space, &redo)?);
             }
             for q in held {
                 tx.exec(

@@ -230,23 +230,42 @@ impl Queued {
     }
 }
 
-/// Where this device's changes going again after a server restore may be in the restored log (`_ts_repush`), to tell
-/// whether a state the server sent holds one it hasn't answered for yet: applied on top, it would count twice in a
-/// counter that forgot its id.
+/// Where this device's changes that the server may have taken without its answer here (`_ts_outbox`, `_ts_repush`) may
+/// be in its log, to tell whether a state the server sent holds one: applied on top, it would count twice in a counter
+/// that forgot its id.
 #[derive(Default)]
 pub(crate) struct Places(Option<BTreeMap<ChangeId, Place>>);
 
-/// The seq a change had in the log before the restore, if known; whether the restored log has another there; and the
-/// furthest this device knew that log as it pushed the change again.
-type Place = (Option<i64>, bool, Option<i64>);
+#[derive(Clone, Copy)]
+enum Place {
+    /// Going again after a server restore. A restored server keeps the seqs of what its backup had, so the change is at
+    /// `seq`, where the log before had it (`None`: not known), unless the restored log has another there (`gone`); or
+    /// past `sent`, the furthest this device knew that log as it pushed the change again.
+    Again { seq: Option<i64>, gone: bool, sent: Option<i64> },
+    /// In the outbox, pushed to this server when this device knew its log up to there: it is past it.
+    Sent(i64),
+    /// In the outbox, and pushed before a server restore, or before devices kept how far they knew the log.
+    Unknown,
+}
+
+impl Place {
+    /// Whether a state from log `from` as of `upto` (`None`: the server didn't say) may hold the change. `now`: the
+    /// number of the server's log.
+    fn may_be_in(self, from: i64, upto: Option<i64>, now: i64) -> bool {
+        let as_of = upto.unwrap_or(i64::MAX);
+        match self {
+            Self::Again { seq, gone, sent } => {
+                from != now || (!gone && seq.is_none_or(|s| s <= as_of)) || sent.is_some_and(|at| at < as_of)
+            }
+            Self::Sent(known) => from == now && known < as_of,
+            Self::Unknown => true,
+        }
+    }
+}
 
 impl Places {
-    /// Where `change` counts no more on top of `state`, the confirmed state of a record.
-    ///
-    /// A restored server keeps the seqs of what its backup had. So a state holds the change if it is as of its old seq
-    /// or later and the backup reached that far, which shows once the log here gets there; or if the server took it
-    /// again before the state was read. Otherwise the state lacks it. While either may be, it doesn't count where the
-    /// counter forgot its older changes.
+    /// Where `change` counts no more on top of `state`, the confirmed state of a record: while that may hold it, in a
+    /// counter that forgot its older changes.
     pub(crate) fn counted(
         &mut self,
         conn: &Connection,
@@ -256,39 +275,82 @@ impl Places {
     ) -> Result<Counted, StoreError> {
         let places = match &mut self.0 {
             Some(p) => p,
-            none => none.insert(places(conn, space)?),
+            none => none.insert(places(conn, space, None)?),
         };
-        let Some((seq, gone, sent)) = places.get(&change).copied() else {
-            return Ok(Counted::default());
-        };
-        let from: Option<(Option<i64>, Option<i64>)> = conn
-            .row(
-                "SELECT as_log, as_seq FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
-                params![space.as_bytes(), state.coll.0, state.id.as_bytes()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let may_hold = match from {
-            // Made here, of what this device applied.
-            None | Some((None, _)) => false,
-            Some((Some(from), upto)) => {
-                let as_of = upto.unwrap_or(i64::MAX);
-                from != log(conn)? || (!gone && seq.is_none_or(|s| s <= as_of)) || sent.is_some_and(|at| at < as_of)
-            }
-        };
-        Ok(if may_hold { Counted::maybe_in(state, change) } else { Counted::default() })
+        Ok(match places.get(&change) {
+            Some(p) if may_hold(conn, space, (state.coll, state.id), *p)? => Counted::maybe_in(state, change),
+            _ => Counted::default(),
+        })
     }
 }
 
-fn places(conn: &Connection, space: SpaceId) -> Result<BTreeMap<ChangeId, Place>, StoreError> {
-    let mut st = conn.prepare_cached("SELECT change_id, seq, gone, sent FROM _ts_repush WHERE space = ?1")?;
-    let rows =
-        st.query_map([space.as_bytes()], |r| Ok((r.get::<_, Vec<u8>>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let (id, place) = row?;
-        out.insert(ChangeId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("change id".into()))?, place);
+/// The records `ops` of this device's `change` write whose confirmed state may hold it, before the server's answer.
+pub(crate) fn maybe_holding(
+    conn: &Connection,
+    space: SpaceId,
+    change: ChangeId,
+    ops: &[Op],
+) -> Result<Records, StoreError> {
+    let mut out = Records::new();
+    if let Some(place) = places(conn, space, Some(change))?.remove(&change) {
+        for rec in ops.iter().filter_map(record_of).collect::<Records>() {
+            if may_hold(conn, space, rec, place)? {
+                out.insert(rec);
+            }
+        }
     }
+    Ok(out)
+}
+
+/// Whether the confirmed state of a record may hold the change at `place`. Not one made here, of what this device
+/// applied.
+fn may_hold(
+    conn: &Connection,
+    space: SpaceId,
+    (coll, id): (CollectionId, RecordId),
+    place: Place,
+) -> Result<bool, StoreError> {
+    let from: Option<(i64, Option<i64>)> = conn
+        .row(
+            "SELECT as_log, as_seq FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3 AND as_log IS NOT NULL",
+            params![space.as_bytes(), coll.0, id.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match from {
+        Some((from, upto)) => place.may_be_in(from, upto, log(conn)?),
+        None => false,
+    })
+}
+
+/// Where the changes of `space` waiting for the server's answer may be, or only `change`.
+fn places(
+    conn: &Connection,
+    space: SpaceId,
+    change: Option<ChangeId>,
+) -> Result<BTreeMap<ChangeId, Place>, StoreError> {
+    let mut out = BTreeMap::new();
+    let mut read = |sql: &str, place: &dyn Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Place>| {
+        let mut st = match change {
+            Some(_) => conn.prepare_cached(&format!("{sql} AND change_id = ?2"))?,
+            None => conn.prepare_cached(sql)?,
+        };
+        let row = |r: &rusqlite::Row<'_>| Ok((r.get::<_, Vec<u8>>(0)?, place(r)?));
+        let rows = match change {
+            Some(c) => st.query_map(params![space.as_bytes(), c.as_bytes()], row)?.collect::<Result<Vec<_>, _>>()?,
+            None => st.query_map([space.as_bytes()], row)?.collect::<Result<Vec<_>, _>>()?,
+        };
+        for (id, place) in rows {
+            out.insert(ChangeId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("change id".into()))?, place);
+        }
+        Ok::<(), StoreError>(())
+    };
+    read("SELECT change_id, seq, gone, sent FROM _ts_repush WHERE space = ?1", &|r| {
+        Ok(Place::Again { seq: r.get(1)?, gone: r.get(2)?, sent: r.get(3)? })
+    })?;
+    read("SELECT change_id, known FROM _ts_outbox WHERE space = ?1 AND sent IS NOT NULL", &|r| {
+        Ok(r.get::<_, Option<i64>>(1)?.map_or(Place::Unknown, Place::Sent))
+    })?;
     Ok(out)
 }
 

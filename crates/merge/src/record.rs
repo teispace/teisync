@@ -56,19 +56,19 @@ pub enum ApplyError {
 pub struct Counted(BTreeMap<(FieldTag, Option<String>), bool>);
 
 impl Counted {
-    /// For a change that `rec` may hold already: it doesn't count again in a counter that may have folded it (one that
-    /// still knows its latest changes tells by itself).
+    /// For a change that `rec` may hold already: it doesn't count again in a counter that knows it, or may have folded
+    /// it. That stays so while other changes are applied to `rec` first, which can have the counter forget it.
     #[must_use]
     pub fn maybe_in(rec: &Record, change: ChangeId) -> Self {
         let mut out = BTreeMap::new();
         for (tag, state) in &rec.fields {
             match state {
-                FieldState::Counter(t) if t.may_have_folded(change) => {
+                FieldState::Counter(t) if t.may_count(change) => {
                     out.insert((*tag, None), false);
                 }
                 FieldState::MapCounter(m) => {
-                    let folded = m.iter().filter(|(_, t)| t.may_have_folded(change));
-                    out.extend(folded.map(|(k, _)| ((*tag, Some(k.clone())), false)));
+                    let there = m.iter().filter(|(_, t)| t.may_count(change));
+                    out.extend(there.map(|(k, _)| ((*tag, Some(k.clone())), false)));
                 }
                 _ => {}
             }
@@ -660,6 +660,12 @@ mod tests {
         let many = apply_all(rec, &all.iter().collect::<Vec<_>>(), DeletePolicy::default());
         assert_eq!(again(&many, &all[0]), Some(Value::I64(190)));
         assert_eq!(again(&many, &like(250)), Some(Value::I64(191)), "later than one it still knows");
+        // One it knows, that others laid on top of it first have the counter forget.
+        let (mut top, first) = (many.clone(), &all[all.len() - 64]);
+        for cs in (200..205).map(like).chain([first.clone()]) {
+            top.apply_change_again(&cs, &kinds, DeletePolicy::default(), Counted::maybe_in(&many, cs.change_id));
+        }
+        assert_eq!(top.get(LIKES), Some(Value::I64(195)));
     }
 
     #[test]

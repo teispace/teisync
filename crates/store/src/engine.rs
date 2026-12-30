@@ -230,6 +230,16 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_repush", "seq", "INTEGER"),
     ("_ts_repush", "gone", "INTEGER NOT NULL DEFAULT 0"),
     ("_ts_repush", "sent", "INTEGER"),
+    // The furthest this device knew of the server's log as it first pushed an outbox change to this server (`sent` 1):
+    // if the server took it, it is past there. NULL: not known.
+    ("_ts_outbox", "known", "INTEGER"),
+];
+
+/// Indexes on [`ENGINE_COLUMNS`], made once those are there.
+const ENGINE_COLUMN_INDEXES: &[&str] = &[
+    // Each change of a restored log looks for one going again that had its seq (`restore::another_there`). Not by space
+    // first: the queue is mostly of one space, and an index on that slows the queries that name only the space.
+    "CREATE INDEX IF NOT EXISTS _ts_repush_seq ON _ts_repush (seq) WHERE gone = 0",
 ];
 
 /// The columns `table` has.
@@ -260,6 +270,9 @@ pub(crate) fn prepare(conn: &Connection, schema: &Schema) -> Result<(), StoreErr
                 }
             }
         }
+    }
+    for s in ENGINE_COLUMN_INDEXES {
+        tx.execute(s, [])?;
     }
     for c in schema.collections.values() {
         // The table first, then the columns renamed or added since it was made, then its indexes, which may name
@@ -306,6 +319,29 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// Each change of a restored log looks for one going again that had its seq: by an index, however many are queued,
+    /// also in a database from before devices kept those seqs.
+    #[test]
+    fn a_change_going_again_is_found_by_its_seq() {
+        let conn = Connection::open_in_memory().unwrap();
+        let schema = Schema::from_toml("version = 1").unwrap();
+        prepare(&conn, &schema).unwrap();
+        conn.execute_batch(
+            "DROP INDEX _ts_repush_seq; ALTER TABLE _ts_repush DROP COLUMN seq; \
+             ALTER TABLE _ts_repush DROP COLUMN gone; ALTER TABLE _ts_repush DROP COLUMN sent;",
+        )
+        .unwrap();
+        prepare(&conn, &schema).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", crate::restore::ANOTHER_THERE))
+            .unwrap()
+            .query_map(rusqlite::params![[1u8; 16], 1, [2u8; 16]], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(plan, ["SEARCH _ts_repush USING INDEX _ts_repush_seq (seq=?)"]);
+    }
 
     #[test]
     fn a_renamed_field_keeps_its_column_and_a_new_one_its_index() {
