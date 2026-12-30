@@ -207,7 +207,7 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<BucketPos, CoreError> {
         let Read { stream, bucket, reader } = *read;
         let horizon = stream.since.map(|s| s.horizon(self.clock.now_ms()));
-        let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
+        let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
         // A restricted collection's rows are cut to what the reader sees.
         let coll = self.schema.as_ref().and_then(|s| s.by_id(stream.collection)).filter(|c| c.restricted());
         let (mut pos, mut reset) = (from, reset);
@@ -227,6 +227,8 @@ impl<S: SyncStore> Server<S> {
             let base = if fresh { page.head } else { pos.base };
             let mut records = Vec::new();
             let mut removed = Vec::new();
+            let rows = page.rows.len();
+            let stored = page.rows.iter().filter_map(|r| r.body.as_ref()).map(Vec::len).sum();
             let last = page.rows.last().map(|r| BucketPos::inside(r.seq, r.key.coll, r.key.rec));
             for row in page.rows {
                 let aged = horizon.is_some_and(|h| row.sort.is_none_or(|s| s < h));
@@ -250,7 +252,7 @@ impl<S: SyncStore> Server<S> {
                 Some(l) if page.more => l.based(base),
                 _ => BucketPos::at(page.head).max(BucketPos::at(pos.seq)),
             };
-            out.push(Incoming::Rows {
+            let reply = Incoming::Rows {
                 id,
                 space,
                 bucket,
@@ -260,7 +262,13 @@ impl<S: SyncStore> Server<S> {
                 removed,
                 reset: reset && sent == 0,
                 more: page.more,
-            });
+            };
+            // Larger in a frame than a device takes: half the page.
+            if rows > 1 && !crate::fits(&reply, stored)? {
+                limit.rows = crate::half(rows);
+                continue;
+            }
+            out.push(reply);
             sent += 1;
             pos = upto;
             if !page.more {

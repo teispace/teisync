@@ -2184,8 +2184,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Fetch by id** (#175, §6.3 load by recency): `POST /v1/spaces/{space}/fetch` with a protobuf `Fetch` naming at
     most 100 records, answered with a protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash
     included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
-    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. Past 8 MiB it
-    stops with `has_more`: records in neither list are to be asked for again (the first always comes whole). The members'
+    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. A record
+    comes with its whole series or not at all, the ones its redirects lead to as well. At 8 MiB the answer stops with
+    `has_more`: records in neither list are to be asked for again (only the first, with those, may go past the 8 MiB). The members'
     route's checks and refusals; devices take back what they evicted for its age with it. In a private space it
     takes `month_buckets` instead of records (at most 100, each 16 bytes: a month blinded with an epoch's key, as in
     a sealed header's months index, §7.2) and answers with one page of the sealed changes whose months index names one
@@ -2196,7 +2197,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
     `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
     checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
-    fields, best first, `{"collection", "as_of", "hits": [{"score", "record"}]}`; 400 for a collection the server
+    fields, best first, `{"collection", "as_of", "hits": [{"score", "record"}]}` (at most `limit` and 8 MiB of
+    records, so a list may be short though more match); 400 for a collection the server
     searches nothing of. Admin searches are audited as `records.search`, without the search text.
 
   Who sees what:
@@ -2499,8 +2501,8 @@ buffers.
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
-| A page of stored rows (records, key events, feed events) | 8 MiB of bodies, and at least one row | A short page, with its cursor for the rest; the database leaves the other bodies where they are | fixed |
-| A window's records | 16 MiB (a frame) | `StreamError { kind: too_large }`; records the device already holds don't count | fixed |
+| A page of stored rows a read returns (records, key events, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
+| A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is halved until it fits; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |

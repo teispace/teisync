@@ -1,2 +1,2 @@
-change: §8.4: a page of stored rows (records, key events, feed events) holds 8 MiB of bodies at most, and a window's records one frame
-why: every backend applies a page's byte limit in the database, so what a node holds for a read follows the page and not the rows behind it
+change: §8.4: a read returns pages of 8 MiB of stored bodies at most (records, key events, feed events, search hits); a page of several rows sent to a device is halved until it fits the frame a device takes, and a window that doesn't fit is refused as too large and followed
+why: what a node holds for a page read follows the page and not the rows behind it, and devices can take the pages they are sent

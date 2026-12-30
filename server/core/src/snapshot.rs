@@ -18,7 +18,7 @@
 
 use teisync_client::{Incoming, SnapshotPos};
 use teisync_foundation::{CollectionId, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId};
-use teisync_storage::{KvLatestRow, Limit, SpaceInfo, SpaceMode, SyncStore};
+use teisync_storage::{KvLatestRow, Limit, SpaceInfo, SpaceMode, StoredChange, SyncStore};
 
 use crate::{CoreError, Server, Session, decode_body, kv_latest};
 
@@ -195,6 +195,7 @@ impl<S: SyncStore> Server<S> {
         colls.sort_unstable();
         let start = pos;
         let mut upto = upto;
+        let mut limit = self.config.pull_rows;
         loop {
             let Some(&(coll, latest)) = colls.iter().find(|(c, _)| *c >= pos.coll) else {
                 // Past the last collection (or none at all): an empty last page.
@@ -215,8 +216,7 @@ impl<S: SyncStore> Server<S> {
             if coll != pos.coll {
                 pos = SnapshotPos { coll, after: None };
             }
-            let limit = self.config.pull_rows;
-            let (as_of, after, records, kv) = if latest {
+            let (as_of, after, records, kv, stored) = if latest {
                 // A latest kv collection: the change each key keeps, by key digest, within the pull's byte budget.
                 let budget = Limit { rows: limit, bytes: self.config.pull_bytes };
                 let page = self.store.kv_page(tenant, space.id, coll, pos.after.map(|r| *r.as_bytes()), budget).await?;
@@ -229,7 +229,8 @@ impl<S: SyncStore> Server<S> {
                     })
                     .collect::<Result<Vec<_>, CoreError>>()?;
                 self.open_changes(tenant, space.id, &mut kv).await?;
-                (page.as_of, page.next.map(RecordId::from_bytes), Vec::new(), kv)
+                let stored = page.changes.iter().map(StoredChange::size).sum();
+                (page.as_of, page.next.map(RecordId::from_bytes), Vec::new(), kv, stored)
             } else {
                 let page = self.store.snapshot_page(tenant, space.id, coll, pos.after, limit).await?;
                 let mut records = page
@@ -238,7 +239,8 @@ impl<S: SyncStore> Server<S> {
                     .map(|r| crate::materialise::stored_record(&r.body).ok_or(CoreError::Corrupt(r.seq)))
                     .collect::<Result<Vec<_>, _>>()?;
                 self.open_records(tenant, space.id, &mut records).await?;
-                (page.as_of, page.next, records, Vec::new())
+                let stored = page.records.iter().map(|r| r.body.len()).sum();
+                (page.as_of, page.next, records, Vec::new(), stored)
             };
             let at = *upto.get_or_insert(as_of);
             let next = match after {
@@ -250,7 +252,14 @@ impl<S: SyncStore> Server<S> {
                 pos = next;
                 continue;
             }
-            return Ok(vec![Incoming::Snapshot { space: space.id, upto: at, after: start, next, records, kv, more }]);
+            let rows = records.len() + kv.len();
+            let reply = Incoming::Snapshot { space: space.id, upto: at, after: start, next, records, kv, more };
+            // Larger in a frame than a device takes: half the page.
+            if rows > 1 && !crate::fits(&reply, stored)? {
+                limit = crate::half(rows);
+                continue;
+            }
+            return Ok(vec![reply]);
         }
     }
 }

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use prost::Message;
 use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, FieldTag, RecordId, Seq,
@@ -21,9 +22,15 @@ use teisync_foundation::{
 };
 use teisync_merge::{Op, Record};
 use teisync_proto::pb::{self, frame::Body};
-use teisync_proto::{PROTO_VERSION, ProtoError};
+use teisync_proto::{MAX_FRAME_BYTES, PROTO_VERSION, ProtoError};
 
 pub use teisync_proto::{decode_frame, encode_frame};
+
+/// Whether a device takes `msg`: a frame holds [`MAX_FRAME_BYTES`] at most before compression, its first byte included.
+/// It makes the frame to know, so ask only for large ones.
+pub fn fits_frame(msg: &Incoming) -> Result<bool, ProtoError> {
+    Ok(ServerCodec::new().encode(msg.clone(), [0; 16])?.encoded_len() < MAX_FRAME_BYTES)
+}
 
 fn grant_to_pb(g: SpaceGrant, (head, keys): (Seq, Seq)) -> pb::SpaceGrant {
     let mode = match g.mode {

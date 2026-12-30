@@ -88,7 +88,7 @@ use teisync_foundation::{
     AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus, TenantId, Value,
 };
 use teisync_server_core::{
-    ConnBuckets, CoreError, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who,
+    ConnBuckets, CoreError, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who, WindowHeld,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -245,7 +245,7 @@ impl Subs<'_> {
 }
 
 /// A window a provider ranked: the subscription, its stream and parameters, and the server's answer.
-type ProvidedAnswer = (u64, String, BTreeMap<String, Value>, Result<(Incoming, Vec<u64>), CoreError>);
+type ProvidedAnswer = (u64, String, BTreeMap<String, Value>, Result<(Incoming, WindowHeld), CoreError>);
 
 /// A subscription waiting its turn to ask the app's backend.
 struct ProviderAsk {
@@ -891,15 +891,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     // The window was published again: send the new list. Only a published one: a poke never makes
                     // every subscriber's connection call the app's backend.
                     let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { continue };
-                    let held = teisync_server_core::Have::exact(have.iter().copied());
-                    let Ok(Some((reply, listed))) =
-                        self.server.published_window(&session, id, stream, params, &held).await
+                    let known = teisync_server_core::Have::exact(have.iter().copied());
+                    let Ok(Some((reply, held))) =
+                        self.server.published_window(&session, id, stream, params, &known).await
                     else {
                         continue;
                     };
                     // Refused, the device keeps what it has.
                     if matches!(reply, Incoming::Window { .. }) {
-                        *have = listed.into_iter().collect();
+                        *have = held.listed.into_iter().collect();
                     }
                     if !conn.send(vec![reply]).await {
                         return;
@@ -933,13 +933,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                 // Windows cut restricted records by role too: each is sent again for the new one.
                                 if membership {
                                     for (&id, (stream, params, _, have)) in &mut windows.0 {
-                                        let held = teisync_server_core::Have::exact(have.iter().copied());
-                                        let Ok(Some((reply, listed))) = self.server.published_window(&session, id, stream, params, &held).await else {
+                                        let known = teisync_server_core::Have::exact(have.iter().copied());
+                                        let Ok(Some((reply, held))) = self.server.published_window(&session, id, stream, params, &known).await else {
                                             continue;
                                         };
                                         // Refused, the device keeps what it has.
                                         if matches!(reply, Incoming::Window { .. }) {
-                                            *have = listed.into_iter().collect();
+                                            *have = held.listed.into_iter().collect();
                                         }
                                         ok = ok && conn.send(vec![reply]).await;
                                     }
@@ -1354,7 +1354,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Sends a subscription's window (or why it has none) and follows its announcements.
+    /// Sends a subscription's window (or why it has none) and follows its announcements: also when it is refused as too
+    /// large.
     #[allow(clippy::too_many_arguments)]
     async fn took_window(
         &self,
@@ -1363,17 +1364,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         id: u64,
         stream: String,
         params: BTreeMap<String, Value>,
-        result: Result<(Incoming, Vec<u64>), CoreError>,
+        result: Result<(Incoming, WindowHeld), CoreError>,
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) -> bool {
         match result {
-            Ok((reply, listed)) => {
-                if let Incoming::Window { space, .. } = &reply {
+            Ok((reply, held)) => {
+                // One refused as too large is followed too: the app may publish a smaller one.
+                if let Some(space) = held.space {
                     if let Some(c) = &conn.cell {
                         c.window(id, &stream);
                     }
-                    self.follow_window(session, id, *space, stream, params, listed, windows, win_tx).await;
+                    let taken = matches!(reply, Incoming::Window { .. });
+                    self.follow_window(session, id, space, stream, params, (held.listed, taken), windows, win_tx).await;
                 }
                 conn.send(vec![reply]).await
             }
@@ -1600,7 +1603,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Follows a window's announcements for subscription `id`, so a new publish reaches the device. `listed` is what
-    /// the device holds once it takes the window just sent; later lists send only what differs from it.
+    /// the device holds of it, and `taken` whether it has the window (refused, it keeps what it held); later lists send
+    /// only what differs from it.
     #[allow(clippy::too_many_arguments)]
     async fn follow_window(
         &self,
@@ -1609,14 +1613,16 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         space: SpaceId,
         stream: String,
         params: BTreeMap<String, Value>,
-        listed: Vec<u64>,
+        (listed, taken): (Vec<u64>, bool),
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) {
         let listed: HashSet<u64> = listed.into_iter().collect();
         if let Some(w) = windows.0.get_mut(&id) {
             // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch).
-            w.3 = listed;
+            if taken {
+                w.3 = listed;
+            }
             return;
         }
         let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, space, &stream)).await else { return };

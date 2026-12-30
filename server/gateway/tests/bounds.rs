@@ -258,3 +258,58 @@ async fn live_subscriptions_per_connection_are_capped() {
     }
     assert_eq!(ids, vec![2, 3]);
 }
+
+/// The next window or refusal of a subscription.
+async fn answer(ws: &mut Raw, codec: &mut ClientCodec) -> Incoming {
+    loop {
+        if let m @ (Incoming::Window { .. } | Incoming::StreamError { .. }) = next(ws, codec).await.unwrap() {
+            return m;
+        }
+    }
+}
+
+/// A window too large for a frame is refused and followed all the same: a smaller one published next arrives, with only
+/// the records the device lacks, whether the first answer was refused or a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_refused_as_too_large_is_followed() {
+    let f = fixture(Bounds::default()).await;
+    let coll = teisync_foundation::CollectionId(1);
+    let mut keys = Vec::new();
+    for n in 1..=24 {
+        let rec = teisync_foundation::RecordId::new_v7(n);
+        let fields = vec![(teisync_foundation::FieldTag(1), "x".repeat(900 << 10).into())];
+        let op = teisync_merge::Op::Create { coll, rec, fields };
+        f.gw.server.write_as_server(f.tenant, f.space, vec![op]).await.unwrap();
+        keys.push(teisync_storage::RecordKey { coll, rec });
+    }
+    let publish = async |keys: &[teisync_storage::RecordKey]| {
+        f.gw.publish_window(f.tenant, "feed", "", f.space, keys).await.unwrap();
+    };
+    let sent = |m: Incoming| match m {
+        Incoming::Window { ids, records, .. } => (ids.len(), records.len()),
+        m => panic!("{m:?}"),
+    };
+    let refused = |m: Incoming| matches!(m, Incoming::StreamError { id: 1, kind: ErrorKind::TooLarge, .. });
+
+    publish(&keys).await;
+    let (mut ws, mut codec) = raw(&f).await;
+    let subscribe = Outgoing::Subscribe {
+        id: 1,
+        stream: "feed".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    send(&mut ws, &mut codec, subscribe.clone()).await;
+    assert!(refused(answer(&mut ws, &mut codec).await));
+    publish(&keys[..2]).await;
+    assert_eq!(sent(answer(&mut ws, &mut codec).await), (2, 2));
+    // Refused later, and again when the device asks: it keeps the two, and isn't sent them again.
+    publish(&keys[2..]).await;
+    assert!(refused(answer(&mut ws, &mut codec).await));
+    send(&mut ws, &mut codec, subscribe).await;
+    assert!(refused(answer(&mut ws, &mut codec).await));
+    publish(&keys[..3]).await;
+    assert_eq!(sent(answer(&mut ws, &mut codec).await), (3, 1));
+}

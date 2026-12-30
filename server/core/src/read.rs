@@ -17,7 +17,8 @@ use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId,
 use teisync_merge::{ChangeSet, MAX_REDIRECT_HOPS, Record};
 use teisync_schema::{Collection, Privacy, Schema};
 use teisync_storage::{
-    Member, MemberState, MonthsBehind, PAGE_BYTES, RecordSlot, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore,
+    Member, MemberState, MonthsBehind, PAGE_BYTES, RecordKey, RecordRow, RecordSlot, SpaceAuthor, SpaceInfo, SpaceMode,
+    SyncStore,
 };
 
 use crate::json::value_json;
@@ -86,6 +87,16 @@ pub struct FetchedRecords {
     pub series: Vec<(Seq, ChangeSet)>,
     /// Whether some of the keys asked for are in neither list, as the answer was full: ask for those again.
     pub more: bool,
+}
+
+/// A record for a fetch ([`Server::fetch_record`]).
+enum Fetched {
+    /// The reader may not see it.
+    Hidden,
+    /// It holds more than the answer has room for.
+    NoRoom,
+    /// It, then the records its redirects lead to, and the changes holding their series.
+    Whole { records: Vec<Record>, series: Vec<(Seq, ChangeSet)>, bytes: u64 },
 }
 
 /// Who reads records.
@@ -241,11 +252,8 @@ impl<S: SyncStore> Server<S> {
             let cut = page.next.is_some() && page.records.len() < want as usize;
             // A record redirected to another (design §4.3) is a duplicate: the one that stands for it is listed
             // instead, when there is one this reader sees.
-            let mut targets: Vec<teisync_storage::RecordKey> = page
-                .records
-                .iter()
-                .filter_map(|r| r.redirect_to.map(|rec| teisync_storage::RecordKey { coll: coll.id, rec }))
-                .collect();
+            let mut targets: Vec<RecordKey> =
+                page.records.iter().filter_map(|r| r.redirect_to.map(|rec| RecordKey { coll: coll.id, rec })).collect();
             targets.sort_unstable();
             targets.dedup();
             let mut standing: BTreeSet<RecordId> = BTreeSet::new();
@@ -285,15 +293,16 @@ impl<S: SyncStore> Server<S> {
                 break;
             }
         }
-        self.name_authors(tenant, space, &mut records).await?;
+        self.name_authors(tenant, space, records.iter_mut().collect()).await?;
         Ok(RecordsPage { coll: coll.id, as_of: as_of.unwrap_or(info.seq), records, next: after })
     }
 
     /// Records of `space` by id, each as its whole merge state, for a device taking back records it let go of for
     /// their age (design §6.3, load by recency): what [`Server::read_records`] would show `reader` of each, Trash
     /// included, cut to the fields a restricted collection lets it see; and for a record that owns series, the
-    /// changes holding their chunks. Past a few MiB the answer stops, with [`FetchedRecords::more`]; the first record
-    /// always comes whole. At most [`MAX_FETCH`] keys ([`ErrorKind::TooLarge`] past it). A key of a
+    /// changes holding their chunks. The records a redirect leads to come too, asked for or not. Every record comes with
+    /// its series or not at all: at 8 MiB the answer stops, with [`FetchedRecords::more`], and only its first record
+    /// (with the ones it leads to) goes past that, however large the series are. At most [`MAX_FETCH`] keys ([`ErrorKind::TooLarge`] past it). A key of a
     /// collection the server keeps no readable records of comes back in `removed`, as an unknown or hidden record
     /// does. Refusals as [`Server::read_records`]'s gate.
     pub async fn fetch_records(
@@ -313,85 +322,135 @@ impl<S: SyncStore> Server<S> {
         let mut named = BTreeSet::new();
         for &(coll, rec) in keys.iter().filter(|k| named.insert(**k)) {
             match schema.by_id(coll).filter(|c| collection(schema, &c.name).is_ok()) {
-                Some(c) => wanted.push((c, teisync_storage::RecordKey { coll, rec })),
+                Some(c) => wanted.push((c, RecordKey { coll, rec })),
                 None => out.removed.push((coll, rec)),
             }
         }
-        let stored: Vec<teisync_storage::RecordKey> = wanted.iter().map(|(_, k)| *k).collect();
+        let stored: Vec<RecordKey> = wanted.iter().map(|(_, k)| *k).collect();
         let slots = if stored.is_empty() {
             Vec::new()
         } else {
             self.store.records_within(tenant, space, &stored, PAGE_BYTES).await?
         };
-        // The bytes answered, and the records the answered ones' redirects lead to.
-        let mut sent = 0;
+        // The records answered, and the bytes of them and their series.
+        let mut sent = BTreeSet::new();
+        let mut bytes = 0;
+        let mut full = false;
         let mut left = Vec::new();
-        let mut led_to: BTreeMap<(CollectionId, RecordId), Record> = BTreeMap::new();
         for ((coll, key), slot) in wanted.into_iter().zip(slots) {
+            if sent.contains(&(key.coll, key.rec)) {
+                continue;
+            }
             let row = match slot {
                 RecordSlot::Missing => {
                     out.removed.push((key.coll, key.rec));
                     continue;
                 }
-                RecordSlot::Read(row) if sent < RECORD_PAGE_BYTES => row,
+                RecordSlot::Read(row) if !full => row,
                 RecordSlot::Read(_) | RecordSlot::Left => {
                     left.push((key.coll, key.rec));
                     continue;
                 }
             };
-            sent += row.body.len() as u64;
-            let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
-            self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
-            let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else {
-                out.removed.push((key.coll, key.rec));
-                continue;
-            };
-            for child in
-                schema.collections.values().filter(|s| s.parent.as_ref().is_some_and(|p| p.collection == coll.name))
-            {
-                let series = SeriesKey { coll: child.id, parent: key.rec };
-                let mut after = None;
-                loop {
-                    let page =
-                        self.store.series_chunks(tenant, space, series, after, crate::series::INDEX_PAGE).await?;
-                    for row in &page {
-                        // Only the chunks of this series go: nothing else of the change is the reader's to see.
-                        // (A schema with series keeps the log whole, so an indexed change is never pruned.)
-                        if let Some(mut set) = self.indexed_change(tenant, space, row).await? {
-                            sent += row.bytes;
-                            set.ops.retain(|op| op.series_chunk().is_some_and(|(k, _)| k == series));
-                            if !set.ops.is_empty() {
-                                out.series.push((row.change, set));
-                            }
-                        }
-                    }
-                    match page.last() {
-                        Some(r) if page.len() == crate::series::INDEX_PAGE as usize => after = Some((r.seq, r.change)),
-                        _ => break,
-                    }
+            let room = if out.records.is_empty() { u64::MAX } else { RECORD_PAGE_BYTES.saturating_sub(bytes) };
+            let who = (&info, member.as_ref(), reader);
+            match self.fetch_record(tenant, space, who, coll, row, &sent, room).await? {
+                Fetched::Hidden => out.removed.push((key.coll, key.rec)),
+                Fetched::NoRoom => {
+                    full = true;
+                    left.push((key.coll, key.rec));
+                }
+                Fetched::Whole { records, series, bytes: taken } => {
+                    sent.extend(records.iter().map(|r| (r.coll, r.id)));
+                    out.records.extend(records);
+                    out.series.extend(series);
+                    bytes += taken;
                 }
             }
-            // A record redirected to another (design §4.3) comes with the records its redirects lead to, so the device
-            // reads it as the one that stands for it.
-            let mut to = record.redirect.map(|rec| teisync_storage::RecordKey { coll: key.coll, rec });
-            out.records.push(record);
-            for _ in 0..MAX_REDIRECT_HOPS {
-                let Some(key) = to.filter(|k| !led_to.contains_key(&(k.coll, k.rec))) else { break };
-                let Some(row) = self.store.records(tenant, space, &[key]).await?.pop().flatten() else { break };
-                sent += row.body.len() as u64;
-                let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
-                self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
-                let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { break };
-                to = record.redirect.map(|rec| teisync_storage::RecordKey { coll: key.coll, rec });
-                led_to.insert((key.coll, key.rec), record);
+        }
+        out.more = left.iter().any(|k| !sent.contains(k));
+        Ok(out)
+    }
+
+    /// The record of `row` for [`Server::fetch_records`], with the changes holding its series, and the same of the
+    /// records its redirects lead to (design §4.3), so the device reads it as the one that stands for it: all of it, or
+    /// [`Fetched::NoRoom`] when it holds more than `room` bytes. A device takes back each record an answer names, so
+    /// none goes without its series. `sent` is what the answer has already: a redirect to one of them ends there.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_record(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        (info, member, reader): (&SpaceInfo, Option<&Option<Member>>, Reader),
+        coll: &Collection,
+        row: RecordRow,
+        sent: &BTreeSet<(CollectionId, RecordId)>,
+        room: u64,
+    ) -> Result<Fetched, CoreError> {
+        let (mut records, mut series, mut bytes) = (Vec::<Record>::new(), Vec::new(), 0);
+        let mut next = Some(row);
+        while let Some(row) = next.take() {
+            bytes += row.body.len() as u64;
+            if bytes > room {
+                return Ok(Fetched::NoRoom);
+            }
+            let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
+            self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
+            let Some(record) = self.shown(info, coll, member, reader, record) else { break };
+            if !self.fetch_series(tenant, space, coll, record.id, &mut series, (&mut bytes, room)).await? {
+                return Ok(Fetched::NoRoom);
+            }
+            let to = record.redirect.filter(|to| {
+                !sent.contains(&(coll.id, *to)) && *to != record.id && records.iter().all(|r| r.id != *to)
+            });
+            records.push(record);
+            if let Some(rec) = to.filter(|_| records.len() <= MAX_REDIRECT_HOPS) {
+                next = self.store.records(tenant, space, &[RecordKey { coll: coll.id, rec }]).await?.pop().flatten();
             }
         }
-        out.more = left.iter().any(|k| !led_to.contains_key(k));
-        for r in &out.records {
-            led_to.remove(&(r.coll, r.id));
+        Ok(if records.is_empty() { Fetched::Hidden } else { Fetched::Whole { records, series, bytes } })
+    }
+
+    /// Adds the changes holding the chunks of `parent`'s series to `out`, and their stored bytes to the count; `false`
+    /// once that passes the room, before it reads the changes past it.
+    async fn fetch_series(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        coll: &Collection,
+        parent: RecordId,
+        out: &mut Vec<(Seq, ChangeSet)>,
+        (bytes, room): (&mut u64, u64),
+    ) -> Result<bool, CoreError> {
+        let Some(schema) = self.schema.as_ref() else { return Ok(true) };
+        for child in
+            schema.collections.values().filter(|s| s.parent.as_ref().is_some_and(|p| p.collection == coll.name))
+        {
+            let series = SeriesKey { coll: child.id, parent };
+            let mut after = None;
+            loop {
+                let page = self.store.series_chunks(tenant, space, series, after, crate::series::INDEX_PAGE).await?;
+                *bytes += page.iter().map(|r| r.bytes).sum::<u64>();
+                if *bytes > room {
+                    return Ok(false);
+                }
+                for row in &page {
+                    // Only the chunks of this series go: nothing else of the change is the reader's to see.
+                    // (A schema with series keeps the log whole, so an indexed change is never pruned.)
+                    if let Some(mut set) = self.indexed_change(tenant, space, row).await? {
+                        set.ops.retain(|op| op.series_chunk().is_some_and(|(k, _)| k == series));
+                        if !set.ops.is_empty() {
+                            out.push((row.change, set));
+                        }
+                    }
+                }
+                match page.last() {
+                    Some(r) if page.len() == crate::series::INDEX_PAGE as usize => after = Some((r.seq, r.change)),
+                    _ => break,
+                }
+            }
         }
-        out.records.extend(led_to.into_values());
-        Ok(out)
+        Ok(true)
     }
 
     /// One page of a private space's sealed changes indexed under any of the blinded `months` (design §6.3, §7.2,
@@ -543,7 +602,7 @@ impl<S: SyncStore> Server<S> {
         &self,
         tenant: TenantId,
         space: SpaceId,
-        records: &mut [ReadRecord],
+        records: Vec<&mut ReadRecord>,
     ) -> Result<(), CoreError> {
         let devices: BTreeSet<DeviceId> =
             records.iter().flat_map(|r| r.record.created.iter().chain([&r.record.updated]).map(|s| s.device)).collect();
