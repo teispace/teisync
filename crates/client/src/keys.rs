@@ -81,6 +81,24 @@ pub enum KeysError {
     NotMember,
 }
 
+/// Whether an epoch starts right after an invitation (its binding aside), by the entries that follow it: it was one
+/// without history, whose account gets that epoch's key and no earlier one.
+fn starts_epoch(after: &[Entry]) -> bool {
+    after
+        .iter()
+        .find(|n| !matches!(n.action(), Action::BindPq { .. }))
+        .is_some_and(|n| matches!(n.action(), Action::Rotate { .. } | Action::Follow { .. }))
+}
+
+/// Whether `log` has an invitation without history after the start of `epoch`.
+#[cfg(feature = "mls")]
+pub(crate) fn invited_without_history(log: &Log, epoch: u32) -> bool {
+    let entries = log.entries();
+    let from = entries.iter().rposition(|e| matches!(e.action(), Action::Rotate { epoch: e } if *e == epoch));
+    let since = &entries[from.map_or(0, |i| i + 1)..];
+    since.iter().enumerate().any(|(i, e)| matches!(e.action(), Action::Invite { .. }) && starts_epoch(&since[i + 1..]))
+}
+
 /// A sealed notice, opened ([`StoreKeyring::open_sealed`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unsealed {
@@ -2117,16 +2135,7 @@ impl StoreKeyring {
         for (i, e) in lost.iter().enumerate() {
             match e.action() {
                 Action::Add { account, .. } => history.push(*account),
-                // An invitation without history started an epoch right after it (its binding aside).
-                Action::Invite { account, .. } => {
-                    let fresh = lost[i + 1..]
-                        .iter()
-                        .find(|n| !matches!(n.action(), Action::BindPq { .. }))
-                        .is_some_and(|n| matches!(n.action(), Action::Rotate { .. } | Action::Follow { .. }));
-                    if !fresh {
-                        history.push(*account);
-                    }
-                }
+                Action::Invite { account, .. } if !starts_epoch(&lost[i + 1..]) => history.push(*account),
                 _ => {}
             }
         }
