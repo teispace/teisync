@@ -505,6 +505,8 @@ pub struct Sim {
     /// The private space whose keys come from an MLS group, once created.
     mls: Option<SpaceId>,
     mls_id: SpaceId,
+    /// The epoch of the newest MLS commit the server took.
+    mls_committed: u32,
     /// Whether the second account was added to the private spaces yet.
     second_added: bool,
     revocation: Revocation,
@@ -538,6 +540,15 @@ struct Backup {
 const MAX_RESTORES: u64 = 2;
 
 type R<T> = Result<T, String>;
+
+/// The epoch an MLS commit starts; `None` for any other key event.
+fn commit_epoch(event: &[u8]) -> Option<u32> {
+    use teisync_crypto::delivery::KeyPayload;
+    match KeyPayload::from_bytes(event) {
+        Ok(KeyPayload::Mls(m)) if matches!(m.kind(), teisync_crypto::mls::MlsKind::Commit { .. }) => Some(m.epoch()),
+        _ => None,
+    }
+}
 
 /// What key events are, for the trace: each one's kind, and a membership entry's action.
 fn describe(events: &[Vec<u8>]) -> String {
@@ -633,6 +644,7 @@ impl Sim {
                 b[8..].copy_from_slice(&r.next_u64().to_be_bytes());
                 SpaceId::from_bytes(b)
             },
+            mls_committed: 0,
             second_added: false,
             revocation: Revocation::default(),
             trace: VecDeque::new(),
@@ -904,6 +916,7 @@ impl Sim {
             }
         };
         self.log(format!("dev{i} posted {} key events to {space}: {}", posted.seqs.len(), describe(events)));
+        self.mls_committed = events.iter().filter_map(|e| commit_epoch(e)).fold(self.mls_committed, u32::max);
         // The answer is lost: the device doesn't know the server took them, and tries again until they come back.
         if !self.healing && self.answers.chance(0.15) {
             self.report.lost_key_answers += 1;
@@ -1464,7 +1477,14 @@ impl Sim {
                     self.event(i, Event::KeysChanged)?;
                 }
                 if let Some(events) = events {
+                    let newest = self.mls_committed;
                     let posted = self.post_keys_answered(i, s, &events)?;
+                    // Built from an older group than the newest commit's, a join puts every other device out of step.
+                    if self.mls_committed > newest && epoch < newest {
+                        return Err(format!(
+                            "dev{i} joined from epoch {epoch}'s group, though {newest}'s came after it"
+                        ));
+                    }
                     self.report.mls_commits += u64::from(posted == Some(true));
                     if posted == Some(false) {
                         let d = &mut self.devs[i];

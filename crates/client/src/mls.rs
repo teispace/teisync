@@ -1146,9 +1146,9 @@ impl StoreKeyring {
             if !(sp.meta.stale || self.mls_lost(*space, sp)) {
                 continue;
             }
-            // Only from a group info no later commit superseded, and not one an external join already failed from.
+            // Not from a group info an external join already failed from.
             if let Some((e, _)) = sp.info
-                && sp.meta.committed.iter().all(|c| *c <= e)
+                && self.log(*space).is_some_and(|l| self.mls_info_newest(*space, sp, &l))
                 && sp.meta.tried != Some(e)
                 && sp.blocked.is_none_or(|b| {
                     self.log(*space).is_none_or(|l| b != (e, l.len(), self.certified_by_of(*space).len()))
@@ -1158,6 +1158,18 @@ impl StoreKeyring {
             }
         }
         out
+    }
+
+    /// Whether the newest group info here is the one of the group's newest commit, as an external join needs: built from
+    /// an older one, every other member refuses it and falls out of step. No commit came after it, and the epoch `log`
+    /// started last isn't one whose commit is still to come (its `Rotate` comes first, maybe in an earlier page): this
+    /// device holds its key without a commit, so it is a phase-1 epoch, which leaves the group as it was. Otherwise that
+    /// epoch's key or group info follows its `Rotate`, or the next commit's does.
+    fn mls_info_newest(&self, space: SpaceId, sp: &SpaceMls, log: &Log) -> bool {
+        let newest = log.epoch();
+        sp.info.as_ref().is_some_and(|(e, _)| {
+            sp.meta.committed.iter().all(|c| c <= e) && (newest <= *e || self.epoch_key_held(space, newest))
+        })
     }
 
     /// Whether this device belongs in `space`'s group and has no way in yet but an external commit: an MLS space
@@ -1233,9 +1245,8 @@ impl StoreKeyring {
         let me = self.account().identity_public();
         let Some(log) = log else { return Ok(None) };
         let Some((info_epoch, info)) = sp.info.clone() else { return Ok(None) };
-        let current = sp.meta.committed.iter().all(|c| *c <= info_epoch);
         if info_epoch != epoch
-            || !current
+            || !self.mls_info_newest(space, sp, &log)
             || sp.meta.removed
             || log.member(&me).is_none()
             || !log.group_keys().is_mls()
@@ -3065,5 +3076,61 @@ mod tests {
         restart(&mut a1, &alice);
         assert_eq!(made_rows(&a1, space), 0);
         assert!(a1.ring.mls.lock().spaces[&space].kept.is_empty());
+    }
+
+    /// Feeds `d` the next `count` events of the log only, as when a page ends there; whether the last one wakes the
+    /// key task.
+    fn take_next(w: &World, d: &mut Dev, count: usize) -> bool {
+        let at = d.ring.key_cursor(w.space).unwrap().0 as usize;
+        let mut changed = false;
+        for (i, e) in w.log.iter().enumerate().skip(at).take(count) {
+            changed = d.ring.receive(&mut d.store, w.space, Seq(i as u64 + 1), e).unwrap();
+        }
+        changed
+    }
+
+    fn out_of_step(d: &Dev, space: SpaceId) {
+        d.ring.mls.lock().spaces.get_mut(&space).unwrap().meta.stale = true;
+    }
+
+    /// The `Rotate` of an epoch comes before its commit, maybe in an earlier page: a device out of step doesn't join
+    /// again from the group info before it then (the others would all fall out of step with that join), but from the
+    /// one that follows. After a phase-1 rotation the older group info is the newest, once the epoch's key is here.
+    #[test]
+    fn a_device_out_of_step_joins_only_once_the_newest_epoch_is_here() {
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut w, [mut a1, mut a2, mut b1, _]) = switched(&alice, &bob);
+        let space = w.space;
+        let n = a1.ring.log(space).unwrap().epoch();
+        // The newest epoch started with a commit, with one this device can't read, or as a phase-1 rotation.
+        for (i, (phase1, readable)) in [(false, true), (false, false), (true, true)].into_iter().enumerate() {
+            let e = n + 2 * i as u32;
+            out_of_step(&b1, space);
+            let rotation = rotate(&a1, space, phase1);
+            let count = rotation.len();
+            w.post(&mut [&mut a1, &mut a2], rotation);
+            assert_eq!(b1.ring.mls_trees_wanted(), [(space, e)]);
+            take_next(&w, &mut b1, 1);
+            assert_eq!(b1.ring.log(space).unwrap().epoch(), e + 1);
+            assert_eq!(b1.ring.mls_trees_wanted(), [], "only the `Rotate` is here");
+            // (The tree it asked for just before.)
+            let tree = w.trees[&e].clone();
+            assert!(b1.ring.mls_tree(&mut b1.store, space, e, Some(&tree)).unwrap().is_none());
+            if !readable {
+                let at = b1.ring.key_cursor(space).unwrap().0;
+                b1.ring.receive(&mut b1.store, space, Seq(at + 1), b"?").unwrap();
+            }
+            take_next(&w, &mut b1, count);
+            assert_eq!(b1.ring.mls_trees_wanted(), [(space, if phase1 { e } else { e + 1 })]);
+            let join = w.fetch(&mut [&mut b1]);
+            assert_eq!(join.len(), 3);
+            w.post(&mut [&mut a1, &mut a2, &mut b1], join);
+            let k = key(&b1, space, e + 2);
+            assert!(k.is_some());
+            for d in [&a1, &a2] {
+                assert_eq!(key(d, space, e + 2), k);
+                assert_eq!(d.ring.mls_trees_wanted(), [], "still in step");
+            }
+        }
     }
 }
