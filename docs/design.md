@@ -1163,9 +1163,10 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
   floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
   from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
-  (`pull_rows` records and `pull_bytes` at most, empty collections skipped, tombstones included), each naming the snapshot's seq and the
-  next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for the next. The device
-  takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
+  (`pull_rows` records and `pull_bytes` at most, empty collections skipped, tombstones included), each naming the
+  snapshot's seq and the next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for
+  the next. The device takes each page as its confirmed base with its outbox on top, so offline writes stay and are
+  pushed again; a page
   that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
   named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
   pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
@@ -2506,6 +2507,7 @@ buffers.
 | A page of stored rows a read of the HTTP API returns (records, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
 | A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is cut where the frame is full, and the rest follows; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Memory for reads, per node | 512 MiB: three quarters for accounts, one for the admin API and exports; 64 MiB per account | A read waits its turn up to 10 s and is then refused, for 5 to 15 s: `Error { kind: quota, retry_after_ms }` over sync, `429` (the account's share) or `503` (the node's) with `Retry-After` over HTTP (`teisync_read_refused_total{scope}`) | `[limits] read_memory_bytes`, `account_read_memory_bytes`, `read_wait_ms` |
+| Sending the answer of a read over HTTP | 60 s for each started 8 MiB of it, however steadily the client takes it | The connection closes. File downloads and exports have no such time | fixed |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
@@ -2519,17 +2521,20 @@ buffers.
 
 **Memory for reads.** A read reserves room before it asks the database: three times what its page may hold (the rows
 as stored, decoded, and the answer), or for a window the records of a whole frame, decoded and encoded. Once the answer
-is made the room shrinks to its size, and goes back when the socket has taken it, or the request is given up. So what a
-node holds for answers follows neither how many are asked for at once nor how slowly they are read.
+is made the room shrinks to its size, and goes back when the socket has taken it, 256 KiB at a time, or the request is
+given up. So what a node holds for answers follows neither how many are asked for at once nor how slowly they are read.
 
 - An account's reads, on all its devices and requests, share its part; a read past it waits for the account's own
-  earlier ones and holds nobody else up. Accounts take turns, a read each: one whose read got room or gave up goes to
-  the back of the line, so a read comes to the front before its wait ends, whatever others ask for. There it gets the
-  memory as it comes back, and is refused only when too little does. The admin API's part is its own, so neither it nor
-  the accounts can starve the other.
+  earlier ones and holds nobody else up. A pull and a larger read of one account pass each other when both fit its part.
+  Accounts take turns, a read each: one whose read got room or gave up goes to the back of the line, so a read comes to
+  the front before its wait ends, whatever others ask for. There it gets the memory as it comes back, and is refused
+  only when too little does. The admin API's part is its own, so neither it nor the accounts can starve the other.
 - An eighth of the accounts' part (48 MiB) is only for the pages a sync connection pulls (changes, key events, a
   snapshot's records: 3 MiB each), which have a line of their own: a device catches up while windows and pages of the
   HTTP API fill the rest. While one of those waits, pulls keep to that eighth.
+- An answer over HTTP has 60 s to go out for each started 8 MiB, after which its connection closes and its room goes
+  back. The SDK gives up on a request after 60 s in all, so no app that uses it loses an answer to this. A download of
+  a file or an export takes as long as it takes.
 - A read reserves once, before its first query: it never waits for room while it holds a database connection, nor
   while it holds room that only it can give back.
 - A handshake's catch-up, a stream's pages and an export are read and sent a page at a time, each in room of its own. A

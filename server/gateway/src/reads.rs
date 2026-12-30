@@ -1,15 +1,18 @@
 //! Room for what is read (design §8.4): what an HTTP answer or a sync connection reads is reserved from the node's
 //! budget ([`teisync_server_core::ReadBudget`]) before the query, and goes back once the socket has taken the answer.
 
-use std::sync::Arc;
+use std::convert::Infallible;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use axum::Json;
 use axum::body::Body;
+use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use bytes::Bytes;
-use futures_util::stream::{once, try_unfold};
+use futures_util::stream::{iter, once, try_unfold};
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use teisync_client::Incoming;
 use teisync_foundation::{BucketId, BucketPos, ErrorKind, SpaceId};
@@ -18,7 +21,8 @@ use teisync_server_core::{
 };
 use teisync_telemetry::metrics;
 
-use crate::Conn;
+use crate::lifecycle::SendBy;
+use crate::{Conn, Peer};
 
 /// Counts what reads hold and wait for in the process's metrics.
 #[derive(Debug)]
@@ -43,33 +47,92 @@ pub(crate) fn count(reads: &ReadBudget) {
     reads.observe(Arc::new(Counted));
 }
 
-/// An answer's bytes with the room they take: freed together, once written or given up.
-struct Held {
-    bytes: Vec<u8>,
-    _room: Arc<ReadRoom>,
+/// An answer goes out in slices of this size, each freed with its room once the socket has it.
+const SLICE_BYTES: usize = 256 << 10;
+
+/// How long an answer may take to send: this for each started [`TIMED_BYTES`] of it. The SDK gives up on a request after
+/// 60 s in all.
+const SEND_WITHIN: Duration = Duration::from_secs(60);
+const TIMED_BYTES: usize = 8 << 20;
+
+/// The time an answer has, for [`send_deadline`] to count on the connection it goes out on.
+#[derive(Clone)]
+struct Timed {
+    within: Duration,
+    /// Set when the answer goes out; every part of it holds this.
+    by: Arc<OnceLock<SendBy>>,
 }
 
-impl Held {
-    fn frozen(bytes: Vec<u8>, room: &Arc<ReadRoom>) -> Bytes {
-        Bytes::from_owner(Self { bytes, _room: room.clone() })
+impl Timed {
+    /// The time for an answer of `bytes`.
+    fn new(bytes: usize) -> Self {
+        let parts = u32::try_from(bytes.div_ceil(TIMED_BYTES).max(1)).unwrap_or(u32::MAX);
+        Self { within: SEND_WITHIN.saturating_mul(parts), by: Arc::default() }
     }
 }
 
-impl AsRef<[u8]> for Held {
+/// Middleware that closes a connection whose client takes longer over an answer of a read than it has: 60 s for each
+/// started 8 MiB. File downloads and exports have no such time. Over an [`IdleListener`](crate::IdleListener) served with
+/// `into_make_service_with_connect_info::<Peer>()`; without the peer it does nothing.
+pub async fn send_deadline(req: Request, next: Next) -> Response {
+    let sending = req.extensions().get::<ConnectInfo<Peer>>().and_then(|peer| peer.0.sending.clone());
+    let mut res = next.run(req).await;
+    if let (Some(timed), Some(sending)) = (res.extensions_mut().remove::<Timed>(), sending) {
+        let _ = timed.by.set(sending.within(timed.within));
+    }
+    res
+}
+
+/// An answer's bytes with the room they take: freed together, once written or given up.
+struct Held<R> {
+    bytes: Vec<u8>,
+    _room: R,
+}
+
+impl<R: Send + Sync + 'static> Held<R> {
+    fn frozen(bytes: Vec<u8>, room: R) -> Bytes {
+        Bytes::from_owner(Self { bytes, _room: room })
+    }
+}
+
+impl<R> AsRef<[u8]> for Held<R> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
 }
 
-/// `200` with `bytes`, which hold `room` until the socket has taken them.
-pub fn answer(content_type: &'static str, bytes: Vec<u8>, room: ReadRoom) -> Response {
-    ([(header::CONTENT_TYPE, HeaderValue::from_static(content_type))], Body::from(held(bytes, room))).into_response()
+/// `200` with `bytes`, which hold `room` until the socket has taken them, slice by slice, and have a time to go out in
+/// ([`send_deadline`]).
+pub fn answer(content_type: &'static str, bytes: Vec<u8>, mut room: ReadRoom) -> Response {
+    let (length, timed) = (bytes.len(), Timed::new(bytes.len()));
+    if bytes.len() as u64 > room.bytes() {
+        room.settle(bytes.len());
+    }
+    let mut slice = |bytes: Vec<u8>| {
+        let room = room.split(bytes.len());
+        Held::frozen(bytes, (room, timed.by.clone()))
+    };
+    let body = if length <= SLICE_BYTES {
+        Body::from(slice(bytes))
+    } else {
+        // Copied, so that each slice's memory is its own to free.
+        let slices: Vec<_> = bytes.chunks(SLICE_BYTES).map(|part| Ok::<_, Infallible>(slice(part.to_vec()))).collect();
+        Body::from_stream(iter(slices))
+    };
+    sized(content_type, length, body, timed)
 }
 
-/// `bytes`, which hold `room` until the last copy of them is gone.
+/// `200` with `body`, of `length` bytes and to be sent in `timed`.
+fn sized(content_type: &'static str, length: usize, body: Body, timed: Timed) -> Response {
+    let headers =
+        [(header::CONTENT_TYPE, HeaderValue::from_static(content_type)), (header::CONTENT_LENGTH, length.into())];
+    (Extension(timed), headers, body).into_response()
+}
+
+/// `bytes`, which hold `room` until the last copy of them is gone, however long that takes (an export's page).
 pub fn held(bytes: Vec<u8>, mut room: ReadRoom) -> Bytes {
     room.settle(bytes.len());
-    Held::frozen(bytes, &Arc::new(room))
+    Held::frozen(bytes, room)
 }
 
 /// What an answer in parts holds while it goes out: a part as stored, decoded and encoded, and those on their way to the
@@ -86,25 +149,23 @@ pub(crate) fn answer_in_parts(
     mut room: ReadRoom,
 ) -> Response {
     room.settle(first.len() + PARTS_ROOM as usize);
-    let room = Arc::new(room);
     let whole = first.len() + length;
-    let first = Held::frozen(first, &room);
+    let timed = Timed::new(whole);
+    let room = Arc::new((room, timed.by.clone()));
+    let first = Held::frozen(first, room.clone());
     let rest = try_unfold((Box::pin(rest), length), move |(mut rest, left)| {
         let room = room.clone();
         async move {
             let part = rest.try_next().await?;
             let left = left.checked_sub(part.as_ref().map_or(0, Vec::len));
             match (part, left) {
-                (Some(part), Some(left)) => Ok(Some((Held::frozen(part, &room), (rest, left)))),
+                (Some(part), Some(left)) => Ok(Some((Held::frozen(part, room.clone()), (rest, left)))),
                 (None, Some(0)) => Ok(None),
                 _ => Err(std::io::Error::other("the answer changed while it was sent")),
             }
         }
     });
-    let body = Body::from_stream(once(async { Ok(first) }).chain(rest));
-    let headers =
-        [(header::CONTENT_TYPE, HeaderValue::from_static(content_type)), (header::CONTENT_LENGTH, whole.into())];
-    (headers, body).into_response()
+    sized(content_type, whole, Body::from_stream(once(async { Ok(first) }).chain(rest)), timed)
 }
 
 /// A read refused for want of room, as HTTP: `429` when the caller's own reads hold its share, `503` when the node's

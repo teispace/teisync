@@ -67,13 +67,13 @@ pub use inspect::{
 };
 pub use ip_gate::{ClientIp, IpGate, Peer, TrustedProxies, ip_gate};
 pub use keys::keys_router;
-pub use lifecycle::{Drain, IdleIo, IdleListener, Timeouts, request_timeout};
+pub use lifecycle::{Drain, IdleIo, IdleListener, Sending, Timeouts, request_timeout};
 pub use links::links_router;
 pub use members::members_router;
 pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
 pub use push::{MAX_PER_DEVICE as MAX_PUSH_TARGETS, NotifyIn, ToIn, notify_refusal, push_router};
 pub use queue::{Bounds, OutRx, OutTx, outbound};
-pub use reads::{answer, held, reads_full};
+pub use reads::{answer, held, reads_full, send_deadline};
 pub use records::{read_refusal, records_router};
 pub use scheduled::{armed_topic, listen_armed};
 pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
