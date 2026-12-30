@@ -1,8 +1,9 @@
 //! A private space's record made again from the changes of its month (load by recency, design §6.3) equals one never
-//! let go: the same merge state byte for byte, and the same series, for every merge kind and op.
+//! let go: the same merge state byte for byte, and the same series, for every merge kind and op. So does a readable
+//! space's, which comes back as the server holds it, from before or past where the device's log is.
 //!
 //! Case count: `TEISYNC_PROP_CASES` (default 64; run thousands locally).
-#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, Points, RecordId, Seq, SpaceGrant,
     SpaceId, SpaceMode, SpaceStatus, Value,
 };
-use teisync_merge::{ChangeSet, Op, SeriesChunk};
+use teisync_merge::{ChangeSet, Op, Record, SeriesChunk};
 use teisync_schema::Schema;
 use teisync_store::{Opened, Store};
 
@@ -108,13 +109,16 @@ fn op(rec: RecordId, which: u8, tag: u32, v: u8, seen: &[ChangeId]) -> Op {
 
 /// A device of the private space; `keeps`: its schema doesn't load rides by recency, so it never lets one go.
 fn device(keeps: bool) -> (Store, Arc<Wall>, SpaceId) {
+    device_in(SpaceMode::Private, keeps)
+}
+
+fn device_in(mode: SpaceMode, keeps: bool) -> (Store, Arc<Wall>, SpaceId) {
     let load = "load = { instant_within = \"90d\", by = \"started\" }\n";
     let schema = if keeps { SCHEMA.replace(load, "") } else { SCHEMA.to_owned() };
     let wall = Arc::new(Wall(AtomicU64::new(START)));
     let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(&schema).unwrap()), wall.clone()).unwrap();
     let space = SpaceId::from_bytes([5; 16]);
-    let (kind, mode) = ("team".into(), SpaceMode::Private);
-    let g = SpaceGrant { space, kind, mode, status: SpaceStatus::Active, role: 2, parent: None };
+    let g = SpaceGrant { space, kind: "team".into(), mode, status: SpaceStatus::Active, role: 2, parent: None };
     s.set_grants(AccountId::new_random(), &[g]).unwrap();
     s.note_backend_epoch([1; 16]).unwrap();
     (s, wall, space)
@@ -200,6 +204,71 @@ fn run(recs: &[RecordId], log: &[Entry], restored_log: &[Entry], steps: Steps) -
     fetch(&mut a, last, last.len());
     assert!(!recs.iter().any(|r| away(&a, r)), "a whole answer brings them back");
     ([held(&a, space, recs), held(&b, space, recs)], went)
+}
+
+/// What an evicting device of a readable space does, by how much of the log it has applied at each step. An answer
+/// comes as of a point of the server's log at or past that.
+#[derive(Clone, Copy, Debug)]
+struct ReadableSteps {
+    /// The records go after these.
+    gone: usize,
+    /// They come back after these, as of this.
+    back: (usize, usize),
+    /// The server is restored once the device has applied these (all, if it isn't).
+    end: usize,
+    /// Of the restored log, those away by then come back after these, as of this; `None`: it isn't restored.
+    again: Option<(usize, usize)>,
+}
+
+/// Runs `log`, then `restored_log` when the server is restored, in a readable space on a device that lets `rec` go and
+/// one that never does. Returns what each holds.
+fn run_readable(rec: RecordId, log: &[ChangeSet], restored_log: &[ChangeSet], steps: ReadableSteps) -> [Held; 2] {
+    let (mut a, wall, space) = device_in(SpaceMode::Readable, false);
+    let (mut b, _, _) = device_in(SpaceMode::Readable, true);
+    let part = |log: &[ChangeSet], from: usize, to: usize| -> Vec<(Seq, ChangeSet)> {
+        (from..to).map(|n| (Seq(n as u64 + 1), log[n].clone())).collect()
+    };
+    let evict = |s: &mut Store, days: u64| {
+        wall.0.store(START + days * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+    };
+    // The server merges its log as a device does that reads it from the start.
+    let fetch = |s: &mut Store, log: &[ChangeSet], to: usize| {
+        let (mut server, _, _) = device_in(SpaceMode::Readable, true);
+        server.apply_remote(space, &part(log, 0, to)).unwrap();
+        let held = server.query("SELECT state FROM _ts_base WHERE coll = 1", &[]).unwrap();
+        let state = |row: &Vec<Value>| match &row[0] {
+            Value::Bytes(b) => postcard::from_bytes::<Record>(b).unwrap(),
+            v => panic!("{v:?}"),
+        };
+        let records: Vec<Record> = held.iter().map(state).filter(|r| r.id == rec).collect();
+        let chunks: Vec<Op> =
+            log[..to].iter().flat_map(|c| &c.ops).filter(|op| op.collection() == TRACK).cloned().collect();
+        s.fetched(space, Seq(to as u64), &records, &[], &chunks, false).unwrap();
+    };
+    a.apply_remote(space, &part(log, 0, steps.gone)).unwrap();
+    evict(&mut a, 100);
+    assert!(a.is_evicted(space, "ride", rec).unwrap());
+    a.apply_remote(space, &part(log, steps.gone, steps.back.0)).unwrap();
+    fetch(&mut a, log, steps.back.1);
+    a.apply_remote(space, &part(log, steps.back.0, steps.end)).unwrap();
+    b.apply_remote(space, &part(log, 0, steps.end)).unwrap();
+    let mut last = log;
+    if let Some((applied, as_of)) = steps.again {
+        last = restored_log;
+        for s in [&mut a, &mut b] {
+            assert!(s.note_backend_epoch([2; 16]).unwrap());
+        }
+        evict(&mut a, 200);
+        a.apply_remote(space, &part(last, 0, applied)).unwrap();
+        fetch(&mut a, last, as_of);
+        a.apply_remote(space, &part(last, applied, last.len())).unwrap();
+        b.apply_remote(space, &part(last, 0, last.len())).unwrap();
+    }
+    // Still away, or not: the last answer is the whole log's.
+    fetch(&mut a, last, last.len());
+    assert!(!a.is_evicted(space, "ride", rec).unwrap());
+    [held(&a, space, &[rec]), held(&b, space, &[rec])]
 }
 
 /// The change at `n` of a log, written `at` ms after the start.
@@ -361,5 +430,52 @@ proptest! {
         let steps = Steps { gone, back, restored: restored.map(|r| r.min(log.len())), again };
         let ([again, kept], _) = run(&[rec], &log, &restored_log, steps);
         prop_assert_eq!(again, kept);
+    }
+
+    /// In a readable space: any log, with more likes than a counter remembers in it or not, the record going and coming
+    /// back anywhere, as of any point past the device's log, and a server restored to any of its points before.
+    #[test]
+    fn a_readable_record_that_came_back_equals_one_never_let_go(
+        ops in prop::collection::vec((prop::collection::vec((0..OPS, 1..=TAGS, 0u8..6), 1..4), 0u8..50), 1..10),
+        likes in prop::option::of(any::<prop::sample::Index>()),
+        points in prop::array::uniform6(any::<prop::sample::Index>()),
+        restored in any::<bool>(),
+    ) {
+        let rec = RecordId::new_v7(START);
+        // Ids in no order, as devices make them.
+        let id = |n: usize| ChangeId::from_bytes([(n * 37 % 251) as u8; 16]);
+        let mut made: Vec<(ChangeId, u64, Vec<Op>)> = Vec::new();
+        for (n, (ops, at)) in ops.iter().enumerate() {
+            // It observed some of those before it, wherever the likes went.
+            let seen: Vec<ChangeId> = (0..n).skip(usize::from(at % 2)).step_by(2).map(id).collect();
+            let ops = ops.iter().map(|(which, tag, v)| op(rec, *which, *tag, *v, &seen)).collect();
+            made.push((id(n), u64::from(*at) * 100 + n as u64 + 1, ops));
+        }
+        if let Some(at) = likes {
+            let like = || Op::Add { coll: RIDE, rec, tag: FieldTag(7), delta: 1 };
+            let at = at.index(made.len() + 1);
+            made.splice(at..at, (0..90).map(|n| (id(n + 20), n as u64, vec![like()])));
+        }
+        let mut log = vec![change(0, 0, vec![created(rec)])];
+        log.extend(made.into_iter().enumerate().map(|(n, (change_id, at, ops))| {
+            ChangeSet { change_id, ..change(n + 1, at, ops) }
+        }));
+        let between = |i: usize, from: usize, to: usize| from + points[i].index(to - from + 1);
+        let len = log.len();
+        let gone = between(0, 1, len);
+        let applied = between(1, gone, len);
+        let end = if restored { between(2, applied, len) } else { len };
+        // What the backup had, then what is pushed again and the rest, turned round.
+        let mut restored_log = log.clone();
+        restored_log[between(3, 1, len)..].reverse();
+        let again = between(4, 0, len);
+        let steps = ReadableSteps {
+            gone,
+            back: (applied, between(5, applied, len)),
+            end,
+            again: restored.then(|| (again, between(0, again.max(1), len))),
+        };
+        let [again, kept] = run_readable(rec, &log, &restored_log, steps);
+        prop_assert_eq!(again, kept, "{:?}", steps);
     }
 }
