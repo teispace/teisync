@@ -1187,11 +1187,14 @@ impl Sim {
                 if c.server_gone {
                     return Ok(());
                 }
-                let answer = self
+                let mut answer = self
                     .rt
                     .block_on(server.subscribe_rules(&session, sub, &stream, &params, &positions, None))
                     .map_err(err("subscribe rules"))?
                     .ok_or("a sync-rule stream")?;
+                if let Some((_, _, sent)) = c.rules.get(&sub) {
+                    answer.after(sent);
+                }
                 c.rules.insert(sub, (stream, params, answer.positions));
                 (answer.msgs, None)
             }

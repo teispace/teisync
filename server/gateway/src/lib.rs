@@ -196,10 +196,36 @@ fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
     Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
 }
 
-/// A connection's sync-rule subscriptions, by id, and the buckets with more to send than one read brought, each once:
-/// they are read again in turn, between the connection's other work.
+/// A connection's sync-rule subscriptions, by id, the buckets with more to send than one read brought, each once (they
+/// are read again in turn, between the connection's other work), and the reads that failed.
 #[derive(Default)]
-struct LiveRules(HashMap<u64, LiveRule>, VecDeque<RulePoke>);
+struct LiveRules(HashMap<u64, LiveRule>, VecDeque<RulePoke>, FailedReads);
+
+/// Reads of a subscription (one bucket, or `None` for all of it) that failed, with when each is tried again and how
+/// often it failed in a row.
+#[derive(Default)]
+struct FailedReads(HashMap<FailedRead, (Instant, u32)>);
+
+type FailedRead = (u64, Option<(SpaceId, BucketId)>);
+
+/// How often in a row a read may fail before the connection is closed, for the device to come back later.
+const MAX_FAILED_READS: u32 = 5;
+
+impl FailedReads {
+    /// Tries `read` again after a pause, twice as long each time it fails (1 s at first); `false` when it failed too
+    /// often.
+    fn failed(&mut self, read: FailedRead, now: Instant) -> bool {
+        let (at, times) = self.0.entry(read).or_insert((now, 0));
+        *at = now + Duration::from_secs(1 << (*times).min(MAX_FAILED_READS));
+        *times += 1;
+        *times < MAX_FAILED_READS
+    }
+
+    /// The read to try again first, and when.
+    fn next(&self) -> Option<(Instant, FailedRead)> {
+        self.0.iter().map(|(read, (at, _))| (*at, *read)).min_by_key(|(at, _)| *at)
+    }
+}
 
 /// One sync-rule subscription: its stream and parameters, how far the device has been sent each bucket, and the
 /// task following each bucket's topic.
@@ -240,6 +266,7 @@ impl Subs<'_> {
         }
         self.rules.0.remove(&id);
         self.rules.1.retain(|p| p.0 != id);
+        self.rules.2.0.retain(|read, _| read.0 != id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
         asks.waiting.retain(|w| w.id != id);
@@ -853,6 +880,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return self.go_elsewhere(&mut conn).await;
         }
         loop {
+            let again = rules.2.next();
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
@@ -874,8 +902,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
                 Some((id, space, bucket)) = rule_rx.recv() => {
                     // A bucket the device reads changed: send its new rows from where the device got to. One waiting
-                    // its turn is read to the end anyway.
-                    if rules.1.contains(&(id, space, bucket)) {
+                    // its turn, or to be tried again, is read to the end anyway.
+                    if rules.1.contains(&(id, space, bucket)) || rules.2.0.contains_key(&(id, Some((space, bucket)))) {
                         continue;
                     }
                     if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
@@ -885,6 +913,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 () = std::future::ready(()), if !rules.1.is_empty() => {
                     let Some((id, space, bucket)) = rules.1.pop_front() else { continue };
                     if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(again.map_or(expires, |(at, _)| at)), if again.is_some() => {
+                    let Some((_, (id, only))) = again else { continue };
+                    if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, only).await {
                         return;
                     }
                 }
@@ -1515,8 +1549,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Reads a sync-rule subscription again with the positions this connection sent the device: a few pages of one
-    /// bucket (`only`, after a poke), which takes its turn again when more follow, or all of them with a new stream status (after joining or leaving a space).
-    /// `false` ends the connection.
+    /// bucket (`only`, after a poke), which takes its turn again when more follow, or all of them with a new stream
+    /// status (after joining or leaving a space). A read that fails is tried again later; one that keeps failing closes
+    /// the connection. `false` ends the connection.
     async fn reread_rules(
         &self,
         conn: &mut Conn,
@@ -1526,9 +1561,16 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         id: u64,
         only: Option<(SpaceId, BucketId)>,
     ) -> bool {
-        let Some(live) = rules.0.get(&id) else { return true };
+        let Some(live) = rules.0.get(&id) else {
+            rules.2.0.remove(&(id, only));
+            return true;
+        };
         let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
-        match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
+        let read = self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await;
+        if read.is_ok() {
+            rules.2.0.remove(&(id, only));
+        }
+        match read {
             Ok(Some(mut answer)) => {
                 let more = matches!(answer.msgs.last(), Some(Incoming::Rows { more: true, .. }));
                 if only.is_some() {
@@ -1547,8 +1589,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
                 ok
             }
-            // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
-            Ok(None) | Err(_) => true,
+            // The stream is gone (a new schema): the device asks again when it reconnects.
+            Ok(None) => true,
+            Err(e) => {
+                log_failure("subscribe", &e);
+                if rules.2.failed((id, only), Instant::now()) {
+                    return true;
+                }
+                conn.close("error", ErrorKind::Retry, "the server is busy").await
+            }
         }
     }
 
@@ -1607,17 +1656,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 });
                 live.follows.insert((space, bucket), h);
             }
-            // Asked for from behind what this connection was sent already (that was still on its way): later reads go on
-            // from what was sent.
-            for (space, bucket, pos) in &mut answer.positions {
-                let reset = answer.msgs.iter().any(|m| {
-                    matches!(m, Incoming::Rows { space: s, bucket: b, reset: true, .. } if (s, b) == (&*space, &*bucket))
-                });
-                let sent = live.positions.iter().find(|(s, b, _)| (s, b) == (&*space, &*bucket));
-                if let Some((_, _, sent)) = sent.filter(|_| !reset) {
-                    *pos = (*pos).max(*sent);
-                }
-            }
+            answer.after(&live.positions);
             live.positions = answer.positions;
         } else {
             for (space, bucket, pos) in answer.positions {
@@ -1849,7 +1888,21 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 mod tests {
     use teisync_foundation::{Seq, SpaceId};
 
-    use super::{Covered, Incoming};
+    use super::{Covered, FailedReads, Incoming, Instant};
+
+    /// A read that failed is tried again after 1, 2, 4 and 8 s; the fifth failure in a row is the last.
+    #[test]
+    fn a_failed_read_is_tried_again_ever_later_and_not_for_ever() {
+        let mut failed = FailedReads::default();
+        let mut now = Instant::now();
+        for pause in [1, 2, 4, 8] {
+            assert!(failed.failed((1, None), now));
+            let (at, read) = failed.next().unwrap();
+            assert_eq!((at.duration_since(now).as_secs(), read), (pause, (1, None)));
+            now = at;
+        }
+        assert!(!failed.failed((1, None), now));
+    }
 
     #[test]
     fn a_catch_up_covers_its_last_change_poke_and_key_poke() {

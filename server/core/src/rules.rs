@@ -48,6 +48,31 @@ pub struct RuleAnswer {
     pub positions: Vec<(SpaceId, BucketId, BucketPos)>,
 }
 
+impl RuleAnswer {
+    /// Fits a whole answer to a connection that was sent these buckets up to `sent` already, which the device may not
+    /// have had when it asked. A bucket it asked for from the start starts over (`reset`): what it was sent before may
+    /// hold records deleted since, and a read from the start names none of those. Of the others it goes on from where
+    /// it was sent to, rather than from an earlier place it asked from.
+    pub fn after(&mut self, sent: &[(SpaceId, BucketId, BucketPos)]) {
+        for (space, bucket, pos) in &mut self.positions {
+            let Some((_, _, sent)) = sent.iter().find(|(s, b, p)| (s, b) == (&*space, &*bucket) && !p.is_start())
+            else {
+                continue;
+            };
+            let first = self.msgs.iter_mut().find_map(|m| match m {
+                Incoming::Rows { space: s, bucket: b, after, reset, .. } if (&*s, &*b) == (&*space, &*bucket) => {
+                    Some((after, reset))
+                }
+                _ => None,
+            });
+            match first {
+                Some((after, reset)) if *reset || after.is_start() => *reset = true,
+                _ => *pos = (*pos).max(*sent),
+            }
+        }
+    }
+}
+
 /// Whether `stream` reads `space`: a readable or server space of one of its kinds (any kind when it lists none).
 pub fn applies(stream: &Stream, space: &SpaceInfo) -> bool {
     space.mode != SpaceMode::Private && (stream.kinds.is_empty() || stream.kinds.contains(&space.kind))
