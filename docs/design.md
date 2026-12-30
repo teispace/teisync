@@ -676,8 +676,10 @@ since the server opens old values by it.
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
     from scratch, each at the seq the log has it at (`first_wins` fields rank by it) and skipping what every device
     skips: the record is as one never let go of. A change of an answer that the log here has yet to bring isn't merged,
-    as the log brings it to the record then back. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
-    each applies, in the same transaction; not those that only hold its series' chunks, which a series delete drops)
+    as the log brings it to the record then back. The device keeps which changes it applied to the record that named its
+    month (`_ts_owed`, noted as each applies, in the same transaction; not those that only hold its series' chunks,
+    which a series delete drops, so an answer that leaves such a change out brings the record back without those
+    chunks, and the device doesn't notice)
     and which one created it: an answer without one of them leaves the record evicted and not due, to be opened again
     later (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as
     for readable spaces. More changes, or as many others, don't make up for a missing one. A change is known by a
