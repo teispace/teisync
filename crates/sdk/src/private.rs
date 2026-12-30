@@ -2274,4 +2274,27 @@ mod tests {
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
         assert_eq!(retry_after(u32::MAX), RETRY_MAX);
     }
+
+    /// Sealed changes wait while the registration fails for now, and go up once the server took it or refused it for good;
+    /// a refusal is shown until it is taken, and never clears another error.
+    #[test]
+    fn a_registration_that_fails_for_now_holds_sealed_changes() {
+        let (keys, _) = offline_keys();
+        let answer = |status: u16| {
+            let kind = None;
+            let e = Error::Server { status, message: "no".into(), kind, retry_after_ms: None };
+            keys.registration_answered(if status == 204 { Ok(()) } else { Err(e) }).is_ok()
+        };
+        let shown = || keys.last_error.lock().unwrap().as_ref().map(|e| e.kind);
+        for status in [401, 429, 503] {
+            assert!(!answer(status) && !keys.ring.registered() && shown().is_none(), "{status}");
+        }
+        assert!(!answer(403) && keys.ring.registered());
+        assert_eq!(shown(), Some(ErrorKind::Forbidden));
+        assert!(answer(204));
+        assert_eq!(shown(), None);
+        *keys.last_error.lock().unwrap() = Some(SyncError::local(ErrorKind::Io, "offline"));
+        assert!(answer(204));
+        assert_eq!(shown(), Some(ErrorKind::Io), "not the registration's");
+    }
 }

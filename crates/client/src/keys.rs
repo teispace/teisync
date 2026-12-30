@@ -3233,6 +3233,45 @@ mod tests {
         st.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[g]).unwrap();
     }
 
+    /// A device whose first registration is on the way holds back what it seals, and pushes it once the server answered;
+    /// one that registered before doesn't wait.
+    #[test]
+    fn sealed_changes_wait_for_the_first_registration() {
+        use crate::{Action as Do, Event, Incoming, Outgoing, SyncEngine};
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        for before in [false, true] {
+            let schema = "version = 1\n[collections.note]\nid = 1\nfields = { body = { tag = 1, type = \"text\" } }";
+            let schema = Arc::new(Schema::from_toml(schema).unwrap());
+            let mut st = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+            let ring = Arc::new(StoreKeyring::open(&mut st, account.clone()).unwrap());
+            let space = SpaceId::new_v7(1);
+            feed(&ring, &mut st, space, &ring.create_events(space, 1).unwrap(), 0);
+            if before {
+                ring.set_pq_registered(&mut st).unwrap();
+            }
+            ring.await_registration();
+            let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+            grant_private(&mut st, space);
+            let welcome = Incoming::Welcome {
+                server_ms: 1,
+                account: teisync_foundation::AccountId::from_bytes([1; 16]),
+                spaces: st.grants().unwrap(),
+                feed: None,
+                backend_epoch: [0; 16],
+            };
+            for ev in [Event::Start, Event::Connected, Event::Received(welcome)] {
+                engine.handle(&mut st, 1, ev).unwrap();
+            }
+            let pushes = |out: Vec<Do>| out.iter().filter(|a| matches!(a, Do::Send(Outgoing::Push { .. }))).count();
+            st.write(space, |w| w.create("note", [("body", "x".into())])).unwrap();
+            let out = engine.handle(&mut st, 2, Event::LocalWrite(space)).unwrap();
+            assert_eq!(pushes(out), usize::from(before), "registered before: {before}");
+            assert_eq!(ring.registration_answered(), !before);
+            let out = engine.handle(&mut st, 3, Event::KeysChanged).unwrap();
+            assert_eq!(pushes(out), usize::from(!before), "registered before: {before}");
+        }
+    }
+
     /// Alice (admin) and Bob and Carol in a space; then Alice removes Bob, which starts epoch 1. Returns the log as
     /// the server had it before the removal, then the removal's events.
     fn with_removal(
