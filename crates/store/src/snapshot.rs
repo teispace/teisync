@@ -114,6 +114,8 @@ impl Store {
                 {
                     let stamps = recent::stamps_of(r, FieldTag(by.0));
                     recent::mark(&tx, space, r.coll, r.id, by, r.is_deleted(), stamps)?;
+                    // An answer from before the snapshot lacks what the log after it doesn't bring again.
+                    recent::raise(&tx, space, r.coll, r.id, upto)?;
                     continue;
                 }
                 crate::asof::save(&tx, space, r, Some(upto))?;

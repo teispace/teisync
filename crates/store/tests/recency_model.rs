@@ -208,7 +208,9 @@ impl Run {
     }
 
     fn push(&mut self) {
-        for cs in self.s.pending_within(self.space, 50, usize::MAX).unwrap() {
+        let batch = self.s.pending_within(self.space, 50, usize::MAX).unwrap();
+        self.s.pushed(&batch.iter().map(|c| c.change_id).collect::<Vec<_>>()).unwrap();
+        for cs in batch {
             if self.acks.iter().any(|(c, ..)| *c == cs.change_id) {
                 continue;
             }
@@ -346,6 +348,27 @@ impl Run {
         }
     }
 
+    /// No ride shows more likes than all there ever were: those in the server's log, those a restore lost, and this
+    /// device's own on their way. One the server took and hasn't answered for may show twice while it is pending.
+    fn never_too_many(&self) {
+        let own = self.s.pending_within(self.space, 1000, usize::MAX).unwrap();
+        let pending = self.s.pending(self.space, 1000).unwrap();
+        let mut all: BTreeMap<ChangeId, &ChangeSet> = BTreeMap::new();
+        all.extend(self.log.iter().chain(&self.lost).chain(&own).map(|c| (c.change_id, c)));
+        for (id, (_, fields)) in self.shown() {
+            let of = |c: &ChangeSet| -> i64 {
+                let add = |op: &Op| match op {
+                    Op::Add { rec, delta, .. } if *rec == id => *delta,
+                    _ => 0,
+                };
+                c.ops.iter().map(add).sum()
+            };
+            let most: i64 = all.values().copied().chain(&pending).map(of).sum();
+            let shown = if let Value::I64(n) = fields[2] { n } else { 0 };
+            assert!(shown <= most, "{id} shows {shown} of {most}\n{}", self.trace.join("\n"));
+        }
+    }
+
     /// Everything arrives; the device then shows each ride as the server holds it.
     fn settle(&mut self) {
         while let Some(cs) = self.lost.pop_front() {
@@ -408,8 +431,11 @@ fn run(seed: u64, private: bool) {
     r.pull(1);
     // The rides are old from here on.
     r.wall.0.store(START + 100 * DAY, Ordering::Relaxed);
-    for _ in 0..900 {
+    for n in 0..900 {
         r.step();
+        if n % 5 == 0 {
+            r.never_too_many();
+        }
     }
     r.settle();
     let (shown, held) = (r.shown(), r.held_by_server());

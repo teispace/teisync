@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId, Stamp};
+use teisync_foundation::{ChangeId, CollectionId, RecordId, Seq, SpaceId, Stamp};
 use teisync_merge::{ChangeSet, Counted, Op, Record};
 use teisync_schema::Schema;
 
@@ -128,7 +128,8 @@ pub(crate) fn stand(
                 // Its own change, which it applied as the server took it, before or after this state came.
                 Some(met) if met == from && from == now => Stand::Unsure,
                 Some(met) if met >= from => Stand::Holds,
-                Some(met) if upto.is_none() || (met == 0 && from < now) => Stand::Unsure,
+                // From before devices kept this: met in log 1 or before it, before or after a state from log 1 came.
+                Some(met) if upto.is_none() || (met == 0 && from == 1 && from < now) => Stand::Unsure,
                 _ => Stand::Lacks,
             }
         }
@@ -227,6 +228,79 @@ impl Queued {
         }
         Ok(self.0.get(&from).map_or(&[], Vec::as_slice))
     }
+}
+
+/// Where this device's changes going again after a server restore may be in the restored log (`_ts_repush`), to tell
+/// whether a state the server sent holds one it hasn't answered for yet: applied on top, it would count twice in a
+/// counter that forgot its id.
+#[derive(Default)]
+pub(crate) struct Places(Option<BTreeMap<ChangeId, Place>>);
+
+/// The seq a change had in the log before the restore, if known; whether the restored log has another there; and the
+/// furthest this device knew that log as it pushed the change again.
+type Place = (Option<i64>, bool, Option<i64>);
+
+impl Places {
+    /// Where `change` counts no more on top of `state`, the confirmed state of a record.
+    ///
+    /// A restored server keeps the seqs of what its backup had. So a state holds the change if it is as of its old seq
+    /// or later and the backup reached that far, which shows once the log here gets there; or if the server took it
+    /// again before the state was read. Otherwise the state lacks it. While either may be, it doesn't count where the
+    /// counter forgot its older changes.
+    pub(crate) fn counted(
+        &mut self,
+        conn: &Connection,
+        space: SpaceId,
+        state: &Record,
+        change: ChangeId,
+    ) -> Result<Counted, StoreError> {
+        let places = match &mut self.0 {
+            Some(p) => p,
+            none => none.insert(places(conn, space)?),
+        };
+        let Some((seq, gone, sent)) = places.get(&change).copied() else {
+            return Ok(Counted::default());
+        };
+        let from: Option<(Option<i64>, Option<i64>)> = conn
+            .row(
+                "SELECT as_log, as_seq FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![space.as_bytes(), state.coll.0, state.id.as_bytes()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let may_hold = match from {
+            // Made here, of what this device applied.
+            None | Some((None, _)) => false,
+            Some((Some(from), upto)) => {
+                let as_of = upto.unwrap_or(i64::MAX);
+                from != log(conn)? || (!gone && seq.is_none_or(|s| s <= as_of)) || sent.is_some_and(|at| at < as_of)
+            }
+        };
+        Ok(if may_hold { Counted::maybe_in(state, change) } else { Counted::default() })
+    }
+}
+
+fn places(conn: &Connection, space: SpaceId) -> Result<BTreeMap<ChangeId, Place>, StoreError> {
+    let mut st = conn.prepare_cached("SELECT change_id, seq, gone, sent FROM _ts_repush WHERE space = ?1")?;
+    let rows =
+        st.query_map([space.as_bytes()], |r| Ok((r.get::<_, Vec<u8>>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (id, place) = row?;
+        out.insert(ChangeId::from_slice(&id).ok_or_else(|| StoreError::Corrupt("change id".into()))?, place);
+    }
+    Ok(out)
+}
+
+/// The furthest this device knows the server's log of `space`: by the changes it applied, and the states it was sent.
+pub(crate) fn furthest(conn: &Connection, space: &[u8]) -> Result<i64, StoreError> {
+    let (applied, sent): (Option<i64>, Option<i64>) = conn.row(
+        "SELECT (SELECT max(applied_seq, own_seq) FROM _ts_space WHERE space = ?1), \
+         (SELECT max(as_seq) FROM _ts_base WHERE space = ?1 AND as_log = ?2)",
+        params![space, log(conn)?],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(applied.max(sent).unwrap_or(0))
 }
 
 /// Keeps which of the changes a private space's record was made from the log has yet to bring, by the first bytes of

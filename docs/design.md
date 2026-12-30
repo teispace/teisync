@@ -737,7 +737,7 @@ since the server opens old values by it.
     device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
     again), so nothing that arrived during a fetch is lost. The same goes for an answer older than what this device
     had applied when it let the record go. A readable or server space's answer holds the log up to `snapshot_seq` and
-    no more: the server reads the records again (up to four times) when a change came in between. After
+    no more: the server reads the records again when a change came in between (four reads at most). After
     a server restore (§6.5) the seqs skipped are of the old log and are forgotten: those of the new log count, a
     skipped change met again at a new seq among them, and an answer the old server sent is not taken. A change of its
     own the device pushes again leaves an evicted record evicted, and a whole snapshot drops the markers of records it
@@ -754,11 +754,24 @@ since the server opens old values by it.
       brings past that seq or a later log brings, applies to that record, and to no other it touches. Until the server
       takes it, a change of this device's own that a record came back without shows on top of it. A record the
       restored server didn't have takes its creation when that goes again.
-    - **When it isn't known** (a window names no seq; a database from before this was kept), the change applies again:
-      that changes nothing the record holds, except in a counter with 64 later ids, which leaves it out.
-      Two cases stay open, and a counter with more than 64 changes may count some twice in them: a change that comes
-      in while a snapshot's later pages are read (they hold it, and the log after the snapshot's seq brings it), and
-      a server restored to a log that starts below a snapshot the device took (it never met the changes in between).
+    - **Own changes going again** (`_ts_repush`). The state may hold one before the server answers for it, and a counter
+      may have forgotten its id. A restored server keeps the seqs of what its backup had, so the state lacks a change
+      whose old seq is past it, or where the restored log has another change; and it lacks one the server took again
+      only after the state was read (the device keeps how far it knew the log as it pushed). Those count on top. While
+      neither is certain, a counter that may have forgotten the change leaves it out, so it can be short, never over,
+      until the log or the server's answer comes.
+    - **When it isn't known** whether the state holds a change this device met (a window names no seq; a database from
+      before this was kept), the change applies again: that changes nothing the record holds, except in a counter that
+      remembers 64 changes with larger ids and not this one, which leaves it out. So adds that a restore lost can stay
+      missing from such a counter.
+    - **What stays open.** A counter with more than 64 changes may count some twice when a state holds changes this
+      device never met and can't tell so: a window read ahead of the log (it names no seq); a snapshot whose later
+      pages are read after a change comes in (the log after the snapshot's seq brings it); a server restored to a log
+      that starts below a snapshot the device took; a fetch whose fourth read still finds a change past
+      `snapshot_seq`; and a database from before this was kept, upgraded while a fetched record was ahead of its log.
+      And an answer names no server database: one a restored server gives before the device notices the restore (its
+      next handshake) is taken as one of the old log, so a change the restore lost may not apply to that record when
+      it goes again.
     - **A restore before the log caught up.** A record fetched ahead of the log holds changes this device never met,
       which the restored log may bring at any seq: it is let go of and fetched again.
     - **In a private space** the answer is changes: the device keeps which of them its log has yet to bring

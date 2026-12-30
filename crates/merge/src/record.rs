@@ -196,7 +196,19 @@ impl Record {
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
     ) {
-        self.apply_change_at(cs, None, kind_of, policy);
+        self.apply_change_at(cs, None, kind_of, policy, Counted::default());
+    }
+
+    /// [`Record::apply_change`] for a change the record may hold already: `counted` says in which counters it counts
+    /// no more ([`Counted::maybe_in`]).
+    pub fn apply_change_again(
+        &mut self,
+        cs: &ChangeSet,
+        kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
+        policy: DeletePolicy,
+        counted: Counted,
+    ) {
+        self.apply_change_at(cs, None, kind_of, policy, counted);
     }
 
     /// Applies every op of `cs` that is for this record, in order, as the server sequenced it at `seq`: only
@@ -208,7 +220,7 @@ impl Record {
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
     ) {
-        self.apply_change_at(cs, Some(seq), kind_of, policy);
+        self.apply_change_at(cs, Some(seq), kind_of, policy, Counted::default());
     }
 
     fn apply_change_at(
@@ -217,9 +229,9 @@ impl Record {
         seq: Option<Seq>,
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
+        mut counted: Counted,
     ) {
         let stamp = Stamp::new(cs.hlc, cs.device_id);
-        let mut counted = Counted::default();
         let (coll, id) = (self.coll, self.id);
         for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
             let _ = self.apply_op(op, stamp, cs.change_id, seq, kind_of, policy, &mut counted);

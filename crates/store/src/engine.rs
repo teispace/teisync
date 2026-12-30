@@ -228,6 +228,12 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_applied", "log", "INTEGER NOT NULL DEFAULT 0"),
     // The highest seq of the server's log this device applied out of turn (its own changes, as the server takes them).
     ("_ts_space", "own_seq", "INTEGER NOT NULL DEFAULT 0"),
+    // Where a change going again after a server restore may be in the restored log: at the seq it had in the log before
+    // (`gone` 1: another is there), or, once it is pushed again, past `sent`, the furthest this device knew of the log
+    // then.
+    ("_ts_repush", "seq", "INTEGER"),
+    ("_ts_repush", "gone", "INTEGER NOT NULL DEFAULT 0"),
+    ("_ts_repush", "sent", "INTEGER"),
     // How many changes past the most `_ts_owed` lists the log brought for the record (NULL: none came): an answer
     // must hold as many besides.
     ("_ts_evicted", "more", "INTEGER"),

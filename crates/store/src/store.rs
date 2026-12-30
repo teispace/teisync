@@ -468,6 +468,7 @@ impl Store {
         let mut tags = ChangeTags::default();
         let any = changes.len() > 0;
         let hears = recent::hears(&tx, &self.schema)?;
+        let again = crate::restore::any_queued(&tx, space)?;
         for (seq, contents, months) in changes {
             let cs = contents.change();
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
@@ -484,6 +485,9 @@ impl Store {
             }
             // Members' devices judge writes in a private space, by which change created each record.
             let creates = recent::creates(&tx, space, &cs.ops)?;
+            if advance && again {
+                tags.merge(crate::restore::another_there(&tx, &self.schema, space, seq, cs.change_id)?);
+            }
             let held = asof::met_ahead(&tx, &self.schema, space, &contents)?;
             tags.merge(apply_one(&tx, &self.schema, space, seq, cs, (advance, wall), &held)?);
             recent::created(&tx, space, &creates, &contents)?;
@@ -861,7 +865,8 @@ pub(crate) fn mark_applied(
         // Applied once more (a change going again after a server restore, at its new seq, perhaps with ops the server
         // re-ran): the row takes the new seq, and stays if either time had a counter.
         "INSERT INTO _ts_applied (change_id, space, seq, again, log) VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT (change_id) DO UPDATE SET seq = max(seq, excluded.seq), \
+         ON CONFLICT (change_id) DO UPDATE SET \
+         seq = CASE WHEN log < excluded.log THEN excluded.seq ELSE max(seq, excluded.seq) END, \
          again = min(coalesce(again, 0), excluded.again), log = excluded.log",
         params![change.as_bytes(), space.as_bytes(), seq.0 as i64, i64::from(again), asof::log(conn)?],
     )?;
@@ -900,10 +905,11 @@ pub(crate) fn apply_one(
         for op in &cs.ops {
             recent::seen_again(conn, schema, space, op, seq)?;
         }
-        // Met again at a higher seq (a log read again after a server restore): its row stays until the log is past it.
+        // Met again (a log read again after a server restore): its row stays until the log is past its new seq.
         let log = asof::log(conn)?;
         conn.exec(
-            "UPDATE _ts_applied SET seq = max(seq, ?2), log = ?3 WHERE change_id = ?1",
+            "UPDATE _ts_applied SET seq = CASE WHEN log < ?3 THEN ?2 ELSE max(seq, ?2) END, log = ?3 \
+             WHERE change_id = ?1",
             params![cs.change_id.as_bytes(), seq.0 as i64, log],
         )?;
         asof::note_reached(conn, space, seq)?;
@@ -1300,7 +1306,7 @@ pub(crate) fn rebuild_records(
     recs: impl IntoIterator<Item = (CollectionId, RecordId)>,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
-    let mut queued = asof::Queued::default();
+    let (mut queued, mut places) = (asof::Queued::default(), asof::Places::default());
     for (coll, id) in recs {
         let base = load_base(conn, space, coll, id)?;
         // An evicted record shows again only once the server sends it whole (a fetch, a snapshot, a window, a
@@ -1313,8 +1319,11 @@ pub(crate) fn rebuild_records(
         }
         let mut rec = base.unwrap_or_else(|| Record::new(coll, id));
         let (kind_of, policy) = kinds(schema, coll);
+        let state = rec.clone();
         for cs in queued.of(conn, space, (coll, id))?.iter().chain(pending) {
-            rec.apply_change(cs, &kind_of, policy);
+            if cs.ops.iter().any(|op| op.collection() == coll && op.record() == Some(id)) {
+                rec.apply_change_again(cs, &kind_of, policy, places.counted(conn, space, &state, cs.change_id)?);
+            }
         }
         local::overlay_local_fields(conn, space, &mut rec)?;
         flush_visible(conn, schema, space, &rec)?;

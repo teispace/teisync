@@ -1185,7 +1185,13 @@ fn bucketed(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId)
 }
 
 /// Keeps `seq` as the highest skipped for an evicted record, if it is higher.
-fn raise(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId, seq: Seq) -> Result<(), StoreError> {
+pub(crate) fn raise(
+    conn: &Connection,
+    space: SpaceId,
+    coll: CollectionId,
+    id: RecordId,
+    seq: Seq,
+) -> Result<(), StoreError> {
     conn.exec(
         "UPDATE _ts_evicted SET seq = max(seq, ?4) WHERE space = ?1 AND coll = ?2 AND id = ?3",
         params![space.as_bytes(), coll.0, id.as_bytes(), seq.0 as i64],
