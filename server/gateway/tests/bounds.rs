@@ -14,13 +14,17 @@ use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, acco
 use teisync_bus::MemoryBus;
 use teisync_client::{About, Action, Event, Incoming, Outgoing, SyncEngine};
 use teisync_foundation::{
-    BucketPos, Clock, CollectionId, DeviceId, ErrorKind, FieldTag, RecordId, Seq, SystemClock, TenantId,
+    BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq,
+    SystemClock, TenantId,
 };
 use teisync_gateway::{Bounds, Gateway, router};
 use teisync_merge::Op;
 use teisync_schema::Schema;
 use teisync_server_core::{ROLE_ADMIN, ReadBy, Server};
-use teisync_storage::{Member, MemberState, NewSpace, RecordKey, SpaceMode, SyncStore};
+use teisync_storage::{
+    BatchEntry, CommitBatch, Member, MemberState, NewChange, NewSpace, RecordKey, RecordUpsert, SpaceMode, SpaceWrite,
+    SyncStore,
+};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
 use teisync_wire::ClientCodec;
@@ -298,7 +302,8 @@ async fn refusal(ws: &mut Raw, codec: &mut ClientCodec) -> (ErrorKind, Option<Ab
 }
 
 /// With its account's memory for reads taken, a device's requests are refused with a time to come back, about the pull
-/// or the connection; a live update it can't be sent closes the connection. With memory free, all is as ever.
+/// or the connection. A live update it can't be sent is tried again, and closes the connection when memory stays taken.
+/// With memory free, all is as ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     let mut config = teisync_server_core::Config::default();
@@ -333,9 +338,18 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     send(&mut ws, &mut codec, subscribe(2)).await;
     assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { id: 2, .. }));
 
-    // The window it follows is published again, and there is no memory to read it.
+    // The windows it follows are published again, and there is no memory to read them for a while.
     let taken = take().await;
     f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    drop(taken);
+    for _ in 0..2 {
+        assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { list_version: 2, .. }));
+    }
+    // Now for longer than it is tried again (15 s and the waits).
+    let taken = take().await;
+    f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(14)).await;
     assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None));
     while next(&mut ws, &mut codec).await.is_some() {}
 
@@ -569,14 +583,21 @@ async fn a_record_the_filter_hid_comes_after_a_refused_window() {
 }
 
 /// A large bucket reaches a device that asked once, a few pages at a time: each row once and in order, with other
-/// requests answered in between. Asked for again from an earlier place, only that answer's pages come twice.
+/// requests answered in between. Asked for again meanwhile, also from the start, it goes on from where it was sent to:
+/// only that answer's pages come twice, and nothing the device has is dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_bucket_is_sent_in_turns_and_whole() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Again {
+        No,
+        FromEarlier,
+        FromTheStart,
+    }
     const NOTES: usize = 400;
     let config = teisync_server_core::Config { pull_rows: 1, ..Default::default() };
     let f = fixture_of("team", Bounds::default(), config).await;
     let mut want: Vec<_> = notes(&f, 1..NOTES as u64 + 1, 10).await.iter().map(|k| k.rec).collect();
-    for again in [false, true] {
+    for again in [Again::No, Again::FromEarlier, Again::FromTheStart] {
         let (mut ws, mut codec) = raw(&f).await;
         let subscribe = |positions| Outgoing::Subscribe {
             id: 1,
@@ -589,16 +610,22 @@ async fn a_large_bucket_is_sent_in_turns_and_whole() {
         send(&mut ws, &mut codec, subscribe(vec![])).await;
         send(&mut ws, &mut codec, Outgoing::Ping).await;
         let (mut have, mut early) = (BucketPos::START, None);
-        let (mut got, mut pong) = (Vec::new(), None);
+        let (mut got, mut pong, mut asked, mut resets) = (Vec::new(), None, false, 0);
         loop {
             match next(&mut ws, &mut codec).await.unwrap() {
-                Incoming::Rows { space, bucket, after, upto, records, more, .. } => {
+                Incoming::Rows { space, bucket, after, upto, records, more, reset, .. } => {
+                    if reset {
+                        (have, resets) = (BucketPos::START, resets + 1);
+                        got.clear();
+                    }
                     assert!(after <= have, "no hole");
                     have = have.max(upto);
                     got.extend(records.iter().map(|r| r.id));
                     early.get_or_insert((space, bucket, upto));
-                    if again && got.len() == NOTES / 2 {
-                        send(&mut ws, &mut codec, subscribe(early.into_iter().collect())).await;
+                    if again != Again::No && !asked && got.len() == NOTES / 2 {
+                        let from = early.filter(|_| again == Again::FromEarlier);
+                        send(&mut ws, &mut codec, subscribe(from.into_iter().collect())).await;
+                        asked = true;
                     }
                     if !more {
                         break;
@@ -609,7 +636,7 @@ async fn a_large_bucket_is_sent_in_turns_and_whole() {
             }
         }
         assert!(pong.unwrap() < NOTES, "answered in between");
-        assert_eq!(got.len(), NOTES + if again { 4 } else { 0 });
+        assert_eq!((got.len(), resets), (NOTES + if again == Again::No { 0 } else { 4 }, 0));
         got.sort_unstable();
         got.dedup();
         want.sort_unstable();
@@ -668,4 +695,201 @@ async fn a_busy_bucket_leaves_the_others_their_turn() {
         }
     }
     assert!(busy_then.unwrap() < 150, "{busy_then:?} rows of the large bucket came before the small one was done");
+}
+
+/// A device that asks again before its first answer reached it asks from the start twice. A record deleted in between is
+/// in the first answer. The second names it when its first page ends before the delete; otherwise it says that it starts
+/// over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_deleted_between_two_asks_from_the_start_goes() {
+    for (pull_rows, starts_over) in [(500, 1), (1, 0)] {
+        deleted_between_two_asks(pull_rows, starts_over).await;
+    }
+}
+
+async fn deleted_between_two_asks(pull_rows: u32, starts_over: usize) {
+    let config = teisync_server_core::Config { pull_rows, ..Default::default() };
+    let f = fixture_of("team", Bounds::default(), config).await;
+    let keys = notes(&f, 1..4, 10).await;
+    let store = Store::open_in_memory(f.schema.clone(), Arc::new(SystemClock)).unwrap();
+    let (ws, _) = tokio_tungstenite::connect_async(&f.url).await.unwrap();
+    let codec = ClientCodec::new(f.token.clone(), "test/1");
+    let mut d = Device { store, engine: SyncEngine::new(1), ws, codec, unsent: Vec::new() };
+    let id = d.store.subscribe("all", &BTreeMap::new()).unwrap();
+    d.step(Event::Start);
+    d.step(Event::Connected);
+    // The answer to the first ask is on its way when the device asks again.
+    let mut on_the_way = Vec::new();
+    for ask in 0..2 {
+        if ask == 1 {
+            let delete = Op::Delete { coll: keys[0].coll, rec: keys[0].rec };
+            f.gw.server.write_as_server(f.tenant, f.space, vec![delete]).await.unwrap();
+            d.step(Event::Subscribed(id));
+        }
+        d.flush().await;
+        loop {
+            let m = next(&mut d.ws, &mut d.codec).await.unwrap();
+            if matches!(m, Incoming::Welcome { .. }) {
+                d.step(Event::Received(m));
+                d.flush().await;
+                continue;
+            }
+            let last = matches!(m, Incoming::StreamStatus { id: i, .. } if i == id);
+            on_the_way.push(m);
+            if last {
+                break;
+            }
+        }
+        // The bucket is read once more when it is followed: past, before the record goes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let resets = on_the_way.iter().filter(|m| matches!(m, Incoming::Rows { reset: true, .. })).count();
+    assert_eq!(resets, starts_over);
+    for m in on_the_way {
+        d.step(Event::Received(m));
+    }
+    let left = d.store.list(f.space, "note", false).unwrap();
+    assert_eq!(left.iter().map(|r| r.id).collect::<Vec<_>>(), [keys[1].rec, keys[2].rec]);
+}
+
+/// When a live read of a bucket fails, it is read again a little later, without another write or a new connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bucket_that_failed_to_read_is_read_again() {
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    notes(&f, 1..4, 10).await;
+    let (mut ws, mut codec) = raw(&f).await;
+    let subscribe = Outgoing::Subscribe {
+        id: 1,
+        stream: "all".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    send(&mut ws, &mut codec, subscribe).await;
+    while !matches!(next(&mut ws, &mut codec).await.unwrap(), Incoming::StreamStatus { .. }) {}
+    // The bucket is read once more when it is followed: past, before the note is written.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A new note the server can't read for now.
+    let key = RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(9) };
+    let create = Op::Create { coll: key.coll, rec: key.rec, fields: vec![] };
+    let pushed = f.gw.server.write_as_server(f.tenant, f.space, vec![create]).await.unwrap();
+    let store = f.gw.server.store();
+    let body = store.records(f.tenant, f.space, &[key]).await.unwrap().remove(0).unwrap().body;
+    let device = DeviceId::new_random();
+    let put = async |n: u64, body: Vec<u8>| {
+        let change = NewChange {
+            change_id: ChangeId::new_random(),
+            device_id: device,
+            device_seq: DeviceSeq(n),
+            hlc: Hlc::new(1, 0),
+            body: vec![0],
+            series: None,
+            kv: None,
+            months: Vec::new(),
+        };
+        let batch = CommitBatch {
+            entries: vec![BatchEntry::Accept(change)],
+            records: vec![RecordUpsert { key, deleted: false, body, redirect_to: None }],
+            ..CommitBatch::default()
+        };
+        store.begin_write(f.tenant, f.space).await.unwrap().commit(batch).await.unwrap();
+    };
+    put(1, vec![0xff]).await;
+    f.gw.publish(f.tenant, pushed).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    put(2, body).await;
+    loop {
+        if let Incoming::Rows { records, .. } = next(&mut ws, &mut codec).await.unwrap() {
+            assert_eq!(records.iter().map(|r| r.id).collect::<Vec<_>>(), [key.rec]);
+            break;
+        }
+    }
+}
+
+/// With no memory free for a while, an ask and a live read of a bucket are answered once there is, on the same
+/// connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bucket_waits_for_memory_and_comes() {
+    let mut config = teisync_server_core::Config::default();
+    config.limits.reads.wait = Duration::from_millis(200);
+    let f = fixture_of("team", Bounds::default(), config).await;
+    notes(&f, 1..4, 10).await;
+    let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
+    let take = async || f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    let (mut ws, mut codec) = raw(&f).await;
+    assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
+    // Its catch-up is over: pings are answered.
+    send(&mut ws, &mut codec, Outgoing::Ping).await;
+    while !matches!(next(&mut ws, &mut codec).await.unwrap(), Incoming::Pong { .. }) {}
+    let rows = async |ws: &mut Raw, codec: &mut ClientCodec| loop {
+        match next(ws, codec).await.unwrap() {
+            Incoming::Rows { records, .. } if !records.is_empty() => break records.len(),
+            m => assert!(!matches!(m, Incoming::Error { .. } | Incoming::StreamError { .. }), "{m:?}"),
+        }
+    };
+    let taken = take().await;
+    let ask = Outgoing::Subscribe {
+        id: 1,
+        stream: "all".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    send(&mut ws, &mut codec, ask).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    drop(taken);
+    assert_eq!(rows(&mut ws, &mut codec).await, 3);
+    // The bucket is read once more when it is followed: past, before the next note is written.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let taken = take().await;
+    let op = Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(9), fields: vec![] };
+    let pushed = f.gw.server.write_as_server(f.tenant, f.space, vec![op]).await.unwrap();
+    f.gw.publish(f.tenant, pushed).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    drop(taken);
+    assert_eq!(rows(&mut ws, &mut codec).await, 1);
+    assert_eq!(held(&f).await, 0);
+}
+
+/// A first ask the server can't answer for now is answered a little later, on the same connection, and so is one that
+/// comes again: from where the device said it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ask_that_failed_is_answered_later() {
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    notes(&f, 1..4, 10).await;
+    let (mut ws, mut codec) = raw(&f).await;
+    let ask = || Outgoing::Subscribe {
+        id: 1,
+        stream: "all".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..2 {
+        db.execute_batch("ALTER TABLE bucket_rows RENAME TO away").unwrap();
+        send(&mut ws, &mut codec, ask()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        db.execute_batch("ALTER TABLE away RENAME TO bucket_rows").unwrap();
+        let mut got = 0;
+        loop {
+            match next(&mut ws, &mut codec).await.unwrap() {
+                Incoming::Rows { after, records, .. } => {
+                    assert!(after.is_start());
+                    got += records.len();
+                }
+                Incoming::StreamStatus { .. } => break,
+                m => assert!(!matches!(m, Incoming::StreamError { .. }), "{m:?}"),
+            }
+        }
+        assert_eq!(got, 3);
+        // The bucket is read once more when it is followed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }

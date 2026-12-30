@@ -91,7 +91,7 @@ use teisync_foundation::{
     AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus, TenantId, Value,
 };
 use teisync_server_core::{
-    CatchUp, ConnBuckets, CoreError, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBy, ReadRoom, ReadsFull,
+    CatchUp, ConnBuckets, CoreError, GoOn, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBy, ReadRoom, ReadsFull,
     RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, WindowHeld, retry_after_ms,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
@@ -203,18 +203,67 @@ fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
     Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
 }
 
-/// A connection's sync-rule subscriptions, by id, and the buckets with more to send than one read brought, each once:
-/// they are read again in turn, between the connection's other work.
+/// A connection's sync-rule subscriptions, by id, the buckets with more to send than one read brought, each once (they
+/// are read again in turn, between the connection's other work), and the reads that failed.
 #[derive(Default)]
-struct LiveRules(HashMap<u64, LiveRule>, VecDeque<RulePoke>);
+struct LiveRules(HashMap<u64, LiveRule>, VecDeque<RulePoke>, FailedReads);
+
+/// Reads of a subscription (one bucket, or `None` for all of it) that failed, with when each is tried again and how
+/// often it failed in a row.
+#[derive(Default)]
+struct FailedReads(HashMap<FailedRead, (Instant, u32)>);
+
+type FailedRead = (u64, Option<(SpaceId, BucketId)>);
+
+/// How often in a row a read may fail before the connection is closed, for the device to come back later.
+const MAX_FAILED_READS: u32 = 5;
+
+impl FailedReads {
+    /// Tries `read` again after a pause, twice as long each time it fails (1 s at first); `false` when it failed too
+    /// often.
+    fn failed(&mut self, read: FailedRead, now: Instant) -> bool {
+        let (at, times) = self.0.entry(read).or_insert((now, 0));
+        *at = now + Duration::from_secs(1 << (*times).min(MAX_FAILED_READS));
+        *times += 1;
+        *times < MAX_FAILED_READS
+    }
+
+    /// The read to try again first, and when.
+    fn next(&self) -> Option<(Instant, FailedRead)> {
+        self.0.iter().map(|(read, (at, _))| (*at, *read)).min_by_key(|(at, _)| *at)
+    }
+}
 
 impl LiveRules {
+    /// Keeps an ask that failed, to try it again after a pause; `false` when it failed too often.
+    fn ask_again(
+        &mut self,
+        id: u64,
+        (stream, params): (String, BTreeMap<String, Value>),
+        positions: Vec<(SpaceId, BucketId, BucketPos)>,
+    ) -> bool {
+        self.0.entry(id).or_insert_with(|| LiveRule::new(stream, params)).ask = Some(positions);
+        self.2.failed((id, None), Instant::now())
+    }
+
     /// Subscription `id`'s device was sent these buckets up to there.
     fn at(&mut self, id: u64, sent: &[SentTo]) {
         if let Some(live) = self.0.get_mut(&id) {
             live.at(sent);
         }
     }
+}
+
+/// Where to go on with an ask from `positions` that failed after these pages: past them, but for a bucket the connection
+/// goes on in from where it was before.
+fn went_on(mut positions: Vec<(SpaceId, BucketId, BucketPos)>, sent: &[SentTo]) -> Vec<(SpaceId, BucketId, BucketPos)> {
+    for SentTo { at, .. } in sent.iter().filter(|s| s.go != GoOn::Sent) {
+        match positions.iter_mut().find(|(s, b, _)| (*s, *b) == (at.0, at.1)) {
+            Some(p) => *p = *at,
+            None => positions.push(*at),
+        }
+    }
+    positions
 }
 
 /// One sync-rule subscription: its stream and parameters, how far the device has been sent each bucket, and the
@@ -224,15 +273,21 @@ struct LiveRule {
     params: BTreeMap<String, Value>,
     positions: Vec<(SpaceId, BucketId, BucketPos)>,
     follows: HashMap<(SpaceId, BucketId), JoinHandle<()>>,
+    /// The positions the device last asked from, while that ask failed and is to be tried again.
+    ask: Option<Vec<(SpaceId, BucketId, BucketPos)>>,
 }
 
 impl LiveRule {
-    /// The device was sent these buckets up to there. One asked for from behind what this connection sent already (that
-    /// was still on its way) stays where it is, so later reads go on from there; one that began again moves back.
+    /// One the device was sent nothing of yet.
+    fn new(stream: String, params: BTreeMap<String, Value>) -> Self {
+        Self { stream, params, positions: Vec::new(), follows: HashMap::new(), ask: None }
+    }
+
+    /// The device was sent these buckets up to there by one answer.
     fn at(&mut self, sent: &[SentTo]) {
-        for &SentTo { at: (space, bucket, pos), reset } in sent {
+        for &SentTo { at: (space, bucket, pos), go } in sent {
             match self.positions.iter_mut().find(|(s, b, _)| *s == space && *b == bucket) {
-                Some(p) => p.2 = if reset { pos } else { p.2.max(pos) },
+                Some(p) => p.2 = go.from(p.2, pos),
                 None => self.positions.push((space, bucket, pos)),
             }
         }
@@ -269,6 +324,7 @@ impl Subs<'_> {
         }
         self.rules.0.remove(&id);
         self.rules.1.retain(|p| p.0 != id);
+        self.rules.2.0.retain(|read, _| read.0 != id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
         asks.waiting.retain(|w| w.id != id);
@@ -427,6 +483,16 @@ impl Conn {
         }
         log_failure(op, e);
         self.error_about(e.kind(), e.to_string(), about).await;
+    }
+
+    /// Ends a connection whose reads keep failing, for the device to come back later; `false`.
+    async fn reads_failed(&mut self, e: &CoreError) -> bool {
+        if let CoreError::ReadsFull(full) = e {
+            self.reason = "reads";
+            self.reads_full(full, None).await;
+            return false;
+        }
+        self.close("error", ErrorKind::Retry, "the server is busy").await
     }
 
     /// Refuses a request for want of room to read; the device asks again after the wait.
@@ -940,6 +1006,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return self.go_elsewhere(&mut conn).await;
         }
         loop {
+            let again = rules.2.next();
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
@@ -961,8 +1028,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
                 Some((id, space, bucket)) = rule_rx.recv() => {
                     // A bucket the device reads changed: send its new rows from where the device got to. One waiting
-                    // its turn is read to the end anyway.
-                    if rules.1.contains(&(id, space, bucket)) {
+                    // its turn, or to be tried again, is read to the end anyway.
+                    if rules.1.contains(&(id, space, bucket)) || rules.2.0.contains_key(&(id, Some((space, bucket)))) {
                         continue;
                     }
                     if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
@@ -972,6 +1039,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 () = std::future::ready(()), if !rules.1.is_empty() => {
                     let Some((id, space, bucket)) = rules.1.pop_front() else { continue };
                     if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(again.map_or(expires, |(at, _)| at)), if again.is_some() => {
+                    let Some((_, (id, only))) = again else { continue };
+                    let ok = if rules.0.contains_key(&id) {
+                        self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, only).await
+                    } else {
+                        self.reread_window(&mut conn, &session, id, &mut windows, &mut rules.2).await
+                    };
+                    if !ok {
                         return;
                     }
                 }
@@ -987,8 +1065,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 Some(id) = win_rx.recv() => {
-                    // The window was published again: send the new list.
-                    if !self.reread_window(&mut conn, &session, id, &mut windows).await {
+                    // The window was published again: send the new list. One waiting to be tried again is read then.
+                    if rules.2.0.contains_key(&(id, None)) {
+                        continue;
+                    }
+                    if !self.reread_window(&mut conn, &session, id, &mut windows, &mut rules.2).await {
                         return;
                     }
                 }
@@ -1021,7 +1102,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                 if membership {
                                     let ids: Vec<u64> = windows.0.keys().copied().collect();
                                     for id in ids {
-                                        ok = ok && self.reread_window(&mut conn, &session, id, &mut windows).await;
+                                        ok = ok && self.reread_window(&mut conn, &session, id, &mut windows, &mut rules.2).await;
                                     }
                                 }
                                 ok
@@ -1438,7 +1519,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let Outgoing::Subscribe { id, stream, params, have, have_filter, positions } = msg else { return true };
         {
-            let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), false);
+            let before = subs.rules.0.get(&id).map(|live| live.positions.clone()).unwrap_or_default();
+            let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), false, before);
             let ruled = self.server.read_rules(session, id, &stream, &params, &positions, None, &mut pages).await;
             let (gone, sent) = (pages.gone, pages.sent);
             if gone {
@@ -1446,8 +1528,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             }
             if matches!(ruled, Ok(Some(_))) {
                 let (stream, params) = (stream.clone(), params.clone());
-                let live = LiveRule { stream, params, positions: Vec::new(), follows: HashMap::new() };
-                subs.rules.0.entry(id).or_insert(live);
+                subs.rules.0.entry(id).or_insert_with(|| LiveRule::new(stream, params));
             }
             subs.rules.at(id, &sent);
             match ruled {
@@ -1456,15 +1537,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     return self.took_rules(conn, session, subs.rules, subs.rule_tx, id, answer, true).await;
                 }
                 Ok(None) => {}
-                Err(CoreError::ReadsFull(full)) => {
-                    metrics().request(op, false, start.elapsed());
-                    // About the connection: the device comes back and subscribes from where these pages brought it.
-                    conn.reads_full(&full, None).await;
-                    return true;
-                }
                 Err(e) => {
                     metrics().request(op, false, start.elapsed());
                     log_failure(op, &e);
+                    // The device asks once: what may work later is tried again here.
+                    if e.kind().is_retryable() {
+                        let again = subs.rules.ask_again(id, (stream, params), went_on(positions, &sent));
+                        subs.rules.at(id, &sent);
+                        return again || conn.reads_failed(&e).await;
+                    }
                     return conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await;
                 }
             }
@@ -1679,33 +1760,46 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Sends subscription `id`'s window again, as published now. Only a published one: a poke never makes every
-    /// subscriber's connection call the app's backend. `false` ends the connection.
-    async fn reread_window(&self, conn: &mut Conn, session: &Session, id: u64, windows: &mut LiveWindows) -> bool {
-        let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { return true };
-        let room = match self.server.reads().reserve(reads_as(session), WINDOW_ROOM).await {
-            Ok(room) => room,
-            Err(full) => {
-                // Nothing says so again until the next publish: the device comes back and subscribes then.
-                conn.reason = "reads";
-                conn.reads_full(&full, None).await;
-                return false;
-            }
-        };
-        let known = teisync_server_core::Have::exact(have.iter().copied());
-        let Ok(Some((reply, held))) = self.server.published_window(session, id, stream, params, &known).await else {
+    /// subscriber's connection call the app's backend. A read that fails, also for want of memory, is tried again later;
+    /// one that keeps failing closes the connection. `false` ends the connection.
+    async fn reread_window(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        id: u64,
+        windows: &mut LiveWindows,
+        failed: &mut FailedReads,
+    ) -> bool {
+        let Some((stream, params, _, have)) = windows.0.get_mut(&id) else {
+            failed.0.remove(&(id, None));
             return true;
         };
-        // Refused, the device keeps what it has.
-        if matches!(reply, Incoming::Window { .. }) {
-            *have = held.listed.into_iter().collect();
+        let known = teisync_server_core::Have::exact(have.iter().copied());
+        let read = async {
+            let room = self.server.reads().reserve(reads_as(session), WINDOW_ROOM).await?;
+            Ok::<_, CoreError>((self.server.published_window(session, id, stream, params, &known).await?, room))
+        };
+        match read.await {
+            Ok((window, room)) => {
+                failed.0.remove(&(id, None));
+                let Some((reply, held)) = window else { return true };
+                // Refused, the device keeps what it has.
+                if matches!(reply, Incoming::Window { .. }) {
+                    *have = held.listed.into_iter().collect();
+                }
+                conn.send_held(vec![reply], Some(room)).await
+            }
+            Err(e) => {
+                log_failure("subscribe", &e);
+                failed.failed((id, None), Instant::now()) || conn.reads_failed(&e).await
+            }
         }
-        conn.send_held(vec![reply], Some(room)).await
     }
 
     /// Reads a sync-rule subscription again with the positions this connection sent the device: a few pages of one
     /// bucket (`only`, after a poke), which takes its turn again when more follow, or all of them with a new stream
-    /// status (after joining or leaving a space).
-    /// `false` ends the connection.
+    /// status (after joining or leaving a space). A read that fails, also for want of memory, is tried again later; one
+    /// that keeps failing closes the connection. `false` ends the connection.
     async fn reread_rules(
         &self,
         conn: &mut Conn,
@@ -1715,17 +1809,26 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         id: u64,
         only: Option<(SpaceId, BucketId)>,
     ) -> bool {
-        let Some(live) = rules.0.get(&id) else { return true };
-        let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
+        let Some(live) = rules.0.get(&id) else {
+            rules.2.0.remove(&(id, only));
+            return true;
+        };
+        // All of it is read from where the device last asked, if that ask waits for its answer.
+        let from = live.ask.as_ref().filter(|_| only.is_none()).unwrap_or(&live.positions);
+        let (stream, params, positions) = (live.stream.clone(), live.params.clone(), from.clone());
         // After a poke, a page that says nothing new is noise to the device.
-        let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), only.is_some());
-        let answer = self.server.read_rules(session, id, &stream, &params, &positions, only, &mut pages).await;
+        let before = if only.is_some() { Vec::new() } else { live.positions.clone() };
+        let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), only.is_some(), before);
+        let read = self.server.read_rules(session, id, &stream, &params, &positions, only, &mut pages).await;
         let (gone, more, sent) = (pages.gone, pages.more, pages.sent);
         if gone {
             return false;
         }
         rules.at(id, &sent);
-        match answer {
+        if read.is_ok() {
+            rules.2.0.remove(&(id, only));
+        }
+        match read {
             Ok(Some(answer)) => {
                 let ok = self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await;
                 if let Some((space, bucket)) = only.filter(|_| more) {
@@ -1733,14 +1836,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
                 ok
             }
-            // Nothing says so again until the bucket's next change: the device comes back and reads it then.
-            Err(CoreError::ReadsFull(full)) => {
-                conn.reason = "reads";
-                conn.reads_full(&full, None).await;
-                false
+            // The stream is gone (a new schema): the device asks again when it reconnects.
+            Ok(None) => true,
+            Err(e) => {
+                log_failure("subscribe", &e);
+                rules.2.failed((id, only), Instant::now()) || conn.reads_failed(&e).await
             }
-            // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
-            Ok(None) | Err(_) => true,
         }
     }
 
@@ -1767,6 +1868,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let Some(live) = rules.0.get_mut(&id) else { return conn.send(answer.msgs).await };
         if whole {
+            live.ask = None;
+            rules.2.0.remove(&(id, None));
             let now: HashSet<(SpaceId, BucketId)> = answer.positions.iter().map(|(s, b, _)| (*s, *b)).collect();
             live.follows.retain(|k, h| {
                 let keep = now.contains(k);
@@ -2035,14 +2138,38 @@ mod tests {
     #[test]
     fn a_buckets_position_goes_back_only_when_it_begins_again() {
         let (space, bucket) = (SpaceId::new_v7(1), BucketId([1; 16]));
-        let mut live =
-            LiveRule { stream: String::new(), params: BTreeMap::new(), positions: Vec::new(), follows: HashMap::new() };
-        let mut at = |seq, reset| {
-            live.at(&[SentTo { at: (space, bucket, BucketPos::at(Seq(seq))), reset }]);
+        let mut live = LiveRule::new(String::new(), BTreeMap::new());
+        let mut at = |seq, go| {
+            live.at(&[SentTo { at: (space, bucket, BucketPos::at(Seq(seq))), go }]);
             live.positions.iter().map(|p| p.2.seq.0).collect::<Vec<_>>()
         };
-        assert_eq!([at(7, false), at(3, false), at(9, false)], [[7], [7], [9]]);
-        assert_eq!([at(2, true), at(4, false)], [[2], [4]]);
+        assert_eq!([at(7, GoOn::Answer), at(3, GoOn::Further), at(9, GoOn::Further)], [[7], [7], [9]]);
+        assert_eq!([at(2, GoOn::Answer), at(4, GoOn::Further), at(6, GoOn::Sent)], [[2], [4], [4]]);
+    }
+
+    /// An ask that failed part of the way goes on after the pages it sent, but for a bucket the connection goes on in
+    /// from an earlier answer's place: its first page has to be fitted to that one again.
+    #[test]
+    fn a_failed_ask_goes_on_after_its_pages() {
+        let space = SpaceId::new_v7(1);
+        let at = |bucket, seq| (space, BucketId([bucket; 16]), BucketPos::at(Seq(seq)));
+        let sent = |bucket, seq, go| SentTo { at: at(bucket, seq), go };
+        let pages = [sent(1, 5, GoOn::Further), sent(2, 6, GoOn::Sent), sent(3, 7, GoOn::Answer)];
+        assert_eq!(went_on(vec![at(1, 2), at(4, 1)], &pages), [at(1, 5), at(4, 1), at(3, 7)]);
+    }
+
+    /// A read that failed is tried again after 1, 2, 4 and 8 s; the fifth failure in a row is the last.
+    #[test]
+    fn a_failed_read_is_tried_again_ever_later_and_not_for_ever() {
+        let mut failed = FailedReads::default();
+        let mut now = Instant::now();
+        for pause in [1, 2, 4, 8] {
+            assert!(failed.failed((1, None), now));
+            let (at, read) = failed.next().unwrap();
+            assert_eq!((at.duration_since(now).as_secs(), read), (pause, (1, None)));
+            now = at;
+        }
+        assert!(!failed.failed((1, None), now));
     }
 
     #[test]

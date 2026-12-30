@@ -255,7 +255,7 @@ pub(crate) struct Keys {
     /// Passes the background task made (for tests: an idle client makes none).
     passes: AtomicU64,
     /// The time (Unix milliseconds) the last pass looked at the MLS groups with: a turn of this device that came while
-    /// the pass ran still counts as ahead ([`Keys::box_wait`]).
+    /// the pass ran still counts as ahead ([`Keys::turn_wait`]). The time the pass began, when it failed before that.
     #[cfg(feature = "mls")]
     mls_looked: AtomicU64,
     /// Counts key events this device received (see [`Keys::caught_up`]).
@@ -823,12 +823,15 @@ impl Keys {
                 let Some(k) = keys.upgrade() else { return };
                 if k.on.load(Ordering::Relaxed) {
                     k.passes.fetch_add(1, Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    #[cfg(feature = "mls")]
+                    k.mls_looked.store(k.clock.now_ms(), Ordering::Relaxed);
                     if k.announce().await.is_ok() {
                         failures = 0;
                         Some(k.box_wait())
                     } else {
                         failures = failures.saturating_add(1);
-                        Some(retry_after(failures))
+                        Some(k.failed_wait(failures, started))
                     }
                 } else {
                     // Stopped: nothing to do until it starts again (which wakes the task).
@@ -863,16 +866,33 @@ impl Keys {
     /// How long to sleep after a pass that went well: until a box key this device waits for is due, or its turn to take
     /// a revoked device out of an MLS group, else [`IDLE`].
     fn box_wait(&self) -> Duration {
-        #[cfg(feature = "mls")]
-        let turn = self.ring.mls_turn_in(self.mls_looked.load(Ordering::Relaxed)).map(Duration::from_millis);
-        #[cfg(not(feature = "mls"))]
-        let turn: Option<Duration> = None;
-        let idle = turn.map_or(IDLE, |t| t.clamp(Duration::from_millis(100), IDLE));
+        let idle = self.turn_wait();
         if !self.ring.wants_box() {
             return idle;
         }
         let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
         at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), idle)
+    }
+
+    /// How long until this device's turn to take a revoked device out of an MLS group, as the last pass saw it, else
+    /// [`IDLE`].
+    #[cfg_attr(not(feature = "mls"), allow(clippy::unused_self))]
+    fn turn_wait(&self) -> Duration {
+        #[cfg(feature = "mls")]
+        let turn = self.ring.mls_turn_in(self.mls_looked.load(Ordering::Relaxed)).map(Duration::from_millis);
+        #[cfg(not(feature = "mls"))]
+        let turn: Option<Duration> = None;
+        turn.map_or(IDLE, |t| t.clamp(Duration::from_millis(100), IDLE))
+    }
+
+    /// How long to sleep after a pass that failed, the last of `failures` in a row, begun at `started`: its back-off,
+    /// or less when a timer is due before ([`Keys::box_wait`]), so one space's trouble doesn't hold up the others. Not
+    /// for a timer this pass was to serve and failed before: it is due still, and the task would spin.
+    fn failed_wait(&self, failures: u32, started: std::time::Instant) -> Duration {
+        let unserved =
+            self.ring.wants_box() && self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0 <= started;
+        let timers = if unserved { self.turn_wait() } else { self.box_wait() };
+        retry_after(failures).min(timers)
     }
 
     async fn announce(&self) -> Result<(), Error> {
@@ -1155,28 +1175,7 @@ impl Keys {
         }
         keep(self.mls_upload(None).await);
         for (space, epoch) in self.ring.mls_trees_wanted() {
-            keep(
-                async {
-                    let tree = self.mls_tree(space, epoch).await?;
-                    let events = {
-                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                        self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
-                    };
-                    // A join from a welcome brings epoch keys: changes that waited for them open now.
-                    if tree.is_some() {
-                        let _ = self.cmds.send(Cmd::KeysChanged);
-                    }
-                    // An external commit the server refuses is dropped here, not tried again from the same group info.
-                    if let Some(events) = events
-                        && !posted(self.post(space, events).await)?
-                    {
-                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                        self.ring.mls_external_failed(&mut store, space)?;
-                    }
-                    Ok(())
-                }
-                .await,
-            );
+            keep(self.mls_join(space, epoch).await);
         }
         let now = self.clock.now_ms();
         self.mls_looked.store(now, Ordering::Relaxed);
@@ -1211,6 +1210,50 @@ impl Keys {
             );
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Fetches the ratchet tree this device waits for in `space`: it joins by its welcome, or posts an external commit
+    /// built from the group info of `epoch`. An error while the tree isn't on the server yet.
+    #[cfg(feature = "mls")]
+    async fn mls_join(&self, space: SpaceId, epoch: u32) -> Result<(), Error> {
+        let tree = self.mls_tree(space, epoch).await?;
+        let events = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
+        };
+        // A join from a welcome brings epoch keys: changes that waited for them open now.
+        if tree.is_some() {
+            let _ = self.cmds.send(Cmd::KeysChanged);
+        }
+        if let Some(events) = events {
+            match self.post(space, events).await {
+                // The log moved on first (a phase-1 rotation, say, which leaves the group as it was): what
+                // came wakes the next pass, which builds it again if the group info is still the newest.
+                Err(Error::Server { status: 409, .. }) => {}
+                // Refused for good: dropped here, not tried again from the same group info.
+                r => {
+                    if !posted(r)? {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_external_failed(&mut store, space, epoch)?;
+                        // The next pass posts a key package if that is the way in now.
+                        self.changed.notify_one();
+                    }
+                }
+            }
+        } else if tree.is_none() {
+            if self.ring.mls_trees_wanted().contains(&(space, epoch)) {
+                // Its committer hasn't uploaded it yet: the task asks again soon, as after a failure.
+                return Err(Error::Server {
+                    status: 404,
+                    message: "the MLS tree isn't on the server yet".into(),
+                    kind: None,
+                    retry_after_ms: None,
+                });
+            }
+            // Given up: the next pass looks for another way in.
+            self.changed.notify_one();
+        }
+        Ok(())
     }
 
     /// Uploads the ratchet trees this device owes the server for the epochs it committed (of `space`, or all). A tree
@@ -1256,9 +1299,46 @@ impl Keys {
     /// them back too; the copy is skipped).
     pub(crate) async fn post(&self, space: SpaceId, events: Vec<Vec<u8>>) -> Result<(), Error> {
         self.ensure_registered().await?;
+        // Whether the server took this device's last MLS commit isn't known: it has to answer before another goes, so
+        // tries don't pile up (and push that one out) while it doesn't. If it took the last one, it refuses this one.
+        #[cfg(feature = "mls")]
+        {
+            let last = {
+                let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                self.ring.mls_unsettled(&mut store, space, &events)?
+            };
+            if let Some(epoch) = last {
+                self.mls_tree(space, epoch).await?;
+            }
+        }
         let body = json!({ "events": events.iter().map(|e| hex(e)).collect::<Vec<_>>() });
         let url = format!("{}/v1/spaces/{space}/keys", self.url);
-        let out = json(self.http.post(url).bearer_auth(self.token()).json(&body).send().await).await?;
+        // Stored before they go: the server may take them though the answer is lost, or this process ends first.
+        #[cfg(feature = "mls")]
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.ring.mls_keep(&mut store, space, &events)? {
+                // Built too long ago to post: the caller builds them again, as after a conflict.
+                return Err(Error::Server {
+                    status: 409,
+                    message: "newer commits of this device took these key events' place".into(),
+                    kind: Some(ErrorKind::Conflict),
+                    retry_after_ms: None,
+                });
+            }
+        }
+        let sent = self.http.post(url).bearer_auth(self.token()).json(&body).send().await;
+        #[cfg(feature = "mls")]
+        let unsent = sent.as_ref().is_err_and(|e| e.is_connect() || e.is_builder());
+        let answer = json(sent).await;
+        // Refused, or never sent: the server has no commit of them. (After a timeout or a 5xx it may.)
+        #[cfg(feature = "mls")]
+        if unsent || matches!(&answer, Err(Error::Server { status: 400..=407 | 409..=499, .. })) {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            let conflict = matches!(&answer, Err(Error::Server { status: 409, .. }));
+            self.ring.mls_refused(&mut store, space, &events, conflict)?;
+        }
+        let out = answer?;
         let seqs: Vec<u64> = out
             .get("seqs")
             .and_then(|s| s.as_array())
@@ -1621,9 +1701,13 @@ mod tests {
 
     /// Keys on a fresh device whose server doesn't answer, and their wake-up.
     fn offline_keys() -> (Arc<Keys>, Arc<Notify>) {
+        offline_keys_of(Arc::new(AccountKeys::generate().unwrap()))
+    }
+
+    fn offline_keys_of(account: Arc<AccountKeys>) -> (Arc<Keys>, Arc<Notify>) {
         let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
         let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
-        let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+        let ring = Arc::new(StoreKeyring::open(&mut store, account).unwrap());
         let (cmds, _rx) = mpsc::unbounded_channel();
         let changed = Arc::new(Notify::new());
         let keys = Keys::new(KeysParts {
@@ -1643,6 +1727,358 @@ mod tests {
 
     fn conflict() -> Error {
         Error::Server { status: 409, message: "the membership log moved on".into(), kind: None, retry_after_ms: None }
+    }
+
+    /// Reads one HTTP request and returns its body.
+    #[cfg(feature = "mls")]
+    async fn request_body(s: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let (mut got, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+            let length = head.to_lowercase().lines().find_map(|l| Some(l.strip_prefix("content-length: ")?.to_owned()));
+            if n == 0 || body.len() >= length.map_or(0, |l| l.parse().unwrap()) {
+                return body.to_owned();
+            }
+        }
+    }
+
+    /// An MLS commit's answer was lost: while the server doesn't answer nothing else is posted; once it does, the next
+    /// try goes out (refused, as the server took the first), and the device takes the commit the log has.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_commit_whose_answer_was_lost_is_taken_from_the_log() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (keys, _) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        keys.url = format!("http://{}", listener.local_addr().unwrap());
+        *keys.registered.lock().await = true;
+        keys.ring.set_group_keys_policy(
+            teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0),
+        );
+        let space = SpaceId::new_v7(1);
+        let take = |keys: &Keys, events: &[Vec<u8>]| {
+            let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+            for (i, e) in events.iter().enumerate() {
+                let mut store = keys.store.lock().unwrap();
+                keys.ring.receive(&mut store, space, Seq(at + i as u64 + 1), e).unwrap();
+            }
+        };
+        take(&keys, &keys.ring.create_events(space, 1).unwrap());
+        let server = tokio::spawn(async move {
+            let mut posts = 0;
+            // The post is taken and its connection breaks before the answer; so does the next request. Then the server
+            // has no tree of that epoch, and refuses the next post.
+            for answer in [None, None, Some("404 Not Found"), Some("409 Conflict")] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                posts += u32::from(!request_body(&mut s).await.is_empty());
+                if let Some(status) = answer {
+                    let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}");
+                    s.write_all(head.as_bytes()).await.unwrap();
+                }
+            }
+            posts
+        });
+        let first = keys.ring.switch_events(space).unwrap().unwrap();
+        assert!(matches!(keys.post(space, first.clone()).await, Err(Error::Network(_))));
+        let other = keys.ring.switch_events(space).unwrap().unwrap();
+        assert!(matches!(keys.post(space, other).await, Err(Error::Network(_))));
+        let other = keys.ring.switch_events(space).unwrap().unwrap();
+        assert!(matches!(keys.post(space, other).await, Err(Error::Server { status: 409, .. })));
+        assert_eq!(server.await.unwrap(), 2, "nothing was posted while the server didn't answer");
+        take(&keys, &first);
+        let n = keys.ring.log(space).unwrap().epoch();
+        assert!(keys.ring.current(space).is_some_and(|k| k.epoch == n), "it holds the key of the commit taken");
+        assert_eq!(keys.ring.mls_uploads(), vec![(space, n)]);
+    }
+
+    /// Which answers to a posted MLS commit mean that the server doesn't have it: after a 408 or a 5xx it may, so the
+    /// device keeps the commit and takes it when the log brings it; after a refusal it forgets it, and after a conflict it
+    /// keeps it without waiting for it.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_posted_commit_is_forgotten_only_when_the_server_refused_it() {
+        use tokio::io::AsyncWriteExt;
+        // The answer; whether its outcome stays open; whether the device takes the commit if the log has it.
+        for (status, open, taken) in [
+            ("503 Service Unavailable", true, true),
+            ("500 Internal Server Error", true, true),
+            ("408 Request Timeout", true, true),
+            ("409 Conflict", false, true),
+            ("403 Forbidden", false, false),
+            ("413 Payload Too Large", false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (keys, _) = offline_keys();
+            let mut keys = Arc::into_inner(keys).unwrap();
+            keys.url = format!("http://{}", listener.local_addr().unwrap());
+            *keys.registered.lock().await = true;
+            keys.ring.set_group_keys_policy(
+                teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0),
+            );
+            let space = SpaceId::new_v7(1);
+            let take = |events: &[Vec<u8>]| {
+                let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+                for (i, e) in events.iter().enumerate() {
+                    let mut store = keys.store.lock().unwrap();
+                    keys.ring.receive(&mut store, space, Seq(at + i as u64 + 1), e).unwrap();
+                }
+            };
+            take(&keys.ring.create_events(space, 1).unwrap());
+            let server = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                request_body(&mut s).await;
+                let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}");
+                s.write_all(head.as_bytes()).await.unwrap();
+            });
+            let switch = keys.ring.switch_events(space).unwrap().unwrap();
+            let answer = keys.post(space, switch.clone()).await;
+            assert!(matches!(answer, Err(Error::Server { status: s, .. }) if status.starts_with(&s.to_string())));
+            server.await.unwrap();
+            let next = keys.ring.switch_events(space).unwrap().unwrap();
+            let unsettled = keys.ring.mls_unsettled(&mut keys.store.lock().unwrap(), space, &next).unwrap();
+            assert_eq!(unsettled.is_some(), open, "{status}");
+            take(&switch);
+            let n = keys.ring.log(space).unwrap().epoch();
+            assert_eq!(keys.ring.current(space).is_some_and(|k| k.epoch == n), taken, "{status}");
+        }
+    }
+
+    /// A server with one tree of an MLS space, which answers every post with the next of `answers` (then 503); the
+    /// posts' and the tree requests' counts.
+    #[cfg(feature = "mls")]
+    fn tree_server(
+        listener: tokio::net::TcpListener,
+        tree: Arc<Mutex<Option<Vec<u8>>>>,
+        answers: Vec<&'static str>,
+    ) -> Arc<(AtomicU64, AtomicU64)> {
+        use tokio::io::AsyncWriteExt;
+        let counts = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+        let seen = counts.clone();
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (status, body) = if request_body(&mut s).await.is_empty() {
+                    seen.1.fetch_add(1, Ordering::Relaxed);
+                    let tree = tree.lock().unwrap().clone();
+                    tree.map_or(("404 Not Found", b"{}".to_vec()), |t| ("200 OK", t))
+                } else {
+                    seen.0.fetch_add(1, Ordering::Relaxed);
+                    (answers.next().unwrap_or("503 Service Unavailable"), b"{}".to_vec())
+                };
+                let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+                let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+            }
+        });
+        counts
+    }
+
+    /// Bob's device welcomed to the group of an MLS space: his keys, Alice's keyring and store, the space, its epoch and
+    /// that epoch's tree. With `lost` it is out of step (its welcome came with a tree that doesn't fit), and has to join
+    /// again.
+    #[cfg(feature = "mls")]
+    async fn welcomed(url: String, lost: bool) -> (Arc<Keys>, Arc<Notify>, StoreKeyring, Store, SpaceId, u32, Vec<u8>) {
+        let policy =
+            || teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(1);
+        let (keys, changed) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        keys.url = url;
+        *keys.registered.lock().await = true;
+        keys.ring.set_group_keys_policy(policy());
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let alice = StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        alice.set_group_keys_policy(policy());
+        let space = SpaceId::new_v7(1);
+        let mut both = |events: Vec<Vec<u8>>| {
+            take(&alice, &mut store, space, &events);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &events);
+        };
+        both(alice.create_events(space, 1).unwrap());
+        both(alice.add_events(space, &keys.ring.card().unwrap(), 2).unwrap());
+        both(vec![keys.ring.device_event(1).unwrap()]);
+        let package = keys.ring.mls_key_package_events(&mut keys.store.lock().unwrap()).unwrap().remove(0).1;
+        keys.ring.mls_key_package_posted(&mut keys.store.lock().unwrap(), space).unwrap();
+        both(vec![package]);
+        both(alice.switch_events(space).unwrap().unwrap());
+        let n = alice.log(space).unwrap().epoch();
+        let tree = alice.mls_tree_bytes(&store, space, n).unwrap().unwrap();
+        alice.mls_tree_uploaded(&mut store, space, n).unwrap();
+        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)], "its welcome's");
+        if lost {
+            assert!(keys.ring.mls_tree(&mut keys.store.lock().unwrap(), space, n, Some(b"no tree")).unwrap().is_none());
+            assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)], "to join again");
+        }
+        (Arc::new(keys), changed, alice, store, space, n, tree)
+    }
+
+    /// Gives a keyring the next events of `space`'s key log.
+    fn take(ring: &StoreKeyring, store: &mut Store, space: SpaceId, events: &[Vec<u8>]) {
+        let at = ring.key_cursor(space).map_or(0, |s| s.0);
+        for (i, e) in events.iter().enumerate() {
+            ring.receive(store, space, Seq(at + i as u64 + 1), e).unwrap();
+        }
+    }
+
+    /// A phase-1 rotation takes the epoch of a device's external join, which gets a conflict: the group info it was
+    /// built from is still the newest, so the device tries again once the rotation is here, and not before. Refused for
+    /// good, it doesn't.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn an_external_join_that_met_a_conflict_is_tried_again_once_the_log_moved_here() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (keys, changed, alice, mut store, space, n, tree) = welcomed(url, true).await;
+        let counts = tree_server(
+            listener,
+            Arc::new(Mutex::new(Some(tree))),
+            vec!["409 Conflict", "409 Conflict", "403 Forbidden"],
+        );
+        let posts = || counts.0.load(Ordering::Relaxed);
+        let (_status_tx, status) = watch::channel(SyncStatus::Live);
+        // (Not `set_on`, which wakes the task once more.)
+        keys.on.store(true, Ordering::Relaxed);
+        tokio::spawn(Keys::run(Arc::downgrade(&keys), changed.clone(), status));
+        let quiet = || tokio::time::sleep(Duration::from_millis(500));
+        quiet().await;
+        assert_eq!((posts(), keys.passes.load(Ordering::Relaxed)), (1, 1), "one try, no loop while the log stays");
+        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)]);
+
+        // Each phase-1 rotation that came first: one more try, on the log with it.
+        for (tries, answer) in [(2, "409"), (3, "403")] {
+            // (Its timer starts when the last one is first seen.)
+            assert!(alice.pq_rotation_events(&mut store, space, 1).unwrap().is_none());
+            let rotation = alice.pq_rotation_events(&mut store, space, u64::MAX).unwrap().unwrap();
+            take(&alice, &mut store, space, &rotation);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &rotation);
+            changed.notify_one();
+            quiet().await;
+            assert_eq!(posts(), tries, "{answer}");
+        }
+        assert_eq!(keys.ring.mls_trees_wanted(), [], "refused for good: not again from that group info");
+    }
+
+    /// The tree a device needs to join, by its welcome or again by an external commit, isn't on the server yet: the pass
+    /// counts as failed, so the task asks again soon (not after [`IDLE`]) and joins once it is there.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_tree_that_isnt_uploaded_yet_is_asked_for_again_soon() {
+        for lost in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (keys, _, _, _, space, n, bytes) = welcomed(url, lost).await;
+            let tree = Arc::new(Mutex::new(None));
+            let counts = tree_server(listener, tree.clone(), vec!["200 OK"]);
+            let counts = || (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
+            assert!(matches!(keys.mls().await, Err(Error::Server { status: 404, .. })), "lost: {lost}");
+            assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)]);
+            assert_eq!(counts(), (0, 1));
+            *tree.lock().unwrap() = Some(bytes);
+            keys.mls().await.unwrap();
+            assert_eq!(counts(), (u64::from(lost), 2), "it posts a join only when it has no welcome");
+            assert_eq!(keys.ring.current(space).is_some_and(|k| k.epoch == n), !lost);
+        }
+    }
+
+    /// A device whose account was removed while it was out of step asks for no tree (the server gives it none): its
+    /// passes go well.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_removed_device_out_of_step_doesnt_fail_its_passes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (keys, _, alice, _, space, _, _) = welcomed(url, true).await;
+        let counts = tree_server(listener, Arc::new(Mutex::new(None)), vec![]);
+        let removal = alice.remove_events(space, keys.ring.account().identity_public()).unwrap();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &removal);
+        keys.mls().await.unwrap();
+        assert_eq!((counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed)), (0, 0));
+    }
+
+    /// Giving up on a group info wakes the task, as the next pass may post a key package instead: when the server
+    /// refuses the join, or its tree hasn't come for long enough, also across a restart. A conflict doesn't.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn giving_up_on_a_group_info_wakes_the_task_once() {
+        let woken = |changed: Arc<Notify>| async move {
+            tokio::time::timeout(Duration::from_millis(50), changed.notified()).await.is_ok()
+        };
+        for (answer, wakes) in [("403 Forbidden", true), ("409 Conflict", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (keys, changed, _, _, space, n, tree) = welcomed(url, true).await;
+            tree_server(listener, Arc::new(Mutex::new(Some(tree))), vec![answer]);
+            keys.mls().await.unwrap();
+            assert_eq!(woken(changed).await, wakes, "{answer}");
+            assert_eq!(keys.ring.mls_trees_wanted(), if wakes { vec![] } else { vec![(space, n)] });
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (keys, changed, _, _, space, _, _) = welcomed(url, true).await;
+        tree_server(listener, Arc::new(Mutex::new(None)), vec![]);
+        assert!(keys.mls().await.is_err());
+        assert!(!woken(changed.clone()).await, "it waits for the tree");
+        // As if it began to wait long ago: the row ends with that time, six bytes for one of these years.
+        let mut keys = Arc::into_inner(keys).unwrap();
+        {
+            const META: u8 = 5;
+            let mut store = keys.store.lock().unwrap();
+            let mut row = store.mls_row(space, META, &[]).unwrap().unwrap();
+            row.truncate(row.len() - 6);
+            row.push(0);
+            store.mls_write(space, &[], &[(META, Vec::new(), Some(row))]).unwrap();
+            let account = AccountKeys::from_root(keys.ring.account().root().clone());
+            keys.ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(account)).unwrap());
+        }
+        keys.mls().await.unwrap();
+        assert_eq!(keys.ring.mls_trees_wanted(), []);
+        assert!(woken(changed.clone()).await);
+        keys.mls().await.unwrap();
+        assert!(!woken(changed).await, "once");
+    }
+
+    /// While passes fail, a box key's timer that comes before the back-off's end still wakes the task; one the pass
+    /// failed to serve doesn't make it spin.
+    #[tokio::test]
+    async fn a_failing_pass_doesnt_hold_up_the_timers() {
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let (keys, changed) = offline_keys_of(account.clone());
+        // Another device of the account moved it to a new box key.
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let other = StoreKeyring::open(&mut store, account).unwrap();
+        let space = SpaceId::new_v7(1);
+        let create = other.create_events(space, 1).unwrap();
+        take(&other, &mut store, space, &create);
+        other.rotate_box(&mut store, &[]).unwrap();
+        let rekey = other.rekey_events(space).unwrap().unwrap();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &[create, rekey].concat());
+        assert!(keys.ring.wants_box());
+
+        let due = |at| keys.box_retry.lock().unwrap().0 = at;
+        let now = std::time::Instant::now();
+        due(now + Duration::from_secs(8));
+        assert_eq!(keys.failed_wait(1, now), RETRY, "the back-off ends first");
+        let wait = keys.failed_wait(5, now);
+        assert!(wait <= Duration::from_secs(8) && wait > Duration::from_secs(4), "{wait:?}");
+        due(now);
+        assert_eq!(keys.failed_wait(5, now), retry_after(5), "due already when the pass began");
+
+        // The server doesn't answer: one pass now, one when the box key is due, then the back-off.
+        due(std::time::Instant::now() + Duration::from_millis(400));
+        keys.on.store(true, Ordering::Relaxed);
+        let (_status_tx, status) = watch::channel(SyncStatus::Live);
+        tokio::spawn(Keys::run(Arc::downgrade(&keys), changed, status));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(keys.passes.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(keys.passes.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(start_paused = true)]

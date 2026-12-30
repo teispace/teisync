@@ -107,7 +107,7 @@ pub use read::{
     DEFAULT_READ_PAGE, FetchedMonths, FetchedRecords, MAX_FETCH, MAX_FETCH_MONTHS, MAX_MONTH_PAGE, MAX_READ_PAGE,
     MonthsStep, ReadRecord, Reader, RecordsPage, RecordsQuery,
 };
-pub use rules::{MAX_RULE_SPACES, PageSink, RuleAnswer, RulesBuilt, SPACE_PARAM};
+pub use rules::{GoOn, MAX_RULE_SPACES, PageSink, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
 pub use search::{DEFAULT_SEARCH_LIMIT, SearchBuilt, SearchHit, SearchPage, SearchQuery};
 pub use series::{SERIES_PART_BYTES, SeriesAppended, SeriesPart, SeriesRange, SeriesRead, SeriesRest};

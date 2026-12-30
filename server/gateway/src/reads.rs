@@ -17,7 +17,7 @@ use futures_util::{Stream, StreamExt, TryStreamExt};
 use teisync_client::Incoming;
 use teisync_foundation::{BucketId, BucketPos, ErrorKind, SpaceId};
 use teisync_server_core::{
-    CoreError, PageSink, ReadBudget, ReadBy, ReadObserver, ReadRoom, ReadsFull, SERIES_PART_BYTES,
+    CoreError, GoOn, PageSink, ReadBudget, ReadBy, ReadObserver, ReadRoom, ReadsFull, SERIES_PART_BYTES,
 };
 use teisync_telemetry::metrics;
 
@@ -183,12 +183,12 @@ pub fn reads_full(full: &ReadsFull) -> Response {
     res
 }
 
-/// Where a device is in a bucket it was sent pages of.
+/// Where an answer's pages of a bucket brought the device.
 #[derive(Clone, Copy)]
 pub(crate) struct SentTo {
     pub(crate) at: (SpaceId, BucketId, BucketPos),
-    /// A page began the bucket again: the device dropped what it held of it.
-    pub(crate) reset: bool,
+    /// Where the connection goes on from, when it was sent the bucket before.
+    pub(crate) go: GoOn,
 }
 
 /// Sends a sync-rule subscription's pages as they are read, each in room of its own.
@@ -198,6 +198,8 @@ pub(crate) struct RulePages<'a> {
     pub(crate) by: ReadBy,
     /// Leave out pages that say nothing new (a bucket read again after a poke).
     pub(crate) news_only: bool,
+    /// Where the connection was in each bucket before, to fit the pages to ([`GoOn::after`]).
+    pub(crate) before: Vec<(SpaceId, BucketId, BucketPos)>,
     pub(crate) room: Option<ReadRoom>,
     /// Where the device is now in each bucket read.
     pub(crate) sent: Vec<SentTo>,
@@ -208,8 +210,14 @@ pub(crate) struct RulePages<'a> {
 }
 
 impl<'a> RulePages<'a> {
-    pub(crate) const fn new(conn: &'a mut Conn, reads: &'a ReadBudget, by: ReadBy, news_only: bool) -> Self {
-        Self { conn, reads, by, news_only, room: None, sent: Vec::new(), more: false, gone: false }
+    pub(crate) const fn new(
+        conn: &'a mut Conn,
+        reads: &'a ReadBudget,
+        by: ReadBy,
+        news_only: bool,
+        before: Vec<(SpaceId, BucketId, BucketPos)>,
+    ) -> Self {
+        Self { conn, reads, by, news_only, before, room: None, sent: Vec::new(), more: false, gone: false }
     }
 }
 
@@ -221,7 +229,13 @@ impl PageSink for RulePages<'_> {
         Ok(())
     }
 
-    async fn page(&mut self, page: Incoming, at: (SpaceId, BucketId, BucketPos)) -> Result<(), CoreError> {
+    async fn page(&mut self, mut page: Incoming, at: (SpaceId, BucketId, BucketPos)) -> Result<(), CoreError> {
+        let of = |p: &(SpaceId, BucketId, BucketPos)| (p.0, p.1) == (at.0, at.1);
+        // By its first page, before that goes.
+        let go = match self.sent.iter().find(|had| of(&had.at)) {
+            Some(had) => had.go,
+            None => self.before.iter().find(|b| of(b)).map_or(GoOn::Answer, |b| GoOn::after(&mut page, b.2)),
+        };
         let (news, reset, more) = match &page {
             Incoming::Rows { after, upto, records, removed, reset, more, .. } => {
                 (*reset || after != upto || !records.is_empty() || !removed.is_empty(), *reset, *more)
@@ -233,9 +247,10 @@ impl PageSink for RulePages<'_> {
             self.gone = true;
             return Err(CoreError::Refused(ErrorKind::Retry, "the device is gone".into()));
         }
-        match self.sent.iter_mut().find(|had| (had.at.0, had.at.1) == (at.0, at.1)) {
-            Some(had) => *had = SentTo { at, reset: had.reset || reset },
-            None => self.sent.push(SentTo { at, reset }),
+        let go = if reset { GoOn::Answer } else { go };
+        match self.sent.iter_mut().find(|had| of(&had.at)) {
+            Some(had) => *had = SentTo { at, go },
+            None => self.sent.push(SentTo { at, go }),
         }
         Ok(())
     }
