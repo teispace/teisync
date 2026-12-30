@@ -325,6 +325,7 @@ mod tests {
                     device_id: b,
                     device_seq: DeviceSeq(5),
                     code: "forbidden".into(),
+                    message: None,
                 }),
                 accept(a, 2),
             ],

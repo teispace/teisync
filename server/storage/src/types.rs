@@ -494,6 +494,9 @@ pub struct SeriesChunkRow {
     pub bytes: u64,
 }
 
+/// Most bytes of a refusal's message a store keeps ([`Rejection::message`]).
+pub const MAX_REFUSAL_MESSAGE: usize = 1024;
+
 /// A change the engine refused for good. It takes no seq, but uses up its device seq and is remembered, so a retry
 /// gets the same answer.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -506,6 +509,9 @@ pub struct Rejection {
     pub device_seq: DeviceSeq,
     /// The stable error code (`forbidden`, `invalid`…).
     pub code: String,
+    /// The message the device is told, at most [`MAX_REFUSAL_MESSAGE`] bytes and without NULs (Postgres can't store
+    /// them). `None` keeps the code alone.
+    pub message: Option<String>,
 }
 
 /// One change set's result in a commit, in push order.
@@ -969,8 +975,13 @@ pub struct CommitOutcome {
 pub enum KnownOutcome {
     /// Accepted at this seq.
     Accepted(Seq),
-    /// Refused with this code.
-    Rejected(String),
+    /// Refused.
+    Rejected {
+        /// The error code.
+        code: String,
+        /// The message the device was told; `None` when it wasn't kept, as in rows from before stores kept it.
+        message: Option<String>,
+    },
 }
 
 /// A change the store has seen, for dedupe.

@@ -576,6 +576,43 @@ async fn a_handlers_ops_are_sealed_and_the_device_gets_them_in_clear() {
     assert_eq!((&log[0].ops, &log[0].mutation.as_ref().unwrap().args), (&ops, &Value::Null));
 }
 
+/// A handler sees its arguments in clear and may quote them in a refusal: the device hears it once, and the server
+/// remembers the code alone. A refusal by the server's own rules is remembered whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handlers_refusal_that_quotes_a_value_is_not_stored() {
+    let intents = IntentMap::new()
+        .on("profile.birth", 1, |_, args| Err((ErrorKind::Invalid, format!("no one was born in {args:?}"))));
+    let w = World::with(|s| s.with_intents(Arc::new(intents))).await;
+    let dev = w.device().await;
+    let change = |seq: u64, name: &str, coll: u32| {
+        Envelope::Plain(ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: w.space,
+            device_id: dev.id,
+            device_seq: DeviceSeq(seq),
+            base_seq: Seq::ZERO,
+            hlc: Hlc::new(w.now(), 0),
+            schema: 1,
+            mutation: Some(MutationCall { name: name.into(), version: 1, args: "QUOTED-1890".into() }),
+            // The guess touches nothing encrypted: only the handler knows what the call is about.
+            ops: vec![Op::Create { coll: CollectionId(coll), rec: RecordId::new_v7(seq), fields: vec![] }],
+        })
+    };
+    let sent = vec![change(1, "profile.birth", 2), change(2, "other", 77)];
+    let push = async || {
+        let pushed = w.server.push(&dev.session, w.space, sent.clone()).await.unwrap();
+        let Incoming::PushResult { results, .. } = pushed.reply else { panic!() };
+        results.into_iter().map(|(_, o)| o).collect::<Vec<_>>()
+    };
+    let (first, again) = (push().await, push().await);
+    refused(&first[0], ErrorKind::Invalid, "QUOTED-1890");
+    assert!(!holds(&w.database(), "QUOTED-1890"));
+    let code = PushOutcome::Rejected { kind: ErrorKind::Invalid, message: "invalid".into(), retryable: false };
+    assert_eq!(again[0], code);
+    refused(&first[1], ErrorKind::Invalid, "unknown collection 77");
+    assert_eq!(again[1], first[1]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_keys_encrypted_fields_are_refused_and_the_wrong_keys_stop_the_start() {
     let w = World::new().await;

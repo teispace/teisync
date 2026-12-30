@@ -86,6 +86,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0046_mls_trees.sql"),
     include_str!("migrations/0047_record_redirects.sql"),
     include_str!("migrations/0048_change_months.sql"),
+    include_str!("migrations/0049_refusal_messages.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -421,7 +422,7 @@ async fn known_changes<Q: Queryable>(
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(CHUNK) {
         let sql = format!(
-            "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+            "SELECT change_id, device_id, device_seq, seq, rejected, message FROM dedupe
              WHERE tenant_id = ? AND space_id = ? AND change_id IN ({})",
             vec!["?"; chunk.len()].join(",")
         );
@@ -434,7 +435,7 @@ async fn known_changes<Q: Queryable>(
                 device_id: Columns::id(&r, 1, DeviceId::from_slice, "device id")?,
                 device_seq: DeviceSeq(get::<i64>(&r, 2)? as u64),
                 outcome: match get::<Option<String>>(&r, 4)? {
-                    Some(code) => KnownOutcome::Rejected(code),
+                    Some(code) => KnownOutcome::Rejected { code, message: get(&r, 5)? },
                     None => KnownOutcome::Accepted(Columns::seq(&r, 3)?),
                 },
             });
@@ -5310,9 +5311,9 @@ impl MyWrite {
         let mut changes: Vec<[Value; 8]> = Vec::new();
         let mut indexed: Vec<[Value; 7]> = Vec::new();
         let mut month_rows: Vec<[Value; 4]> = Vec::new();
-        let mut dedupe: Vec<[Value; 7]> = Vec::with_capacity(batch.entries.len());
+        let mut dedupe: Vec<[Value; 8]> = Vec::with_capacity(batch.entries.len());
         for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
-            let rejected = match (e, seq) {
+            let (rejected, message) = match (e, seq) {
                 (BatchEntry::Accept(ch), Some(seq)) => {
                     at = *seq;
                     changes.push([
@@ -5337,9 +5338,9 @@ impl MyWrite {
                         ]);
                     }
                     month_rows.extend(ch.months.iter().map(|m| [tb.clone(), sb.clone(), b(m), u(seq.0)]));
-                    Value::NULL
+                    (Value::NULL, Value::NULL)
                 }
-                (BatchEntry::Reject(r), _) => Value::from(r.code.as_str()),
+                (BatchEntry::Reject(r), _) => (Value::from(r.code.as_str()), Value::from(r.message.as_deref())),
                 (BatchEntry::Accept(_), None) => {
                     return Err(StoreError::backend(ErrorKind::Internal, "unplanned entry"));
                 }
@@ -5352,6 +5353,7 @@ impl MyWrite {
                 u(e.device_seq().0),
                 u(at.0),
                 rejected,
+                message,
             ]);
         }
         insert_rows(
@@ -5377,7 +5379,7 @@ impl MyWrite {
         .await?;
         insert_rows(
             tx,
-            "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected) VALUES",
+            "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected, message) VALUES",
             "",
             dedupe,
         )
