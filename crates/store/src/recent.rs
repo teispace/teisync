@@ -205,12 +205,13 @@ impl Store {
                 .filter(|(_, c)| !stashed_ids.contains(&c.change_id))
                 .filter(|(_, c)| c.ops.iter().any(|op| recent_target(&self.schema, op).is_some_and(|t| t.1 == id)))
                 .collect();
-            // Its own changes, as counted when applied: the server keeps all of them, unlike a series' chunks. Those
-            // past where this device is in the log are counted when the log brings them.
-            let past = applied_seq(&tx, space)?;
-            let own =
-                answer.iter().filter(|(seq, c)| seq.0 as i64 <= past && writes_record(&self.schema, c, id)).count()
-                    as i64;
+            // Its own changes, as counted when applied ([`note`]): the server keeps all of them, unlike a series'
+            // chunks. Those not heard yet (further in the log than this device, or held in quarantine) are counted
+            // when they are.
+            let mut own = 0i64;
+            for (seq, c) in &answer {
+                own += i64::from(writes_record(&self.schema, c, id) && heard(&tx, space, *seq, c.change_id)?);
+            }
             let mut all: Vec<&(Seq, ChangeSet)> = answer.iter().copied().chain(&kept).collect();
             all.sort_by_key(|(seq, _)| *seq);
             let (kind_of, policy) = kinds(&self.schema, coll);
@@ -219,9 +220,9 @@ impl Store {
                 rec.apply_change(cs, &kind_of, policy);
                 chunks.extend(series_ops(cs, id));
             }
-            // An answer without its create, or with fewer of its changes than this device applied, misses some (a
-            // server node that didn't index them): the record stays evicted rather than come back short, and isn't
-            // asked for again until a change says it is due.
+            // An answer without its create, or with fewer of its changes than this device applied, misses some: the
+            // record stays evicted rather than come back short. One older than a change heard since is asked for
+            // again; otherwise a server node didn't index them, and it waits until a change says it is due.
             let applied: Option<i64> = tx.row(
                 "SELECT n FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
                 params![space.as_bytes(), coll.0, id.as_bytes()],
@@ -229,8 +230,8 @@ impl Store {
             )?;
             if rec.created.is_none() || applied.is_some_and(|n| own < n) {
                 tx.exec(
-                    "UPDATE _ts_evicted SET due = 0 WHERE space = ?1 AND coll = ?2 AND id = ?3",
-                    params![space.as_bytes(), coll.0, id.as_bytes()],
+                    "UPDATE _ts_evicted SET due = (seq > ?4) WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                    params![space.as_bytes(), coll.0, id.as_bytes(), i64::try_from(as_of.0).unwrap_or(i64::MAX)],
                 )?;
                 continue;
             }
@@ -468,6 +469,19 @@ pub(crate) fn is_private(conn: &Connection, space: SpaceId) -> Result<bool, Stor
     Ok(mode.and_then(SpaceMode::from_code) == Some(SpaceMode::Private))
 }
 
+/// Whether this device applied `change` of `space`'s log at `seq` already: by its id (its own is applied when the
+/// server takes it, maybe ahead of the log here), or by a seq the log here is past (its id's row may be gone, #385),
+/// unless it is held in quarantine: then it is still to come.
+fn heard(conn: &Connection, space: SpaceId, seq: Seq, change: ChangeId) -> Result<bool, StoreError> {
+    let named = |sql: &str| -> Result<bool, StoreError> {
+        Ok(conn.row(sql, [change.as_bytes()], |_| Ok(())).optional()?.is_some())
+    };
+    Ok(named("SELECT 1 FROM _ts_applied WHERE change_id = ?1")?
+        || (seq.0 > 0
+            && seq.0 as i64 <= applied_seq(conn, space)?
+            && !named("SELECT 1 FROM _ts_quarantine WHERE change_id = ?1")?))
+}
+
 /// Hears, for one change about to apply at `seq` (0 for this device's own, before the server took it), the months its
 /// index named ([`Store::apply_remote_months`]). A change this device applied already (met again) changes nothing.
 /// Each record's count (`n`) holds only changes with an op of its own: the server drops a deleted series' chunks.
@@ -479,18 +493,8 @@ pub(crate) fn note(
     cs: &ChangeSet,
     months: Option<&BTreeSet<u32>>,
 ) -> Result<(), StoreError> {
-    // Met again: by its id, or by a seq the space's log is past (its id's row may be gone, #385). Counted once.
-    let applied = conn
-        .row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(()))
-        .optional()?
-        .is_some();
-    let past = applied_seq(conn, space)?;
-    // A change held in quarantine and opening now is new here, though the log moved past its seq.
-    let held = conn
-        .row("SELECT 1 FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(()))
-        .optional()?
-        .is_some();
-    if applied || (seq.0 > 0 && seq.0 as i64 <= past && !held) {
+    // Met again: counted once.
+    if heard(conn, space, seq, cs.change_id)? {
         return Ok(());
     }
     let s = space.as_bytes().as_slice();

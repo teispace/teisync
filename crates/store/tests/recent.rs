@@ -790,3 +790,71 @@ fn a_private_record_fetched_ahead_of_the_log_and_a_held_change_opening_late_coun
     s.evict_old().unwrap();
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "a change of it named no month");
 }
+
+#[test]
+fn a_private_record_this_device_dates_anew_comes_back_though_its_log_is_behind() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let ride_id = RecordId::new_v7(start);
+    let made = vec![server.change(space, start, vec![ride(ride_id, "ride", start)])];
+    take_private(&mut s, space, &made);
+    let now = start + 100 * DAY;
+    wall.0.store(now, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    // Others wrote seqs 2 to 5, which this device hasn't read; its own change is taken at 6, ahead of its log.
+    let ((), change) = s.write(space, |w| w.set("ride", ride_id, "started", Value::I64(now as i64))).unwrap();
+    let own = s.pending(space, 10).unwrap().into_iter().find(|c| Some(c.change_id) == change).unwrap();
+    s.ack(own.change_id, Seq(6)).unwrap();
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, ride_id)], "it is recent again");
+    // An answer read before the server took it: still due, so the next round asks again.
+    s.fetched_changes(space, Seq(5), &made, &[(RIDE, ride_id)], false).unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, ride_id)], "the answer was too old");
+    let answer = vec![made[0].clone(), (Seq(6), own.clone())];
+    s.fetched_changes(space, Seq(6), &answer, &[(RIDE, ride_id)], false).unwrap();
+    assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "both changes this device applied are in the answer");
+
+    // The log brings its own change again: counted once, so the same answer is whole after the next eviction too, and
+    // a shorter one isn't.
+    take_private(&mut s, space, &[(Seq(6), own)]);
+    wall.0.store(now + 200 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+    s.fetched_changes(space, Seq(6), &made, &[(RIDE, ride_id)], true).unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap(), "one change is missing");
+    s.fetched_changes(space, Seq(6), &answer, &[(RIDE, ride_id)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", ride_id).unwrap());
+}
+
+#[test]
+fn a_held_change_that_opens_in_a_fetch_first_counts_once() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let ride_id = RecordId::new_v7(start);
+    let made = vec![server.change(space, start, vec![ride(ride_id, "ride", start)])];
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    // A like that doesn't open yet (the app is older than the space's rules, say): the log goes on past it.
+    let like =
+        vec![server.change(space, start, vec![Op::Add { coll: RIDE, rec: ride_id, tag: FieldTag(3), delta: 1 }])];
+    let (seq, cs) = like[0].clone();
+    let held =
+        teisync_store::Quarantined { space, seq, change_id: cs.change_id, reason: "not yet".into(), body: Vec::new() };
+    s.apply_remote_months(space, &[], &[held], &BTreeMap::new()).unwrap();
+    // The updated app opens the ride before the held change is tried again: it opens in the answer.
+    let answer: Vec<(Seq, ChangeSet)> = made.iter().chain(&like).cloned().collect();
+    s.fetched_changes(space, seq, &answer, &[(RIDE, ride_id)], true).unwrap();
+    take_private(&mut s, space, &like);
+    assert_eq!(s.get(space, "ride", ride_id).unwrap().unwrap().get("likes"), Value::I64(1));
+    wall.0.store(start + 200 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+    s.fetched_changes(space, seq, &made, &[(RIDE, ride_id)], true).unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap(), "the like is missing");
+    s.fetched_changes(space, seq, &answer, &[(RIDE, ride_id)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "two changes applied, two in the answer");
+    assert_eq!(s.get(space, "ride", ride_id).unwrap().unwrap().get("likes"), Value::I64(1));
+}
