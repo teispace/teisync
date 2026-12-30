@@ -752,7 +752,7 @@ impl SyncEngine {
         } else {
             let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
             let (opened, held, franked) = {
-                let there = |c, r, change| store.was_there(space, c, r, change).unwrap_or(true);
+                let there = |c, r, cs: &_, made| store.was_there(space, c, r, cs, made).unwrap_or(true);
                 let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
                 self.open_run(space, &writers, kv.into_iter())
             };
@@ -1035,7 +1035,7 @@ impl SyncEngine {
         let named: BTreeMap<ChangeId, (u32, BTreeSet<[u8; 16]>)> =
             changes.iter().filter_map(|(_, e)| Some((e.change_id(), e.months_named()?))).collect();
         let (opened, held, franked) = {
-            let there = |c, r, change| store.was_there(space, c, r, change).unwrap_or(true);
+            let there = |c, r, cs: &_, made| store.was_there(space, c, r, cs, made).unwrap_or(true);
             let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
             self.open_run(space, &writers, changes.into_iter())
         };
@@ -1097,7 +1097,7 @@ impl SyncEngine {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::btree_map::Entry::Vacant(v) => v.insert(store.space_kind(q.space)?),
             };
-            let there = |c, r, change| store.was_there(q.space, c, r, change).unwrap_or(true);
+            let there = |c, r, cs: &_, made| store.was_there(q.space, c, r, cs, made).unwrap_or(true);
             let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
             if let Ok(env) = Envelope::from_bytes(&q.body)
                 && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &writers)

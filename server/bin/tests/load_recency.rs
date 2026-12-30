@@ -466,6 +466,17 @@ async fn after_a_restore_an_old_ride_its_writer_may_only_create_still_comes_back
 /// judged as an update and left out; the ride comes back as the admin wrote it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forged_create_of_an_old_ride_is_left_out_of_an_answer() {
+    forged_create(false).await;
+}
+
+/// The same, with the id of the change that created the ride, which every member can read: it is signed by another
+/// device, so it still isn't that change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_create_with_the_real_ones_id_is_left_out_of_an_answer() {
+    forged_create(true).await;
+}
+
+async fn forged_create(same_id: bool) {
     use teisync_client::{Envelope, Keyring as _, StoreKeyring, seal};
     use teisync_merge::{ChangeSet, Op};
     let schema = create_only();
@@ -478,7 +489,7 @@ async fn a_forged_create_of_an_old_ride_is_left_out_of_an_answer() {
     eventually("the place arrives", || cy.read(|s| s.get(space, "place", place)).unwrap().is_some()).await;
     let now = now_ms();
     let fields = [("title", "lakeside".into()), ("started", Value::I64(now - 180 * DAY))];
-    let old = clients[0].write(space, |w| w.create("ride", fields)).unwrap().0;
+    let (old, made_by) = clients[0].write(space, |w| w.create("ride", fields)).unwrap();
     eventually("cy lets go of ana's old ride", || cy.read(|s| s.is_evicted(space, "ride", old)).unwrap()).await;
 
     // Bo's keys, outside the SDK, which would refuse the write.
@@ -489,7 +500,7 @@ async fn a_forged_create_of_an_old_ride_is_left_out_of_an_answer() {
     let mut store = teisync::Store::open(path, parsed.clone(), clock).unwrap();
     let ring = StoreKeyring::open(&mut store, accounts[1].clone()).unwrap();
     let forged = ChangeSet {
-        change_id: teisync_foundation::ChangeId::new_random(),
+        change_id: if same_id { made_by.unwrap() } else { teisync_foundation::ChangeId::new_random() },
         space_id: space,
         device_id: store.device_id(),
         device_seq: teisync_foundation::DeviceSeq(1_000),

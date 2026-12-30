@@ -219,7 +219,7 @@ async fn fetch_sealed(
     let (schema, kind) = (s.shared_schema(), s.space_kind(space)?);
     let mut changes: Vec<(Seq, ChangeSet)> = Vec::with_capacity(sealed.len());
     {
-        let there = |c, r, change| s.was_there(space, c, r, change).unwrap_or(true);
+        let there = |c, r, cs: &_, made| s.was_there(space, c, r, cs, made).unwrap_or(true);
         let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
         // One that doesn't open is left out, as the log leaves it out: the log holds it in quarantine (or will, when
         // it gets there) and applies it once it opens, to the record then back here.

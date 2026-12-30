@@ -875,13 +875,16 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
     let [first, second] = [0, 1].map(|i: usize| made[i].1.clone());
     // Its author signs another change with the same clock reading.
     let same_stamp = ChangeSet { change_id: ChangeId::new_random(), ..first.clone() };
-    let there = |s: &Store, cs: &ChangeSet| s.was_there(space, RIDE, ride_id, cs.change_id).unwrap();
+    // Another member's device signs one with its id.
+    let same_id = ChangeSet { device_id: DeviceId::from_bytes([8; 16]), ..first.clone() };
+    let there = |s: &Store, cs: &ChangeSet| s.was_there(space, RIDE, ride_id, cs, false).unwrap();
     assert!(!there(&s, &first), "nothing here yet");
     take_private(&mut s, space, &made);
     let check = |s: &Store, when: &str| {
         assert!(!there(s, &first), "{when}: its own create found nothing");
         assert!(there(s, &second), "{when}: the second found it");
         assert!(there(s, &same_stamp), "{when}: another change with its stamp isn't its create");
+        assert!(there(s, &same_id), "{when}: another device's change with its id isn't its create");
     };
     check(&s, "held");
     for round in 1..=2 {
@@ -926,12 +929,18 @@ fn every_private_record_remembers_the_change_that_created_it() {
     let all = [track, both.clone(), single.clone(), over.clone(), edit];
     take_private(&mut s, space, &all);
     let check = |s: &Store| {
-        let there = |coll, rec, change| s.was_there(space, coll, rec, change).unwrap();
+        let there = |coll, rec, cs| s.was_there(space, coll, rec, cs, false).unwrap();
         for (coll, rec, by) in [(RIDE, ride_id, &both.1), (note, with_ride, &both.1), (note, alone, &single.1)] {
-            assert!(!there(coll, rec, by.change_id));
-            assert!(there(coll, rec, over.1.change_id));
-            assert!(there(coll, rec, ChangeId::new_random()), "another change, whatever its stamp");
+            assert!(!there(coll, rec, by));
+            // Also when another's `Create` of it came just before, in the same run.
+            assert!(!s.was_there(space, coll, rec, by, true).unwrap());
+            assert!(there(coll, rec, &over.1));
+            let same_stamp = ChangeSet { change_id: ChangeId::new_random(), ..by.clone() };
+            assert!(s.was_there(space, coll, rec, &same_stamp, false).unwrap());
         }
+        let new = RecordId::new_v7(start);
+        assert!(!there(note, new, &over.1));
+        assert!(s.was_there(space, note, new, &over.1, true).unwrap(), "made earlier in the run");
     };
     check(&s);
     // A restored server's log is read again from the start.
@@ -954,11 +963,11 @@ fn a_record_that_came_before_its_space_was_listed_remembers_the_change_that_crea
     let note = RecordId::new_v7(start);
     let made = server.change(joined, start, vec![Op::Create { coll: CollectionId(3), rec: note, fields: vec![] }]);
     take_private(&mut s, joined, std::slice::from_ref(&made));
-    assert!(!s.was_there(joined, CollectionId(3), note, made.1.change_id).unwrap());
+    assert!(!s.was_there(joined, CollectionId(3), note, &made.1, false).unwrap());
     let own = RecordId::new_v7(start + 1);
     s.write(joined, |w| w.create_with_id("note", own, [("at", Value::I64(1))])).unwrap();
     let cs = s.pending(joined, 10).unwrap().pop().unwrap();
     s.ack(cs.change_id, Seq(2)).unwrap();
-    assert!(!s.was_there(joined, CollectionId(3), own, cs.change_id).unwrap());
-    assert!(s.was_there(joined, CollectionId(3), own, made.1.change_id).unwrap());
+    assert!(!s.was_there(joined, CollectionId(3), own, &cs, false).unwrap());
+    assert!(s.was_there(joined, CollectionId(3), own, &made.1, false).unwrap());
 }

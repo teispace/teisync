@@ -459,8 +459,9 @@ impl Writers for KindRules<'_> {
     }
 }
 
-/// What says whether a record was there before that change came ([`Store::was_there`]).
-type WasThere<'a> = &'a dyn Fn(CollectionId, RecordId, ChangeId) -> bool;
+/// What says whether a record was there before that change came ([`Store::was_there`]); the last argument: whether a
+/// change opened earlier in the run created it.
+type WasThere<'a> = &'a dyn Fn(CollectionId, RecordId, &ChangeSet, bool) -> bool;
 
 /// A space kind's rules over the records that were there before each change (`there`: those the device has applied,
 /// unless this change created them), and those the changes opened so far in a run create: a
@@ -494,7 +495,7 @@ impl Writers for HeldRules<'_> {
     }
     fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
         let made = self.made();
-        let there = |c, r| made.contains(&(c, r)) || (self.there)(c, r, cs.change_id);
+        let there = |c, r| (self.there)(c, r, cs, made.contains(&(c, r)));
         self.rules.permits_all(role, &cs.ops, &there).is_ok()
     }
     fn per_op(&self) -> bool {

@@ -678,27 +678,27 @@ since the server opens old values by it.
     applies, in the same transaction, once per change), leaves it evicted and not due, to be opened again later
     (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as for
     readable spaces. A record back keeps the count of what its answer held. An evicted record counts as held when a
-    member judges a change's write rules, except by the change that created it: its marker keeps that change's id
-    (which the author's signature covers), as the device applied it, and only a `Create` of that change is judged as
-    a create, in an answer as in a log read again after a server restore. Any other `Create` writes over the record:
-    an update, also one signed with the same clock reading. The seq the server gives a change says nothing here.
-    Every record held in a private space keeps the change that created it and is judged the same way, whether its
-    collection loads by recency or not; for one held from before devices kept it, or from a snapshot, every `Create`
-    is an update. A server restore resets the counts (the restored log may hold fewer) and keeps what was kept for
-    evicted records, as a device keeps what it applied to the records it holds. The server never prunes a private
-    space's log (§6.5), so a record's changes stay; and at each start it indexes the changes a node took without
-    indexing them (a node without this build in a rolling deploy, or devices updated before the servers): a record
-    whose answer was short comes
-    back once opened after. A record goes only
-    once every change this device applied to it since its create named its month (`_ts_bucketed`): one written by a
-    device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id, stays whole. A change
-    without its month for a record already evicted is kept on the device (`_ts_stash`) and merged in when the record
-    is back, which then stays whole. A private space's snapshot never stores a record as evicted nor drops a marker.
-    What the server learns, listed in the privacy manifest as the collection's `exposed: blinded_created_month`:
-    within an epoch, which such changes touch records made in the same month, and how many changes each such month
-    gets; never which month, which record, its collection beyond the blinded one already in the header, or any
-    value. After a rotation the buckets change, so a member removed with it can't compute later ones. A new device
-    still reads the whole log once. Upgrading servers before the apps avoids short answers until the back-fill runs.
+    member judges a change's write rules, except by the change that created it: its marker keeps that change's id and
+    device (the device signed both, and no other can sign as it), as this device applied it, and only a `Create` of
+    that change is judged as a create, in an answer as in a log read again after a server restore. Any other `Create`
+    writes over the record: an update, also one signed with the same clock reading, or by another device with the
+    same id. The seq the server gives a change says nothing here. Every record held in a private space keeps the
+    change that created it and is judged the same way, whether its collection loads by recency or not; for one held
+    from before devices kept it, or from a snapshot, every `Create` is an update. A server restore resets the counts
+    (the restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied
+    to the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
+    each start it indexes the changes a node took without indexing them (a node without this build in a rolling
+    deploy, or devices updated before the servers): a record whose answer was short comes back once opened after. A
+    record goes only once every change this device applied to it since its create named its month (`_ts_bucketed`):
+    one written by a device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id, stays
+    whole. A change without its month for a record already evicted is kept on the device (`_ts_stash`) and merged in
+    when the record is back, which then stays whole. A private space's snapshot never stores a record as evicted nor
+    drops a marker. What the server learns, listed in the privacy manifest as the collection's `exposed:
+    blinded_created_month`: within an epoch, which such changes touch records made in the same month, and how many
+    changes each such month gets; never which month, which record, its collection beyond the blinded one already in
+    the header, or any value. After a rotation the buckets change, so a member removed with it can't compute later
+    ones. A new device still reads the whole log once. Upgrading servers before the apps avoids short answers until
+    the back-fill runs.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
     and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when

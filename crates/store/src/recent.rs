@@ -476,7 +476,7 @@ pub(crate) fn is_private(conn: &Connection, space: SpaceId) -> Result<bool, Stor
 }
 
 /// Whether `space` is private or not listed yet (one joined since the last handshake).
-pub(crate) fn may_be_private(conn: &Connection, space: SpaceId) -> Result<bool, StoreError> {
+fn may_be_private(conn: &Connection, space: SpaceId) -> Result<bool, StoreError> {
     Ok(granted_mode(conn, space)?.is_none_or(|m| m == SpaceMode::Private))
 }
 
@@ -492,13 +492,19 @@ fn has_base(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId)
         .is_some())
 }
 
-/// Whether record `id` was there before `change` (see [`Store::was_there`]).
+/// What names a change as a record's creator: its device and id, which the device signed.
+fn creator(cs: &ChangeSet) -> Vec<u8> {
+    [cs.device_id.as_bytes().as_slice(), cs.change_id.as_bytes().as_slice()].concat()
+}
+
+/// Whether record `id` was there before `cs` (see [`Store::was_there`]).
 pub(crate) fn was_there(
     conn: &Connection,
     space: SpaceId,
     coll: CollectionId,
     id: RecordId,
-    change: ChangeId,
+    cs: &ChangeSet,
+    made: bool,
 ) -> Result<bool, StoreError> {
     for table in ["_ts_evicted", "_ts_base"] {
         let by: Option<Option<Vec<u8>>> = conn
@@ -509,20 +515,24 @@ pub(crate) fn was_there(
             )
             .optional()?;
         if let Some(by) = by {
-            return Ok(by.as_deref() != Some(change.as_bytes()));
+            return Ok(by != Some(creator(cs)));
         }
     }
-    Ok(false)
+    Ok(made)
 }
 
-/// The records `cs`, about to apply in private `space`, creates: those with no create here yet.
+/// The records `ops`, about to apply in `space`, create: those with no create here yet. None where only the server
+/// judges writes; a private space's changes may come before a handshake lists it.
 pub(crate) fn creates(
     conn: &Connection,
     space: SpaceId,
-    cs: &ChangeSet,
+    ops: &[Op],
 ) -> Result<Vec<(CollectionId, RecordId)>, StoreError> {
     let mut out = Vec::new();
-    for op in &cs.ops {
+    if !may_be_private(conn, space)? {
+        return Ok(out);
+    }
+    for op in ops {
         if let Op::Create { coll, rec, .. } = op
             && load_base(conn, space, *coll, *rec)?.is_none_or(|b| b.created.is_none())
         {
@@ -532,8 +542,20 @@ pub(crate) fn creates(
     Ok(out)
 }
 
-/// Keeps `by` as the change that created held record `id`. An evicted one's marker keeps its own.
-pub(crate) fn set_created_by(
+/// Keeps `cs`, just applied, as the change that created `records` ([`creates`]). An evicted one's marker keeps its own.
+pub(crate) fn created(
+    conn: &Connection,
+    space: SpaceId,
+    records: &[(CollectionId, RecordId)],
+    cs: &ChangeSet,
+) -> Result<(), StoreError> {
+    for (coll, id) in records {
+        set_created_by(conn, space, *coll, *id, Some(&creator(cs)))?;
+    }
+    Ok(())
+}
+
+fn set_created_by(
     conn: &Connection,
     space: SpaceId,
     coll: CollectionId,
@@ -946,7 +968,7 @@ pub(crate) fn waiting(conn: &Connection, space: SpaceId) -> Result<BTreeSet<Reco
 mod tests {
     use std::sync::Arc;
 
-    use teisync_foundation::SystemClock;
+    use teisync_foundation::{DeviceId, DeviceSeq, Hlc, SystemClock};
 
     use super::*;
 
@@ -956,11 +978,21 @@ mod tests {
         let schema = Schema::from_toml("version = 1\n[collections.ride]\nid = 1\nfields = {}\n").unwrap();
         let s = Store::open_in_memory(Arc::new(schema), Arc::new(SystemClock)).unwrap();
         let (space, coll, id) = (SpaceId::new_v7(1), CollectionId(1), RecordId::new_v7(1));
-        let change = ChangeId::new_random();
-        assert!(!s.was_there(space, coll, id, change).unwrap());
+        let cs = ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: space,
+            device_id: DeviceId::from_bytes([1; 16]),
+            device_seq: DeviceSeq(1),
+            base_seq: Seq(0),
+            hlc: Hlc::new(1, 0),
+            schema: 1,
+            mutation: None,
+            ops: vec![],
+        };
+        assert!(!s.was_there(space, coll, id, &cs, false).unwrap());
         mark(&s.conn, space, coll, id, (1, 1), false, (None, None)).unwrap();
-        assert!(s.was_there(space, coll, id, change).unwrap());
-        s.conn.exec("UPDATE _ts_evicted SET created_by = ?1", [change.as_bytes()]).unwrap();
-        assert!(!s.was_there(space, coll, id, change).unwrap());
+        assert!(s.was_there(space, coll, id, &cs, false).unwrap());
+        s.conn.exec("UPDATE _ts_evicted SET created_by = ?1", [creator(&cs)]).unwrap();
+        assert!(!s.was_there(space, coll, id, &cs, false).unwrap());
     }
 }
