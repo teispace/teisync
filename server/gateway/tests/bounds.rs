@@ -301,6 +301,74 @@ async fn refusal(ws: &mut Raw, codec: &mut ClientCodec) -> (ErrorKind, Option<Ab
     }
 }
 
+/// A connection goes on while its windows wait for memory, asked for or published again: they come once there is some, but
+/// for one the device let go of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_wait_for_memory_beside_the_connection() {
+    let mut config = teisync_server_core::Config::default();
+    config.limits.reads.wait = Duration::from_secs(3);
+    let f = fixture_of("notes", Bounds { max_subscriptions: 3, ..Bounds::default() }, config).await;
+    f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
+    let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
+    let take = async || f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    let subscribe = |id| Outgoing::Subscribe {
+        id,
+        stream: "feed".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    // Answered at once, before any window.
+    let pinged = async |ws: &mut Raw, codec: &mut ClientCodec| {
+        send(ws, codec, Outgoing::Ping).await;
+        let asked = tokio::time::Instant::now();
+        loop {
+            match next(ws, codec).await.unwrap() {
+                Incoming::Pong { .. } => break,
+                m => assert!(!matches!(m, Incoming::Window { .. } | Incoming::Error { .. }), "{m:?}"),
+            }
+        }
+        assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    };
+    let (mut ws, mut codec) = raw(&f).await;
+    pinged(&mut ws, &mut codec).await;
+
+    let mut taken = take().await;
+    for id in [1, 2, 3, 2] {
+        send(&mut ws, &mut codec, subscribe(id)).await;
+    }
+    // Those that wait count, too.
+    send(&mut ws, &mut codec, subscribe(4)).await;
+    assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::StreamError { id: 4, kind: ErrorKind::Quota, .. }));
+    send(&mut ws, &mut codec, Outgoing::Unsubscribe { id: 3 }).await;
+    for version in 1..=2 {
+        pinged(&mut ws, &mut codec).await;
+        drop(taken);
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let Incoming::Window { id, list_version, .. } = answer(&mut ws, &mut codec).await else {
+                panic!("refused")
+            };
+            assert_eq!(list_version, version);
+            got.push(id);
+        }
+        got.sort_unstable();
+        assert_eq!(got, [1, 2]);
+        // Nothing else comes.
+        pinged(&mut ws, &mut codec).await;
+        assert_eq!(held(&f).await, 0);
+        taken = take().await;
+        f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // A connection that ends gives its places up.
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(taken);
+    assert_eq!(held(&f).await, 0);
+}
+
 /// With its account's memory for reads taken, a device's requests are refused with a time to come back, about the pull
 /// or the connection. A live update it can't be sent is tried again, and closes the connection when memory stays taken.
 /// With memory free, all is as ever.
@@ -332,10 +400,10 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     let taken = take().await;
     send(&mut ws, &mut codec, Outgoing::Pull { space: f.space, after: Seq::ZERO }).await;
     assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, Some(About::Pull(f.space))));
+    // The device asks for a window once: that is tried again here.
     send(&mut ws, &mut codec, subscribe(2)).await;
-    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None));
+    tokio::time::sleep(Duration::from_millis(700)).await;
     drop(taken);
-    send(&mut ws, &mut codec, subscribe(2)).await;
     assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { id: 2, .. }));
 
     // The windows it follows are published again, and there is no memory to read them for a while.

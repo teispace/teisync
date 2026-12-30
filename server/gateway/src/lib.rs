@@ -48,6 +48,7 @@ mod shares;
 mod signal;
 mod support;
 mod tls;
+mod waits;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -101,6 +102,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument;
+use waits::{Waited, Waits, WindowRead};
 
 /// The shortest and longest wait a shut-down server asks of its devices, so they don't all come back at once.
 const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
@@ -228,9 +230,9 @@ impl FailedReads {
         *times < MAX_FAILED_READS
     }
 
-    /// The read to try again first, and when.
-    fn next(&self) -> Option<(Instant, FailedRead)> {
-        self.0.iter().map(|(read, (at, _))| (*at, *read)).min_by_key(|(at, _)| *at)
+    /// The read to try again first, and when, but for those of subscriptions that wait for room ([`Waits`]).
+    fn next(&self, waits: impl Fn(u64) -> bool) -> Option<(Instant, FailedRead)> {
+        self.0.iter().filter(|((id, _), _)| !waits(*id)).map(|(read, (at, _))| (*at, *read)).min_by_key(|(at, _)| *at)
     }
 }
 
@@ -329,6 +331,7 @@ impl Subs<'_> {
         if let Some((_, _, h, _)) = self.windows.0.remove(&id) {
             h.abort();
         }
+        self.windows.1.forget(id);
         self.rules.forget(id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
@@ -376,9 +379,9 @@ impl Provided {
 /// it showing an error.
 const MAX_PROVIDED_IN_FLIGHT: usize = 4;
 
-/// A connection's live windows: subscription id → (stream, params, the bus forwarder).
-#[derive(Default)]
-struct LiveWindows(HashMap<u64, LiveWindow>);
+/// A connection's live windows: subscription id → (stream, params, the bus forwarder); and those that wait for room to be
+/// read.
+struct LiveWindows(HashMap<u64, LiveWindow>, Waits);
 
 /// A subscription's stream, its parameters, the task forwarding its announcements, and the fingerprints of the
 /// records the device holds for it (so a new list sends only what changed).
@@ -971,7 +974,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return;
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
-        let mut windows = LiveWindows::default();
+        let (waited_tx, mut waited_rx) = mpsc::channel(1);
+        let mut windows = LiveWindows(HashMap::new(), Waits::new(waited_tx));
         let (provided_tx, mut provided_rx) = mpsc::channel::<ProvidedAnswer>(MAX_PROVIDED_IN_FLIGHT);
         let provided = Provided { tx: provided_tx, asks: std::sync::Mutex::default() };
         let (rule_tx, mut rule_rx) = mpsc::channel::<RulePoke>(self.bounds.send_frames);
@@ -1011,7 +1015,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return self.go_elsewhere(&mut conn).await;
         }
         loop {
-            let again = rules.2.next();
+            let again = rules.2.next(|id| windows.1.has(id));
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
@@ -1059,6 +1063,11 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         true
                     };
                     if !ok {
+                        return;
+                    }
+                }
+                Some(waited) = waited_rx.recv() => {
+                    if !self.window_waited(&mut conn, &session, waited, &mut windows, &win_tx, &mut rules.2).await {
                         return;
                     }
                 }
@@ -1507,13 +1516,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         op: &'static str,
         start: Instant,
     ) -> bool {
-        // Windows the app's backend is ranking, or waiting their turn, count too: each becomes a live window.
+        // Windows the app's backend is ranking, or waiting their turn or for room, count too: each becomes a live window.
         let (held, ranking) = {
             let asks = subs.provided.asks();
             let new = |i: &u64| !subs.windows.0.contains_key(i);
-            let ranking =
-                asks.asking.iter().filter(|i| new(i)).count() + asks.waiting.iter().filter(|w| new(&w.id)).count();
-            let held = |i: &u64| asks.asking.contains(i) || asks.waiting.iter().any(|w| w.id == *i);
+            let ranking = asks.asking.iter().filter(|i| new(i)).count()
+                + asks.waiting.iter().filter(|w| new(&w.id)).count()
+                + subs.windows.1.ids().filter(new).count();
+            let held =
+                |i: &u64| asks.asking.contains(i) || asks.waiting.iter().any(|w| w.id == *i) || subs.windows.1.has(*i);
             (if let Outgoing::Subscribe { id, .. } = &msg { held(id) } else { false }, ranking)
         };
         if let Outgoing::Subscribe { id, .. } = &msg
@@ -1536,6 +1547,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return false;
             }
             if matches!(ruled, Ok(Some(_))) {
+                subs.windows.1.forget(id);
                 let (stream, params) = (stream.clone(), params.clone());
                 subs.rules.0.entry(id).or_insert_with(|| LiveRule::new(stream, params));
             }
@@ -1603,40 +1615,83 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Reads the window of a subscription (as the provider `ranked` it, else as it is published), sends it (or why there
-    /// is none) and follows its announcements: also when it is refused as too large.
+    /// Reads the window of a subscription (as the provider `ranked` it, else as it is published) and sends it; without room
+    /// for it now, once there is some, beside the connection's loop.
     async fn window(
         &self,
         conn: &mut Conn,
         session: &Session,
-        WindowAsk { id, stream, params, have, op, start }: WindowAsk,
+        ask: WindowAsk,
         ranked: Option<Result<Ranked, CoreError>>,
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) -> bool {
-        let mut room = None;
-        let result = async {
-            let ranked = match ranked {
-                Some(ranked) => ranked?,
-                None => Ranked::Published,
-            };
-            if !matches!(ranked, Ranked::Refused(_)) {
-                room = Some(self.server.reads().reserve(reads_as(session), WINDOW_ROOM).await?);
+        let ranked = ranked.unwrap_or(Ok(Ranked::Published));
+        // What it waited for before is answered by this.
+        windows.1.forget(ask.id);
+        let (reads, by) = (self.server.reads(), reads_as(session));
+        let room = match &ranked {
+            Ok(Ranked::Refused(_)) | Err(_) => None,
+            Ok(_) => reads.reserve_now(by, WINDOW_ROOM),
+        };
+        match ranked {
+            Ok(ranked) if room.is_none() && !matches!(ranked, Ranked::Refused(_)) => {
+                windows.1.wait(reads.clone(), by, ask.id, WindowRead::Ask(Box::new((ask, ranked))));
+                true
             }
-            self.server.read_window(session, id, &stream, &params, ranked, &have).await
+            ranked => self.asked_window(conn, session, (ask, ranked), room, windows, win_tx).await,
         }
-        .await;
+    }
+
+    /// Goes on with a window whose wait for room ended. Without any however often it was tried, the connection closes;
+    /// `false` ends it.
+    async fn window_waited(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        waited: Waited,
+        windows: &mut LiveWindows,
+        win_tx: &mpsc::Sender<u64>,
+        failed: &mut FailedReads,
+    ) -> bool {
+        if !windows.1.ended(&waited) {
+            return true;
+        }
+        match (waited.read, waited.room) {
+            (WindowRead::Ask(asked), Ok(room)) => {
+                let (ask, ranked) = *asked;
+                self.asked_window(conn, session, (ask, Ok(ranked)), Some(room), windows, win_tx).await
+            }
+            (WindowRead::Again, Ok(room)) => {
+                self.published_again(conn, session, waited.id, room, windows, failed).await
+            }
+            (read, Err(full)) => {
+                if let WindowRead::Ask(asked) = read {
+                    metrics().request(asked.0.op, false, asked.0.start.elapsed());
+                }
+                conn.reads_failed(&full.into()).await
+            }
+        }
+    }
+
+    /// Reads the window of a subscription in its `room`, sends it (or why there is none) and follows its announcements:
+    /// also when it is refused as too large.
+    async fn asked_window(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        (WindowAsk { id, stream, params, have, op, start }, ranked): ProvidedAnswer,
+        room: Option<ReadRoom>,
+        windows: &mut LiveWindows,
+        win_tx: &mpsc::Sender<u64>,
+    ) -> bool {
+        let result = async { self.server.read_window(session, id, &stream, &params, ranked?, &have).await }.await;
         metrics().request(op, result.is_ok(), start.elapsed());
         // The device said what it holds: that is what counts from now on, whatever the answer.
         if let Some(w) = windows.0.get_mut(&id) {
             w.3 = result.as_ref().map(|(_, held)| held.listed.iter().copied().collect()).unwrap_or_default();
         }
         match result {
-            Err(CoreError::ReadsFull(full)) => {
-                // About the connection, as for a rate limit: the device comes back and subscribes again.
-                conn.reads_full(&full, None).await;
-                true
-            }
             Ok((reply, held)) => {
                 // One refused as too large is followed too: the app may publish a smaller one.
                 if let Some(space) = held.space {
@@ -1648,6 +1703,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 conn.send_held(vec![reply], room).await
             }
             Err(e) => {
+                drop(room);
                 log_failure("subscribe", &e);
                 conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await
             }
@@ -1768,9 +1824,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Sends subscription `id`'s window again, as published now. Only a published one: a poke never makes every
-    /// subscriber's connection call the app's backend. A read that fails, also for want of memory, is tried again later;
-    /// one that keeps failing closes the connection. `false` ends the connection.
+    /// Sends subscription `id`'s window again, as published now; without room for it now, once there is some, beside the
+    /// connection's loop. `false` ends the connection.
     async fn reread_window(
         &self,
         conn: &mut Conn,
@@ -1779,17 +1834,37 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         windows: &mut LiveWindows,
         failed: &mut FailedReads,
     ) -> bool {
+        // One that waits is read as it is then.
+        if windows.1.has(id) {
+            return true;
+        }
+        let (reads, by) = (self.server.reads(), reads_as(session));
+        let Some(room) = reads.reserve_now(by, WINDOW_ROOM) else {
+            windows.1.wait(reads.clone(), by, id, WindowRead::Again);
+            return true;
+        };
+        self.published_again(conn, session, id, room, windows, failed).await
+    }
+
+    /// Reads subscription `id`'s window in `room` and sends what is new. Only a published one: a poke never makes every
+    /// subscriber's connection call the app's backend. A read that fails is tried again later; one that keeps failing
+    /// closes the connection. `false` ends the connection.
+    async fn published_again(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        id: u64,
+        room: ReadRoom,
+        windows: &mut LiveWindows,
+        failed: &mut FailedReads,
+    ) -> bool {
         let Some((stream, params, _, have)) = windows.0.get_mut(&id) else {
             failed.0.remove(&(id, None));
             return true;
         };
         let known = teisync_server_core::Have::exact(have.iter().copied());
-        let read = async {
-            let room = self.server.reads().reserve(reads_as(session), WINDOW_ROOM).await?;
-            Ok::<_, CoreError>((self.server.published_window(session, id, stream, params, &known).await?, room))
-        };
-        match read.await {
-            Ok((window, room)) => {
+        match self.server.published_window(session, id, stream, params, &known).await {
+            Ok(window) => {
                 failed.0.remove(&(id, None));
                 let Some((reply, held)) = window else { return true };
                 // Refused, the device keeps what it has.
@@ -1799,6 +1874,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 conn.send_held(vec![reply], Some(room)).await
             }
             Err(e) => {
+                drop(room);
                 log_failure("subscribe", &e);
                 failed.failed((id, None), Instant::now()) || conn.reads_failed(&e).await
             }
@@ -2177,7 +2253,7 @@ mod tests {
         let mut now = Instant::now();
         for pause in [1, 2, 4, 8] {
             assert!(failed.failed((1, None), now));
-            let (at, read) = failed.next().unwrap();
+            let (at, read) = failed.next(|_| false).unwrap();
             assert_eq!((at.duration_since(now).as_secs(), read), (pause, (1, None)));
             now = at;
         }
