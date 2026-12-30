@@ -197,6 +197,8 @@ pub struct WindowHeld {
     pub space: Option<SpaceId>,
     /// The fingerprints of its records on the device (of a refused window: those found so far).
     pub listed: Vec<u64>,
+    /// The key and version it was published under; `None` for a provider's window.
+    pub published: Option<(String, u64)>,
 }
 
 /// A subscription's window before its records are read ([`Server::rank_window`]).
@@ -915,37 +917,50 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
         have: &Have,
     ) -> Result<Option<(Incoming, WindowHeld)>, CoreError> {
-        let Some(w) = self.published(session, stream, params).await? else { return Ok(None) };
+        let Some((key, w)) = self.published(session, stream, params).await? else { return Ok(None) };
         let (listed_ids, next_cursor) = match window_page(&w.ids, w.version, params) {
             Ok(page) => page,
             Err((kind, message)) => {
                 return Ok(Some((Incoming::StreamError { id, kind, message }, WindowHeld::default())));
             }
         };
-        self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await.map(Some)
+        let (reply, held) = self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await?;
+        Ok(Some((reply, WindowHeld { published: Some((key, w.version)), ..held })))
     }
 
-    /// The published window a subscription reads: the `key` parameter's, else the account's, else everyone's.
+    /// Whether the window a subscription reads was published again since `held` was read. Asked once the subscription's
+    /// place on the bus is taken: a publish before that was announced to nobody.
+    pub async fn published_since(
+        &self,
+        session: &Session,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+        held: &WindowHeld,
+    ) -> Result<bool, CoreError> {
+        let now = self.published(session, stream, params).await?;
+        Ok(now.is_some_and(|(key, w)| held.published != Some((key, w.version))))
+    }
+
+    /// The published window a subscription reads, with its key: the `key` parameter's, else the account's, else
+    /// everyone's.
     async fn published(
         &self,
         session: &Session,
         stream: &str,
         params: &BTreeMap<String, Value>,
-    ) -> Result<Option<teisync_storage::StoredWindow>, CoreError> {
+    ) -> Result<Option<(String, teisync_storage::StoredWindow)>, CoreError> {
         let mut keys = Vec::with_capacity(3);
         if let Some(Value::Text(k)) = params.get("key") {
             keys.push(k.clone());
         }
         keys.push(account_key(session.account));
         keys.push(String::new());
-        let mut found = None;
-        for k in &keys {
-            if let Some(w) = self.store.window_get(session.tenant, stream, k).await? {
-                found = Some(w);
-                break;
+        for k in keys {
+            if let Some(w) = self.store.window_get(session.tenant, stream, &k).await? {
+                return Ok(Some((k, w)));
             }
         }
-        Ok(found)
+        Ok(None)
     }
 
     /// A window the provider ranks (design §6.4): asked with the subscription's parameters and page, and
@@ -1029,7 +1044,7 @@ impl<S: SyncStore> Server<S> {
         // Refused, with the fingerprints of the records the device has.
         let too_large = |held: Vec<u64>| {
             let message = "this window's records are too large to send".to_owned();
-            let held = WindowHeld { space: Some(space), listed: held };
+            let held = WindowHeld { space: Some(space), listed: held, published: None };
             (Incoming::StreamError { id, kind: ErrorKind::TooLarge, message }, held)
         };
         let mut left: Vec<RecordKey> = listed_ids.to_vec();
@@ -1105,7 +1120,7 @@ impl<S: SyncStore> Server<S> {
         if fitting(&reply, sending)?.is_some() {
             return Ok(too_large(held));
         }
-        Ok((reply, WindowHeld { space: Some(space), listed }))
+        Ok((reply, WindowHeld { space: Some(space), listed, published: None }))
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device

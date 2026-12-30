@@ -92,7 +92,7 @@ use teisync_foundation::{
 };
 use teisync_server_core::{
     CatchUp, ConnBuckets, CoreError, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBy, ReadRoom, ReadsFull,
-    RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, retry_after_ms,
+    RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, WindowHeld, retry_after_ms,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -1553,7 +1553,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     if let Some(c) = &conn.cell {
                         c.window(id, &stream);
                     }
-                    self.follow_window(session, id, space, stream, params, held.listed, windows, win_tx).await;
+                    self.follow_window(session, id, space, stream, params, held, windows, win_tx).await;
                 }
                 conn.send_held(vec![reply], room).await
             }
@@ -1808,8 +1808,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         conn.send(answer.msgs).await
     }
 
-    /// Follows a window's announcements for subscription `id`, so a new publish reaches the device. `listed` is what
-    /// the device holds of it; later lists send only what differs from it.
+    /// Follows a window's announcements for subscription `id`, so a new publish reaches the device, one since `held` was
+    /// read too. `held` is what the device holds of it; later lists send only what differs from it.
     #[allow(clippy::too_many_arguments)]
     async fn follow_window(
         &self,
@@ -1818,7 +1818,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         space: SpaceId,
         stream: String,
         params: BTreeMap<String, Value>,
-        listed: Vec<u64>,
+        held: WindowHeld,
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) {
@@ -1827,8 +1827,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return;
         }
         let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, space, &stream)).await else { return };
+        // Not known is read again, as published.
+        let missed = self.server.published_since(session, &stream, &params, &held).await.unwrap_or(true);
         let tx = win_tx.clone();
         let h = tokio::spawn(async move {
+            if missed && tx.send(id).await.is_err() {
+                return;
+            }
             while let Some(d) = sub.next().await {
                 if matches!(d, Delivery::Lagged { .. }) {
                     metrics().bus_lagged("window");
@@ -1838,7 +1843,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             }
         });
-        windows.0.insert(id, (stream, params, h, listed.into_iter().collect()));
+        windows.0.insert(id, (stream, params, h, held.listed.into_iter().collect()));
     }
 
     /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.
