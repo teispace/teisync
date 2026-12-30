@@ -66,7 +66,8 @@ use teisync_store::Store;
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::http::{hex, json, unhex};
-use crate::{Cmd, Error};
+use crate::sync_info::LastError;
+use crate::{Cmd, Error, SyncError};
 
 /// The longest the key task sleeps when nothing happens: a safety net for an event it missed. Events wake it at
 /// once (keys or membership changed, a token, start and stop, a reconnect, a box key due), so an idle phone isn't
@@ -76,6 +77,8 @@ const IDLE: Duration = Duration::from_secs(60 * 60);
 /// once.
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
+/// The longest pause while this device's first registration is on its way: its changes to private spaces wait for it.
+const REGISTER_RETRY_MAX: Duration = Duration::from_secs(15);
 /// While wraps wait for a box key this device has no grant of yet (it joined after the account's box moved), it
 /// asks for the account box again after this, doubling up to [`BOX_RETRY_MAX`]: another device of the account
 /// adds a grant once it sees this one announce itself.
@@ -260,6 +263,10 @@ pub(crate) struct Keys {
     mls_looked: AtomicU64,
     /// Counts key events this device received (see [`Keys::caught_up`]).
     received: Arc<watch::Sender<u64>>,
+    /// Why sync last stopped working, as the app reads it: a refused registration is one.
+    last_error: LastError,
+    /// The registration refused last, as `last_error` says it.
+    refused: Mutex<Option<SyncError>>,
     /// The account moved to another root key here: this client does no more key work (open it again with the new
     /// key).
     retired: AtomicBool,
@@ -297,10 +304,12 @@ pub(crate) struct KeysParts {
     pub(crate) cmds: mpsc::UnboundedSender<Cmd>,
     pub(crate) changed: Arc<Notify>,
     pub(crate) received: Arc<watch::Sender<u64>>,
+    pub(crate) last_error: LastError,
 }
 
 impl Keys {
     pub(crate) fn new(p: KeysParts) -> Result<Self, Error> {
+        p.ring.await_registration();
         Ok(Self {
             http: crate::http::client()?,
             url: p.url.trim_end_matches('/').to_owned(),
@@ -318,6 +327,8 @@ impl Keys {
             #[cfg(feature = "mls")]
             mls_looked: AtomicU64::new(0),
             received: p.received,
+            last_error: p.last_error,
+            refused: Mutex::new(None),
             retired: AtomicBool::new(false),
             start_refused: Mutex::new(HashSet::new()),
             policy_refused: Mutex::new(HashSet::new()),
@@ -358,8 +369,9 @@ impl Keys {
         let cert = self.ring.cert(self.clock.now_ms()).to_bytes().map_err(keys_err)?;
         let card = self.ring.card().map_err(Error::Keys)?.to_bytes().map_err(keys_err)?;
         let body = json!({ "cert": hex(&cert), "card": hex(&card) });
-        json(self.http.post(format!("{}/v1/devices", self.url)).bearer_auth(self.token()).json(&body).send().await)
-            .await?;
+        let sent =
+            self.http.post(format!("{}/v1/devices", self.url)).bearer_auth(self.token()).json(&body).send().await;
+        self.registration_answered(json(sent).await.map(drop))?;
         *done = true;
         drop(done);
         // The server lists this device with its ML-KEM key from now on, so a classic grant to it is a downgrade.
@@ -370,6 +382,34 @@ impl Keys {
         // Catch up with a box key the account moved to while this device was away.
         self.sync_box().await?;
         Ok(())
+    }
+
+    /// The server answered the registration. Taken, or refused for good: sealed changes go up from now on (the server
+    /// says what becomes of them), and a refusal shows in [`crate::SyncInfo::last_error`]. After any other failure they
+    /// wait for the next try.
+    fn registration_answered(&self, answer: Result<(), Error>) -> Result<(), Error> {
+        let refused = match &answer {
+            Ok(()) => None,
+            Err(e @ Error::Server { status: 400 | 403, message, .. }) => {
+                let message = format!("the server didn't register this device: {message}");
+                Some(SyncError { kind: e.kind(), message })
+            }
+            Err(_) => return answer,
+        };
+        let before = {
+            let mut last = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *last, refused.clone())
+        };
+        {
+            let mut shown = self.last_error.lock().unwrap_or_else(PoisonError::into_inner);
+            if refused.is_some() || before.is_some() && *shown == before {
+                *shown = refused;
+            }
+        }
+        if self.ring.registration_answered() {
+            let _ = self.cmds.send(Cmd::KeysChanged);
+        }
+        answer
     }
 
     /// Takes the account's newest box keys from the server, when it has newer ones than this device.
@@ -892,7 +932,8 @@ impl Keys {
         let unserved =
             self.ring.wants_box() && self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0 <= started;
         let timers = if unserved { self.turn_wait() } else { self.box_wait() };
-        retry_after(failures).min(timers)
+        let max = if self.ring.registered() { RETRY_MAX } else { REGISTER_RETRY_MAX };
+        retry_after(failures).min(timers).min(max)
     }
 
     async fn announce(&self) -> Result<(), Error> {
@@ -1720,6 +1761,7 @@ mod tests {
             cmds,
             changed: changed.clone(),
             received: Arc::new(watch::channel(0).0),
+            last_error: LastError::default(),
         })
         .unwrap();
         (Arc::new(keys), changed)
@@ -2063,6 +2105,9 @@ mod tests {
 
         let due = |at| keys.box_retry.lock().unwrap().0 = at;
         let now = std::time::Instant::now();
+        due(now);
+        assert_eq!(keys.failed_wait(5, now), REGISTER_RETRY_MAX, "changes may wait for the first registration");
+        assert!(keys.ring.registration_answered() && !keys.ring.registration_answered());
         due(now + Duration::from_secs(8));
         assert_eq!(keys.failed_wait(1, now), RETRY, "the back-off ends first");
         let wait = keys.failed_wait(5, now);

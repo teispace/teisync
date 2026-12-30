@@ -3254,7 +3254,8 @@ lines each.
 - **For app screens:**
   - `sync_info()` (`SYNC_INFO`): the status, how many local changes and file uploads wait to reach the server, how
     many changes it refused, and why sync last stopped working (an unreachable server, a refused token, a rate
-    limit) until it is live again. The changes stream sets `outbox` when what waits moves (a write, the server
+    limit) until it is live again, or that the server refused to register this device: its changes to private spaces
+    wait then, nothing is undone. The changes stream sets `outbox` when what waits moves (a write, the server
     taking or refusing a change, a discard, an upload queued or finished), alone when no data changed;
     `observeSyncInfo` re-reads on that and on every status.
   - `conflicts(space, collection, id)` and `conflicted(space, collection)` (`CONFLICTS`, `CONFLICTED`): the open

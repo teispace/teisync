@@ -1260,6 +1260,7 @@ impl SyncEngine {
             || waiting
             || self.resnapshot.contains(&space)
             || self.key_gate.contains(&space)
+            || self.keyring.is_private(space) && !self.keyring.registered()
         {
             return Ok(());
         }

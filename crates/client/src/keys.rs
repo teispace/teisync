@@ -234,6 +234,8 @@ pub struct StoreKeyring {
     /// The keyring moved to another root key ([`StoreKeyring::adopt_identity`]): it takes no more key events, and
     /// the client opens again with the new key.
     retired: AtomicBool,
+    /// This device's first registration is on the way: nothing sealed goes up before the server answers it.
+    registering: AtomicBool,
     /// When a space's keys move to an MLS group, and how often an MLS space gets a post-quantum rotation (#186).
     group_keys: RwLock<GroupKeysPolicy>,
     /// This device's MLS groups (#186).
@@ -427,6 +429,7 @@ impl StoreKeyring {
             device_id,
             state: RwLock::new(st),
             retired: AtomicBool::new(false),
+            registering: AtomicBool::new(false),
             group_keys: RwLock::new(GroupKeysPolicy::default()),
             #[cfg(feature = "mls")]
             mls: crate::mls::MlsState::default(),
@@ -506,6 +509,18 @@ impl StoreKeyring {
         store.set_keyring_secret(PQ_REGISTERED, &[1])?;
         self.write(|s| s.pq_registered = true);
         Ok(())
+    }
+
+    /// This device is about to be registered by its host: unless it was before, nothing it seals goes up until
+    /// [`Self::registration_answered`].
+    pub fn await_registration(&self) {
+        self.registering.store(!self.read(|s| s.pq_registered).unwrap_or(false), Ordering::Relaxed);
+    }
+
+    /// The server answered the registration: it took it, or refused it for good (then it judges what is pushed). Returns
+    /// whether changes may have waited for that.
+    pub fn registration_answered(&self) -> bool {
+        self.registering.swap(false, Ordering::Relaxed)
     }
 
     /// The generation of the account's box key this device holds (0: the one derived from the root key).
@@ -2837,6 +2852,10 @@ fn current_epoch(s: &State, space: SpaceId) -> Option<u32> {
 }
 
 impl Keyring for StoreKeyring {
+    fn registered(&self) -> bool {
+        !self.registering.load(Ordering::Relaxed)
+    }
+
     fn is_private(&self, space: SpaceId) -> bool {
         self.read(|s| s.private.contains(&space)).unwrap_or(false)
     }

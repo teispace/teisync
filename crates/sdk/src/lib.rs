@@ -469,6 +469,9 @@ impl teisync_client::Keyring for Ring {
     fn device_keys(&self) -> Option<Arc<teisync_crypto::keys::DeviceKeys>> {
         self.inner.device_keys()
     }
+    fn registered(&self) -> bool {
+        self.inner.registered()
+    }
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<keys::SignPublic> {
         self.inner.device_public(space, device)
     }
@@ -632,6 +635,7 @@ impl Client {
                     cmds: cmds.clone(),
                     changed: keys_changed.clone(),
                     received,
+                    last_error: d.last_error(),
                 })?);
                 rt.spawn(private::Keys::run(Arc::downgrade(&k), keys_changed, status.clone()));
                 Some(k)
