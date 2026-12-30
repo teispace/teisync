@@ -400,6 +400,7 @@ impl Store {
 
     /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
     /// most `records` records each. Writes nothing when they can't be cut into changes a server takes.
+    /// Each change is a transaction of its own: when one fails, those before it stay written.
     pub(crate) fn write_ops(
         &mut self,
         space: SpaceId,
@@ -410,7 +411,10 @@ impl Store {
     ) -> Result<(), StoreError> {
         // The server can't read a private space, so it checks no refs there.
         let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
-        for ops in crate::split::split(&self.schema, ops, records, strict)? {
+        let redirect = |(coll, rec): (CollectionId, RecordId)| {
+            Ok(load_visible(&self.conn, &self.schema, space, coll, rec)?.and_then(|r| r.redirect))
+        };
+        for ops in crate::split::split(&self.schema, ops, records, strict.then_some(&redirect))? {
             self.write(space, |w| {
                 w.mutation(mutation, 1, args.clone());
                 ops.into_iter().try_for_each(|op| w.push_op(op))

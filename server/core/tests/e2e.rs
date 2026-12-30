@@ -698,6 +698,72 @@ async fn an_import_of_several_changes_keeps_strict_refs() {
     assert_eq!(s.list(into, "note", false).unwrap().len(), 150);
 }
 
+/// A strict ref to a record that is redirected (design §4.3) counts when the record its redirects lead to is live. In a
+/// move or an import of several changes, what makes that one live, or a redirect that leads to a live one, goes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn several_changes_keep_strict_refs_through_redirects() {
+    let schema = "version = 1\n[collections.note]\nid = 1\n\
+                  fields = { next = { tag = 1, type = \"ref<note>\", strict = true } }\n";
+    for (import, restored) in [(false, true), (false, false), (true, false)] {
+        let account = AccountId::new_random();
+        let mut w = World::with_schema(&[account], schema).await;
+        let admin = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+        let (team, to) = (w.space(SpaceMode::Readable, admin()).await, w.space(SpaceMode::Readable, admin()).await);
+        w.act(0, Event::Start).await;
+        let s = &mut w.devs[0].store;
+        let from = if import { s.create_local_space("guest").unwrap() } else { team };
+        let n = if import { 150 } else { teisync_merge::MAX_CHANGE_OPS + 50 };
+        let [live, trashed, pointed] = [1, 2, 3].map(teisync_foundation::RecordId::new_v7);
+        let ids: Vec<_> = (0..n as u64).map(|i| teisync_foundation::RecordId::new_v7(10 + i)).collect();
+        // The target has a record redirected to one in Trash.
+        s.write(to, |x| {
+            [live, trashed, pointed].iter().try_for_each(|id| x.create_with_id("note", *id, []))?;
+            x.redirect("note", pointed, trashed)?;
+            x.delete("note", trashed)
+        })
+        .unwrap();
+        if restored {
+            // It is in Trash too, and the move restores both.
+            s.write(to, |x| x.delete("note", pointed)).unwrap();
+            s.write(from, |x| [trashed, pointed].iter().try_for_each(|id| x.create_with_id("note", *id, []))).unwrap();
+        } else {
+            // The source redirects it to a live one.
+            s.write(from, |x| {
+                x.create_with_id("note", pointed, [])?;
+                x.redirect("note", pointed, live)
+            })
+            .unwrap();
+        }
+        let next = || [("next", Value::Uuid(*pointed.as_bytes()))];
+        for ids in ids.chunks(5_000) {
+            s.write(from, |x| ids.iter().try_for_each(|id| x.create_with_id("note", *id, next()))).unwrap();
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        w.act(0, Event::LocalWrite(team)).await;
+
+        let s = &mut w.devs[0].store;
+        if import {
+            assert_eq!(s.import_local(from, to).unwrap().records, n + 1);
+        } else {
+            let mut records = vec![pointed];
+            records.extend(&ids);
+            records.extend(restored.then_some(trashed));
+            let records: Vec<_> =
+                records.into_iter().map(|id| teisync_store::RecordRef { collection: "note".into(), id }).collect();
+            assert_eq!(s.move_records(from, to, &records).unwrap(), records.len());
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        let refused: Vec<_> = s.couldnt_sync().unwrap().into_iter().map(|(_, code, why)| (code, why)).collect();
+        assert_eq!(refused, [], "import {import}, restored {restored}");
+        assert_eq!(s.pending(to, 10).unwrap(), vec![]);
+        for id in &ids {
+            let row = s.get(to, "note", *id).unwrap().unwrap();
+            assert_eq!((row.deleted, row.get("next")), (false, Value::Uuid(*pointed.as_bytes())));
+        }
+    }
+}
+
 /// A 1 Hz GPS track from second `t0`: time (ms), latitude and longitude (degrees × 10⁷), altitude (cm) and speed
 /// (cm/s), with a little noise, as a phone records a ride.
 fn track(t0: i64, n: i64) -> teisync_foundation::Points {
