@@ -39,7 +39,8 @@ pub const MAX_FETCH_MONTHS: usize = 100;
 /// The most changes one page of [`Server::fetch_months`] holds, and its size when the caller doesn't say.
 pub const MAX_MONTH_PAGE: u32 = 500;
 
-/// The most bytes of changes one page of [`Server::fetch_months`] holds (one change past it at the least).
+/// The most bytes of changes one page of [`Server::fetch_months`], or one step of [`Server::backfill_months`], holds
+/// (one change at the least).
 const MONTH_PAGE_BYTES: u32 = 4 << 20;
 
 /// What a fetch of a private space's changes by month found ([`Server::fetch_months`]).
@@ -396,7 +397,7 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// One step of the months back-fill of a private space (design §6.3, load by recency): reads at most `rows` changes
-    /// after its mark ([`MonthsBehind::indexed`]), indexes the ones that carry a months index and have no index rows (a
+    /// (and at most 4 MiB, one change at the least) after its mark ([`MonthsBehind::indexed`]), indexes the ones that carry a months index and have no index rows (a
     /// node without this build took them), and moves the mark past what it read, in one transaction with the rows. A
     /// step that is lost leaves the mark where it was, and the next one reads the same changes again.
     pub async fn backfill_months(
@@ -407,7 +408,8 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<MonthsStep, CoreError> {
         let space = &behind.space;
         let after = behind.indexed.max(Seq(space.floor.0.saturating_sub(1)));
-        let page = self.store.changes_after(tenant, space.id, after, teisync_storage::Limit::rows(rows)).await?;
+        let limit = teisync_storage::Limit { rows, bytes: MONTH_PAGE_BYTES };
+        let page = self.store.changes_after(tenant, space.id, after, limit).await?;
         let read = page.changes.len() as u64;
         // An empty page read to the head: what was left after the mark has gone from the log (a deleted series).
         let through = page.changes.last().map_or(page.head, |c| c.seq);

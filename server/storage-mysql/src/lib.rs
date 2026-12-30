@@ -1193,20 +1193,8 @@ impl SyncStore for MyStore {
         let s = behind.space.id;
         retried("index_months", || async move {
             let mut tx = self.write_tx().await?;
-            let mut added = 0;
-            for chunk in rows.chunks(CHUNK) {
-                let mut p = Vec::with_capacity(chunk.len() * 4);
-                for (seq, month) in chunk {
-                    p.extend([b(t.as_bytes()), b(s.as_bytes()), b(month), u(seq.0)]);
-                }
-                let sql = format!(
-                    "INSERT IGNORE INTO change_months (tenant_id, space_id, month, change_seq) VALUES {}",
-                    marks(chunk.len(), 4)
-                );
-                tx.exec_drop(sql, p).await.my()?;
-                added += tx.affected_rows();
-            }
-            // Last, so the space's row, which its writers wait for, is locked only until the commit.
+            // The space's row first, as every other write takes it: a series delete holds it while it deletes from
+            // `change_months`, so the rows first would deadlock with it.
             tx.exec_drop(
                 "UPDATE spaces SET months_seq = ? WHERE tenant_id = ? AND space_id = ? AND months_seq = ?
                    AND created = ? AND seq >= ?",
@@ -1224,6 +1212,19 @@ impl SyncStore for MyStore {
             if tx.affected_rows() == 0 {
                 tx.rollback().await.my()?;
                 return Ok(None);
+            }
+            let mut added = 0;
+            for chunk in rows.chunks(CHUNK) {
+                let mut p = Vec::with_capacity(chunk.len() * 4);
+                for (seq, month) in chunk {
+                    p.extend([b(t.as_bytes()), b(s.as_bytes()), b(month), u(seq.0)]);
+                }
+                let sql = format!(
+                    "INSERT IGNORE INTO change_months (tenant_id, space_id, month, change_seq) VALUES {}",
+                    marks(chunk.len(), 4)
+                );
+                tx.exec_drop(sql, p).await.my()?;
+                added += tx.affected_rows();
             }
             tx.commit().await.my()?;
             Ok(Some(added))

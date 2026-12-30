@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use prost::Message;
 use teisync_client::{Envelope, HeldRules, Keyring, StoreKeyring};
+use teisync_crypto::keys::EpochKey;
 use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId};
 use teisync_merge::{ChangeSet, Op, Record};
 use teisync_proto::pb;
@@ -164,6 +165,13 @@ async fn ask_server(http: &Http, space: SpaceId, ask: &pb::Fetch) -> Result<pb::
     pb::SnapshotPage::decode(bytes.as_ref()).map_err(|_| bad("no SnapshotPage"))
 }
 
+/// The buckets of `months` under each of `keys`, in the order of their own bytes: in the months' order, the server would
+/// read the calendar order of the buckets off the request.
+fn buckets(keys: &[EpochKey], months: &BTreeSet<u32>) -> Vec<[u8; 16]> {
+    let all: BTreeSet<[u8; 16]> = keys.iter().flat_map(|k| months.iter().map(|m| k.blind_month(*m))).collect();
+    all.into_iter().collect()
+}
+
 /// [`fetch`] in a private space: asks for the sealed changes of the months `keys` were made in (their UUIDv7 ids; a
 /// record without one is never evicted there), blinded under each epoch this device holds, page by page, opens them as
 /// the log's changes open, and has the store make the records again from them ([`Store::fetched_changes`]). A change
@@ -180,8 +188,7 @@ async fn fetch_sealed(
     // A month is blinded anew in each epoch (design §7.2): its changes sit under one bucket per epoch they were sealed
     // in, so ask for its bucket under every epoch this device holds a key of. Not up to the current one: there is
     // none while nothing may be sealed (a removal waits for an admin, say), and reading goes on.
-    let keys_held = ring.epoch_keys(space);
-    let buckets: Vec<[u8; 16]> = keys_held.iter().flat_map(|k| months.iter().map(|m| k.blind_month(*m))).collect();
+    let buckets = buckets(&ring.epoch_keys(space), &months);
     if buckets.is_empty() {
         return Ok(ChangeTags::default());
     }
@@ -231,4 +238,23 @@ async fn fetch_sealed(
     }
     restored_meanwhile(&s, epoch.as_deref())?;
     Ok(s.fetched_changes(space, Seq(as_of), &changes, keys, opened)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request names every month under every epoch, in an order that says nothing of the calendar or the epochs.
+    #[test]
+    fn buckets_are_asked_for_in_the_order_of_their_bytes() {
+        let space = SpaceId::new_v7(1);
+        let keys: Vec<EpochKey> = (1..=3).map(|e| EpochKey::generate(space, e).unwrap()).collect();
+        let months: BTreeSet<u32> = (600..650).collect();
+        let got = buckets(&keys, &months);
+        assert_eq!(got.len(), 150, "each month under each epoch, over more than one request");
+        assert!(got.is_sorted());
+        for (k, m) in keys.iter().flat_map(|k| months.iter().map(move |m| (k, m))) {
+            assert!(got.binary_search(&k.blind_month(*m)).is_ok());
+        }
+    }
 }
