@@ -20,8 +20,9 @@ use tracing::{info, warn};
 const EVERY: Duration = Duration::from_secs(3600);
 /// Spaces read per page.
 const SPACES_PAGE: u32 = 200;
-/// Changes read per step; the mark moves after each.
-const CHANGES_PAGE: u32 = 500;
+/// Changes read per step; the mark moves after each. Few, as Postgres and MySQL send a page's rows whole before the
+/// step's byte limit cuts it, and the space's writers wait while a step's rows are added.
+const CHANGES_PAGE: u32 = 64;
 
 /// Starts the back-fill in the background.
 pub(crate) fn start<S: SyncStore>(server: Arc<Server<S>>, tenants: Vec<TenantId>) {
@@ -94,7 +95,7 @@ mod tests {
     use teisync_client::{Envelope, Keyring as _, MemoryKeyring, seal};
     use teisync_crypto::keys::{DeviceKeys, EpochKey};
     use teisync_foundation::{
-        ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SystemClock, Value,
+        ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SeriesKey, SystemClock, Value,
     };
     use teisync_merge::{ChangeSet, Op};
     use teisync_schema::Schema;
@@ -162,10 +163,14 @@ mod tests {
         }
 
         async fn create_space(&self, created_ms: i64) {
+            self.create(self.s, created_ms).await;
+        }
+
+        async fn create(&self, id: SpaceId, created_ms: i64) {
             let new = NewSpace {
                 account: None,
                 capped: false,
-                id: self.s,
+                id,
                 kind: "t".into(),
                 mode: SpaceMode::Private,
                 parent: None,
@@ -175,25 +180,37 @@ mod tests {
             self.store.create_space(self.t, new).await.unwrap();
         }
 
-        /// Stores `n` changes that carry a months index, as a node without this build does: without index rows.
+        /// A change that carries a months index, as a node without this build stores it: without index rows.
+        fn change(&self, device_seq: u64) -> NewChange {
+            NewChange {
+                change_id: ChangeId::new_random(),
+                device_id: self.device,
+                device_seq: DeviceSeq(device_seq),
+                hlc: Hlc::new(1_000, 0),
+                body: self.body.clone(),
+                series: None,
+                kv: None,
+                months: Vec::new(),
+            }
+        }
+
+        async fn commit(&self, s: SpaceId, changes: Vec<NewChange>, series_deleted: Vec<SeriesKey>) {
+            let entries = changes.into_iter().map(BatchEntry::Accept).collect();
+            let w = self.store.begin_write(self.t, s).await.unwrap();
+            w.commit(CommitBatch { entries, series_deleted, ..CommitBatch::default() }).await.unwrap();
+        }
+
+        /// Stores `n` more changes in the space, as a node without this build does.
         async fn old_node_takes(&mut self, n: u64) {
-            let entries = (self.last + 1..=self.last + n)
-                .map(|seq| {
-                    BatchEntry::Accept(NewChange {
-                        change_id: ChangeId::new_random(),
-                        device_id: self.device,
-                        device_seq: DeviceSeq(seq),
-                        hlc: Hlc::new(1_000, 0),
-                        body: self.body.clone(),
-                        series: None,
-                        kv: None,
-                        months: Vec::new(),
-                    })
-                })
-                .collect();
-            let w = self.store.begin_write(self.t, self.s).await.unwrap();
-            w.commit(CommitBatch { entries, ..CommitBatch::default() }).await.unwrap();
+            let changes = (self.last + 1..=self.last + n).map(|seq| self.change(seq)).collect();
+            self.commit(self.s, changes, vec![]).await;
             self.last += n;
+        }
+
+        /// The marks of the spaces that are behind.
+        async fn marks(&self) -> Vec<(SpaceId, Seq)> {
+            let behind = self.store.months_behind(self.t, None, 1_000).await.unwrap();
+            behind.iter().map(|b| (b.space.id, b.indexed)).collect()
         }
 
         /// How many changes a fetch of the ride's month finds.
@@ -247,14 +264,14 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_pass_resumes_where_it_stopped() {
         let mut rig = Rig::new().await;
-        let total = u64::from(CHANGES_PAGE) + 5;
+        let total = 2 * u64::from(CHANGES_PAGE) + 5;
         rig.old_node_takes(total).await;
-        let step = rig.server.backfill_months(rig.t, &rig.behind().await, 100).await.unwrap();
-        assert_eq!((step.read, step.added), (100, 100));
-        assert_eq!(step.next.map(|b| b.indexed), Some(Seq(100)));
+        let step = rig.server.backfill_months(rig.t, &rig.behind().await, 10).await.unwrap();
+        assert_eq!((step.read, step.added), (10, 10));
+        assert_eq!(step.next.map(|b| b.indexed), Some(Seq(10)));
         // The process stops here: the next start knows only what is stored.
-        assert_eq!(rig.behind().await.indexed, Seq(100));
-        assert_eq!(rig.pass().await, Done { read: total - 100, added: total - 100 }, "over more than one page");
+        assert_eq!(rig.behind().await.indexed, Seq(10));
+        assert_eq!(rig.pass().await, Done { read: total - 10, added: total - 10 }, "over more than one page");
         assert_eq!(rig.found().await as u64, total);
     }
 
@@ -287,5 +304,65 @@ mod tests {
         assert_eq!((stale.added, stale.next), (0, None));
         assert_eq!(rig.pass().await, Done { read: 4, added: 4 });
         assert_eq!(rig.found().await, 4);
+    }
+
+    /// When the log's last changes are gone (a deleted series' chunks), the last step reads nothing and still brings the
+    /// mark to the head.
+    #[tokio::test]
+    async fn a_log_whose_tail_is_gone_is_read_to_its_head() {
+        let rig = Rig::new().await;
+        let track = SeriesKey { coll: CollectionId(2), parent: RecordId::new_v7(1) };
+        let chunk = |n| NewChange { series: Some((track, n)), ..rig.change(n) };
+        rig.commit(rig.s, vec![rig.change(1), chunk(2), chunk(3)], vec![]).await;
+        rig.commit(rig.s, vec![], vec![track]).await;
+        let info = rig.store.space(rig.t, rig.s).await.unwrap().unwrap();
+        assert_eq!(info.seq, Seq(3), "the head stays past the one change left");
+        let done = tokio::time::timeout(Duration::from_secs(20), rig.pass()).await.expect("the pass ends");
+        assert_eq!(done, Done { read: 1, added: 1 });
+        assert_eq!(rig.marks().await, [], "the mark is at the head");
+    }
+
+    #[tokio::test]
+    async fn a_pass_goes_over_every_page_of_spaces() {
+        let rig = Rig::new().await;
+        for _ in 0..=SPACES_PAGE {
+            let s = SpaceId::new_v7(2);
+            rig.create(s, 1).await;
+            rig.commit(s, vec![rig.change(1)], vec![]).await;
+        }
+        let n = u64::from(SPACES_PAGE) + 1;
+        assert_eq!(rig.pass().await, Done { read: n, added: n });
+        assert_eq!(rig.marks().await, []);
+    }
+
+    /// A space whose log doesn't read keeps its mark for a later pass; the spaces after it are indexed.
+    #[tokio::test]
+    async fn a_space_that_fails_leaves_the_others_running() {
+        let mut rig = Rig::new().await;
+        rig.old_node_takes(1).await;
+        let after = SpaceId::new_v7(2);
+        assert!(rig.s < after, "the failing space comes first");
+        rig.create(after, 1).await;
+        rig.commit(after, vec![rig.change(1)], vec![]).await;
+        let db = rusqlite::Connection::open(&rig.path).unwrap();
+        let set = "UPDATE changes SET change_id = ?1 WHERE space_id = ?2";
+        assert_eq!(db.execute(set, rusqlite::params![[0u8; 3], rig.s.as_bytes()]).unwrap(), 1);
+        assert_eq!(rig.pass().await, Done { read: 1, added: 1 });
+        assert_eq!(rig.marks().await, [(rig.s, Seq(0))]);
+        // Once it reads again, the next pass indexes it.
+        db.execute(set, rusqlite::params![[7u8; 16], rig.s.as_bytes()]).unwrap();
+        assert_eq!(rig.pass().await, Done { read: 1, added: 1 });
+        assert_eq!((rig.marks().await, rig.found().await), (vec![], 1));
+    }
+
+    /// Large changes make a step shorter: it stops at its byte limit, not at its row limit.
+    #[tokio::test]
+    async fn a_step_reads_a_bounded_number_of_bytes() {
+        let rig = Rig::new().await;
+        let large = |n| NewChange { body: vec![0; 3 << 20], ..rig.change(n) };
+        rig.commit(rig.s, vec![large(1), large(2), rig.change(3)], vec![]).await;
+        let step = rig.server.backfill_months(rig.t, &rig.behind().await, CHANGES_PAGE).await.unwrap();
+        assert_eq!((step.read, step.next.map(|b| b.indexed)), (1, Some(Seq(1))));
+        assert_eq!(rig.pass().await, Done { read: 2, added: 1 });
     }
 }

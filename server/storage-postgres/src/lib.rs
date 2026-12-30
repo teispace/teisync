@@ -1155,8 +1155,7 @@ impl SyncStore for PgStore {
         retried("index_months", || async move {
             let mut client = self.client().await?;
             let tx = client.transaction().await.pg()?;
-            let added = index_months(&tx, t, s, rows).await?;
-            // Last, so the space's row, which its writers wait for, is locked only until the commit.
+            // The space's row first, as every other write takes it, so no two wait for each other.
             let stmt = tx
                 .prepare_cached(
                     "UPDATE spaces SET months_seq = $3 WHERE tenant_id = $1 AND space_id = $2 AND months_seq = $4
@@ -1171,6 +1170,7 @@ impl SyncStore for PgStore {
                 tx.rollback().await.pg()?;
                 return Ok(None);
             }
+            let added = index_months(&tx, t, s, rows).await?;
             tx.commit().await.pg()?;
             Ok(Some(added))
         })
