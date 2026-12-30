@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use sha2::{Digest as _, Sha256};
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{AccountId, Clock, DeviceId, RecordId, SpaceId, TenantId};
@@ -147,8 +148,11 @@ async fn drain<S: SyncStore>(
         serde_json::to_writer(&mut body, &line)?;
         body.push(b'\n');
     }
-    // Named by when and where it starts: a batch written again after a lost acknowledgement replaces itself.
-    let key = format!("{PREFIX}/{epoch}/{:013}-{:020}.jsonl", first.created_ms.max(0), first.pos.0);
+    // Named by when and where it starts, and by what it holds: a batch written again after a lost acknowledgement
+    // replaces itself, and no object replaces one with other events (another node may lease some of these when a put
+    // outlasts its lease).
+    let holds = hex(Sha256::digest(&body).get(..8).unwrap_or_default());
+    let key = format!("{PREFIX}/{epoch}/{:013}-{:020}-{holds}.jsonl", first.created_ms.max(0), first.pos.0);
     let positions: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
     if let Err(e) = objects.put(&key, body).await {
         let mut retry_ms = now;
@@ -301,7 +305,7 @@ fn parsed<T: std::str::FromStr>(event: &Json, field: &str) -> Option<T> {
 }
 
 /// What the lines ask for, each the last word on its subject.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 struct Asked {
     erased: BTreeSet<(TenantId, AccountId)>,
     gone: BTreeSet<(TenantId, SpaceId)>,
@@ -562,11 +566,11 @@ mod tests {
     async fn an_event_the_store_refuses_holds_back_only_its_space() {
         let (store, path) = outbox().await;
         for n in 0..20 {
-            let id = if n == 7 { "bad".to_owned() } else { format!("good {n}") };
+            let id = if n == 7 { "no hex".to_owned() } else { format!("good {n}") };
             space_with(&store, &[id, "after".to_owned()]).await;
         }
         let clock = Later(AtomicU64::new(1_000));
-        let mut puts = Puts(Mutex::default(), Some("bad"));
+        let mut puts = Puts(Mutex::default(), Some("no hex"));
         let mut alone = 0;
         let mut failed = 0;
         // The worker's rounds, one every few seconds.
@@ -585,6 +589,108 @@ mod tests {
         drain_all(&store, &puts, &clock, &mut alone).await.unwrap();
         assert_eq!(puts.0.lock().unwrap().iter().sum::<usize>(), 40);
         close(store, &path);
+    }
+
+    /// Objects by key, each put when the test says so.
+    #[derive(Default)]
+    struct Slow(Mutex<BTreeMap<String, Vec<u8>>>, Mutex<Vec<tokio::sync::oneshot::Sender<()>>>);
+
+    impl Slow {
+        /// Waits until `n` puts wait.
+        async fn waiting(&self, n: usize) {
+            while self.1.lock().unwrap().len() < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Lets the put that waited longest through.
+        fn land(&self) {
+            self.1.lock().unwrap().remove(0).send(()).unwrap();
+        }
+    }
+
+    impl Objects for Slow {
+        fn delete_prefix<'a>(&'a self, _: &'a str) -> Answer<'a, u64> {
+            Box::pin(async { Ok(0) })
+        }
+        fn put<'a>(&'a self, key: &'a str, bytes: Vec<u8>) -> Answer<'a, ()> {
+            let (go, wait) = tokio::sync::oneshot::channel();
+            self.1.lock().unwrap().push(go);
+            Box::pin(async move {
+                wait.await.unwrap();
+                self.0.lock().unwrap().insert(key.to_owned(), bytes);
+                Ok(())
+            })
+        }
+        fn list<'a>(&'a self, _: &'a str) -> Answer<'a, Vec<String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn get<'a>(&'a self, _: &'a str) -> Answer<'a, Option<ObjectStream>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// A batch takes longer to put than its lease lasts, and another node puts its first event alone meanwhile. Every
+    /// event acknowledged stays in the ledger, whichever object lands last.
+    #[tokio::test]
+    async fn an_object_never_replaces_one_that_holds_more() {
+        for batch_first in [true, false] {
+            let (store, path) = outbox().await;
+            let ids: Vec<String> = (0..10).map(|n| format!("event {n}")).collect();
+            space_with(&store, &ids).await;
+            let (clock, slow) = (Later(AtomicU64::new(1_000)), Slow::default());
+            let (mut none, mut one) = (0, 1);
+            let mut batch = Box::pin(drain(&store, &slow, &clock, &mut none));
+            tokio::select! { _ = &mut batch => panic!(), () = slow.waiting(1) => {} }
+            clock.0.fetch_add(LEASE_MS as u64 + 1, Ordering::Relaxed);
+            let mut alone = Box::pin(drain(&store, &slow, &clock, &mut one));
+            tokio::select! { _ = &mut alone => panic!(), () = slow.waiting(2) => {} }
+            if !batch_first {
+                slow.1.lock().unwrap().reverse();
+            }
+            slow.land();
+            slow.land();
+            let (batch, alone) = tokio::join!(batch, alone);
+            assert_eq!((batch.unwrap(), alone.unwrap()), (10, 1));
+
+            let left = store.outbox_read(&FeedId(FEED.to_owned()), OutboxState::Pending, OutboxPos::ZERO, 100).await;
+            assert_eq!(left.unwrap(), []);
+            let objects = slow.0.into_inner().unwrap();
+            let kept: BTreeSet<String> = objects
+                .values()
+                .flat_map(|o| o.split(|b| *b == b'\n').filter(|l| !l.is_empty()))
+                .map(|l| serde_json::from_slice::<Line>(l).unwrap().event["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(kept, ids.into_iter().collect());
+            close(store, &path);
+        }
+    }
+
+    /// Lines that are in the ledger twice (a batch written again, under another name by another node) ask for what they
+    /// ask for once, whatever order they are read in.
+    #[test]
+    fn a_line_read_twice_counts_once() {
+        let (tenant, space) = (TenantId::new_random(), SpaceId::new_v7(1));
+        let (account, rec) = (AccountId::new_random(), RecordId::new_v7(2));
+        let member = |state: &str| {
+            serde_json::json!({ "kind": "member.changed", "tenant": tenant.to_string(), "space": space.to_string(),
+                "member": { "account": account.to_string(), "state": state, "role": 1 } })
+        };
+        let deleted = serde_json::json!({ "kind": "record.deleted", "tenant": tenant.to_string(),
+            "space": space.to_string(), "collection": "note", "record": rec.to_string(), "source": "server" });
+        let erased = serde_json::json!({ "kind": "account.erased", "tenant": tenant.to_string(),
+            "account": account.to_string() });
+        let events = [member("active"), member("removed"), deleted, erased];
+        let lines: Vec<Line> = (1..)
+            .zip(events)
+            .map(|(pos, event)| Line { epoch: "a".into(), pos, seq: pos, created_ms: 7, event })
+            .collect();
+        let due = || Due { restored_ms: 9, from: Some("a".into()), kept: BTreeSet::new(), newest_ms: None };
+        let once = asked(&lacked(lines.clone(), &due(), "b").0, Some("a"));
+        assert_eq!((once.members.len(), once.deleted.len(), once.erased.len()), (1, 1, 1));
+        assert!(once.members.values().all(|m| m.state == MemberState::Removed));
+        let twice = lines.iter().rev().chain(&lines).cloned().collect();
+        assert_eq!(asked(&lacked(twice, &due(), "b").0, Some("a")), once);
     }
 
     struct Later(AtomicU64);

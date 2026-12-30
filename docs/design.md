@@ -1081,7 +1081,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     (a pull feed defined like a configuration's; `on_full = block`, so a ledger a million events behind holds the
     writes that would add to it back rather than miss one) takes every `record.deleted`, `member.changed`,
     `space.deleted`, `device.revoked` and `account.erased` event in the transaction of its write. A worker on each
-    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`), without an
+    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`; an object's
+    name has a digest of its lines, so none ever replaces one that holds others, and a replay takes a line that is there
+    twice once), without an
     erased account's `subject`, then acknowledges them; the events of an object the store refuses go one to an
     object, so one that is always refused holds back only its space's later ones. A database restore doesn't roll the file store back, so the
     ledger outlives it. At start, after a restore the ledger wasn't applied for (`SyncStore::restore_state`,
