@@ -4387,6 +4387,7 @@ dependencies = [
  "jsonwebtoken",
  "postcard",
  "prost",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

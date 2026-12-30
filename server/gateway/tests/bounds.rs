@@ -438,8 +438,8 @@ async fn a_record_the_filter_hid_comes_after_a_refused_window() {
 }
 
 /// A large bucket reaches a device that asked once, a few pages at a time: each row once and in order, with other
-/// requests answered in between. Asked for again meanwhile, it goes on from where it was sent to: only that answer's
-/// pages come twice. Asked for again from the start, it starts over (what came before is dropped) and is whole again.
+/// requests answered in between. Asked for again meanwhile, also from the start, it goes on from where it was sent to:
+/// only that answer's pages come twice, and nothing the device has is dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_large_bucket_is_sent_in_turns_and_whole() {
     #[derive(Clone, Copy, PartialEq)]
@@ -491,8 +491,7 @@ async fn a_large_bucket_is_sent_in_turns_and_whole() {
             }
         }
         assert!(pong.unwrap() < NOTES, "answered in between");
-        assert_eq!(got.len(), NOTES + if again == Again::FromEarlier { 4 } else { 0 });
-        assert_eq!(resets, u32::from(again == Again::FromTheStart));
+        assert_eq!((got.len(), resets), (NOTES + if again == Again::No { 0 } else { 4 }, 0));
         got.sort_unstable();
         got.dedup();
         want.sort_unstable();
@@ -554,10 +553,18 @@ async fn a_busy_bucket_leaves_the_others_their_turn() {
 }
 
 /// A device that asks again before its first answer reached it asks from the start twice. A record deleted in between is
-/// in the first answer and not in the second, which says that it starts over.
+/// in the first answer. The second names it when its first page ends before the delete; otherwise it says that it starts
+/// over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_deleted_between_two_asks_from_the_start_goes() {
-    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    for (pull_rows, starts_over) in [(500, 1), (1, 0)] {
+        deleted_between_two_asks(pull_rows, starts_over).await;
+    }
+}
+
+async fn deleted_between_two_asks(pull_rows: u32, starts_over: usize) {
+    let config = teisync_server_core::Config { pull_rows, ..Default::default() };
+    let f = fixture_of("team", Bounds::default(), config).await;
     let keys = notes(&f, 1..4, 10).await;
     let store = Store::open_in_memory(f.schema.clone(), Arc::new(SystemClock)).unwrap();
     let (ws, _) = tokio_tungstenite::connect_async(&f.url).await.unwrap();
@@ -591,6 +598,8 @@ async fn a_record_deleted_between_two_asks_from_the_start_goes() {
         // The bucket is read once more when it is followed: past, before the record goes.
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    let resets = on_the_way.iter().filter(|m| matches!(m, Incoming::Rows { reset: true, .. })).count();
+    assert_eq!(resets, starts_over);
     for m in on_the_way {
         d.step(Event::Received(m));
     }
@@ -651,5 +660,44 @@ async fn a_bucket_that_failed_to_read_is_read_again() {
             assert_eq!(records.iter().map(|r| r.id).collect::<Vec<_>>(), [key.rec]);
             break;
         }
+    }
+}
+
+/// A first ask the server can't answer for now is answered a little later, on the same connection, and so is one that
+/// comes again: from where the device said it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ask_that_failed_is_answered_later() {
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    notes(&f, 1..4, 10).await;
+    let (mut ws, mut codec) = raw(&f).await;
+    let ask = || Outgoing::Subscribe {
+        id: 1,
+        stream: "all".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    let db = rusqlite::Connection::open(&f.path).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..2 {
+        db.execute_batch("ALTER TABLE bucket_rows RENAME TO away").unwrap();
+        send(&mut ws, &mut codec, ask()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        db.execute_batch("ALTER TABLE away RENAME TO bucket_rows").unwrap();
+        let mut got = 0;
+        loop {
+            match next(&mut ws, &mut codec).await.unwrap() {
+                Incoming::Rows { after, records, .. } => {
+                    assert!(after.is_start());
+                    got += records.len();
+                }
+                Incoming::StreamStatus { .. } => break,
+                m => assert!(!matches!(m, Incoming::StreamError { .. }), "{m:?}"),
+            }
+        }
+        assert_eq!(got, 3);
+        // The bucket is read once more when it is followed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
