@@ -18,9 +18,9 @@
 
 use teisync_client::{Incoming, SnapshotPos};
 use teisync_foundation::{CollectionId, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId};
-use teisync_storage::{KvLatestRow, Limit, SpaceInfo, SpaceMode, StoredChange, SyncStore};
+use teisync_storage::{KvLatestRow, Limit, PAGE_BYTES, SpaceInfo, SpaceMode, StoredChange, SyncStore};
 
-use crate::{CoreError, Server, Session, decode_body, kv_latest};
+use crate::{CoreError, PAGE_ROOM, ReadBy, ReadRoom, Server, Session, decode_body, kv_latest};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Tombstones read per page while looking for expired ones.
@@ -166,8 +166,34 @@ impl<S: SyncStore> Server<S> {
         upto: Seq,
         after: SnapshotPos,
     ) -> Result<Vec<Incoming>, CoreError> {
+        self.pull_snapshot_in(session, space, upto, after, None).await
+    }
+
+    /// [`Server::pull_snapshot`] in the `room` reserved for it ([`Server::pull_room`]). The page holds what other pages a
+    /// device pulls do, and up to [`PAGE_BYTES`] when there is room for that at once: `room` then becomes that room.
+    pub async fn pull_snapshot_in(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        upto: Seq,
+        after: SnapshotPos,
+        room: Option<&mut ReadRoom>,
+    ) -> Result<Vec<Incoming>, CoreError> {
         let info = self.readable_log(session, space).await?;
-        self.snapshot(session.tenant, &info, Some(upto), after).await
+        let bytes = self.snapshot_bytes(session, room);
+        self.snapshot(session.tenant, &info, Some(upto), after, bytes).await
+    }
+
+    /// The bytes the next page of a snapshot holds; `room` is what is held for it from now on.
+    pub(crate) fn snapshot_bytes(&self, session: &Session, room: Option<&mut ReadRoom>) -> u32 {
+        let by = ReadBy::Account(session.tenant, session.account);
+        if let Some(room) = room
+            && let Some(large) = self.reads.reserve_now(by, PAGE_ROOM).filter(|r| r.bytes() >= PAGE_ROOM)
+        {
+            *room = large;
+            return PAGE_BYTES;
+        }
+        self.config.pull_bytes
     }
 
     /// The snapshot's page from `pos`: one per request, so the device's pace is the flow control and nothing is
@@ -180,6 +206,7 @@ impl<S: SyncStore> Server<S> {
         space: &SpaceInfo,
         upto: Option<Seq>,
         mut pos: SnapshotPos,
+        bytes: u32,
     ) -> Result<Vec<Incoming>, CoreError> {
         let Some(schema) = self.schema.as_ref().filter(|_| space.mode != SpaceMode::Private) else {
             return Err(CoreError::Refused(ErrorKind::Unsupported, "this space has no server snapshot".into()));
@@ -195,7 +222,7 @@ impl<S: SyncStore> Server<S> {
         colls.sort_unstable();
         let start = pos;
         let mut upto = upto;
-        let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
+        let mut limit = Limit { rows: self.config.pull_rows, bytes };
         loop {
             let Some(&(coll, latest)) = colls.iter().find(|(c, _)| *c >= pos.coll) else {
                 // Past the last collection (or none at all): an empty last page.

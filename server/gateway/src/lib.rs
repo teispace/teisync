@@ -1205,7 +1205,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     Ok(_) = at.stop.wait_for(|stop| *stop) => None,
                     room = self.server.reads().reserve(reads_as(session), self.server.pull_room()) => Some(room),
                 };
-                let room = match room {
+                let mut room = match room {
                     Some(Ok(room)) => room,
                     Some(Err(full)) => {
                         conn.reason = "reads";
@@ -1225,7 +1225,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         return false;
                     }
                 }
-                match self.server.pull(session, space, after).await {
+                match self.server.pull_in(session, space, after, Some(&mut room)).await {
                     Ok(msgs) => (msgs, Some(room)),
                     // Left or deleted since the handshake listed it: the account's own topic says so next.
                     Err(e) if matches!(e.kind(), ErrorKind::Forbidden | ErrorKind::NotFound) => return true,
@@ -1742,7 +1742,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             if let Some(bytes) = self.server.room_for(&msg) {
                 room = Some(self.server.reads().reserve(reads_as(session), bytes).await?);
             }
-            self.server.handle(session, msg).await
+            self.server.handle_in(session, msg, room.as_mut()).await
         }
         .await;
         metrics().request(op, result.is_ok(), start.elapsed());

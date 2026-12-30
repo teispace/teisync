@@ -2518,7 +2518,7 @@ buffers.
 | Bus fan-out per topic and node (memory and Valkey) | 1024 events | A subscriber that far behind gets `Lagged` and pokes its device, which pulls from storage; the publisher never waits | `[bus] capacity` |
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
-| A pull page (changes, key events, and a snapshot's records) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| A pull page (changes, key events, and a snapshot's records) | 500 rows and 1 MiB; a snapshot's 8 MiB while the memory for reads has room for it at once | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
 | A page of stored rows a read of the HTTP API returns (records, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
 | A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is cut where the frame is full, and the rest follows; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Memory for reads, per node | 512 MiB: three quarters for accounts, one for the admin API and exports; 64 MiB per account | A read waits its turn up to 10 s and is then refused, for 5 to 15 s: `Error { kind: quota, retry_after_ms }` over sync, `429` (the account's share) or `503` (the node's) with `Retry-After` over HTTP (`teisync_read_refused_total{scope}`) | `[limits] read_memory_bytes`, `account_read_memory_bytes`, `read_wait_ms` |
@@ -2546,7 +2546,8 @@ given up. So what a node holds for answers follows neither how many are asked fo
   only when too little does. The admin API's part is its own, so neither it nor the accounts can starve the other.
 - An eighth of the accounts' part (48 MiB) is only for the pages a sync connection pulls (changes, key events, a
   snapshot's records: 3 MiB each), which have a line of their own: a device catches up while windows and pages of the
-  HTTP API fill the rest. While one of those waits, pulls keep to that eighth.
+  HTTP API fill the rest. While one of those waits, pulls keep to that eighth. A page of a snapshot trades its 3 MiB for
+  24 MiB, and holds up to 8 MiB of records instead of 1 MiB, when nobody waits and those are free at once.
 - An answer over HTTP has 60 s to go out for each started 8 MiB, after which its connection closes and its room goes
   back. The SDK gives up on a request after 60 s in all, so no app that uses it loses an answer to this. A download of
   a file or an export takes as long as it takes.

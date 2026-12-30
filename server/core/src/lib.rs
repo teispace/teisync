@@ -713,14 +713,24 @@ impl<S: SyncStore> Server<S> {
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
     /// `Incoming::Error` and keep the connection.
     pub async fn handle(&self, session: &Session, msg: Outgoing) -> Result<(Vec<Incoming>, Option<Pushed>), CoreError> {
+        self.handle_in(session, msg, None).await
+    }
+
+    /// [`Server::handle`] in the `room` reserved for it ([`Server::room_for`]), which becomes what the answer holds.
+    pub async fn handle_in(
+        &self,
+        session: &Session,
+        msg: Outgoing,
+        room: Option<&mut ReadRoom>,
+    ) -> Result<(Vec<Incoming>, Option<Pushed>), CoreError> {
         match msg {
             Outgoing::Push { space, changes, again } => {
                 let pushed = self.push_again(session, space, changes, again).await?;
                 Ok((vec![pushed.reply.clone()], Some(pushed)))
             }
-            Outgoing::Pull { space, after } => Ok((self.pull(session, space, after).await?, None)),
+            Outgoing::Pull { space, after } => Ok((self.pull_in(session, space, after, room).await?, None)),
             Outgoing::PullSnapshot { space, upto, after } => {
-                Ok((self.pull_snapshot(session, space, upto, after).await?, None))
+                Ok((self.pull_snapshot_in(session, space, upto, after, room).await?, None))
             }
             Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
@@ -1124,15 +1134,27 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
-    /// pulls again.
+    /// pulls again. A device behind the log gets the first page of its snapshot ([`Server::pull_snapshot`]).
     pub async fn pull(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
+        self.pull_in(session, space, after, None).await
+    }
+
+    /// [`Server::pull`] in the `room` reserved for it ([`Server::pull_room`]), which becomes what the page holds.
+    pub async fn pull_in(
+        &self,
+        session: &Session,
+        space: SpaceId,
+        after: Seq,
+        room: Option<&mut ReadRoom>,
+    ) -> Result<Vec<Incoming>, CoreError> {
         let info = self.readable_log(session, space).await?;
         let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
         loop {
             let page = match self.store.changes_after(session.tenant, space, after, limit).await {
                 // Behind the floor: the space's records instead, then the log after them (§6.5).
                 Err(StoreError::Pruned { .. }) if self.keeps_records(&info) => {
-                    return self.snapshot(session.tenant, &info, None, SnapshotPos::START).await;
+                    let bytes = self.snapshot_bytes(session, room);
+                    return self.snapshot(session.tenant, &info, None, SnapshotPos::START, bytes).await;
                 }
                 r => r?,
             };

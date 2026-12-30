@@ -384,24 +384,35 @@ impl ReadBudget {
         self.reserve_within(by, bytes, self.0.limits.wait).await
     }
 
-    /// [`ReadBudget::reserve`] with a wait of its own (an export, which is under way and can't be refused).
-    pub async fn reserve_within(&self, by: ReadBy, bytes: u64, wait: Duration) -> Result<ReadRoom, ReadsFull> {
+    /// Room for a read of `by` that holds at most `bytes`, if there is some at once and nobody waits for it. Without it the
+    /// read does with less, so it doesn't count as refused.
+    pub fn reserve_now(&self, by: ReadBy, bytes: u64) -> Option<ReadRoom> {
+        self.take(by, bytes).ok()
+    }
+
+    /// Takes room without waiting; its line and its bytes when it would have to wait.
+    fn take(&self, by: ReadBy, bytes: u64) -> Result<ReadRoom, (Size, u64)> {
         let size = match by {
             ReadBy::Account(..) if bytes <= self.0.small => Size::Small,
             _ => Size::Large,
         };
-        let (bytes, now) = {
-            let mut pool = self.0.pool(by);
-            let bytes = bytes.min(pool.share);
-            let now = pool.take(by, size, bytes);
-            if let Some(o) = self.0.observer.get().filter(|_| now) {
-                o.held(pool.name, pool.held());
-            }
-            (bytes, now)
-        };
-        if now {
-            return Ok(ReadRoom { shared: self.0.clone(), by, size, bytes });
+        let mut pool = self.0.pool(by);
+        let bytes = bytes.min(pool.share);
+        if !pool.take(by, size, bytes) {
+            return Err((size, bytes));
         }
+        if let Some(o) = self.0.observer.get() {
+            o.held(pool.name, pool.held());
+        }
+        Ok(ReadRoom { shared: self.0.clone(), by, size, bytes })
+    }
+
+    /// [`ReadBudget::reserve`] with a wait of its own (an export, which is under way and can't be refused).
+    pub async fn reserve_within(&self, by: ReadBy, bytes: u64, wait: Duration) -> Result<ReadRoom, ReadsFull> {
+        let (size, bytes) = match self.take(by, bytes) {
+            Ok(room) => return Ok(room),
+            Err(waits) => waits,
+        };
         let start = Instant::now();
         let (tx, rx) = oneshot::channel();
         let mut place = Place { shared: &self.0, by, rx };

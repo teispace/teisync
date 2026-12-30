@@ -12,7 +12,7 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use teisync::{Client, Config, SpaceId, SyncStatus, WsTransport};
 use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, account_id};
 use teisync_bus::MemoryBus;
-use teisync_client::{About, Action, Event, Incoming, Outgoing, SyncEngine};
+use teisync_client::{About, Action, Event, Incoming, Outgoing, SnapshotPos, SyncEngine};
 use teisync_foundation::{
     BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq,
     SystemClock, TenantId,
@@ -853,6 +853,27 @@ async fn a_bucket_waits_for_memory_and_comes() {
     drop(taken);
     assert_eq!(rows(&mut ws, &mut codec).await, 1);
     assert_eq!(held(&f).await, 0);
+}
+
+/// A device behind the log gets the records of a space of a few MiB in one page, at its handshake and when it asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_spaces_snapshot_is_one_page() {
+    let f = fixture_of("notes", Bounds::default(), teisync_server_core::Config::default()).await;
+    notes(&f, 1..6, 700 << 10).await;
+    let head = f.gw.server.store().space_head(f.tenant, f.space).await.unwrap().seq;
+    f.gw.server.store().prune(f.tenant, f.space, Seq(head.0 + 1)).await.unwrap();
+    let (mut ws, mut codec) = raw(&f).await;
+    for _ in 0..2 {
+        let (upto, records) = loop {
+            if let Incoming::Snapshot { upto, records, more, .. } = next(&mut ws, &mut codec).await.unwrap() {
+                assert!(!more);
+                break (upto, records);
+            }
+        };
+        assert_eq!(records.len(), 5);
+        let ask = Outgoing::PullSnapshot { space: f.space, upto, after: SnapshotPos::START };
+        send(&mut ws, &mut codec, ask).await;
+    }
 }
 
 /// A subscription that ends while a read of it waits to be tried again (its space was left) takes that read with it: the
