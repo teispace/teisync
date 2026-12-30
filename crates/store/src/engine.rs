@@ -57,8 +57,9 @@ const ENGINE_DDL: &[&str] = &[
     // one didn't. Those changes of a record that may be evicted or is, by the first 16 bytes of the digest of their
     // contents (not the one that created it: its `created_by`): a month's answer must hold each. `lost` 1: a server
     // restore may have lost it, so not until the log brings it again; 2: and the record came back without it, so it
-    // applies to it then (sixteen zero bytes: chunks of its series, which nothing counts). And the changes that didn't name it that came for a record already evicted, by the digest of their
-    // contents, merged in when it is back.
+    // applies to it then (sixteen zero bytes: chunks of its series, which nothing counts). And the changes that didn't
+    // name it that came for a record already evicted, by the digest of their contents, merged in when it is back; `seq`
+    // 0: a server restore took it back, and the log hasn't brought the change again.
     "CREATE TABLE IF NOT EXISTS _ts_bucketed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      ok INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_owed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
@@ -219,8 +220,6 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // is an update.
     ("_ts_base", "created_by", "BLOB"),
     ("_ts_evicted", "created_by", "BLOB"),
-    // The server was restored since the record went: the answer that brings it back may lack chunks of its series.
-    ("_ts_evicted", "restored", "INTEGER NOT NULL DEFAULT 0"),
     // Where a record's confirmed state is from when the server sent it (see `asof`): the number of the server's log,
     // and the seq in it up to which the state holds every change (NULL: the server didn't say). Both NULL: made here
     // from the log (or from before this was kept). And the last such log each change was met in (0: from before).
@@ -229,6 +228,9 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_applied", "log", "INTEGER NOT NULL DEFAULT 0"),
     // The highest seq of the server's log this device applied out of turn (its own changes, as the server takes them).
     ("_ts_space", "own_seq", "INTEGER NOT NULL DEFAULT 0"),
+    // How many changes past the most `_ts_owed` lists the log brought for the record (NULL: none came): an answer
+    // must hold as many besides.
+    ("_ts_evicted", "more", "INTEGER"),
 ];
 
 /// The columns `table` has.

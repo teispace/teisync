@@ -674,7 +674,8 @@ since the server opens old values by it.
     the requests counting), opens
     the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
-    from scratch. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
+    from scratch, each at the seq the log has it at (`first_wins` fields rank by it) and skipping what every device
+    skips: the record is as one never let go of. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
     each applies, in the same transaction; not those that only hold its series' chunks, which a series delete drops)
     and which one created it: an answer without one of them leaves the record evicted and not due, to be opened again
     later (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as
@@ -683,8 +684,10 @@ since the server opens old values by it.
     the SHA-256 of the sealed body, the bytes its device signed, as they came, so a device that learns new fields in an
     upgrade still finds the same one; for the device's own changes it is of the bytes it seals. So a change kept on
     the device replaces only itself in an answer. Of changes an answer gives under one id, a record takes those the
-    device knows it by, else the one that comes first, as the log applies it. At most 256 changes are kept as owed for
-    a record (16 KB): past that it stays whole, and one evicted by then is due, to stay once it is back.
+    device knows it by, else the one that comes first, as the log applies it. At most 256 changes are listed as owed for
+    a record (16 KB): one that more wrote isn't let go of. For one evicted by then the rest are counted as the log
+    brings them (`_ts_evicted.more`), each making it due, and an answer must hold as many besides the listed ones, up
+    to where the log here has come; once back, it stays.
     An evicted record counts as held when a member judges a change's write rules, except by the change that created
     it: its marker keeps that change's digest, and only a `Create` of that change is judged as a create, in an answer
     as in a log read again after a server restore. Any other `Create` writes over the record: an update. Every record
@@ -695,9 +698,11 @@ since the server opens old values by it.
     restore an answer may lack what the restored log does: each change is asked for again once the log read again
     brings it, except the one that created the record, which always is. The device notes which of them a record came
     back without; such a change applies to that record when the log brings it (its author pushes it again), though not
-    again to the others it touches, and chunks of the series of a record that came back since the restore apply too. One the restored log brings without the record's month is kept for the record like
-    any other such change. What was kept for evicted records stays, as a
-    device keeps what it applied to the records it holds. The server never prunes a private space's log (§6.5), so a
+    again to the others it touches, or to the marker (its date, its Trash state) if the record went again. Chunks of the
+    series of a record that came back after a restore, whenever it went, apply too. One the restored log brings
+    without the record's month is kept for the record like any other such change. What was kept for evicted records
+    stays, as a device keeps what it applied to the records it holds; its `first_wins` claims are pending until the
+    restored log brings it again. The server never prunes a private space's log (§6.5), so a
     record's changes stay; and at start and every hour it indexes the changes a node took without indexing them (a
     node without this build in a rolling deploy, or devices updated before the servers), reading only what each
     space's log gained since (§8.2): a record whose answer was short comes back once opened after. A record goes only
