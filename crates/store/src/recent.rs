@@ -500,52 +500,38 @@ fn created_by(
     })
 }
 
-/// Whether record `id` was there before `cs` (see [`Store::was_there`]).
+/// Whether record `id` was there before `cs` (see [`Store::was_there`]). A record whose creating change isn't kept (its
+/// collection doesn't load by recency) has only that change's stamp: it counts when `known` says `cs` is to be trusted
+/// with it.
 pub(crate) fn was_there(
     conn: &Connection,
     space: SpaceId,
     coll: CollectionId,
     id: RecordId,
     cs: &ChangeSet,
+    known: impl Fn() -> Result<bool, StoreError>,
 ) -> Result<bool, StoreError> {
-    let this = cs.change_id.as_bytes().as_slice();
     let (evicted, by) = created_by(conn, space, coll, id)?;
     if let Some(by) = by {
-        return Ok(by != this);
+        return Ok(by != cs.change_id.as_bytes());
     }
     if evicted {
         return Ok(true);
     }
     let Some(base) = load_base(conn, space, coll, id)? else { return Ok(false) };
-    // A record whose creating change isn't kept (its collection doesn't load by recency) has only its stamp, which an
-    // author can sign twice. It counts when the change is known by its id as the one that created another record.
-    if base.created != Some(Stamp::new(cs.hlc, cs.device_id)) {
-        return Ok(true);
-    }
-    for op in &cs.ops {
-        if let Op::Create { coll, rec, .. } = op
-            && created_by(conn, space, *coll, *rec)?.1.as_deref() == Some(this)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(base.created != Some(Stamp::new(cs.hlc, cs.device_id)) || !known()?)
 }
 
-/// Whether record `id` was there before `cs`, a change of this device's own: as [`was_there`], but its stamp is
-/// enough, since a device gives each of its changes another.
-pub(crate) fn own_was_there(
-    conn: &Connection,
-    space: SpaceId,
-    coll: CollectionId,
-    id: RecordId,
-    cs: &ChangeSet,
-) -> Result<bool, StoreError> {
-    if !was_there(conn, space, coll, id, cs)? {
-        return Ok(false);
+/// Whether this device keeps `cs`, by its id, as the change that created one of the records it creates.
+pub(crate) fn is_creator(conn: &Connection, space: SpaceId, cs: &ChangeSet) -> Result<bool, StoreError> {
+    for op in &cs.ops {
+        if let Op::Create { coll, rec, .. } = op
+            && created_by(conn, space, *coll, *rec)?.1.is_some_and(|by| by == cs.change_id.as_bytes())
+        {
+            return Ok(true);
+        }
     }
-    let created = load_base(conn, space, coll, id)?.and_then(|r| r.created);
-    Ok(created != Some(Stamp::new(cs.hlc, cs.device_id)))
+    Ok(false)
 }
 
 /// Whether this device applied `change` of `space`'s log at `seq` already: by its id (its own is applied when the
@@ -959,10 +945,10 @@ mod tests {
             mutation: None,
             ops: vec![Op::Create { coll, rec: id, fields: vec![] }],
         };
-        assert!(!s.was_there(space, coll, id, &cs).unwrap());
+        assert!(!s.was_there(space)(coll, id, &cs));
         mark(&s.conn, space, coll, id, (1, 1), false, (None, None)).unwrap();
-        assert!(s.was_there(space, coll, id, &cs).unwrap());
+        assert!(s.was_there(space)(coll, id, &cs));
         s.conn.exec("UPDATE _ts_evicted SET created_by = ?1", [cs.change_id.as_bytes()]).unwrap();
-        assert!(!s.was_there(space, coll, id, &cs).unwrap());
+        assert!(!s.was_there(space)(coll, id, &cs));
     }
 }

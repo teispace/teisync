@@ -875,7 +875,7 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
     let [first, second] = [0, 1].map(|i: usize| made[i].1.clone());
     // Its author signs another change with the same clock reading.
     let same_stamp = ChangeSet { change_id: ChangeId::new_random(), ..first.clone() };
-    let there = |s: &Store, cs: &ChangeSet| s.was_there(space, RIDE, ride_id, cs).unwrap();
+    let there = |s: &Store, cs: &ChangeSet| s.was_there(space)(RIDE, ride_id, cs);
     assert!(!there(&s, &first), "nothing here yet");
     take_private(&mut s, space, &made);
     let check = |s: &Store, when: &str| {
@@ -922,13 +922,35 @@ fn a_record_of_another_collection_is_created_only_by_a_change_known_by_its_id() 
     take_private(&mut s, space, &[both.clone(), single.clone()]);
     let again = |cs: &ChangeSet| ChangeSet { change_id: ChangeId::new_random(), ..cs.clone() };
     for evicted in [false, true] {
+        // One judge for all: what it found of one change says nothing of the next.
+        let judge = s.was_there(space);
+        let there = |rec, cs: &ChangeSet| judge(note, rec, cs);
         assert_eq!(s.is_evicted(space, "ride", ride_id).unwrap(), evicted);
-        assert!(!s.was_there(space, note, with_ride, &both.1).unwrap());
-        assert!(s.was_there(space, note, with_ride, &again(&both.1)).unwrap(), "signed with its stamp");
-        assert!(s.was_there(space, note, alone, &single.1).unwrap(), "can't be told from one signed with its stamp");
-        assert!(s.was_there(space, note, alone, &again(&single.1)).unwrap());
-        assert!(s.was_there(space, note, alone, &both.1).unwrap(), "a known change that didn't create it");
+        assert!(!there(with_ride, &both.1));
+        assert!(there(with_ride, &again(&both.1)), "signed with its stamp");
+        assert!(there(alone, &single.1), "can't be told from one signed with its stamp");
+        assert!(there(alone, &again(&single.1)));
+        assert!(there(alone, &both.1), "a known change that didn't create it");
+        drop(judge);
         wall.0.store(start + 100 * DAY, Ordering::Relaxed);
         s.evict_old().unwrap();
     }
+}
+
+/// An import of thousands of records in one change, met again after a restore, takes a look at each record, not one at
+/// each for every other.
+#[test]
+fn a_large_change_is_judged_in_time_that_grows_with_its_size() {
+    let start = 1_600_000_000_000;
+    let (mut s, _, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let ids: Vec<RecordId> = (0..3_000).map(|_| RecordId::new_v7(start)).collect();
+    let ops = ids.iter().map(|id| Op::Create { coll: CollectionId(3), rec: *id, fields: vec![] }).collect();
+    let import = server.change(space, start, ops);
+    take_private(&mut s, space, std::slice::from_ref(&import));
+    let begun = std::time::Instant::now();
+    let there = s.was_there(space);
+    assert!(ids.iter().all(|id| there(CollectionId(3), *id, &import.1)));
+    // Some 18 million queries took minutes; these 12,000 take well under a second.
+    assert!(begun.elapsed() < std::time::Duration::from_secs(10), "took {:?}", begun.elapsed());
 }
