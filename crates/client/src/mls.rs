@@ -2547,6 +2547,69 @@ mod tests {
         }
     }
 
+    /// Kept commits and the rules for revoked devices together, each answer lost and the device restarted: a commit made
+    /// before its account revoked a device still counts, and so do the one that takes out a device a phase-1 epoch left
+    /// in (with its link past that epoch) and the external join that waited for it.
+    #[test]
+    fn kept_commits_hold_when_a_device_is_revoked_meanwhile() {
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut w, [mut a1, a2, mut b1, _]) = switched(&alice, &bob);
+        let space = w.space;
+        let lose = |w: &mut World, d: &mut Dev, account, events: Vec<Vec<u8>>| {
+            assert!(d.ring.mls_keep(&mut d.store, space, &events).unwrap());
+            w.log.extend(events);
+            restart(d, account);
+        };
+        let stale = |d: &mut Dev| {
+            let mut inner = d.ring.mls.lock();
+            let meta = &mut inner.spaces.get_mut(&space).unwrap().meta;
+            meta.stale = true;
+            StoreKeyring::save_meta(&mut d.store, space, meta).unwrap();
+        };
+
+        // Alice's laptop commits, then revokes her phone before its commit is back.
+        let commit = rotate(&a1, space, false);
+        lose(&mut w, &mut a1, &alice, commit);
+        a1.ring.note_revoked(&mut a1.store, &[a2.store.device_id()]).unwrap();
+        a1.ring.rotate_box(&mut a1.store, &[]).unwrap();
+        w.catch_up(&mut a1);
+        w.catch_up(&mut b1);
+        let last = a1.ring.log(space).unwrap().epoch();
+        assert!(key(&a1, space, last).is_some() && key(&a1, space, last) == key(&b1, space, last));
+        assert!(a1.ring.mls.lock().spaces[&space].meta.current(), "still in step");
+
+        // Out of step, it names the phone in the log with a phase-1 epoch, and waits.
+        stale(&mut a1);
+        let rekey = a1.ring.rekey_events(space).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut b1], rekey);
+        assert!(w.fetch(&mut [&mut a1]).is_empty(), "the phone is still in the group");
+
+        // Bob's device takes the phone out; it tries again before its commit is back.
+        let out = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
+        lose(&mut w, &mut b1, &bob, out);
+        let again = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
+        assert_eq!(b1.ring.mls_unsettled(&mut b1.store, space, &again).unwrap(), Some(last + 2));
+        assert!(b1.ring.mls_keep(&mut b1.store, space, &again).unwrap());
+        w.catch_up(&mut b1);
+        w.catch_up(&mut a1);
+        assert!(key(&b1, space, last + 2).is_some() && w.trees.contains_key(&(last + 2)));
+        assert_eq!(b1.ring.mls.lock().spaces[&space].links[&(last + 2)].epoch(), last, "past the phase-1 epoch");
+        assert!(b1.ring.mls_commit_events(space, 0).unwrap().is_none(), "the phone is out");
+
+        // Now the laptop joins again.
+        let join = w.fetch(&mut [&mut a1]);
+        lose(&mut w, &mut a1, &alice, join);
+        w.catch_up(&mut a1);
+        w.catch_up(&mut b1);
+        let n = a1.ring.log(space).unwrap().epoch();
+        assert_eq!(n, last + 3);
+        assert!(key(&a1, space, n).is_some() && key(&a1, space, n) == key(&b1, space, n));
+        for d in [&a1, &b1] {
+            assert_eq!(made_rows(d, space), 0);
+            assert!(d.ring.mls.lock().spaces[&space].meta.current());
+        }
+    }
+
     /// Commits whose outcome isn't known don't pile up, across restarts too: conflicts go first, then the oldest but the
     /// first, rows and all, and all of them once the log shows another entry in their place.
     #[test]
