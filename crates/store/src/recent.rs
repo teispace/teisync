@@ -200,18 +200,23 @@ impl Store {
             }
             let kept = stash_of(&tx, space, coll, id)?;
             let stashed_ids: BTreeSet<ChangeId> = kept.iter().map(|(_, c)| c.change_id).collect();
+            // One the server gives twice merges, and counts, once.
+            let mut given = BTreeSet::new();
             let answer: Vec<&(Seq, ChangeSet)> = changes
                 .iter()
-                .filter(|(_, c)| !stashed_ids.contains(&c.change_id))
+                .filter(|(_, c)| !stashed_ids.contains(&c.change_id) && given.insert((c.device_id, c.change_id)))
                 .filter(|(_, c)| c.ops.iter().any(|op| recent_target(&self.schema, op).is_some_and(|t| t.1 == id)))
                 .collect();
             // Its own changes, as counted when applied ([`note`]): the server keeps all of them, unlike a series'
             // chunks. Those not heard yet (further in the log than this device, or held in quarantine) are counted
             // when they are.
-            let mut own = 0i64;
+            let mut own = BTreeSet::new();
             for (seq, c) in &answer {
-                own += i64::from(writes_record(&self.schema, c, id) && heard(&tx, space, *seq, c.change_id)?);
+                if writes_record(&self.schema, c, id) && heard(&tx, space, *seq, c.change_id)? {
+                    own.insert(c.change_id);
+                }
             }
+            let own = i64::try_from(own.len()).unwrap_or(i64::MAX);
             let mut all: Vec<&(Seq, ChangeSet)> = answer.iter().copied().chain(&kept).collect();
             all.sort_by_key(|(seq, _)| *seq);
             let (kind_of, policy) = kinds(&self.schema, coll);
@@ -492,9 +497,9 @@ fn has_base(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId)
         .is_some())
 }
 
-/// What names a change as a record's creator: its device and id, which the device signed.
-fn creator(cs: &ChangeSet) -> Vec<u8> {
-    [cs.device_id.as_bytes().as_slice(), cs.change_id.as_bytes().as_slice()].concat()
+/// What names a change as a record's creator: its stamp (clock reading and device) and id, which the device signed.
+fn creator(cs: &ChangeSet) -> Result<Vec<u8>, StoreError> {
+    enc(&(Stamp::new(cs.hlc, cs.device_id), cs.change_id))
 }
 
 /// Whether record `id` was there before `cs` (see [`Store::was_there`]).
@@ -515,7 +520,7 @@ pub(crate) fn was_there(
             )
             .optional()?;
         if let Some(by) = by {
-            return Ok(by != Some(creator(cs)));
+            return Ok(by != Some(creator(cs)?));
         }
     }
     Ok(made)
@@ -549,8 +554,12 @@ pub(crate) fn created(
     records: &[(CollectionId, RecordId)],
     cs: &ChangeSet,
 ) -> Result<(), StoreError> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let by = creator(cs)?;
     for (coll, id) in records {
-        set_created_by(conn, space, *coll, *id, Some(&creator(cs)))?;
+        set_created_by(conn, space, *coll, *id, Some(&by))?;
     }
     Ok(())
 }
@@ -992,7 +1001,7 @@ mod tests {
         assert!(!s.was_there(space, coll, id, &cs, false).unwrap());
         mark(&s.conn, space, coll, id, (1, 1), false, (None, None)).unwrap();
         assert!(s.was_there(space, coll, id, &cs, false).unwrap());
-        s.conn.exec("UPDATE _ts_evicted SET created_by = ?1", [creator(&cs)]).unwrap();
+        s.conn.exec("UPDATE _ts_evicted SET created_by = ?1", [creator(&cs).unwrap()]).unwrap();
         assert!(!s.was_there(space, coll, id, &cs, false).unwrap());
     }
 }

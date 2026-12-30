@@ -679,14 +679,14 @@ since the server opens old values by it.
     (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as for
     readable spaces. A record back keeps the count of what its answer held. An evicted record counts as held when a
     member judges a change's write rules, except by the change that created it: its marker keeps that change's id and
-    device (the device signed both, and no other can sign as it), as this device applied it, and only a `Create` of
-    that change is judged as a create, in an answer as in a log read again after a server restore. Any other `Create`
-    writes over the record: an update, also one signed with the same clock reading, or by another device with the
-    same id. The seq the server gives a change says nothing here. Every record held in a private space keeps the
-    change that created it and is judged the same way, whether its collection loads by recency or not; for one held
-    from before devices kept it, or from a snapshot, every `Create` is an update. A server restore resets the counts
-    (the restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied
-    to the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
+    stamp (clock reading and device, which signed both; no other device can sign as it), as this device applied it,
+    and only a `Create` of that change is judged as a create, in an answer as in a log read again after a server
+    restore. Any other `Create` writes over the record: an update, also one with only the same stamp or only the same
+    id. The seq the server gives a change says nothing here. Every record held in a private space keeps the change
+    that created it and is judged the same way, whether its collection loads by recency or not; for one held from
+    before devices kept it, or from a snapshot, every `Create` is an update. A server restore resets the counts (the
+    restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied to
+    the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
     each start it indexes the changes a node took without indexing them (a node without this build in a rolling
     deploy, or devices updated before the servers): a record whose answer was short comes back once opened after. A
     record goes only once every change this device applied to it since its create named its month (`_ts_bucketed`):

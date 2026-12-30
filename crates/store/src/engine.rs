@@ -206,7 +206,7 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // In a private space, how many changes naming its month the evicted record applied: a month's answer with fewer
     // is short (design §6.3). NULL: none to check.
     ("_ts_evicted", "n", "INTEGER"),
-    // In a private space, the device and id of the change whose `Create` was a record's first here, carried to its
+    // In a private space, the stamp and id of the change whose `Create` was a record's first here, carried to its
     // marker when it is evicted: that change creates the record whenever it is judged again, and any other's `Create`
     // is an update (design §6.3). NULL: not known (a record from before, or from a snapshot): every `Create` is one.
     ("_ts_base", "created_by", "BLOB"),

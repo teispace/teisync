@@ -877,6 +877,8 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
     let same_stamp = ChangeSet { change_id: ChangeId::new_random(), ..first.clone() };
     // Another member's device signs one with its id.
     let same_id = ChangeSet { device_id: DeviceId::from_bytes([8; 16]), ..first.clone() };
+    // Its author signs one with its id, to write over what came since.
+    let later = ChangeSet { hlc: Hlc::new(start + 1, 0), ..first.clone() };
     let there = |s: &Store, cs: &ChangeSet| s.was_there(space, RIDE, ride_id, cs, false).unwrap();
     assert!(!there(&s, &first), "nothing here yet");
     take_private(&mut s, space, &made);
@@ -885,6 +887,7 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
         assert!(there(s, &second), "{when}: the second found it");
         assert!(there(s, &same_stamp), "{when}: another change with its stamp isn't its create");
         assert!(there(s, &same_id), "{when}: another device's change with its id isn't its create");
+        assert!(there(s, &later), "{when}: a later one with its id isn't its create");
     };
     check(&s, "held");
     for round in 1..=2 {
@@ -970,4 +973,43 @@ fn a_record_that_came_before_its_space_was_listed_remembers_the_change_that_crea
     s.ack(cs.change_id, Seq(2)).unwrap();
     assert!(!s.was_there(joined, CollectionId(3), own, &cs, false).unwrap());
     assert!(s.was_there(joined, CollectionId(3), own, &made.1, false).unwrap());
+}
+
+/// After a restore a snapshot that lacks this device's record comes before the server takes its create again: the
+/// record still remembers that change, which the log brings back.
+#[test]
+fn a_record_whose_create_goes_again_after_a_restore_remembers_it() {
+    let start = 1_600_000_000_000;
+    let (mut s, _, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let (note, id) = (CollectionId(3), RecordId::new_v7(start));
+    s.write(space, |w| w.create_with_id("note", id, [("at", Value::I64(1))])).unwrap();
+    let cs = s.pending(space, 10).unwrap().pop().unwrap();
+    s.ack(cs.change_id, Seq(1)).unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.apply_snapshot(space, Seq(0), true, b"", b"end", &[], false).unwrap();
+    assert!(!s.was_there(space, note, id, &cs, false).unwrap());
+    s.ack(cs.change_id, Seq(1)).unwrap();
+    assert_eq!(s.repush_count().unwrap(), 0);
+    assert!(!s.was_there(space, note, id, &cs, false).unwrap());
+}
+
+/// An answer that gives one change at two seqs, in the place of one it leaves out, is short all the same.
+#[test]
+fn a_change_an_answer_gives_twice_counts_once() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let title = Op::Set { coll: RIDE, rec: id, tag: FieldTag(1), value: Value::from("edited") };
+    let made =
+        vec![server.change(space, start, vec![ride(id, "ride", start)]), server.change(space, start + 1, vec![title])];
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let twice = vec![made[0].clone(), (Seq(2), made[0].1.clone())];
+    s.fetched_changes(space, Seq(2), &twice, &[(RIDE, id)], true).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap(), "the edit is missing");
+    s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+    assert_eq!(s.get(space, "ride", id).unwrap().unwrap().get("title"), Value::from("edited"));
 }

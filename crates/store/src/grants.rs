@@ -172,9 +172,9 @@ impl Store {
     /// record ([`Store::holds_synced`]) and can't tell that `cs` created it, or doesn't hold it and `made` says that
     /// a change before `cs` in the same run creates it. The change that created it is judged as a create each time it
     /// is met (design §6.3): this device's own back from the server, in the log read again after a server restore, in
-    /// the answer that brings an evicted record back. It is known by its id and its device, which signed both. Neither
-    /// its stamp nor its id alone will do: its author can sign another change with that stamp, and any member can
-    /// sign one with that id.
+    /// the answer that brings an evicted record back. It is known by its id and its stamp (clock reading and device),
+    /// which its device signed. Neither will do alone: its author can sign another change with that stamp, or one
+    /// with that id and a later stamp, and any member can sign one with that id.
     pub fn was_there(
         &self,
         space: SpaceId,

@@ -245,7 +245,6 @@ pub(crate) fn repush_taken(
     let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
     let claims = crate::claims::Watch::before(conn, schema, space, &apply)?;
     let cut = crate::rules::Cut::before(conn, schema, space, seq, &apply)?;
-    let creates = crate::recent::creates(conn, space, &apply)?;
     let all: Vec<&Op> = apply.iter().collect();
     for (idx, op) in apply.iter().enumerate() {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
@@ -269,7 +268,6 @@ pub(crate) fn repush_taken(
         b.record(conn, schema, space, change, stamp, now_ms)?;
     }
     let cs = ChangeSet { ops: apply.clone(), ..cs };
-    crate::recent::created(conn, space, &creates, &cs)?;
     claims.after(conn, space, &cs, (true, false), now_ms, &mut tags)?;
     let again = crate::applied::again(schema, touched.iter().chain(&apply));
     mark_applied(conn, space, change, seq, false, again)?;
