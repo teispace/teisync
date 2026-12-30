@@ -1169,20 +1169,26 @@ impl StoreKeyring {
         if sp.own.is_none() {
             moved.clear.push(OWN);
         }
-        self.mls_opened(space, sp, key, &mut moved.keys);
+        self.mls_opened(space, sp, key, false, &mut moved.keys);
     }
 
-    /// Adds `key` to `keys`, and the keys of the epochs before it that its chain links open here.
-    fn mls_opened(&self, space: SpaceId, sp: &SpaceMls, key: &EpochKey, keys: &mut Vec<EpochKey>) {
+    /// Adds `key` to `keys`, and the keys of the epochs before it that its chain links open here. A device in the group
+    /// holds what comes before an epoch it holds; one that just `joined` may not (it was given a later epoch's key alone,
+    /// by an admin's device after a server restore), so the links are followed all the way.
+    fn mls_opened(&self, space: SpaceId, sp: &SpaceMls, key: &EpochKey, joined: bool, keys: &mut Vec<EpochKey>) {
         let mut k = key.clone();
-        while let Some(link) = sp.links.get(&k.epoch) {
-            if self.epoch_key_held(space, link.epoch()) || keys.iter().any(|h| h.epoch == link.epoch()) {
+        while let Some(link) = sp.links.get(&k.epoch).filter(|l| l.epoch() < k.epoch) {
+            let held = self.epoch(space, link.epoch());
+            if !joined && (held.is_some() || keys.iter().any(|h| h.epoch == link.epoch())) {
                 break;
             }
-            let Ok(prev) = link.open(&k) else { break };
-            keys.push(std::mem::replace(&mut k, prev));
+            let Some(prev) = held.clone().or_else(|| link.open(&k).ok()) else { break };
+            if held.is_none() {
+                keys.push(prev.clone());
+            }
+            k = prev;
         }
-        keys.push(k);
+        keys.push(key.clone());
     }
 
     /// After this device joined the group at `epoch` (a welcome or its external commit): the epoch's key, the keys
@@ -1217,7 +1223,7 @@ impl StoreKeyring {
         sp.own = None;
         sp.meta.posted = false;
         moved.clear.push(OWN);
-        self.mls_opened(space, sp, &key, &mut moved.keys);
+        self.mls_opened(space, sp, &key, true, &mut moved.keys);
         for (ev, log) in queue {
             if sp.group.is_none() || sp.meta.stale {
                 break;
@@ -3629,6 +3635,39 @@ mod tests {
         assert_eq!(b1.ring.mls_trees_wanted(), []);
         w.catch_up(&mut b1);
         assert_eq!(b1.ring.mls_trees_wanted(), [(space, n + 1)]);
+    }
+
+    /// After a server restore an admin's device wraps the newest epoch's key to every member again, an MLS epoch's too. A
+    /// device that isn't in the group yet holds that key then and not the ones before it: it opens those once it joins.
+    #[test]
+    fn a_device_given_an_mls_epochs_key_still_opens_the_ones_before_it_when_it_joins() {
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut w, [mut a1, mut a2, mut b1, mut b2]) = switched(&alice, &bob);
+        let space = w.space;
+        let first = a1.ring.log(space).unwrap().epoch();
+        for _ in 0..2 {
+            let commit = rotate(&a1, space, false);
+            w.post(&mut [&mut a1, &mut a2, &mut b1], commit);
+        }
+        // The server lost nothing.
+        assert_eq!(a1.ring.restore(&mut a1.store).unwrap(), [space]);
+        w.catch_up(&mut a1);
+        a1.ring.caught_up(&mut a1.store, space).unwrap();
+        let wraps = a1.ring.wrap_events(space);
+        w.post(&mut [&mut a1, &mut a2, &mut b1, &mut b2], wraps);
+        assert_eq!([0, 1, 2].map(|i| key(&b2, space, first + i).is_some()), [false, false, true]);
+
+        w.log.push(b2.ring.device_event(1).unwrap());
+        w.catch_up(&mut b2);
+        post_packages(&mut w, &mut [&mut b2]);
+        w.catch_up(&mut a1);
+        let add = a1.ring.mls_commit_events(space, 0).unwrap().unwrap();
+        w.post(&mut [&mut a1, &mut a2, &mut b1, &mut b2], add);
+        assert_eq!(w.fetch(&mut [&mut b2]), Vec::<Vec<u8>>::new());
+        for e in 0..=first + 3 {
+            assert!(key(&b2, space, e).is_some(), "epoch {e}");
+            assert_eq!(key(&b2, space, e), key(&a1, space, e));
+        }
     }
 
     /// A device out of step whose account leaves or is removed wants no tree: the server gives it none. Added back, it
