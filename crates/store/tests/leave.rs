@@ -317,7 +317,7 @@ fn a_half_done_move_gets_the_strict_refs_it_lost_back() {
 
     let own = s.records_created_by(team, Author::Account(alice)).unwrap();
     assert_eq!(own.len(), 2);
-    for chunk in s.move_chunks(team, &own).unwrap() {
+    for chunk in s.move_chunks(team, mine, &own).unwrap() {
         s.copy_records(team, mine, &chunk).unwrap();
     }
     assert_eq!(s.restore_moved_refs(team, mine, Author::Account(alice)).unwrap(), 1);
@@ -326,7 +326,7 @@ fn a_half_done_move_gets_the_strict_refs_it_lost_back() {
 
     // Nothing is written twice.
     let before = s.pending(mine, 100).unwrap();
-    for chunk in s.move_chunks(team, &own).unwrap() {
+    for chunk in s.move_chunks(team, mine, &own).unwrap() {
         s.copy_records(team, mine, &chunk).unwrap();
     }
     assert_eq!(s.restore_moved_refs(team, mine, Author::Account(alice)).unwrap(), 0);
@@ -337,7 +337,7 @@ fn a_half_done_move_gets_the_strict_refs_it_lost_back() {
 /// one, however many it has; and otherwise in the order they came.
 #[test]
 fn the_chunks_of_a_move_follow_strict_refs() {
-    let (mut s, alice, team, _) = linked();
+    let (mut s, alice, team, mine) = linked();
     let ids: Vec<_> = (0..900).map(RecordId::new_v7).collect();
     // The first 300 have none; a chain of 300, each pointing at the next; a circle of 300.
     let next = |i: usize| match i {
@@ -350,7 +350,7 @@ fn the_chunks_of_a_move_follow_strict_refs() {
     })
     .unwrap();
     let own = s.records_created_by(team, Author::Account(alice)).unwrap();
-    let chunks = s.move_chunks(team, &own).unwrap();
+    let chunks = s.move_chunks(team, mine, &own).unwrap();
     assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [LEAVE_CHUNK, LEAVE_CHUNK, LEAVE_CHUNK, 300]);
     let chunk_of = |id: &RecordId| chunks.iter().position(|c| c.iter().any(|r| r.id == *id)).unwrap();
     for i in 300..899 {
@@ -373,7 +373,7 @@ fn a_move_stopped_between_chunks_goes_on_with_its_strict_refs() {
     .unwrap();
     for stop in [1, usize::MAX] {
         let own = s.records_created_by(team, Author::Account(alice)).unwrap();
-        for chunk in s.move_chunks(team, &own).unwrap().iter().take(stop) {
+        for chunk in s.move_chunks(team, mine, &own).unwrap().iter().take(stop) {
             s.copy_records(team, mine, chunk).unwrap();
         }
         let copies = s.list(mine, "note", false).unwrap();

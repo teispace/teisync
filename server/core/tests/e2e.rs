@@ -811,6 +811,72 @@ async fn two_spaces(schema: &str, mode: SpaceMode, max_change_bytes: Option<usiz
     (w, from, to)
 }
 
+/// A move in chunks follows redirects as the server does (design §4.3): the record a strict ref leads to goes in the same
+/// chunk or an earlier one, and a ref that leads to no live record is left out, whatever the record it names is itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_chunks_of_a_move_follow_redirects() {
+    let note = |id| teisync_store::RecordRef { collection: "note".into(), id };
+    for case in
+        ["both restored", "redirected here", "leads to one in Trash", "leads to a live one", "leads to one left behind"]
+    {
+        let (mut w, from, to) = two_spaces(LINKED, SpaceMode::Readable, None).await;
+        let s = &mut w.devs[0].store;
+        let [live, trashed, pointed] = [1, 2, 3].map(teisync_foundation::RecordId::new_v7);
+        let ids: Vec<_> = (10..260).map(teisync_foundation::RecordId::new_v7).collect();
+        // The record they point at is redirected in the target, to one in Trash there or a live one.
+        let (leads_to, gone) = match case {
+            "leads to one in Trash" => (trashed, vec![trashed]),
+            "leads to a live one" => (live, vec![pointed]),
+            "leads to one left behind" => (pointed, vec![]),
+            "redirected here" => (trashed, vec![trashed, pointed, live]),
+            _ => (trashed, vec![trashed, pointed]),
+        };
+        let mut held = vec![pointed];
+        held.extend((leads_to != pointed).then_some(leads_to));
+        held.extend((case == "redirected here").then_some(live));
+        s.write(to, |x| {
+            held.iter().try_for_each(|id| x.create_with_id("note", *id, []))?;
+            x.redirect("note", pointed, if leads_to == pointed { live } else { leads_to })?;
+            gone.iter().try_for_each(|id| x.delete("note", *id))
+        })
+        .unwrap();
+        // What the first notes need comes last, or stays behind.
+        let mut records = vec![pointed];
+        records.extend(&ids);
+        match case {
+            "both restored" => records.push(trashed),
+            "redirected here" => records.push(live),
+            _ => records = ids.clone(),
+        }
+        s.write(from, |x| {
+            [live, trashed, pointed].iter().try_for_each(|id| x.create_with_id("note", *id, []))?;
+            if case == "redirected here" {
+                x.redirect("note", pointed, live)?;
+            }
+            let next = || [("next", Value::Uuid(*pointed.as_bytes()))];
+            ids.iter().try_for_each(|id| x.create_with_id("note", *id, next()))
+        })
+        .unwrap();
+        w.act(0, Event::LocalWrite(to)).await;
+        w.act(0, Event::LocalWrite(from)).await;
+
+        let s = &mut w.devs[0].store;
+        let records: Vec<_> = records.into_iter().map(note).collect();
+        let chunks = s.move_chunks(from, to, &records).unwrap();
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            s.copy_records(from, to, &chunk).unwrap();
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!((refusals(s), s.pending(to, 10).unwrap()), (vec![], vec![]), "{case}");
+        let want = if case == "leads to one in Trash" { Value::Null } else { Value::Uuid(*pointed.as_bytes()) };
+        for id in &ids {
+            assert_eq!(s.get(to, "note", *id).unwrap().unwrap().get("next"), want, "{case}");
+        }
+    }
+}
+
 /// Notes that are too much for one change together, though each came in one of its own (the limit is 1 MiB a
 /// change): moved or imported, they go as several, in a readable space and sealed in a private one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -955,7 +1021,7 @@ async fn a_move_an_older_app_left_unsent_is_finished() {
         let s = &mut w.devs[0].store;
         let own = s.records_created_by(from, me).unwrap();
         assert_eq!(own.len(), 201);
-        for chunk in s.move_chunks(from, &own).unwrap() {
+        for chunk in s.move_chunks(from, to, &own).unwrap() {
             s.copy_records(from, to, &chunk).unwrap();
         }
         s.restore_moved_refs(from, to, me).unwrap();

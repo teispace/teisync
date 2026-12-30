@@ -164,6 +164,22 @@ fn makes_record(op: &Op) -> bool {
     matches!(op, Op::Create { .. } | Op::Append { .. } | Op::Restore { .. })
 }
 
+/// `target` and the records its redirects lead through, as far as the server follows them. `next`: where a record is
+/// redirected to.
+pub(crate) fn through(
+    target: Key,
+    next: impl Fn(Key) -> Result<Option<RecordId>, StoreError>,
+) -> Result<Vec<Key>, StoreError> {
+    let mut out = vec![target];
+    let mut at = target;
+    for _ in 0..MAX_REDIRECT_HOPS {
+        let Some(to) = next(at)? else { break };
+        at = (at.0, to);
+        out.push(at);
+    }
+    Ok(out)
+}
+
 /// For each record a create in `makes` points a strict ref at: it, and those its redirects lead through once all of
 /// `makes` is written. A record keeps the smallest target any redirect gave it.
 fn leads(schema: &Schema, makes: &[Op], held: Redirect<'_>) -> Result<BTreeMap<Key, Vec<Key>>, StoreError> {
@@ -180,14 +196,8 @@ fn leads(schema: &Schema, makes: &[Op], held: Redirect<'_>) -> Result<BTreeMap<K
             if out.contains_key(&target) {
                 continue;
             }
-            let mut through = vec![target];
-            let mut at = target;
-            for _ in 0..MAX_REDIRECT_HOPS {
-                let Some(to) = held(at)?.into_iter().chain(written.get(&at).copied()).min() else { break };
-                at = (at.0, to);
-                through.push(at);
-            }
-            out.insert(target, through);
+            let next = |at| Ok(held(at)?.into_iter().chain(written.get(&at).copied()).min());
+            out.insert(target, through(target, next)?);
         }
     }
     Ok(out)

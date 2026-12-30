@@ -63,7 +63,7 @@ impl Client {
         let deadline = tokio::time::Instant::now().checked_add(timeout);
         // First the copies in `to`, and the server takes them; only then does `from` let go of the records.
         // The lock is let go of between chunks.
-        for chunk in self.read(|s| s.move_chunks(from, &records))? {
+        for chunk in self.read(|s| s.move_chunks(from, to, &records))? {
             self.store.lock().unwrap_or_else(PoisonError::into_inner).copy_records(from, to, &chunk)?;
             self.mailbox.wrote(to);
         }

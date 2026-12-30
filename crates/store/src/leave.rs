@@ -21,6 +21,7 @@
 //! file, which only members of a space that holds it can download (design §9), and nothing commits it to the target
 //! yet.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use teisync_foundation::{ChangeId, CollectionId, FieldTag, Hlc, RecordId, SpaceId, Stamp, Value};
@@ -29,7 +30,7 @@ use teisync_schema::{Collection, CollectionKind, sqlite};
 
 use crate::authors::{Author, Authors};
 use crate::import::merge_ops;
-use crate::split::{circles, key, set_stands_in, strict_target};
+use crate::split::{Key, circles, key, set_stands_in, strict_target, through};
 use crate::store::load_visible;
 use crate::{Store, StoreError};
 
@@ -95,11 +96,16 @@ impl Store {
         Ok(())
     }
 
-    /// `records` of `from` in the chunks to move them in, about [`LEAVE_CHUNK`] each: as they are, but each record
-    /// with those its strict refs point at or after them, and records that point at each other in a circle in one
+    /// `records` of `from` in the chunks to move them to `to` in, about [`LEAVE_CHUNK`] each: as they are, but each record
+    /// with those its strict refs lead to (through redirects too, design §4.3) or after them, and records that point at each other in a circle in one
     /// chunk, however many they are. So [`Store::copy_records`] of one chunk after the other leaves out no strict ref
     /// to a record that moves. Fails with [`StoreError::Unknown`] for a collection the schema lacks.
-    pub fn move_chunks(&self, from: SpaceId, records: &[RecordRef]) -> Result<Vec<Vec<RecordRef>>, StoreError> {
+    pub fn move_chunks(
+        &self,
+        from: SpaceId,
+        to: SpaceId,
+        records: &[RecordRef],
+    ) -> Result<Vec<Vec<RecordRef>>, StoreError> {
         let colls = records.iter().map(|r| self.moving_collection(r)).collect::<Result<Vec<_>, _>>()?;
         let strict: BTreeMap<CollectionId, Vec<FieldTag>> = colls.iter().map(|c| (c.id, strict_refs(c))).collect();
         if strict.values().all(Vec::is_empty) {
@@ -107,15 +113,34 @@ impl Store {
         }
         let at: BTreeMap<(CollectionId, RecordId), usize> =
             records.iter().zip(&colls).enumerate().map(|(i, (r, c))| ((c.id, r.id), i)).collect();
+        // Where a record is redirected once all have moved: the smaller target wins.
+        let next = |key: Key| -> Result<Option<RecordId>, StoreError> {
+            let redirect = |space| {
+                Ok::<_, StoreError>(
+                    load_visible(&self.conn, &self.schema, space, key.0, key.1)?.and_then(|r| r.redirect),
+                )
+            };
+            let mine = if at.contains_key(&key) { redirect(from)? } else { None };
+            Ok(redirect(to)?.into_iter().chain(mine).min())
+        };
+        let mut led: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
         let mut targets = Vec::with_capacity(records.len());
         for (r, c) in records.iter().zip(&colls) {
             let tags = strict.get(&c.id).map(Vec::as_slice).unwrap_or_default();
             let mine = if tags.is_empty() { None } else { load_visible(&self.conn, &self.schema, from, c.id, r.id)? };
-            let target = |tag: &FieldTag| {
-                let value = mine.as_ref()?.get(*tag)?;
-                at.get(&strict_target(&self.schema, c.id, *tag, &value)?).copied()
-            };
-            targets.push(tags.iter().filter_map(target).collect::<Vec<_>>());
+            let target = |tag: &FieldTag| strict_target(&self.schema, c.id, *tag, &mine.as_ref()?.get(*tag)?);
+            let mut all = Vec::new();
+            for target in tags.iter().filter_map(target) {
+                let on_the_way = match led.entry(target) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let keys = through(target, next)?;
+                        e.insert(keys.iter().filter_map(|k| at.get(k).copied()).collect())
+                    }
+                };
+                all.extend_from_slice(on_the_way);
+            }
+            targets.push(all);
         }
         let mut out: Vec<Vec<RecordRef>> = Vec::new();
         for circle in circles(&targets) {
@@ -145,7 +170,7 @@ impl Store {
                     if let Some(theirs) =
                         load_visible(&self.conn, &self.schema, to, c.id, mine.id)?.filter(|t| !t.is_deleted())
                     {
-                        ops.extend(self.hooked(to, lost_refs(c, &mine, &theirs), &BTreeSet::new())?);
+                        ops.extend(self.hooked(to, lost_refs(c, &mine, &theirs), &BTreeMap::new())?);
                     }
                     Ok(())
                 })?;
@@ -219,7 +244,7 @@ impl Store {
     fn adds(&self, to: SpaceId, c: &Collection, theirs: &Record, ops: Vec<Op>) -> Result<bool, StoreError> {
         let mut after = theirs.clone();
         let now = Stamp::new(Hlc::from_u64(u64::MAX), self.device_id());
-        for op in self.hooked(to, ops, &BTreeSet::new())? {
+        for op in self.hooked(to, ops, &BTreeMap::new())? {
             after.apply(&op, now, ChangeId::new_random(), &|t| c.merge_kind(t), c.delete)?;
         }
         Ok(after.redirect != theirs.redirect || after.fields.keys().any(|t| after.get(*t) != theirs.get(*t)))
@@ -250,7 +275,7 @@ impl Store {
         let mut ops = Vec::new();
         let mut n = 0;
         let live = self.live_in(from, to, records)?;
-        let moving: BTreeSet<(CollectionId, RecordId)> = live.iter().map(|(c, r)| (c.id, r.id)).collect();
+        let moving: BTreeMap<Key, Option<RecordId>> = live.iter().map(|(c, r)| ((c.id, r.id), r.redirect)).collect();
         for (c, mine) in live {
             let theirs = load_visible(&self.conn, &self.schema, to, c.id, mine.id)?;
             let more = self.hooked(to, move_ops(c, &mine, theirs.as_ref()), &moving)?;
@@ -275,19 +300,32 @@ impl Store {
         Ok(n)
     }
 
-    /// `ops` without the strict refs (design §4.2) to records that neither come along nor live in `to`: null in a
-    /// create, no write in an update. The server of a readable or server space refuses a reference to no live record,
+    /// `ops` without the strict refs (design §4.2) that lead, through redirects too, to records that neither come along
+    /// nor live in `to`: null in a create, no write in an update. The server of a readable or server space refuses a reference to no live record,
     /// which would stop the move for good.
     fn hooked(
         &self,
         to: SpaceId,
         ops: Vec<Op>,
-        moving: &BTreeSet<(CollectionId, RecordId)>,
+        moving: &BTreeMap<Key, Option<RecordId>>,
     ) -> Result<Vec<Op>, StoreError> {
         let dangles = |coll: CollectionId, tag: FieldTag, value: &Value| -> Result<bool, StoreError> {
             let Some(target) = strict_target(&self.schema, coll, tag, value) else { return Ok(false) };
-            Ok(!moving.contains(&target)
-                && load_visible(&self.conn, &self.schema, to, target.0, target.1)?.is_none_or(|r| r.is_deleted()))
+            let there = |k: Key| load_visible(&self.conn, &self.schema, to, k.0, k.1);
+            let redirect = |k: Key| {
+                let mine = moving.get(&k).copied().flatten();
+                Ok(there(k)?.and_then(|r| r.redirect).into_iter().chain(mine).min())
+            };
+            // The last of them that exists counts, as on the server.
+            let mut live = false;
+            for (i, k) in through(target, redirect)?.into_iter().enumerate() {
+                let theirs = there(k)?.filter(|r| r.created.is_some() || !r.fields.is_empty());
+                if i > 0 && theirs.is_none() && !moving.contains_key(&k) {
+                    break;
+                }
+                live = moving.contains_key(&k) || theirs.is_some_and(|r| !r.is_deleted());
+            }
+            Ok(!live)
         };
         let mut keep = Vec::with_capacity(ops.len());
         for mut op in ops {

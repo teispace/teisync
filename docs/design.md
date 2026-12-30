@@ -2188,8 +2188,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     - It moves the live records of `from` whose `created_by` is this account to `to`, about 200 records at a time
       and in changes that fit the server's limits (§8.4). Each becomes a create with the same id and its values as
       merged (other members' edits included), and a `Move` tombstone in `from` names `to` (§4.6).
-    - A record goes with those its strict refs point at or after them, so refs between moved records come along;
-      only a ref to a record that stays behind is left out (§4.2).
+    - A record goes with those its strict refs lead to (through redirects too, §4.3) or after them, so refs between
+      moved records come along; only a ref that leads to no live record in `to` is left out (§4.2).
     - Records others created stay, and so do kv entries and series chunks. Only records the device holds move.
     - A record `to` already has gets only the values it lacks and comes out of Trash, so a call cut short finishes
       on the next one without writing anything twice. That holds for a call an older build began, too: it wrote null
