@@ -472,6 +472,12 @@ impl TryFrom<ChangeSet> for ChangeSetMsg {
     }
 }
 
+/// `change` encoded, as sealing encodes it: the bytes its device signs. The same change always gives the same bytes, in
+/// a build that knows more fields too (a field that isn't set isn't written).
+pub fn change_bytes(change: &ChangeSet) -> Result<Vec<u8>, ProtoError> {
+    Ok(prost::Message::encode_to_vec(&ChangeSetMsg::try_from(change.clone())?))
+}
+
 impl TryFrom<ChangeSetMsg> for ChangeSet {
     type Error = ProtoError;
 

@@ -37,13 +37,33 @@ use teisync_schema::{Collection, CollectionKind, Privacy, Schema, SyncMode, sqli
 use crate::codec::{dec, enc};
 use crate::sql::Cached;
 use crate::store::{kinds, load_base, meta, pending_of, rebuild_records, save_base, set_meta};
-use crate::{ChangeTags, Contents, Store, StoreError};
+use crate::{ChangeTags, Contents, Opened, Store, StoreError};
 
 /// How often, at most, eviction runs as changes arrive.
 pub const EVICT_EVERY_MS: u64 = 60 * 60 * 1000;
 
 /// The `_ts_meta` key of the last eviction's time.
 const EVICTED_AT: &str = "evicted_at";
+
+/// The most changes the server may owe for a record that may be evicted (`_ts_owed`, about 60 bytes each: 16 KB): one
+/// that more changes wrote takes less room kept whole than let go of, and stays.
+const MAX_OWED: usize = 256;
+
+/// `_ts_owed.lost`: a month's answer must hold the change.
+const OWED: i64 = 0;
+/// `_ts_owed.lost`: the server was restored since, and its log hasn't brought the change again.
+const LOST: i64 = 1;
+/// `_ts_owed.lost`: and the record came back without it.
+const MISSING: i64 = 2;
+
+/// In `_ts_owed`, [`MISSING`]: chunks of the record's series, which nothing counts.
+const CHUNKS: [u8; 16] = [0; 16];
+
+/// A record of a space.
+type Key = (SpaceId, CollectionId, RecordId);
+
+/// A record a change is to apply to again, and whether whole or only its series' chunks.
+type Again = (CollectionId, RecordId, bool);
 
 /// The `_ts_meta` key of how the collections that load by recency did when the store was last open.
 const LOADED: &str = "recent_colls";
@@ -172,19 +192,18 @@ impl Store {
         Ok(tags)
     }
 
-    /// [`Store::apply_remote_quarantining`] for private `space`, hearing the months each change's index named
-    /// (`indexed`, in the order of `changes`; none for one it doesn't reach), in the same transaction as the apply: a
-    /// record may be evicted there only while every change applied to it since its create named its month, as the
-    /// server hands back only those. A change that didn't keeps the records it touches whole from then on; for a
-    /// record already evicted it is kept to merge in when the record comes back ([`Store::fetched_changes`]).
+    /// [`Store::apply_remote_quarantining`] for private `space`, hearing the months each change's index named, in the
+    /// same transaction as the apply: a record may be evicted there only while every change applied to it since its
+    /// create named its month, as the server hands back only those. A change that didn't keeps the records it touches
+    /// whole from then on; for a record already evicted it is kept to merge in when the record comes back
+    /// ([`Store::fetched_changes`]).
     pub fn apply_remote_months(
         &mut self,
         space: SpaceId,
-        changes: &[(Seq, ChangeSet)],
+        changes: &[(Seq, Opened)],
         quarantine: &[crate::Quarantined],
-        indexed: &[BTreeSet<u32>],
     ) -> Result<ChangeTags, StoreError> {
-        self.apply_noting(space, changes, quarantine, Some(indexed))
+        self.apply_opened(space, changes, quarantine)
     }
 
     /// Takes back evicted records of private `space` from the opened changes of their months the server sent, as
@@ -196,38 +215,64 @@ impl Store {
         &mut self,
         space: SpaceId,
         as_of: Seq,
-        changes: &[(Seq, ChangeSet)],
+        changes: &[(Seq, Opened)],
         wanted: &[(CollectionId, RecordId)],
         opened: bool,
     ) -> Result<ChangeTags, StoreError> {
         let now = i64::try_from(self.now_ms()).unwrap_or(i64::MAX);
         let tx = self.conn.transaction()?;
         let (mut records, mut chunks, mut backs) = (Vec::new(), Vec::new(), BTreeMap::new());
-        let contents: Vec<Contents<'_>> = changes.iter().map(|(_, c)| Contents::of(c)).collect();
+        let contents: Vec<(Seq, Contents<'_>)> = changes.iter().map(|(seq, o)| (*seq, o.contents())).collect();
+        // Of changes under one id the log applies the first.
+        let mut first: BTreeMap<ChangeId, (Seq, [u8; 32])> = BTreeMap::new();
+        for (seq, by) in &contents {
+            let this = (*seq, by.digest()?);
+            first.entry(by.change().change_id).and_modify(|f| *f = this.min(*f)).or_insert(this);
+        }
         for &(coll, id) in wanted {
             // Without its collection's fields its changes don't merge: it waits for a schema that has it.
             if self.schema.by_id(coll).is_none() || !is_evicted(&tx, space, coll, id)? {
                 continue;
             }
             let kept = stash_of(&tx, space, coll, id)?;
-            // One given twice, or kept here too, merges once: the same change by its contents, not only its id.
-            // `own`: its own changes, which the server keeps all of, unlike a series' chunks.
-            let (mut given, mut own) = (BTreeSet::new(), BTreeSet::new());
-            for (_, c) in &kept {
-                let by = Contents::of(c);
-                given.insert(by.digest()?);
-                own.insert(owed_as(&by)?);
+            let (created, restored): (Option<Vec<u8>>, bool) = tx.row(
+                "SELECT created_by, restored FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![space.as_bytes(), coll.0, id.as_bytes()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let created_by = created.as_deref().and_then(|by| by.first_chunk::<16>()).copied();
+            // The changes this device knows the record by. One given twice, or kept here too, merges once: the same
+            // change by its contents, not only its id. `own`: the record's own changes, which the server keeps all of,
+            // unlike a series' chunks.
+            let mut known: BTreeSet<[u8; 16]> = owed(&tx, space, coll, id)?.into_iter().map(|(by, _)| by).collect();
+            known.extend(created_by);
+            known.extend(kept.iter().map(|(_, digest, _)| short(digest)));
+            let mut given: BTreeSet<[u8; 32]> = kept.iter().map(|(_, digest, _)| *digest).collect();
+            let mut own: BTreeSet<[u8; 16]> = given.iter().map(short).collect();
+            let mut all: Vec<(Seq, &ChangeSet)> = kept.iter().map(|(seq, _, cs)| (*seq, cs)).collect();
+            let mut touching = Vec::new();
+            let mut settled: BTreeSet<ChangeId> = kept.iter().map(|(_, _, cs)| cs.change_id).collect();
+            for (seq, by) in &contents {
+                let cs = by.change();
+                if cs.ops.iter().any(|op| target(&self.schema, op) == Some((coll, id))) {
+                    let digest = by.digest()?;
+                    if known.contains(&short(&digest)) {
+                        settled.insert(cs.change_id);
+                    }
+                    touching.push((*seq, digest, cs));
+                }
             }
-            let mut all: Vec<&(Seq, ChangeSet)> = kept.iter().collect();
-            for (change, by) in changes.iter().zip(&contents) {
-                let touches = |op| target(&self.schema, op) == Some((coll, id));
-                if !change.1.ops.iter().any(touches) || !given.insert(by.digest()?) {
+            for (seq, digest, cs) in touching {
+                // Another change under the id of one this device knows, or that comes first, isn't the log's.
+                let taken = known.contains(&short(&digest))
+                    || (!settled.contains(&cs.change_id) && first.get(&cs.change_id).is_some_and(|f| f.1 == digest));
+                if !taken || !given.insert(digest) {
                     continue;
                 }
-                if writes_record(&self.schema, &change.1, (coll, id)) {
-                    own.insert(owed_as(by)?);
+                if writes_record(&self.schema, cs, (coll, id)) {
+                    own.insert(short(&digest));
                 }
-                all.push(change);
+                all.push((seq, cs));
             }
             all.sort_by_key(|(seq, _)| *seq);
             let (kind_of, policy) = kinds(&self.schema, coll);
@@ -236,17 +281,12 @@ impl Store {
                 rec.apply_change(cs, &kind_of, policy);
                 chunks.extend(series_ops(cs, id));
             }
-            let created: Option<Vec<u8>> = tx.row(
-                "SELECT created_by FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
-                params![space.as_bytes(), coll.0, id.as_bytes()],
-                |r| r.get(0),
-            )?;
             // An answer without the change that created it, or another of its changes this device applied, is short:
             // the record stays evicted rather than come back so. One older than a change heard since is asked for
             // again; otherwise a server node didn't index them, and it waits until a change says it is due.
             let whole = rec.created.is_some()
-                && created.as_deref().is_none_or(|by| by.first_chunk().is_some_and(|by| own.contains(by)))
-                && owed(&tx, space, coll, id)?.is_subset(&own);
+                && created_by.is_none_or(|by| own.contains(&by))
+                && owed(&tx, space, coll, id)?.iter().all(|(by, lost)| *lost != OWED || own.contains(by));
             if !whole {
                 tx.exec(
                     "UPDATE _ts_evicted SET due = (seq > ?4) WHERE space = ?1 AND coll = ?2 AND id = ?3",
@@ -254,33 +294,68 @@ impl Store {
                 )?;
                 continue;
             }
-            backs.insert((coll, id), (!kept.is_empty(), created));
+            backs.insert((coll, id), Back { stashed: !kept.is_empty(), restored, created, own });
             records.push(rec);
         }
         let (tags, back) = take_back(&tx, &self.schema, space, (as_of, now), &records, &[], &chunks, opened)?;
         for (coll, id) in back {
-            let p = params![space.as_bytes(), coll.0, id.as_bytes()];
-            tx.exec("DELETE FROM _ts_stash WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
-            // The server still owes what it did, unless a change it can't hand back came: the record stays then, as it
-            // does when its collection doesn't load by recency any more ([`follow_schema`]).
-            let (stashed, created) = backs.remove(&(coll, id)).unwrap_or((true, None));
-            let loads = loads(&self.schema, coll);
-            if loads {
-                tx.exec(
-                    "INSERT INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT (space, coll, id) DO UPDATE SET ok = excluded.ok",
-                    params![space.as_bytes(), coll.0, id.as_bytes(), !stashed],
-                )?;
+            if let Some(back) = backs.remove(&(coll, id)) {
+                came_back(&tx, &self.schema, (space, coll, id), &back)?;
             }
-            if stashed || !loads {
-                tx.exec("DELETE FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
-            }
-            set_created_by(&tx, space, coll, id, created.as_deref())?;
         }
         tx.commit()?;
         self.notify(&tags);
         Ok(tags)
     }
+}
+
+/// What a private record's answer said of it, as it comes back.
+struct Back {
+    /// Changes kept for it here are merged in: the server can't hand it back whole again.
+    stashed: bool,
+    /// The server was restored since it was evicted.
+    restored: bool,
+    /// The change that created it.
+    created: Option<Vec<u8>>,
+    /// Its own changes it was made from.
+    own: BTreeSet<[u8; 16]>,
+}
+
+/// Moves what the device knows of an evicted record from its marker back to the record.
+fn came_back(conn: &Connection, schema: &Schema, key: Key, back: &Back) -> Result<(), StoreError> {
+    let (space, coll, id) = key;
+    let p = params![space.as_bytes(), coll.0, id.as_bytes()];
+    conn.exec("DELETE FROM _ts_stash WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
+    // What a server restore may have lost: the record has it, or takes it when the log brings it again.
+    for (by, lost) in owed(conn, space, coll, id)? {
+        let now = if back.own.contains(&by) { OWED } else { MISSING };
+        if lost != OWED && lost != now {
+            set_lost(conn, key, &by, now)?;
+        }
+    }
+    if back.restored && schema.collections.values().any(|c| parent_of(schema, c) == Some(coll)) {
+        conn.exec(
+            "INSERT INTO _ts_owed (space, coll, id, change, lost) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (space, coll, id, change) DO UPDATE SET lost = excluded.lost",
+            params![space.as_bytes(), coll.0, id.as_bytes(), CHUNKS, MISSING],
+        )?;
+    }
+    // The server still owes what it did, unless a change it can't hand back came: the record stays then, as it
+    // does when its collection doesn't load by recency any more ([`follow_schema`]).
+    let loads = loads(schema, coll);
+    let ok = loads && !back.stashed && owes(conn, key)? <= MAX_OWED;
+    if loads {
+        conn.exec(
+            "INSERT INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (space, coll, id) DO UPDATE SET ok = excluded.ok",
+            params![space.as_bytes(), coll.0, id.as_bytes(), ok],
+        )?;
+    }
+    if !ok {
+        forget_owed(conn, key)?;
+    }
+    set_created_by(conn, space, coll, id, back.created.as_deref())?;
+    Ok(())
 }
 
 /// What [`Store::fetched`] does, in a transaction (the seq the records are as of, and the time now). Returns what
@@ -371,7 +446,7 @@ pub(crate) fn follow_schema(conn: &mut Connection, schema: &Schema) -> Result<()
     tx.exec(&format!("DELETE FROM _ts_bucketed WHERE coll NOT IN ({ids})"), [])?;
     tx.exec(
         &format!(
-            "DELETE FROM _ts_owed WHERE coll NOT IN ({ids}) AND NOT EXISTS (SELECT 1 FROM _ts_evicted e \
+            "DELETE FROM _ts_owed WHERE lost <> {MISSING} AND coll NOT IN ({ids}) AND NOT EXISTS (SELECT 1 FROM _ts_evicted e \
              WHERE e.space = _ts_owed.space AND e.coll = _ts_owed.coll AND e.id = _ts_owed.id)"
         ),
         [],
@@ -482,16 +557,18 @@ pub(crate) fn seen_again(
 
 /// The record an op is about (a chunk or a series delete: its series' parent), with its collection, whether that loads
 /// by recency or not.
-fn target(schema: &Schema, op: &Op) -> Option<(CollectionId, RecordId)> {
-    let parent_of = |coll| {
-        let parent = schema.by_id(coll)?.parent.as_ref()?;
-        schema.collection(&parent.collection).map(|c| c.id)
-    };
+pub(crate) fn target(schema: &Schema, op: &Op) -> Option<(CollectionId, RecordId)> {
+    let owner = |coll| parent_of(schema, schema.by_id(coll)?);
     match (op, op.series_chunk()) {
-        (_, Some((key, _))) => Some((parent_of(key.coll)?, key.parent)),
-        (Op::DeleteSeries { coll, parent }, None) => Some((parent_of(*coll)?, *parent)),
+        (_, Some((key, _))) => Some((owner(key.coll)?, key.parent)),
+        (Op::DeleteSeries { coll, parent }, None) => Some((owner(*coll)?, *parent)),
         _ => Some((op.collection(), op.record()?)),
     }
+}
+
+/// The collection whose records own the series `c` holds.
+fn parent_of(schema: &Schema, c: &Collection) -> Option<CollectionId> {
+    schema.collection(&c.parent.as_ref()?.collection).map(|p| p.id)
 }
 
 /// [`target`], when its collection loads by recency.
@@ -504,10 +581,12 @@ fn loads(schema: &Schema, coll: CollectionId) -> bool {
     schema.by_id(coll).is_some_and(|c| c.load.recent().is_some())
 }
 
-/// Whether changes about to apply are to be heard ([`note`]): a collection loads by recency, or records evicted under an
-/// older schema are still away.
+/// Whether changes about to apply are to be heard ([`note`]): a collection loads by recency, records evicted under an
+/// older schema are still away, or one came back without a change a server restore lost.
 pub(crate) fn hears(conn: &Connection, schema: &Schema) -> Result<bool, StoreError> {
-    Ok(schema.collections.values().any(|c| c.load.recent().is_some()) || has_evicted(conn)?)
+    Ok(schema.collections.values().any(|c| c.load.recent().is_some())
+        || has_evicted(conn)?
+        || conn.row("SELECT EXISTS (SELECT 1 FROM _ts_owed WHERE lost = 2)", [], |r| r.get(0))?)
 }
 
 /// Whether `ops` touch a record of a collection that loads by recency (a chunk or a series delete: its parent):
@@ -560,19 +639,85 @@ fn has_base(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId)
 }
 
 /// What names a change among those the server owes for a record: the first 16 bytes of its contents' digest.
-fn owed_as(by: &Contents<'_>) -> Result<[u8; 16], StoreError> {
+fn short(digest: &[u8; 32]) -> [u8; 16] {
     let mut out = [0; 16];
-    out.copy_from_slice(&by.digest()?[..16]);
-    Ok(out)
+    out.copy_from_slice(&digest[..16]);
+    out
 }
 
-/// The changes the server owes for record `id` of private `space`: each it can hand back that this device applied,
-/// but the one that created it, which the record or its marker keeps.
-fn owed(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId) -> Result<BTreeSet<[u8; 16]>, StoreError> {
-    let mut st =
-        conn.prepare_cached("SELECT change FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3 AND lost = 0")?;
-    let rows = st.query_map(params![space.as_bytes(), coll.0, id.as_bytes()], |r| r.get(0))?;
+/// The changes the server owes for a record of a private space, each with its `lost`: those it can hand back that this
+/// device applied, but the one that created the record, which the record or its marker keeps.
+fn owed(
+    conn: &Connection,
+    space: SpaceId,
+    coll: CollectionId,
+    id: RecordId,
+) -> Result<Vec<([u8; 16], i64)>, StoreError> {
+    let mut st = conn.prepare_cached("SELECT change, lost FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
+    let rows = st.query_map(params![space.as_bytes(), coll.0, id.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// How many changes the server owes for a record, counted to just past [`MAX_OWED`].
+fn owes(conn: &Connection, (space, coll, id): Key) -> Result<usize, StoreError> {
+    let n: i64 = conn.row(
+        "SELECT count(*) FROM (SELECT 1 FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3 LIMIT ?4)",
+        params![space.as_bytes(), coll.0, id.as_bytes(), (MAX_OWED + 2) as i64],
+        |r| r.get(0),
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+fn set_lost(conn: &Connection, (space, coll, id): Key, by: &[u8; 16], lost: i64) -> Result<(), StoreError> {
+    conn.exec(
+        "UPDATE _ts_owed SET lost = ?5 WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change = ?4",
+        params![space.as_bytes(), coll.0, id.as_bytes(), by, lost],
+    )?;
+    Ok(())
+}
+
+/// Forgets that the server owes change `by` for a record.
+fn unowe(conn: &Connection, (space, coll, id): Key, by: &[u8; 16]) -> Result<(), StoreError> {
+    conn.exec(
+        "DELETE FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change = ?4",
+        params![space.as_bytes(), coll.0, id.as_bytes(), by],
+    )?;
+    Ok(())
+}
+
+/// Forgets what the server owes for a record that stays from now on, but the changes the record lacks.
+fn forget_owed(conn: &Connection, (space, coll, id): Key) -> Result<(), StoreError> {
+    conn.exec(
+        "DELETE FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3 AND lost <> 2",
+        params![space.as_bytes(), coll.0, id.as_bytes()],
+    )?;
+    Ok(())
+}
+
+/// After a server restore: no answer need hold what the server owed until the log brings it again. A record that lacks a
+/// change still does.
+pub(crate) fn doubt_owed(conn: &Connection) -> Result<(), StoreError> {
+    conn.exec("UPDATE _ts_owed SET lost = ?1 WHERE lost = ?2", [LOST, OWED])?;
+    Ok(())
+}
+
+/// Keeps a record held here whole from now on: nothing is asked for.
+fn keep_whole(conn: &Connection, (space, coll, id): Key) -> Result<(), StoreError> {
+    conn.exec(
+        "INSERT INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, 0) \
+         ON CONFLICT (space, coll, id) DO UPDATE SET ok = 0",
+        params![space.as_bytes(), coll.0, id.as_bytes()],
+    )?;
+    forget_owed(conn, (space, coll, id))
+}
+
+/// Keeps a change for an evicted record, to merge in when it comes back.
+fn stash(conn: &Connection, (space, coll, id): Key, seq: Seq, by: &Contents<'_>) -> Result<(), StoreError> {
+    conn.exec(
+        "INSERT OR IGNORE INTO _ts_stash (space, coll, id, digest, seq, change) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![space.as_bytes(), coll.0, id.as_bytes(), by.digest()?, seq.0 as i64, enc(by.change())?],
+    )?;
+    Ok(())
 }
 
 /// Whether record `id` was there before `by` (see [`Store::was_there`]).
@@ -668,9 +813,9 @@ fn heard(conn: &Connection, space: SpaceId, seq: Seq, change: ChangeId) -> Resul
 
 /// Hears, for one change about to apply at `seq` (0 for this device's own, before the server took it), the months its
 /// index named ([`Store::apply_remote_months`]): the server owes it from then on for each record of those months that
-/// it writes (not only its series' chunks: the server drops a deleted series'), while the record may be evicted. A
-/// change this device applied already changes nothing, but that a log read again after a server restore shows the
-/// server owes it still.
+/// it writes (not only its series' chunks: the server drops a deleted series'), while the record may be evicted and at
+/// most [`MAX_OWED`] are owed. Returns the records to apply it to again though this device applied it already
+/// ([`note_again`]).
 pub(crate) fn note(
     conn: &Connection,
     schema: &Schema,
@@ -678,21 +823,14 @@ pub(crate) fn note(
     seq: Seq,
     by: &Contents<'_>,
     months: Option<&BTreeSet<u32>>,
-) -> Result<(), StoreError> {
+    tags: &mut ChangeTags,
+) -> Result<Vec<Again>, StoreError> {
     let cs = by.change();
     let s = space.as_bytes().as_slice();
     // The server hands this change back with a record only when its index names the record's month.
     let indexed = |id: RecordId| id.created_month().is_some_and(|m| months.is_some_and(|ms| ms.contains(&m)));
     if heard(conn, space, seq, cs.change_id)? {
-        let own = cs.ops.iter().filter(|op| op.series_chunk().is_none()).filter_map(|op| target(schema, op));
-        let own: BTreeSet<(CollectionId, RecordId)> = own.collect();
-        for (coll, id) in own.into_iter().filter(|(_, id)| indexed(*id)) {
-            conn.exec(
-                "UPDATE _ts_owed SET lost = 0 WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change = ?4 AND lost = 1",
-                params![s, coll.0, id.as_bytes(), owed_as(by)?],
-            )?;
-        }
-        return Ok(());
+        return note_again(conn, schema, (space, seq), by, &indexed);
     }
     // Each record once per change: whether the change creates it, and whether it writes it (not only its chunks).
     let mut touched: BTreeMap<(CollectionId, RecordId), (bool, bool)> = BTreeMap::new();
@@ -705,49 +843,138 @@ pub(crate) fn note(
         }
     }
     for ((coll, id), (creates, writes)) in touched {
-        let i = id.as_bytes().as_slice();
+        let key = (space, coll, id);
         let evicted = is_evicted(conn, space, coll, id)?;
-        if !evicted && !loads(schema, coll) {
+        if !evicted && (!loads(schema, coll) || !indexed(id)) {
+            // It applies whole now, though a server restore lost it.
+            unowe(conn, key, &short(&by.digest()?))?;
+            if loads(schema, coll) {
+                keep_whole(conn, key)?;
+            }
             continue;
         }
-        let evictable = match (evicted, indexed(id)) {
-            (true, true) => true,
-            (true, false) => {
-                conn.exec(
-                    "INSERT OR IGNORE INTO _ts_stash (space, coll, id, digest, seq, change) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![s, coll.0, i, by.digest()?, seq.0 as i64, enc(cs)?],
-                )?;
+        if !indexed(id) {
+            stash(conn, key, seq, by)?;
+            continue;
+        }
+        if !evicted {
+            // A record held from before (no row) never was evictable: only its create starts it.
+            conn.exec(
+                "INSERT OR IGNORE INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, ?4)",
+                params![s, coll.0, id.as_bytes(), creates],
+            )?;
+            if !bucketed(conn, space, coll, id)? {
+                unowe(conn, key, &short(&by.digest()?))?;
                 continue;
             }
-            // It stays whole from now on: nothing is asked for.
-            (false, false) => {
-                conn.exec(
-                    "INSERT INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, 0) \
-                     ON CONFLICT (space, coll, id) DO UPDATE SET ok = 0",
-                    params![s, coll.0, i],
-                )?;
-                conn.exec("DELETE FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3", params![s, coll.0, i])?;
-                continue;
-            }
-            // A record held from before (no row) never was: only its create starts it.
-            (false, true) => {
-                conn.exec(
-                    "INSERT OR IGNORE INTO _ts_bucketed (space, coll, id, ok) VALUES (?1, ?2, ?3, ?4)",
-                    params![s, coll.0, i, creates],
-                )?;
-                bucketed(conn, space, coll, id)?
-            }
-        };
-        if evictable && writes && was_there(conn, space, coll, id, by, false)? {
+        }
+        if writes && was_there(conn, space, coll, id, by, false)? {
             conn.exec(
                 "INSERT INTO _ts_owed (space, coll, id, change) VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT (space, coll, id, change) DO UPDATE SET lost = 0",
-                params![s, coll.0, i, owed_as(by)?],
+                params![s, coll.0, id.as_bytes(), short(&by.digest()?)],
             )?;
+            match owes(conn, key)? {
+                n if n <= MAX_OWED => {}
+                _ if !evicted => keep_whole(conn, key)?,
+                // Just past it: the record comes back, to stay.
+                n if n == MAX_OWED + 1 => {
+                    conn.exec(
+                        "UPDATE _ts_evicted SET due = 1 WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                        params![s, coll.0, id.as_bytes()],
+                    )?;
+                    tags.record(space, coll, id);
+                }
+                _ => {}
+            }
         }
     }
-    Ok(())
+    Ok(Vec::new())
+}
+
+/// [`note`] for a change this device applied already: its own, back from the server, or one of a log read again after a
+/// server restore. The server owes it again for the records it is known by, unless its index doesn't name their month
+/// (any more): then the device keeps it for an evicted record, and keeps a held one whole. Returns the held records
+/// that came back without it, which it is to apply to; and those that came back after a restore whose series it has
+/// chunks of (one held already changes nothing).
+fn note_again(
+    conn: &Connection,
+    schema: &Schema,
+    (space, seq): (SpaceId, Seq),
+    by: &Contents<'_>,
+    indexed: &dyn Fn(RecordId) -> bool,
+) -> Result<Vec<Again>, StoreError> {
+    let mut touched: BTreeMap<(CollectionId, RecordId), (bool, bool)> = BTreeMap::new();
+    for op in &by.change().ops {
+        if let Some(record) = target(schema, op) {
+            let t = touched.entry(record).or_default();
+            let chunk = op.series_chunk().is_some();
+            t.0 |= !chunk;
+            t.1 |= chunk;
+        }
+    }
+    let mut again = Vec::new();
+    for ((coll, id), (writes, chunks)) in touched {
+        let key = (space, coll, id);
+        let evicted = is_evicted(conn, space, coll, id)?;
+        let lost = if writes || evicted { lost_of(conn, key, &short(&by.digest()?))? } else { None };
+        if evicted {
+            if indexed(id) {
+                if lost.is_some_and(|l| l != OWED) {
+                    set_lost(conn, key, &short(&by.digest()?), OWED)?;
+                }
+            } else if lost.is_some()
+                || !was_there(conn, space, coll, id, by, false)?
+                || (!writes && restored(conn, key)?)
+            {
+                stash(conn, key, seq, by)?;
+            }
+            continue;
+        }
+        if lost == Some(MISSING) && has_base(conn, space, coll, id)? {
+            again.push((coll, id, true));
+        } else if chunks && lost_of(conn, key, &CHUNKS)?.is_some() && has_base(conn, space, coll, id)? {
+            again.push((coll, id, false));
+        }
+        if loads(schema, coll) && !indexed(id) {
+            conn.exec(
+                "UPDATE _ts_bucketed SET ok = 0 WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![space.as_bytes(), coll.0, id.as_bytes()],
+            )?;
+            forget_owed(conn, key)?;
+        }
+        if lost.is_some() {
+            if bucketed(conn, space, coll, id)? {
+                set_lost(conn, key, &short(&by.digest()?), OWED)?;
+            } else {
+                unowe(conn, key, &short(&by.digest()?))?;
+            }
+        }
+    }
+    Ok(again)
+}
+
+/// Whether the server was restored since the record was evicted.
+fn restored(conn: &Connection, (space, coll, id): Key) -> Result<bool, StoreError> {
+    Ok(conn
+        .row(
+            "SELECT restored FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
+            params![space.as_bytes(), coll.0, id.as_bytes()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// The `lost` of change `by` among those the server owes for a record; `None` when it isn't one.
+fn lost_of(conn: &Connection, (space, coll, id): Key, by: &[u8; 16]) -> Result<Option<i64>, StoreError> {
+    Ok(conn
+        .row(
+            "SELECT lost FROM _ts_owed WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change = ?4",
+            params![space.as_bytes(), coll.0, id.as_bytes(), by],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// [`note`] for this device's own change `cs`, which the server took at `seq`, when `space` is private.
@@ -757,33 +984,35 @@ pub(crate) fn note_own(
     space: SpaceId,
     seq: Seq,
     by: &Contents<'_>,
-) -> Result<(), StoreError> {
+    tags: &mut ChangeTags,
+) -> Result<Vec<Again>, StoreError> {
     let cs = by.change();
-    if is_private(conn, space)? && hears(conn, schema)? {
+    if is_private(conn, space)? {
         // It was sealed with the schema of its push, which may be older than this one: only when it was written
         // under this one is the index known (an older schema's change counts as naming no month).
         let months = (cs.schema == schema.version).then(|| own_months(schema, cs));
-        note(conn, schema, space, seq, by, months.as_ref())?;
+        return note(conn, schema, space, seq, by, months.as_ref(), tags);
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
-/// The changes kept for evicted record `id` of `coll` that carried no months index, in log order.
+/// The changes kept for evicted record `id` of `coll` that carried no months index, in log order, each with the digest
+/// it came with.
 fn stash_of(
     conn: &Connection,
     space: SpaceId,
     coll: CollectionId,
     id: RecordId,
-) -> Result<Vec<(Seq, ChangeSet)>, StoreError> {
+) -> Result<Vec<(Seq, [u8; 32], ChangeSet)>, StoreError> {
     let mut st = conn.prepare_cached(
-        "SELECT seq, change FROM _ts_stash WHERE space = ?1 AND coll = ?2 AND id = ?3 ORDER BY seq, digest",
+        "SELECT seq, digest, change FROM _ts_stash WHERE space = ?1 AND coll = ?2 AND id = ?3 ORDER BY seq, digest",
     )?;
     let rows = st.query_map(params![space.as_bytes(), coll.0, id.as_bytes()], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?))
     })?;
     rows.map(|r| {
-        let (seq, b) = r?;
-        Ok((Seq(u64::try_from(seq).unwrap_or(0)), dec(&b)?))
+        let (seq, digest, b) = r?;
+        Ok((Seq(u64::try_from(seq).unwrap_or(0)), digest, dec(&b)?))
     })
     .collect()
 }

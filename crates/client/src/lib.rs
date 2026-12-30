@@ -37,5 +37,5 @@ pub use msg::{
 };
 pub use seal::{
     CaughtUp, Envelope, HeldRules, Keyring, MemoryKeyring, NoKeys, SealError, Writers, franked, franking_of,
-    named_months, open, seal,
+    named_months, open, open_private, seal,
 };

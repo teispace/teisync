@@ -18,7 +18,7 @@ use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
 use teisync_schema::{KindRules, Schema};
-use teisync_store::{Contents, Store, StoreError};
+use teisync_store::{Contents, Opened, Store, StoreError};
 
 /// A change set as it travels.
 #[derive(Clone, PartialEq, Debug)]
@@ -391,7 +391,7 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
                 .map(|b| (teisync_proto::EXT_MONTHS, b)),
             )
             .collect(),
-        body: &pb::ChangeSetMsg::try_from(cs.clone())?.encode_to_vec(),
+        body: &teisync_proto::change_bytes(&cs)?,
     };
     Ok(Envelope::Sealed(SealedChange::seal(&key, &device, &input)?))
 }
@@ -401,8 +401,8 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
 pub trait Writers {
     /// Whether `role` writes the space at all.
     fn writes(&self, role: u16) -> bool;
-    /// Whether `role` may make every op of `cs` (by default: whether it writes at all).
-    fn permits_all(&self, role: u16, _cs: &ChangeSet) -> bool {
+    /// Whether `role` may make every op of a change (by default: whether it writes at all).
+    fn permits_all(&self, role: u16, _by: &Contents<'_>) -> bool {
         self.writes(role)
     }
     /// Whether ops need checking one by one ([`Writers::permits_all`]).
@@ -446,8 +446,8 @@ impl Writers for KindRules<'_> {
     fn writes(&self, role: u16) -> bool {
         KindRules::writes(self, role)
     }
-    fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
-        KindRules::permits_all(self, role, &cs.ops, &|_, _| false).is_ok()
+    fn permits_all(&self, role: u16, by: &Contents<'_>) -> bool {
+        KindRules::permits_all(self, role, &by.change().ops, &|_, _| false).is_ok()
     }
     fn per_op(&self) -> bool {
         KindRules::per_op(self)
@@ -494,10 +494,10 @@ impl Writers for HeldRules<'_> {
     fn writes(&self, role: u16) -> bool {
         self.rules.writes(role)
     }
-    fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
-        let (made, by) = (self.made(), Contents::of(cs));
-        let there = |c, r| (self.there)(c, r, &by, made.contains(&(c, r)));
-        self.rules.permits_all(role, &cs.ops, &there).is_ok()
+    fn permits_all(&self, role: u16, by: &Contents<'_>) -> bool {
+        let made = self.made();
+        let there = |c, r| (self.there)(c, r, by, made.contains(&(c, r)));
+        self.rules.permits_all(role, &by.change().ops, &there).is_ok()
     }
     fn per_op(&self) -> bool {
         self.rules.per_op()
@@ -528,11 +528,23 @@ pub fn open(
     keys: &dyn Keyring,
     writers: &(impl Writers + ?Sized),
 ) -> Result<ChangeSet, SealError> {
+    match env {
+        Envelope::Plain(_) if keys.is_private(space) => Err(SealError::Mismatch("a plain change in a private space")),
+        Envelope::Plain(cs) => Ok(cs.clone()),
+        Envelope::Sealed(_) => Ok(open_private(space, env, keys, writers)?.change),
+    }
+}
+
+/// [`open`] in a private space, with what the store hears of the change beside its ops: the bytes its device signed,
+/// as they came, and the months its index named.
+pub fn open_private(
+    space: SpaceId,
+    env: &Envelope,
+    keys: &dyn Keyring,
+    writers: &(impl Writers + ?Sized),
+) -> Result<Opened, SealError> {
     let s = match env {
-        Envelope::Plain(_) if keys.is_private(space) => {
-            return Err(SealError::Mismatch("a plain change in a private space"));
-        }
-        Envelope::Plain(cs) => return Ok(cs.clone()),
+        Envelope::Plain(_) => return Err(SealError::Mismatch("a plain change in a private space")),
         Envelope::Sealed(_) if !keys.is_private(space) => {
             return Err(SealError::Mismatch("a sealed change outside a private space"));
         }
@@ -593,11 +605,14 @@ pub fn open(
         }
     }
     // Every op by one role its author held then: the server can't read the body to check a collection's table.
-    if writers.per_op() && !keys.may_write(space, h.device, h.epoch, &|r| writers.permits_all(r, &cs)) {
+    let mut opened = Opened::new(cs, &body, BTreeSet::new());
+    let (cs, by) = (&opened.change, opened.contents());
+    if writers.per_op() && !keys.may_write(space, h.device, h.epoch, &|r| writers.permits_all(r, &by)) {
         return Err(SealError::NotWriter);
     }
-    writers.opened(&cs);
-    Ok(cs)
+    writers.opened(cs);
+    opened.months = env.months_named().map(|n| named_months(keys, space, &n, cs)).unwrap_or_default();
+    Ok(opened)
 }
 
 /// The months of `cs`'s records its months index named (`named`: [`Envelope::months_named`]), unblinded with the

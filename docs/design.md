@@ -679,8 +679,12 @@ since the server opens old values by it.
     and which one created it: an answer without one of them leaves the record evicted and not due, to be opened again
     later (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as
     for readable spaces. More changes, or as many others, don't make up for a missing one. A change is known by a
-    digest of its contents (SHA-256 of the encoded change set, which its device signed) in all of this, never by its
-    id, stamp or seq: those don't say what it holds. So a change kept on the device replaces only itself in an answer.
+    digest of its contents in all of this, never by its id, stamp or seq: those don't say what it holds. The digest is
+    the SHA-256 of the sealed body, the bytes its device signed, as they came, so a device that learns new fields in an
+    upgrade still finds the same one; for the device's own changes it is of the bytes it seals. So a change kept on
+    the device replaces only itself in an answer. Of changes an answer gives under one id, a record takes those the
+    device knows it by, else the one that comes first, as the log applies it. At most 256 changes are kept as owed for
+    a record (16 KB): past that it stays whole, and one evicted by then is due, to stay once it is back.
     An evicted record counts as held when a member judges a change's write rules, except by the change that created
     it: its marker keeps that change's digest, and only a `Create` of that change is judged as a create, in an answer
     as in a log read again after a server restore. Any other `Create` writes over the record: an update. Every record
@@ -689,7 +693,10 @@ since the server opens old values by it.
     Changes are judged a run at a time, in log order (a page of the log, an answer, or a space's quarantined changes
     that open together): a `Create` of a record that an earlier change of the run creates is an update. After a server
     restore an answer may lack what the restored log does: each change is asked for again once the log read again
-    brings it, except the one that created the record, which always is. What was kept for evicted records stays, as a
+    brings it, except the one that created the record, which always is. The device notes which of them a record came
+    back without; such a change applies to that record when the log brings it (its author pushes it again), though not
+    again to the others it touches, and chunks of the series of a record that came back since the restore apply too. One the restored log brings without the record's month is kept for the record like
+    any other such change. What was kept for evicted records stays, as a
     device keeps what it applied to the records it holds. The server never prunes a private space's log (§6.5), so a
     record's changes stay; and at start and every hour it indexes the changes a node took without indexing them (a
     node without this build in a rolling deploy, or devices updated before the servers), reading only what each

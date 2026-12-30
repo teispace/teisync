@@ -16,7 +16,7 @@ use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::unknown::Place;
 use crate::write::Writer;
-use crate::{Contents, StoreError, StoreKey, cipher, engine, local, recent, series};
+use crate::{Contents, Opened, StoreError, StoreKey, cipher, engine, local, recent, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -439,52 +439,55 @@ impl Store {
         quarantine: &[Quarantined],
         advance: bool,
     ) -> Result<ChangeTags, StoreError> {
-        self.apply_with(space, changes, quarantine, (advance, None))
+        self.apply_with(space, changes.iter().map(|(seq, cs)| (*seq, Contents::of(cs), None)), quarantine, advance)
     }
 
-    /// [`Store::apply_remote_quarantining`], hearing the months each change named ([`Store::apply_remote_months`]).
-    pub(crate) fn apply_noting(
+    /// [`Store::apply_remote_quarantining`] for a private space's changes ([`Store::apply_remote_months`]).
+    pub(crate) fn apply_opened(
         &mut self,
         space: SpaceId,
-        changes: &[(Seq, ChangeSet)],
+        changes: &[(Seq, Opened)],
         quarantine: &[Quarantined],
-        indexed: Option<&[BTreeSet<u32>]>,
     ) -> Result<ChangeTags, StoreError> {
-        self.apply_with(space, changes, quarantine, (true, indexed))
+        let changes = changes.iter().map(|(seq, o)| (*seq, o.contents(), Some(&o.months)));
+        self.apply_with(space, changes, quarantine, true)
     }
 
-    /// The apply itself: `advance` as in [`Store::apply_remote`]; `indexed` the months each remote change named in a
-    /// private space (load by recency), heard in the same transaction; this device's own change (an ack, not
-    /// `advance`) is heard as it was sealed.
-    fn apply_with(
+    /// The apply itself: `advance` as in [`Store::apply_remote`]; with each remote change of a private space the months
+    /// it named (load by recency), heard in the same transaction; this device's own change (an ack, not `advance`) is
+    /// heard as it was sealed.
+    fn apply_with<'a>(
         &mut self,
         space: SpaceId,
-        changes: &[(Seq, ChangeSet)],
+        changes: impl ExactSizeIterator<Item = (Seq, Contents<'a>, Option<&'a BTreeSet<u32>>)>,
         quarantine: &[Quarantined],
-        (advance, indexed): (bool, Option<&[BTreeSet<u32>]>),
+        advance: bool,
     ) -> Result<ChangeTags, StoreError> {
         let wall = self.wall.now_ms();
         let tx = self.conn.transaction()?;
         let mut tags = ChangeTags::default();
-        let hears = indexed.is_some() && recent::hears(&tx, &self.schema)?;
-        for (n, (seq, cs)) in changes.iter().enumerate() {
+        let any = changes.len() > 0;
+        let hears = recent::hears(&tx, &self.schema)?;
+        for (seq, contents, months) in changes {
+            let cs = contents.change();
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
-            let contents = Contents::of(cs);
-            match indexed {
-                Some(months) if hears => {
-                    recent::note(&tx, &self.schema, space, *seq, &contents, months.get(n))?;
-                }
-                None if !advance => recent::note_own(&tx, &self.schema, space, *seq, &contents)?,
-                _ => {}
+            let missing = match months {
+                _ if !hears => Vec::new(),
+                Some(_) => recent::note(&tx, &self.schema, space, seq, &contents, months, &mut tags)?,
+                None if !advance => recent::note_own(&tx, &self.schema, space, seq, &contents, &mut tags)?,
+                None => Vec::new(),
+            };
+            for (coll, id, whole) in missing {
+                apply_missing(&tx, &self.schema, space, seq, cs, (coll, id, whole), &mut tags)?;
             }
             // Members' devices judge writes in a private space, by which change created each record.
             let creates = recent::creates(&tx, space, &cs.ops)?;
-            tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
+            tags.merge(apply_one(&tx, &self.schema, space, seq, cs, advance, wall)?);
             recent::created(&tx, space, &creates, &contents)?;
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
-        if advance && !changes.is_empty() {
+        if advance && any {
             // Read from the log after a restore: no snapshot replaces what it applied (design §6.5).
             tx.exec("DELETE FROM _ts_restored WHERE space = ?1", [space.as_bytes()])?;
         }
@@ -971,6 +974,35 @@ pub(crate) fn apply_one(
     let again = crate::applied::again(schema, cs.ops.iter().chain(&hidden));
     mark_applied(conn, space, cs.change_id, seq, advance, again)?;
     Ok(tags)
+}
+
+/// Applies to record `id` of `coll`, held here, its ops of `cs`: a change this device applied before a server restore,
+/// which the record came back without ([`recent::note`]). Only the chunks of its series unless `whole`. The other
+/// records the change touches have it.
+fn apply_missing(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    seq: Seq,
+    cs: &ChangeSet,
+    (coll, id, whole): (CollectionId, RecordId, bool),
+    tags: &mut ChangeTags,
+) -> Result<(), StoreError> {
+    let stamp = Stamp::new(cs.hlc, cs.device_id);
+    let mut counted = CountedIn::new();
+    let all: Vec<&Op> = cs.ops.iter().collect();
+    for (idx, op) in all.iter().copied().enumerate() {
+        if recent::target(schema, op) != Some((coll, id)) || !(whole || op.series_chunk().is_some()) {
+            continue;
+        }
+        if !series::apply(conn, schema, space, op, tags)? {
+            apply_base(conn, schema, space, op, (seq, stamp), (cs.change_id, Place::In(&all, idx)), &mut counted)?;
+        }
+    }
+    if whole {
+        tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, [(coll, id)])?);
+    }
+    Ok(())
 }
 
 /// The counter fields one change has counted so far, per record, while its ops apply one at a time to one state

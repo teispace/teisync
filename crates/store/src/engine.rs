@@ -55,13 +55,15 @@ const ENGINE_DDL: &[&str] = &[
     // Private spaces (load by recency, design §6.3): whether every change this device applied to a record since its
     // create named its month (`ok` 1), so the server can hand them all back and the record may be evicted; 0 once
     // one didn't. Those changes of a record that may be evicted or is, by the first 16 bytes of the digest of their
-    // contents (not the one that created it: its `created_by`): a month's answer must hold each (`lost` 1: except
-    // after a server restore, until the log brings it again). And the changes that didn't name it that came for a record already evicted, by the digest of their
+    // contents (not the one that created it: its `created_by`): a month's answer must hold each. `lost` 1: a server
+    // restore may have lost it, so not until the log brings it again; 2: and the record came back without it, so it
+    // applies to it then (sixteen zero bytes: chunks of its series, which nothing counts). And the changes that didn't name it that came for a record already evicted, by the digest of their
     // contents, merged in when it is back.
     "CREATE TABLE IF NOT EXISTS _ts_bucketed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      ok INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_owed (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      change BLOB NOT NULL, lost INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (space, coll, id, change)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_owed_missing ON _ts_owed (lost) WHERE lost = 2",
     "CREATE TABLE IF NOT EXISTS _ts_stash (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      digest BLOB NOT NULL, seq INTEGER NOT NULL, change BLOB NOT NULL, PRIMARY KEY (space, coll, id, digest)) \
      WITHOUT ROWID",
@@ -213,6 +215,8 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // is an update.
     ("_ts_base", "created_by", "BLOB"),
     ("_ts_evicted", "created_by", "BLOB"),
+    // The server was restored since the record went: the answer that brings it back may lack chunks of its series.
+    ("_ts_evicted", "restored", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// The columns `table` has.

@@ -12,7 +12,7 @@ use teisync_foundation::{
 };
 use teisync_merge::{ChangeSet, DeletePolicy, MergeKind, Op, Record, SeriesChunk};
 use teisync_schema::Schema;
-use teisync_store::{Contents, SeriesRange, Store};
+use teisync_store::{ChangeTags, Contents, Opened, Quarantined, SeriesRange, Store, StoreError};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -151,7 +151,7 @@ fn five_years_in(schema: &str, mode: SpaceMode) -> (Store, SpaceId, Vec<i64>, Ve
         ];
         if mode == SpaceMode::Private {
             let named = indexed(&s, &changes);
-            s.apply_remote_months(space, &changes, &[], &named).unwrap();
+            apply_months(&mut s, space, &changes, &[], &named).unwrap();
         } else {
             s.apply_remote(space, &changes).unwrap();
         }
@@ -166,6 +166,40 @@ fn five_years_in(schema: &str, mode: SpaceMode) -> (Store, SpaceId, Vec<i64>, Ve
 /// The months index each of `changes` carries when sealed by a device with this store's schema.
 fn indexed(s: &Store, changes: &[(Seq, ChangeSet)]) -> Vec<BTreeSet<u32>> {
     changes.iter().map(|(_, c)| teisync_store::recent_months(s.schema(), &c.ops)).collect()
+}
+
+/// `cs` as a device opens it, sealed with an index naming `months`.
+fn opened(cs: &ChangeSet, months: BTreeSet<u32>) -> Opened {
+    Opened::new(cs.clone(), &teisync_proto::change_bytes(cs).unwrap(), months)
+}
+
+/// Applies `changes` of a private space's log, the months each named in its index beside them (none past `named`).
+fn apply_months(
+    s: &mut Store,
+    space: SpaceId,
+    changes: &[(Seq, ChangeSet)],
+    held: &[Quarantined],
+    named: &[BTreeSet<u32>],
+) -> Result<ChangeTags, StoreError> {
+    let changes: Vec<_> = changes
+        .iter()
+        .enumerate()
+        .map(|(i, (seq, cs))| (*seq, opened(cs, named.get(i).cloned().unwrap_or_default())))
+        .collect();
+    s.apply_remote_months(space, &changes, held)
+}
+
+/// Gives the store a server's answer to a fetch in a private space.
+fn fetched_changes(
+    s: &mut Store,
+    space: SpaceId,
+    as_of: Seq,
+    changes: &[(Seq, ChangeSet)],
+    wanted: &[(CollectionId, RecordId)],
+    opened: bool,
+) -> Result<ChangeTags, StoreError> {
+    let changes: Vec<_> = changes.iter().map(|(seq, cs)| (*seq, self::opened(cs, BTreeSet::new()))).collect();
+    s.fetched_changes(space, as_of, &changes, wanted, opened)
 }
 
 /// The changes of `log` a server hands back for `months` (by their months index): those touching a record made in
@@ -547,7 +581,7 @@ fn a_five_year_private_account_stays_within_a_bound_and_takes_old_rides_back_by_
     let changes = of_months(&log, &[month]);
     assert!((50..=70).contains(&changes.len()), "{}", changes.len());
     let head = log.last().unwrap().0;
-    s.fetched_changes(space, head, &changes, &[(RIDE, old)], true).unwrap();
+    fetched_changes(&mut s, space, head, &changes, &[(RIDE, old)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", old).unwrap());
     assert!(title(&s, space, old).is_some());
     assert_eq!(points(&s, space, old), 300);
@@ -568,7 +602,7 @@ fn a_private_space_evicts_only_what_its_server_can_hand_back_and_keeps_changes_w
             if with_months {
                 sent.extend(changes.iter().map(|(_, c)| c.change_id));
             }
-            s.apply_remote_months(space, &changes, &[], &months).unwrap();
+            apply_months(s, space, &changes, &[], &months).unwrap();
             log.extend(changes);
         };
     let (old, unmarked, derived) =
@@ -615,16 +649,16 @@ fn a_private_space_evicts_only_what_its_server_can_hand_back_and_keeps_changes_w
     assert_eq!(answer.iter().map(|(seq, _)| seq.0).collect::<Vec<_>>(), vec![1, 2, 3, 6]);
     // An answer short of a change this device applied (a server node that didn't index it) is not taken.
     let short: Vec<(Seq, ChangeSet)> = answer.iter().filter(|(seq, _)| seq.0 != 3).cloned().collect();
-    s.fetched_changes(space, log.last().unwrap().0, &short, &[(RIDE, old)], true).unwrap();
+    fetched_changes(&mut s, space, log.last().unwrap().0, &short, &[(RIDE, old)], true).unwrap();
     assert!(s.is_evicted(space, "ride", old).unwrap(), "the first like is missing");
     // A change kept here that the answer holds too merges once: the likes stay 2 + 3.
     let mut doubled = answer.clone();
     doubled.extend(log.iter().filter(|(seq, _)| *seq == rename_seq).cloned());
     let answer = doubled;
-    s.fetched_changes(space, Seq(rename_seq.0 - 1), &answer, &[(RIDE, old)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(rename_seq.0 - 1), &answer, &[(RIDE, old)], true).unwrap();
     assert!(s.is_evicted(space, "ride", old).unwrap(), "a skipped change is newer than the answer");
     let head = log.last().unwrap().0;
-    s.fetched_changes(space, head, &answer, &[(RIDE, old)], true).unwrap();
+    fetched_changes(&mut s, space, head, &answer, &[(RIDE, old)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", old).unwrap());
     assert_eq!(title(&s, space, old), Some(Value::from("renamed")), "the change kept while it was away merges in");
     let likes = s.get(space, "ride", old).unwrap().unwrap().get("likes");
@@ -648,32 +682,32 @@ fn a_series_delete_kept_while_a_private_record_was_away_still_deletes_its_track(
         server.change(space, start, vec![chunk(old, start, 50)]),
     ];
     let named = indexed(&s, &made);
-    s.apply_remote_months(space, &made, &[], &named).unwrap();
+    apply_months(&mut s, space, &made, &[], &named).unwrap();
     wall.0.store(start + 100 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", old).unwrap());
     // An older device (no months index) deletes the track while the ride is away: kept here, and applied in order.
     let gone = vec![server.change(space, start, vec![Op::DeleteSeries { coll: TRACK, parent: old }])];
-    s.apply_remote_months(space, &gone, &[], &[]).unwrap();
+    apply_months(&mut s, space, &gone, &[], &[]).unwrap();
     let head = Seq(server.seq);
-    s.fetched_changes(space, head, &made, &[(RIDE, old)], true).unwrap();
+    fetched_changes(&mut s, space, head, &made, &[(RIDE, old)], true).unwrap();
     assert!(title(&s, space, old).is_some());
     assert_eq!(points(&s, space, old), 0, "the track stays deleted");
     // An answer without the ride's create (a server that didn't index it) leaves it evicted.
     let other = RecordId::new_v7(start + 1);
     let made = vec![server.change(space, start, vec![ride(other, "other", start)])];
     let named = indexed(&s, &made);
-    s.apply_remote_months(space, &made, &[], &named).unwrap();
+    apply_months(&mut s, space, &made, &[], &named).unwrap();
     s.evict_old().unwrap();
     let like = vec![server.change(space, start, vec![Op::Add { coll: RIDE, rec: other, tag: FieldTag(3), delta: 1 }])];
-    s.fetched_changes(space, Seq(server.seq), &like, &[(RIDE, other)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(server.seq), &like, &[(RIDE, other)], true).unwrap();
     assert!(s.is_evicted(space, "ride", other).unwrap());
 }
 
 /// Applies `changes` to private `space` as the engine does, each naming the months of the records it touches.
 fn take_private(s: &mut Store, space: SpaceId, changes: &[(Seq, ChangeSet)]) {
     let named = indexed(s, changes);
-    s.apply_remote_months(space, changes, &[], &named).unwrap();
+    apply_months(s, space, changes, &[], &named).unwrap();
 }
 
 #[test]
@@ -700,7 +734,7 @@ fn a_private_records_count_survives_its_track_deleted_retries_restores_and_comin
     let deleted = vec![server.change(space, start, vec![Op::DeleteSeries { coll: TRACK, parent: ride_id }])];
     take_private(&mut s, space, &deleted);
     let answer: Vec<(Seq, ChangeSet)> = [&made[0], &made[2], &deleted[0]].into_iter().cloned().collect();
-    s.fetched_changes(space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "the chunk's change isn't counted");
     assert_eq!(points(&s, space, ride_id), 0);
 
@@ -709,7 +743,7 @@ fn a_private_records_count_survives_its_track_deleted_retries_restores_and_comin
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap());
     let short: Vec<(Seq, ChangeSet)> = vec![made[0].clone()];
-    s.fetched_changes(space, Seq(server.seq), &short, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(server.seq), &short, &[(RIDE, ride_id)], true).unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap(), "two of its changes are missing");
     let _ = head;
 }
@@ -730,11 +764,11 @@ fn a_change_kept_for_an_evicted_private_record_outlives_a_server_restore() {
         start + 1,
         vec![Op::Set { coll: RIDE, rec: ride_id, tag: FieldTag(1), value: Value::from("renamed") }],
     )];
-    s.apply_remote_months(space, &rename, &[], &[]).unwrap();
+    apply_months(&mut s, space, &rename, &[], &[]).unwrap();
     // The server is restored from a backup: what this device applied stays, as for the records it holds.
     s.note_backend_epoch([1; 16]).unwrap();
     s.note_backend_epoch([2; 16]).unwrap();
-    s.fetched_changes(space, Seq(server.seq), &made, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(server.seq), &made, &[(RIDE, ride_id)], true).unwrap();
     assert_eq!(title(&s, space, ride_id), Some(Value::from("renamed")));
 }
 
@@ -763,14 +797,14 @@ fn a_private_record_fetched_ahead_of_the_log_and_a_held_change_opening_late_coun
     let like =
         vec![server.change(space, start, vec![Op::Add { coll: RIDE, rec: ride_id, tag: FieldTag(3), delta: 1 }])];
     let answer: Vec<(Seq, ChangeSet)> = made.iter().chain(&like).cloned().collect();
-    s.fetched_changes(space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap());
     // The log brings it now: counted once, so the next answer with both comes back.
     take_private(&mut s, space, &like);
     wall.0.store(start + 200 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap());
-    s.fetched_changes(space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(server.seq), &answer, &[(RIDE, ride_id)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "two changes asked for, two held");
 
     // A change held in quarantine (no key yet) that names no month opens after the log moved past it: the ride
@@ -789,7 +823,7 @@ fn a_private_record_fetched_ahead_of_the_log_and_a_held_change_opening_late_coun
         body: Vec::new(),
     };
     s.apply_remote_quarantining(space, &[], &[held]).unwrap();
-    s.apply_remote_months(space, &rename, &[], &[]).unwrap();
+    apply_months(&mut s, space, &rename, &[], &[]).unwrap();
     assert_eq!(title(&s, space, ride_id), Some(Value::from("renamed")));
     wall.0.store(start + 400 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
@@ -813,11 +847,11 @@ fn a_private_record_this_device_dates_anew_comes_back_though_its_log_is_behind()
     s.ack(own.change_id, Seq(6)).unwrap();
     assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, ride_id)], "it is recent again");
     // An answer read before the server took it: still due, so the next round asks again.
-    s.fetched_changes(space, Seq(5), &made, &[(RIDE, ride_id)], false).unwrap();
+    fetched_changes(&mut s, space, Seq(5), &made, &[(RIDE, ride_id)], false).unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap());
     assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, ride_id)], "the answer was too old");
     let answer = vec![made[0].clone(), (Seq(6), own.clone())];
-    s.fetched_changes(space, Seq(6), &answer, &[(RIDE, ride_id)], false).unwrap();
+    fetched_changes(&mut s, space, Seq(6), &answer, &[(RIDE, ride_id)], false).unwrap();
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "both changes this device applied are in the answer");
 
     // The log brings its own change again: counted once, so the same answer is whole after the next eviction too, and
@@ -826,9 +860,9 @@ fn a_private_record_this_device_dates_anew_comes_back_though_its_log_is_behind()
     wall.0.store(now + 200 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap());
-    s.fetched_changes(space, Seq(6), &made, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(6), &made, &[(RIDE, ride_id)], true).unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap(), "one change is missing");
-    s.fetched_changes(space, Seq(6), &answer, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(6), &answer, &[(RIDE, ride_id)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap());
 }
 
@@ -848,18 +882,18 @@ fn a_held_change_that_opens_in_a_fetch_first_counts_once() {
     let (seq, cs) = like[0].clone();
     let held =
         teisync_store::Quarantined { space, seq, change_id: cs.change_id, reason: "not yet".into(), body: Vec::new() };
-    s.apply_remote_months(space, &[], &[held], &[]).unwrap();
+    apply_months(&mut s, space, &[], &[held], &[]).unwrap();
     // The updated app opens the ride before the held change is tried again: it opens in the answer.
     let answer: Vec<(Seq, ChangeSet)> = made.iter().chain(&like).cloned().collect();
-    s.fetched_changes(space, seq, &answer, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, seq, &answer, &[(RIDE, ride_id)], true).unwrap();
     take_private(&mut s, space, &like);
     assert_eq!(s.get(space, "ride", ride_id).unwrap().unwrap().get("likes"), Value::I64(1));
     wall.0.store(start + 200 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap());
-    s.fetched_changes(space, seq, &made, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, seq, &made, &[(RIDE, ride_id)], true).unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap(), "the like is missing");
-    s.fetched_changes(space, seq, &answer, &[(RIDE, ride_id)], true).unwrap();
+    fetched_changes(&mut s, space, seq, &answer, &[(RIDE, ride_id)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "two changes applied, two in the answer");
     assert_eq!(s.get(space, "ride", ride_id).unwrap().unwrap().get("likes"), Value::I64(1));
 }
@@ -904,7 +938,7 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
         s.note_backend_epoch([round as u8; 16]).unwrap();
         take_private(&mut s, space, &made);
         check(&s, "read again");
-        s.fetched_changes(space, Seq(server.seq), &made, &[(RIDE, ride_id)], true).unwrap();
+        fetched_changes(&mut s, space, Seq(server.seq), &made, &[(RIDE, ride_id)], true).unwrap();
         assert!(!s.is_evicted(space, "ride", ride_id).unwrap());
         check(&s, "back");
     }
@@ -1013,9 +1047,9 @@ fn a_change_an_answer_gives_twice_counts_once() {
     wall.0.store(start + 100 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
     let twice = vec![made[0].clone(), (Seq(2), made[0].1.clone())];
-    s.fetched_changes(space, Seq(2), &twice, &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &twice, &[(RIDE, id)], true).unwrap();
     assert!(s.is_evicted(space, "ride", id).unwrap(), "the edit is missing");
-    s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
     assert_eq!(s.get(space, "ride", id).unwrap().unwrap().get("title"), Value::from("edited"));
 }
 
@@ -1046,7 +1080,7 @@ fn a_create_signed_again_with_other_contents_isnt_the_records_create() {
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", id).unwrap());
     check(&s, "evicted");
-    s.fetched_changes(space, Seq(1), &made, &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(1), &made, &[(RIDE, id)], true).unwrap();
     assert!(!s.is_evicted(space, "ride", id).unwrap());
     check(&s, "back");
 }
@@ -1071,11 +1105,11 @@ fn a_change_kept_for_an_evicted_record_replaces_only_itself_in_an_answer() {
         let (seq, cs) = server.change(space, start + 1, vec![title]);
         let device_id = DeviceId::from_bytes([device; 16]);
         let kept = vec![(seq, ChangeSet { change_id: made[0].1.change_id, device_id, ..cs })];
-        s.apply_remote_months(space, &kept, &[], &[]).unwrap();
+        apply_months(&mut s, space, &kept, &[], &[]).unwrap();
         // The answer holds the kept change too: it merges once.
         let answer = vec![made[0].clone(), kept[0].clone()];
         for answer in [&answer, &made] {
-            s.fetched_changes(space, seq, answer, &[(RIDE, id)], true).unwrap();
+            fetched_changes(&mut s, space, seq, answer, &[(RIDE, id)], true).unwrap();
             assert!(!s.is_evicted(space, "ride", id).unwrap(), "device {device}: its create is in the answer");
             assert_eq!(title_of(&s, space, id), "renamed");
         }
@@ -1111,10 +1145,10 @@ fn another_change_doesnt_stand_in_for_one_an_answer_misses() {
     let other_contents = ChangeSet { ops: vec![set("ride")], ..edit.clone() };
     for (what, other) in [("device", other_device), ("id", other_id), ("contents", other_contents)] {
         let short = vec![made[0].clone(), (Seq(2), other)];
-        s.fetched_changes(space, Seq(2), &short, &[(RIDE, id)], true).unwrap();
+        fetched_changes(&mut s, space, Seq(2), &short, &[(RIDE, id)], true).unwrap();
         assert!(s.is_evicted(space, "ride", id).unwrap(), "the edit is missing, another {what} is there");
     }
-    s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
     assert_eq!(title_of(&s, space, id), "edited");
 }
 
@@ -1142,13 +1176,13 @@ fn a_change_a_restored_log_brings_again_is_asked_for_again() {
     away(&mut s, 100);
     // Restored from a backup without the last change; its log isn't read again yet.
     s.note_backend_epoch([2; 16]).unwrap();
-    s.fetched_changes(space, Seq(2), &made[..1], &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &made[..1], &[(RIDE, id)], true).unwrap();
     assert_eq!(title_of(&s, space, id), "ride", "nothing else is asked for");
     take_private(&mut s, space, &made[..2]);
     away(&mut s, 200);
-    s.fetched_changes(space, Seq(2), &made[..1], &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &made[..1], &[(RIDE, id)], true).unwrap();
     assert!(s.is_evicted(space, "ride", id).unwrap(), "the log brought the edit");
-    s.fetched_changes(space, Seq(2), &made[..2], &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &made[..2], &[(RIDE, id)], true).unwrap();
     assert_eq!(title_of(&s, space, id), "edited", "the lost one isn't asked for");
 }
 
@@ -1169,10 +1203,10 @@ fn a_create_over_an_evicted_record_is_asked_for() {
     s.evict_old().unwrap();
     take_private(&mut s, space, &made[1..]);
     for short in [&made[..1], &made[1..]] {
-        s.fetched_changes(space, Seq(2), short, &[(RIDE, id)], true).unwrap();
+        fetched_changes(&mut s, space, Seq(2), short, &[(RIDE, id)], true).unwrap();
         assert!(s.is_evicted(space, "ride", id).unwrap(), "one of its creates is missing");
     }
-    s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
     assert_eq!(title_of(&s, space, id), "over it");
 }
 
@@ -1259,19 +1293,19 @@ fn a_schema_that_drops_load_brings_a_private_spaces_records_back_whole() {
     let unindexed = server.change(space, start + 4, vec![like(id), chunk(id, start + 10_000, 5)]);
     let month = BTreeSet::from([id.created_month().unwrap()]);
     let both = [by_index.clone(), unindexed];
-    s.apply_remote_months(space, &both, &[], &[month, BTreeSet::new()]).unwrap();
+    apply_months(&mut s, space, &both, &[], &[month, BTreeSet::new()]).unwrap();
     s.write(space, |w| w.set("ride", id, "title", "written here")).unwrap();
     assert!(s.get(space, "ride", id).unwrap().is_none() && points(&s, space, id) == 0);
 
     // An answer from before them, or without the one the server can hand back, isn't the whole record.
-    s.fetched_changes(space, Seq(3), &log, &[(RIDE, id)], false).unwrap();
+    fetched_changes(&mut s, space, Seq(3), &log, &[(RIDE, id)], false).unwrap();
     assert!(s.is_evicted(space, "ride", id).unwrap());
     assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)], "asked for again");
-    s.fetched_changes(space, Seq(5), &log, &[(RIDE, id)], false).unwrap();
+    fetched_changes(&mut s, space, Seq(5), &log, &[(RIDE, id)], false).unwrap();
     assert!(s.is_evicted(space, "ride", id).unwrap());
 
     log.push(by_index);
-    s.fetched_changes(space, Seq(5), &log, &[(RIDE, id)], false).unwrap();
+    fetched_changes(&mut s, space, Seq(5), &log, &[(RIDE, id)], false).unwrap();
     assert!(!s.is_evicted(space, "ride", id).unwrap());
     assert_eq!(title_of(&s, space, id), "written here");
     assert_eq!((likes(&s, space, id), points(&s, space, id)), (Value::I64(3), 10));
@@ -1343,7 +1377,7 @@ fn a_schema_that_gains_load_keeps_the_private_records_already_there() {
     s.evict_old().unwrap();
     assert!(!s.is_evicted(space, "ride", id).unwrap(), "its create named no month");
     assert!(s.is_evicted(space, "ride", later).unwrap());
-    s.fetched_changes(space, Seq(3), &more, &[(RIDE, later)], false).unwrap();
+    fetched_changes(&mut s, space, Seq(3), &more, &[(RIDE, later)], false).unwrap();
     assert_eq!(title_of(&s, space, later), "later");
 }
 
@@ -1369,7 +1403,7 @@ fn a_private_record_a_schema_dates_or_keeps_otherwise_comes_back_whole() {
         assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)], "{name}");
         log.push(server.change(space, start + 1, vec![like(id)]));
         take_private(&mut s, space, &log[1..]);
-        s.fetched_changes(space, Seq(2), &log, &[(RIDE, id)], false).unwrap();
+        fetched_changes(&mut s, space, Seq(2), &log, &[(RIDE, id)], false).unwrap();
         assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("ride".into(), Value::I64(1)), "{name}");
         // Dated by its likes now, it is old again: it goes once more, and isn't asked for over and over.
         s.evict_old().unwrap();
@@ -1398,13 +1432,349 @@ fn an_evicted_record_waits_while_the_schema_doesnt_have_its_collection() {
         let mut s = app.open(without);
         s.evict_old().unwrap();
         assert!(s.due_fetches(10).unwrap().is_empty(), "nothing here could make it again");
-        s.apply_remote_months(space, &[server.change(space, start + 1, vec![like(id)])], &[], &[BTreeSet::new()])
+        apply_months(&mut s, space, &[server.change(space, start + 1, vec![like(id)])], &[], &[BTreeSet::new()])
             .unwrap();
     }
     let mut s = app.open(&version(3, ""));
     assert!(s.get(space, "ride", id).unwrap().is_none());
     s.evict_old().unwrap();
     assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
-    s.fetched_changes(space, Seq(2), &log, &[(RIDE, id)], false).unwrap();
+    fetched_changes(&mut s, space, Seq(2), &log, &[(RIDE, id)], false).unwrap();
     assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("ride".into(), Value::I64(1)));
+}
+
+/// A private space's record evicted by a device that then learns of a server restore: the ride made by `made`'s first
+/// change, with `made` applied, the rest of them after the hourly prune of the applied ids. `wall` is 100 days on.
+fn evicted_then_restored(made: &[(Seq, ChangeSet)], start: u64, id: RecordId) -> (Store, Arc<Wall>, SpaceId) {
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    s.note_backend_epoch([1; 16]).unwrap();
+    take_private(&mut s, space, &made[..1]);
+    take_private(&mut s, space, &made[1..]);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+    s.note_backend_epoch([2; 16]).unwrap();
+    (s, wall, space)
+}
+
+/// How many rows of `table` the device keeps.
+fn rows(s: &Store, table: &str) -> i64 {
+    match s.query(&format!("SELECT count(*) FROM {table}"), &[]).unwrap()[0][0] {
+        Value::I64(n) => n,
+        ref v => panic!("{v:?}"),
+    }
+}
+
+fn set_title(id: RecordId, title: &str) -> Op {
+    Op::Set { coll: RIDE, rec: id, tag: FieldTag(1), value: Value::from(title) }
+}
+
+/// A server restore loses a change, and its author pushes it again after the record came back without it: it applies to
+/// that record, once, and not again to the others it touches.
+#[test]
+fn a_change_a_restore_lost_applies_to_a_record_that_came_back_without_it() {
+    let start = 1_600_000_000_000;
+    let space = SpaceId::new_v7(1);
+    let (id, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let mut server = Server::default();
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start), ride(other, "other", start + 60 * DAY)]),
+        server.change(space, start + 1, vec![like(id), like(other), set_title(id, "edited"), chunk(id, start, 5)]),
+        server.change(space, start + 2, vec![chunk(id, start + 10_000, 5)]),
+        server.change(space, start + 3, vec![set_title(id, "last")]),
+    ];
+    // The open answered before the log was read again, or after; the record may leave once more before they come.
+    for (read_first, left_again) in [(false, false), (true, false), (false, true)] {
+        let (mut s, wall, space) = evicted_then_restored(&made, start, id);
+        let restored = &made[..1];
+        if read_first {
+            take_private(&mut s, space, restored);
+        }
+        fetched_changes(&mut s, space, Seq(1), restored, &[(RIDE, id)], true).unwrap();
+        assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("ride".into(), Value::Null));
+        if !read_first {
+            take_private(&mut s, space, restored);
+        }
+        // A second restore forgets nothing of what is missing.
+        s.note_backend_epoch([3; 16]).unwrap();
+        take_private(&mut s, space, restored);
+        if left_again {
+            wall.0.store(start + 110 * DAY, Ordering::Relaxed);
+            s.evict_old().unwrap();
+            assert!(s.is_evicted(space, "ride", id).unwrap());
+        }
+        take_private(&mut s, space, &made[1..]);
+        if left_again {
+            fetched_changes(&mut s, space, Seq(4), restored, &[(RIDE, id)], true).unwrap();
+            assert!(s.is_evicted(space, "ride", id).unwrap(), "they are asked for again");
+            fetched_changes(&mut s, space, Seq(4), &made, &[(RIDE, id)], true).unwrap();
+        }
+        // The log read once more: nothing counts twice.
+        s.note_backend_epoch([4; 16]).unwrap();
+        take_private(&mut s, space, &made);
+        assert_eq!((title_of(&s, space, id), points(&s, space, id)), ("last".into(), 10), "{read_first} {left_again}");
+        assert_eq!((likes(&s, space, id), likes(&s, space, other)), (Value::I64(1), Value::I64(1)));
+    }
+}
+
+/// The same for this device's own change, which it pushes again itself.
+#[test]
+fn an_own_change_a_restore_lost_applies_to_a_record_that_came_back_without_it() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    let mut server = Server::default();
+    let made = vec![server.change(SpaceId::new_v7(1), start, vec![ride(id, "ride", start)])];
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    s.note_backend_epoch([1; 16]).unwrap();
+    take_private(&mut s, space, &made);
+    s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    s.ack(own.change_id, Seq(2)).unwrap();
+    wall.0.store(start + 95 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+    s.note_backend_epoch([2; 16]).unwrap();
+    fetched_changes(&mut s, space, Seq(1), &made, &[(RIDE, id)], true).unwrap();
+    take_private(&mut s, space, &made);
+    s.ack(own.change_id, Seq(2)).unwrap();
+    take_private(&mut s, space, &[(Seq(2), own)]);
+    assert_eq!(likes(&s, space, id), Value::I64(1));
+}
+
+/// Once the restored log brings a change again, an answer must hold it as before, whether the record was away or here
+/// meanwhile.
+#[test]
+fn a_change_the_restored_log_has_is_owed_again() {
+    let start = 1_600_000_000_000;
+    let space = SpaceId::new_v7(1);
+    let id = RecordId::new_v7(start);
+    let mut server = Server::default();
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![like(id)]),
+    ];
+    for here in [false, true] {
+        let (mut s, wall, space) = evicted_then_restored(&made, start, id);
+        if here {
+            fetched_changes(&mut s, space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+            s.note_backend_epoch([3; 16]).unwrap();
+        }
+        take_private(&mut s, space, &made);
+        wall.0.store(start + 200 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+        fetched_changes(&mut s, space, Seq(2), &made[..1], &[(RIDE, id)], true).unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap(), "{here}");
+        fetched_changes(&mut s, space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+        assert_eq!(likes(&s, space, id), Value::I64(1), "{here}");
+    }
+}
+
+/// A record that came back without a change takes it later whatever schema the device has by then.
+#[test]
+fn a_change_a_restore_lost_applies_after_a_schema_drops_load() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    for back_before in [true, false] {
+        let app = App::new(if back_before { "lost-before" } else { "lost-after" }, SpaceMode::Private, start);
+        let space = app.space;
+        let mut server = Server::default();
+        let made = vec![
+            server.change(space, start, vec![ride(id, "ride", start)]),
+            server.change(space, start + 1, vec![like(id)]),
+        ];
+        let back = |s: &mut Store| fetched_changes(s, space, Seq(1), &made[..1], &[(RIDE, id)], true).unwrap();
+        {
+            let mut s = app.open(SCHEMA);
+            s.note_backend_epoch([1; 16]).unwrap();
+            take_private(&mut s, space, &made);
+            app.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+            s.evict_old().unwrap();
+            s.note_backend_epoch([2; 16]).unwrap();
+            if back_before {
+                back(&mut s);
+            }
+        }
+        let mut s = app.open(&version(2, ""));
+        if !back_before {
+            back(&mut s);
+        }
+        assert_eq!(likes(&s, space, id), Value::Null);
+        for _ in 0..2 {
+            take_private(&mut s, space, &made);
+            assert_eq!(likes(&s, space, id), Value::I64(1), "{back_before}");
+            s.note_backend_epoch([s.backend_epoch().unwrap().unwrap()[0] + 1; 16]).unwrap();
+        }
+        assert_eq!(rows(&s, "_ts_owed WHERE lost <> 2"), 0, "nothing is asked for any more");
+    }
+}
+
+/// A restored log brings a change again that no longer names its month: the server can't hand it back, so the device
+/// keeps it for the evicted record, and keeps a held one whole.
+#[test]
+fn a_change_a_restored_log_brings_without_its_month_is_kept() {
+    let start = 1_600_000_000_000;
+    let space = SpaceId::new_v7(1);
+    let id = RecordId::new_v7(start);
+    let mut server = Server::default();
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![like(id)]),
+        server.change(space, start + 2, vec![chunk(id, start, 5)]),
+    ];
+    // Which of them comes back so: the like, the track or the create.
+    for n in 0..3 {
+        let answer: Vec<_> = made.iter().enumerate().filter(|(i, _)| *i != n).map(|(_, c)| c.clone()).collect();
+        for held in [false, true] {
+            let (mut s, wall, space) = evicted_then_restored(&made, start, id);
+            if held {
+                fetched_changes(&mut s, space, Seq(3), &made, &[(RIDE, id)], true).unwrap();
+            }
+            let mut named = indexed(&s, &made);
+            named[n].clear();
+            apply_months(&mut s, space, &made, &[], &named).unwrap();
+            wall.0.store(start + 200 * DAY, Ordering::Relaxed);
+            s.evict_old().unwrap();
+            assert_eq!(s.is_evicted(space, "ride", id).unwrap(), !held, "{n}: a held one stays whole");
+            fetched_changes(&mut s, space, Seq(3), &answer, &[(RIDE, id)], true).unwrap();
+            assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("ride".into(), Value::I64(1)), "{n} {held}");
+            assert_eq!(points(&s, space, id), 5, "{n} {held}");
+        }
+    }
+}
+
+/// Of the changes an answer gives under one id, a record takes what the log applied: the one this device knows it by,
+/// else the first.
+#[test]
+fn of_an_answers_changes_under_one_id_a_record_takes_the_one_the_log_applied() {
+    let start = 1_600_000_000_000;
+    let mut server = Server::default();
+    let space = SpaceId::new_v7(1);
+    let (id, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let mut made = vec![
+        server.change(space, start, vec![ride(id, "ride", start), ride(other, "other", start)]),
+        server.change(space, start + 2, vec![like(id), set_title(id, "first")]),
+        server.change(space, start + 3, vec![like(id), set_title(id, "second")]),
+        server.change(space, start + 4, vec![set_title(other, "first")]),
+        server.change(space, start + 5, vec![set_title(id, "third")]),
+    ];
+    made[2].1.change_id = made[1].1.change_id;
+    made[4].1.change_id = made[3].1.change_id;
+    // All before the record went; or after; or the answer is ahead of the log.
+    for (before, after) in [(5, 5), (1, 5), (1, 1)] {
+        let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+        take_private(&mut s, space, &made[..before]);
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        take_private(&mut s, space, &made[before..after]);
+        fetched_changes(&mut s, space, Seq(5), &made, &[(RIDE, id), (RIDE, other)], true).unwrap();
+        assert!(!s.is_evicted(space, "ride", id).unwrap(), "{before} {after}");
+        take_private(&mut s, space, &made[after..]);
+        assert_eq!(
+            (title_of(&s, space, id), likes(&s, space, id)),
+            ("first".into(), Value::I64(1)),
+            "{before} {after}"
+        );
+        assert_eq!(title_of(&s, space, other), "first");
+    }
+    // One the log didn't bring, at a lower seq than the one it did, doesn't take its place.
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    take_private(&mut s, space, &[made[0].clone(), made[2].clone()]);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let (_, unlogged) = server.change(space, start + 9, vec![set_title(id, "unlogged")]);
+    let unlogged = (Seq(2), ChangeSet { change_id: made[2].1.change_id, ..unlogged });
+    let answer = [made[0].clone(), unlogged, made[2].clone()];
+    fetched_changes(&mut s, space, Seq(3), &answer, &[(RIDE, id)], true).unwrap();
+    assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("second".into(), Value::I64(1)));
+}
+
+/// The log applies one change per id, so chunks a second one under it holds stay out of a record held here, as they do
+/// on devices that never let it go.
+#[test]
+fn chunks_of_a_second_change_under_one_id_stay_out() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let mut made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![chunk(id, start, 5)]),
+        server.change(space, start + 2, vec![chunk(id, start + 10_000, 3)]),
+    ];
+    made[2].1.change_id = made[1].1.change_id;
+    take_private(&mut s, space, &made[..1]);
+    take_private(&mut s, space, &made[1..]);
+    assert_eq!(points(&s, space, id), 5);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    // Nor does one without its month, for the evicted record.
+    apply_months(&mut s, space, &[(Seq(4), made[2].1.clone())], &[], &[]).unwrap();
+    fetched_changes(&mut s, space, Seq(4), &made, &[(RIDE, id)], true).unwrap();
+    assert_eq!(points(&s, space, id), 5);
+}
+
+/// What the server owes is kept only for a record that may be evicted or is, up to a bound; past it the record stays.
+#[test]
+fn what_the_server_owes_for_a_record_is_bounded() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let [busy, quiet, away, unnamed] = [0, 1, 2, 3].map(|n| RecordId::new_v7(start + n));
+    let log = [busy, quiet, away, unnamed].map(|id| server.change(space, start, vec![ride(id, "ride", start)]));
+    let mut many = |id, n: u64| -> Vec<_> { (0..n).map(|_| server.change(space, start + 1, vec![like(id)])).collect() };
+    take_private(&mut s, space, &log);
+    // One change names no month: nothing is owed for that record then, nor from then on.
+    take_private(&mut s, space, &many(unnamed, 3));
+    assert_eq!(rows(&s, "_ts_owed"), 3);
+    apply_months(&mut s, space, &many(unnamed, 1), &[], &[]).unwrap();
+    take_private(&mut s, space, &many(unnamed, 3));
+    assert_eq!(rows(&s, "_ts_owed"), 0);
+
+    take_private(&mut s, space, &many(quiet, 200));
+    take_private(&mut s, space, &many(busy, 2000));
+    assert_eq!(rows(&s, "_ts_owed"), 200, "none for the busy one");
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let gone = |s: &Store| [busy, quiet, away, unnamed].map(|id| s.is_evicted(space, "ride", id).unwrap());
+    assert_eq!(gone(&s), [false, true, true, false]);
+
+    // Past the bound while it is away: it is due, and stays once it is back.
+    let mut whole = vec![log[2].clone()];
+    whole.extend(many(away, 300));
+    take_private(&mut s, space, &whole[1..]);
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, away)]);
+    let as_of = whole.last().unwrap().0;
+    fetched_changes(&mut s, space, as_of, &whole, &[(RIDE, away)], false).unwrap();
+    assert_eq!(likes(&s, space, away), Value::I64(300));
+    assert_eq!(rows(&s, "_ts_owed"), 200);
+    s.evict_old().unwrap();
+    assert_eq!(gone(&s), [false, true, false, false]);
+
+    // A device that leaves the space keeps none.
+    s.set_grants(AccountId::new_random(), &[]).unwrap();
+    for table in ["_ts_owed", "_ts_bucketed", "_ts_stash", "_ts_evicted"] {
+        assert_eq!(rows(&s, table), 0, "{table}");
+    }
+}
+
+/// A record that comes back with a change the server can't hand back stays, and nothing is owed for it any more.
+#[test]
+fn nothing_is_owed_for_a_record_that_came_back_to_stay() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![like(id)]),
+    ];
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    apply_months(&mut s, space, &[server.change(space, start + 2, vec![like(id)])], &[], &[]).unwrap();
+    assert_eq!((rows(&s, "_ts_owed"), rows(&s, "_ts_stash")), (1, 1));
+    fetched_changes(&mut s, space, Seq(3), &made, &[(RIDE, id)], false).unwrap();
+    assert_eq!(likes(&s, space, id), Value::I64(2));
+    assert_eq!((rows(&s, "_ts_owed"), rows(&s, "_ts_stash")), (0, 0));
 }

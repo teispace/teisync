@@ -15,9 +15,9 @@ use prost::Message;
 use teisync_client::{Envelope, HeldRules, Keyring, StoreKeyring};
 use teisync_crypto::keys::EpochKey;
 use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId};
-use teisync_merge::{ChangeSet, Op, Record};
+use teisync_merge::{Op, Record};
 use teisync_proto::pb;
-use teisync_store::{ChangeTags, Contents, Store};
+use teisync_store::{ChangeTags, Contents, Opened, Store};
 use tokio::sync::broadcast;
 
 use crate::Error;
@@ -224,17 +224,14 @@ async fn fetch_sealed(
     let Some(s) = store.upgrade() else { return Ok(ChangeTags::default()) };
     let mut s = s.lock().unwrap_or_else(PoisonError::into_inner);
     let (schema, kind) = (s.shared_schema(), s.space_kind(space)?);
-    let mut changes: Vec<(Seq, ChangeSet)> = Vec::with_capacity(sealed.len());
+    let mut changes: Vec<(Seq, Opened)> = Vec::with_capacity(sealed.len());
     {
         let there = |c, r, by: &Contents<'_>, made| s.was_there(space, c, r, by, made).unwrap_or(true);
         let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
         // One that doesn't open is left out, as the log leaves it out: the log holds it in quarantine (or will, when
         // it gets there) and applies it once it opens, to the record then back here.
-        changes.extend(
-            sealed
-                .iter()
-                .filter_map(|(seq, env)| teisync_client::open(space, env, ring, &writers).ok().map(|cs| (*seq, cs))),
-        );
+        let open = |env| teisync_client::open_private(space, env, ring, &writers).ok();
+        changes.extend(sealed.iter().filter_map(|(seq, env)| Some((*seq, open(env)?))));
     }
     restored_meanwhile(&s, epoch.as_deref())?;
     Ok(s.fetched_changes(space, Seq(as_of), &changes, keys, opened)?)

@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use teisync_foundation::{AccountId, ChangeId, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Record};
-use teisync_store::{Contents, FeedList, Franked, Quarantined, SnapshotTook, Store, StoreError};
+use teisync_store::{Contents, FeedList, Franked, Opened, Quarantined, SnapshotTook, Store, StoreError};
 
 use crate::msg::{About, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
-use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, named_months, open, seal};
+use crate::seal::{CaughtUp, Envelope, HeldRules, Keyring, NoKeys, Writers, franked, open_private, seal};
 
 const PING_EVERY_MS: u64 = 30_000;
 const DEAD_AFTER_MS: u64 = 75_000;
@@ -757,7 +757,9 @@ impl SyncEngine {
                 self.open_run(space, &writers, kv.into_iter())
             };
             store.put_franking(space, &run.franks)?;
-            (run.opened, run.held)
+            // A page of a readable or server space holds plain changes, one of a private space sealed ones.
+            let opened = run.opened.into_iter().map(|(seq, o)| (seq, o.change));
+            (run.plain.into_iter().chain(opened).collect(), run.held)
         };
         let (a, n) = (after.encode(), next.encode());
         match store.apply_snapshot_page(space, upto, after.is_start(), &a, &n, records, &opened, &held, more)? {
@@ -1042,9 +1044,9 @@ impl SyncEngine {
     /// Applies an opened run, and puts what didn't open in quarantine.
     fn take_run(&self, store: &mut Store, space: SpaceId, run: &Run) -> Result<(), StoreError> {
         if self.keyring.is_private(space) {
-            store.apply_remote_months(space, &run.opened, &run.held, &run.months)?;
+            store.apply_remote_months(space, &run.opened, &run.held)?;
         } else {
-            store.apply_remote_quarantining(space, &run.opened, &run.held)?;
+            store.apply_remote_quarantining(space, &run.plain, &run.held)?;
         }
         store.put_franking(space, &run.franks)
     }
@@ -1056,20 +1058,19 @@ impl SyncEngine {
         let mut run = Run::default();
         for (seq, env) in changes {
             let res = match env {
-                Envelope::Plain(cs) if !private => Ok((cs, None, BTreeSet::new())),
-                env => match open(space, &env, keys, writers) {
-                    Ok(cs) => {
-                        let months = env.months_named().map(|n| named_months(keys, space, &n, &cs));
-                        Ok((cs, franked(&env), months.unwrap_or_default()))
-                    }
+                Envelope::Plain(cs) if !private => {
+                    run.plain.push((seq, cs));
+                    continue;
+                }
+                env => match open_private(space, &env, keys, writers) {
+                    Ok(opened) => Ok((opened, franked(&env))),
                     Err(e) => Err((e, env)),
                 },
             };
             match res {
-                Ok((cs, f, months)) => {
-                    run.franks.extend(f);
-                    run.opened.push((seq, cs));
-                    run.months.push(months);
+                Ok((opened, frank)) => {
+                    run.franks.extend(frank);
+                    run.opened.push((seq, opened));
                 }
                 Err((e, env)) => run.held.push(Quarantined {
                     space,
@@ -1327,11 +1328,10 @@ impl SyncEngine {
 /// A run of a space's changes, opened in log order.
 #[derive(Default)]
 struct Run {
-    /// What opened.
-    opened: Vec<(Seq, ChangeSet)>,
-    /// The months each of `opened` named in its index, in the same order: which records the server can hand back with
-    /// it (load by recency in a private space, §6.3).
-    months: Vec<BTreeSet<u32>>,
+    /// The changes of a readable or server space.
+    plain: Vec<(Seq, ChangeSet)>,
+    /// Those of a private space that opened.
+    opened: Vec<(Seq, Opened)>,
     /// What didn't open.
     held: Vec<Quarantined>,
     /// The franking the server stamped on the messages that opened.

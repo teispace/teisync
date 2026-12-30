@@ -2,17 +2,19 @@
 //! that waited in quarantine.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use teisync_client::{Envelope, Event, Incoming, Keyring, MemoryKeyring, SyncEngine, seal};
+use teisync_client::{Envelope, Event, Incoming, Keyring, MemoryKeyring, SyncEngine, open_private, seal};
 use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
+use teisync_crypto::sealed::{SealInput, SealedChange};
 use teisync_foundation::{
     AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SpaceGrant, SpaceId,
     SpaceMode, SpaceStatus, SystemClock, Value,
 };
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::Schema;
-use teisync_store::Store;
+use teisync_store::{Contents, Opened, Store};
 
 /// Writers may record a ride, and only admins change one.
 const CREATE_ONLY: &str = r#"
@@ -199,4 +201,48 @@ fn a_change_without_a_months_index_isnt_given_another_ones() {
     reader.take(vec![made, unnamed, named]);
     assert!(!reader.store.is_evicted(SPACE, "ride", id).unwrap());
     assert_eq!(reader.title(id), Some(Value::from("renamed")));
+}
+
+/// A change is known by the bytes its device signed, whatever this build reads of them: one from a newer build, with a
+/// field this one doesn't know, has the same digest after this device's upgrade. This device's own changes have theirs
+/// before they are sealed.
+#[test]
+fn a_change_is_known_by_the_bytes_its_device_signed() {
+    let (mut reader, key, [ana, _]) = members(RECENT);
+    reader.ring.0.add_epoch(key.clone());
+    let id = RecordId::new_v7(1_600_000_000_000);
+    let own = ana.seal(ChangeId::new_random(), 1, vec![ride(id, "ride")]);
+    let opened = open_private(SPACE, &own, reader.ring.as_ref(), &[1, 2]).unwrap();
+    let signed = teisync_proto::change_bytes(&opened.change).unwrap();
+    assert_eq!(opened, Opened::new(opened.change.clone(), &signed, opened.months.clone()));
+
+    // The same change with field 1000 set to 1.
+    let newer = [signed, vec![0xc0, 0x3e, 1]].concat();
+    let Envelope::Sealed(sealed) = &own else { panic!("sealed") };
+    let h = &sealed.header;
+    let input = SealInput {
+        change_id: h.change_id,
+        device: h.device,
+        device_seq: h.device_seq,
+        hlc: h.hlc,
+        collection: "ride",
+        prev_hash: h.prev_hash,
+        exposed: h.exposed.clone(),
+        ext: h.ext.clone(),
+        body: &newer,
+    };
+    let sealed = SealedChange::seal(&key, &ana.ring.device_keys().unwrap(), &input).unwrap();
+    reader.take(vec![Envelope::Sealed(sealed.clone())]);
+    let known = |r: &Reader| {
+        let as_read = Contents::of(&opened.change);
+        assert!(r.store.was_there(SPACE, RIDE, id, &as_read, false).unwrap(), "not by what this build reads");
+        let as_signed = Opened::new(opened.change.clone(), &newer, BTreeSet::new());
+        assert!(!r.store.was_there(SPACE, RIDE, id, &as_signed.contents(), false).unwrap());
+    };
+    assert!(reader.store.is_evicted(SPACE, "ride", id).unwrap(), "an old ride");
+    known(&reader);
+    let answer = open_private(SPACE, &Envelope::Sealed(sealed), reader.ring.as_ref(), &[1, 2]).unwrap();
+    reader.store.fetched_changes(SPACE, Seq(1), &[(Seq(1), answer)], &[(RIDE, id)], true).unwrap();
+    assert_eq!(reader.title(id), Some(Value::from("ride")));
+    known(&reader);
 }
