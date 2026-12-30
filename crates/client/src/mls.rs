@@ -3134,4 +3134,33 @@ mod tests {
             }
         }
     }
+
+    /// The group info a device out of step waits for comes last, after the `Rotate` that woke the key task: it wakes the
+    /// task again, also where a leaf that had to go first held the device up.
+    #[test]
+    fn the_group_info_a_device_waits_for_wakes_the_key_task() {
+        for blocked in [false, true] {
+            let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+            let (mut w, [mut a1, a2, mut b1, _]) = switched(&alice, &bob);
+            let space = w.space;
+            out_of_step(&a1, space);
+            if blocked {
+                a1.ring.note_revoked(&mut a1.store, &[a2.store.device_id()]).unwrap();
+                a1.ring.rotate_box(&mut a1.store, &[]).unwrap();
+                let rekey = a1.ring.rekey_events(space).unwrap().unwrap();
+                w.post(&mut [&mut a1, &mut b1], rekey);
+                assert!(w.fetch(&mut [&mut a1]).is_empty());
+                assert_eq!(a1.ring.mls_trees_wanted(), []);
+            }
+            let commit =
+                if blocked { b1.ring.mls_commit_events(space, 0).unwrap().unwrap() } else { rotate(&b1, space, false) };
+            let count = commit.len();
+            w.log.extend(commit);
+            assert!(!take_next(&w, &mut b1, count), "a device in step has nothing to do");
+            take_next(&w, &mut a1, count - 1);
+            assert_eq!(a1.ring.mls_trees_wanted(), []);
+            assert!(take_next(&w, &mut a1, 1), "blocked: {blocked}");
+            assert_eq!(a1.ring.mls_trees_wanted().len(), 1);
+        }
+    }
 }
