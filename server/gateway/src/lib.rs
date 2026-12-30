@@ -235,6 +235,13 @@ impl FailedReads {
 }
 
 impl LiveRules {
+    /// Subscription `id` ended: nothing of it is read again.
+    fn forget(&mut self, id: u64) {
+        self.0.remove(&id);
+        self.1.retain(|p| p.0 != id);
+        self.2.0.retain(|read, _| read.0 != id);
+    }
+
     /// Keeps an ask that failed, to try it again after a pause; `false` when it failed too often.
     fn ask_again(
         &mut self,
@@ -322,9 +329,7 @@ impl Subs<'_> {
         if let Some((_, _, h, _)) = self.windows.0.remove(&id) {
             h.abort();
         }
-        self.rules.0.remove(&id);
-        self.rules.1.retain(|p| p.0 != id);
-        self.rules.2.0.retain(|read, _| read.0 != id);
+        self.rules.forget(id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
         asks.waiting.retain(|w| w.id != id);
@@ -1043,11 +1048,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 () = tokio::time::sleep_until(again.map_or(expires, |(at, _)| at)), if again.is_some() => {
-                    let Some((_, (id, only))) = again else { continue };
+                    let Some((_, read @ (id, only))) = again else { continue };
                     let ok = if rules.0.contains_key(&id) {
                         self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, only).await
-                    } else {
+                    } else if windows.0.contains_key(&id) && only.is_none() {
                         self.reread_window(&mut conn, &session, id, &mut windows, &mut rules.2).await
+                    } else {
+                        // Nobody's any more.
+                        rules.2.0.remove(&read);
+                        true
                     };
                     if !ok {
                         return;
@@ -1866,7 +1875,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             if let Some(c) = &conn.cell {
                 c.unsubscribed(id);
             }
-            rules.0.remove(&id);
+            rules.forget(id);
             return conn.send(answer.msgs).await;
         }
         let Some(live) = rules.0.get_mut(&id) else { return conn.send(answer.msgs).await };

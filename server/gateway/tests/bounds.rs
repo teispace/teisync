@@ -22,8 +22,8 @@ use teisync_merge::Op;
 use teisync_schema::Schema;
 use teisync_server_core::{ROLE_ADMIN, ReadBy, Server};
 use teisync_storage::{
-    BatchEntry, CommitBatch, Member, MemberState, NewChange, NewSpace, RecordKey, RecordUpsert, SpaceMode, SpaceWrite,
-    SyncStore,
+    BatchEntry, CommitBatch, Member, MemberState, NewChange, NewSpace, RecordKey, RecordUpsert, SpaceMode, SpaceUpdate,
+    SpaceWrite, SyncStore,
 };
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
@@ -853,6 +853,69 @@ async fn a_bucket_waits_for_memory_and_comes() {
     drop(taken);
     assert_eq!(rows(&mut ws, &mut codec).await, 1);
     assert_eq!(held(&f).await, 0);
+}
+
+/// A subscription that ends while a read of it waits to be tried again (its space was left) takes that read with it: the
+/// connection rests, and the other subscriptions' reads are tried again as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_that_ends_leaves_no_read_to_try_again() {
+    let mut config = teisync_server_core::Config::default();
+    config.limits.reads.wait = Duration::from_millis(100);
+    let f = fixture_of("team", Bounds::default(), config).await;
+    let account = account_id(f.tenant, ISS, "rider-1");
+    let member = |state| Member { account, role: ROLE_ADMIN, state };
+    let stays = SpaceId::new_v7(2);
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: stays,
+        kind: "team".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![member(MemberState::Active)],
+    };
+    f.gw.server.store().create_space(f.tenant, ns).await.unwrap();
+    let (mut ws, mut codec) = raw(&f).await;
+    for (id, space) in [(1, f.space), (2, stays)] {
+        let ask = Outgoing::Subscribe {
+            id,
+            stream: "all".into(),
+            params: BTreeMap::from([("space".to_owned(), teisync::Value::from(space.to_string()))]),
+            have: Vec::new(),
+            have_filter: Vec::new(),
+            positions: Vec::new(),
+        };
+        send(&mut ws, &mut codec, ask).await;
+        while !matches!(next(&mut ws, &mut codec).await.unwrap(), Incoming::StreamStatus { .. }) {}
+    }
+    // The buckets are read once more when they are followed: past, before anything is written.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let write = async |space, n| {
+        let op = Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(n), fields: vec![] };
+        let pushed = f.gw.server.write_as_server(f.tenant, space, vec![op]).await.unwrap();
+        f.gw.publish(f.tenant, pushed).await;
+    };
+
+    // The first space's read fails, and the account leaves that space before it is tried again.
+    let taken = f.gw.server.reads().reserve(ReadBy::Account(f.tenant, account), u64::MAX).await.unwrap();
+    write(f.space, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = [member(MemberState::Removed)];
+    let update = SpaceUpdate { members: left.to_vec(), ..SpaceUpdate::default() };
+    f.gw.server.store().update_space(f.tenant, f.space, update).await.unwrap();
+    f.gw.publish_members(f.tenant, f.space, &left).await;
+    while !matches!(next(&mut ws, &mut codec).await.unwrap(), Incoming::StreamError { id: 1, .. }) {}
+    // Then the other one's fails.
+    write(stays, 2).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    drop(taken);
+    loop {
+        if let Incoming::Rows { id: 2, records, .. } = next(&mut ws, &mut codec).await.unwrap() {
+            assert_eq!(records.len(), 1);
+            break;
+        }
+    }
 }
 
 /// An ask of many buckets that runs out of memory again and again goes on after the pages it sent each time: no row
