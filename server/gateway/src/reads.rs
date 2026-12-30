@@ -122,6 +122,14 @@ pub fn reads_full(full: &ReadsFull) -> Response {
     res
 }
 
+/// Where a device is in a bucket it was sent pages of.
+#[derive(Clone, Copy)]
+pub(crate) struct SentTo {
+    pub(crate) at: (SpaceId, BucketId, BucketPos),
+    /// A page began the bucket again: the device dropped what it held of it.
+    pub(crate) reset: bool,
+}
+
 /// Sends a sync-rule subscription's pages as they are read, each in room of its own.
 pub(crate) struct RulePages<'a> {
     pub(crate) conn: &'a mut Conn,
@@ -131,14 +139,16 @@ pub(crate) struct RulePages<'a> {
     pub(crate) news_only: bool,
     pub(crate) room: Option<ReadRoom>,
     /// Where the device is now in each bucket read.
-    pub(crate) sent: Vec<(SpaceId, BucketId, BucketPos)>,
+    pub(crate) sent: Vec<SentTo>,
+    /// Whether the last page says that more of its bucket follow.
+    pub(crate) more: bool,
     /// The device is gone, or too slow: the connection ends.
     pub(crate) gone: bool,
 }
 
 impl<'a> RulePages<'a> {
     pub(crate) const fn new(conn: &'a mut Conn, reads: &'a ReadBudget, by: ReadBy, news_only: bool) -> Self {
-        Self { conn, reads, by, news_only, room: None, sent: Vec::new(), gone: false }
+        Self { conn, reads, by, news_only, room: None, sent: Vec::new(), more: false, gone: false }
     }
 }
 
@@ -151,19 +161,20 @@ impl PageSink for RulePages<'_> {
     }
 
     async fn page(&mut self, page: Incoming, at: (SpaceId, BucketId, BucketPos)) -> Result<(), CoreError> {
-        let news = match &page {
-            Incoming::Rows { after, upto, records, removed, reset, .. } => {
-                *reset || after != upto || !records.is_empty() || !removed.is_empty()
+        let (news, reset, more) = match &page {
+            Incoming::Rows { after, upto, records, removed, reset, more, .. } => {
+                (*reset || after != upto || !records.is_empty() || !removed.is_empty(), *reset, *more)
             }
-            _ => true,
+            _ => (true, false, false),
         };
+        self.more = more;
         if (news || !self.news_only) && !self.conn.send_held(vec![page], self.room.take()).await {
             self.gone = true;
             return Err(CoreError::Refused(ErrorKind::Retry, "the device is gone".into()));
         }
-        match self.sent.iter_mut().find(|(s, b, _)| (*s, *b) == (at.0, at.1)) {
-            Some(had) => *had = at,
-            None => self.sent.push(at),
+        match self.sent.iter_mut().find(|had| (had.at.0, had.at.1) == (at.0, at.1)) {
+            Some(had) => *had = SentTo { at, reset: had.reset || reset },
+            None => self.sent.push(SentTo { at, reset }),
         }
         Ok(())
     }

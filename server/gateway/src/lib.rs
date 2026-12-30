@@ -83,7 +83,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 pub use support::{support_router, support_shown};
 pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_config as tls_server_config};
 
-use reads::RulePages;
+use reads::{RulePages, SentTo};
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
@@ -201,13 +201,14 @@ fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
     Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
 }
 
-/// A connection's sync-rule subscriptions, by id.
+/// A connection's sync-rule subscriptions, by id, and the buckets with more to send than one read brought, each once:
+/// they are read again in turn, between the connection's other work.
 #[derive(Default)]
-struct LiveRules(HashMap<u64, LiveRule>);
+struct LiveRules(HashMap<u64, LiveRule>, VecDeque<RulePoke>);
 
 impl LiveRules {
     /// Subscription `id`'s device was sent these buckets up to there.
-    fn at(&mut self, id: u64, sent: &[(SpaceId, BucketId, BucketPos)]) {
+    fn at(&mut self, id: u64, sent: &[SentTo]) {
         if let Some(live) = self.0.get_mut(&id) {
             live.at(sent);
         }
@@ -224,11 +225,12 @@ struct LiveRule {
 }
 
 impl LiveRule {
-    /// The device was sent these buckets up to there.
-    fn at(&mut self, sent: &[(SpaceId, BucketId, BucketPos)]) {
-        for &(space, bucket, pos) in sent {
+    /// The device was sent these buckets up to there. One asked for from behind what this connection sent already (that
+    /// was still on its way) stays where it is, so later reads go on from there; one that began again moves back.
+    fn at(&mut self, sent: &[SentTo]) {
+        for &SentTo { at: (space, bucket, pos), reset } in sent {
             match self.positions.iter_mut().find(|(s, b, _)| *s == space && *b == bucket) {
-                Some(p) => p.2 = pos,
+                Some(p) => p.2 = if reset { pos } else { p.2.max(pos) },
                 None => self.positions.push((space, bucket, pos)),
             }
         }
@@ -264,6 +266,7 @@ impl Subs<'_> {
             h.abort();
         }
         self.rules.0.remove(&id);
+        self.rules.1.retain(|p| p.0 != id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
         asks.waiting.retain(|w| w.id != id);
@@ -947,7 +950,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 Some((id, space, bucket)) = rule_rx.recv() => {
-                    // A bucket the device reads changed: send its new rows from where the device got to.
+                    // A bucket the device reads changed: send its new rows from where the device got to. One waiting
+                    // its turn is read to the end anyway.
+                    if rules.1.contains(&(id, space, bucket)) {
+                        continue;
+                    }
+                    if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
+                        return;
+                    }
+                }
+                () = std::future::ready(()), if !rules.1.is_empty() => {
+                    let Some((id, space, bucket)) = rules.1.pop_front() else { continue };
                     if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
                         return;
                     }
@@ -1385,14 +1398,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             if gone {
                 return false;
             }
-            if ruled.is_err() {
-                subs.rules.at(id, &sent);
+            if matches!(ruled, Ok(Some(_))) {
+                let (stream, params) = (stream.clone(), params.clone());
+                let live = LiveRule { stream, params, positions: Vec::new(), follows: HashMap::new() };
+                subs.rules.0.entry(id).or_insert(live);
             }
+            subs.rules.at(id, &sent);
             match ruled {
                 Ok(Some(answer)) => {
                     metrics().request(op, true, start.elapsed());
-                    let live = LiveRule { stream, params, positions: Vec::new(), follows: HashMap::new() };
-                    subs.rules.0.entry(id).or_insert(live);
                     return self.took_rules(conn, session, subs.rules, subs.rule_tx, id, answer, true).await;
                 }
                 Ok(None) => {}
@@ -1477,6 +1491,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         .await;
         metrics().request(op, result.is_ok(), start.elapsed());
+        // The device said what it holds: that is what counts from now on, whatever the answer.
+        if let Some(w) = windows.0.get_mut(&id) {
+            w.3 = result.as_ref().map(|(_, held)| held.listed.iter().copied().collect()).unwrap_or_default();
+        }
         match result {
             Err(CoreError::ReadsFull(full)) => {
                 // About the connection, as for a rate limit: the device comes back and subscribes again.
@@ -1489,8 +1507,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     if let Some(c) = &conn.cell {
                         c.window(id, &stream);
                     }
-                    let taken = matches!(reply, Incoming::Window { .. });
-                    self.follow_window(session, id, space, stream, params, (held.listed, taken), windows, win_tx).await;
+                    self.follow_window(session, id, space, stream, params, held.listed, windows, win_tx).await;
                 }
                 conn.send_held(vec![reply], room).await
             }
@@ -1639,8 +1656,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         conn.send_held(vec![reply], Some(room)).await
     }
 
-    /// Reads a sync-rule subscription again with the positions this connection sent the device: one bucket to the
-    /// end (`only`, after a poke), or all of them with a new stream status (after joining or leaving a space).
+    /// Reads a sync-rule subscription again with the positions this connection sent the device: a few pages of one
+    /// bucket (`only`, after a poke), which takes its turn again when more follow, or all of them with a new stream
+    /// status (after joining or leaving a space).
     /// `false` ends the connection.
     async fn reread_rules(
         &self,
@@ -1656,13 +1674,19 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // After a poke, a page that says nothing new is noise to the device.
         let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), only.is_some());
         let answer = self.server.read_rules(session, id, &stream, &params, &positions, only, &mut pages).await;
-        let (gone, sent) = (pages.gone, pages.sent);
+        let (gone, more, sent) = (pages.gone, pages.more, pages.sent);
         if gone {
             return false;
         }
         rules.at(id, &sent);
         match answer {
-            Ok(Some(answer)) => self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await,
+            Ok(Some(answer)) => {
+                let ok = self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await;
+                if let Some((space, bucket)) = only.filter(|_| more) {
+                    rules.1.push_back((id, space, bucket));
+                }
+                ok
+            }
             // Nothing says so again until the bucket's next change: the device comes back and reads it then.
             Err(CoreError::ReadsFull(full)) => {
                 conn.reason = "reads";
@@ -1729,9 +1753,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 });
                 live.follows.insert((space, bucket), h);
             }
-            live.positions = answer.positions;
-        } else {
-            live.at(&answer.positions);
+            // Buckets it no longer reads go; the others are where its pages brought them.
+            live.positions.retain(|(s, b, _)| now.contains(&(*s, *b)));
         }
         if let Some(c) = &conn.cell {
             c.rules(id, &live.stream, &live.positions);
@@ -1740,8 +1763,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Follows a window's announcements for subscription `id`, so a new publish reaches the device. `listed` is what
-    /// the device holds of it, and `taken` whether it has the window (refused, it keeps what it held); later lists send
-    /// only what differs from it.
+    /// the device holds of it; later lists send only what differs from it.
     #[allow(clippy::too_many_arguments)]
     async fn follow_window(
         &self,
@@ -1750,16 +1772,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         space: SpaceId,
         stream: String,
         params: BTreeMap<String, Value>,
-        (listed, taken): (Vec<u64>, bool),
+        listed: Vec<u64>,
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) {
-        let listed: HashSet<u64> = listed.into_iter().collect();
-        if let Some(w) = windows.0.get_mut(&id) {
-            // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch).
-            if taken {
-                w.3 = listed;
-            }
+        // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch): followed already.
+        if windows.0.contains_key(&id) {
             return;
         }
         let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, space, &stream)).await else { return };
@@ -1774,7 +1792,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             }
         });
-        windows.0.insert(id, (stream, params, h, listed));
+        windows.0.insert(id, (stream, params, h, listed.into_iter().collect()));
     }
 
     /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.
@@ -1958,9 +1976,23 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 
 #[cfg(test)]
 mod tests {
-    use teisync_foundation::{Seq, SpaceId};
+    use teisync_foundation::Seq;
 
-    use super::{Covered, Incoming};
+    use super::*;
+
+    /// What a device was sent of a bucket only grows, whatever it asks again from, until a page begins the bucket again.
+    #[test]
+    fn a_buckets_position_goes_back_only_when_it_begins_again() {
+        let (space, bucket) = (SpaceId::new_v7(1), BucketId([1; 16]));
+        let mut live =
+            LiveRule { stream: String::new(), params: BTreeMap::new(), positions: Vec::new(), follows: HashMap::new() };
+        let mut at = |seq, reset| {
+            live.at(&[SentTo { at: (space, bucket, BucketPos::at(Seq(seq))), reset }]);
+            live.positions.iter().map(|p| p.2.seq.0).collect::<Vec<_>>()
+        };
+        assert_eq!([at(7, false), at(3, false), at(9, false)], [[7], [7], [9]]);
+        assert_eq!([at(2, true), at(4, false)], [[2], [4]]);
+    }
 
     #[test]
     fn a_catch_up_covers_its_last_change_poke_and_key_poke() {

@@ -254,9 +254,11 @@ impl<S: SyncStore> Server<S> {
             }
             let rows = records.len() + kv.len();
             let reply = Incoming::Snapshot { space: space.id, upto: at, after: start, next, records, kv, more };
-            // Larger in a frame than a device takes: half the page.
-            if rows > 1 && !crate::fits(&reply, stored)? {
-                limit = crate::half(rows);
+            // Larger in a frame than a device takes: read again as far as it takes them.
+            if rows > 1
+                && let Some(fit) = crate::fitting(&reply, stored)?
+            {
+                limit = crate::shorter(rows, fit);
                 continue;
             }
             return Ok(vec![reply]);

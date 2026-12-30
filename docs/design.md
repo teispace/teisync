@@ -838,7 +838,8 @@ who = "members"                    # members (default) | anyone (server spaces o
   a busy space.
 - **Live.** After each commit the gateway pokes each bucket the commit changed (`bucket topic`), never the space, and
   never sends a sync-rule space's change log: catch-up pulls and `Changes` are refused or skipped for it. A
-  connection subscribed to a poked bucket reads it again from where that connection last left it. A membership
+  connection subscribed to a poked bucket reads it again from where that connection last left it, at most 4 pages
+  at a time: with more to send, the bucket waits its turn behind the connection's others. A membership
   change re-resolves every sync-rule subscription of the connection, so a removed member's device drops what it held.
 - **What keeps a record on the device.** A record stays while any subscription holds it, a window lists it, a local
   change to it is pending, or its space syncs in full. A space syncs in full on a device when the last handshake
@@ -1081,7 +1082,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     writes that would add to it back rather than miss one) takes every `record.deleted`, `member.changed`,
     `space.deleted`, `device.revoked` and `account.erased` event in the transaction of its write. A worker on each
     node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`), without an
-    erased account's `subject`, then acknowledges them. A database restore doesn't roll the file store back, so the
+    erased account's `subject`, then acknowledges them; the events of an object the store refuses go one to an
+    object, so one that is always refused holds back only its space's later ones. A database restore doesn't roll the file store back, so the
     ledger outlives it. At start, after a restore the ledger wasn't applied for (`SyncStore::restore_state`,
     `set_ledger_replayed`; `new_epoch` keeps the epoch it replaced as `restored_from`), the server notes which ledger
     events the restored database holds (its own `teisync.ledger` outbox rows) before any task writes, reads the
@@ -2502,7 +2504,7 @@ buffers.
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
 | A page of stored rows a read returns (records, key events, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
-| A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is halved until it fits; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
+| A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is cut where the frame is full, and the rest follows; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Memory for reads, per node | 512 MiB: three quarters for accounts, one for the admin API and exports; 64 MiB per account | A read waits its turn up to 10 s and is then refused: `Error { kind: quota, retry_after_ms }` over sync, `429` (the account's share) or `503` (the node's) with `Retry-After` over HTTP (`teisync_read_refused_total{scope}`) | `[limits] read_memory_bytes`, `account_read_memory_bytes`, `read_wait_ms` |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |

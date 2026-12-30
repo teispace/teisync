@@ -12,13 +12,17 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use teisync::{Client, Config, SpaceId, SyncStatus, WsTransport};
 use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, account_id};
 use teisync_bus::MemoryBus;
-use teisync_client::{About, Incoming, Outgoing};
-use teisync_foundation::{Clock, DeviceId, ErrorKind, Seq, SystemClock, TenantId};
+use teisync_client::{About, Action, Event, Incoming, Outgoing, SyncEngine};
+use teisync_foundation::{
+    BucketPos, Clock, CollectionId, DeviceId, ErrorKind, FieldTag, RecordId, Seq, SystemClock, TenantId,
+};
 use teisync_gateway::{Bounds, Gateway, router};
+use teisync_merge::Op;
 use teisync_schema::Schema;
 use teisync_server_core::{ROLE_ADMIN, ReadBy, Server};
-use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
+use teisync_storage::{Member, MemberState, NewSpace, RecordKey, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
+use teisync_store::Store;
 use teisync_wire::ClientCodec;
 use teisync_wire::{decode_frame, encode_frame};
 use tokio_tungstenite::tungstenite::Message;
@@ -28,6 +32,10 @@ version = 1
 [collections.note]
 id = 1
 fields = { body = { tag = 1, type = "text" } }
+[spaces.team]
+sync = "rules"
+[streams.all]
+collection = "note"
 "#;
 const SECRET: &[u8] = b"a dev-only secret of at least thirty-two bytes";
 const ISS: &str = "https://auth.test";
@@ -60,16 +68,17 @@ impl Drop for Fixture {
 }
 
 async fn fixture(bounds: Bounds) -> Fixture {
+    fixture_of("notes", bounds, teisync_server_core::Config::default()).await
+}
+
+/// One with a space of `kind`: `team` syncs by rules, `notes` in full.
+async fn fixture_of(kind: &str, bounds: Bounds, config: teisync_server_core::Config) -> Fixture {
     let path = std::env::temp_dir().join(format!("teisync-gw-{}.db", uuid::Uuid::new_v4()));
     let store = SqliteStore::open(&path).await.unwrap();
     store.migrate().await.unwrap();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    // A read with no memory free is refused soon.
-    let mut config = teisync_server_core::Config::default();
-    config.limits.reads.wait = Duration::from_millis(200);
-    let server = Server::new(Arc::new(store), Some(schema.clone()), clock.clone()).with_config(config);
-    let server = Arc::new(server);
+    let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), clock.clone()).with_config(config));
     let tenant = TenantId::new_random();
     let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
     let auth = TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
@@ -79,7 +88,7 @@ async fn fixture(bounds: Bounds) -> Fixture {
         account: None,
         capped: false,
         id: space,
-        kind: "notes".into(),
+        kind: kind.into(),
         mode: SpaceMode::Readable,
         parent: None,
         created_ms: 1,
@@ -283,7 +292,9 @@ async fn held(f: &Fixture) -> u64 {
 /// or the connection; a live update it can't be sent closes the connection. With memory free, all is as ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
-    let f = fixture(Bounds::default()).await;
+    let mut config = teisync_server_core::Config::default();
+    config.limits.reads.wait = Duration::from_millis(200);
+    let f = fixture_of("notes", Bounds::default(), config).await;
     let (coll, rec) = (teisync_foundation::CollectionId(1), teisync_foundation::RecordId::new_v7(1));
     let op = teisync_merge::Op::Create { coll, rec, fields: vec![(teisync_foundation::FieldTag(1), "x".into())] };
     f.gw.server.write_as_server(f.tenant, f.space, vec![op]).await.unwrap();
@@ -334,6 +345,15 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     assert_eq!(held(&f).await, 0);
 }
 
+/// One change with notes numbered `ns`, each with a body of `bytes`.
+async fn notes(f: &Fixture, ns: std::ops::Range<u64>, bytes: usize) -> Vec<RecordKey> {
+    let coll = CollectionId(1);
+    let keys: Vec<RecordKey> = ns.map(|n| RecordKey { coll, rec: RecordId::new_v7(n) }).collect();
+    let create = |k: &RecordKey| Op::Create { coll, rec: k.rec, fields: vec![(FieldTag(1), "x".repeat(bytes).into())] };
+    f.gw.server.write_as_server(f.tenant, f.space, keys.iter().map(create).collect()).await.unwrap();
+    keys
+}
+
 /// The next window or refusal of a subscription.
 async fn answer(ws: &mut Raw, codec: &mut ClientCodec) -> Incoming {
     loop {
@@ -348,16 +368,11 @@ async fn answer(ws: &mut Raw, codec: &mut ClientCodec) -> Incoming {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_refused_as_too_large_is_followed() {
     let f = fixture(Bounds::default()).await;
-    let coll = teisync_foundation::CollectionId(1);
     let mut keys = Vec::new();
     for n in 1..=24 {
-        let rec = teisync_foundation::RecordId::new_v7(n);
-        let fields = vec![(teisync_foundation::FieldTag(1), "x".repeat(900 << 10).into())];
-        let op = teisync_merge::Op::Create { coll, rec, fields };
-        f.gw.server.write_as_server(f.tenant, f.space, vec![op]).await.unwrap();
-        keys.push(teisync_storage::RecordKey { coll, rec });
+        keys.extend(notes(&f, n..n + 1, 900 << 10).await);
     }
-    let publish = async |keys: &[teisync_storage::RecordKey]| {
+    let publish = async |keys: &[RecordKey]| {
         f.gw.publish_window(f.tenant, "feed", "", f.space, keys).await.unwrap();
     };
     let sent = |m: Incoming| match m {
@@ -380,11 +395,215 @@ async fn a_window_refused_as_too_large_is_followed() {
     assert!(refused(answer(&mut ws, &mut codec).await));
     publish(&keys[..2]).await;
     assert_eq!(sent(answer(&mut ws, &mut codec).await), (2, 2));
-    // Refused later, and again when the device asks: it keeps the two, and isn't sent them again.
+    // Refused later: it keeps the two, and isn't sent them again.
     publish(&keys[2..]).await;
+    assert!(refused(answer(&mut ws, &mut codec).await));
+    publish(&keys[..3]).await;
+    assert_eq!(sent(answer(&mut ws, &mut codec).await), (3, 1));
+    // Refused when the device asks, saying what it holds (nothing): that is what counts from then on.
+    publish(&keys).await;
     assert!(refused(answer(&mut ws, &mut codec).await));
     send(&mut ws, &mut codec, subscribe).await;
     assert!(refused(answer(&mut ws, &mut codec).await));
     publish(&keys[..3]).await;
-    assert_eq!(sent(answer(&mut ws, &mut codec).await), (3, 1));
+    assert_eq!(sent(answer(&mut ws, &mut codec).await), (3, 3));
+}
+
+/// A device's connection driven by hand: its store and engine, and what it has yet to send.
+struct Device {
+    store: Store,
+    engine: SyncEngine,
+    ws: Raw,
+    codec: ClientCodec,
+    unsent: Vec<Outgoing>,
+}
+
+impl Device {
+    fn step(&mut self, event: Event) {
+        let acts = self.engine.handle(&mut self.store, SystemClock.now_ms(), event).unwrap();
+        self.unsent.extend(acts.into_iter().filter_map(|a| if let Action::Send(m) = a { Some(m) } else { None }));
+    }
+
+    async fn flush(&mut self) {
+        for m in std::mem::take(&mut self.unsent) {
+            send(&mut self.ws, &mut self.codec, m).await;
+        }
+    }
+
+    /// Takes messages up to the next answer to its subscription, and returns that; what it asks for then is unsent.
+    async fn answer(&mut self) -> Incoming {
+        loop {
+            self.flush().await;
+            let m = next(&mut self.ws, &mut self.codec).await.unwrap();
+            self.step(Event::Received(m.clone()));
+            if matches!(m, Incoming::Window { .. } | Incoming::StreamError { .. }) {
+                return m;
+            }
+        }
+    }
+}
+
+/// The filter a device names its records with claims one it lacks. It asks again by exact fingerprints; when the app
+/// has published a window too large to send by then, the next one that fits brings the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_the_filter_hid_comes_after_a_refused_window() {
+    // The device reads the space through the window only.
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    let held = notes(&f, 1..41, 10).await;
+    let others = notes(&f, 41..2041, 10).await;
+    let mut large = Vec::new();
+    for n in 2041..2061 {
+        large.extend(notes(&f, n..n + 1, 900 << 10).await);
+    }
+    let publish = async |keys: &[RecordKey]| {
+        f.gw.publish_window(f.tenant, "feed", "", f.space, keys).await.unwrap();
+    };
+    publish(&held).await;
+
+    let store = Store::open_in_memory(f.schema.clone(), Arc::new(SystemClock)).unwrap();
+    let (ws, _) = tokio_tungstenite::connect_async(&f.url).await.unwrap();
+    let codec = ClientCodec::new(f.token.clone(), "test/1");
+    let mut d = Device { store, engine: SyncEngine::new(1), ws, codec, unsent: Vec::new() };
+    let id = d.store.subscribe("feed", &BTreeMap::new()).unwrap();
+    d.step(Event::Start);
+    d.step(Event::Connected);
+    assert!(matches!(d.answer().await, Incoming::Window { records, .. } if records.len() == held.len()));
+
+    // One of the others that the filter of those forty claims.
+    let sub = d.store.subscriptions().unwrap().remove(0);
+    let filter = teisync_foundation::Bloom::from_bytes(&sub.have(false).1).unwrap();
+    let rows = f.gw.server.store().records(f.tenant, f.space, &others).await.unwrap();
+    let hidden = others.iter().zip(rows).find(|(_, row)| {
+        let row = row.as_ref().unwrap();
+        filter.contains(teisync_foundation::fingerprint(&row.body))
+    });
+    let hidden = *hidden.unwrap().0;
+    let with_it: Vec<RecordKey> = held.iter().copied().chain([hidden]).collect();
+    let has = |d: &Device| d.store.get(f.space, "note", hidden.rec).unwrap().is_some();
+
+    // It is offline while the window gains the record, and asks with the filter when it is back.
+    d.step(Event::Stop);
+    publish(&with_it).await;
+    d.ws = tokio_tungstenite::connect_async(&f.url).await.unwrap().0;
+    d.codec = ClientCodec::new(f.token.clone(), "test/1");
+    d.unsent.clear();
+    d.step(Event::Start);
+    d.step(Event::Connected);
+    assert!(matches!(d.answer().await, Incoming::Window { records, .. } if records.is_empty()));
+    assert!(!has(&d));
+    let asks_exactly = |m: &Outgoing| matches!(m, Outgoing::Subscribe { id: i, have_filter, .. } if *i == id && have_filter.is_empty());
+    assert!(d.unsent.iter().any(asks_exactly));
+
+    // The app publishes a window too large before that ask is sent.
+    publish(&large).await;
+    assert!(matches!(
+        next(&mut d.ws, &mut d.codec).await,
+        Some(Incoming::StreamError { kind: ErrorKind::TooLarge, .. })
+    ));
+    assert!(matches!(d.answer().await, Incoming::StreamError { kind: ErrorKind::TooLarge, .. }));
+    publish(&with_it).await;
+    assert!(matches!(d.answer().await, Incoming::Window { .. }));
+    assert!(has(&d));
+}
+
+/// A large bucket reaches a device that asked once, a few pages at a time: each row once and in order, with other
+/// requests answered in between. Asked for again from an earlier place, only that answer's pages come twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_bucket_is_sent_in_turns_and_whole() {
+    const NOTES: usize = 400;
+    let config = teisync_server_core::Config { pull_rows: 1, ..Default::default() };
+    let f = fixture_of("team", Bounds::default(), config).await;
+    let mut want: Vec<_> = notes(&f, 1..NOTES as u64 + 1, 10).await.iter().map(|k| k.rec).collect();
+    for again in [false, true] {
+        let (mut ws, mut codec) = raw(&f).await;
+        let subscribe = |positions| Outgoing::Subscribe {
+            id: 1,
+            stream: "all".into(),
+            params: BTreeMap::new(),
+            have: Vec::new(),
+            have_filter: Vec::new(),
+            positions,
+        };
+        send(&mut ws, &mut codec, subscribe(vec![])).await;
+        send(&mut ws, &mut codec, Outgoing::Ping).await;
+        let (mut have, mut early) = (BucketPos::START, None);
+        let (mut got, mut pong) = (Vec::new(), None);
+        loop {
+            match next(&mut ws, &mut codec).await.unwrap() {
+                Incoming::Rows { space, bucket, after, upto, records, more, .. } => {
+                    assert!(after <= have, "no hole");
+                    have = have.max(upto);
+                    got.extend(records.iter().map(|r| r.id));
+                    early.get_or_insert((space, bucket, upto));
+                    if again && got.len() == NOTES / 2 {
+                        send(&mut ws, &mut codec, subscribe(early.into_iter().collect())).await;
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                Incoming::Pong { .. } => pong = Some(got.len()),
+                _ => {}
+            }
+        }
+        assert!(pong.unwrap() < NOTES, "answered in between");
+        assert_eq!(got.len(), NOTES + if again { 4 } else { 0 });
+        got.sort_unstable();
+        got.dedup();
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
+}
+
+/// A bucket written all the time doesn't hold back the others: they are read in turn, and every row of both comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_bucket_leaves_the_others_their_turn() {
+    let config = teisync_server_core::Config { pull_rows: 1, ..Default::default() };
+    let f = fixture_of("team", Bounds::default(), config).await;
+    let (mut ws, mut codec) = raw(&f).await;
+    let other = SpaceId::new_v7(2);
+    let member = Member { account: account_id(f.tenant, ISS, "rider-1"), role: ROLE_ADMIN, state: MemberState::Active };
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: other,
+        kind: "team".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![member],
+    };
+    f.gw.server.store().create_space(f.tenant, ns).await.unwrap();
+    drop((ws.close(None).await, codec));
+    (ws, codec) = raw(&f).await;
+    let subscribe = Outgoing::Subscribe {
+        id: 1,
+        stream: "all".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    // 300 rows in one bucket and 40 in the other.
+    let fill = async |space: SpaceId, ns: std::ops::Range<u64>| {
+        let create = |n| Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(n), fields: vec![] };
+        f.gw.server.write_as_server(f.tenant, space, ns.map(create).collect()).await.unwrap();
+    };
+    fill(f.space, 1..301).await;
+    fill(other, 1001..1041).await;
+    send(&mut ws, &mut codec, subscribe).await;
+    let (mut busy, mut quiet, mut busy_then) = (0, 0, None);
+    while busy < 300 || quiet < 40 {
+        if let Incoming::Rows { space, records, .. } = next(&mut ws, &mut codec).await.unwrap() {
+            if space == other {
+                quiet += records.len();
+                if quiet == 40 {
+                    busy_then = Some(busy);
+                }
+            } else {
+                busy += records.len();
+            }
+        }
+    }
+    assert!(busy_then.unwrap() < 150, "{busy_then:?} rows of the large bucket came before the small one was done");
 }

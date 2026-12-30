@@ -32,7 +32,8 @@ use crate::{CoreError, ROOM_PAGES, Server, Session, materialise};
 
 /// The most spaces one subscription reads (spaces of the account that the stream applies to).
 pub const MAX_RULE_SPACES: usize = 64;
-/// Pages per bucket one subscribe answers before the device asks again from where it got to.
+/// Pages of a bucket one answer holds, before the device (or the gateway, for a live update) asks again from where it got
+/// to.
 const PAGES_PER_BUCKET: usize = 4;
 /// Records per page of the startup build.
 const BUILD_PAGE: u32 = 500;
@@ -97,8 +98,9 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Answers a subscription to a sync-rule stream; `None` when the schema has no stream of that name (it may be
-    /// a window). `positions` are the device's; `only` reads that one bucket to the end (a live update) and sends
-    /// no stream status.
+    /// a window). `positions` are the device's; `only` reads that one bucket (a live update) and sends no
+    /// stream status. Either way at most 4 pages of a bucket come: when its last says more follow, the rest is read by
+    /// asking again from the positions answered.
     pub async fn subscribe_rules(
         &self,
         session: &Session,
@@ -188,9 +190,8 @@ impl<S: SyncStore> Server<S> {
                 // it reads this one from the start and drops what that one gave it.
                 None => (BucketPos::START, held.count() > 0),
             };
-            let pages = if only.is_some() { usize::MAX } else { PAGES_PER_BUCKET };
             let read = Read { stream, bucket, reader: reader.unwrap_or(Reader { role: 0, account: session.account }) };
-            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, pages, sink).await?;
+            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, sink).await?;
             out.push((info.id, bucket, at));
         }
         if only.is_none() {
@@ -242,7 +243,7 @@ impl<S: SyncStore> Server<S> {
         Ok(Ok(out))
     }
 
-    /// Sends up to `pages` pages of one bucket after `from` (from the start, dropping what the device held there,
+    /// Sends up to [`PAGES_PER_BUCKET`] pages of one bucket after `from` (from the start, dropping what the device held there,
     /// when `reset`); returns the device's position after them.
     #[allow(clippy::too_many_arguments)]
     async fn read_bucket(
@@ -253,7 +254,6 @@ impl<S: SyncStore> Server<S> {
         from: BucketPos,
         reset: bool,
         id: u64,
-        pages: usize,
         sink: &mut impl PageSink,
     ) -> Result<BucketPos, CoreError> {
         let Read { stream, bucket, reader } = *read;
@@ -263,7 +263,7 @@ impl<S: SyncStore> Server<S> {
         let coll = self.schema.as_ref().and_then(|s| s.by_id(stream.collection)).filter(|c| c.restricted());
         let (mut pos, mut reset) = (from, reset);
         let mut sent = 0;
-        while sent < pages {
+        while sent < PAGES_PER_BUCKET {
             // From the start there is nothing to drop: only what is in, and in the time window.
             let fresh = pos.is_start();
             sink.room(ROOM_PAGES * u64::from(limit.bytes)).await?;
@@ -282,7 +282,9 @@ impl<S: SyncStore> Server<S> {
             let rows = page.rows.len();
             let stored = page.rows.iter().filter_map(|r| r.body.as_ref()).map(Vec::len).sum();
             let last = page.rows.last().map(|r| BucketPos::inside(r.seq, r.key.coll, r.key.rec));
-            for row in page.rows {
+            // Where each record sent is among the rows.
+            let mut at = Vec::new();
+            for (i, row) in page.rows.into_iter().enumerate() {
                 let aged = horizon.is_some_and(|h| row.sort.is_none_or(|s| s < h));
                 let rec = match row.body {
                     Some(body) if row.present && !aged => {
@@ -296,7 +298,10 @@ impl<S: SyncStore> Server<S> {
                     _ => None,
                 };
                 match rec {
-                    Some(rec) => records.push(rec),
+                    Some(rec) => {
+                        records.push(rec);
+                        at.push(i);
+                    }
                     None => removed.push((row.key.coll, row.key.rec)),
                 }
             }
@@ -315,11 +320,14 @@ impl<S: SyncStore> Server<S> {
                 reset: reset && sent == 0,
                 more: page.more,
             };
-            // Larger in a frame than a device takes: half the page.
-            if rows > 1 && !crate::fits(&reply, stored)? {
-                limit.rows = crate::half(rows);
+            // Larger in a frame than a device takes: read again up to the first record that is past it.
+            if rows > 1
+                && let Some(fit) = crate::fitting(&reply, stored)?
+            {
+                limit.rows = crate::shorter(rows, at.get(fit).copied().unwrap_or(fit));
                 continue;
             }
+            limit.rows = self.config.pull_rows;
             sink.page(reply, (space, bucket, upto)).await?;
             sent += 1;
             pos = upto;
