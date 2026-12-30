@@ -237,8 +237,9 @@ impl Store {
     /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or brings
     /// `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote. Past
     /// [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
-    /// writes several changes, each record after those its strict refs point at. A record too large for a change goes
-    /// in one of its own: a server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone.
+    /// writes several changes, each record after those its strict refs point at. When writing one fails, those before
+    /// it stay written, and calling again writes the rest. A record too large for a change goes in one of its own: a
+    /// server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone.
     ///
     /// A strict ref to a record that is neither among `records` nor live in `to` is left out. Copying in the chunks
     /// [`Store::move_chunks`] makes leaves out only those to records that stay behind. Fails with

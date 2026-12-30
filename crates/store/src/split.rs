@@ -3,15 +3,17 @@
 //! only a later change makes.
 //!
 //! So what makes records goes first, each after the records its strict refs point at, and records that point at each
-//! other in a circle go in one change. A circle too large for one is opened where a later `Set` does what the create
-//! would have done. Where none does, one of too many ops fails the whole write before any of it is written, and one of
-//! too many bytes goes as it is, as a single record too large for a change does: only the server knows its limit.
+//! other in a circle go in one change. The server follows a target's redirects (design §4.3) to the record they lead
+//! to, so redirects and the records they lead to go before the refs that need them, too. A circle too large for one is
+//! opened where a later `Set` does what the create would have done. Where none does, one of too many ops fails the
+//! whole write before any of it is written, and one of too many bytes goes as it is, as a single record too large for a
+//! change does: only the server knows its limit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use prost::Message;
 use teisync_foundation::{CollectionId, FieldTag, RecordId, Value};
-use teisync_merge::{MAX_CHANGE_OPS, MergeKind, Op};
+use teisync_merge::{MAX_CHANGE_OPS, MAX_REDIRECT_HOPS, MergeKind, Op};
 use teisync_proto::pb;
 use teisync_schema::{Collection, FieldType, Schema};
 
@@ -36,15 +38,18 @@ fn op_bytes(op: &Op) -> Result<usize, StoreError> {
     Ok(1 + prost::length_delimiter_len(n) + n)
 }
 
-/// What one change of a copy or an import takes.
+/// Where the space holds a record redirected to, if it does.
+type Redirect<'a> = &'a dyn Fn(Key) -> Result<Option<RecordId>, StoreError>;
+
+/// What one change of a copy or an import takes, and what its server checks.
 #[derive(Clone, Copy)]
-pub(crate) struct Room {
+pub(crate) struct Room<'a> {
     /// The most records.
     pub(crate) records: usize,
     /// The most bytes, as [`op_bytes`] counts them.
     pub(crate) bytes: usize,
-    /// Whether the space's server checks strict refs.
-    pub(crate) strict: bool,
+    /// The redirects the space holds, when its server checks strict refs.
+    pub(crate) strict: Option<Redirect<'a>>,
 }
 
 /// The record a strict ref field points at with `value`; `None` for any other field, and for null.
@@ -57,7 +62,7 @@ pub(crate) fn strict_target(schema: &Schema, coll: CollectionId, tag: FieldTag, 
 /// The changes `ops` go as: one when they fit, and otherwise several of at most [`MAX_CHANGE_OPS`] ops and what `room`
 /// says (more records or bytes only for one record, or a circle of strict refs), in the order to write them. Fails with
 /// [`StoreError::TooLarge`] when no order of changes would pass.
-pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room) -> Result<Vec<Vec<Op>>, StoreError> {
+pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room<'_>) -> Result<Vec<Vec<Op>>, StoreError> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
@@ -65,18 +70,23 @@ pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room) -> Result<Vec<Vec
     if Part::default().takes(&all, room) {
         return Ok(vec![all.ops]);
     }
-    let (mut makes, mut rest): (Vec<Op>, Vec<Op>) = all.ops.into_iter().partition(makes_record);
-    let mut circles = in_order(schema, &makes, room.strict);
+    let (mut makes, mut rest): (Vec<Op>, Vec<Op>) =
+        all.ops.into_iter().partition(|op| makes_record(op) || matches!(op, Op::Redirect { .. }));
+    let led = match room.strict {
+        Some(held) => leads(schema, &makes, held)?,
+        None => BTreeMap::new(),
+    };
+    let mut circles = in_order(schema, &makes, &led);
     let mut opened = false;
     for circle in circles.iter().filter(|c| c.len() > 1) {
         let bytes = circle.iter().filter_map(|i| makes.get(*i)).map(op_bytes).sum::<Result<usize, _>>()?;
         if circle.len() > MAX_CHANGE_OPS || bytes > room.bytes {
-            open(schema, &mut makes, circle, &mut rest);
+            open(schema, &mut makes, circle, &led, &mut rest);
             opened = true;
         }
     }
     if opened {
-        circles = in_order(schema, &makes, room.strict);
+        circles = in_order(schema, &makes, &led);
         if let Some(circle) = circles.iter().find(|c| c.len() > MAX_CHANGE_OPS) {
             return Err(StoreError::TooLarge(format!(
                 "{} records whose strict refs point at each other; at most {MAX_CHANGE_OPS} go in one write",
@@ -123,7 +133,7 @@ impl Part {
     }
 
     /// Whether `more` fits in it as well.
-    fn takes(&self, more: &Self, room: Room) -> bool {
+    fn takes(&self, more: &Self, room: Room<'_>) -> bool {
         self.count + more.count <= MAX_CHANGE_OPS
             && self.bytes + more.bytes <= room.bytes
             && self.records.len() + more.records.difference(&self.records).count() <= room.records
@@ -154,28 +164,71 @@ fn makes_record(op: &Op) -> bool {
     matches!(op, Op::Create { .. } | Op::Append { .. } | Op::Restore { .. })
 }
 
-/// The indexes of `makes` in the order to write them: each after those whose records its strict refs point at, with
-/// those of a circle together, and otherwise as they are.
-fn in_order(schema: &Schema, makes: &[Op], strict: bool) -> Vec<Vec<usize>> {
-    let at: BTreeMap<Key, usize> = makes.iter().enumerate().filter_map(|(i, op)| Some((key(op)?, i))).collect();
+/// For each record a create in `makes` points a strict ref at: it, and those its redirects lead through once all of
+/// `makes` is written. A record keeps the smallest target any redirect gave it.
+fn leads(schema: &Schema, makes: &[Op], held: Redirect<'_>) -> Result<BTreeMap<Key, Vec<Key>>, StoreError> {
+    let mut written: BTreeMap<Key, RecordId> = BTreeMap::new();
+    for op in makes {
+        if let Op::Redirect { coll, rec, to } = op {
+            written.entry((*coll, *rec)).and_modify(|have| *have = (*have).min(*to)).or_insert(*to);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for op in makes {
+        let Op::Create { coll, fields, .. } = op else { continue };
+        for target in fields.iter().filter_map(|(tag, value)| strict_target(schema, *coll, *tag, value)) {
+            if out.contains_key(&target) {
+                continue;
+            }
+            let mut through = vec![target];
+            let mut at = target;
+            for _ in 0..MAX_REDIRECT_HOPS {
+                let Some(to) = held(at)?.into_iter().chain(written.get(&at).copied()).min() else { break };
+                at = (at.0, to);
+                through.push(at);
+            }
+            out.insert(target, through);
+        }
+    }
+    Ok(out)
+}
+
+/// The indexes of `makes` in the order to write them: each create after what makes or redirects the records its strict
+/// refs lead through (`led`), each redirect after what makes its record, those of a circle together, and otherwise as
+/// they are.
+fn in_order(schema: &Schema, makes: &[Op], led: &BTreeMap<Key, Vec<Key>>) -> Vec<Vec<usize>> {
+    let mut at: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    for (i, op) in makes.iter().enumerate() {
+        if let Some(key) = key(op) {
+            at.entry(key).or_default().push(i);
+        }
+    }
+    let of = |key: &Key| at.get(key).into_iter().flatten().copied();
     let targets = |op: &Op| match op {
-        Op::Create { coll, fields, .. } if strict => fields
+        Op::Create { coll, fields, .. } => fields
             .iter()
-            .filter_map(|(tag, value)| at.get(&strict_target(schema, *coll, *tag, value)?).copied())
+            .filter_map(|(tag, value)| led.get(&strict_target(schema, *coll, *tag, value)?))
+            .flatten()
+            .flat_map(of)
             .collect(),
+        Op::Redirect { coll, rec, .. } => {
+            of(&(*coll, *rec)).filter(|i| makes.get(*i).is_some_and(makes_record)).collect()
+        }
         _ => Vec::new(),
     };
     circles(&makes.iter().map(targets).collect::<Vec<_>>())
 }
 
-/// Takes the strict refs that `circle`'s creates point at each other out of them, and writes them as sets in `rest`,
+/// Takes the strict refs that lead `circle`'s creates to each other out of them, and writes them as sets in `rest`,
 /// where a set does the same.
-fn open(schema: &Schema, makes: &mut [Op], circle: &[usize], rest: &mut Vec<Op>) {
+fn open(schema: &Schema, makes: &mut [Op], circle: &[usize], led: &BTreeMap<Key, Vec<Key>>, rest: &mut Vec<Op>) {
     let inside: BTreeSet<Key> = circle.iter().filter_map(|i| makes.get(*i).and_then(key)).collect();
     for i in circle {
         let Some(Op::Create { coll, rec, fields }) = makes.get_mut(*i) else { continue };
         fields.retain(|(tag, value)| {
-            let points_inside = strict_target(schema, *coll, *tag, value).is_some_and(|k| inside.contains(&k));
+            let points_inside = strict_target(schema, *coll, *tag, value)
+                .and_then(|k| led.get(&k))
+                .is_some_and(|through| through.iter().any(|k| inside.contains(k)));
             let moves = points_inside && schema.by_id(*coll).is_some_and(|c| set_stands_in(c, *tag));
             if moves {
                 rest.push(Op::Set { coll: *coll, rec: *rec, tag: *tag, value: value.clone() });
@@ -253,6 +306,9 @@ pub(crate) fn circles(targets: &[Vec<usize>]) -> Vec<Vec<usize>> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use teisync_foundation::{ChangeId, DeviceId, Hlc, Stamp};
+    use teisync_merge::Record;
+
     use super::*;
 
     const SCHEMA: &str = r#"
@@ -279,8 +335,9 @@ signed = true
 fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag = 9, type = "bytes", signature = true } }
 "#;
 
+    /// Cuts `ops` for a space that holds no redirects.
     fn cut(schema: &Schema, ops: Vec<Op>, records: usize, strict: bool) -> Result<Vec<Vec<Op>>, StoreError> {
-        split(schema, ops, Room { records, bytes: usize::MAX, strict })
+        split(schema, ops, Room { records, bytes: usize::MAX, strict: strict.then_some(&|_| Ok(None)) })
     }
 
     fn rec(n: usize) -> RecordId {
@@ -380,7 +437,8 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
     #[test]
     fn parts_hold_so_many_bytes() {
         let s = Schema::from_toml(SCHEMA).unwrap();
-        let parts = |ops: Vec<Op>, bytes| split(&s, ops, Room { records: 100, bytes, strict: true }).unwrap();
+        let parts =
+            |ops: Vec<Op>, bytes| split(&s, ops, Room { records: 100, bytes, strict: Some(&|_| Ok(None)) }).unwrap();
         let one = op_bytes(&creates(1, 1, |_| Some(1))[0]).unwrap();
         for (bytes, want) in
             [(10 * one, vec![10]), (4 * one, vec![4, 4, 2]), (4 * one - 1, vec![3, 3, 3, 1]), (1, vec![1; 10])]
@@ -393,6 +451,11 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
         assert!(opened.len() > 2, "{opened:?}");
         assert_eq!(taken(&s, &opened), (true, 10, 10));
         assert_eq!(parts(ring(2), 4 * one).len(), 1, "a circle that can't be opened goes as it is");
+        // The same circle, closed by redirects the space holds.
+        let held = |(_, id)| Ok((0..10).find(|i| rec(20 + i) == id).map(|i| rec((i + 1) % 10)));
+        let through = creates(1, 10, |i| Some(20 + i));
+        let opened = split(&s, through, Room { records: 100, bytes: 4 * one, strict: Some(&held) }).unwrap();
+        assert!(opened.len() > 2, "{opened:?}");
     }
 
     /// An op never takes less room than in the change a readable space sends.
@@ -435,5 +498,143 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
             let (weighed, sent) = (op_bytes(&op).unwrap(), enc(&op).unwrap().len());
             assert!(weighed >= sent, "{weighed} < {sent}: {op:?}");
         }
+    }
+
+    /// The records of a space as its server holds them, and whether it takes a change.
+    #[derive(Clone, Default)]
+    struct Space {
+        records: BTreeMap<Key, Record>,
+        now: u64,
+    }
+
+    impl Space {
+        fn apply(&mut self, schema: &Schema, ops: &[Op]) {
+            for op in ops {
+                let (coll, id) = key(op).unwrap();
+                let c = schema.by_id(coll).unwrap();
+                self.now += 1;
+                let stamp = Stamp::new(Hlc::from_u64(self.now), DeviceId::from_bytes([1; 16]));
+                let rec = self.records.entry((coll, id)).or_insert_with(|| Record::new(coll, id));
+                rec.apply(op, stamp, ChangeId::new_random(), &|t| c.merge_kind(t), c.delete).unwrap();
+            }
+        }
+
+        /// Whether a strict ref to `key` stands: the record its redirects lead to, among those that exist, is live.
+        fn stands(&self, mut key: Key) -> bool {
+            let exists = |k: &Key| self.records.get(k).is_some_and(|r| r.created.is_some());
+            for _ in 0..MAX_REDIRECT_HOPS {
+                match self.records.get(&key).and_then(|r| r.redirect).map(|to| (key.0, to)) {
+                    Some(to) if exists(&to) => key = to,
+                    _ => break,
+                }
+            }
+            exists(&key) && !self.records[&key].is_deleted()
+        }
+
+        /// Applies a change and says whether every strict ref it writes stands then, and it redirects only records
+        /// that exist.
+        fn takes(&mut self, schema: &Schema, ops: &[Op]) -> bool {
+            self.apply(schema, ops);
+            let mut redirected = ops.iter().filter(|op| matches!(op, Op::Redirect { .. })).filter_map(key);
+            refs_of(schema, ops).into_iter().all(|k| self.stands(k))
+                && redirected.all(|k| self.records.get(&k).is_some_and(|r| r.created.is_some()))
+        }
+    }
+
+    fn refs_of(schema: &Schema, ops: &[Op]) -> Vec<Key> {
+        let mut out = Vec::new();
+        for op in ops {
+            match op {
+                Op::Create { coll, fields, .. } => {
+                    out.extend(fields.iter().filter_map(|(t, v)| strict_target(schema, *coll, *t, v)));
+                }
+                Op::Set { coll, tag, value, .. } => out.extend(strict_target(schema, *coll, *tag, value)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Random copies into a space that holds some of the records already, live, in Trash or redirected: whatever the
+    /// server would take as one change, it takes cut up, one change after another.
+    #[test]
+    fn random_copies_stand_when_cut_up() {
+        let s = Schema::from_toml(SCHEMA).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).unwrap()
+        };
+        let (mut cut_up, mut refs) = (0, 0);
+        for round in 0..20_000 {
+            // Refs a later set can stand in for, or not.
+            let coll = CollectionId([1, 2][below(2)]);
+            let n = 2 + below(9);
+            let (mut space, mut ops) = (Space::default(), Vec::new());
+            for i in 0..n {
+                let held = below(4) > 0;
+                let trashed = held && below(2) == 0;
+                if held {
+                    space.apply(&s, &[Op::Create { coll, rec: rec(i), fields: vec![] }]);
+                }
+                if trashed {
+                    space.apply(&s, &[Op::Delete { coll, rec: rec(i) }]);
+                }
+                if held && i > 0 && below(3) == 0 {
+                    space.apply(&s, &[Op::Redirect { coll, rec: rec(i), to: rec(below(i)) }]);
+                }
+                let next = (below(4) > 0).then(|| (FieldTag(1), at(below(n))));
+                if !held && below(5) > 0 {
+                    ops.push(Op::Create { coll, rec: rec(i), fields: next.into_iter().collect() });
+                } else if held && below(2) == 0 {
+                    ops.extend(trashed.then_some(Op::Restore { coll, rec: rec(i) }));
+                    ops.extend(next.map(|(tag, value)| Op::Set { coll, rec: rec(i), tag, value }));
+                } else {
+                    continue;
+                }
+                if i > 0 && below(3) == 0 {
+                    ops.push(Op::Redirect { coll, rec: rec(i), to: rec(below(i)) });
+                }
+            }
+            for i in (1..ops.len()).rev() {
+                let j = below(i + 1);
+                // A record's own ops stay in their order.
+                if ops[j..=i].iter().filter(|o| [key(&ops[i]), key(&ops[j])].contains(&key(o))).count() == 2 {
+                    ops.swap(i, j);
+                }
+            }
+            // Without the refs that dangle however it is written.
+            let mut after = space.clone();
+            after.apply(&s, &ops);
+            let dangles = |tag, value: &Value| strict_target(&s, coll, tag, value).is_some_and(|k| !after.stands(k));
+            ops.retain(|op| !matches!(op, Op::Set { tag, value, .. } if dangles(*tag, value)));
+            for op in &mut ops {
+                if let Op::Create { fields, .. } = op {
+                    fields.retain(|(tag, value)| !dangles(*tag, value));
+                }
+            }
+            assert!(space.clone().takes(&s, &ops), "round {round}");
+
+            let held = |k: Key| Ok(space.records.get(&k).and_then(|r| r.redirect));
+            // A limit of records, or one of bytes that a create or two reach.
+            let (records, bytes) = if below(2) == 0 { (1 + below(3), usize::MAX) } else { (100, 1 + below(120)) };
+            let parts = split(&s, ops.clone(), Room { records, bytes, strict: Some(&held) }).unwrap();
+            let mut served = space.clone();
+            for part in &parts {
+                assert!(served.takes(&s, part), "round {round}: {part:?} of {parts:?} into {:?}", space.records);
+            }
+            // Every record and every ref, though a circle opened writes some of its refs as sets.
+            let written = |ops: &[Op]| {
+                let mut refs = refs_of(&s, ops);
+                refs.sort_unstable();
+                (refs, ops.iter().filter(|op| !matches!(op, Op::Set { .. })).count())
+            };
+            assert_eq!(written(&parts.concat()), written(&ops), "round {round}");
+            cut_up += usize::from(parts.len() > 1);
+            refs += refs_of(&s, &ops).len();
+        }
+        assert!(cut_up > 10_000 && refs > 20_000, "{cut_up} cut up, {refs} refs");
     }
 }

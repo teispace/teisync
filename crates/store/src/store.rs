@@ -401,7 +401,8 @@ impl Store {
 
     /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
     /// most `records` records and [`PART_BYTES`] each. Writes nothing when they can't be cut into changes a server
-    /// takes; a record too large for a change goes in one of its own, for the server to judge.
+    /// takes; a record too large for a change goes in one of its own, for the server to judge. Each change is a
+    /// transaction of its own: when one fails, those before it stay written.
     pub(crate) fn write_ops(
         &mut self,
         space: SpaceId,
@@ -441,7 +442,10 @@ impl Store {
     ) -> Result<Vec<Vec<Op>>, StoreError> {
         // The server can't read a private space, so it checks no refs there.
         let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
-        split(&self.schema, ops, Room { records, bytes, strict })
+        let redirect = |(coll, rec): (CollectionId, RecordId)| {
+            Ok(load_visible(&self.conn, &self.schema, space, coll, rec)?.and_then(|r| r.redirect))
+        };
+        split(&self.schema, ops, Room { records, bytes, strict: strict.then_some(&redirect) })
     }
 
     /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the
